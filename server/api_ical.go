@@ -337,8 +337,11 @@ func ical_text(comp *ical.Component, name string) string {
 	return ical_unescape(prop.Value)
 }
 
-// ical_instance is one occurrence as apps see it.
-func ical_instance(comp *ical.Component, start, finish time.Time, allday bool, recurring bool) map[string]any {
+// ical_instance is one occurrence as apps see it. An override also names the
+// occurrence it replaces, its RECURRENCE-ID read in loc as a start is, since
+// it is listed at its own start: a moved occurrence is otherwise found only by
+// where it now falls.
+func ical_instance(comp *ical.Component, start, finish time.Time, allday bool, recurring bool, loc *time.Location) map[string]any {
 	out := map[string]any{
 		"uid":         ical_text(comp, ical.PropUID),
 		"component":   comp.Name,
@@ -361,6 +364,9 @@ func ical_instance(comp *ical.Component, start, finish time.Time, allday bool, r
 	}
 	if rid := comp.Props.Get(ical.PropRecurrenceID); rid != nil {
 		out["exception"] = true
+		if replaced, err := rid.DateTime(loc); err == nil {
+			out["occurrence"] = replaced.Unix()
+		}
 	}
 	if ical_alarmed(comp) {
 		out["alarm"] = true
@@ -493,7 +499,7 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 	// An occurrence, with its own component's alarms when asked for: an
 	// override's for the occurrence it changes, the event's for the rest.
 	emit := func(comp *ical.Component, start, finish time.Time, allday, recurring bool) {
-		instance := ical_instance(comp, start, finish, allday, recurring)
+		instance := ical_instance(comp, start, finish, allday, recurring, loc)
 		if alarms {
 			instance["alarms"] = ical_alarms(comp, loc)
 		}
@@ -676,13 +682,16 @@ func api_ical_format(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // Expand the events in iCalendar text into the occurrences overlapping
 // [start, finish), Unix seconds, sorted by start. Each is {uid, component,
 // summary, location, description, status, start, finish, allday, date?,
-// zone?, recurring, exception?, alarms?}; zone is {start, finish}, the TZID
-// each end of a timed occurrence was written in, "" for UTC and floating
-// values. With alarms=True, alarms is the occurrence's own: its override's
-// when it has one, else the event's, each {related, offset} for a trigger
-// relative to the start or end in seconds, or {at} for a fixed time. Floating
-// times are read in timezone (IANA name), else the user's zone: the timezone
-// preference, or the zone the user's device last reported.
+// zone?, recurring, exception?, occurrence?, alarms?}; zone is {start, finish},
+// the TZID each end of a timed occurrence was written in, "" for UTC and
+// floating values. An override, exception, is listed at its own start, and
+// occurrence is the start of the occurrence it replaces, read as a start is:
+// for a whole-day one, the midnight of its date. With alarms=True, alarms is
+// the occurrence's own: its override's when it has one, else the event's, each
+// {related, offset} for a trigger relative to the start or end in seconds, or
+// {at} for a fixed time. Floating times are read in timezone (IANA name), else
+// the user's zone: the timezone preference, or the zone the user's device last
+// reported.
 func api_ical_instances(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text, timezone string
 	var start, finish int64

@@ -58,11 +58,48 @@ func TestIcalInstancesExpandWithExceptionsAndOverrides(t *testing.T) {
 	if moved["exception"] != true || moved["recurring"] != true {
 		t.Fatalf("override instance: %+v", moved)
 	}
+	// The override names the occurrence it replaces, not the one it moved to.
+	if moved["occurrence"] != time.Date(2026, 9, 22, 9, 0, 0, 0, london).Unix() {
+		t.Fatalf("override occurrence = %v", moved["occurrence"])
+	}
+	for _, item := range instances {
+		m := item.(map[string]any)
+		if _, named := m["occurrence"]; named && m["exception"] != true {
+			t.Fatalf("an occurrence that is no override names one: %+v", m)
+		}
+	}
 
 	// A range that starts inside an occurrence still sees it.
 	partial := ical_instances(cal, time.Date(2026, 9, 1, 8, 30, 0, 0, time.UTC), time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), london, false)
 	if len(partial) != 1 {
 		t.Fatalf("overlapping range: %d instances", len(partial))
+	}
+}
+
+// A whole-day override moved to another day names the day it replaces, at
+// that day's midnight in the zone the listing reads days in, as its start is.
+func TestIcalInstancesNameTheDayAWholeDayOverrideReplaces(t *testing.T) {
+	text := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:a1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;VALUE=DATE:20260907\r\nDTEND;VALUE=DATE:20260908\r\nSUMMARY:Bins\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:a1\r\nRECURRENCE-ID;VALUE=DATE:20260914\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;VALUE=DATE:20260916\r\nDTEND;VALUE=DATE:20260917\r\nSUMMARY:Bins (late)\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+	cal, err := ical_decode(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	york, _ := time.LoadLocation("America/New_York")
+	instances := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), york, false)
+	var moved map[string]any
+	for _, item := range instances {
+		if m := item.(map[string]any); m["exception"] == true {
+			moved = m
+		}
+	}
+	if moved == nil || moved["date"] != "2026-09-16" {
+		t.Fatalf("override: %+v", moved)
+	}
+	if moved["occurrence"] != time.Date(2026, 9, 14, 0, 0, 0, 0, york).Unix() {
+		t.Fatalf("override occurrence = %v", moved["occurrence"])
 	}
 }
 

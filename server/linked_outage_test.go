@@ -363,7 +363,7 @@ func TestXMPPOutage(t *testing.T) {
 	}
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "secret"}))
 	linked_start(linked_get(alice, "x1"))
-	defer linked_stop(alice.UID, "x1")
+	defer linked_halted(t, alice.UID, "x1")
 
 	var outage *linked_outage
 	wait(t, "the failed dial", func() bool { _, outage = linked_connected(alice.UID, "x1"); return outage != nil })

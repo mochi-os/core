@@ -965,3 +965,54 @@ func TestXrpcHome(t *testing.T) {
 		t.Errorf("home after clearing = %v", shown("b1"))
 	}
 }
+
+// TestXRPCPasswordLimited: a password an app tries, to sign in or to take an
+// account arriving, counts against the sign-in limit per address, as every
+// way of signing in does, and a right one lets the address go.
+func TestXRPCPasswordLimited(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	password := password_mint(alice, "", "b1", "bluesky", "Phone")
+	for _, c := range []struct {
+		name   string
+		body   func(string) map[string]any
+		wrong  int
+		passed int
+	}{
+		{"com.atproto.server.createSession", func(given string) map[string]any {
+			return map[string]any{"identifier": "alice.example.com", "password": given}
+		}, http.StatusUnauthorized, http.StatusOK},
+		// Alice's account is waiting for none to arrive, which a right
+		// password is told once it has passed.
+		{"com.atproto.server.createAccount", func(given string) map[string]any {
+			return map[string]any{"handle": "alice.example.com", "did": "did:plc:arriving", "password": given}
+		}, http.StatusBadRequest, http.StatusBadRequest},
+	} {
+		rate_limit_login.reset("192.0.2.1")
+		try := func(given string) (int, map[string]any) {
+			t.Helper()
+			w, answer := xrpc_call(t, "POST", c.name, "", c.body(given), nil)
+			return w.Code, answer
+		}
+		for range 2 {
+			if status, answer := try("mochi-wrong"); status != c.wrong {
+				t.Fatalf("CONTROL: %s with a wrong password = %d %v", c.name, status, answer)
+			}
+		}
+		if status, answer := try(password); status != http.StatusTooManyRequests || answer["error"] != "RateLimitExceeded" {
+			t.Errorf("THE POINT: %s past the limit = %d %v", c.name, status, answer)
+		}
+		rate_limit_login.reset("192.0.2.1")
+		try("mochi-wrong")
+		if status, answer := try(password); status != c.passed || answer["error"] == "RateLimitExceeded" || answer["error"] == "InvalidInviteCode" {
+			t.Fatalf("CONTROL: %s with the right password = %d %v", c.name, status, answer)
+		}
+		for range 2 {
+			if status, answer := try("mochi-wrong"); status != c.wrong {
+				t.Errorf("THE POINT: a right password to %s did not let the address go: %d %v", c.name, status, answer)
+			}
+		}
+	}
+}

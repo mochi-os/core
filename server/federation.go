@@ -26,6 +26,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -37,6 +38,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -65,6 +67,11 @@ const federation_key_validity = 7 * 24 * time.Hour
 
 // federation_timeout bounds one request to another server.
 var federation_timeout = 30 * time.Second
+
+// federation_transaction_deadline bounds what taking one transaction from
+// another server fetches from others, however many of its events lack what.
+// A variable so tests can wait less.
+var federation_transaction_deadline = 60 * time.Second
 
 // federation_scheme is how another server is reached: HTTPS, as the
 // specification requires. A variable so tests can serve from plain servers.
@@ -297,19 +304,124 @@ func federation_verify(c *gin.Context) *fclient.FederationRequest {
 	return request
 }
 
-// === The client ===
+// === Bounded maps ===
 
-// A federation_target is where a server name is reached: the address dialled,
-// the name its certificate must carry and the Host the request names.
-type federation_target struct {
-	address string
-	tls     string
-	host    string
+// A bounded is a map kept to a number of entries, each for a time: past the
+// number the least recently used goes, and an entry whose time is up goes
+// when next asked for, each handed to evicted where it is set. Where sliding
+// is set, an entry's time starts again each time it is asked for.
+type bounded[K comparable, V any] struct {
+	lock    sync.Mutex
+	size    int
+	sliding time.Duration
+	evicted func(V)
+	entries map[K]*list.Element
+	order   *list.List
+}
+
+type bounded_entry[K comparable, V any] struct {
+	key     K
+	value   V
 	expires time.Time
 }
 
-var federation_targets = map[string]federation_target{}
-var federation_targets_lock sync.Mutex
+func bounded_create[K comparable, V any](size int, sliding time.Duration, evicted func(V)) *bounded[K, V] {
+	return &bounded[K, V]{size: size, sliding: sliding, evicted: evicted, entries: map[K]*list.Element{}, order: list.New()}
+}
+
+// get is an entry's value, marked as just used, or false where there is
+// none or its time is up.
+func (b *bounded[K, V]) get(key K) (V, bool) {
+	var zero V
+	b.lock.Lock()
+	element := b.entries[key]
+	if element == nil {
+		b.lock.Unlock()
+		return zero, false
+	}
+	entry := element.Value.(*bounded_entry[K, V])
+	if time.Now().After(entry.expires) {
+		b.order.Remove(element)
+		delete(b.entries, key)
+		b.lock.Unlock()
+		b.evict(entry.value)
+		return zero, false
+	}
+	b.order.MoveToFront(element)
+	if b.sliding > 0 {
+		entry.expires = time.Now().Add(b.sliding)
+	}
+	b.lock.Unlock()
+	return entry.value, true
+}
+
+// put keeps a value for a time, in place of any the key had, dropping the
+// least recently used past the map's size, and those at that end whose time
+// is up: a map written to and seldom read would otherwise keep them until
+// the size pushed them out. Where every entry is kept as long, those are all
+// whose time is up.
+func (b *bounded[K, V]) put(key K, value V, lifetime time.Duration) {
+	var dropped []V
+	b.lock.Lock()
+	if element := b.entries[key]; element != nil {
+		dropped = append(dropped, element.Value.(*bounded_entry[K, V]).value)
+		b.order.Remove(element)
+	}
+	b.entries[key] = b.order.PushFront(&bounded_entry[K, V]{key: key, value: value, expires: time.Now().Add(lifetime)})
+	for b.order.Len() > 1 {
+		oldest := b.order.Back()
+		entry := oldest.Value.(*bounded_entry[K, V])
+		if b.order.Len() <= b.size && !time.Now().After(entry.expires) {
+			break
+		}
+		b.order.Remove(oldest)
+		delete(b.entries, entry.key)
+		dropped = append(dropped, entry.value)
+	}
+	b.lock.Unlock()
+	for _, value := range dropped {
+		b.evict(value)
+	}
+}
+
+// length is how many entries are kept, their time up or not.
+func (b *bounded[K, V]) length() int {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return b.order.Len()
+}
+
+func (b *bounded[K, V]) evict(value V) {
+	if b.evicted != nil {
+		b.evicted(value)
+	}
+}
+
+// === The client ===
+
+// A federation_target is where a server name is reached: the address dialled,
+// the name its certificate must carry and the Host the request names; and
+// how long that is kept.
+type federation_target struct {
+	address  string
+	tls      string
+	host     string
+	lifetime time.Duration
+}
+
+// A name resolved is kept a day, as the specification has a well-known
+// document's answer kept by default, and one whose well-known document gave
+// none an hour, as it has a failure kept at most: a name that does not exist
+// is no different, and is not kept the day a real one is.
+const (
+	federation_resolved   = 24 * time.Hour
+	federation_unresolved = time.Hour
+)
+
+// federation_targets are the names resolved, of every server this one has
+// asked or been asked by, which anyone may name: kept to a number, the least
+// recently used going first.
+var federation_targets = bounded_create[string, federation_target](4096, 0, nil)
 
 // federation_lookup finds a server's SRV records. A variable so tests can
 // answer for names with none.
@@ -321,20 +433,14 @@ var federation_lookup = func(ctx context.Context, service string, name string) (
 // federation_resolve finds where a server name is reached (the server-server
 // specification's "Resolving server names").
 func federation_resolve(ctx context.Context, name string) (federation_target, error) {
-	federation_targets_lock.Lock()
-	if t, found := federation_targets[name]; found && time.Now().Before(t.expires) {
-		federation_targets_lock.Unlock()
+	if t, found := federation_targets.get(name); found {
 		return t, nil
 	}
-	federation_targets_lock.Unlock()
 	target, err := federation_resolve_fresh(ctx, name)
 	if err != nil {
 		return target, err
 	}
-	target.expires = time.Now().Add(24 * time.Hour)
-	federation_targets_lock.Lock()
-	federation_targets[name] = target
-	federation_targets_lock.Unlock()
+	federation_targets.put(name, target, target.lifetime)
 	return target, nil
 }
 
@@ -348,7 +454,7 @@ func federation_resolve_fresh(ctx context.Context, name string) (federation_targ
 		if port == "" {
 			port = "8448"
 		}
-		return federation_target{address: net.JoinHostPort(host, port), tls: host, host: name}, nil
+		return federation_target{address: net.JoinHostPort(host, port), tls: host, host: name, lifetime: federation_resolved}, nil
 	}
 	// The well-known document may delegate to another name.
 	if delegated := federation_wellknown(ctx, host); delegated != "" {
@@ -360,17 +466,19 @@ func federation_resolve_fresh(ctx context.Context, name string) (federation_targ
 			if dport == "" {
 				dport = "8448"
 			}
-			return federation_target{address: net.JoinHostPort(dhost, dport), tls: dhost, host: delegated}, nil
+			return federation_target{address: net.JoinHostPort(dhost, dport), tls: dhost, host: delegated, lifetime: federation_resolved}, nil
 		}
 		if t, ok := federation_srv(ctx, dhost); ok {
+			t.lifetime = federation_resolved
 			return t, nil
 		}
-		return federation_target{address: net.JoinHostPort(dhost, "8448"), tls: dhost, host: dhost}, nil
+		return federation_target{address: net.JoinHostPort(dhost, "8448"), tls: dhost, host: dhost, lifetime: federation_resolved}, nil
 	}
 	if t, ok := federation_srv(ctx, host); ok {
+		t.lifetime = federation_unresolved
 		return t, nil
 	}
-	return federation_target{address: net.JoinHostPort(host, "8448"), tls: host, host: host}, nil
+	return federation_target{address: net.JoinHostPort(host, "8448"), tls: host, host: host, lifetime: federation_unresolved}, nil
 }
 
 // federation_srv reads a name's SRV records, the current service name and
@@ -443,10 +551,76 @@ func (federation_transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		out.Header.Set("User-Agent", "Mochi/"+build_version)
 	}
 	transport := federation_transports(target.tls)
-	return transport.RoundTrip(out)
+	response, err := transport.RoundTrip(out)
+	if err != nil {
+		return nil, err
+	}
+	// Bounded as it is read, past the transport's own decompression, so an
+	// answer made small to send cannot grow without end here either.
+	maximum := federation_answer_maximum(r.URL.Path)
+	response.Body = &federation_bounded{reader: response.Body, remaining: maximum, maximum: maximum, server: name}
+	return response, nil
 }
 
-var federation_transports_cache = map[string]*http.Transport{}
+// federation_answer_maximum is the most of an answer another server may
+// send to a request on a path: a room's state or a run of its events -
+// state, state_ids, backfill, get_missing_events, send_join, event_auth -
+// up to 16 MiB, a file what one may hold with its multipart framing, and
+// anything else up to 1 MiB.
+func federation_answer_maximum(path string) int64 {
+	for _, prefix := range []string{"/_matrix/federation/v1/media/", "/_matrix/media/"} {
+		if strings.HasPrefix(path, prefix) {
+			return int64(media_maximum) + 64<<10
+		}
+	}
+	for _, prefix := range []string{"/_matrix/federation/v1/state/", "/_matrix/federation/v1/state_ids/", "/_matrix/federation/v1/backfill/", "/_matrix/federation/v1/get_missing_events/", "/_matrix/federation/v1/send_join/", "/_matrix/federation/v2/send_join/", "/_matrix/federation/v1/event_auth/"} {
+		if strings.HasPrefix(path, prefix) {
+			return 16 << 20
+		}
+	}
+	return 1 << 20
+}
+
+// A federation_bounded is an answer's body that fails once more than its
+// maximum has been read.
+type federation_bounded struct {
+	reader    io.ReadCloser
+	remaining int64
+	maximum   int64
+	server    string
+}
+
+func (b *federation_bounded) Read(data []byte) (int, error) {
+	if b.remaining < 0 {
+		return 0, fmt.Errorf("the answer from %s is larger than %d bytes", b.server, b.maximum)
+	}
+	// One byte past the maximum is read, to tell an answer of exactly the
+	// maximum from a larger one.
+	if int64(len(data)) > b.remaining+1 {
+		data = data[:b.remaining+1]
+	}
+	n, err := b.reader.Read(data)
+	b.remaining -= int64(n)
+	if b.remaining < 0 {
+		return n + int(b.remaining), fmt.Errorf("the answer from %s is larger than %d bytes", b.server, b.maximum)
+	}
+	return n, err
+}
+
+func (b *federation_bounded) Close() error {
+	return b.reader.Close()
+}
+
+// federation_transports_cache is a transport for each certificate name in
+// use: its connections are checked against that name, so names that share
+// an address cannot share them. Kept to a number, and each while it is used,
+// a transport going has its idle connections closed.
+var federation_transports_cache = bounded_create[string, *http.Transport](federation_transports_maximum, 10*time.Minute, func(t *http.Transport) { t.CloseIdleConnections() })
+
+// federation_transports_maximum is how many certificate names' transports
+// are kept.
+const federation_transports_maximum = 1024
+
 var federation_transports_lock sync.Mutex
 
 // federation_transports is the transport for a certificate name: the
@@ -455,7 +629,7 @@ var federation_transports_lock sync.Mutex
 func federation_transports(name string) *http.Transport {
 	federation_transports_lock.Lock()
 	defer federation_transports_lock.Unlock()
-	if t := federation_transports_cache[name]; t != nil {
+	if t, found := federation_transports_cache.get(name); found {
 		return t
 	}
 	t := &http.Transport{
@@ -472,7 +646,7 @@ func federation_transports(name string) *http.Transport {
 		IdleConnTimeout:     90 * time.Second,
 		MaxIdleConnsPerHost: 4,
 	}
-	federation_transports_cache[name] = t
+	federation_transports_cache.put(name, t, 10*time.Minute)
 	return t
 }
 
@@ -514,11 +688,7 @@ func federation_signed(ctx context.Context, local spec.ServerName, method string
 	}
 	bounded, cancel := context.WithTimeout(ctx, federation_timeout)
 	defer cancel()
-	var raw json.RawMessage
-	if err := federation_client().DoRequestAndParseResponse(bounded, prepared.WithContext(bounded), &raw); err != nil {
-		return err
-	}
-	return json.Unmarshal(raw, into)
+	return federation_client().DoRequestAndParseResponse(bounded, prepared.WithContext(bounded), into)
 }
 
 // federation_client is the client the engine sends with, signing as each of
@@ -807,6 +977,10 @@ func federation_receive_transaction(c *gin.Context, r *fclient.FederationRequest
 		return
 	}
 	results := map[string]any{}
+	// What its events lack is fetched from the servers that sent them within
+	// one deadline for the whole transaction.
+	ctx, cancel := context.WithTimeout(c.Request.Context(), federation_transaction_deadline)
+	defer cancel()
 	for _, raw := range t.PDUs {
 		// A fault in taking one event is that event's failure alone, as
 		// Synapse answers any exception in one, and the rest are still taken.
@@ -815,7 +989,7 @@ func federation_receive_transaction(c *gin.Context, r *fclient.FederationRequest
 		guard("Matrix event from "+origin, func() {
 			id, err = rooms_identify(raw), fmt.Errorf("the event could not be taken")
 		}, func() {
-			id, err = rooms_receive(c.Request.Context(), r.Origin(), raw)
+			id, err = rooms_receive(ctx, r.Origin(), raw)
 		})
 		if id == "" {
 			continue
@@ -913,7 +1087,12 @@ func federation_queue(destinations []string, origin string, kind string, body st
 		if destination == "" || federation_local(spec.ServerName(destination)) {
 			continue
 		}
-		db.exec("insert into outbox (destination, origin, kind, body, created) values (?, ?, ?, ?, ?)", destination, origin, kind, body, now())
+		// Queued from background goroutines as well as requests: a failed
+		// write is reported, never raised.
+		if err := db.exec_e("insert into outbox (destination, origin, kind, body, created) values (?, ?, ?, ?, ?)", destination, origin, kind, body, now()); err != nil {
+			warn("Matrix message to %s could not be queued: %v", destination, err)
+			continue
+		}
 		federation_worker_start(destination)
 	}
 }

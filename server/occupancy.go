@@ -494,7 +494,7 @@ func xmpp_room_in(a *xmpp_account, s *xmpp_stanza, from jid.JID) {
 		// Privately, from someone in the room, as they are known there.
 		conversation := "xmpp:" + from.String()
 		if sender, known := omemo_sender(a.id, room, from.Resourcepart()); known {
-			omemo_read(a.user, a.id, &m, sender, "")
+			omemo_read(a.user, a.id, &m, sender, "", "")
 		}
 		events := xmpp_events(&m, m.Delay, from, conversation, conversation, from.Resourcepart(), "", false)
 		xmpp_payload_add(events, s)
@@ -534,9 +534,9 @@ func xmpp_room_in(a *xmpp_account, s *xmpp_stanza, from jid.JID) {
 		// A room's encrypted message is read from the person the room shows
 		// its sender to be.
 		if sender, known := omemo_sender(a.id, room, from.Resourcepart()); known {
-			omemo_read(a.user, a.id, &m, sender, room)
+			omemo_read(a.user, a.id, &m, sender, room, archive)
 		} else if own {
-			omemo_read(a.user, a.id, &m, a.address, room)
+			omemo_read(a.user, a.id, &m, a.address, room, archive)
 		}
 		events = xmpp_events(&m, m.Delay, from, conversation, "xmpp:"+from.String(), from.Resourcepart(), archive, own)
 		xmpp_payload_add(events, s)

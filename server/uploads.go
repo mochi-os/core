@@ -18,10 +18,10 @@ package main
 
 import (
 	"crypto/subtle"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -43,7 +43,7 @@ var xmpp_upload_inline = []string{"image/png", "image/jpeg", "image/gif", "image
 // xmpp_upload_request answers a hosted account's client asking for a slot on
 // its own domain: a name to put the file under, the token to put it with,
 // and the address it is fetched from; refused where the file is larger than
-// the server keeps.
+// the server keeps, or than the user may still store.
 func xmpp_upload_request(s *xmpp_stanza) *xmpp_stanza {
 	from, err := jid.Parse(s.get("from"))
 	if err != nil {
@@ -70,8 +70,15 @@ func xmpp_upload_request(s *xmpp_stanza) *xmpp_stanza {
 	if err != nil || size <= 0 || name == "" {
 		return xmpp_failure(s, "bad-request", "modify", "")
 	}
-	if size > media_maximum {
-		return xmpp_failure(s, "not-acceptable", "modify", `<file-too-large xmlns="`+xmpp_ns_upload+`"><max-file-size>`+strconv.Itoa(media_maximum)+`</max-file-size></file-too-large>`)
+	// No larger than the server keeps, nor than what is left of the user's
+	// storage, which a put to the slot is charged to.
+	remaining, err := storage_remaining(nil, a.user)
+	if err != nil {
+		return xmpp_failure(s, "internal-server-error", "wait", "")
+	}
+	largest := min(int64(media_maximum), remaining)
+	if int64(size) > largest {
+		return xmpp_failure(s, "not-acceptable", "modify", `<file-too-large xmlns="`+xmpp_ns_upload+`"><max-file-size>`+strconv.FormatInt(max(largest, 0), 10)+`</max-file-size></file-too-large>`)
 	}
 	kind := strings.TrimSpace(request.Type)
 	if kind == "" {
@@ -110,11 +117,7 @@ func xmpp_upload_store(user *User, account string, domain string, data []byte, k
 		kind = "application/octet-stream"
 	}
 	id := uid()
-	path := media_path(user, id)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := media_keep(user, id, data); err != nil {
 		return nil, err
 	}
 	networks_database().exec("insert into uploads (id, user, account, domain, name, type, size, token, created, stored) values (?, ?, ?, ?, ?, ?, ?, '', ?, 1)", id, user.UID, account, strings.ToLower(domain), name, kind, len(data), now())
@@ -176,7 +179,8 @@ func xmpp_upload_serve(c *gin.Context) {
 }
 
 // xmpp_upload_put keeps a file put to its slot: with the slot's token, within
-// its lifetime, once, and of the size the slot was asked for.
+// its lifetime, once, of the size the slot was asked for, and where it still
+// fits the user's storage.
 func xmpp_upload_put(c *gin.Context, user *User, row map[string]any) {
 	token := row_string(row, "token")
 	given := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
@@ -208,12 +212,10 @@ func xmpp_upload_put(c *gin.Context, user *User, row map[string]any) {
 		c.AbortWithStatus(http.StatusConflict)
 		return
 	}
-	path := media_path(user, id)
-	err = os.MkdirAll(filepath.Dir(path), 0o700)
-	if err == nil {
-		err = os.WriteFile(path, data, 0o600)
-	}
-	if err != nil {
+	if err := media_keep(user, id, data); errors.Is(err, storage_exceeded) {
+		c.AbortWithStatus(http.StatusRequestEntityTooLarge)
+		return
+	} else if err != nil {
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}

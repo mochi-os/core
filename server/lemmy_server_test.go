@@ -646,3 +646,36 @@ func TestLemmyPictrs(t *testing.T) {
 		t.Error("THE POINT: the deleted image's file stayed")
 	}
 }
+
+// TestLemmyPasswordLimited: a password a Lemmy app tries counts against the
+// sign-in limit per address, as every way of signing in does, and a right
+// one lets the address go.
+func TestLemmyPasswordLimited(t *testing.T) {
+	_, _, _, password := create_lemmy_test_env(t)
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	login := func(given string) (int, map[string]any) {
+		t.Helper()
+		w, answer := lemmy_client_request(t, "", "POST", "/api/v3/user/login", map[string]any{"username_or_email": "alice", "password": given})
+		return w.Code, answer
+	}
+	for range 2 {
+		if status, answer := login("mochi-wrong"); status != http.StatusBadRequest {
+			t.Fatalf("CONTROL: a wrong password = %d %v", status, answer)
+		}
+	}
+	if status, answer := login(password); status != http.StatusTooManyRequests || answer["error"] != "rate_limit_error" {
+		t.Errorf("THE POINT: a password past the limit = %d %v", status, answer)
+	}
+	rate_limit_login.reset("192.0.2.1")
+	login("mochi-wrong")
+	if status, answer := login(password); status != http.StatusOK {
+		t.Fatalf("CONTROL: the right password = %d %v", status, answer)
+	}
+	for range 2 {
+		if status, answer := login("mochi-wrong"); status != http.StatusBadRequest {
+			t.Errorf("THE POINT: a right password did not let the address go: %d %v", status, answer)
+		}
+	}
+}

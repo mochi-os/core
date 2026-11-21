@@ -932,16 +932,20 @@ func api_account_unfollow(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	return sl.None, nil
 }
 
-// mochi.account.media(account, url) -> dict: Fetch a file from another server
+// mochi.account.media(account, url, event="") -> dict: Fetch a file from another server
 // as a hosted account, signed so a server that requires signed fetches answers;
 // a hosted Matrix account fetches the address a message's file names, kept in
 // core's evictable cache.
+// On Matrix and XMPP, event is the id of the message that named the file: a
+// file it carried encrypted is decrypted with that message's key, and one no
+// encrypted message named comes as it is stored. Without event the key the
+// latest message naming the address carried is used, for one release.
 // Returns the status, the content type and the data, up to ten megabytes, or
 // None when the request could not be made: the host is blocked or off, its
 // budget for the minute is spent, or it did not answer. Nothing is stored.
 func api_account_media(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	var account, address string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "url", &address); err != nil {
+	var account, address, message string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "url", &address, "event?", &message); err != nil {
 		return nil, err
 	}
 	user, row, actor, err := account_acting_on(t, fn, account, "fediverse", "bluesky", "matrix", "xmpp")
@@ -953,11 +957,11 @@ func api_account_media(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 	if h := matrix_hosted_of(user, row); h != nil {
 		status, kind, data, err := content_fetch(thread_context(t), h, address)
-		if err == nil && encryption_file(user, account, address) != nil {
+		if file := encryption_media(user, account, address, message); err == nil && file != nil {
 			// A file sent encrypted is decrypted with the key its message
 			// carried (encryption.go); its type is the one the message
 			// gives.
-			data, err = encryption_opened(user, account, address, data)
+			data, err = encryption_unsealed(file, data)
 			kind = ""
 		}
 		if err != nil {
@@ -972,11 +976,20 @@ func api_account_media(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 	if l := linked_from(user, row); l != nil {
 		status, kind, data, err := linked_media(thread_context(t), l, address)
-		if err == nil && (encryption_file(user, account, address) != nil || encryption_shared(user, account, address) != "") {
-			data, err = encryption_opened(user, account, address, data)
+		if err == nil {
+			opened := true
+			if encryption_shared(user, account, address, message) != "" {
+				data, err = encryption_opened(user, account, address, message, data)
+			} else if file := encryption_media(user, account, address, message); l.kind == "matrix" && file != nil {
+				data, err = encryption_unsealed(file, data)
+			} else {
+				opened = false
+			}
 			// Its type is the one its name gives; a Matrix address has none,
 			// leaving the message's own.
-			kind = mime.TypeByExtension(path.Ext(xmpp_file_name(address)))
+			if opened {
+				kind = mime.TypeByExtension(path.Ext(xmpp_file_name(address)))
+			}
 		}
 		if err != nil {
 			debug("Media %s not fetched: %v", address, err)
@@ -1024,8 +1037,8 @@ func api_account_media(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	kind := response.Header.Get("Content-Type")
 	// A file shared encrypted is decrypted with the key its message carried
 	// (omemo.go), its type the one its name gives.
-	if network == "xmpp" && encryption_shared(user, account, address) != "" {
-		if data, err = encryption_opened(user, account, address, data); err != nil {
+	if network == "xmpp" && encryption_shared(user, account, address, message) != "" {
+		if data, err = encryption_opened(user, account, address, message, data); err != nil {
 			debug("Media %s not decrypted: %v", address, err)
 			return sl.None, nil
 		}

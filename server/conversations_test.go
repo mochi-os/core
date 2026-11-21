@@ -300,12 +300,39 @@ type matrix_room_fake struct {
 	bodies   map[string]map[string]any
 	media    []string
 	count    int
+	// encryption is what the server answers for a room's encryption state,
+	// by room, where a test sets it.
+	encryption map[string]matrix_answer
+}
+
+// A matrix_answer is an answer a fake server gives: its status and body.
+type matrix_answer struct {
+	status int
+	body   string
 }
 
 func create_matrix_room_fake(t *testing.T) *matrix_room_fake {
 	t.Helper()
-	f := &matrix_room_fake{bodies: map[string]map[string]any{}}
+	f := &matrix_room_fake{bodies: map[string]map[string]any{}, encryption: map[string]matrix_answer{}}
 	mux := http.NewServeMux()
+	// A room's encryption: the encrypted room's algorithm, and for any other
+	// that it has no such state; or what the test set.
+	mux.HandleFunc("GET /_matrix/client/v3/rooms/{room}/state/m.room.encryption/", func(w http.ResponseWriter, r *http.Request) {
+		room := r.PathValue("room")
+		f.lock.Lock()
+		f.requests = append(f.requests, "GET "+r.URL.Path)
+		set, found := f.encryption[room]
+		f.lock.Unlock()
+		switch {
+		case found:
+			w.WriteHeader(set.status)
+			w.Write([]byte(set.body))
+		case strings.HasPrefix(room, "!secret:"):
+			answer(w, 200, map[string]any{"algorithm": "m.megolm.v1.aes-sha2"})
+		default:
+			answer(w, 404, map[string]any{"errcode": "M_NOT_FOUND", "error": "Event not found"})
+		}
+	})
 	record := func(r *http.Request) map[string]any {
 		body := json_body(r)
 		f.lock.Lock()
@@ -831,6 +858,13 @@ func TestMatrixConversations(t *testing.T) {
 		body, _ := fake.sent("PUT", "/_matrix/client/v3/presence/@alice:"+host+"/status")
 		return body["presence"] == "offline"
 	})
+	// A choice the database refuses to keep is answered as a failure, not as
+	// done.
+	allow := encryption_refusing(t, db_user(alice, "user"), "accounts")
+	if _, err := api_account_presence(thread, fn, sl.Tuple{sl.String("m1"), sl.True}, nil); err == nil {
+		t.Error("THE POINT: a presence choice that was not kept answered as done")
+	}
+	allow()
 	presence_disconnect(alice.UID, "w1")
 
 	people := sl.NewList([]sl.Value{sl.String("@carol:" + host)})

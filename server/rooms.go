@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -57,6 +58,24 @@ import (
 // variable so tests can make rooms of every version.
 var rooms_version_default = gomatrixserverlib.RoomVersionV10
 
+// rooms_supported are the room versions the engine implements, the only ones
+// it offers clients and other servers and takes from them. The library's
+// experimental versions are not among them: pseudo-identities (MSC4014) name
+// senders by key, not user, and state DAGs (MSC4242) give events no auth
+// events, and the engine reads both as every other version has them.
+func rooms_supported() []gomatrixserverlib.RoomVersion {
+	return []gomatrixserverlib.RoomVersion{
+		gomatrixserverlib.RoomVersionV1, gomatrixserverlib.RoomVersionV2, gomatrixserverlib.RoomVersionV3, gomatrixserverlib.RoomVersionV4,
+		gomatrixserverlib.RoomVersionV5, gomatrixserverlib.RoomVersionV6, gomatrixserverlib.RoomVersionV7, gomatrixserverlib.RoomVersionV8,
+		gomatrixserverlib.RoomVersionV9, gomatrixserverlib.RoomVersionV10, gomatrixserverlib.RoomVersionV11, gomatrixserverlib.RoomVersionV12,
+	}
+}
+
+// rooms_supports says whether the engine implements a room version.
+func rooms_supports(version gomatrixserverlib.RoomVersion) bool {
+	return slices.Contains(rooms_supported(), version)
+}
+
 // rooms_history is how many events of a room's past are fetched on joining it.
 const rooms_history = 50
 
@@ -64,9 +83,17 @@ const rooms_history = 50
 func rooms_tables(db *DB) {
 	db.exec("create table if not exists rooms (id text not null primary key, version text not null, state integer not null default 0, created integer not null)")
 	// replaces is the state event a state event replaced, the one its key held
-	// in the state before it: '' where none, null where not yet known.
-	db.exec("create table if not exists events (id text not null primary key, room text not null, type text not null, key text, membership text not null default '', sender text not null, depth integer not null, body text not null, rejected integer not null default 0, outlier integer not null default 0, redacted integer not null default 0, before integer not null default 0, received integer not null, replaces text)")
+	// in the state before it: '' where none, null where not yet known. ts is
+	// the event's origin_server_ts, which the event nearest a time is found by.
+	db.exec("create table if not exists events (id text not null primary key, room text not null, type text not null, key text, membership text not null default '', sender text not null, depth integer not null, body text not null, rejected integer not null default 0, outlier integer not null default 0, redacted integer not null default 0, before integer not null default 0, received integer not null, replaces text, ts integer not null default 0)")
 	db.exec("create index if not exists events_room on events(room, depth)")
+	db.exec("create index if not exists events_time on events(room, ts)")
+	// What an event relates to, by the event it names: the rel_type of its
+	// m.relates_to (a reply in a thread, an edit, a reaction), or "" for the
+	// event a redaction redacts. type is the relating event's.
+	db.exec("create table if not exists relations (event text not null, room text not null, target text not null, relation text not null, type text not null, primary key (event, relation))")
+	db.exec("create index if not exists relations_target on relations(target, relation, type)")
+	db.exec("create index if not exists relations_room on relations(room, relation)")
 	// A snapshot is a full state where base is 0, else the keys that changed
 	// from its base, depth steps from a full one.
 	db.exec("create table if not exists snapshots (id integer primary key autoincrement, room text not null, state text not null, base integer not null default 0, depth integer not null default 0)")
@@ -833,7 +860,7 @@ func rooms_local(room string) spec.ServerName {
 
 // rooms_edge is where a room's next event goes: the events it follows, and
 // its depth.
-func rooms_edge(room string) ([]string, int64) {
+func rooms_edge(version gomatrixserverlib.IRoomVersion, room string) ([]string, int64) {
 	rows, _ := networks_database().rows("select x.event, e.depth from extremities x join events e on e.id=x.event where x.room=? order by e.depth desc limit 20", room)
 	var prevs []string
 	depth := int64(0)
@@ -842,15 +869,35 @@ func rooms_edge(room string) ([]string, int64) {
 		depth = max(depth, row_int(row, "depth"))
 	}
 	sort.Strings(prevs)
-	return prevs, depth + 1
+	return prevs, rooms_deeper(version, depth)
+}
+
+// rooms_deeper is the depth of an event following one at a depth, held to
+// what the room version's events can carry: an event naming the deepest a
+// room's JSON allows would otherwise leave nothing able to follow it, and
+// one naming the deepest integer would wrap round to negative. Depth is
+// advisory, read by no auth rule, so a following event may share it.
+func rooms_deeper(version gomatrixserverlib.IRoomVersion, depth int64) int64 {
+	maximum := int64(math.MaxInt64)
+	// From version 6 an event's JSON is canonical, its integers within
+	// 2^53-1, which the version's own check says.
+	if version.CheckCanonicalJSON([]byte(`{"depth":9007199254740992}`)) != nil {
+		maximum = 1<<53 - 1
+	}
+	if depth >= maximum {
+		return maximum
+	}
+	return depth + 1
 }
 
 // === Storing ===
 
 // rooms_keep stores an event: an outlier, kept to check others by and
 // outside the room's timeline, or one of the timeline with the state before
-// it. An outlier taken into the timeline later is updated.
-func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlier bool) {
+// it. An outlier taken into the timeline later is updated. It says whether
+// the event is held redacted: a redaction the room took before applied as it
+// is first kept, or one applied while it was an outlier.
+func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlier bool) bool {
 	var key any
 	membership := ""
 	if event.StateKey() != nil {
@@ -860,13 +907,32 @@ func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlie
 		}
 	}
 	db := networks_database()
-	db.exec("insert into events (id, room, type, key, membership, sender, depth, body, rejected, outlier, redacted, before, received, replaces) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(id) do update set outlier=excluded.outlier, before=excluded.before, rejected=excluded.rejected, replaces=excluded.replaces where events.outlier=1 and excluded.outlier=0",
-		event.EventID(), event.RoomID().String(), event.Type(), key, membership, string(event.SenderID()), event.Depth(), string(event.JSON()), rejected, outlier, event.Redacted(), before, now(), rooms_replaces(event, before))
+	held, _ := db.row("select redacted, body from events where id=?", event.EventID())
+	db.exec("insert into events (id, room, type, key, membership, sender, depth, body, rejected, outlier, redacted, before, received, replaces, ts) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(id) do update set outlier=excluded.outlier, before=excluded.before, rejected=excluded.rejected, replaces=excluded.replaces where events.outlier=1 and excluded.outlier=0",
+		event.EventID(), event.RoomID().String(), event.Type(), key, membership, string(event.SenderID()), event.Depth(), string(event.JSON()), rejected, outlier, event.Redacted(), before, now(), rooms_replaces(event, before), int64(event.OriginServerTS()))
+	redacted := row_int(held, "redacted") != 0
+	// What it relates to is read from its body as held, which a redaction may
+	// have stripped since it was first kept.
+	body := event.JSON()
+	if held != nil {
+		body = []byte(row_string(held, "body"))
+	}
+	rooms_relate(db, event.EventID(), event.RoomID().String(), event.Type(), event.StateKey() != nil, body)
+	if held == nil {
+		redacted = rooms_redact_late(event)
+	}
 	// An event taken into the timeline takes its place in the order the
 	// clients' syncs count in, once.
 	if !outlier && !rejected {
 		db.exec("insert or ignore into stream (room, event) values (?, ?)", event.RoomID().String(), event.EventID())
+		// A member's membership the room's timeline holds is the room's to
+		// say from then on: an invitation kept from before this server was
+		// in the room no longer speaks for them.
+		if membership != "" {
+			db.exec("delete from invites where room=? and user=?", event.RoomID().String(), *event.StateKey())
+		}
 	}
+	return redacted
 }
 
 // rooms_wake wakes the syncs an event taken into the timeline concerns: the
@@ -887,6 +953,20 @@ func rooms_wake(event gomatrixserverlib.PDU) {
 func rooms_known(id string) bool {
 	found, _ := networks_database().exists("select 1 from events where id=? and outlier=0", id)
 	return found
+}
+
+// rooms_standing is where an event stands in the store: whether the room took
+// it into its timeline, as against unknown or kept only as an outlier, and
+// whether it was rejected there.
+func rooms_standing(id string) (bool, bool) {
+	row, _ := networks_database().row("select rejected from events where id=? and outlier=0", id)
+	return row != nil, row_int(row, "rejected") != 0
+}
+
+// rooms_current_member says whether an event is a user's membership in a
+// room's current state: taken, and neither rejected nor moved past.
+func rooms_current_member(room string, user string, id string) bool {
+	return id != "" && rooms_current_view(room)[rooms_key(spec.MRoomMember, user)] == id
 }
 
 // rooms_point says whether the state after an event is known, so an event
@@ -928,25 +1008,139 @@ func rooms_advance(event gomatrixserverlib.PDU) {
 }
 
 // rooms_redact applies a redaction the room accepted to the event it names,
-// where that event is in the same room.
-func rooms_redact(version gomatrixserverlib.IRoomVersion, redaction gomatrixserverlib.PDU) {
-	target := redaction.Redacts()
-	if target == "" {
-		var content struct {
-			Redacts string `json:"redacts"`
-		}
-		json.Unmarshal(redaction.Content(), &content)
-		target = content.Redacts
-	}
+// where that event is in the same room and the redaction's sender may redact
+// it in the state the redaction was authorised against: from version 3 the
+// auth rules take every redaction into the room and leave each server to
+// apply it only so, which the library does not.
+// It says whether it applied it. One naming an event not held is applied
+// once the event comes (rooms_redact_late).
+func rooms_redact(version gomatrixserverlib.IRoomVersion, redaction gomatrixserverlib.PDU, before rooms_state) bool {
+	target := clients_redacts(redaction)
 	event := rooms_event(target)
 	if event == nil || event.RoomID().String() != redaction.RoomID().String() || event.Redacted() {
-		return
+		return false
+	}
+	if !rooms_redactable(version, before, string(redaction.SenderID()), event, true) {
+		debug("Matrix room %s: redaction %s of %s not applied: its sender may not redact it", event.RoomID().String(), redaction.EventID(), target)
+		return false
 	}
 	redacted, err := version.RedactEventJSON(event.JSON())
 	if err != nil {
-		return
+		return false
 	}
-	networks_database().exec("update events set body=?, redacted=1 where id=?", string(redacted), target)
+	db := networks_database()
+	db.exec("update events set body=?, redacted=1 where id=?", string(redacted), target)
+	// What it related to went with its content.
+	rooms_relate(db, target, event.RoomID().String(), event.Type(), event.StateKey() != nil, redacted)
+	return true
+}
+
+// rooms_relate keeps what an event relates to, read from its JSON as stored,
+// in place of what it was kept as relating to before: the event its content's
+// m.relates_to names, under that relation's rel_type, and for a redaction the
+// event it redacts, under "", named beside its content before room version 11
+// and in it from then, as clients_redacts reads it.
+func rooms_relate(db *DB, id string, room string, kind string, state bool, body []byte) {
+	// Each field by its exact name, as the specification names it; one of
+	// another type is none.
+	field := func(raw json.RawMessage, name string) json.RawMessage {
+		var object map[string]json.RawMessage
+		json.Unmarshal(raw, &object)
+		return object[name]
+	}
+	text := func(raw json.RawMessage) string {
+		var value string
+		json.Unmarshal(raw, &value)
+		return value
+	}
+	content := field(body, "content")
+	relates := field(content, "m.relates_to")
+	db.exec("delete from relations where event=?", id)
+	if relation, target := text(field(relates, "rel_type")), text(field(relates, "event_id")); relation != "" && target != "" {
+		db.exec("insert or ignore into relations (event, room, target, relation, type) values (?, ?, ?, ?, ?)", id, room, target, relation, kind)
+	}
+	if kind == spec.MRoomRedaction && !state {
+		target := text(field(body, "redacts"))
+		if target == "" {
+			target = text(field(content, "redacts"))
+		}
+		if target != "" {
+			db.exec("insert or ignore into relations (event, room, target, relation, type) values (?, ?, ?, '', ?)", id, room, target, kind)
+		}
+	}
+}
+
+// rooms_redactions are the redactions of a room's timeline here that name an
+// event, in the order they were taken.
+func rooms_redactions(room string, target string) []gomatrixserverlib.PDU {
+	rows, _ := networks_database().rows("select r.event from relations r join events e on e.id=r.event where r.target=? and r.relation='' and r.type='m.room.redaction' and +r.room=? and e.outlier=0 and e.rejected=0 order by e.rowid", target, room)
+	var ids []string
+	for _, row := range rows {
+		ids = append(ids, row_string(row, "event"))
+	}
+	loaded := rooms_events(ids)
+	var out []gomatrixserverlib.PDU
+	for _, id := range ids {
+		if redaction := loaded[id]; redaction != nil {
+			out = append(out, redaction)
+		}
+	}
+	return out
+}
+
+// rooms_redact_late applies to an event just stored a redaction its room
+// took before the event was held here - one sent first, the event coming
+// later by backfill, by a gap filled or late in a transaction - which would
+// otherwise never be applied: the first of those naming it whose sender may
+// redact it, read against the state before the redaction as rooms_redact
+// reads it when the event is held. It says whether one was.
+func rooms_redact_late(event gomatrixserverlib.PDU) bool {
+	room := event.RoomID().String()
+	version := rooms_version(room)
+	if version == nil {
+		return false
+	}
+	for _, redaction := range rooms_redactions(room, event.EventID()) {
+		row, _ := networks_database().row("select before from events where id=?", redaction.EventID())
+		if rooms_redact(version, redaction, rooms_snapshot_view(row_int(row, "before"))) {
+			return true
+		}
+	}
+	return false
+}
+
+// rooms_redactable says whether a member may redact an event of a room, in a
+// state of it: their own event, or any with the room's redact power, which
+// from version 12 a creator holds whatever the levels say. Where kin is set,
+// also an event of someone on the member's own server, which the
+// specification lets a server's redaction be applied for, as it cannot tell
+// its users apart; a member here is held to their own events.
+func rooms_redactable(version gomatrixserverlib.IRoomVersion, state rooms_state, sender string, target gomatrixserverlib.PDU, kin bool) bool {
+	if target != nil {
+		if string(target.SenderID()) == sender {
+			return true
+		}
+		if kin {
+			mine, err := spec.NewUserID(sender, true)
+			theirs, failure := spec.NewUserID(string(target.SenderID()), true)
+			if err == nil && failure == nil && mine.Domain() == theirs.Domain() {
+				return true
+			}
+		}
+	}
+	_, provider, err := rooms_provider(state, []gomatrixserverlib.StateKeyTuple{{EventType: spec.MRoomCreate, StateKey: ""}, {EventType: spec.MRoomPowerLevels, StateKey: ""}})
+	if err != nil {
+		return false
+	}
+	creator := ""
+	if create, _ := provider.Create(); create != nil {
+		if version.PrivilegedCreators() && slices.Contains(gomatrixserverlib.CreatorsFromCreateEvent(create), sender) {
+			return true
+		}
+		creator = string(create.SenderID())
+	}
+	levels, err := gomatrixserverlib.NewPowerLevelContentFromAuthEvents(provider, creator)
+	return err == nil && levels.UserLevel(spec.SenderID(sender)) >= levels.Redact
 }
 
 // === Receiving ===
@@ -955,12 +1149,41 @@ func rooms_redact(version gomatrixserverlib.IRoomVersion, redaction gomatrixserv
 // once the room is no longer held, since an app may answer by acting in the
 // room. Apps are told before the function that acted returns: an app's
 // action does not hold its database while it waits, and so a conversation a
-// join makes is the app's before the join answers.
+// join makes is the app's before the join answers. The events taken are
+// weighed against their members' push rules then too, which no one else in
+// the room need wait for, and the syncs they concern woken after that.
 type rooms_outbox struct {
 	order   []string
 	users   map[string]*User
 	events  map[string][]map[string]any
 	bridges []rooms_bridged
+	weighed []rooms_weighing
+	woken   []gomatrixserverlib.PDU
+}
+
+// A rooms_weighing is an event a room took, to be weighed for its members
+// here (notifications_tell): the state after it, its members, and what is
+// known of which domains are this server's.
+type rooms_weighing struct {
+	event   gomatrixserverlib.PDU
+	state   rooms_state
+	members map[string]string
+	domains rooms_domains
+}
+
+// weigh queues an event to be weighed for its members here.
+func (o *rooms_outbox) weigh(event gomatrixserverlib.PDU, state rooms_state, members map[string]string, domains rooms_domains) {
+	o.weighed = append(o.weighed, rooms_weighing{event, state, members, domains})
+}
+
+// wake wakes the syncs an event taken into the timeline concerns once its
+// notifications are kept, or at once where nothing is collected.
+func (o *rooms_outbox) wake(event gomatrixserverlib.PDU) {
+	if o == nil {
+		rooms_wake(event)
+		return
+	}
+	o.woken = append(o.woken, event)
 }
 
 // A rooms_bridged is what a bridged room's outside people did, for the user
@@ -1008,6 +1231,14 @@ func (o *rooms_outbox) add(user *User, account string, events ...map[string]any)
 }
 
 func (o *rooms_outbox) flush() {
+	weighed, woken := o.weighed, o.woken
+	o.weighed, o.woken = nil, nil
+	for _, w := range weighed {
+		notifications_tell(w.event, w.state, w.members, w.domains)
+	}
+	for _, event := range woken {
+		rooms_wake(event)
+	}
 	for _, account := range o.order {
 		rooms_inbound(o.users[account], account, o.events[account])
 	}
@@ -1072,13 +1303,19 @@ func rooms_receive(ctx context.Context, origin spec.ServerName, raw json.RawMess
 	if err := gomatrixserverlib.VerifyEventSignatures(ctx, event, federation_keyring(), federation_sender); err != nil {
 		return event.EventID(), fmt.Errorf("signature: %w", err)
 	}
-	local := rooms_local(head.Room)
+	// A room no one here is joined to is held for an invitation of one of
+	// this server's users still pending: their member event alone is taken,
+	// so the invitation's withdrawal or a ban reaches them, and nothing more
+	// of the room than that event needs.
+	local, fill := rooms_local(head.Room), true
 	if local == "" {
-		return event.EventID(), fmt.Errorf("no one here is in the room")
+		if local = rooms_invited(head.Room, event); local == "" {
+			return event.EventID(), fmt.Errorf("no one here is in the room")
+		}
+		fill = false
 	}
 	var out rooms_outbox
-	rooms_hold(head.Room, func() {
-		err = rooms_accept(ctx, local, origin, version, event, &out, true)
+	err = rooms_take(ctx, local, origin, version, event, &out, fill, func(err error) error {
 		// One of this server's accounts put out of the room may have been
 		// its last here.
 		if membership, _ := event.Membership(); err == nil && event.Type() == spec.MRoomMember && (membership == spec.Leave || membership == spec.Ban) && event.StateKey() != nil {
@@ -1089,9 +1326,47 @@ func rooms_receive(ctx context.Context, origin spec.ServerName, raw json.RawMess
 				}
 			}
 		}
+		return err
 	})
 	out.flush()
 	return event.EventID(), err
+}
+
+// rooms_invited is the domain of a user of this server's that a member event
+// of a room is for, where their invitation to the room is pending in its
+// state here, else "".
+func rooms_invited(room string, event gomatrixserverlib.PDU) spec.ServerName {
+	if event.Type() != spec.MRoomMember || event.StateKey() == nil {
+		return ""
+	}
+	user, err := spec.NewUserID(*event.StateKey(), true)
+	if err != nil || !federation_local(user.Domain()) || rooms_membership(room, *event.StateKey()) != spec.Invite {
+		return ""
+	}
+	return user.Domain()
+}
+
+// rooms_take takes an event another server sent into its room: what the room
+// lacks to take it fetched from that server first, with the room not held,
+// and then, with it held, the events fetched taken in order and the event
+// after them, and then what the caller does with the outcome. A server
+// answering slowly holds up only its own event, never the room's others.
+func rooms_take(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, out *rooms_outbox, fill bool, then func(error) error) error {
+	earlier, err := rooms_gather(ctx, local, origin, version, event, fill)
+	rooms_hold(event.RoomID().String(), func() {
+		for _, e := range earlier {
+			if failure := rooms_accept(version, e, out); failure != nil {
+				debug("Matrix room %s: missing event %s: %v", e.RoomID().String(), e.EventID(), failure)
+			}
+		}
+		if err == nil {
+			err = rooms_accept(version, event, out)
+		}
+		if then != nil {
+			err = then(err)
+		}
+	})
+	return err
 }
 
 // rooms_withdrawn takes a leave or ban another server sent for one of this
@@ -1158,21 +1433,24 @@ func rooms_auth_ids(version gomatrixserverlib.IRoomVersion, event gomatrixserver
 // rooms_auth makes sure an event's auth events are stored, fetching its auth
 // chain from the server it came from where they are not, and answers them.
 func rooms_auth(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU) ([]gomatrixserverlib.PDU, error) {
+	if auth, err := rooms_auth_held(version, event); err == nil || origin == "" || federation_local(origin) {
+		return auth, err
+	}
+	chain, err := federation_client().GetEventAuth(ctx, local, origin, version.Version(), event.RoomID().String(), event.EventID())
+	if err != nil {
+		return nil, fmt.Errorf("auth events: %w", err)
+	}
+	rooms_outliers(ctx, version, chain.AuthEvents.UntrustedEvents(version.Version()))
+	return rooms_auth_held(version, event)
+}
+
+// rooms_auth_held is an event's auth events as the store has them, or why
+// they cannot be had.
+func rooms_auth_held(version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU) ([]gomatrixserverlib.PDU, error) {
 	ids := rooms_auth_ids(version, event)
 	have := rooms_events(ids)
 	if len(have) < len(ids) {
-		if origin == "" || federation_local(origin) {
-			return nil, fmt.Errorf("auth events missing")
-		}
-		chain, err := federation_client().GetEventAuth(ctx, local, origin, version.Version(), event.RoomID().String(), event.EventID())
-		if err != nil {
-			return nil, fmt.Errorf("auth events: %w", err)
-		}
-		rooms_outliers(ctx, version, chain.AuthEvents.UntrustedEvents(version.Version()))
-		have = rooms_events(ids)
-		if len(have) < len(ids) {
-			return nil, fmt.Errorf("auth events missing")
-		}
+		return nil, fmt.Errorf("auth events missing")
 	}
 	out := make([]gomatrixserverlib.PDU, 0, len(ids))
 	for _, id := range ids {
@@ -1234,56 +1512,104 @@ type rooms_rejection struct {
 	error
 }
 
-// rooms_accept takes a checked event into a room's timeline: the state before
-// it from its prev events, those missing fetched; its auth checked against
-// that state; and then, softly, against the room's current state, so an event
-// the room has moved past is kept but not built on or shown. The room is
-// held by the caller.
-func rooms_accept(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, out *rooms_outbox, fill bool) error {
-	room := event.RoomID().String()
-	if rooms_known(event.EventID()) {
-		return nil
+// rooms_gather fetches from the server an event came from what its room needs
+// to take it, as Synapse takes one, with the room not held: the events it
+// follows, those missing asked for where fill is set, and where they cannot
+// all be had, the state at each one still missing, which brings in auth
+// events it names that were not held; and its auth chain where its auth
+// events are not held. Each event fetched to be taken before it is gathered
+// for in turn. What is fetched is stored outside the timeline, which needs
+// no hold. It answers the events to take before it, oldest first, and why it
+// cannot be taken, where it cannot.
+func rooms_gather(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, fill bool) ([]gomatrixserverlib.PDU, error) {
+	if taken, _ := rooms_standing(event.EventID()); taken {
+		return nil, nil
 	}
-	// The events it follows first, as Synapse takes them: those missing
-	// asked for, and where they cannot all be had, the state at each one
-	// still missing, which brings in auth events it names that were not held.
-	missing := func() []string {
+	room := event.RoomID().String()
+	remote := origin != "" && !federation_local(origin)
+	// The events fetched to be taken before it are points to follow from as
+	// much as those the room holds.
+	coming := map[string]bool{}
+	missing := func(e gomatrixserverlib.PDU) []string {
 		var list []string
-		for _, prev := range event.PrevEventIDs() {
-			if !rooms_point(prev) {
+		for _, prev := range e.PrevEventIDs() {
+			if !coming[prev] && !rooms_point(prev) {
 				list = append(list, prev)
 			}
 		}
 		return list
 	}
-	if len(missing()) > 0 && fill && origin != "" && !federation_local(origin) {
-		rooms_fill(ctx, local, origin, version, event, out)
+	var earlier []gomatrixserverlib.PDU
+	if len(missing(event)) > 0 && fill && remote {
+	fetched:
+		for _, e := range rooms_fill(ctx, local, origin, version, event) {
+			if taken, _ := rooms_standing(e.EventID()); taken {
+				continue
+			}
+			for _, prev := range missing(e) {
+				if err := rooms_gap(ctx, local, origin, version, room, prev); err != nil {
+					debug("Matrix room %s: missing event %s: prev event %s: %v", room, e.EventID(), prev, err)
+					continue fetched
+				}
+			}
+			if _, err := rooms_auth(ctx, local, origin, version, e); err != nil {
+				debug("Matrix room %s: missing event %s: %v", room, e.EventID(), err)
+				continue
+			}
+			earlier = append(earlier, e)
+			coming[e.EventID()] = true
+		}
 		// One sent whose prev events its server will not give is refused,
 		// as Synapse refuses it: the state it would follow from would be
 		// its sender's to choose, and it could become the room's edge.
-		if len(missing()) > 0 {
-			return fmt.Errorf("Your server isn't divulging details about prev_events referenced in this event")
+		if len(missing(event)) > 0 {
+			return earlier, fmt.Errorf("Your server isn't divulging details about prev_events referenced in this event")
 		}
 	}
-	for _, prev := range missing() {
-		if origin == "" || federation_local(origin) {
-			return fmt.Errorf("prev event %s missing", prev)
+	for _, prev := range missing(event) {
+		if !remote {
+			return earlier, fmt.Errorf("prev event %s missing", prev)
 		}
 		if err := rooms_gap(ctx, local, origin, version, room, prev); err != nil {
-			return fmt.Errorf("prev event %s: %w", prev, err)
+			return earlier, fmt.Errorf("prev event %s: %w", prev, err)
 		}
 	}
+	if _, err := rooms_auth(ctx, local, origin, version, event); err != nil {
+		return earlier, err
+	}
+	return earlier, nil
+}
 
-	auth, err := rooms_auth(ctx, local, origin, version, event)
+// rooms_accept takes a checked event into a room's timeline, from what the
+// store holds (rooms_gather fetched what it lacked): the state before it
+// from its prev events; its auth checked against that state; and then,
+// softly, against the room's current state, so an event the room has moved
+// past is kept but not built on or shown. One the room took is answered as it
+// was taken, a rejected one rejected again: a server whose event was refused
+// gains nothing by sending it again. The room is held by the caller.
+func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, out *rooms_outbox) error {
+	room := event.RoomID().String()
+	if taken, rejected := rooms_standing(event.EventID()); taken {
+		if rejected {
+			return rooms_rejection{fmt.Errorf("rejected when it was first sent")}
+		}
+		return nil
+	}
+	for _, prev := range event.PrevEventIDs() {
+		if !rooms_point(prev) {
+			return fmt.Errorf("prev event %s missing", prev)
+		}
+	}
+	auth, err := rooms_auth_held(version, event)
 	if err != nil {
 		return err
 	}
 	if err := rooms_authorised(event, auth); err != nil {
-		// Kept with the state before it where the events it follows are all
-		// held: a rejected event leaves the state as it found it, and the
-		// events after it follow from it.
+		// Kept with the state before it where it follows events, which are
+		// all held: a rejected event leaves the state as it found it, and
+		// the events after it follow from it.
 		snapshot := int64(0)
-		if len(event.PrevEventIDs()) > 0 && !slices.ContainsFunc(event.PrevEventIDs(), func(previous string) bool { return !rooms_point(previous) }) {
+		if len(event.PrevEventIDs()) > 0 {
 			if _, id, e := rooms_before(version, event); e == nil {
 				snapshot = id
 			}
@@ -1314,17 +1640,26 @@ func rooms_accept(ctx context.Context, local spec.ServerName, origin spec.Server
 		debug("Matrix room %s: event %s soft-failed: %s is blocked on this server", room, event.EventID(), event.SenderID())
 		return nil
 	}
-	rooms_keep(event, snapshot, false, false)
-	defer rooms_wake(event)
+	// One held redacted, by a redaction the room took before it held the
+	// event or applied while it was an outlier, is taken as redacted, and a
+	// message so is told to no one.
+	if rooms_keep(event, snapshot, false, false) {
+		if stored := rooms_event(event.EventID()); stored != nil {
+			event = stored
+		}
+	}
+	defer out.wake(event)
 	rooms_advance(event)
 	if err := rooms_settle(version, room); err != nil {
 		return err
 	}
 	keyring_membership(event)
 	if event.Type() == spec.MRoomRedaction {
-		rooms_redact(version, event)
+		rooms_redact(version, event, before)
 	}
-	rooms_tell(event, out)
+	if !event.Redacted() || event.StateKey() != nil {
+		rooms_tell(event, out)
+	}
 	return nil
 }
 
@@ -1351,14 +1686,14 @@ func rooms_before(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 }
 
 // rooms_fill asks the server an event came from for the events between the
-// room's edge and it, and takes each in, oldest first.
-func rooms_fill(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, out *rooms_outbox) {
+// room's edge and it, and answers those with good signatures, oldest first.
+func rooms_fill(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU) []gomatrixserverlib.PDU {
 	room := event.RoomID().String()
-	edge, _ := rooms_edge(room)
+	edge, _ := rooms_edge(version, room)
 	answer, err := federation_client().LookupMissingEvents(ctx, local, origin, room, fclient.MissingEvents{Limit: 20, EarliestEvents: edge, LatestEvents: []string{event.EventID()}}, version.Version())
 	if err != nil {
 		debug("Matrix room %s: missing events from %s: %v", room, origin, err)
-		return
+		return nil
 	}
 	events := answer.Events.UntrustedEvents(version.Version())
 	failures := gomatrixserverlib.VerifyAllEventSignatures(ctx, events, federation_keyring(), federation_sender)
@@ -1368,11 +1703,7 @@ func rooms_fill(ctx context.Context, local spec.ServerName, origin spec.ServerNa
 			good = append(good, e)
 		}
 	}
-	for _, e := range gomatrixserverlib.ReverseTopologicalOrdering(good, gomatrixserverlib.TopologicalOrderByPrevEvents) {
-		if err := rooms_accept(ctx, local, origin, version, e, out, false); err != nil {
-			debug("Matrix room %s: missing event %s: %v", room, e.EventID(), err)
-		}
-	}
+	return gomatrixserverlib.ReverseTopologicalOrdering(good, gomatrixserverlib.TopologicalOrderByPrevEvents)
 }
 
 // rooms_state_at is the state before an event as another server has it, as
@@ -1620,15 +1951,19 @@ func rooms_conversation(user string, event gomatrixserverlib.PDU, state rooms_st
 	reader := &matrix_state{user: user, typing: map[string][]string{}, direct: map[string]bool{room: rooms_direct(user, room)}, names: names, download: content_address}
 	if found, account := federation_user(user); found != nil {
 		reader.decrypt = func(ctx context.Context, room string, e *matrix_event) *matrix_event {
+			// An event that comes while the device cannot be opened waits
+			// for it, read once it opens (encryption_closed).
 			device, err := encryption_matrix_of(found, account)
 			if err != nil {
-				return nil
+				if device = encryption_closed(found, account, room, e); device == nil {
+					return nil
+				}
 			}
 			return device.decrypt(ctx, room, e)
 		}
-		reader.remember = func(address string, file map[string]any) {
+		reader.remember = func(event string, address string, file map[string]any) {
 			if device, err := encryption_matrix_of(found, account); err == nil {
-				device.remember(address, file)
+				device.remember(event, address, file)
 			}
 		}
 		reader.verify = func(ctx context.Context, room string, e *matrix_event) {
@@ -1673,7 +2008,7 @@ func rooms_tell(event gomatrixserverlib.PDU, out *rooms_outbox) {
 		}
 		out.add(user, account, rooms_conversation(member, event, after)...)
 	}
-	notifications_tell(event, after, members, domains)
+	out.weigh(event, after, members, domains)
 	if b := bridge_of(event.RoomID().String()); b != nil {
 		if user := user_by_uid(b.user); user != nil {
 			out.bridge(user, b.room, bridge_events(b, event, after)...)
@@ -1707,9 +2042,18 @@ func rooms_build(version gomatrixserverlib.IRoomVersion, room string, sender str
 		return nil, err
 	}
 	// A redaction names its event in its content from version 11, and beside
-	// it before.
+	// it before. One the room would not apply is refused here, so whoever
+	// asked is told: a member here redacts their own events, or any with the
+	// room's redact power.
 	if kind == spec.MRoomRedaction {
 		target, _ := content.(map[string]any)["redacts"].(string)
+		event := rooms_event(target)
+		if event != nil && event.RoomID().String() != room {
+			event = nil
+		}
+		if !rooms_redactable(version, rooms_current_view(room), sender, event, false) {
+			return nil, fmt.Errorf("You don't have permission to redact the event")
+		}
 		if slices.Contains([]gomatrixserverlib.RoomVersion{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, version.Version()) {
 			proto.Redacts = target
 			proto.SetContent(map[string]any{})
@@ -1718,7 +2062,7 @@ func rooms_build(version gomatrixserverlib.IRoomVersion, room string, sender str
 	if kind == spec.MRoomCreate && version.DomainlessRoomIDs() {
 		proto.RoomID = ""
 	}
-	prevs, depth := rooms_edge(room)
+	prevs, depth := rooms_edge(version, room)
 	if prevs == nil {
 		prevs = []string{}
 	}
@@ -1764,14 +2108,14 @@ func rooms_commit(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 		snapshot = rooms_snapshot_save(room, before)
 	}
 	rooms_keep(event, snapshot, false, false)
-	defer rooms_wake(event)
+	defer out.wake(event)
 	rooms_advance(event)
 	if err := rooms_settle(version, room); err != nil {
 		return err
 	}
 	keyring_membership(event)
 	if event.Type() == spec.MRoomRedaction {
-		rooms_redact(version, event)
+		rooms_redact(version, event, before)
 	}
 	after, _ := rooms_current(room)
 	rooms_tell(event, out)
@@ -1838,22 +2182,30 @@ func rooms_display(user *User, account string) string {
 	return ""
 }
 
+// rooms_profile_local is the name and picture someone on this server goes
+// by on Matrix, a hosted account or a member's stand-in, and whether anyone
+// is at the address: one place for member events, the client interface's
+// profile and other servers' profile queries, so they cannot differ.
+func rooms_profile_local(address string) (string, string, bool) {
+	if user, account := federation_user(address); user != nil {
+		return rooms_display(user, account), clients_avatar(user, account), true
+	}
+	if standin := bridge_standin_of(address); standin != nil {
+		return row_string(standin, "name"), row_string(standin, "avatar"), true
+	}
+	return "", "", false
+}
+
 // rooms_member_content is a user's member event content: the membership and
 // the name they go by.
 func rooms_member_content(address string, membership string) map[string]any {
 	content := map[string]any{"membership": membership}
-	if user, account := federation_user(address); user != nil {
-		if name := rooms_display(user, account); name != "" {
-			content["displayname"] = name
-		}
-		if avatar := clients_avatar(user, account); avatar != "" {
-			content["avatar_url"] = avatar
-		}
-	} else if standin := bridge_standin_of(address); standin != nil {
-		content["displayname"] = row_string(standin, "name")
-		if avatar := row_string(standin, "avatar"); avatar != "" {
-			content["avatar_url"] = avatar
-		}
+	name, avatar, _ := rooms_profile_local(address)
+	if name != "" {
+		content["displayname"] = name
+	}
+	if avatar != "" {
+		content["avatar_url"] = avatar
 	}
 	return content
 }
@@ -1931,7 +2283,9 @@ func rooms_create(ctx context.Context, creator string, people []string, name str
 		room = "!" + strings.TrimPrefix(event.EventID(), "$")
 		networks_database().exec("insert into rooms (id, version, state, created) values (?, ?, 0, ?)", room, string(version.Version()), now())
 	}
-	unlock := rooms_lock(room)
+	// Held while it is made, and let go before anyone is invited: an
+	// invitation holds the room only to build and take its event.
+	unlock := sync.OnceFunc(rooms_lock(room))
 	defer unlock()
 	if err := rooms_commit(version, event, &out); err != nil {
 		return "", err
@@ -1980,18 +2334,23 @@ func rooms_create(ctx context.Context, creator string, people []string, name str
 	if direct {
 		rooms_direct_add(creator, room, people[0])
 	}
+	unlock()
 	for _, person := range people {
-		if err := rooms_invite_locked(ctx, version, room, creator, person, direct, &out); err != nil {
+		if err := rooms_invite(ctx, version, room, creator, person, direct, &out); err != nil {
 			return room, err
 		}
 	}
 	return room, nil
 }
 
-// rooms_invite_locked invites a person to a room the caller holds: a person
-// here by the room's own event, one elsewhere through their server, which
-// countersigns the invitation before the room takes it.
-func rooms_invite_locked(ctx context.Context, version gomatrixserverlib.IRoomVersion, room string, inviter string, person string, direct bool, out *rooms_outbox) error {
+// rooms_invite invites a person to a room, which the caller does not hold: a
+// person here by the room's own event, one elsewhere through their server,
+// which countersigns the invitation before the room takes it. The room is
+// held to build the invitation and to take it, and not while the invitee's
+// server is asked, which may be slow or never answer: the room takes the
+// countersigned event as it takes one from another server, against the
+// state before it, softly against the state it has come to since.
+func rooms_invite(ctx context.Context, version gomatrixserverlib.IRoomVersion, room string, inviter string, person string, direct bool, out *rooms_outbox) error {
 	invitee, err := spec.NewUserID(person, true)
 	if err != nil {
 		return fmt.Errorf("invalid address")
@@ -2000,28 +2359,46 @@ func rooms_invite_locked(ctx context.Context, version gomatrixserverlib.IRoomVer
 	if direct {
 		content["is_direct"] = true
 	}
-	event, err := rooms_build(version, room, inviter, spec.MRoomMember, &person, content)
-	if err != nil {
+	here := federation_local(invitee.Domain())
+	var event gomatrixserverlib.PDU
+	var shown []json.RawMessage
+	rooms_hold(room, func() {
+		if event, err = rooms_build(version, room, inviter, spec.MRoomMember, &person, content); err != nil {
+			return
+		}
+		if here {
+			err = rooms_commit(version, event, out)
+			return
+		}
+		shown = rooms_pdus(room, inviter)
+	})
+	if err != nil || here {
 		return err
 	}
-	if !federation_local(invitee.Domain()) {
-		var answer struct {
-			Event json.RawMessage `json:"event"`
-		}
-		request := map[string]any{"event": json.RawMessage(event.JSON()), "room_version": string(version.Version()), "invite_room_state": rooms_pdus(room, inviter)}
-		if err := federation_ask(ctx, inviter, "PUT", string(invitee.Domain()), "/_matrix/federation/v2/invite/"+url.PathEscape(room)+"/"+url.PathEscape(event.EventID()), request, &answer); err != nil {
-			return fmt.Errorf("invitation refused: %w", err)
-		}
-		signed, err := version.NewEventFromUntrustedJSON(answer.Event)
-		if err != nil || signed.EventID() != event.EventID() {
-			return fmt.Errorf("the invitation came back changed")
-		}
-		if err := gomatrixserverlib.VerifyEventSignatures(ctx, signed, federation_keyring(), federation_sender); err != nil {
-			return fmt.Errorf("the invitation came back unsigned: %w", err)
-		}
-		event = signed
+	var answer struct {
+		Event json.RawMessage `json:"event"`
 	}
-	return rooms_commit(version, event, out)
+	request := map[string]any{"event": json.RawMessage(event.JSON()), "room_version": string(version.Version()), "invite_room_state": shown}
+	if err := federation_ask(ctx, inviter, "PUT", string(invitee.Domain()), "/_matrix/federation/v2/invite/"+url.PathEscape(room)+"/"+url.PathEscape(event.EventID()), request, &answer); err != nil {
+		return fmt.Errorf("invitation refused: %w", err)
+	}
+	signed, err := version.NewEventFromUntrustedJSON(answer.Event)
+	if err != nil || signed.EventID() != event.EventID() {
+		return fmt.Errorf("the invitation came back changed")
+	}
+	if err := gomatrixserverlib.VerifyEventSignatures(ctx, signed, federation_keyring(), federation_sender); err != nil {
+		return fmt.Errorf("the invitation came back unsigned: %w", err)
+	}
+	rooms_hold(room, func() {
+		err = rooms_accept(version, signed, out)
+		if err == nil && !rooms_current_member(room, person, signed.EventID()) {
+			err = fmt.Errorf("the room has moved past the invitation")
+		}
+		if err == nil {
+			federation_send(rooms_servers(rooms_current_view(room)), signed)
+		}
+	})
+	return err
 }
 
 // rooms_joiner adapts the federation client to what the library's join asks
@@ -2030,9 +2407,24 @@ type rooms_joiner struct {
 	client fclient.FederationClient
 }
 
+// MakeJoin asks for a join's template offering the room versions the engine
+// implements, not the library's every one, and refuses an answer in another:
+// a room of the library's experimental versions would be joined as one it is
+// not. A server naming none means version 1 or 2, as the library reads it.
 func (j rooms_joiner) MakeJoin(ctx context.Context, origin spec.ServerName, s spec.ServerName, room string, user string) (gomatrixserverlib.MakeJoinResponse, error) {
-	answer, err := j.client.MakeJoin(ctx, origin, s, room, user)
-	return &answer, err
+	var versions []string
+	for _, version := range rooms_supported() {
+		versions = append(versions, string(version))
+	}
+	var answer fclient.RespMakeJoin
+	path := "/_matrix/federation/v1/make_join/" + url.PathEscape(room) + "/" + url.PathEscape(user) + "?" + url.Values{"ver": versions}.Encode()
+	if err := federation_get(ctx, origin, string(s), path, &answer); err != nil {
+		return nil, err
+	}
+	if answer.RoomVersion != "" && !rooms_supports(answer.RoomVersion) {
+		return nil, spec.UnsupportedRoomVersion(fmt.Sprintf("Room version %q is not one this server implements", answer.RoomVersion))
+	}
+	return &answer, nil
 }
 
 func (j rooms_joiner) SendJoin(ctx context.Context, origin spec.ServerName, s spec.ServerName, event gomatrixserverlib.PDU) (gomatrixserverlib.SendJoinResponse, error) {
@@ -2086,10 +2478,24 @@ func rooms_join(ctx context.Context, user string, address string, via ...spec.Se
 	case spec.Ban:
 		return "", fmt.Errorf("banned from the room")
 	}
+	// An invitation the room's state here holds though no one here is still
+	// joined, its inviter having left, is taken through a server still in
+	// the room, whose state has gone on without this one; where none is, the
+	// room is only here, and the join is its own event.
+	alone := false
+	if version := rooms_version(room); version != nil && rooms_local(room) == "" && rooms_membership(room, user) == spec.Invite {
+		remaining := rooms_servers(rooms_current_view(room))
+		var through []spec.ServerName
+		for _, server := range remaining {
+			through = append(through, spec.ServerName(server))
+		}
+		servers = append(through, servers...)
+		alone = len(remaining) == 0
+	}
 	// Someone here is in the room: the join is the room's own event. Where
 	// the room admits the members of others and no one here may invite, it
 	// is made through the server of someone who may, as from outside.
-	if version := rooms_version(room); version != nil && rooms_local(room) != "" {
+	if version := rooms_version(room); version != nil && (alone || rooms_local(room) != "") {
 		content := rooms_member_content(user, spec.Join)
 		through, err := rooms_restricted(version, room, user, local, content)
 		if err != nil {
@@ -2257,6 +2663,12 @@ func rooms_joined(joined *gomatrixserverlib.PerformJoinResponse) error {
 	networks_database().exec("insert into rooms (id, version, state, created) values (?, ?, 0, ?) on conflict(id) do update set version=excluded.version", room, string(version.Version()), now())
 	unlock := rooms_lock(room)
 	defer unlock()
+	// A copy of the room kept here while no one here was joined, for an
+	// invitation its state held, stopped where the last one left: the
+	// room's edge is the join's, not that copy's.
+	if rooms_local(room) == "" {
+		networks_database().exec("delete from extremities where room=?", room)
+	}
 	snapshot := gomatrixserverlib.LineariseStateResponse(version.Version(), joined.StateSnapshot)
 	state := rooms_state{}
 	states := map[string]bool{}
@@ -2319,30 +2731,20 @@ func rooms_welcome(user string, room string, history []map[string]any) {
 	linked_inbound(found, account, "matrix", append(events, history...))
 }
 
-// rooms_shared says whether a room shows its past to those who join it.
-func rooms_shared(room string) bool {
-	state, _ := rooms_current(room)
-	visibility := gomatrixserverlib.HistoryVisibility("shared")
-	if id := state[rooms_key(spec.MRoomHistoryVisibility, "")]; id != "" {
-		if event := rooms_event(id); event != nil {
-			if value, err := event.HistoryVisibility(); err == nil {
-				visibility = value
-			}
-		}
-	}
-	return visibility == "shared" || visibility == "world_readable"
-}
-
 // rooms_recent is a room's recent messages before a user joined it, from
-// what this server keeps, as the user's conversation events.
+// what this server keeps, those the user may read of each as a client of
+// theirs would, as the user's conversation events.
 func rooms_recent(user string, room string, join gomatrixserverlib.PDU) []map[string]any {
-	if join == nil || !rooms_shared(room) {
+	if join == nil {
 		return nil
 	}
-	rows, _ := networks_database().rows("select id from events where room=? and outlier=0 and rejected=0 and key is null and depth<? order by depth desc, rowid desc limit ?", room, join.Depth(), rooms_history)
+	judge := clients_judging(room, user)
+	rows, _ := networks_database().rows("select e.id, s.position from events e join stream s on s.event=e.id where e.room=? and e.outlier=0 and e.rejected=0 and e.key is null and e.depth<? order by e.depth desc, e.rowid desc limit ?", room, join.Depth(), rooms_history)
 	var ids []string
 	for _, row := range rows {
-		ids = append(ids, row_string(row, "id"))
+		if judge.allows(row_int(row, "position"), row_string(row, "id")) {
+			ids = append(ids, row_string(row, "id"))
+		}
 	}
 	slices.Reverse(ids)
 	loaded := rooms_events(ids)
@@ -2367,16 +2769,25 @@ func rooms_backfill(ctx context.Context, local spec.ServerName, server spec.Serv
 	return rooms_older(ctx, local, server, room, user, join.PrevEventIDs())
 }
 
+// rooms_history_deadline bounds fetching a room's past from a server: the
+// history and everything checking it fetches, together.
+var rooms_history_deadline = 30 * time.Second
+
 // rooms_older fetches a room's past before events from a server, and answers
 // its messages as a user's conversation events, oldest first: each checked by
 // its own auth events and by the state before it, as the timeline's are. The
 // events are kept outside the timeline, the room's state being what it was,
-// and go below it in the order clients page back through (rooms_below).
+// and go below it in the order clients page back through (rooms_below). What
+// checking them fetches is fetched with the room not held, as rooms_gather
+// fetches for an event sent, so a server answering slowly holds up only the
+// history; the room is held only to put it below the timeline.
 func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerName, room string, user string, from []string) []map[string]any {
 	version := rooms_version(room)
 	if version == nil || len(from) == 0 {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, rooms_history_deadline)
+	defer cancel()
 	transaction, err := federation_client().Backfill(ctx, local, server, room, rooms_history, from)
 	if err != nil {
 		debug("Matrix room %s: history from %s: %v", room, server, err)
@@ -2395,13 +2806,12 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 			good = append(good, event)
 		}
 	}
-	defer rooms_lock(room)()
-	current, _ := rooms_current(room)
-	var told []map[string]any
-	var shown []string
 	// The state after each event, worked out oldest first: the history's
 	// own events build it, and the server is asked only for the state
-	// before an event that follows one from before the history.
+	// before an event that follows one from before the history. Each event
+	// is kept as it is checked, outside the timeline, which needs no hold,
+	// so those after it are checked by it.
+	var shown, fresh []string
 	after := map[string]rooms_state{}
 	for _, event := range gomatrixserverlib.ReverseTopologicalOrdering(good, gomatrixserverlib.TopologicalOrderByPrevEvents) {
 		before, err := rooms_history_before(ctx, local, server, version, room, event, after)
@@ -2420,7 +2830,7 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 			rejected = rooms_authorised(event, auth) != nil || rooms_allowed(event, before) != nil
 			rooms_keep(event, 0, rejected, true)
 			if !rejected && event.StateKey() == nil && string(event.SenderID()) != user {
-				told = append(told, rooms_conversation(user, event, current)...)
+				fresh = append(fresh, event.EventID())
 			}
 		}
 		if !rejected {
@@ -2432,7 +2842,20 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 		}
 		after[event.EventID()] = state
 	}
-	rooms_below(room, shown)
+	// Held only to put the history below the timeline, so no event the room
+	// takes meanwhile is put among it. A message a redaction held here
+	// redacted as it was kept is not told.
+	var told []map[string]any
+	rooms_hold(room, func() {
+		current, _ := rooms_current(room)
+		stored := rooms_events(fresh)
+		for _, id := range fresh {
+			if event := stored[id]; event != nil && !event.Redacted() {
+				told = append(told, rooms_conversation(user, event, current)...)
+			}
+		}
+		rooms_below(room, shown)
+	})
 	return told
 }
 
@@ -2441,7 +2864,8 @@ var rooms_below_lock sync.Mutex
 
 // rooms_below puts a room's history, oldest first, below everything in the
 // order clients' syncs count in: at positions under the lowest, so a client
-// paging back comes to it and no sync counts it as new.
+// paging back comes to it and no sync counts it as new, and under 0, which
+// stands for an event not in the timeline (clients_position).
 func rooms_below(room string, events []string) {
 	db := networks_database()
 	var fresh []string
@@ -2456,7 +2880,7 @@ func rooms_below(room string, events []string) {
 	rooms_below_lock.Lock()
 	defer rooms_below_lock.Unlock()
 	row, _ := db.row("select coalesce(min(position), 1) as lowest from stream")
-	position := min(row_int(row, "lowest"), 1) - int64(len(fresh))
+	position := min(row_int(row, "lowest"), 0) - int64(len(fresh))
 	for _, id := range fresh {
 		db.exec("insert or ignore into stream (position, room, event) values (?, ?, ?)", position, room, id)
 		position++
@@ -2513,11 +2937,15 @@ func rooms_history_before(ctx context.Context, local spec.ServerName, server spe
 }
 
 // rooms_leave takes a user out of a room, or declines an invitation to one
-// this server is not in through the server it came from.
+// this server is not in through the server it came from. A membership the
+// room's state here holds is left by the room's own event, whether or not
+// anyone here is still joined: an invitation made here outlives its inviter
+// leaving, and the leave goes to every server still in the room, or, where
+// none is, nowhere, dropping the invitation here.
 func rooms_leave(ctx context.Context, user string, room string) error {
 	content := map[string]any{"membership": spec.Leave}
 	membership := rooms_membership(room, user)
-	if membership == spec.Join || ((membership == spec.Invite || membership == spec.Knock) && rooms_local(room) != "") {
+	if membership == spec.Join || membership == spec.Invite || membership == spec.Knock {
 		event, err := rooms_send(ctx, room, user, spec.MRoomMember, &user, content)
 		if err != nil {
 			return err
@@ -2578,15 +3006,9 @@ func rooms_decline(ctx context.Context, user string, room string, server spec.Se
 	if err != nil {
 		return nil, err
 	}
-	version, err := gomatrixserverlib.GetRoomVersion(template.RoomVersion)
-	if err != nil {
-		return nil, err
-	}
 	proto := template.LeaveEvent
-	if proto.Type != spec.MRoomMember || proto.StateKey == nil || *proto.StateKey != user || proto.SenderID != user {
-		return nil, fmt.Errorf("not a leave for the user")
-	}
-	if err := proto.SetContent(content); err != nil {
+	version, err := rooms_pin(template.RoomVersion, &proto, room, user, content)
+	if err != nil {
 		return nil, err
 	}
 	event, err := version.NewEventBuilderFromProtoEvent(&proto).Build(time.Now(), id.domain, id.key, id.private)
@@ -2597,6 +3019,36 @@ func rooms_decline(ctx context.Context, user string, room string, server spec.Se
 		return nil, err
 	}
 	return event, nil
+}
+
+// rooms_pin readies a membership template another server answered for one of
+// this server's users, a leave or a knock, to be signed here, as the library's
+// join readies its own: refused in a version the engine does not implement,
+// in another version than the room's where the room is held here, or for
+// another room than the one asked; and with what this server knows set over
+// whatever the template says - the type, the room, the user as its sender and
+// state key, no event redacted, and the content. The server asked chooses
+// only where the event goes in the room.
+func rooms_pin(answered gomatrixserverlib.RoomVersion, proto *gomatrixserverlib.ProtoEvent, room string, user string, content map[string]any) (gomatrixserverlib.IRoomVersion, error) {
+	if !rooms_supports(answered) {
+		return nil, spec.UnsupportedRoomVersion(fmt.Sprintf("Room version %q is not one this server implements", answered))
+	}
+	version, err := gomatrixserverlib.GetRoomVersion(answered)
+	if err != nil {
+		return nil, err
+	}
+	if held := rooms_version(room); held != nil && held.Version() != version.Version() {
+		return nil, fmt.Errorf("the room is of version %s here, not %s", held.Version(), answered)
+	}
+	if proto.RoomID != room {
+		return nil, fmt.Errorf("the template is for another room")
+	}
+	key := user
+	proto.Type, proto.RoomID, proto.SenderID, proto.StateKey, proto.Redacts = spec.MRoomMember, room, user, &key, ""
+	if err := proto.SetContent(content); err != nil {
+		return nil, err
+	}
+	return version, nil
 }
 
 // rooms_outofband is a user's leave of a room this server is not in, built
@@ -2627,7 +3079,7 @@ func rooms_outofband(user string, room string, content map[string]any) gomatrixs
 						auth = append(auth, prior)
 					}
 				}
-				proto.PrevEvents, proto.AuthEvents, proto.Depth = []string{invite.EventID()}, append(auth, invite.EventID()), invite.Depth()+1
+				proto.PrevEvents, proto.AuthEvents, proto.Depth = []string{invite.EventID()}, append(auth, invite.EventID()), rooms_deeper(invited, invite.Depth())
 			}
 		}
 	}
@@ -2704,14 +3156,28 @@ func rooms_forget(room string) bool {
 	// send ending between the two would otherwise find the room not yet
 	// forgotten and leave the event for good.
 	db.exec("update rooms set state=-1 where id=?", room)
+	// What its events relate to, the kept ones' too: nothing reads it of a
+	// room forgotten, and an event kept again on rejoining relates afresh.
+	db.exec("delete from relations where room=?", room)
 	db.exec("delete from events where room=? and id not in (select body from outbox where kind='pdu')", room)
 	db.exec("delete from snapshots where room=?", room)
 	rooms_kept_forget(room)
 	db.exec("delete from extremities where room=?", room)
-	// Each of those accounts' mark of the room as a one-to-one conversation,
-	// which its owner's networks.db keeps.
+	// Its place in the order syncs count in and its read receipts, which
+	// nothing reads of a room forgotten: the leave reaches its user's syncs
+	// as pending, and an event fetched again on rejoining takes the place
+	// the new fetch gives it. And the names and the listing this server gave
+	// it, which it no longer speaks for.
+	db.exec("delete from stream where room=?", room)
+	db.exec("delete from receipts where room=?", room)
+	db.exec("delete from aliases where room=?", room)
+	db.exec("delete from published where room=?", room)
+	// Each of those accounts' mark of the room as a one-to-one conversation
+	// and their notifications of it, which their owners' networks.db keep:
+	// the events they name are gone.
 	for _, member := range local {
 		rooms_direct_remove(member, room)
+		notifications_forget(member, room)
 	}
 	return true
 }
@@ -2734,15 +3200,19 @@ func rooms_message(ctx context.Context, account string, user string, room string
 		return "", fmt.Errorf("not in the room")
 	}
 	// An encrypted room's events go encrypted by the account's device.
+	var sent func(string)
 	if found, _ := federation_user(user); found != nil && kind != "m.room.encrypted" {
 		var err error
-		if kind, content, err = encryption_seal(ctx, found, account, room, kind, content); err != nil {
+		if kind, content, sent, err = encryption_seal(ctx, found, account, room, kind, content); err != nil {
 			return "", err
 		}
 	}
 	event, err := rooms_send(ctx, room, user, kind, nil, content)
 	if err != nil {
 		return "", err
+	}
+	if sent != nil {
+		sent(event.EventID())
 	}
 	if key != "" {
 		db.exec("insert or ignore into sent (account, key, event, created) values (?, ?, ?, ?)", account, key, event.EventID(), now())
@@ -2758,14 +3228,11 @@ func rooms_profile(ctx context.Context, local spec.ServerName, person string) (s
 		return "", fmt.Errorf("invalid address")
 	}
 	if federation_local(address.Domain()) {
-		if standin := bridge_standin_of(person); standin != nil {
-			return row_string(standin, "name"), nil
-		}
-		user, account := federation_user(person)
-		if user == nil {
+		name, _, found := rooms_profile_local(person)
+		if !found {
 			return "", fmt.Errorf("no one is at %s", person)
 		}
-		return rooms_display(user, account), nil
+		return name, nil
 	}
 	profile, err := federation_client().LookupProfile(ctx, local, address.Domain(), person, "")
 	if err != nil {
@@ -2867,7 +3334,7 @@ func rooms_template(version gomatrixserverlib.IRoomVersion, room string, local s
 	if id == nil {
 		return nil, nil, spec.NotFound("no such server here")
 	}
-	prevs, depth := rooms_edge(room)
+	prevs, depth := rooms_edge(version, room)
 	proto.PrevEvents = prevs
 	proto.Depth = depth
 	needed, err := gomatrixserverlib.StateNeededForProtoEvent(proto)
@@ -2978,17 +3445,26 @@ func rooms_send_join(c *gin.Context, r *fclient.FederationRequest, room string, 
 		return
 	}
 	event := answer.JoinEvent
-	if !answer.AlreadyJoined {
+	user := string(event.SenderID())
+	if answer.AlreadyJoined {
+		// Someone joined already is answered their join the room holds, and
+		// the state before it, not the one sent, which the room never took.
+		if event = rooms_event(rooms_current_view(room)[rooms_key(spec.MRoomMember, user)]); event == nil {
+			federation_error(c, http.StatusForbidden, "M_FORBIDDEN", "the room has no join of the user")
+			return
+		}
+	} else {
 		var out rooms_outbox
-		rooms_hold(room, func() {
-			err = rooms_accept(ctx, local, r.Origin(), version, event, &out, false)
-			if err == nil && !rooms_known(event.EventID()) {
+		err = rooms_take(ctx, local, r.Origin(), version, event, &out, false, func(err error) error {
+			// Answered and passed on only as the user's membership now: a
+			// join rejected, or one the room has moved past, is neither.
+			if err == nil && !rooms_current_member(room, user, event.EventID()) {
 				err = fmt.Errorf("the room has moved past it")
 			}
 			if err == nil {
-				before, _ := rooms_current(room)
-				federation_send(rooms_servers(before), event)
+				federation_send(rooms_servers(rooms_current_view(room)), event)
 			}
+			return err
 		})
 		out.flush()
 		if err != nil {
@@ -3086,12 +3562,12 @@ func rooms_send_leave(c *gin.Context, r *fclient.FederationRequest, room string,
 		return
 	}
 	var out rooms_outbox
-	rooms_hold(room, func() {
-		err = rooms_accept(ctx, local, r.Origin(), version, event, &out, false)
-		if err == nil && rooms_known(event.EventID()) {
-			after, _ := rooms_current(room)
-			federation_send(rooms_servers(after), event)
+	err = rooms_take(ctx, local, r.Origin(), version, event, &out, false, func(err error) error {
+		// Passed on only as the user's membership now.
+		if err == nil && rooms_current_member(room, string(event.SenderID()), event.EventID()) {
+			federation_send(rooms_servers(rooms_current_view(room)), event)
 		}
+		return err
 	})
 	out.flush()
 	if err != nil {
@@ -3168,15 +3644,16 @@ func rooms_send_knock(c *gin.Context, r *fclient.FederationRequest, room string,
 		return
 	}
 	var out rooms_outbox
-	rooms_hold(room, func() {
-		err = rooms_accept(ctx, local, r.Origin(), version, event, &out, false)
-		if err == nil && !rooms_known(event.EventID()) {
+	err = rooms_take(ctx, local, r.Origin(), version, event, &out, false, func(err error) error {
+		// Answered the room's state only as the user's membership now: a
+		// knock rejected, or one the room has moved past, is neither.
+		if err == nil && !rooms_current_member(room, string(event.SenderID()), event.EventID()) {
 			err = fmt.Errorf("the room has moved past it")
 		}
 		if err == nil {
-			after, _ := rooms_current(room)
-			federation_send(rooms_servers(after), event)
+			federation_send(rooms_servers(rooms_current_view(room)), event)
 		}
+		return err
 	})
 	out.flush()
 	if err != nil {
@@ -3353,9 +3830,27 @@ func rooms_viewable(room string, server spec.ServerName) bool {
 }
 
 // rooms_invite_received takes another server's invitation of one of this
-// server's users: checked and countersigned, kept until the user accepts or
-// declines it, and the user's apps told.
+// server's users: checked and countersigned, and the user's apps told. Where
+// someone here is in the room, the room takes it as its own event, and its
+// state holds it from then on as it holds any member's; where no one is, it
+// is kept until the user accepts or declines it.
 func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room string, id string) {
+	// A version the engine does not implement, or another than the room's
+	// where the room is held here, is refused before the event is read by
+	// it: an event of version 1 or 2 names its own id, so it could enter a
+	// room of another version under an id no other server derives.
+	var header struct {
+		Version gomatrixserverlib.RoomVersion `json:"room_version"`
+	}
+	json.Unmarshal(r.Content(), &header)
+	if !rooms_supports(header.Version) {
+		federation_error(c, http.StatusBadRequest, "M_INCOMPATIBLE_ROOM_VERSION", "the room's version is not one this server implements")
+		return
+	}
+	if held := rooms_version(room); held != nil && held.Version() != header.Version {
+		federation_error(c, http.StatusBadRequest, "M_INCOMPATIBLE_ROOM_VERSION", "the room is of another version here")
+		return
+	}
 	var request fclient.InviteV2Request
 	if err := json.Unmarshal(r.Content(), &request); err != nil || request.Event() == nil {
 		federation_error(c, http.StatusBadRequest, "M_BAD_JSON", "not an invitation")
@@ -3411,6 +3906,36 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 		rooms_refuse(c, err)
 		return
 	}
+	var content struct {
+		Direct bool `json:"is_direct"`
+	}
+	json.Unmarshal(event.Content(), &content)
+	// A room someone here is in takes the invitation as its own event now,
+	// so the user may join before it comes again in its server's next
+	// transaction, and tells the user's apps of it as of any member event.
+	// One the room refuses is refused to the server that sent it, and leaves
+	// nothing here: the room's state is the truth of who is invited to it.
+	if local := rooms_local(room); local != "" {
+		version := rooms_version(room)
+		var out rooms_outbox
+		err := rooms_take(c.Request.Context(), local, r.Origin(), version, signed, &out, true, func(err error) error {
+			if err == nil && !rooms_current_member(room, invited, signed.EventID()) {
+				err = fmt.Errorf("the room has moved past it")
+			}
+			return err
+		})
+		out.flush()
+		if err != nil {
+			info("Matrix invitation %s to %s not taken into the room: %v", id, room, err)
+			federation_error(c, http.StatusForbidden, "M_FORBIDDEN", err.Error())
+			return
+		}
+		if content.Direct {
+			rooms_direct_add(invited, room, string(event.SenderID()))
+		}
+		c.JSON(http.StatusOK, map[string]any{"event": json.RawMessage(signed.JSON())})
+		return
+	}
 	stripped := request.InviteRoomState()
 	name := ""
 	for i := range stripped {
@@ -3422,37 +3947,32 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 			name = content.Name
 		}
 	}
-	var content struct {
-		Direct bool `json:"is_direct"`
-	}
-	json.Unmarshal(event.Content(), &content)
-	networks_database().exec("insert into invites (room, user, version, sender, body, state, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(room, user) do update set version=excluded.version, sender=excluded.sender, body=excluded.body, state=excluded.state, created=excluded.created",
+	// The first invitation to a room stands: another server's for the same
+	// room and user is countersigned, as any is, but neither kept nor told.
+	// Its sender alone may withdraw it (rooms_withdrawn), and it is the one
+	// joined or declined through.
+	result, err := networks_database().internal.Exec("insert into invites (room, user, version, sender, body, state, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(room, user) do update set version=excluded.version, body=excluded.body, state=excluded.state, created=excluded.created where invites.sender=excluded.sender",
 		room, invited, string(request.RoomVersion()), string(event.SenderID()), string(signed.JSON()), json_encode(stripped), now())
+	if err != nil {
+		warn("Matrix invitation %s to %s not kept: %v", id, room, err)
+		federation_error(c, http.StatusInternalServerError, "M_UNKNOWN", "internal error")
+		return
+	}
+	if kept, _ := result.RowsAffected(); kept == 0 {
+		info("Matrix invitation %s to %s from %s not kept: another's invitation stands", id, room, event.SenderID())
+		c.JSON(http.StatusOK, map[string]any{"event": json.RawMessage(signed.JSON())})
+		return
+	}
 	clients_pending(room, invited, spec.Invite, string(r.Origin()), "")
 	if content.Direct {
 		rooms_direct_add(invited, room, string(event.SenderID()))
 	}
-	// A room someone here is in takes the invitation as its own event now,
-	// so the user may join before it comes again in its server's next
-	// transaction; one this server is not in is the user's to accept.
-	if local := rooms_local(room); local != "" {
-		if version := rooms_version(room); version != nil {
-			var out rooms_outbox
-			rooms_hold(room, func() {
-				if err := rooms_accept(c.Request.Context(), local, r.Origin(), version, signed, &out, true); err != nil {
-					info("Matrix invitation %s to %s not taken into the room: %v", id, room, err)
-				}
-			})
-			out.flush()
-		}
+	invite := map[string]any{"kind": "invite", "conversation": room, "from": string(event.SenderID()), "name": name, "direct": content.Direct}
+	if standin != nil && account == "" {
+		invite["to"] = row_string(standin, "entity")
+		bridge_inbound(user, room, []map[string]any{invite})
 	} else {
-		invite := map[string]any{"kind": "invite", "conversation": room, "from": string(event.SenderID()), "name": name, "direct": content.Direct}
-		if standin != nil && account == "" {
-			invite["to"] = row_string(standin, "entity")
-			bridge_inbound(user, room, []map[string]any{invite})
-		} else {
-			rooms_inbound(user, account, []map[string]any{invite})
-		}
+		rooms_inbound(user, account, []map[string]any{invite})
 	}
 	c.JSON(http.StatusOK, map[string]any{"event": json.RawMessage(signed.JSON())})
 }
@@ -3739,21 +4259,44 @@ func rooms_given(server spec.ServerName, events []gomatrixserverlib.PDU) []json.
 }
 
 // rooms_nearest is the event of a room held here nearest a time on one side
-// of it, between two positions of its timeline: the first at or after it,
-// or the last at or before it, the earlier or later in the room's order
-// where several share a time.
-func rooms_nearest(room string, when int64, forward bool, floor int64, ceiling int64) gomatrixserverlib.PDU {
-	var found gomatrixserverlib.PDU
-	for _, entry := range clients_timeline(room, floor-1, ceiling+1, 100000, !forward) {
-		ts := int64(entry.event.OriginServerTS())
-		if forward && ts >= when && (found == nil || ts < int64(found.OriginServerTS())) {
-			found = entry.event
+// of it, of those its timeline holds that a judge lets its user read, every
+// one where there is no judge: the first at or after it, or the last at or
+// before it, the earlier or later in the room's order where several share a
+// time. The events are read by their time from the index on it, a page at a
+// time, and for a user no more than clients_scan of them: past that, none is
+// found here.
+func rooms_nearest(room string, when int64, forward bool, judge *clients_judge) gomatrixserverlib.PDU {
+	ceiling := int64(clients_unbounded)
+	if judge != nil {
+		ceiling = judge.ceiling
+	}
+	// From the time asked, on in the direction asked, each page going on from
+	// the time and position the last ended at.
+	compare, order := ">", "asc"
+	if !forward {
+		compare, order = "<", "desc"
+	}
+	db := networks_database()
+	moment, position := when, int64(-clients_unbounded-1)
+	if !forward {
+		position = clients_unbounded + 1
+	}
+	for read := 0; read < clients_scan; {
+		page := min(clients_scan-read, 100)
+		rows, _ := db.rows("select s.position, e.id, e.ts, e.type, e.key, e.rejected, e.before from events e join stream s on s.event=e.id where e.room=? and e.ts"+compare+"=? and (e.ts"+compare+"? or s.position"+compare+"?) and s.position<=? order by e.ts "+order+", s.position "+order+" limit ?", room, moment, moment, position, ceiling, page)
+		for _, row := range rows {
+			read++
+			moment, position = row_int(row, "ts"), row_int(row, "position")
+			id := row_string(row, "id")
+			if judge == nil || judge.decide(position, id, row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0) {
+				return rooms_event(id)
+			}
 		}
-		if !forward && ts <= when && (found == nil || ts > int64(found.OriginServerTS())) {
-			found = entry.event
+		if len(rows) < page {
+			break
 		}
 	}
-	return found
+	return nil
 }
 
 // rooms_nearest_remote asks the servers in a room for its event nearest a
@@ -3799,7 +4342,7 @@ func rooms_serve_nearest(c *gin.Context, r *fclient.FederationRequest, room stri
 		federation_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "not a time")
 		return
 	}
-	found := rooms_nearest(room, when, c.DefaultQuery("dir", "f") == "f", -clients_unbounded, clients_unbounded)
+	found := rooms_nearest(room, when, c.DefaultQuery("dir", "f") == "f", nil)
 	if found == nil {
 		federation_error(c, http.StatusNotFound, "M_NOT_FOUND", "no event at that time")
 		return
@@ -3807,19 +4350,16 @@ func rooms_serve_nearest(c *gin.Context, r *fclient.FederationRequest, room stri
 	c.JSON(http.StatusOK, map[string]any{"event_id": found.EventID(), "origin_server_ts": int64(found.OriginServerTS())})
 }
 
-// rooms_serve_profile answers the name one of this server's users goes by.
+// rooms_serve_profile answers the name and picture one of this server's users
+// goes by.
 func rooms_serve_profile(c *gin.Context, address string, field string) {
 	// A user id naming no valid server is a bad request, as Synapse has it.
 	if _, err := spec.NewUserID(address, true); err != nil {
 		federation_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "not a user id")
 		return
 	}
-	name, avatar := "", ""
-	if user, account := federation_user(address); user != nil {
-		name = rooms_display(user, account)
-	} else if standin := bridge_standin_of(address); standin != nil {
-		name, avatar = row_string(standin, "name"), row_string(standin, "avatar")
-	} else {
+	name, avatar, found := rooms_profile_local(address)
+	if !found {
 		federation_error(c, http.StatusNotFound, "M_NOT_FOUND", "no such user")
 		return
 	}

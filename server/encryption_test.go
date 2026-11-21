@@ -8,18 +8,27 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/crypto"
+	"maunium.net/go/mautrix/crypto/olm"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -162,13 +171,15 @@ func TestEncryptionMatrixLate(t *testing.T) {
 }
 
 // TestEncryptionMatrixFiles: a file for an encrypted room is uploaded
-// encrypted, its key going in the message; the other account's apps are
-// given its address, and fetching it there decrypts it.
+// encrypted, its key going in the message and bound to it once sent; the
+// other account's apps are given its address, and fetching it there for the
+// message decrypts it with that message's key, whatever another message
+// names; a message that came in the clear binds no key.
 func TestEncryptionMatrixFiles(t *testing.T) {
 	saved := cache_dir
 	cache_dir = t.TempDir()
 	t.Cleanup(func() { cache_dir = saved })
-	_, root, log, room, ad, _ := encryption_pair(t)
+	_, root, log, room, ad, rd := encryption_pair(t)
 	fn := sl.NewBuiltin("test", nil)
 	uploaded := decoded(t)(api_account_upload(linked_thread(ad.user), fn, sl.Tuple{sl.String("m1"), sl.Bytes("a picture"), sl.String("image/png")}, []sl.Tuple{{sl.String("name"), sl.String("p.png")}, {sl.String("conversation"), sl.String(room)}}))
 	stored, _ := os.ReadFile(media_path(ad.user, strings.TrimPrefix(uploaded["url"].(string), "mxc://example.com/")))
@@ -181,9 +192,913 @@ func TestEncryptionMatrixFiles(t *testing.T) {
 	}
 	got := log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] && e["files"] != nil })
 	file := got["files"].([]any)[0].(map[string]any)
-	fetched := decoded(t)(api_account_media(linked_thread(root), fn, sl.Tuple{sl.String("m2"), sl.String(file["url"].(string))}, nil))
+	address := file["url"].(string)
+	fetch := func(message string) map[string]any {
+		t.Helper()
+		var kwargs []sl.Tuple
+		if message != "" {
+			kwargs = []sl.Tuple{{sl.String("event"), sl.String(message)}}
+		}
+		return decoded(t)(api_account_media(linked_thread(root), fn, sl.Tuple{sl.String("m2"), sl.String(address)}, kwargs))
+	}
+	fetched := fetch(sent["id"].(string))
 	if string(fetched["data"].([]byte)) != "a picture" || fetched["type"] != "" || file["type"] != "image/png" {
 		t.Errorf("THE POINT: the file decrypted as fetched: %v", fetched)
+	}
+	// An app that names no message is given the latest message's key, for
+	// one release.
+	if fetched := fetch(""); string(fetched["data"].([]byte)) != "a picture" {
+		t.Errorf("the file fetched naming no message: %v", fetched)
+	}
+	// Alice's own upload's key is bound to the message once it is sent.
+	if row, _ := encryption_database(ad.user).row("select event from files where account='m1' and url=?", uploaded["url"]); row_string(row, "event") != sent["id"] {
+		t.Errorf("THE POINT: the upload's key bound to the message that carried it: %v", row)
+	}
+
+	// Another message naming the same address with a key of its own binds
+	// that key to itself alone: the first message's file still opens.
+	_, other := encryption_sealed([]byte("noise"))
+	var forged map[string]any
+	json.Unmarshal([]byte(json_encode(other)), &forged)
+	forged["url"] = uploaded["url"]
+	rd.remember("$forged", address, forged)
+	if fetched := fetch(sent["id"].(string)); string(fetched["data"].([]byte)) != "a picture" {
+		t.Errorf("THE POINT: the message's file opened with its own key after another message named it: %v", fetched)
+	}
+	// A message that came in the clear binds no key, since anyone may write
+	// one: its file comes as it is stored.
+	reader := &matrix_state{user: rd.address, typing: map[string][]string{}, direct: map[string]bool{}, names: map[string]string{}, download: content_address, remember: rd.remember}
+	if message := reader.timeline(room, &matrix_event{Type: "m.room.message", Sender: "@alice:example.com", ID: "$plain", Content: map[string]any{"msgtype": "m.image", "body": "p.png", "file": forged}}); message == nil {
+		t.Fatal("CONTROL: the message in the clear was not read")
+	}
+	if kept, _ := encryption_database(root).exists("select 1 from files where account='m2' and event='$plain'"); kept {
+		t.Error("THE POINT: a key kept from a message that came in the clear")
+	}
+	if fetched := fetch("$plain"); string(fetched["data"].([]byte)) == "a picture" || string(fetched["data"].([]byte)) == "noise" {
+		t.Errorf("THE POINT: a file opened with the key of a message in the clear: %v", fetched)
+	}
+}
+
+// TestEncryptionUpgradeTwo: encryption.db's second step gives each waiting
+// event its id and keeps one row an event, an event without an id dropped;
+// keeps each file's key, bound to no event; lays the rooms found encrypted
+// and the devices' backlog; and, cut short after putting the files aside and
+// laying them again, is finished when tried again.
+func TestEncryptionUpgradeTwo(t *testing.T) {
+	test_bare_directory(t)
+	db := db_open("db/encryption-steps.db")
+	if err := encryption_upgrade_1(db); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{`{"event_id":"$a","type":"m.room.encrypted"}`, `{"event_id":"$a","type":"m.room.encrypted"}`, `{"type":"m.room.encrypted"}`, `{"event_id":"$b","type":"m.room.encrypted"}`} {
+		db.exec("insert into pending (account, room, session, event, created) values ('m1', '!r', 's1', ?, 1)", e)
+	}
+	db.exec("insert into files (account, url, file, created) values ('m1', 'https://example.com/f', '{\"key\":1}', 1)")
+	// Cut short once the files were put aside and laid again, before they
+	// were copied.
+	db.exec("alter table files rename to former")
+	db.exec("create table files (account text not null, url text not null, event text not null default '', file text not null, created integer not null, primary key (account, url, event))")
+	for range 2 {
+		if err := encryption_upgrade_2(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, _ := db.rows("select id from pending order by id")
+	var ids []string
+	for _, row := range rows {
+		ids = append(ids, row_string(row, "id"))
+	}
+	if !slices.Equal(ids, []string{"$a", "$b"}) {
+		t.Errorf("THE POINT: the waiting events, one row each = %v", ids)
+	}
+	if err := db.exec_e("insert into pending (account, room, session, id, event, created) values ('m1', '!r', 's1', '$a', '{}', 2)"); err == nil {
+		t.Error("THE POINT: an event kept waiting twice")
+	}
+	if row, _ := db.row("select event, file from files where account='m1' and url='https://example.com/f'"); row == nil || row_string(row, "event") != "" || row_string(row, "file") != `{"key":1}` {
+		t.Errorf("THE POINT: the file's key kept, bound to no event: %v", row)
+	}
+	if versioning_has(db, "former") || !versioning_has(db, "rooms") || !versioning_has(db, "backlog") {
+		t.Error("THE POINT: the files put aside are gone, and the rooms and the backlog laid")
+	}
+	db.exec("insert into files (account, url, event, file, created) values ('m1', 'https://example.com/f', '$e', '{}', 2)")
+	if row, _ := db.row("select count(*) as n from files where url='https://example.com/f'"); row_int(row, "n") != 2 {
+		t.Error("THE POINT: two messages' keys for one address")
+	}
+}
+
+// TestEncryptionHostedKeptEncrypted: a hosted room found encrypted is kept
+// so, and its messages go encrypted, after its encryption state is replaced
+// by one naming no algorithm, which read afresh is an error, not a room
+// without encryption.
+func TestEncryptionHostedKeptEncrypted(t *testing.T) {
+	alice, _, _, room, _, _ := encryption_pair(t)
+	ctx := context.Background()
+	if encrypted, err := encryption_room_encrypted(ctx, alice, "m1", room); err != nil || !encrypted {
+		t.Fatalf("CONTROL: the room is encrypted: %v %v", encrypted, err)
+	}
+	empty := ""
+	if _, err := rooms_send(ctx, room, "@alice:example.com", "m.room.encryption", &empty, map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	if content, err := encryption_engine(room); err == nil || content != nil {
+		t.Errorf("THE POINT: encryption naming no algorithm read as: %v %v", content, err)
+	}
+	if encrypted, err := encryption_room_encrypted(ctx, alice, "m1", room); err != nil || !encrypted {
+		t.Errorf("THE POINT: the room kept encrypted read as: %v %v", encrypted, err)
+	}
+	sent := encryption_sent(t, alice, "m1", map[string]any{"conversation": room, "content": "Still secret"}, "chat|h1")
+	if e := rooms_event(sent["id"].(string)); e == nil || e.Type() != "m.room.encrypted" {
+		t.Errorf("THE POINT: the message sent encrypted: %v", e)
+	}
+}
+
+// TestEncryptionMatrixLaterKey: a message whose session was withheld waits
+// for it; one whose session came only from later in the session than the
+// message, as a device that has just joined is given, waits on, while the
+// message the key opens is read, and so does the message read afresh; once
+// the whole session comes, as recovery brings it from the key backup, the
+// first is read too and nothing waits.
+func TestEncryptionMatrixLaterKey(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	// Root's device is never sent the room key.
+	encryption_database(root).exec("delete from devices where account='m2'")
+	members, _ := ad.rooms.GetRoomJoinedOrInvitedMembers(ctx, id.RoomID(room))
+	if err := ad.machine.ShareGroupSession(ctx, id.RoomID(room), members); err != nil {
+		t.Fatal(err)
+	}
+	networks_database().exec("delete from messages where user='@root:example.com' and device=?", rd.device)
+	early := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Early"}, "chat|k1")
+	later := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Later"}, "chat|k2")
+	for _, sent := range []map[string]any{early, later} {
+		log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] && e["body"] == "" })
+	}
+	outbound, _ := ad.machine.CryptoStore.GetOutboundGroupSession(ctx, id.RoomID(room))
+	session, err := ad.machine.CryptoStore.GetGroupSession(ctx, id.RoomID(room), outbound.ID())
+	if err != nil || session == nil {
+		t.Fatalf("alice's session: %v", err)
+	}
+	give := func(index uint32) {
+		t.Helper()
+		exported, err := session.Internal.Export(index)
+		if err != nil {
+			t.Fatal(err)
+		}
+		internal, err := olm.InboundGroupSessionImport(exported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		given := &crypto.InboundGroupSession{Internal: internal, SigningKey: session.SigningKey, SenderKey: session.SenderKey, RoomID: id.RoomID(room), KeySource: id.KeySourceImport, ReceivedAt: time.Now().UTC()}
+		if err := rd.machine.StoreGroupSession(ctx, given); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waiting := func() []string {
+		rows, _ := encryption_database(root).rows("select id from pending where account='m2' order by id")
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row_string(row, "id"))
+		}
+		return ids
+	}
+	// The early message read afresh, as a page of history brings it.
+	again := func(why string) {
+		t.Helper()
+		encryption_database(root).exec("delete from pending where account='m2' and id=?", early["id"])
+		e := rooms_matrix_event(rooms_event(early["id"].(string)))
+		if rd.decrypt(ctx, room, &e) != nil {
+			t.Fatalf("CONTROL: the early message read %s", why)
+		}
+		if left := waiting(); !slices.Contains(left, early["id"].(string)) {
+			t.Errorf("THE POINT: the message read %s does not wait: %v", why, left)
+		}
+	}
+	if err := rd.machine.CryptoStore.PutWithheldGroupSession(ctx, event.RoomKeyWithheldEventContent{RoomID: id.RoomID(room), Algorithm: id.AlgorithmMegolmV1, SessionID: outbound.ID(), SenderKey: session.SenderKey, Code: event.RoomKeyWithheldUnavailable}); err != nil {
+		t.Fatal(err)
+	}
+	again("with its session withheld")
+	// It waits thirty days from when it came, not from the last key that
+	// failed to open it.
+	came := now() - 10*86400
+	encryption_database(root).exec("update pending set created=? where account='m2' and id=?", came, early["id"])
+	give(1)
+	log.find(t, "decrypted", func(e map[string]any) bool {
+		return e["account"] == "m2" && e["id"] == later["id"] && e["body"] == "Later"
+	})
+	if left := waiting(); !slices.Equal(left, []string{early["id"].(string)}) {
+		t.Errorf("THE POINT: the message the later key cannot open waits on, alone: %v", left)
+	}
+	if row, _ := encryption_database(root).row("select created from pending where account='m2' and id=?", early["id"]); row_int(row, "created") != came {
+		t.Errorf("THE POINT: the message's wait begun again by a key that did not open it: %v, want %d", row, came)
+	}
+	again("with only the later key")
+	give(0)
+	log.find(t, "decrypted", func(e map[string]any) bool {
+		return e["account"] == "m2" && e["id"] == early["id"] && e["body"] == "Early"
+	})
+	if left := waiting(); len(left) != 0 {
+		t.Errorf("THE POINT: nothing waits once read: %v", left)
+	}
+}
+
+// TestEncryptionMatrixWarning: a message from a device the user distrusted,
+// or from one whose keys are not those the message was sent with, is shown
+// with a warning naming which; one from any other device has none.
+func TestEncryptionMatrixWarning(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	encryption_sent(t, root, "m2", map[string]any{"conversation": room, "content": "Plain"}, "chat|w0")
+	if heard := encryption_heard(t, log, "m1", room, "Plain"); heard["warning"] != nil {
+		t.Errorf("a warning on a message from a device not distrusted: %v", heard)
+	}
+	if err := ad.trust(ctx, "@root:example.com", rd.device, "distrusted"); err != nil {
+		t.Fatal(err)
+	}
+	distrusted := encryption_sent(t, root, "m2", map[string]any{"conversation": room, "content": "Distrusted"}, "chat|w1")
+	if heard := encryption_heard(t, log, "m1", room, "Distrusted"); heard["warning"] != "distrusted" {
+		t.Errorf("THE POINT: the message from a distrusted device, warned of: %v", heard)
+	}
+	// Its correction, from the same device, is warned of too.
+	decoded(t)(api_account_object_update(linked_thread(root), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m2"), sl.String(distrusted["id"].(string)), sl.Value(sl_encode(map[string]any{"conversation": room, "content": "Distrusted, corrected"}))}, nil))
+	if edit := log.find(t, "edit", func(e map[string]any) bool { return e["account"] == "m1" && e["body"] == "Distrusted, corrected" }); edit["warning"] != "distrusted" {
+		t.Errorf("THE POINT: the correction from a distrusted device, warned of: %v", edit)
+	}
+	// Alice's record of root's device names another signing key than the
+	// one the session was made with; the store's own writes never change a
+	// device's signing key.
+	if err := ad.trust(ctx, "@root:example.com", rd.device, "undecided"); err != nil {
+		t.Fatal(err)
+	}
+	encryption_database(ad.user).exec("update crypto_device set signing_key=? where user_id='@root:example.com' and device_id=?", strings.Repeat("A", 43), rd.device)
+	if device, err := ad.machine.CryptoStore.GetDevice(ctx, "@root:example.com", id.DeviceID(rd.device)); err != nil || device == nil || device.SigningKey != id.Ed25519(strings.Repeat("A", 43)) {
+		t.Fatalf("CONTROL: root's device as alice keeps it: %+v %v", device, err)
+	}
+	encryption_sent(t, root, "m2", map[string]any{"conversation": room, "content": "Mismatched"}, "chat|w2")
+	if heard := encryption_heard(t, log, "m1", room, "Mismatched"); heard["warning"] != "mismatched" {
+		t.Errorf("THE POINT: the message from a device whose keys do not match, warned of: %v", heard)
+	}
+	if encryption_warning(id.TrustStateBackup) != "" || encryption_warning(id.TrustStateUnknownDevice) != "" {
+		t.Error("THE POINT: a key from the backup, or an unknown device, warned of")
+	}
+}
+
+// TestEncryptionVerificationsCopied: what verifications and a change answer
+// are copies, which a later change, or a caller changing them, leaves apart;
+// many changes and readings at once leave one verification as last changed.
+func TestEncryptionVerificationsCopied(t *testing.T) {
+	d := &encryption_matrix{}
+	changed := d.verification("f1", func(v *encryption_verification) { v.Phase, v.Emoji = "compare", []string{"a", "b"} })
+	// A caller changing its copy's emoji changes nobody else's.
+	changed.Emoji[0] = "x"
+	if mine := d.verifications(); mine[0].Emoji[0] != "a" {
+		t.Errorf("THE POINT: the verification's emoji changed by a caller: %v", mine[0].Emoji)
+	}
+	listed := d.verifications()
+	d.verification("f1", func(v *encryption_verification) { v.Phase, v.Emoji = "done", nil })
+	if len(listed) != 1 || listed[0].Phase != "compare" || !slices.Equal(listed[0].Emoji, []string{"a", "b"}) || changed.Phase != "compare" {
+		t.Errorf("THE POINT: what was answered changed with the verification: %+v %+v", listed, changed)
+	}
+	changed.Emoji[0], listed[0].Phase = "x", "x"
+	if now := d.verifications(); now[0].Phase != "done" || len(now[0].Emoji) != 0 {
+		t.Errorf("THE POINT: the verification changed by a caller: %+v", now[0])
+	}
+	var group sync.WaitGroup
+	for range 8 {
+		group.Go(func() {
+			for i := range 200 {
+				d.verification("f1", func(v *encryption_verification) { v.Phase, v.Emoji = "compare", []string{fmt.Sprint(i)} })
+				for _, v := range d.verifications() {
+					if v.Phase == "compare" && len(v.Emoji) != 1 {
+						t.Errorf("a verification read torn: %+v", v)
+					}
+				}
+			}
+		})
+	}
+	group.Wait()
+}
+
+// TestEncryptionVerificationsTold: each change to a verification is handed to
+// the apps, in the order made, without the change waiting on them.
+func TestEncryptionVerificationsTold(t *testing.T) {
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	release := make(chan struct{})
+	var lock sync.Mutex
+	var told []string
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+		<-release
+		lock.Lock()
+		defer lock.Unlock()
+		for _, e := range events {
+			if e["kind"] == "verification" && account == "m9" && network == "matrix" {
+				told = append(told, fmt.Sprint(e["flow"], " ", e["phase"]))
+			}
+		}
+	}
+	d := &encryption_matrix{user: &User{UID: "u-told"}, account: "m9"}
+	done := make(chan struct{})
+	go func() {
+		for _, phase := range []string{"requested", "ready", "compare"} {
+			d.verification("f1", func(v *encryption_verification) { v.Phase = phase })
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("THE POINT: a change waited on the apps being told")
+	}
+	close(release)
+	wait(t, "the changes told", func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return len(told) == 3
+	})
+	encryption_running.Wait()
+	if want := []string{"f1 requested", "f1 ready", "f1 compare"}; !slices.Equal(told, want) {
+		t.Errorf("THE POINT: the changes told = %v, want %v", told, want)
+	}
+}
+
+// TestEncryptionOpenedApart: a linked account's device whose server does not
+// answer its opening holds up no other user's opening; the opening gives up
+// within its deadline, and the failure is answered from memory for a while
+// rather than asked of the server again.
+func TestEncryptionOpenedApart(t *testing.T) {
+	alice, root, _, _, _, _ := encryption_pair(t)
+	var asked atomic.Int64
+	reached := make(chan struct{}, 16)
+	gone := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		reached <- struct{}{}
+		// Read whole, so the server sees the client hang up.
+		io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-gone:
+		}
+	}))
+	t.Cleanup(func() {
+		close(gone)
+		stalled.Close()
+	})
+	host := fake_host(stalled)
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": stalled.URL, "token": "mt1", "device": "LINKED"}))
+	saved := encryption_opening_deadline
+	encryption_opening_deadline = 3 * time.Second
+	t.Cleanup(func() { encryption_opening_deadline = saved })
+	failed := make(chan error, 1)
+	go func() {
+		_, err := encryption_matrix_of(alice, "l1")
+		failed <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the stalled server was never asked")
+	}
+	// Root's new hosted account opens while alice's waits on its server.
+	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', 'Root', '@other:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "other", "domain": "example.com"}))
+	actor_register(root, "m3", "matrix", "example.com", "other")
+	opened := make(chan error, 1)
+	go func() {
+		_, err := encryption_matrix_of(root, "m3")
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Error("THE POINT: another user's opening held up by a stalled server")
+	}
+	select {
+	case err := <-failed:
+		if err == nil {
+			t.Fatal("CONTROL: the stalled opening succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("THE POINT: the opening outlived its deadline")
+	}
+	before := asked.Load()
+	start := time.Now()
+	if _, err := encryption_matrix_of(alice, "l1"); err == nil || time.Since(start) > 500*time.Millisecond || asked.Load() != before {
+		t.Errorf("THE POINT: a failed opening asked again at once: %v, %v, %d requests more", err, time.Since(start), asked.Load()-before)
+	}
+}
+
+// TestEncryptionLinkedFailsClosed: a linked Matrix room is sent to in the
+// clear only where its server answers that it has no encryption; any other
+// answer - a failure, a limit, a page that is not Matrix's, encryption with no
+// algorithm - fails the send and the upload, with nothing sent. A room found
+// encrypted is kept so, whatever the server answers after, and a sync's
+// state tells the device of a room's encryption, kept too.
+func TestEncryptionLinkedFailsClosed(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_matrix_room_fake(t)
+	host := fake_host(fake.server)
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": fake.server.URL, "token": "mt1"}))
+	thread, fn := linked_thread(alice), sl.NewBuiltin("test", nil)
+	send := func(room string, key string) error {
+		_, err := matrix_send(context.Background(), linked_get(alice, "m1"), room, "m.room.message", map[string]any{"msgtype": "m.text", "body": "hello"}, key)
+		return err
+	}
+	sent := func(room string) bool {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		for _, request := range fake.requests {
+			if strings.HasPrefix(request, "PUT /_matrix/client/v3/rooms/"+room+"/send/") {
+				return true
+			}
+		}
+		return false
+	}
+	answering := func(room string, status int, body string) {
+		fake.lock.Lock()
+		fake.encryption[room] = matrix_answer{status, body}
+		fake.lock.Unlock()
+	}
+	plain := "!plain:" + host
+	if err := send(plain, "chat|p"); err != nil || !sent(plain) {
+		t.Fatalf("CONTROL: a room without encryption sent to: %v", err)
+	}
+	for n, answer := range []matrix_answer{{500, `{"errcode":"M_UNKNOWN"}`}, {429, `{"errcode":"M_LIMIT_EXCEEDED"}`}, {404, "404 page not found"}, {502, "<html>Bad gateway</html>"}, {200, `{}`}} {
+		room := fmt.Sprintf("!failing%d:%s", n, host)
+		answering(room, answer.status, answer.body)
+		if err := send(room, fmt.Sprintf("chat|f%d", n)); err == nil || !strings.Contains(err.Error(), "encryption") || sent(room) {
+			t.Errorf("THE POINT: sent with the room's encryption answered %d %s: %v", answer.status, answer.body, err)
+		}
+		upload := decoded(t)(api_account_upload(thread, fn, sl.Tuple{sl.String("m1"), sl.Bytes("png"), sl.String("image/png")}, []sl.Tuple{{sl.String("conversation"), sl.String(room)}}))
+		if upload["error"] == nil {
+			t.Errorf("THE POINT: uploaded with the room's encryption answered %d: %v", answer.status, upload)
+		}
+	}
+	secret := "!secret:" + host
+	if err := send(secret, "chat|s1"); err == nil || !strings.Contains(err.Error(), "the room is encrypted") || sent(secret) {
+		t.Fatalf("THE POINT: an encrypted room sent to in the clear: %v", err)
+	}
+	if kept, _ := encryption_database(alice).exists("select 1 from rooms where account='m1' and room=?", secret); !kept {
+		t.Error("THE POINT: the encrypted room not kept")
+	}
+	answering(secret, 404, `{"errcode":"M_NOT_FOUND"}`)
+	if err := send(secret, "chat|s2"); err == nil || !strings.Contains(err.Error(), "the room is encrypted") || sent(secret) {
+		t.Errorf("THE POINT: a room kept encrypted sent to in the clear once its server said otherwise: %v", err)
+	}
+
+	// The device's own reading: the same answers, and what a sync's state
+	// says.
+	d := &encryption_matrix{user: alice, account: "m1", linked: linked_get(alice, "m1")}
+	memory, _ := mautrix.NewMemoryStateStore().(*mautrix.MemoryStateStore)
+	d.rooms = &encryption_rooms{MemoryStateStore: memory, d: d}
+	d.syncer = mautrix.NewDefaultSyncer()
+	ctx := context.Background()
+	if encrypted, err := d.rooms.IsEncrypted(ctx, id.RoomID("!failing0:"+host)); err == nil || encrypted {
+		t.Errorf("THE POINT: the device read a failed lookup as no encryption: %v %v", encrypted, err)
+	}
+	if encrypted, err := d.rooms.IsEncrypted(ctx, id.RoomID(plain)); err != nil || encrypted {
+		t.Errorf("a room without encryption: %v %v", encrypted, err)
+	}
+	if encrypted, err := d.rooms.IsEncrypted(ctx, id.RoomID(secret)); err != nil || !encrypted {
+		t.Errorf("THE POINT: the room kept encrypted, as the device reads it: %v %v", encrypted, err)
+	}
+	synced := "!synced:" + host
+	d.sync(ctx, []byte(json_encode(map[string]any{"next_batch": "s1", "rooms": map[string]any{"join": map[string]any{synced: map[string]any{"state": map[string]any{"events": []any{map[string]any{"type": "m.room.encryption", "state_key": "", "event_id": "$enc", "sender": "@bob:" + host, "origin_server_ts": 1, "content": map[string]any{"algorithm": "m.megolm.v1.aes-sha2", "rotation_period_ms": 1000}}}}}}}})), "")
+	if content := encryption_recorded(alice, "m1", synced); content == nil || content.RotationPeriodMillis != 1000 {
+		t.Errorf("THE POINT: the room a sync's state says is encrypted, kept: %+v", content)
+	}
+	answering(synced, 404, `{"errcode":"M_NOT_FOUND"}`)
+	fresh := &encryption_rooms{MemoryStateStore: mautrix.NewMemoryStateStore().(*mautrix.MemoryStateStore), d: d}
+	if content, err := fresh.GetEncryptionEvent(ctx, id.RoomID(synced)); err != nil || content == nil || content.Algorithm != id.AlgorithmMegolmV1 {
+		t.Errorf("THE POINT: a room the sync said is encrypted, read so after: %+v %v", content, err)
+	}
+}
+
+// encryption_served is the client engine served over HTTP as example.com's,
+// as a linked account's session and device reach a home server; while
+// refusing is set, a device's key uploads are answered 500.
+func encryption_served(t *testing.T) (*httptest.Server, *atomic.Bool) {
+	t.Helper()
+	refusing := &atomic.Bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refusing.Load() && strings.HasSuffix(r.URL.Path, "/keys/upload") {
+			answer(w, 500, map[string]any{"errcode": "M_UNKNOWN", "error": "Unavailable"})
+			return
+		}
+		c, _ := gin.CreateTestContext(w)
+		r.Host = "example.com"
+		c.Request = r
+		if !clients_route(c) {
+			http.NotFound(w, r)
+			return
+		}
+		c.Writer.WriteHeaderNow()
+	}))
+	t.Cleanup(server.Close)
+	return server, refusing
+}
+
+// An encryption_closing is root's linked Matrix account m3, signed in to
+// the client engine over HTTP as a device of its own, whose device opened and
+// read a message and then failed to open as its next session began; two
+// encrypted messages came while it was closed: second, on the session whose
+// key it holds, and third, on a new session whose key was sent to the closed
+// device.
+type encryption_closing struct {
+	alice    *User
+	root     *User
+	log      *inbound_log
+	room     string
+	key      string
+	refusing *atomic.Bool
+	second   string
+	third    string
+}
+
+// encryption_shut is an encryption_closing, its two messages waiting for
+// the closed device.
+func encryption_shut(t *testing.T) *encryption_closing {
+	t.Helper()
+	alice, root := create_clients_test_env(t)
+	log := &inbound_log{}
+	log.install(t)
+	saved := matrix_sync_timeout
+	matrix_sync_timeout = 200 * time.Millisecond
+	t.Cleanup(func() { matrix_sync_timeout = saved })
+	fn := sl.NewBuiltin("test", nil)
+	made := decoded(t)(api_account_room_create(linked_thread(alice), fn, sl.Tuple{sl.String("m1"), sl.NewList([]sl.Value{sl.String("@root:example.com")})}, nil))
+	room := made["conversation"].(string)
+	decoded(t)(api_account_room_join(linked_thread(root), fn, sl.Tuple{sl.String("m2"), sl.String(room)}, nil))
+	empty := ""
+	if _, err := rooms_send(context.Background(), room, "@alice:example.com", "m.room.encryption", &empty, map[string]any{"algorithm": "m.megolm.v1.aes-sha2"}); err != nil {
+		t.Fatal(err)
+	}
+	ad, err := encryption_matrix_of(alice, "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := encryption_matrix_of(root, "m2"); err != nil {
+		t.Fatal(err)
+	}
+	server, refusing := encryption_served(t)
+	minted, _ := signin_mint(root, "", "Linked", "matrix", "m2", clients_api_scopes[0], "", "", false, "")
+	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', 'Root', '@root:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"id": "@root:example.com", "server": "example.com", "base": server.URL, "token": minted.token, "device": minted.device}))
+	c := &encryption_closing{alice: alice, root: root, log: log, room: room, key: root.UID + "|m3", refusing: refusing}
+	linked_start(linked_get(root, "m3"))
+	wait(t, "CONTROL: the linked device opened", func() bool { return c.held() != nil })
+	encryption_sent(t, alice, "m1", map[string]any{"conversation": room, "content": "First"}, "chat|r1")
+	encryption_heard(t, log, "m3", room, "First")
+
+	// The session ends and the device is let go, as at a restart; the next
+	// session's opening fails, its keys refused.
+	linked_halted(t, root.UID, "m3")
+	encryption_lock.Lock()
+	encryption_matrices[c.key].end()
+	delete(encryption_matrices, c.key)
+	encryption_lock.Unlock()
+	refusing.Store(true)
+	linked_start(linked_get(root, "m3"))
+	wait(t, "CONTROL: the second session's opening failed", func() bool {
+		encryption_lock.Lock()
+		defer encryption_lock.Unlock()
+		_, failed := encryption_failures[c.key]
+		return failed
+	})
+	c.second = encryption_sent(t, alice, "m1", map[string]any{"conversation": room, "content": "Second"}, "chat|r2")["id"].(string)
+	if err := ad.machine.CryptoStore.RemoveOutboundGroupSession(context.Background(), id.RoomID(room)); err != nil {
+		t.Fatal(err)
+	}
+	c.third = encryption_sent(t, alice, "m1", map[string]any{"conversation": room, "content": "Third"}, "chat|r3")["id"].(string)
+	wait(t, "THE POINT: the messages that came while the device was closed kept waiting for it", func() bool { return c.waiting(c.second) && c.waiting(c.third) })
+	if shown := log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m3" && e["id"] == c.third }); shown["body"] != "" || shown["encrypted"] != true {
+		t.Errorf("a message shown waiting while the device was closed: %v", shown)
+	}
+	if c.held() != nil {
+		t.Fatal("CONTROL: the device opened while its failure was answered")
+	}
+	return c
+}
+
+// held is the account's device, where it is open.
+func (c *encryption_closing) held() *encryption_matrix {
+	encryption_lock.Lock()
+	defer encryption_lock.Unlock()
+	return encryption_matrices[c.key]
+}
+
+// waiting reports whether a message of the room waits for the device.
+func (c *encryption_closing) waiting(message string) bool {
+	found, _ := encryption_database(c.root).exists("select 1 from pending where account='m3' and room=? and id=?", c.room, message)
+	return found
+}
+
+// read checks that both messages reached the apps decrypted once the device
+// opened, and left their wait.
+func (c *encryption_closing) read(t *testing.T) {
+	t.Helper()
+	for message, body := range map[string]string{c.second: "Second", c.third: "Third"} {
+		got := c.log.find(t, "decrypted", func(e map[string]any) bool { return e["account"] == "m3" && e["id"] == message })
+		if got["body"] != body {
+			t.Errorf("THE POINT: the message read once the device opened: %v", got)
+		}
+	}
+	wait(t, "the messages read leave their wait", func() bool { return !c.waiting(c.second) && !c.waiting(c.third) })
+}
+
+// TestEncryptionLinkedReopened: a linked account's device that fails to open
+// as its session begins is opened as the session goes on, once its failure's
+// time is up. The encrypted messages that came meanwhile wait for it and are
+// read once it opens: one whose key it already held, and one whose key came
+// while it was closed, kept for it. A file it sends to an encrypted room has
+// its key bound to the message that carried it.
+func TestEncryptionLinkedReopened(t *testing.T) {
+	c := encryption_shut(t)
+	// Once the failure's time is up the session opens the device, which
+	// reads both.
+	c.refusing.Store(false)
+	encryption_lock.Lock()
+	delete(encryption_failures, c.key)
+	encryption_lock.Unlock()
+	wait(t, "THE POINT: the device opened during the session", func() bool { return c.held() != nil })
+	c.read(t)
+
+	// A file the linked account sends to the encrypted room is uploaded
+	// encrypted, its key bound to the message once sent.
+	thread, fn := linked_thread(c.root), sl.NewBuiltin("test", nil)
+	uploaded := decoded(t)(api_account_upload(thread, fn, sl.Tuple{sl.String("m3"), sl.Bytes("a picture"), sl.String("image/png")}, []sl.Tuple{{sl.String("name"), sl.String("p.png")}, {sl.String("conversation"), sl.String(c.room)}}))
+	address, _ := uploaded["url"].(string)
+	if !strings.HasPrefix(address, "mxc://") || encryption_file(c.root, "m3", address, encryption_unsent) == nil {
+		t.Fatalf("CONTROL: the file uploaded encrypted, its key kept: %v", uploaded)
+	}
+	sent := decoded(t)(api_account_object_create(thread, fn, sl.Tuple{sl.String("m3"), sl.Value(sl_encode(map[string]any{"conversation": c.room, "file": uploaded}))}, []sl.Tuple{{sl.String("key"), sl.String("chat|lf1")}}))
+	if e := rooms_event(sent["id"].(string)); e == nil || e.Type() != "m.room.encrypted" {
+		t.Fatalf("CONTROL: the file's message sent encrypted: %v", sent)
+	}
+	if row, _ := encryption_database(c.root).row("select event from files where account='m3' and url=?", address); row_string(row, "event") != sent["id"] {
+		t.Errorf("THE POINT: the key of the linked account's file bound to the message that carried it: %v %v", row, sent["id"])
+	}
+}
+
+// TestEncryptionLinkedRestarted: what a closed linked device's syncs brought
+// it outlasts a restart of the server. The server restarts while the device
+// is closed, all it held in memory gone; the next session opens the device,
+// which reads the message whose key it held and the one whose key came while
+// it was closed, and its backlog goes once handed over.
+func TestEncryptionLinkedRestarted(t *testing.T) {
+	c := encryption_shut(t)
+	db := encryption_database(c.root)
+	if kept, _ := db.exists("select 1 from backlog where account='m3' and event!=''"); !kept {
+		t.Fatal("CONTROL: nothing the closed device was sent is kept")
+	}
+	// The server restarts: the session ends, and the devices, their
+	// failures and their openings held in memory go.
+	linked_halted(t, c.root.UID, "m3")
+	encryption_reset()
+	c.refusing.Store(false)
+	linked_start(linked_get(c.root, "m3"))
+	wait(t, "CONTROL: the device opened as the next session began", func() bool { return c.held() != nil })
+	c.read(t)
+	if left, _ := db.exists("select 1 from backlog where account='m3'"); left {
+		t.Error("THE POINT: the backlog kept once handed to the device")
+	}
+}
+
+// TestEncryptionMissKept: what a closed device's syncs brought it is kept in
+// its account's backlog: a sync that brought nothing marks it once, a person
+// whose devices changed is kept once, and what would take the backlog past
+// its bound is let go.
+func TestEncryptionMissKept(t *testing.T) {
+	alice := create_linked_test_env(t)
+	db := encryption_database(alice)
+	kept := func() ([]string, []string, int) {
+		rows, _ := db.rows("select event, person from backlog where account='m9' order by rowid")
+		var events, people []string
+		marks := 0
+		for _, row := range rows {
+			event, person := row_string(row, "event"), row_string(row, "person")
+			switch {
+			case event != "":
+				events = append(events, event)
+			case person != "":
+				people = append(people, person)
+			default:
+				marks++
+			}
+		}
+		return events, people, marks
+	}
+	encryption_miss(alice, "m9", []byte(`{"next_batch":"s1"}`))
+	encryption_miss(alice, "m9", nil)
+	if events, people, marks := kept(); len(events) != 0 || len(people) != 0 || marks != 1 {
+		t.Errorf("THE POINT: syncs that brought nothing mark the device once: %v %v %d", events, people, marks)
+	}
+	large := `{"type":"m.room.encrypted","content":{"padding":"` + strings.Repeat("a", encryption_backlog_maximum/2) + `"}}`
+	small := `{"type":"m.dummy","content":{}}`
+	encryption_miss(alice, "m9", []byte(json_encode(map[string]any{
+		"to_device":    map[string]any{"events": []json.RawMessage{json.RawMessage(large), json.RawMessage(large), json.RawMessage(small)}},
+		"device_lists": map[string]any{"changed": []string{"@bob:example.com", "@bob:example.com", "@carol:example.com"}},
+	})))
+	encryption_miss(alice, "m9", []byte(json_encode(map[string]any{"device_lists": map[string]any{"changed": []string{"@carol:example.com"}}})))
+	events, people, _ := kept()
+	if !slices.Equal(events, []string{large, small}) {
+		t.Errorf("THE POINT: the messages kept within the backlog's bound: %d kept", len(events))
+	}
+	if !slices.Equal(people, []string{"@bob:example.com", "@carol:example.com"}) {
+		t.Errorf("THE POINT: each person whose devices changed kept once: %v", people)
+	}
+}
+
+// TestEncryptionHostedReopened: an encrypted message that comes while a
+// hosted account's device cannot be opened waits for it and is read once it
+// opens: one whose key it held all along, and one whose key was sent to the
+// closed device, which the key store keeps for it. A device another request
+// opened meanwhile is handed back to read the message at once, nothing kept.
+func TestEncryptionHostedReopened(t *testing.T) {
+	_, root, log, room, ad, _ := encryption_pair(t)
+	ctx := context.Background()
+	encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "First"}, "chat|h1")
+	encryption_heard(t, log, "m2", room, "First")
+
+	// Root's device is let go, as at a restart, and cannot be opened again:
+	// its store names a version newer than the library knows.
+	key := root.UID + "|m2"
+	held := func() *encryption_matrix {
+		encryption_lock.Lock()
+		defer encryption_lock.Unlock()
+		return encryption_matrices[key]
+	}
+	encryption_lock.Lock()
+	encryption_matrices[key].end()
+	delete(encryption_matrices, key)
+	encryption_lock.Unlock()
+	store := encryption_database(root)
+	version, _ := store.row("select version, compat from crypto_version")
+	store.exec("update crypto_version set compat=?", row_int(version, "version")+1000)
+	if _, err := encryption_matrix_of(root, "m2"); err == nil {
+		t.Fatal("CONTROL: the device opened")
+	}
+	waiting := func(message string) bool {
+		found, _ := store.exists("select 1 from pending where account='m2' and room=? and id=?", room, message)
+		return found
+	}
+	second := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Second"}, "chat|h2")["id"].(string)
+	if err := ad.machine.CryptoStore.RemoveOutboundGroupSession(ctx, id.RoomID(room)); err != nil {
+		t.Fatal(err)
+	}
+	third := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Third"}, "chat|h3")["id"].(string)
+	wait(t, "THE POINT: the messages that came while the device was closed kept waiting for it", func() bool { return waiting(second) && waiting(third) })
+	if shown := log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == third }); shown["body"] != "" || shown["encrypted"] != true {
+		t.Errorf("a message shown waiting while the device was closed: %v", shown)
+	}
+	if held() != nil {
+		t.Fatal("CONTROL: the device opened while it could not be")
+	}
+
+	// The next request that wants the device opens it, and it reads both.
+	store.exec("update crypto_version set compat=?", version["compat"])
+	if _, err := encryption_matrix_of(root, "m2"); err != nil {
+		t.Fatal(err)
+	}
+	for message, body := range map[string]string{second: "Second", third: "Third"} {
+		got := log.find(t, "decrypted", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == message })
+		if got["body"] != body {
+			t.Errorf("THE POINT: the message read once the device opened: %v", got)
+		}
+	}
+	wait(t, "the messages read leave their wait", func() bool { return !waiting(second) && !waiting(third) })
+	if left, _ := store.exists("select 1 from backlog where account='m2'"); left {
+		t.Error("THE POINT: the device's mark kept once it opened")
+	}
+
+	// A device opened as the message came is handed back to read it with,
+	// nothing kept.
+	late := &matrix_event{ID: "$late", Type: "m.room.encrypted", Sender: "@alice:example.com", Content: map[string]any{"algorithm": "m.megolm.v1.aes-sha2", "session_id": "s"}}
+	if d := encryption_closed(root, "m2", room, late); d == nil || d != held() {
+		t.Errorf("THE POINT: the device opened meanwhile not handed back: %v", d)
+	}
+	if left, _ := store.exists("select 1 from backlog where account='m2'"); left || waiting("$late") {
+		t.Error("THE POINT: a message kept waiting for a device already open")
+	}
+}
+
+// encryption_refusing makes every write to tables of a database fail, as a
+// full disk or a closed handle does, until the answer is called or the test
+// ends.
+func encryption_refusing(t *testing.T, db *DB, tables ...string) func() {
+	t.Helper()
+	var names []string
+	for _, table := range tables {
+		for _, kind := range []string{"insert", "update", "delete"} {
+			name := `"refuse ` + kind + ` ` + table + `"`
+			db.exec("create trigger " + name + " before " + kind + " on " + table + " begin select raise(abort, 'refused'); end")
+			names = append(names, name)
+		}
+	}
+	allow := func() {
+		for _, name := range names {
+			db.exec("drop trigger if exists " + name)
+		}
+	}
+	t.Cleanup(allow)
+	return allow
+}
+
+// unpanicked runs work, failing the test where it panics: a write that
+// panics on a goroutine of the server's own ends the server.
+func unpanicked(t *testing.T, what string, work func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("THE POINT: %s panicked: %v", what, r)
+		}
+	}()
+	work()
+}
+
+// TestEncryptionWritesRefused: the Matrix devices' writes made away from any
+// request - a sync's, a delivery's, a message's read late - fail without
+// ending the server where the database refuses them, and a device whose
+// opening cannot keep its device fails to open, leaving no device in the key
+// store.
+func TestEncryptionWritesRefused(t *testing.T) {
+	_, root, _, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	db := encryption_database(root)
+	// A message root's device read, kept waiting again as if its key had
+	// not come, and one kept waiting that cannot be read back.
+	sent := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Late"}, "chat|w1")
+	late := rooms_matrix_event(rooms_event(sent["id"].(string)))
+	session, _ := late.Content["session_id"].(string)
+	encryption_wait(root, "m2", room, &late)
+	db.exec("insert into pending (account, room, session, id, event, created) values ('m2', ?, ?, '$broken', '{', ?)", room, session, now())
+	// One kept past its thirty days, for the next wait to let go.
+	db.exec("insert into pending (account, room, session, id, event, created) values ('m2', ?, 's0', '$old', '{}', 1)", room)
+	encryption_miss(root, "m2", []byte(`{"to_device":{"events":[{"type":"m.dummy","content":{}}]}}`))
+	allow := encryption_refusing(t, db, "pending", "backlog", "rooms", "files", "devices")
+	unpanicked(t, "keeping an event waiting", func() {
+		encryption_wait(root, "m2", room, &matrix_event{ID: "$other", Type: "m.room.encrypted", Content: map[string]any{"session_id": session}})
+	})
+	unpanicked(t, "keeping what a closed device missed", func() { encryption_miss(root, "m2", []byte(`{"device_lists":{"changed":["@carol:example.com"]}}`)) })
+	unpanicked(t, "keeping a room found encrypted", func() {
+		encryption_record(root, "m2", "!other:example.com", &event.EncryptionEventContent{Algorithm: id.AlgorithmMegolmV1})
+	})
+	unpanicked(t, "keeping a file's key", func() { rd.remember("$file", "mxc://example.com/f", map[string]any{"url": "mxc://example.com/f"}) })
+	unpanicked(t, "keeping where a device's deliveries are taken to", func() {
+		keyring_deliver("@alice:example.com", "@root:example.com", "m.dummy", map[string]json.RawMessage{rd.device: json.RawMessage(`{}`)})
+		rd.poll(ctx)
+	})
+	unpanicked(t, "letting go of the events read late", func() {
+		rd.received(ctx, id.RoomID(room), id.SessionID(session), 0)
+		encryption_running.Wait()
+	})
+	unpanicked(t, "handing a device what it missed", func() {
+		rd.missed(ctx, "")
+		encryption_running.Wait()
+	})
+
+	// A hosted device whose opening cannot keep it fails to open, and leaves
+	// no device of its in the key store.
+	allow()
+	encryption_lock.Lock()
+	encryption_matrices[root.UID+"|m2"].end()
+	delete(encryption_matrices, root.UID+"|m2")
+	encryption_lock.Unlock()
+	db.exec("delete from devices where account='m2'")
+	devices := func() int {
+		return networks_database().integer("select count(*) from devices where user='@root:example.com'")
+	}
+	before := devices()
+	refused := encryption_refusing(t, db, "devices")
+	if _, err := encryption_matrix_of(root, "m2"); err == nil {
+		t.Error("THE POINT: a device opened that could not be kept")
+	}
+	if after := devices(); after != before {
+		t.Errorf("THE POINT: the key store holds %d devices of root's after the failed opening, %d before", after, before)
+	}
+	// So does a linked account's, whose device its session names.
+	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', 'Root', '@root:elsewhere.test', ?, 1, 1, 1)", json_encode(map[string]any{"id": "@root:elsewhere.test", "server": "elsewhere.test", "base": "http://127.0.0.1:1", "token": "mt1", "device": "LINKED"}))
+	unpanicked(t, "opening a linked device that cannot be kept", func() {
+		if _, err := encryption_matrix_of(root, "l1"); err == nil {
+			t.Error("THE POINT: a linked device opened that could not be kept")
+		}
+	})
+	// So does a hosted one whose device the key store refuses to make,
+	// without ending the server: its opening runs on goroutines of the
+	// server's own.
+	refused()
+	encryption_lock.Lock()
+	delete(encryption_failures, root.UID+"|m2")
+	encryption_lock.Unlock()
+	encryption_refusing(t, networks_database(), "devices")
+	unpanicked(t, "opening a hosted device the key store cannot make", func() {
+		if _, err := encryption_matrix_of(root, "m2"); err == nil {
+			t.Error("THE POINT: a hosted device opened that the key store could not make")
+		}
+	})
+	if kept := db.integer("select count(*) from devices where account='m2'"); kept != 0 {
+		t.Errorf("THE POINT: the opening kept %d device rows for a device the key store never made", kept)
 	}
 }
 
@@ -216,6 +1131,29 @@ func TestEncryptionMatrixRecovery(t *testing.T) {
 	}
 	if _, err := ad.recover(ctx, "EsT0 notr eaLk ey00"); !errors.Is(err, encryption_recovery_refused) {
 		t.Errorf("THE POINT: another key refused: %v", err)
+	}
+
+	// The right key, where secret storage has lost the cross-signing key:
+	// failed, said why, not refused.
+	recovering := func() map[string]any {
+		t.Helper()
+		return decoded(t)(api_account_encryption_recover(linked_thread(ad.user), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1"), sl.String(recovery)}, nil))
+	}
+	keys_request(t, "m1", "@alice:example.com", ad.device, "PUT", "user/@alice:example.com/account_data/m.cross_signing.master", map[string]any{})
+	if _, err := ad.recover(ctx, recovery); err == nil || errors.Is(err, encryption_recovery_refused) || errors.Is(err, encryption_recovery_missing) {
+		t.Errorf("THE POINT: a failure other than the key's answered as: %v", err)
+	}
+	if answer := recovering(); answer["failed"] == nil || answer["missing"] != nil {
+		t.Errorf("THE POINT: the app told of the failure: %v", answer)
+	}
+	// No secret storage at all: missing.
+	keys_request(t, "m1", "@alice:example.com", ad.device, "PUT", "user/@alice:example.com/account_data/m.secret_storage.default_key", map[string]any{})
+	if _, err := ad.recover(ctx, recovery); !errors.Is(err, encryption_recovery_missing) {
+		t.Errorf("THE POINT: an account without recovery answered as: %v", err)
+	}
+	// Apps that read only refused are still refused, for one release.
+	if answer := recovering(); answer["missing"] != true || answer["refused"] != true {
+		t.Errorf("THE POINT: the app told of no recovery: %v", answer)
 	}
 }
 
@@ -261,6 +1199,10 @@ func TestEncryptionMatrixVerification(t *testing.T) {
 	})
 	if theirs.Person != "@alice:example.com" {
 		t.Errorf("the request as root sees it: %+v", theirs)
+	}
+	// Root's apps are told of the request without asking.
+	if told := log.find(t, "verification", func(e map[string]any) bool { return e["account"] == "m2" && e["flow"] == theirs.Flow }); told["phase"] != "requested" || told["person"] != "@alice:example.com" {
+		t.Errorf("THE POINT: the request as root's apps are told it: %v", told)
 	}
 	if err := rd.act(ctx, theirs.Flow, "accept"); !errors.Is(err, encryption_signing_needed) {
 		t.Fatalf("THE POINT: a verification accepted without the cross-signing keys: %v", err)
@@ -311,6 +1253,11 @@ func TestEncryptionMatrixVerification(t *testing.T) {
 	}
 	phase(ad, asked.Flow, "done")
 	phase(rd, theirs.Flow, "done")
+	for _, side := range []struct{ account, flow string }{{"m1", asked.Flow}, {"m2", theirs.Flow}} {
+		log.find(t, "verification", func(e map[string]any) bool {
+			return e["account"] == side.account && e["flow"] == side.flow && e["phase"] == "done"
+		})
+	}
 	for _, side := range []struct {
 		d      *encryption_matrix
 		person string
@@ -381,8 +1328,8 @@ func TestEncryptionFunctions(t *testing.T) {
 }
 
 // TestEncryptionForget: an account removed takes its encryption device with
-// it: the keys and sessions kept for it, and a hosted Matrix account's device
-// in the key store.
+// it: the keys and sessions kept for it, what it missed while closed, and a
+// hosted Matrix account's device in the key store.
 func TestEncryptionForget(t *testing.T) {
 	alice, _, _, room, ad, _ := encryption_pair(t)
 	encryption_sent(t, alice, "m1", map[string]any{"conversation": room, "content": "Before"}, "chat|g1")
@@ -390,10 +1337,14 @@ func TestEncryptionForget(t *testing.T) {
 	if kept, _ := db.exists("select 1 from crypto_megolm_inbound_session where account_id='m1'"); !kept {
 		t.Fatal("no room key kept to forget")
 	}
+	encryption_miss(alice, "m1", []byte(`{"to_device":{"events":[{"type":"m.dummy","content":{}}]},"device_lists":{"changed":["@root:example.com"]}}`))
+	if kept, _ := db.exists("select 1 from backlog where account='m1'"); !kept {
+		t.Fatal("CONTROL: no backlog kept to forget")
+	}
 	if _, err := api_account_remove(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, query := range []string{"select 1 from crypto_megolm_inbound_session where account_id='m1'", "select 1 from crypto_account where account_id='m1'", "select 1 from devices where account='m1'"} {
+	for _, query := range []string{"select 1 from crypto_megolm_inbound_session where account_id='m1'", "select 1 from crypto_account where account_id='m1'", "select 1 from devices where account='m1'", "select 1 from backlog where account='m1'"} {
 		if left, _ := db.exists(query); left {
 			t.Errorf("THE POINT: the account's encryption kept: %s", query)
 		}

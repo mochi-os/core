@@ -419,6 +419,19 @@ func (m *xmpp_message) archived(by string) string {
 	return ""
 }
 
+// identifier is the id the apps know a message by, given the id an archive
+// gave it: the id its sender's client gave it, else the stanza's, else the
+// archive's.
+func (m *xmpp_message) identifier(archive string) string {
+	if m.Origin != nil && m.Origin.ID != "" {
+		return m.Origin.ID
+	}
+	if m.ID != "" {
+		return m.ID
+	}
+	return archive
+}
+
 // text is the message's body without the parts a fallback marks as being for
 // clients that do not understand a reply: the quoted message.
 func (m *xmpp_message) text() string {
@@ -957,7 +970,7 @@ func (c *xmpp_client) read(m *xmpp_message, delay *xmpp_delay, sent bool) []map[
 			author, _ = omemo_sender(c.l.id, bare, from.Resourcepart())
 		}
 		if m.Type != "groupchat" || author.String() != "" {
-			omemo_read(c.l.user, c.l.id, m, author, room_address)
+			omemo_read(c.l.user, c.l.id, m, author, room_address, archive)
 		}
 	}
 	events := xmpp_events(m, delay, from, conversation, sender, name, archive, own)
@@ -1010,13 +1023,7 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 			created = stamp.Unix()
 		}
 	}
-	id := m.ID
-	if m.Origin != nil && m.Origin.ID != "" {
-		id = m.Origin.ID
-	}
-	if id == "" {
-		id = archive
-	}
+	id := m.identifier(archive)
 	var events []map[string]any
 	if !own {
 		for _, receipt := range []struct {

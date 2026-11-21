@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/matrix-org/gomatrixserverlib"
@@ -86,12 +87,47 @@ func keys_sync(t *testing.T, user string, device string, since string) map[strin
 // whether they left or the user did, and not while another room is still
 // shared; whether they share a room at the sync decides which; a change of
 // name is neither; and a claim of keys no one has leaves the user out.
+// TestKeyringWritesRefused: the key store's writes that a device's opening
+// reaches on goroutines of the server's own answer a refused write instead
+// of ending the server: the device made, the device taken back, the change
+// recorded and the message queued for the other servers.
+func TestKeyringWritesRefused(t *testing.T) {
+	create_matrix_test_env(t)
+	db := networks_database()
+	allow := encryption_refusing(t, db, "devices")
+	unpanicked(t, "making a device", func() {
+		if _, err := keyring_device("@alice:example.com", "Mochi"); err == nil {
+			t.Error("THE POINT: a device the key store refused was answered as made")
+		}
+	})
+	allow()
+	for _, table := range []string{"devices", "signatures", "changes"} {
+		// A device of its own for each, since a deletion refused part way
+		// has taken the device's row with it.
+		device := must(keyring_device("@alice:example.com", "Mochi"))
+		// A signature of it, for the deletion of its signatures to have one
+		// to refuse.
+		db.exec("insert into signatures (user, target, signer, id, value) values ('@alice:example.com', ?, '@alice:example.com', 'ed25519:K', 'S')", device)
+		allow = encryption_refusing(t, db, table)
+		unpanicked(t, "taking a device back with "+table+" refused", func() {
+			if err := keyring_delete("@alice:example.com", device); err == nil {
+				t.Errorf("THE POINT: a deletion whose %s were refused was answered as done", table)
+			}
+		})
+		allow()
+	}
+	encryption_refusing(t, db, "outbox")
+	unpanicked(t, "queueing a message for another server", func() {
+		federation_queue([]string{"other.example"}, "example.com", "message", "{}")
+	})
+}
+
 func TestKeyringDeviceLists(t *testing.T) {
 	alice, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
 	room, second := r.room("devices", "invite"), r.room("second", "invite")
 	bob, carol := r.user("bob"), r.user("carol")
-	ad := keyring_device("@alice:example.com", "Mochi")
+	ad := must(keyring_device("@alice:example.com", "Mochi"))
 	listed := func(value any, person string) bool {
 		list, _ := value.([]any)
 		return slices.Contains(list, any(person))
@@ -193,8 +229,8 @@ func keys_hosted_pair(t *testing.T) (alice *User, root *User, ad string, rd stri
 	made := decoded(t)(api_account_room_create(thread, fn, sl.Tuple{sl.String("m1"), sl.NewList([]sl.Value{sl.String("@root:example.com")})}, nil))
 	room = made["conversation"].(string)
 	decoded(t)(api_account_room_join(rooted, fn, sl.Tuple{sl.String("m2"), sl.String(room)}, nil))
-	ad = keyring_device("@alice:example.com", "Mochi")
-	rd = keyring_device("@root:example.com", "Mochi")
+	ad = must(keyring_device("@alice:example.com", "Mochi"))
+	rd = must(keyring_device("@root:example.com", "Mochi"))
 	return
 }
 
@@ -295,12 +331,56 @@ func TestKeyringDevices(t *testing.T) {
 		t.Error("THE POINT: what the device said it has is still kept")
 	}
 
-	keyring_delete("@alice:example.com", ad)
+	must(keyring_delete("@alice:example.com", ad))
 	if keyring_known("@alice:example.com", ad) {
 		t.Error("THE POINT: the device outlived its holder")
 	}
 	if _, body := keys_request(t, "m2", "@root:example.com", rd, "POST", "keys/query", map[string]any{"device_keys": map[string]any{"@alice:example.com": []any{}}}); len(body["device_keys"].(map[string]any)["@alice:example.com"].(map[string]any)) != 0 {
 		t.Errorf("the deleted device's keys are still read: %v", body)
+	}
+}
+
+// TestKeyringClaimedOnce: claims of one device's one-time keys made at once
+// are each given a key of their own, which the device accepts once; and the
+// algorithm claimed is matched as written, a key of another algorithm whose
+// name the claim's underscore would match never given.
+func TestKeyringClaimedOnce(t *testing.T) {
+	_, _, ad, rd, _ := keys_hosted_pair(t)
+	device := create_olm_key(t)
+	onetime := map[string]any{}
+	for i := range 200 {
+		id := fmt.Sprintf("AAAA%03d", i)
+		onetime["signed_curve25519:"+id] = device.sign(t, map[string]any{"key": "otk" + id}, "@alice:example.com", "ed25519:"+ad)
+	}
+	// Ordered before the others, so a wildcard would take it first.
+	onetime["signedXcurve25519:AAAAAA"] = device.sign(t, map[string]any{"key": "other"}, "@alice:example.com", "ed25519:"+ad)
+	if status, body := keys_request(t, "m1", "@alice:example.com", ad, "POST", "keys/upload", map[string]any{"device_keys": device.device_keys(t, "@alice:example.com", ad), "one_time_keys": onetime}); status != 200 {
+		t.Fatalf("the upload: %d %v", status, body)
+	}
+	claim := map[string]any{"one_time_keys": map[string]any{"@alice:example.com": map[string]any{ad: "signed_curve25519"}}}
+	var lock sync.Mutex
+	var claimed []string
+	var group sync.WaitGroup
+	for range 200 {
+		group.Go(func() {
+			_, body := keys_request(t, "m2", "@root:example.com", rd, "POST", "keys/claim", claim)
+			got, _ := body["one_time_keys"].(map[string]any)["@alice:example.com"].(map[string]any)[ad].(map[string]any)
+			lock.Lock()
+			defer lock.Unlock()
+			for id := range got {
+				claimed = append(claimed, id)
+			}
+		})
+	}
+	group.Wait()
+	slices.Sort(claimed)
+	if distinct := slices.Compact(slices.Clone(claimed)); len(claimed) != 200 || len(distinct) != 200 {
+		t.Errorf("THE POINT: each claim given a key of its own: %d claimed, %d distinct", len(claimed), len(distinct))
+	}
+	for _, id := range claimed {
+		if !strings.HasPrefix(id, "signed_curve25519:") {
+			t.Errorf("THE POINT: a key of another algorithm given: %s", id)
+		}
 	}
 }
 
@@ -431,6 +511,38 @@ func TestKeyringBackup(t *testing.T) {
 	if _, one := keys_request(t, "m1", "@alice:example.com", ad, "GET", "room_keys/keys/"+room+"/s1?version=1", nil); !strings.Contains(string(mustjson(one)), "early") {
 		t.Errorf("a session read alone: %v", one)
 	}
+	// One room's sessions put by the room's path, its sessions the body.
+	if status, body := keys_request(t, "m1", "@alice:example.com", ad, "PUT", "room_keys/keys/"+room+"?version=1", map[string]any{"sessions": map[string]any{"s3": key(0, "by room"), "s4": key(0, "by room too")}}); status != 200 || fmt.Sprint(body["count"]) != "4" {
+		t.Errorf("THE POINT: a room's sessions put by its path: %d %v", status, body)
+	}
+	if _, three := keys_request(t, "m1", "@alice:example.com", ad, "GET", "room_keys/keys/"+room+"/s3?version=1", nil); !strings.Contains(string(mustjson(three)), "by room") {
+		t.Errorf("THE POINT: a session put by its room's path read back: %v", three)
+	}
+	// A body shaped for another path names no session, and is refused.
+	if status, body := keys_request(t, "m1", "@alice:example.com", ad, "PUT", "room_keys/keys/"+room+"?version=1", map[string]any{"rooms": map[string]any{room: map[string]any{"sessions": map[string]any{"s5": key(0, "lost")}}}}); status != 400 || body["errcode"] != "M_BAD_JSON" {
+		t.Errorf("THE POINT: a put that names no session answered: %d %v", status, body)
+	}
+	other := "!other:example.com"
+	keys_request(t, "m1", "@alice:example.com", ad, "PUT", "room_keys/keys?version=1", map[string]any{"rooms": map[string]any{other: map[string]any{"sessions": map[string]any{"s6": key(0, "elsewhere")}}}})
+	// A delete takes what its path names, and answers what remains.
+	remaining := func(path string, want string) {
+		t.Helper()
+		if status, body := keys_request(t, "m1", "@alice:example.com", ad, "DELETE", path, nil); status != 200 || fmt.Sprint(body["count"]) != want {
+			t.Errorf("THE POINT: %s left %v of the backup's keys, want %s: %d", path, body["count"], want, status)
+		}
+	}
+	remaining("room_keys/keys/"+room+"/s3?version=1", "4")
+	if status, _ := keys_request(t, "m1", "@alice:example.com", ad, "GET", "room_keys/keys/"+room+"/s3?version=1", nil); status != 404 {
+		t.Errorf("the session deleted is still read: %d", status)
+	}
+	if _, four := keys_request(t, "m1", "@alice:example.com", ad, "GET", "room_keys/keys/"+room+"/s4?version=1", nil); !strings.Contains(string(mustjson(four)), "by room too") {
+		t.Errorf("THE POINT: the room's other session deleted with one: %v", four)
+	}
+	remaining("room_keys/keys/"+room+"?version=1", "1")
+	if _, kept := keys_request(t, "m1", "@alice:example.com", ad, "GET", "room_keys/keys/"+other+"/s6?version=1", nil); !strings.Contains(string(mustjson(kept)), "elsewhere") {
+		t.Errorf("THE POINT: another room's session deleted with a room: %v", kept)
+	}
+	remaining("room_keys/keys?version=1", "0")
 
 	data := map[string]any{"key": "default"}
 	if status, _ := keys_request(t, "m1", "@alice:example.com", ad, "PUT", "user/@alice:example.com/account_data/m.secret_storage.default_key", data); status != 200 {
@@ -472,7 +584,7 @@ func TestKeyringFederation(t *testing.T) {
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
 	room := r.room("talk", "invite")
 	matrix_join(t, r, alice, room)
-	ad := keyring_device("@alice:example.com", "Mochi")
+	ad := must(keyring_device("@alice:example.com", "Mochi"))
 	position := fmt.Sprint(keys_sync(t, "@alice:example.com", ad, "")["next"])
 	device := create_olm_key(t)
 	keys_request(t, "m1", "@alice:example.com", ad, "POST", "keys/upload", map[string]any{

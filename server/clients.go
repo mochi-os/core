@@ -75,9 +75,9 @@ func clients_forget(user *User, id string, address string) {
 	db := networks_database()
 	devices, _ := db.rows("select device from devices where user=?", address)
 	for _, row := range devices {
-		keyring_delete(address, row_string(row, "device"))
+		must(keyring_delete(address, row_string(row, "device")))
 	}
-	for _, table := range []string{"pushers", "presences", "onetime", "fallbacks", "messages", "signing", "signatures", "backups", "sessions", "data"} {
+	for _, table := range []string{"pushers", "presences", "onetime", "fallbacks", "messages", "signing", "signatures", "backups", "sessions"} {
 		db.exec("delete from "+table+" where user=?", address)
 	}
 	db.exec("delete from presence where account=?", id)
@@ -344,13 +344,7 @@ type clients_session struct {
 // refusal. A token past its life is refused as a soft logout, which tells
 // the client to refresh.
 func clients_authenticate(c *gin.Context) *clients_session {
-	raw := ""
-	if scheme, value, found := strings.Cut(c.GetHeader("Authorization"), " "); found && strings.EqualFold(scheme, "Bearer") {
-		raw = strings.TrimSpace(value)
-	}
-	if raw == "" {
-		raw = c.Query("access_token")
-	}
+	raw := clients_credential(c)
 	if raw == "" {
 		clients_error(c, http.StatusUnauthorized, "M_MISSING_TOKEN", "Missing access token")
 		return nil
@@ -382,6 +376,15 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	user := user_by_uid(t.User)
 	if user == nil {
 		return refuse(false)
+	}
+	// A user whose files a restore is replacing is asked to come back, as
+	// every other way in asks them, and their client keeps its session: a
+	// Matrix client syncs without pause, and would open their files mid-swap.
+	// One closing keeps signing in, as their account's data is still theirs.
+	if user_pending(user) {
+		c.Header("Retry-After", "60")
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account is being restored")
+		return nil
 	}
 	h := matrix_hosted_of(user, account_hosted_get(user, t.Account))
 	if h == nil {
@@ -662,6 +665,22 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 		if !ok {
 			return
 		}
+		// Replacing the account's master cross-signing key replaces its
+		// identity, so one access token is not enough: the account's
+		// password is asked for, as the specification has it. A device
+		// signed in through the sign-in server has no password to give and
+		// is refused, until the specification's m.oauth stage, which
+		// approves the reset at the account's management page, is offered.
+		// Core's own device asks the key store in process and is not asked.
+		if route == "POST keys/device_signing/upload" && keyring_replacing(s.h.address, body) {
+			var request struct {
+				Auth json.RawMessage `json:"auth"`
+			}
+			json.Unmarshal(body, &request)
+			if !clients_interactive(c, s, request.Auth) {
+				return
+			}
+		}
 		escaped := make([]string, len(parts))
 		for i, part := range parts {
 			escaped[i] = url.PathEscape(part)
@@ -693,8 +712,8 @@ func clients_versions(c *gin.Context) {
 // clients_capabilities is what the server lets a client do.
 func clients_capabilities(c *gin.Context) {
 	available := map[string]string{}
-	for version, v := range gomatrixserverlib.RoomVersions() {
-		if v.Stable() {
+	for _, version := range rooms_supported() {
+		if v, err := gomatrixserverlib.GetRoomVersion(version); err == nil && v.Stable() {
 			available[string(version)] = "stable"
 		} else {
 			available[string(version)] = "unstable"
@@ -747,6 +766,11 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 	if !strings.HasPrefix(address, "@") {
 		address = "@" + name + ":" + string(domain)
 	}
+	ip := rate_limit_client_ip(c)
+	if !rate_limit_password(ip, "matrix") {
+		clients_limited(c, ip)
+		return
+	}
 	user, row, password := password_check("matrix", address, clients_password(address, body.Password))
 	if user == nil {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
@@ -757,6 +781,7 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
 		return
 	}
+	rate_limit_login.reset(ip)
 	label := strings.TrimSpace(body.Name)
 	if label == "" {
 		label = password.Name
@@ -1026,12 +1051,26 @@ func clients_interactive(c *gin.Context, s *clients_session, raw json.RawMessage
 		c.JSON(http.StatusUnauthorized, flows)
 		return false
 	}
+	ip := rate_limit_client_ip(c)
+	if !rate_limit_password(ip, "matrix") {
+		clients_limited(c, ip)
+		return false
+	}
 	if user, row, _ := password_check("matrix", s.h.address, clients_password(s.h.address, auth.Password)); user == nil || user.UID != s.user.UID || row_string(row, "id") != s.h.id {
 		flows["errcode"], flows["error"] = "M_FORBIDDEN", "The password is wrong" // i18n-ok: Matrix error codes and their text are protocol, read by clients
 		c.JSON(http.StatusUnauthorized, flows)
 		return false
 	}
+	rate_limit_login.reset(ip)
 	return true
+}
+
+// clients_limited refuses a password tried from an address that has had its
+// tries (rate_limit_password), saying when it may try again.
+func clients_limited(c *gin.Context, ip string) {
+	wait := max(rate_limit_login.retry(ip), 1)
+	c.Header("Retry-After", strconv.Itoa(wait))
+	c.JSON(http.StatusTooManyRequests, map[string]any{"errcode": "M_LIMIT_EXCEEDED", "error": "Too many sign-in attempts", "retry_after_ms": wait * 1000}) // i18n-ok: Matrix error codes and their text are protocol, read by clients
 }
 
 // === Devices ===
@@ -1086,7 +1125,7 @@ func clients_device(c *gin.Context, s *clients_session, device string) {
 			if raw := row_string(keys, "keys"); raw != "" {
 				held = json.RawMessage(raw)
 			}
-			keyring_changed(s.h.address, device, held, false)
+			must(keyring_changed(s.h.address, device, held, false))
 			clients_wake()
 		}
 		c.JSON(http.StatusOK, map[string]any{})
@@ -1131,7 +1170,7 @@ func clients_device_delete(s *clients_session, device string) bool {
 		token_delete(row_string(row, "hash"))
 	}
 	pushers_device_forget(s, device)
-	keyring_delete(s.h.address, device)
+	must(keyring_delete(s.h.address, device))
 	clients_wake()
 	return true
 }
@@ -1143,6 +1182,27 @@ func clients_key_changes(c *gin.Context, s *clients_session) {
 	rows, _ := networks_database().rows("select user, viewer, gone from changes where id>? and id<=? order by id", from.changes, to.changes)
 	changed, left := keyring_tally(s.h.address, rows)
 	c.JSON(http.StatusOK, map[string]any{"changed": changed, "left": left})
+}
+
+// clients_credential is the access token a request carries, or "".
+func clients_credential(c *gin.Context) string {
+	if scheme, value, found := strings.Cut(c.GetHeader("Authorization"), " "); found && strings.EqualFold(scheme, "Bearer") {
+		if raw := strings.TrimSpace(value); raw != "" {
+			return raw
+		}
+	}
+	return c.Query("access_token")
+}
+
+// clients_identified says whether a request carries the access token of a
+// device signed in here, answering it nothing either way.
+func clients_identified(c *gin.Context) bool {
+	raw := clients_credential(c)
+	if raw == "" {
+		return false
+	}
+	t := token_lookup(raw)
+	return t != nil && t.Kind == token_signin && t.Network == "matrix" && t.Device != ""
 }
 
 // === Profiles ===
@@ -1157,23 +1217,22 @@ func clients_profile_get(c *gin.Context, domain spec.ServerName, person string, 
 	}
 	profile := map[string]any{}
 	if federation_local(address.Domain()) {
-		if standin := bridge_standin_of(person); standin != nil {
-			profile["displayname"] = row_string(standin, "name")
-			if avatar := row_string(standin, "avatar"); avatar != "" {
-				profile["avatar_url"] = avatar
-			}
-		} else {
-			user, account := federation_user(person)
-			if user == nil {
-				clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No one is at that address")
-				return
-			}
-			profile["displayname"] = rooms_display(user, account)
-			if avatar := clients_avatar(user, account); avatar != "" {
-				profile["avatar_url"] = avatar
-			}
+		name, avatar, found := rooms_profile_local(person)
+		if !found {
+			clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No one is at that address")
+			return
+		}
+		profile["displayname"] = name
+		if avatar != "" {
+			profile["avatar_url"] = avatar
 		}
 	} else {
+		// Asking a server the caller names: anyone may, as the
+		// specification has it, but one not signed in only so often.
+		if !clients_identified(c) && !rate_limit_profile.allow(rate_limit_client_ip(c)) {
+			clients_error(c, http.StatusTooManyRequests, "M_LIMIT_EXCEEDED", "Too many profile lookups")
+			return
+		}
 		found, err := federation_client().LookupProfile(c.Request.Context(), domain, address.Domain(), person, "")
 		if err != nil {
 			debug("Matrix profile of %s not read: %v", person, err)
@@ -1250,8 +1309,10 @@ func clients_profile_set(c *gin.Context, s *clients_session, person string, fiel
 // === Presence ===
 
 // clients_presence answers someone's presence - an account here shows its
-// user's in Mochi, or nothing where the user does not share it - or takes a
-// client's word on its own, which Mochi's presence is made of elsewhere.
+// user's in Mochi, or nothing where the user does not share it - to the user
+// themselves and to those they share a joined room with, as /sync shows it,
+// or takes a client's word on its own, which Mochi's presence is made of
+// elsewhere.
 func clients_presence(c *gin.Context, s *clients_session, person string) {
 	if c.Request.Method == "PUT" {
 		if person != s.h.address {
@@ -1271,6 +1332,10 @@ func clients_presence(c *gin.Context, s *clients_session, person string) {
 		}
 		clients_present(s, body.Presence, body.Message, false)
 		c.JSON(http.StatusOK, map[string]any{})
+		return
+	}
+	if person != s.h.address && !signals_sharing(s.h.address)[person] {
+		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "You are not allowed to see their presence")
 		return
 	}
 	answer := map[string]any{"presence": "offline"}
@@ -1612,6 +1677,10 @@ func clients_media(c *gin.Context, parts []string) {
 		address, _ := spec.NewUserID(s.h.address, true)
 		kind := c.ContentType()
 		stored, err := content_store(s.user, string(address.Domain()), data, kind, c.Query("filename"))
+		if errors.Is(err, storage_exceeded) {
+			clients_error(c, http.StatusForbidden, "M_RESOURCE_LIMIT_EXCEEDED", "The file does not fit the storage left to the account")
+			return
+		}
 		if err != nil {
 			clients_error(c, http.StatusBadRequest, "M_UNKNOWN", "The file could not be kept")
 			return

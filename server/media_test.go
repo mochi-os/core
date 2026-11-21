@@ -280,3 +280,31 @@ func TestMediaSentCompressed(t *testing.T) {
 		t.Errorf("an answer with no middleware taken to be encoded")
 	}
 }
+
+// TestMediaStoreQuota: a file kept for a hosted fediverse account is held to
+// the user's storage quota: charged once kept, refused where it does not fit.
+func TestMediaStoreQuota(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	thread := create_acting_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	saved := file_maximum_storage
+	t.Cleanup(func() { file_maximum_storage = saved; storage_forget(alice.UID) })
+	storage_forget(alice.UID)
+	used, err := dir_size(user_storage_dir(alice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file_maximum_storage = used + 100
+	if _, err := api_account_upload(thread, fn, sl.Tuple{sl.String("f1"), sl.Bytes(strings.Repeat("a", 60)), sl.String("image/png")}, nil); err != nil {
+		t.Fatalf("CONTROL: an upload that fits: %v", err)
+	}
+	if remaining, _ := storage_remaining(nil, alice); remaining > 40 {
+		t.Errorf("THE POINT: the file kept was not charged: %d left", remaining)
+	}
+	if _, err := api_account_upload(thread, fn, sl.Tuple{sl.String("f1"), sl.Bytes(strings.Repeat("b", 60)), sl.String("image/png")}, nil); err == nil || !strings.Contains(err.Error(), storage_exceeded.Error()) {
+		t.Errorf("THE POINT: an upload past the quota: %v", err)
+	}
+	if rows, _ := db_user(alice, "user").rows("select id from media"); len(rows) != 1 {
+		t.Errorf("THE POINT: %d files kept, want the one that fit", len(rows))
+	}
+}

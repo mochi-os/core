@@ -55,6 +55,16 @@ var (
 		window:  300,
 	}
 
+	// Matrix profile lookups of someone on another server made without
+	// signing in, which the specification lets anyone make: 30 per minute
+	// per address. Each has this server resolve and reach a server the caller
+	// names.
+	rate_limit_profile = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   30,
+		window:  60,
+	}
+
 	// Login-code sends, keyed on the account rather than the IP: 5 per 15 minutes.
 	// code_send is reachable from /_/auth/code and from mochi.user.code.send(), so
 	// the limit lives on the shared function. Each send leaves an hour-long code
@@ -687,6 +697,20 @@ func account_gate_settle(c *gin.Context, uid string, verified bool) {
 	account_shared.done(uid, verified)
 }
 
+// rate_limit_password charges one password tried from a client address to the
+// sign-in limit, which every way of signing in shares, the other networks'
+// protocols with Mochi's own, and audits the address once it has had its
+// tries: false where it has. The caller answers the refusal in its protocol's
+// terms, and lets the address go (rate_limit_login.reset) once a password is
+// right.
+func rate_limit_password(ip string, network string) bool {
+	if rate_limit_login.allow(ip) {
+		return true
+	}
+	audit_repeated_failures(ip, rate_limit_login.limit, network)
+	return false
+}
+
 // Middleware for login rate limiting (stricter)
 func rate_limit_login_middleware(c *gin.Context) {
 	ip := rate_limit_client_ip(c)
@@ -730,6 +754,7 @@ func ratelimit_manager() {
 		// AND the client address, so its ceiling is the address space.
 		rate_limit_directory_sync.cleanup()
 		rate_limit_directory_push.cleanup()
+		rate_limit_profile.cleanup()
 		rate_limit_entity_create.cleanup()
 		rate_limit_remote_entity.cleanup()
 		rate_limit_stream_client.cleanup()

@@ -113,11 +113,8 @@ func clients_previous(event gomatrixserverlib.PDU) gomatrixserverlib.PDU {
 
 // clients_redaction is the event that redacted one, or nil.
 func clients_redaction(event gomatrixserverlib.PDU) gomatrixserverlib.PDU {
-	rows, _ := networks_database().rows("select id from events where room=? and type=? and body like ? limit 5", event.RoomID().String(), spec.MRoomRedaction, "%"+event.EventID()+"%")
-	for _, row := range rows {
-		if redaction := rooms_event(row_string(row, "id")); redaction != nil && clients_redacts(redaction) == event.EventID() {
-			return redaction
-		}
+	if redactions := rooms_redactions(event.RoomID().String(), event.EventID()); len(redactions) > 0 {
+		return redactions[0]
 	}
 	return nil
 }
@@ -208,49 +205,221 @@ func clients_leaving(event gomatrixserverlib.PDU, user string) string {
 	return json_encode([]any{clients_event(event, user, "", false)})
 }
 
-// clients_window is the part of a room's timeline a user may see, by
-// position: from the start where its history is shared, else from their
-// first invitation or join, as its visibility says; to their leaving where
-// they have left.
-func clients_window(room string, user string) (int64, int64) {
-	db := networks_database()
-	rows, _ := db.rows("select s.position, e.membership from stream s join events e on e.id=s.event where s.room=? and e.type='m.room.member' and e.key=? order by s.position", room, user)
-	// From the start, history fetched from other servers below it included,
-	// where the room shares its history.
-	floor, ceiling := int64(-clients_unbounded), int64(clients_unbounded)
-	visibility := clients_state_content(room, "m.room.history_visibility", "")["history_visibility"]
-	invited, joined := int64(0), int64(0)
+// clients_scan bounds how many events of a room's timeline one request reads
+// looking for those its user may see: a page read short of it ends where the
+// reading stopped, for the next page to go on from.
+var clients_scan = 1000
+
+// A clients_judge decides which events of a room one user may read, as the
+// specification has it: what was world readable to anyone; otherwise an
+// event at which they were joined, or invited where the room shared its
+// history with the invited, or, where it shared it with members, one before a
+// join of theirs; and their own membership events. One who left reads
+// nothing past their leaving. The visibility and their membership are read
+// from the state at each event, which the events between two changes of the
+// room's state share, so each snapshot is read once; an accepted state event
+// is read against the state it makes, as Synapse reads it. The past fetched
+// from other servers, below the timeline, has no state kept, and is read
+// against the room's visibility now as of someone who was not joined.
+type clients_judge struct {
+	room    string
+	user    string
+	join    int64
+	joined  bool
+	ceiling int64
+	seen    map[int64]clients_standing
+}
+
+// A clients_standing is a room's history visibility at an event and the
+// user's membership there.
+type clients_standing struct {
+	visibility string
+	membership string
+}
+
+// clients_judging is a judge of a room's events for a user: their latest
+// join, and their leaving where they left.
+func clients_judging(room string, user string) *clients_judge {
+	j := &clients_judge{room: room, user: user, ceiling: clients_unbounded, seen: map[int64]clients_standing{}}
+	rows, _ := networks_database().rows("select s.position, e.membership from stream s join events e on e.id=s.event where s.room=? and e.type='m.room.member' and e.key=? order by s.position", room, user)
 	for _, row := range rows {
-		switch row_string(row, "membership") {
-		case spec.Invite:
-			if invited == 0 {
-				invited = row_int(row, "position")
-			}
-		case spec.Join:
-			if joined == 0 {
-				joined = row_int(row, "position")
-			}
-		}
-	}
-	switch visibility {
-	case "joined":
-		floor = joined
-	case "invited":
-		floor = invited
-		if floor == 0 || (joined > 0 && joined < floor) {
-			floor = joined
+		if row_string(row, "membership") == spec.Join {
+			j.join, j.joined = row_int(row, "position"), true
 		}
 	}
 	switch rooms_membership(room, user) {
 	case spec.Leave, spec.Ban:
 		if len(rows) > 0 {
-			ceiling = row_int(rows[len(rows)-1], "position")
+			j.ceiling = row_int(rows[len(rows)-1], "position")
 		}
-	case spec.Join, spec.Invite:
-	default:
-		ceiling = 0
 	}
-	return floor, ceiling
+	return j
+}
+
+// standing is the visibility and the user's membership in a state; where none
+// is kept, the room's visibility now and no membership.
+func (j *clients_judge) standing(snapshot int64, state rooms_state) clients_standing {
+	if state == nil {
+		if snapshot <= 0 {
+			state = rooms_current_view(j.room)
+		} else {
+			state = rooms_snapshot_view(snapshot)
+		}
+	}
+	out := clients_standing{visibility: "shared"}
+	if event := rooms_event(state[rooms_key(spec.MRoomHistoryVisibility, "")]); event != nil {
+		if value, err := event.HistoryVisibility(); err == nil {
+			out.visibility = string(value)
+		}
+	}
+	if snapshot > 0 {
+		if id := state[rooms_key(spec.MRoomMember, j.user)]; id != "" {
+			row, _ := networks_database().row("select membership from events where id=?", id)
+			out.membership = row_string(row, "membership")
+		}
+	}
+	return out
+}
+
+// decide is the rule for an event at a position, kept with the state before
+// it (0 where none is) and changing the state where it is an accepted state
+// event.
+func (j *clients_judge) decide(position int64, id string, kind string, key any, before int64, rejected bool) bool {
+	if position > j.ceiling {
+		return false
+	}
+	state, keyed := key.(string)
+	if kind == spec.MRoomMember && keyed && state == j.user {
+		return true
+	}
+	if before < 0 {
+		before = 0
+	}
+	var standing clients_standing
+	if before > 0 && keyed && !rejected {
+		at := rooms_snapshot(before)
+		at[rooms_key(kind, state)] = id
+		standing = j.standing(before, at)
+	} else if held, found := j.seen[before]; found {
+		standing = held
+	} else {
+		standing = j.standing(before, nil)
+		j.seen[before] = standing
+	}
+	switch {
+	case standing.visibility == "world_readable", standing.membership == spec.Join:
+		return true
+	case standing.visibility == "invited" && standing.membership == spec.Invite:
+		return true
+	case standing.visibility == "shared" && j.joined && j.join > position:
+		return true
+	}
+	return false
+}
+
+// allows says whether the user may read a stored event at a position.
+func (j *clients_judge) allows(position int64, id string) bool {
+	row, _ := networks_database().row("select type, key, rejected, before from events where id=?", id)
+	if row == nil {
+		return false
+	}
+	return j.decide(position, id, row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0)
+}
+
+// earlier says whether the user may read the room's past fetched from other
+// servers, below all of its timeline here.
+func (j *clients_judge) earlier() bool {
+	return j.decide(-clients_unbounded, "", "", nil, 0, false)
+}
+
+// clients_readable is a page of a room's timeline between two positions, both
+// excluded, newest first when backwards: up to a limit of the events a judge
+// lets its user read, reading no more than clients_scan events. It answers
+// them, the position read to - the bound it started from where it read
+// nothing - and whether the timeline may go on past it, the reading having
+// stopped at the limit or the scan's end before the timeline's.
+func clients_readable(judge *clients_judge, after int64, before int64, limit int, backwards bool) ([]clients_entry, int64, bool) {
+	return clients_readable_narrowed(judge, nil, after, before, limit, backwards)
+}
+
+// A clients_narrowing narrows what clients_readable_narrowed reads of a
+// room's timeline to the events relating to others: conditions on r, their
+// rows of relations, and the values the conditions take.
+type clients_narrowing struct {
+	where string
+	args  []any
+}
+
+// clients_readable_narrowed is clients_readable of the events a narrowing
+// lets through, read through their relations rather than the whole timeline.
+func clients_readable_narrowed(judge *clients_judge, narrowing *clients_narrowing, after int64, before int64, limit int, backwards bool) ([]clients_entry, int64, bool) {
+	order := "asc"
+	reached := after
+	if backwards {
+		order = "desc"
+		reached = before
+	}
+	// The relations are walked first, and only the events they lead to read
+	// of the room's timeline.
+	from, where, args := "stream s join events e on e.id=s.event", "s.room=?", []any{judge.room}
+	if narrowing != nil {
+		from = "relations r cross join stream s on s.event=r.event cross join events e on e.id=s.event"
+		where = narrowing.where + " and s.room=?"
+		args = append(slices.Clone(narrowing.args), judge.room)
+	}
+	db := networks_database()
+	var out []clients_entry
+	for read := 0; len(out) < limit; {
+		if read >= clients_scan {
+			return out, reached, true
+		}
+		page := min(clients_scan-read, limit-len(out)+clients_history_maximum)
+		rows, _ := db.rows("select s.position, s.event, e.type, e.key, e.rejected, e.before from "+from+" where "+where+" and s.position>? and s.position<? order by s.position "+order+" limit ?", append(slices.Clone(args), after, before, page)...)
+		var ids []string
+		for _, row := range rows {
+			if judge.decide(row_int(row, "position"), row_string(row, "event"), row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0) {
+				ids = append(ids, row_string(row, "event"))
+			}
+		}
+		loaded := rooms_events(ids)
+		for _, row := range rows {
+			read++
+			reached = row_int(row, "position")
+			if backwards {
+				before = reached
+			} else {
+				after = reached
+			}
+			if event := loaded[row_string(row, "event")]; event != nil {
+				out = append(out, clients_entry{reached, event})
+				if len(out) == limit {
+					return out, reached, true
+				}
+			}
+		}
+		if len(rows) < page {
+			return out, reached, false
+		}
+	}
+	return out, reached, false
+}
+
+// clients_recent is the latest of a room's timeline between two positions
+// that a judge lets its user read, oldest first and up to a limit, whether
+// more of it came before, and the position paging back from it goes on from:
+// the earliest given, or where the reading stopped short of one more.
+func clients_recent(judge *clients_judge, after int64, before int64, limit int) ([]clients_entry, bool, int64) {
+	timeline, reached, more := clients_readable(judge, after, before, limit+1, true)
+	cut := len(timeline) > limit
+	if cut {
+		timeline = timeline[:limit]
+	}
+	slices.Reverse(timeline)
+	back := reached
+	if (cut || !more) && len(timeline) > 0 {
+		back = timeline[0].position
+	}
+	return timeline, more, back
 }
 
 // clients_state_content is a state event's content in a room's current
@@ -300,18 +469,35 @@ func clients_position(event string) int64 {
 	return row_int(row, "position")
 }
 
-// clients_visible is an event the user may see, by its id, or nil.
+// clients_visible is an event of a room the user may see, by its id, or nil.
 func clients_visible(room string, user string, id string) gomatrixserverlib.PDU {
-	position := clients_position(id)
-	floor, ceiling := clients_window(room, user)
-	if position == 0 || position < floor || position > ceiling {
+	return clients_judging(room, user).visible(id)
+}
+
+// visible is an event of the judge's room its user may read, by its id, or
+// nil.
+func (j *clients_judge) visible(id string) gomatrixserverlib.PDU {
+	row, _ := networks_database().row("select position from stream where event=? and room=?", id, j.room)
+	if row == nil || !j.allows(row_int(row, "position"), id) {
 		return nil
 	}
-	event := rooms_event(id)
-	if event == nil || event.RoomID().String() != room {
-		return nil
+	return rooms_event(id)
+}
+
+// clients_state_seen is a room's state as a user may read it: as it is now
+// for one in the room, and as it was at their leaving for one who left or
+// was put out, as the specification gives a departed user, never the room's
+// later state.
+func clients_state_seen(room string, user string) rooms_state {
+	current, _ := rooms_current(room)
+	switch rooms_membership(room, user) {
+	case spec.Leave, spec.Ban:
+		if state, ok := rooms_after(current[rooms_key(spec.MRoomMember, user)]); ok {
+			return state
+		}
+		return rooms_state{}
 	}
-	return event
+	return current
 }
 
 // clients_member checks a user is in a room, or was and may still read its
@@ -395,7 +581,8 @@ func clients_rooms_dispatch(c *gin.Context, s *clients_session, parts []string) 
 			clients_error(c, http.StatusBadRequest, "M_UNKNOWN", "Leave the room first")
 			return true
 		}
-		clients_setting_set(s.h.address, room, "org.mochi.forgotten", json.RawMessage(`{"forgotten":true}`))
+		// The mark names the leave forgotten: a later one is not.
+		clients_setting_set(s.h.address, room, "org.mochi.forgotten", json.RawMessage(json_encode(map[string]any{"forgotten": true, "event": clients_member_event(room, s.h.address)})))
 		c.JSON(http.StatusOK, map[string]any{})
 	case method == "GET" && len(rest) == 1 && (rest[0] == "members" || rest[0] == "joined_members"):
 		clients_members(c, s, room, rest[0] == "joined_members")
@@ -403,8 +590,7 @@ func clients_rooms_dispatch(c *gin.Context, s *clients_session, parts []string) 
 		if !clients_member(c, s, room) {
 			return true
 		}
-		state, _ := rooms_current(room)
-		c.JSON(http.StatusOK, clients_events(rooms_list(state), s.h.address, s.device, true))
+		c.JSON(http.StatusOK, clients_events(rooms_list(clients_state_seen(room, s.h.address)), s.h.address, s.device, true))
 	case len(rest) >= 2 && rest[0] == "state":
 		key := ""
 		if len(rest) >= 3 {
@@ -479,8 +665,8 @@ func clients_report(c *gin.Context, s *clients_session, room string, id string) 
 	}
 	r := report{Network: "matrix", Reporter: s.h.address, Room: room, Comment: body.Reason}
 	if id != "" {
-		event := rooms_event(id)
-		if event == nil || event.RoomID().String() != room || rooms_membership(room, s.h.address) == "" {
+		event := clients_visible(room, s.h.address, id)
+		if event == nil || rooms_membership(room, s.h.address) == "" {
 			clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "Unable to report event: it does not exist or you aren't able to see it.")
 			return
 		}
@@ -587,7 +773,7 @@ func clients_make(ctx context.Context, creator string, body clients_creation, pr
 		name = string(rooms_version_default)
 	}
 	version, err := gomatrixserverlib.GetRoomVersion(gomatrixserverlib.RoomVersion(name))
-	if err != nil {
+	if err != nil || !rooms_supports(version.Version()) {
 		return "", &clients_refusal{http.StatusBadRequest, "M_UNSUPPORTED_ROOM_VERSION", "That room version is not supported"}
 	}
 	user, err := spec.NewUserID(creator, true)
@@ -666,7 +852,9 @@ func clients_make(ctx context.Context, creator string, body clients_creation, pr
 		room = "!" + strings.TrimPrefix(event.EventID(), "$")
 		networks_database().exec("insert into rooms (id, version, state, created) values (?, ?, 0, ?)", room, string(version.Version()), now())
 	}
-	unlock := rooms_lock(room)
+	// Held while it is made, and let go before anyone is invited: an
+	// invitation holds the room only to build and take its event.
+	unlock := sync.OnceFunc(rooms_lock(room))
 	defer unlock()
 	if err := rooms_commit(version, event, &out); err != nil {
 		return "", err
@@ -767,8 +955,9 @@ func clients_make(ctx context.Context, creator string, body clients_creation, pr
 		rooms_direct_add(creator, room, body.Invite[0])
 		clients_direct_add(creator, body.Invite[0], room)
 	}
+	unlock()
 	for _, person := range body.Invite {
-		if err := rooms_invite_locked(ctx, version, room, creator, person, body.Direct, &out); err != nil {
+		if err := rooms_invite(ctx, version, room, creator, person, body.Direct, &out); err != nil {
 			return room, &clients_refusal{http.StatusForbidden, "M_FORBIDDEN", err.Error()}
 		}
 	}
@@ -874,18 +1063,17 @@ func clients_knock_remote(ctx context.Context, s *clients_session, room string, 
 		}
 		// Every version this server speaks, as a join asks: the room's
 		// server refuses a knock from a server that does not speak its own.
-		made, err := federation_client().MakeKnock(ctx, knocking.Domain(), server, room, s.h.address, slices.Sorted(maps.Keys(gomatrixserverlib.RoomVersions())))
-		if err != nil {
-			failure = err
-			continue
-		}
-		version, err := gomatrixserverlib.GetRoomVersion(made.RoomVersion)
+		made, err := federation_client().MakeKnock(ctx, knocking.Domain(), server, room, s.h.address, rooms_supported())
 		if err != nil {
 			failure = err
 			continue
 		}
 		proto := made.KnockEvent
-		proto.SetContent(content)
+		version, err := rooms_pin(made.RoomVersion, &proto, room, s.h.address, content)
+		if err != nil {
+			failure = err
+			continue
+		}
 		builder := version.NewEventBuilderFromProtoEvent(&proto)
 		event, err := builder.Build(time.Now(), id.domain, id.key, id.private)
 		if err != nil {
@@ -929,7 +1117,7 @@ func clients_membership(c *gin.Context, s *clients_session, room string, action 
 		}
 		var out rooms_outbox
 		var err error
-		rooms_hold(room, func() { err = rooms_invite_locked(ctx, version, room, s.h.address, body.User, false, &out) })
+		err = rooms_invite(ctx, version, room, s.h.address, body.User, false, &out)
 		out.flush()
 		if err != nil {
 			clients_refuse(c, err)
@@ -956,12 +1144,17 @@ func clients_membership(c *gin.Context, s *clients_session, room string, action 
 }
 
 // clients_members answers a room's members: their membership events, or
-// those joined with their names and pictures.
+// those joined with their names and pictures, which only a member joined now
+// is given.
 func clients_members(c *gin.Context, s *clients_session, room string, joined bool) {
 	if !clients_member(c, s, room) {
 		return
 	}
-	state, _ := rooms_current(room)
+	if joined && rooms_membership(room, s.h.address) != spec.Join {
+		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "You are not in the room")
+		return
+	}
+	state := clients_state_seen(room, s.h.address)
 	var ids []string
 	for key, id := range state {
 		if strings.HasPrefix(key, spec.MRoomMember+"\x00") {
@@ -1017,8 +1210,7 @@ func clients_state(c *gin.Context, s *clients_session, room string, kind string,
 		if !clients_member(c, s, room) {
 			return
 		}
-		state, _ := rooms_current(room)
-		id := state[rooms_key(kind, key)]
+		id := clients_state_seen(room, s.h.address)[rooms_key(kind, key)]
 		event := rooms_event(id)
 		if id == "" || event == nil {
 			clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No such state")
@@ -1215,7 +1407,7 @@ func clients_messages(c *gin.Context, s *clients_session, room string) {
 	if !clients_member(c, s, room) {
 		return
 	}
-	floor, ceiling := clients_window(room, s.h.address)
+	judge := clients_judging(room, s.h.address)
 	limit, _ := strconv.Atoi(c.Query("limit"))
 	if limit <= 0 {
 		limit = 10
@@ -1239,33 +1431,38 @@ func clients_messages(c *gin.Context, s *clients_session, room string) {
 	if to := c.Query("to"); to != "" {
 		stop, bounded = clients_token(to), true
 	}
+	// Each page ends where its reading stopped, whether or not the events
+	// read there were the user's to see, so the next goes on past them.
 	var entries []clients_entry
+	var reached int64
+	var more bool
 	if backwards {
-		after := floor - 1
+		after := int64(-clients_unbounded - 1)
 		if bounded {
-			after = max(after, stop-1)
+			after = stop - 1
 		}
 		upper := position
 		if gap {
 			upper = position + 1
 		}
-		entries = clients_timeline(room, after, min(upper, ceiling+1), limit, true)
+		upper = min(upper, judge.ceiling+1)
+		entries, reached, more = clients_readable(judge, after, upper, limit, true)
 		// Paged back past all the room's past held here, where the user may
 		// see what came before, more is fetched from the servers in it, as
 		// Synapse fetches it.
-		if len(entries) < limit && !bounded && floor < 0 {
+		if !more && !bounded && judge.earlier() {
 			ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 			if rooms_earlier(ctx, room, s.h.address) {
-				entries = clients_timeline(room, after, min(upper, ceiling+1), limit, true)
+				entries, reached, more = clients_readable(judge, after, upper, limit, true)
 			}
 			cancel()
 		}
 	} else {
-		before := ceiling + 1
+		before := judge.ceiling + 1
 		if bounded {
 			before = min(before, stop+1)
 		}
-		entries = clients_timeline(room, max(position, floor-1), before, limit, false)
+		entries, reached, more = clients_readable(judge, position, before, limit, false)
 	}
 	filter := sync_filter_read(s, c.Query("filter"))
 	chunk := []map[string]any{}
@@ -1280,8 +1477,8 @@ func clients_messages(c *gin.Context, s *clients_session, room string) {
 	if from == "" && backwards {
 		answer["start"] = "p" + strconv.FormatInt(sync_maximum(), 10)
 	}
-	if len(entries) == limit {
-		answer["end"] = "p" + strconv.FormatInt(entries[len(entries)-1].position, 10)
+	if more {
+		answer["end"] = "p" + strconv.FormatInt(reached, 10)
 	}
 	if filter.Room.State.Lazy {
 		answer["state"] = clients_events(sync_lazy(room, events, s.h.address), s.h.address, s.device, true)
@@ -1294,7 +1491,8 @@ func clients_context(c *gin.Context, s *clients_session, room string, id string)
 	if !clients_member(c, s, room) {
 		return
 	}
-	event := clients_visible(room, s.h.address, id)
+	judge := clients_judging(room, s.h.address)
+	event := judge.visible(id)
 	if event == nil {
 		clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No such event")
 		return
@@ -1302,9 +1500,8 @@ func clients_context(c *gin.Context, s *clients_session, room string, id string)
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
 	limit = min(max(limit, 0), clients_history_maximum)
 	position := clients_position(id)
-	floor, ceiling := clients_window(room, s.h.address)
-	before := clients_timeline(room, floor-1, position, limit/2+limit%2, true)
-	after := clients_timeline(room, position, ceiling+1, limit/2, false)
+	before, first, _ := clients_readable(judge, -clients_unbounded-1, position, limit/2+limit%2, true)
+	after, last, _ := clients_readable(judge, position, judge.ceiling+1, limit/2, false)
 	answer := map[string]any{"event": clients_event(event, s.h.address, s.device, true)}
 	var around []gomatrixserverlib.PDU
 	ahead := []map[string]any{}
@@ -1318,16 +1515,9 @@ func clients_context(c *gin.Context, s *clients_session, room string, id string)
 		around = append(around, entry.event)
 	}
 	answer["events_before"], answer["events_after"] = ahead, behind
-	// The gaps just before the first event given and just after the last,
-	// as Synapse's tokens are, so paging either way from either end goes
-	// on from there.
-	first, last := position, position
-	if len(before) > 0 {
-		first = before[len(before)-1].position
-	}
-	if len(after) > 0 {
-		last = after[len(after)-1].position
-	}
+	// The gaps just before the first event read and just after the last, as
+	// Synapse's tokens are, so paging either way from either end goes on from
+	// there, past what was read and is not the user's to see.
 	answer["start"] = "q" + strconv.FormatInt(first-1, 10)
 	answer["end"] = "q" + strconv.FormatInt(last, 10)
 	if state, ok := rooms_after(id); ok {
@@ -1351,75 +1541,108 @@ func clients_relations(c *gin.Context, s *clients_session, room string, rest []s
 	if len(rest) > 2 {
 		kind = rest[2]
 	}
-	floor, ceiling := clients_window(room, s.h.address)
+	judge := clients_judging(room, s.h.address)
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	limit = min(max(limit, 1), clients_history_maximum)
 	position := int64(clients_unbounded + 1)
 	if from := c.Query("from"); from != "" {
 		position = clients_token(from)
 	}
-	rows, _ := networks_database().rows("select s.position, s.event from stream s join events e on e.id=s.event where s.room=? and s.position>? and s.position<? and e.body like ? order by s.position desc limit 500", room, floor-1, min(position, ceiling+1), "%"+target+"%")
-	chunk := []map[string]any{}
-	last := int64(0)
-	for _, row := range rows {
-		event := rooms_event(row_string(row, "event"))
-		if event == nil || (kind != "" && event.Type() != kind) {
-			continue
-		}
-		var content struct {
-			Relates struct {
-				Type  string `json:"rel_type"`
-				Event string `json:"event_id"`
-			} `json:"m.relates_to"`
-		}
-		json.Unmarshal(event.Content(), &content)
-		if content.Relates.Event != target || (relation != "" && content.Relates.Type != relation) {
-			continue
-		}
-		chunk = append(chunk, clients_event(event, s.h.address, s.device, true))
-		last = row_int(row, "position")
-		if len(chunk) == limit {
-			break
-		}
+	// Read by the relation and type asked from what relates to the event, so
+	// the page is the newest of those, however many others relate to it.
+	narrowing := &clients_narrowing{where: "r.target=? and r.relation!=''", args: []any{target}}
+	if relation != "" {
+		narrowing.where += " and r.relation=?"
+		narrowing.args = append(narrowing.args, relation)
 	}
+	if kind != "" {
+		narrowing.where += " and r.type=?"
+		narrowing.args = append(narrowing.args, kind)
+	}
+	related, reached, more := clients_readable_narrowed(judge, narrowing, -clients_unbounded-1, min(position, judge.ceiling+1), limit, true)
+	chunk := []map[string]any{}
+	for _, entry := range related {
+		chunk = append(chunk, clients_event(entry.event, s.h.address, s.device, true))
+	}
+	// A page ends where its reading stopped, past events read that are not
+	// the user's to see.
 	answer := map[string]any{"chunk": chunk}
-	if len(chunk) == limit {
-		answer["next_batch"] = "p" + strconv.FormatInt(last, 10)
+	if more {
+		answer["next_batch"] = "p" + strconv.FormatInt(reached, 10)
 	}
 	c.JSON(http.StatusOK, answer)
 }
 
-// clients_threads answers a room's threads: the events replies were made in
-// a thread to, newest first.
+// clients_threads answers a room's threads, a page at a time: the events
+// replies were made in a thread to, the one with the latest reply the user
+// may read first. A page reads the replies back from where the last ended,
+// no more than clients_scan of them, and lists a thread at the first it
+// comes to; one with a reply above where the page began was listed before.
 func clients_threads(c *gin.Context, s *clients_session, room string) {
 	if !clients_member(c, s, room) {
 		return
 	}
-	floor, ceiling := clients_window(room, s.h.address)
-	rows, _ := networks_database().rows("select s.event from stream s join events e on e.id=s.event where s.room=? and s.position>? and s.position<? and e.body like ? order by s.position desc limit 500", room, floor-1, ceiling+1, `%"m.thread"%`)
+	judge := clients_judging(room, s.h.address)
+	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "50"))
+	limit = min(max(limit, 1), clients_history_maximum)
+	start := judge.ceiling + 1
+	if from := c.Query("from"); from != "" {
+		start = min(clients_token(from), start)
+	}
+	// The replies in threads, walked through their relations: the room's by
+	// the room, a thread's by its root.
+	replies := "select s.position, s.event, r.target, e.type, e.key, e.rejected, e.before from relations r cross join stream s on s.event=r.event cross join events e on e.id=s.event where r.relation='m.thread' and s.room=?"
+	readable := func(row map[string]any) bool {
+		return judge.decide(row_int(row, "position"), row_string(row, "event"), row_string(row, "type"), row["key"], row_int(row, "before"), row_int(row, "rejected") != 0)
+	}
+	// Whether a thread has a reply the user may read from where the page
+	// began on, by which an earlier page listed it.
+	listed := func(root string) bool {
+		if start > judge.ceiling {
+			return false
+		}
+		rows, _ := networks_database().rows(replies+" and r.target=? and s.position>=? and s.position<=? order by s.position limit ?", room, root, start, judge.ceiling, clients_scan)
+		return slices.ContainsFunc(rows, readable)
+	}
+	db := networks_database()
 	seen := map[string]bool{}
 	chunk := []map[string]any{}
-	for _, row := range rows {
-		event := rooms_event(row_string(row, "event"))
-		if event == nil {
-			continue
+	before, more := start, false
+	for read := 0; len(chunk) < limit && !more; {
+		if read >= clients_scan {
+			more = true
+			break
 		}
-		var content struct {
-			Relates struct {
-				Type  string `json:"rel_type"`
-				Event string `json:"event_id"`
-			} `json:"m.relates_to"`
+		page := min(clients_scan-read, 100)
+		rows, _ := db.rows(replies+" and r.room=? and s.position<? order by s.position desc limit ?", room, room, before, page)
+		for _, row := range rows {
+			read++
+			before = row_int(row, "position")
+			root := row_string(row, "target")
+			if seen[root] || !readable(row) {
+				continue
+			}
+			seen[root] = true
+			if listed(root) {
+				continue
+			}
+			if event := judge.visible(root); event != nil {
+				chunk = append(chunk, clients_event(event, s.h.address, s.device, true))
+				if len(chunk) == limit {
+					more = true
+					break
+				}
+			}
 		}
-		json.Unmarshal(event.Content(), &content)
-		if content.Relates.Type != "m.thread" || seen[content.Relates.Event] {
-			continue
-		}
-		seen[content.Relates.Event] = true
-		if root := clients_visible(room, s.h.address, content.Relates.Event); root != nil {
-			chunk = append(chunk, clients_event(root, s.h.address, s.device, true))
+		if len(rows) < page {
+			break
 		}
 	}
-	c.JSON(http.StatusOK, map[string]any{"chunk": chunk})
+	answer := map[string]any{"chunk": chunk}
+	if more {
+		answer["next_batch"] = "p" + strconv.FormatInt(before, 10)
+	}
+	c.JSON(http.StatusOK, answer)
 }
 
 // clients_timestamp answers the event of a room nearest a time, in a
@@ -1434,15 +1657,16 @@ func clients_timestamp(c *gin.Context, s *clients_session, room string) {
 		return
 	}
 	forward := c.DefaultQuery("dir", "f") == "f"
-	floor, ceiling := clients_window(room, s.h.address)
-	found := rooms_nearest(room, when, forward, floor, ceiling)
+	judge := clients_judging(room, s.h.address)
+	found := rooms_nearest(room, when, forward, judge)
 	// Where nothing here is near, or what is borders history not held, the
-	// servers in the room are asked, as Synapse asks them, and their answer
-	// taken where it is nearer, its history fetched for paging from it.
-	if found == nil || slices.ContainsFunc(found.PrevEventIDs(), func(previous string) bool { return rooms_event(previous) == nil }) {
+	// servers in the room are asked for one in it now, as Synapse asks them,
+	// and their answer taken where it is nearer and, once held, the user's to
+	// see, its history fetched for paging from it.
+	if rooms_membership(room, s.h.address) == spec.Join && (found == nil || slices.ContainsFunc(found.PrevEventIDs(), func(previous string) bool { return rooms_event(previous) == nil })) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
 		defer cancel()
-		if remote := rooms_nearest_remote(ctx, room, when, forward); remote != nil && (found == nil || abs64(int64(remote.OriginServerTS())-when) < abs64(int64(found.OriginServerTS())-when)) {
+		if remote := rooms_nearest_remote(ctx, room, when, forward); remote != nil && judge.visible(remote.EventID()) != nil && (found == nil || abs64(int64(remote.OriginServerTS())-when) < abs64(int64(found.OriginServerTS())-when)) {
 			found = remote
 		}
 	}
@@ -1485,7 +1709,8 @@ func clients_typing(c *gin.Context, s *clients_session, room string, person stri
 
 // clients_receipt records how far the account has read a room: a public
 // receipt the room is told of, or a private one only the account's clients
-// see. The notifications up to the event are read.
+// see, in the whole room or a thread of it. The notifications up to the event
+// are read.
 func clients_receipt(c *gin.Context, s *clients_session, room string, kind string, id string) {
 	var body struct {
 		Thread string `json:"thread_id"`
@@ -1497,12 +1722,31 @@ func clients_receipt(c *gin.Context, s *clients_session, room string, kind strin
 		clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "Unknown receipt type")
 		return
 	}
-	if clients_visible(room, s.h.address, id) == nil {
-		clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No such event")
+	if !clients_reading(c, s, room, kind, id) {
+		return
+	}
+	if !receipts_threaded(room, body.Thread) {
+		clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "Unknown thread")
 		return
 	}
 	clients_read(s, room, kind, body.Thread, id)
 	c.JSON(http.StatusOK, map[string]any{})
+}
+
+// clients_reading checks the account may mark an event of a room read, and
+// writes the refusal: one it may see, and for the room's members to be told
+// of, one it is joined to; its own markers and private receipts it keeps
+// wherever it may read.
+func clients_reading(c *gin.Context, s *clients_session, room string, kind string, id string) bool {
+	if kind == "m.read" && rooms_membership(room, s.h.address) != spec.Join {
+		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "You are not in the room")
+		return false
+	}
+	if clients_visible(room, s.h.address, id) == nil {
+		clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No such event")
+		return false
+	}
+	return true
 }
 
 // clients_read records one receipt or marker of the account's in a room.
@@ -1512,22 +1756,14 @@ func clients_read(s *clients_session, room string, kind string, thread string, i
 		clients_setting_set(s.h.address, room, "m.fully_read", json.RawMessage(json_encode(map[string]any{"event_id": id})))
 		return
 	case "m.read":
-		if thread == "" || thread == "main" {
-			signals_read(s.h, room, id)
-		}
-		receipts_set(room, s.h.address, kind, clients_thread(thread), id, time.Now().UnixMilli())
+		// Every public receipt - of the whole room, its main timeline or a
+		// thread - is told to the room's servers, with its thread, and the
+		// apps.
+		signals_read(s.h, room, thread, id)
 	default:
-		receipts_set(room, s.h.address, kind, clients_thread(thread), id, time.Now().UnixMilli())
+		receipts_set(room, s.h.address, kind, thread, id, time.Now().UnixMilli())
 	}
 	notifications_read(s.h.address, room, clients_position(id))
-}
-
-// clients_thread is a receipt's thread as kept: "" for the whole room.
-func clients_thread(thread string) string {
-	if thread == "main" {
-		return ""
-	}
-	return thread
 }
 
 // clients_markers records the account's read markers and receipts at once.
@@ -1536,12 +1772,15 @@ func clients_markers(c *gin.Context, s *clients_session, room string) {
 	if !clients_body(c, &body) {
 		return
 	}
-	for _, kind := range []string{"m.fully_read", "m.read", "m.read.private"} {
+	// Each is checked before any is kept, so one refused keeps none.
+	kinds := []string{"m.fully_read", "m.read", "m.read.private"}
+	for _, kind := range kinds {
+		if id := body[kind]; id != "" && !clients_reading(c, s, room, kind, id) {
+			return
+		}
+	}
+	for _, kind := range kinds {
 		if id := body[kind]; id != "" {
-			if clients_visible(room, s.h.address, id) == nil {
-				clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No such event")
-				return
-			}
 			clients_read(s, room, kind, "", id)
 		}
 	}
@@ -1822,7 +2061,7 @@ func clients_upgrade(c *gin.Context, s *clients_session, room string) {
 		return
 	}
 	version, err := gomatrixserverlib.GetRoomVersion(gomatrixserverlib.RoomVersion(body.Version))
-	if err != nil {
+	if err != nil || !rooms_supports(version.Version()) {
 		clients_error(c, http.StatusBadRequest, "M_UNSUPPORTED_ROOM_VERSION", "That room version is not supported")
 		return
 	}
@@ -1942,6 +2181,13 @@ func clients_search(c *gin.Context, s *clients_session) {
 	}
 	var results []found
 	rooms := []string{}
+	judges := map[string]*clients_judge{}
+	// Each room is read back until it has given one more match than a page
+	// holds, below which none of its own or any other room's can be on the
+	// page, or to its scan's end, below which it is not known what it holds:
+	// nothing under where that one stopped is given, and the next page goes
+	// on from there.
+	cutoff, cut := int64(-clients_unbounded-1), false
 	for room, membership := range clients_memberships(s.h.address) {
 		if membership != spec.Join && membership != spec.Leave && membership != spec.Ban {
 			continue
@@ -1950,44 +2196,68 @@ func clients_search(c *gin.Context, s *clients_session) {
 			continue
 		}
 		rooms = append(rooms, room)
-		floor, ceiling := clients_window(room, s.h.address)
-		rows, _ := networks_database().rows("select s.position, s.event from stream s join events e on e.id=s.event where s.room=? and s.position>? and s.position<? and e.redacted=0 and e.type in ('m.room.message', 'm.room.name', 'm.room.topic') and lower(e.body) like ? order by s.position desc limit 200", room, floor-1, min(before, ceiling+1), "%"+words[0]+"%")
-		for _, row := range rows {
-			event := rooms_event(row_string(row, "event"))
-			if event == nil || !asked.Filter.allows(event) {
-				continue
+		judge := clients_judging(room, s.h.address)
+		judges[room] = judge
+		upper := min(before, judge.ceiling+1)
+		matched := 0
+		for read := 0; matched <= limit; {
+			if read >= clients_scan {
+				cutoff, cut = max(cutoff, upper), true
+				break
 			}
-			var content map[string]any
-			json.Unmarshal(event.Content(), &content)
-			text := ""
-			for _, key := range keys {
-				if value, ok := content[strings.TrimPrefix(key, "content.")].(string); ok {
-					text += " " + strings.ToLower(value)
+			page := min(200, clients_scan-read)
+			rows, _ := networks_database().rows("select s.position, s.event from stream s join events e on e.id=s.event where s.room=? and s.position<? and e.redacted=0 and e.type in ('m.room.message', 'm.room.name', 'm.room.topic') and lower(e.body) like ? order by s.position desc limit ?", room, upper, "%"+words[0]+"%", page)
+			for _, row := range rows {
+				read++
+				upper = row_int(row, "position")
+				if !judge.allows(upper, row_string(row, "event")) {
+					continue
+				}
+				event := rooms_event(row_string(row, "event"))
+				if event == nil || !asked.Filter.allows(event) {
+					continue
+				}
+				var content map[string]any
+				json.Unmarshal(event.Content(), &content)
+				text := ""
+				for _, key := range keys {
+					if value, ok := content[strings.TrimPrefix(key, "content.")].(string); ok {
+						text += " " + strings.ToLower(value)
+					}
+				}
+				every := true
+				for _, word := range words {
+					every = every && strings.Contains(text, word)
+				}
+				if every {
+					results = append(results, found{upper, room, event})
+					matched++
 				}
 			}
-			every := true
-			for _, word := range words {
-				every = every && strings.Contains(text, word)
-			}
-			if every {
-				results = append(results, found{row_int(row, "position"), room, event})
+			if len(rows) < page {
+				break
 			}
 		}
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].position > results[j].position })
+	if cut {
+		results = slices.DeleteFunc(results, func(f found) bool { return f.position < cutoff })
+	}
 	total := len(results)
 	next := ""
 	if len(results) > limit {
 		results = results[:limit]
 		next = "p" + strconv.FormatInt(results[limit-1].position, 10)
+	} else if cut {
+		next = "p" + strconv.FormatInt(cutoff, 10)
 	}
 	out := []map[string]any{}
 	for _, result := range results {
 		entry := map[string]any{"rank": 1, "result": clients_event(result.event, s.h.address, s.device, true)}
 		if asked.Context != nil {
-			floor, ceiling := clients_window(result.room, s.h.address)
-			ahead := clients_timeline(result.room, floor-1, result.position, min(max(asked.Context.Before, 0), 20), true)
-			behind := clients_timeline(result.room, result.position, ceiling+1, min(max(asked.Context.After, 0), 20), false)
+			judge := judges[result.room]
+			ahead, _, _ := clients_readable(judge, -clients_unbounded-1, result.position, min(max(asked.Context.Before, 0), 20), true)
+			behind, _, _ := clients_readable(judge, result.position, judge.ceiling+1, min(max(asked.Context.After, 0), 20), false)
 			var before, after []gomatrixserverlib.PDU
 			for _, e := range ahead {
 				before = append(before, e.event)
@@ -2006,8 +2276,7 @@ func clients_search(c *gin.Context, s *clients_session) {
 	if asked.State {
 		state := map[string]any{}
 		for _, room := range rooms {
-			current, _ := rooms_current(room)
-			state[room] = clients_events(rooms_list(current), s.h.address, s.device, true)
+			state[room] = clients_events(rooms_list(clients_state_seen(room, s.h.address)), s.h.address, s.device, true)
 		}
 		answer["state"] = state
 	}
@@ -2016,10 +2285,19 @@ func clients_search(c *gin.Context, s *clients_session) {
 
 // === Spaces ===
 
-// clients_walks are the walks of spaces clients are paging through, by the
-// next_batch token each page answered, each kept five minutes.
-var clients_walks = map[string]*clients_walk{}
+// clients_walks are the walks of spaces clients are paging through, by user
+// and each user's by the next_batch token each page answered: each kept five
+// minutes, those past it let go as others are kept, and a user's least
+// recently used let go past clients_walks_maximum, as a client asking a page
+// at a time of a space again and again would otherwise keep one for each.
+var clients_walks = bounded_create[string, *bounded[string, *clients_walk]](clients_walkers_maximum, clients_walk_kept, nil)
 var clients_walks_lock sync.Mutex
+
+const (
+	clients_walk_kept       = 5 * time.Minute
+	clients_walks_maximum   = 16
+	clients_walkers_maximum = 4096
+)
 
 // A clients_walk is a walk of a space part done: what it was asked, which a
 // page of it must ask again, the rooms still to visit and those visited.
@@ -2030,7 +2308,19 @@ type clients_walk struct {
 	suggested bool
 	queue     []clients_visit
 	seen      map[string]bool
-	created   int64
+}
+
+// clients_walks_of is a user's walks, made where made is set and they have
+// none.
+func clients_walks_of(user string, made bool) *bounded[string, *clients_walk] {
+	clients_walks_lock.Lock()
+	defer clients_walks_lock.Unlock()
+	held, found := clients_walks.get(user)
+	if !found && made {
+		held = bounded_create[string, *clients_walk](clients_walks_maximum, 0, nil)
+		clients_walks.put(user, held, clients_walk_kept)
+	}
+	return held
 }
 
 // A clients_visit is a room still to visit in a walk: how deep it is, the
@@ -2062,14 +2352,10 @@ func clients_hierarchy(c *gin.Context, s *clients_session, room string) {
 	suggested := c.Query("suggested_only") == "true"
 	walk := &clients_walk{user: s.h.address, room: room, depth: depth, suggested: suggested, seen: map[string]bool{}}
 	if from := c.Query("from"); from != "" {
-		clients_walks_lock.Lock()
-		for token, kept := range clients_walks {
-			if kept.created < now()-300 {
-				delete(clients_walks, token)
-			}
+		var kept *clients_walk
+		if held := clients_walks_of(walk.user, false); held != nil {
+			kept, _ = held.get(from)
 		}
-		kept := clients_walks[from]
-		clients_walks_lock.Unlock()
 		if kept == nil || kept.user != walk.user || kept.room != room || kept.depth != depth || kept.suggested != suggested {
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "Unknown pagination token")
 			return
@@ -2131,10 +2417,7 @@ func clients_hierarchy(c *gin.Context, s *clients_session, room string) {
 	answer := map[string]any{"rooms": rooms}
 	if len(walk.queue) > 0 {
 		token := uid()
-		walk.created = now()
-		clients_walks_lock.Lock()
-		clients_walks[token] = walk
-		clients_walks_lock.Unlock()
+		clients_walks_of(walk.user, true).put(token, walk, clients_walk_kept)
 		answer["next_batch"] = token
 	}
 	c.JSON(http.StatusOK, answer)

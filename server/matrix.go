@@ -166,11 +166,36 @@ func matrix_link(ctx context.Context, user *User, fields map[string]string) (*li
 	if session.Expires > 0 {
 		l.set("expires", now()+session.Expires/1000)
 	}
+	// The account the server answers is the one asked for: the address typed
+	// whole, or, for a user name, that name on whatever server the typed one
+	// delegates to. The device made for another is signed out again.
+	if !matrix_answered(session.User, address, strings.HasPrefix(strings.TrimSpace(fields["username"]), "@")) {
+		matrix_logout(ctx, l)
+		return nil, nil, fmt.Errorf("the server signed in an account other than the one asked for")
+	}
 	profile, err := matrix_profile(ctx, l, session.User)
 	if err != nil {
 		return nil, nil, err
 	}
 	return profile, l.data, nil
+}
+
+// matrix_answered says whether the user id a server answered a sign-in with
+// is a user id, and the account asked for: the same address, case aside,
+// where the whole address was typed (whole), else the same user name, the
+// server's name being its own and not always the one typed.
+func matrix_answered(answered string, asked string, whole bool) bool {
+	if !resolve_matrix_re.MatchString(answered) {
+		return false
+	}
+	if whole {
+		return strings.EqualFold(answered, asked)
+	}
+	name := func(address string) string {
+		local, _, _ := strings.Cut(strings.TrimPrefix(address, "@"), ":")
+		return local
+	}
+	return strings.EqualFold(name(answered), name(asked))
 }
 
 // matrix_profile reads the account's public profile.
@@ -185,8 +210,8 @@ func matrix_profile(ctx context.Context, l *linked, address string) (*linked_pro
 		if answer.Name != "" {
 			profile.Name = answer.Name
 		}
-		if rest, ok := strings.CutPrefix(answer.Avatar, "mxc://"); ok && strings.Count(rest, "/") == 1 {
-			profile.Avatar = l.get("base") + "/_matrix/client/v1/media/download/" + rest
+		if path := content_download(answer.Avatar); path != "" {
+			profile.Avatar = l.get("base") + path
 		}
 	}
 	return profile, nil
@@ -286,6 +311,9 @@ type matrix_event struct {
 	Unsigned struct {
 		Transaction string `json:"transaction_id"`
 	} `json:"unsigned"`
+	// Warning is what the account's device warns of the device an encrypted
+	// event was read from (encryption_warning), never sent or kept.
+	Warning string `json:"-"`
 }
 
 type matrix_events struct {
@@ -327,9 +355,10 @@ type matrix_state struct {
 	download func(mxc string) string
 	// decrypt reads an encrypted event as the event it carries, nil where
 	// the account's device cannot yet, and remember keeps the key of an
-	// encrypted file by the address it is fetched at (encryption.go).
+	// encrypted file by the address it is fetched at and the event that
+	// carried it (encryption.go).
 	decrypt  func(ctx context.Context, room string, e *matrix_event) *matrix_event
-	remember func(address string, file map[string]any)
+	remember func(event string, address string, file map[string]any)
 	// verify hands the account's device a step of a verification in a room,
 	// which is its to answer and never a message.
 	verify func(ctx context.Context, room string, e *matrix_event)
@@ -356,12 +385,26 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 	since := l.get("since")
 	state := &matrix_state{user: l.get("id"), typing: map[string][]string{}, direct: map[string]bool{}, names: map[string]string{}, download: func(mxc string) string { return matrix_download(l, mxc) }}
 	// The account's encryption device (encryption.go), which reads the
-	// encrypted events and takes what each sync brings it.
-	device, failure := encryption_matrix_of(l.user, l.id)
-	if failure != nil {
-		info("Linked Matrix account %s: no encryption device: %v", l.id, failure)
+	// encrypted events and takes what each sync brings it. One that does not
+	// open is tried again as the session goes on (encryption_matrix_retry);
+	// meanwhile what the syncs bring it is kept for it in the account's
+	// backlog (encryption_miss), a restart between, and its encrypted events
+	// wait for it, so they are read once it opens and their keys come.
+	// Only this loop reads state and device.
+	var device *encryption_matrix
+	open := func(d *encryption_matrix) {
+		device = d
+		state.decrypt, state.remember, state.verify = d.decrypt, d.remember, d.dispatch
+		d.missed(ctx, since)
+	}
+	if d, failure := encryption_matrix_of(l.user, l.id); failure != nil {
+		info("Linked Matrix account %s: no encryption device yet: %v", l.id, failure)
+		state.decrypt = func(ctx context.Context, room string, e *matrix_event) *matrix_event {
+			encryption_wait(l.user, l.id, room, e)
+			return nil
+		}
 	} else {
-		state.decrypt, state.remember, state.verify = device.decrypt, device.remember, device.dispatch
+		open(d)
 	}
 	linked_inbound(l.user, l.id, "matrix", []map[string]any{{"kind": "session"}})
 	shown := matrix_announce(ctx, l, "")
@@ -423,8 +466,15 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 		}
 		s.connected.Store(true)
 		s.outage.Store(nil)
+		if device == nil {
+			if d := encryption_matrix_retry(l.user, l.id); d != nil {
+				open(d)
+			}
+		}
 		if device != nil {
 			device.sync(ctx, body, since)
+		} else {
+			encryption_miss(l.user, l.id, body)
 		}
 		if events := state.read(&sync); len(events) > 0 {
 			linked_inbound(l.user, l.id, "matrix", events)
@@ -607,10 +657,19 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 		if replaced == "" || body == "" {
 			return nil
 		}
-		return map[string]any{"kind": "edit", "conversation": room, "from": e.Sender, "id": replaced, "body": body, "own": own}
+		edit := map[string]any{"kind": "edit", "conversation": room, "from": e.Sender, "id": replaced, "body": body, "own": own}
+		if e.Warning != "" {
+			edit["warning"] = e.Warning
+		}
+		return edit
 	}
 	body, _ := e.Content["body"].(string)
 	message := map[string]any{"kind": "message", "conversation": room, "room": !state.direct[room], "from": e.Sender, "name": state.names[room+" "+e.Sender], "id": e.ID, "created": e.Time / 1000, "own": own, "encrypted": sealed}
+	// Read from a device the user distrusted, or one whose keys are not
+	// those it was sent with: shown, with the warning.
+	if e.Warning != "" {
+		message["warning"] = e.Warning
+	}
 	if relation == "m.thread" {
 		message["thread"], _ = relates["event_id"].(string)
 	} else if reply, _ := relates["m.in_reply_to"].(map[string]any); reply != nil {
@@ -625,16 +684,18 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 	case "m.image", "m.file", "m.video", "m.audio":
 		mxc, _ := e.Content["url"].(string)
 		// An encrypted room's file is encrypted, its key in the message.
-		sealed, _ := e.Content["file"].(map[string]any)
-		if mxc == "" && sealed != nil {
-			mxc, _ = sealed["url"].(string)
+		keyed, _ := e.Content["file"].(map[string]any)
+		if mxc == "" && keyed != nil {
+			mxc, _ = keyed["url"].(string)
 		}
 		address := state.download(mxc)
 		if address == "" {
 			return nil
 		}
-		if sealed != nil && state.remember != nil {
-			state.remember(address, sealed)
+		// The key is kept for this message alone, and only where the
+		// message came encrypted: one in the clear is anyone's to write.
+		if sealed && keyed != nil && state.remember != nil {
+			state.remember(e.ID, address, keyed)
 		}
 		name, _ := e.Content["filename"].(string)
 		if name == "" {
@@ -717,11 +778,11 @@ func (state *matrix_state) ephemeral(room string, e *matrix_event) []map[string]
 // matrix_download is the address a file's mxc address is fetched from, with
 // the account's credential, on its server.
 func matrix_download(l *linked, mxc string) string {
-	rest, ok := strings.CutPrefix(mxc, "mxc://")
-	if !ok || strings.Count(rest, "/") != 1 || strings.ContainsAny(rest, "?#") {
+	path := content_download(mxc)
+	if path == "" {
 		return ""
 	}
-	return l.get("base") + "/_matrix/client/v1/media/download/" + rest
+	return l.get("base") + path
 }
 
 // matrix_announce sends the user's presence as the account shows it, unless
@@ -757,9 +818,10 @@ func matrix_txn(key string) string {
 // matrix_send sends an event of a kind to a room, answering its id.
 func matrix_send(ctx context.Context, l *linked, room string, kind string, content map[string]any, key string) (string, error) {
 	// An encrypted room's events go encrypted by the account's device.
+	var sent func(string)
 	if kind != "m.room.encrypted" {
 		var err error
-		if kind, content, err = encryption_seal(ctx, l.user, l.id, room, kind, content); err != nil {
+		if kind, content, sent, err = encryption_seal(ctx, l.user, l.id, room, kind, content); err != nil {
 			return "", err
 		}
 	}
@@ -772,6 +834,9 @@ func matrix_send(ctx context.Context, l *linked, room string, kind string, conte
 	}
 	if status != 200 || answer.ID == "" {
 		return "", linked_failure(status, body)
+	}
+	if sent != nil {
+		sent(answer.ID)
 	}
 	return answer.ID, nil
 }

@@ -683,8 +683,7 @@ func xmpp_sasl(x xmpp_stream, domain string, ip string) (*User, map[string]any, 
 		if s.name != "auth" {
 			return nil, nil, ""
 		}
-		if !rate_limit_login.allow(ip) {
-			audit_repeated_failures(ip, rate_limit_login.limit, "xmpp")
+		if !rate_limit_password(ip, "xmpp") {
 			x.write(`<failure xmlns="` + xmpp_ns_sasl + `"><temporary-auth-failure/></failure>`)
 			return nil, nil, ""
 		}

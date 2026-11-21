@@ -169,11 +169,18 @@ func lemmy_login(c *gin.Context) {
 	if !strings.Contains(name, "@") {
 		name += "@" + strings.ToLower(activitypub_host(c))
 	}
+	ip := rate_limit_client_ip(c)
+	if !rate_limit_password(ip, "fediverse") {
+		c.Header("Retry-After", strconv.Itoa(max(rate_limit_login.retry(ip), 1)))
+		lemmy_error(c, http.StatusTooManyRequests, "rate_limit_error")
+		return
+	}
 	user, row, password := password_check("fediverse", name, in.text("password"))
 	if user == nil || row == nil || account_group(row) {
 		lemmy_error(c, http.StatusBadRequest, "incorrect_login")
 		return
 	}
+	rate_limit_login.reset(ip)
 	id, _ := row["id"].(string)
 	data := account_data(row)
 	domain, _ := data["domain"].(string)

@@ -7,12 +7,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,7 +75,7 @@ func create_clients_test_env(t *testing.T) (*User, *User) {
 	presence_lock.Unlock()
 	t.Cleanup(func() {
 		sliding_lock.Lock()
-		sliding_connections = map[string]*sliding_connection{}
+		sliding_connections = bounded_create[string, *bounded[string, *sliding_connection]](sliding_tokens_maximum, sliding_idle, nil)
 		sliding_lock.Unlock()
 		presence_settle()
 		presence_lock.Lock()
@@ -1035,6 +1039,325 @@ func TestClientsHistory(t *testing.T) {
 	check("missing events", body["events"].([]any))
 }
 
+// clients_readable_by is what a client reads of a room paging back through
+// all of it: the messages' bodies, oldest first, and the other events, each
+// as its type and state key.
+func clients_readable_by(t *testing.T, cli *mautrix.Client, room id.RoomID) ([]string, []string) {
+	t.Helper()
+	var bodies, others []string
+	from := ""
+	for range 50 {
+		path := "/_matrix/client/v3/rooms/" + url.PathEscape(string(room)) + "/messages?dir=b&limit=3"
+		if from != "" {
+			path += "&from=" + url.QueryEscape(from)
+		}
+		status, body := clients_request(t, cli, "GET", path, nil)
+		if status != 200 {
+			t.Fatalf("messages = %d %v", status, body)
+		}
+		for _, item := range body["chunk"].([]any) {
+			e := item.(map[string]any)
+			if content, _ := e["content"].(map[string]any); e["type"] == "m.room.message" {
+				bodies = append(bodies, fmt.Sprint(content["body"]))
+			} else {
+				others = append(others, fmt.Sprint(e["type"], " ", e["state_key"]))
+			}
+		}
+		end, _ := body["end"].(string)
+		if end == "" {
+			break
+		}
+		from = end
+	}
+	slices.Reverse(bodies)
+	return bodies, others
+}
+
+// clients_bodies_of is the bodies of the messages among events.
+func clients_bodies_of(events []*event.Event) []string {
+	var out []string
+	for _, e := range events {
+		if e.Type == event.EventMessage {
+			out = append(out, fmt.Sprint(e.Content.Raw["body"]))
+		}
+	}
+	return out
+}
+
+// TestClientsHistoryVisibility: what a user may read of a room is decided
+// for each event, by the history visibility in force at it and their
+// membership there. One invited who declines reads, under joined or shared
+// history, only their own membership, and under invited history what was
+// said while they were invited, in every reader and in the leave their sync
+// gives. One who left and came back does not read what was said while they
+// were out where history is for the joined; history shared from a point on
+// shows one joining later only what was said after it, there and in what
+// their app is told of the room; and one who left reads the room's state as
+// it was when they left.
+func TestClientsHistoryVisibility(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	log := &inbound_log{}
+	log.install(t)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	invitee := id.UserID("@root:example.com")
+	visible := func(visibility string) []*event.Event {
+		return []*event.Event{{Type: event.StateHistoryVisibility, StateKey: new(string), Content: event.Content{Raw: map[string]any{"history_visibility": visibility}}}}
+	}
+	path := func(room id.RoomID, rest string) string {
+		return "/_matrix/client/v3/rooms/" + url.PathEscape(string(room)) + "/" + rest
+	}
+	searched := func(cli *mautrix.Client, term string, state bool) map[string]any {
+		t.Helper()
+		status, body := clients_request(t, cli, "POST", "/_matrix/client/v3/search", map[string]any{"search_categories": map[string]any{"room_events": map[string]any{"search_term": term, "include_state": state}}})
+		if status != 200 {
+			t.Fatalf("search = %d %v", status, body)
+		}
+		return body["search_categories"].(map[string]any)["room_events"].(map[string]any)
+	}
+
+	// Invited and declining, under each visibility.
+	for _, c := range []struct {
+		visibility string
+		want       []string
+	}{{"joined", nil}, {"invited", []string{"invited invited"}}, {"shared", nil}} {
+		made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "private_chat", InitialState: visible(c.visibility)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		room := made.RoomID
+		before, err := a.SendText(ctx, room, "before "+c.visibility)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SendMessageEvent(ctx, room, event.EventReaction, map[string]any{"m.relates_to": map[string]any{"rel_type": "m.annotation", "event_id": before.EventID, "key": "x"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SendMessageEvent(ctx, room, event.EventMessage, map[string]any{"msgtype": "m.text", "body": "threaded " + c.visibility, "m.relates_to": map[string]any{"rel_type": "m.thread", "event_id": before.EventID}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.InviteUser(ctx, room, &mautrix.ReqInviteUser{UserID: invitee}); err != nil {
+			t.Fatal(err)
+		}
+		start, err := o.SyncRequest(ctx, 0, "", "", false, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SendText(ctx, room, "invited "+c.visibility); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.LeaveRoom(ctx, room); err != nil {
+			t.Fatal(err)
+		}
+		left, err := o.SyncRequest(ctx, 0, start.NextBatch, "", false, "")
+		if err != nil || left.Rooms.Leave[room] == nil {
+			t.Fatalf("CONTROL: root's sync after declining %s = %+v %v", c.visibility, left, err)
+		}
+		if got := clients_bodies_of(left.Rooms.Leave[room].Timeline.Events); !slices.Equal(got, c.want) {
+			t.Errorf("THE POINT: the leave of a %s room root declined gives %v, want %v", c.visibility, got, c.want)
+		}
+		bodies, others := clients_readable_by(t, o, room)
+		if !slices.Equal(bodies, c.want) {
+			t.Errorf("THE POINT: root, who declined, reads %v of a %s room, want %v", bodies, c.visibility, c.want)
+		}
+		if strings.Join(others, ",") != "m.room.member @root:example.com,m.room.member @root:example.com" {
+			t.Errorf("THE POINT: root, who declined, reads %v of a %s room's other events, want their own invitation and leave", others, c.visibility)
+		}
+		for _, rest := range []string{"event/", "context/"} {
+			if status, body := clients_request(t, o, "GET", path(room, rest+url.PathEscape(string(before.EventID))), nil); status != 404 {
+				t.Errorf("THE POINT: root reads %s of what came before their invitation to a %s room: %d %v", rest, c.visibility, status, body)
+			}
+		}
+		if status, body := clients_request(t, o, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/relations/"+url.PathEscape(string(before.EventID)), nil); status != 200 || len(body["chunk"].([]any)) != 0 {
+			t.Errorf("THE POINT: root reads the relations of what came before their invitation to a %s room: %d %v", c.visibility, status, body)
+		}
+		if status, body := clients_request(t, o, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/threads", nil); status != 200 || len(body["chunk"].([]any)) != 0 {
+			t.Errorf("THE POINT: root reads the threads of a %s room from before their invitation: %d %v", c.visibility, status, body)
+		}
+		if found := searched(o, "before "+c.visibility, false); fmt.Sprint(found["count"]) != "0" {
+			t.Errorf("THE POINT: root's search finds what came before their invitation to a %s room: %v", c.visibility, found)
+		}
+		if status, body := clients_request(t, o, "POST", path(room, "report/"+url.PathEscape(string(before.EventID))), map[string]any{"reason": "unseen"}); status != 404 {
+			t.Errorf("THE POINT: root reports what came before their invitation to a %s room: %d %v", c.visibility, status, body)
+		}
+		sent, err := a.GetEvent(ctx, room, before.EventID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status, body := clients_request(t, o, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/timestamp_to_event?dir=f&ts="+strconv.FormatInt(sent.Timestamp, 10), nil); status != 200 || body["event_id"] == string(before.EventID) {
+			t.Errorf("THE POINT: root finds by time what came before their invitation to a %s room: %d %v", c.visibility, status, body)
+		}
+	}
+
+	// Leaving and coming back where history is for the joined.
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", InitialState: visible("joined")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	said := func(body string) id.EventID {
+		t.Helper()
+		sent, err := a.SendText(ctx, room, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sent.EventID
+	}
+	threaded := func(body string, root id.EventID) {
+		t.Helper()
+		if _, err := a.SendMessageEvent(ctx, room, event.EventMessage, map[string]any{"msgtype": "m.text", "body": body, "m.relates_to": map[string]any{"rel_type": "m.thread", "event_id": root}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	said("ahead")
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	in := said("in")
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	said("out")
+	unseen := said("out root")
+	threaded("out thread", in)
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	said("back")
+	threaded("back thread", unseen)
+	again := []string{"in", "back", "back thread"}
+	if bodies, _ := clients_readable_by(t, o, room); !slices.Equal(bodies, again) {
+		t.Errorf("THE POINT: root, back in a room for the joined, reads %v, want %v", bodies, again)
+	}
+	if whole, err := o.SyncRequest(ctx, 0, "", "", false, ""); err != nil || !slices.Equal(clients_bodies_of(whole.Rooms.Join[room].Timeline.Events), again) {
+		t.Errorf("THE POINT: root's first sync, back in a room for the joined, gives %v %v", whole.Rooms.Join[room], err)
+	}
+	// A thread is listed where its root and its replies are root's to see.
+	if status, body := clients_request(t, o, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/threads", nil); status != 200 || len(body["chunk"].([]any)) != 0 {
+		t.Errorf("THE POINT: root, back in a room for the joined, is listed threads he may not see the root or replies of: %d %v", status, body)
+	}
+	status, body := clients_request(t, o, "POST", "/_matrix/client/v3/search", map[string]any{"search_categories": map[string]any{"room_events": map[string]any{"search_term": "back", "event_context": map[string]any{"before_limit": 10, "after_limit": 10}}}})
+	results, _ := body["search_categories"].(map[string]any)["room_events"].(map[string]any)["results"].([]any)
+	if status != 200 || len(results) != 2 {
+		t.Fatalf("CONTROL: root's search = %d %v", status, body)
+	}
+	for _, result := range results {
+		around, _ := result.(map[string]any)["context"].(map[string]any)
+		for _, side := range []string{"events_before", "events_after"} {
+			for _, item := range around[side].([]any) {
+				if content, _ := item.(map[string]any)["content"].(map[string]any); strings.HasPrefix(fmt.Sprint(content["body"]), "out") || content["body"] == "ahead" {
+					t.Errorf("THE POINT: root's search gives, around what he may see, %v", content)
+				}
+			}
+		}
+	}
+	status, body = clients_sliding(t, o, "", 0, map[string]any{"room_subscriptions": map[string]any{string(room): map[string]any{"timeline_limit": 10}}})
+	var slid []string
+	if entry, _ := body["rooms"].(map[string]any)[string(room)].(map[string]any); entry != nil {
+		for _, item := range entry["timeline"].([]any) {
+			if e := item.(map[string]any); e["type"] == "m.room.message" {
+				slid = append(slid, fmt.Sprint(e["content"].(map[string]any)["body"]))
+			}
+		}
+	}
+	if status != 200 || !slices.Equal(slid, again) {
+		t.Errorf("THE POINT: root's sliding sync, back in a room for the joined, gives %d %v", status, slid)
+	}
+
+	// Nothing past the leaving, even of history anyone may read.
+	made, err = a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", InitialState: visible("world_readable")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room = made.RoomID
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	said("open")
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	past := said("after root left")
+	if bodies, _ := clients_readable_by(t, o, room); !slices.Equal(bodies, []string{"open"}) {
+		t.Errorf("THE POINT: root, who left a world-readable room, reads %v, want [open]", bodies)
+	}
+	if status, body := clients_request(t, o, "GET", path(room, "event/"+url.PathEscape(string(past))), nil); status != 404 {
+		t.Errorf("THE POINT: root, who left a world-readable room, reads an event after his leaving: %d %v", status, body)
+	}
+
+	// History shared from a point on.
+	made, err = a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", InitialState: visible("joined")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room = made.RoomID
+	said("early")
+	if _, err := a.SendStateEvent(ctx, room, event.StateHistoryVisibility, "", map[string]any{"history_visibility": "shared"}); err != nil {
+		t.Fatal(err)
+	}
+	said("later")
+	rooted := linked_thread(root)
+	if joined := decoded(t)(api_account_room_join(rooted, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m2"), sl.String(string(room))}, nil)); joined["conversation"] != string(room) {
+		t.Fatalf("root joining = %v", joined)
+	}
+	if bodies, _ := clients_readable_by(t, o, room); !slices.Equal(bodies, []string{"later"}) {
+		t.Errorf("THE POINT: root, joining after history became shared, reads %v, want [later]", bodies)
+	}
+	told := map[string]bool{}
+	for _, e := range log.matching(func(e map[string]any) bool { return e["kind"] == "message" && e["account"] == "m2" }) {
+		told[fmt.Sprint(e["body"])] = true
+	}
+	if told["early"] || !told["later"] {
+		t.Errorf("THE POINT: root's app, joining after history became shared, is told %v, want later alone", told)
+	}
+
+	// The state of a room left, as it was at the leaving.
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	made, err = a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", Topic: "Before"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room = made.RoomID
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	said("seen by root")
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SendStateEvent(ctx, room, event.StateTopic, "", map[string]any{"topic": "After"}); err != nil {
+		t.Fatal(err)
+	}
+	bob := r.user("bob")
+	matrix_remote_join(t, r, string(room), bob)
+	if content := clients_state_of(t, o, room, "m.room.topic", ""); content["topic"] != "Before" {
+		t.Errorf("THE POINT: root, who left, reads the topic as %v, want it as it was when they left", content)
+	}
+	request := httptest.NewRequest("GET", "http://example.com"+path(room, "state"), nil)
+	request.Header.Set("Authorization", "Bearer "+o.AccessToken)
+	response, err := clients_transport{}.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(response.Body)
+	if listed := string(data); response.StatusCode != 200 || !strings.Contains(listed, "Before") || strings.Contains(listed, "After") || strings.Contains(listed, bob) {
+		t.Errorf("THE POINT: root, who left, reads the room's state as %d %s", response.StatusCode, listed)
+	}
+	if status, body := clients_request(t, o, "GET", path(room, "members"), nil); status != 200 || strings.Contains(fmt.Sprint(body), bob) {
+		t.Errorf("THE POINT: root, who left, reads the members as %d %v, bob among them", status, body)
+	}
+	if status, body := clients_request(t, o, "GET", path(room, "joined_members"), nil); status != 403 {
+		t.Errorf("THE POINT: root, who left, reads the joined members: %d %v", status, body)
+	}
+	if found := searched(o, "seen by root", true); fmt.Sprint(found["count"]) != "1" || !strings.Contains(fmt.Sprint(found["state"]), "Before") || strings.Contains(fmt.Sprint(found["state"]), "After") {
+		t.Errorf("THE POINT: root's search, with the state of the room they left = %v", found)
+	}
+	if status, body := clients_request(t, a, "GET", path(room, "joined_members"), nil); status != 200 || !strings.Contains(fmt.Sprint(body), bob) {
+		t.Errorf("CONTROL: alice reads the joined members as %d %v", status, body)
+	}
+}
+
 // rooms_visible_reference is the history visibility check as it was before
 // rooms_judge: worked out from scratch for each event, reading every member's
 // membership. The judge must give the same answer for every event.
@@ -1952,6 +2275,45 @@ func TestClientsKeys(t *testing.T) {
 	}
 }
 
+// TestClientsSigningReplaced: a client uploads the account's first master
+// cross-signing key, and the same one again, as it is; replacing it with
+// another asks for the account's password, and nothing is replaced without
+// it or with a wrong one.
+func TestClientsSigningReplaced(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	password := password_mint(alice, "", "m1", "matrix", "Laptop")
+	upload := func(master *olm_key, auth map[string]any) (int, map[string]any) {
+		t.Helper()
+		body := map[string]any{"master_key": master.signing_key("@alice:example.com", "master")}
+		if auth != nil {
+			body["auth"] = auth
+		}
+		return clients_request(t, a, "POST", "/_matrix/client/v3/keys/device_signing/upload", body)
+	}
+	held := func() string {
+		row, _ := networks_database().row("select key from signing where user='@alice:example.com' and purpose='master'")
+		return keyring_public(row_string(row, "key"))
+	}
+	first, second := create_olm_key(t), create_olm_key(t)
+	if status, body := upload(first, nil); status != 200 || held() != first.public {
+		t.Fatalf("THE POINT: the first master key asked for more: %d %v", status, body)
+	}
+	if status, body := upload(first, nil); status != 200 {
+		t.Errorf("THE POINT: the same master key again asked for more: %d %v", status, body)
+	}
+	if status, body := upload(second, nil); status != 401 || body["flows"] == nil || held() != first.public {
+		t.Errorf("THE POINT: the master key replaced without the password: %d %v", status, body)
+	}
+	if status, _ := upload(second, map[string]any{"type": "m.login.password", "password": "mochi-wrong"}); status != 401 || held() != first.public {
+		t.Errorf("THE POINT: the master key replaced with a wrong password: %d", status)
+	}
+	if status, body := upload(second, map[string]any{"type": "m.login.password", "password": password}); status != 200 || held() != second.public {
+		t.Errorf("THE POINT: the master key replaced with the password: %d %v", status, body)
+	}
+}
+
 // TestClientsFederation: another server is answered what room one of this
 // server's aliases names, this server's directory, a walk of a space here,
 // and a knock of its user's on a room whose rule is to knock - which the
@@ -2056,11 +2418,42 @@ func TestClientsFederation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The template's sender, state key, type and redacted event are this
+	// server's to set, whatever the other server answers.
+	root := "@root:example.com"
+	r.lock.Lock()
+	r.alter = func(route string, proto *gomatrixserverlib.ProtoEvent) {
+		proto.SenderID, proto.StateKey, proto.Type, proto.Redacts = root, &root, spec.MRoomRedaction, "$elsewhere"
+	}
+	r.lock.Unlock()
 	if _, err := a.KnockRoom(ctx, remote, &mautrix.ReqKnockRoom{Via: []string{string(r.name)}}); err != nil {
 		t.Fatalf("THE POINT: knocking through the other server: %v", err)
 	}
-	if knocks := r.received_of(spec.MRoomMember, "@alice:example.com"); len(knocks) != 1 {
+	knocks := r.received_of(spec.MRoomMember, "@alice:example.com")
+	if len(knocks) != 1 {
 		t.Fatalf("the other server was sent %d knocks", len(knocks))
+	}
+	if membership, _ := knocks[0].Membership(); !knocks[0].StateKeyEquals("@alice:example.com") || membership != "knock" || knocks[0].RoomID().String() != remote || knocks[0].Redacts() != "" {
+		t.Errorf("THE POINT: the knock signed on an altered template = %s", knocks[0].JSON())
+	}
+	if signed := append(r.received_of(spec.MRoomRedaction, root), r.received_of(spec.MRoomMember, root)...); len(signed) != 0 {
+		t.Errorf("THE POINT: an event of another user here was signed: %s", signed[0].JSON())
+	}
+	// One for another room than the one knocked on is refused.
+	other := r.room("Other club", "knock")
+	r.lock.Lock()
+	r.alter = func(route string, proto *gomatrixserverlib.ProtoEvent) {
+		*proto = r.template(remote, "@alice:example.com", "knock")
+	}
+	r.lock.Unlock()
+	if _, err := a.KnockRoom(ctx, other, &mautrix.ReqKnockRoom{Via: []string{string(r.name)}}); err == nil {
+		t.Error("THE POINT: a knock on another room's template was answered")
+	}
+	r.lock.Lock()
+	r.alter = nil
+	r.lock.Unlock()
+	if knocks := r.received_of(spec.MRoomMember, "@alice:example.com"); len(knocks) != 1 {
+		t.Errorf("THE POINT: a knock on another room's template was sent: %d knocks", len(knocks))
 	}
 	knocked, err := a.SyncRequest(ctx, 0, waiting.NextBatch, "", false, "")
 	if err != nil {
@@ -2101,6 +2494,172 @@ func TestClientsFederation(t *testing.T) {
 	}
 	if again, err := a.SyncRequest(ctx, 0, declined.NextBatch, "", false, ""); err != nil || again.Rooms.Leave[id.RoomID(unwanted)] != nil {
 		t.Errorf("the declining was given twice: %+v %v", again, err)
+	}
+}
+
+// TestClientsRoomVersions: the room versions the engine implements, 1 to 12,
+// are the only ones offered to clients and to other servers, and others are
+// refused: a room made or upgraded to one, and another server's template in
+// one for a join or a knock.
+func TestClientsRoomVersions(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	implemented := []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"}
+	status, body := clients_request(t, a, "GET", "/_matrix/client/v3/capabilities", nil)
+	versions, _ := body["capabilities"].(map[string]any)["m.room_versions"].(map[string]any)
+	available, _ := versions["available"].(map[string]any)
+	if status != 200 || !slices.Equal(slices.Sorted(maps.Keys(available)), slices.Sorted(slices.Values(implemented))) {
+		t.Errorf("THE POINT: the versions offered = %d %v", status, available)
+	}
+	for _, version := range []string{"org.matrix.msc4014", "org.matrix.hydra.11", "org.matrix.msc4242.12"} {
+		if status, body := clients_request(t, a, "POST", "/_matrix/client/v3/createRoom", map[string]any{"room_version": version}); status != 400 || body["errcode"] != "M_UNSUPPORTED_ROOM_VERSION" {
+			t.Errorf("THE POINT: a room of version %s = %d %v", version, status, body)
+		}
+	}
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, body := clients_request(t, a, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(string(made.RoomID))+"/upgrade", map[string]any{"new_version": "org.matrix.msc4014"}); status != 400 || body["errcode"] != "M_UNSUPPORTED_ROOM_VERSION" {
+		t.Errorf("THE POINT: an upgrade to an experimental version = %d %v", status, body)
+	}
+
+	// Another server's join and knock templates: offered the versions
+	// implemented, and one in another refused.
+	open, club := r.room("Open", "public"), r.room("Club", "knock")
+	via := "?server_name=" + url.QueryEscape(string(r.name))
+	r.lock.Lock()
+	r.refuse["GET v1/make_join"] = matrix_refusal{200, map[string]any{"event": r.template(open, "@alice:example.com", "join"), "room_version": "org.matrix.msc4014"}}
+	r.refuse["GET v1/make_knock"] = matrix_refusal{200, map[string]any{"event": r.template(club, "@alice:example.com", "knock"), "room_version": "org.matrix.hydra.11"}}
+	r.lock.Unlock()
+	if status, body := clients_request(t, a, "POST", "/_matrix/client/v3/join/"+url.PathEscape(open)+via, map[string]any{}); status == 200 || rooms_membership(open, "@alice:example.com") == spec.Join {
+		t.Errorf("THE POINT: a join in an experimental version = %d %v", status, body)
+	}
+	if status, body := clients_request(t, a, "POST", "/_matrix/client/v3/knock/"+url.PathEscape(club)+via, map[string]any{}); status == 200 {
+		t.Errorf("THE POINT: a knock in an experimental version = %d %v", status, body)
+	}
+	r.lock.Lock()
+	delete(r.refuse, "GET v1/make_join")
+	delete(r.refuse, "GET v1/make_knock")
+	r.lock.Unlock()
+	if _, err := a.JoinRoom(ctx, open, &mautrix.ReqJoinRoom{Via: []string{string(r.name)}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.KnockRoom(ctx, club, &mautrix.ReqKnockRoom{Via: []string{string(r.name)}}); err != nil {
+		t.Fatal(err)
+	}
+	r.lock.Lock()
+	offered := slices.Clone(r.offered)
+	r.lock.Unlock()
+	if len(offered) != 2 {
+		t.Fatalf("CONTROL: templates asked for = %v", offered)
+	}
+	for _, list := range offered {
+		if !slices.Equal(slices.Sorted(slices.Values(list)), slices.Sorted(slices.Values(implemented))) {
+			t.Errorf("THE POINT: the versions offered another server = %v", list)
+		}
+	}
+}
+
+// TestClientsProfileLimited: anyone may look up the profile of someone on
+// another server, as the specification has it, but without signing in only
+// so often from one address; a client signed in, and a profile here, are not
+// held to it.
+func TestClientsProfileLimited(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	saved := rate_limit_profile
+	rate_limit_profile = &rate_limiter{entries: map[string]*rate_limit_entry{}, limit: 3, window: 60}
+	t.Cleanup(func() { rate_limit_profile = saved })
+	path := "/_matrix/client/v3/profile/" + url.PathEscape(r.user("bob"))
+	for range 3 {
+		if status, body := clients_request(t, nil, "GET", path, nil); status != 200 || body["displayname"] != "Bob" {
+			t.Fatalf("CONTROL: a profile elsewhere = %d %v", status, body)
+		}
+	}
+	if status, body := clients_request(t, nil, "GET", path, nil); status != 429 || body["errcode"] != "M_LIMIT_EXCEEDED" {
+		t.Errorf("THE POINT: one lookup too many without signing in = %d %v", status, body)
+	}
+	if status, body := clients_request(t, a, "GET", path, nil); status != 200 || body["displayname"] != "Bob" {
+		t.Errorf("THE POINT: a client signed in = %d %v", status, body)
+	}
+	if status, body := clients_request(t, nil, "GET", "/_matrix/client/v3/profile/"+url.PathEscape("@alice:example.com"), nil); status != 200 {
+		t.Errorf("a profile here = %d %v", status, body)
+	}
+}
+
+// TestClientsRedactions: a redaction is applied only where its sender may
+// redact the event it names: their own, one of someone on their own server
+// as the specification has it for another server's, or any with the room's
+// redact power. Another server's redaction it may not apply is kept in the
+// timeline and the event left whole; one a client here may not make is
+// refused to it.
+func TestClientsRedactions(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", Name: "Redactions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	bob, carol := r.user("bob"), r.user("carol")
+	matrix_remote_join(t, r, string(room), bob)
+	matrix_remote_join(t, r, string(room), carol)
+	text := func(cli *mautrix.Client, body string) string {
+		t.Helper()
+		sent, err := cli.SendText(ctx, room, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(sent.EventID)
+	}
+	remote := func(sender string, body string) string {
+		t.Helper()
+		event := r.event(string(room), sender, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": body})
+		r.push(t, "message-"+event.EventID(), event)
+		return event.EventID()
+	}
+	redacted := func(id string) bool {
+		event := rooms_event(id)
+		return event != nil && event.Redacted()
+	}
+	alices, roots := text(a, "from alice"), text(o, "from root")
+	carols, bobs, kept := remote(carol, "from carol"), remote(bob, "from bob"), remote(bob, "bob's to keep")
+
+	// Another server's redactions: bob, with no power, of alice's, which is
+	// kept unapplied; of carol's, on his own server; and of his own.
+	for _, c := range []struct {
+		target  string
+		applied bool
+	}{{alices, false}, {carols, true}, {bobs, true}} {
+		redaction := r.redaction(string(room), bob, c.target)
+		r.push(t, "redaction-"+redaction.EventID(), redaction)
+		if !rooms_known(redaction.EventID()) {
+			t.Errorf("CONTROL: bob's redaction of %s was not taken", c.target)
+		}
+		if redacted(c.target) != c.applied {
+			t.Errorf("THE POINT: bob's redaction of %s applied %v, want %v", c.target, redacted(c.target), c.applied)
+		}
+	}
+	// A client here: root, with no power, of alice's, refused; of his own;
+	// and alice, with power, of bob's.
+	if _, err := o.RedactEvent(ctx, room, id.EventID(alices)); err == nil || !strings.Contains(err.Error(), "M_FORBIDDEN") || redacted(alices) {
+		t.Errorf("THE POINT: root's redaction of alice's message = %v, applied %v", err, redacted(alices))
+	}
+	if _, err := o.RedactEvent(ctx, room, id.EventID(roots)); err != nil || !redacted(roots) {
+		t.Errorf("root's redaction of his own = %v, applied %v", err, redacted(roots))
+	}
+	if _, err := a.RedactEvent(ctx, room, id.EventID(kept)); err != nil || !redacted(kept) {
+		t.Errorf("alice's redaction of bob's = %v, applied %v", err, redacted(kept))
 	}
 }
 
@@ -2250,6 +2809,247 @@ func TestClientsInvites(t *testing.T) {
 	}
 	if found, _ := networks_database().exists("select 1 from invites where room=?", vanished); found {
 		t.Error("the declined invitation is kept")
+	}
+}
+
+// TestClientsInvitationOutlivesInviter: an invitation made here outlives its
+// inviter leaving, the last here in the room: where no other server is in it,
+// it is declined by the room's own event, which goes nowhere, and the room is
+// forgotten, or accepted the same way; where another server is, the leave
+// goes to it, and the join is made through it.
+func TestClientsInvitationOutlivesInviter(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	invitee, bob := "@root:example.com", r.user("bob")
+	// abandoned is a room alice makes with bob in it where asked, invites root
+	// to and leaves.
+	abandoned := func(name string, remote bool) string {
+		t.Helper()
+		creation := &mautrix.ReqCreateRoom{Preset: "private_chat", Name: name}
+		if remote {
+			creation.Invite = []id.UserID{id.UserID(bob)}
+		}
+		made, err := a.CreateRoom(ctx, creation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		room := string(made.RoomID)
+		if remote {
+			matrix_remote_join(t, r, room, bob)
+		}
+		if _, err := a.InviteUser(ctx, made.RoomID, &mautrix.ReqInviteUser{UserID: id.UserID(invitee)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.LeaveRoom(ctx, made.RoomID); err != nil {
+			t.Fatal(err)
+		}
+		if rooms_local(room) != "" || rooms_membership(room, invitee) != spec.Invite {
+			t.Fatalf("CONTROL: %s here = %q, root's membership %q", name, rooms_local(room), rooms_membership(room, invitee))
+		}
+		if remote {
+			wait(t, "alice's leave at bob's server", func() bool {
+				for _, e := range r.received_of(spec.MRoomMember, "@alice:example.com") {
+					if membership, _ := e.Membership(); membership == spec.Leave && e.RoomID().String() == room {
+						return true
+					}
+				}
+				return false
+			})
+		}
+		return room
+	}
+	declined := func(room string) {
+		t.Helper()
+		start, err := o.SyncRequest(ctx, 0, "", "", false, "")
+		if err != nil || start.Rooms.Invite[id.RoomID(room)] == nil {
+			t.Fatalf("CONTROL: root's invitation = %+v %v", start.Rooms, err)
+		}
+		if _, err := o.LeaveRoom(ctx, id.RoomID(room)); err != nil {
+			t.Fatal(err)
+		}
+		after, err := o.SyncRequest(ctx, 0, start.NextBatch, "", false, "")
+		if err != nil || !clients_left_with(after, room, invitee) {
+			t.Errorf("THE POINT: root declining = %+v %v", after.Rooms, err)
+		}
+		if full, err := o.SyncRequest(ctx, 0, "", "", false, ""); err != nil || full.Rooms.Invite[id.RoomID(room)] != nil {
+			t.Errorf("THE POINT: the declined invitation is still given = %+v %v", full.Rooms, err)
+		}
+	}
+
+	// No other server in the room.
+	alone := abandoned("Alone", false)
+	declined(alone)
+	if row, _ := networks_database().row("select state from rooms where id=?", alone); row_int(row, "state") != -1 {
+		t.Errorf("THE POINT: the room no one here is in any more is kept: %v", row)
+	}
+	accepted := abandoned("Alone, accepted", false)
+	if _, err := o.JoinRoomByID(ctx, id.RoomID(accepted)); err != nil || rooms_membership(accepted, invitee) != spec.Join {
+		t.Errorf("THE POINT: root joining = %v, membership %q", err, rooms_membership(accepted, invitee))
+	}
+
+	// Bob's server still in the room.
+	shared := abandoned("Shared", true)
+	declined(shared)
+	wait(t, "THE POINT: root's leave at bob's server", func() bool {
+		for _, e := range r.received_of(spec.MRoomMember, invitee) {
+			if membership, _ := e.Membership(); membership == spec.Leave && e.RoomID().String() == shared {
+				return true
+			}
+		}
+		return false
+	})
+	through := abandoned("Shared, accepted", true)
+	// The room goes on at bob's server, unseen here.
+	r.event(through, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "while no one there was here"})
+	if _, err := o.JoinRoomByID(ctx, id.RoomID(through)); err != nil || rooms_membership(through, invitee) != spec.Join {
+		t.Errorf("THE POINT: root joining through bob's server = %v, membership %q", err, rooms_membership(through, invitee))
+	}
+	if rows, _ := networks_database().rows("select event from extremities where room=?", through); len(rows) != 1 || row_string(rows[0], "event") != rooms_current_view(through)[rooms_key(spec.MRoomMember, invitee)] {
+		t.Errorf("THE POINT: the room's edge after joining through bob's server = %v, want root's join alone", rows)
+	}
+	r.lock.Lock()
+	asked := slices.ContainsFunc(r.asked, func(request string) bool {
+		return strings.HasPrefix(request, "PUT /_matrix/federation/v2/send_join/"+through) || strings.HasPrefix(request, "PUT /_matrix/federation/v2/send_join/"+url.PathEscape(through))
+	})
+	r.lock.Unlock()
+	if !asked {
+		t.Error("THE POINT: root's join was not made through bob's server")
+	}
+}
+
+// TestClientsInvitationsHeld: an invitation to a room this server is in is
+// held by the room's state alone: one in another version than the room's is
+// refused before it is read; one the room refuses, from a server with no one
+// in it, leaves nothing here that shows the room or marks it one-to-one; one
+// it takes is declined for good. One to a room no one here is in, in a
+// version this server does not implement, is refused; the first of two
+// servers' invitations to such a room stands, the second neither kept, told
+// nor able to withdraw the first.
+func TestClientsInvitationsHeld(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	log := &inbound_log{}
+	log.install(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	stranger := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	bob, mallory, invitee := r.user("bob"), stranger.user("mallory"), "@root:example.com"
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "private_chat", Name: "Held", Invite: []id.UserID{id.UserID(bob)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	matrix_remote_join(t, r, room, bob)
+	invite := func(remote *matrix_remote, version gomatrixserverlib.RoomVersion, sender string, room string, membership string, prevs []string, auth []string) gomatrixserverlib.PDU {
+		t.Helper()
+		implementation, err := gomatrixserverlib.GetRoomVersion(version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proto := gomatrixserverlib.ProtoEvent{SenderID: sender, RoomID: room, Type: spec.MRoomMember, StateKey: &invitee, PrevEvents: prevs, AuthEvents: auth, Depth: 20}
+		proto.SetContent(map[string]any{"membership": membership, "is_direct": true})
+		event, err := implementation.NewEventBuilderFromProtoEvent(&proto).Build(time.Now(), remote.name, remote.key, remote.private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	put := func(remote *matrix_remote, room string, event gomatrixserverlib.PDU) (int, map[string]any) {
+		t.Helper()
+		request, err := fclient.NewInviteV2Request(event, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return remote.call(t, "PUT", "/_matrix/federation/v2/invite/"+url.PathEscape(room)+"/"+url.PathEscape(event.EventID()), request)
+	}
+	held := func(room string) bool {
+		found, _ := networks_database().exists("select 1 from invites where room=? and user=?", room, invitee)
+		return found
+	}
+
+	// In another version than the room's.
+	state := maps.Clone(rooms_current_view(room))
+	edge, _ := rooms_edge(rooms_version(room), room)
+	if status, body := put(r, room, invite(r, gomatrixserverlib.RoomVersionV1, bob, room, spec.Invite, []string{}, []string{})); status != 400 || body["errcode"] != "M_INCOMPATIBLE_ROOM_VERSION" || rooms_membership(room, invitee) != "" {
+		t.Errorf("THE POINT: an invitation in another version than the room's = %d %v, membership %q", status, body, rooms_membership(room, invitee))
+	}
+	// From a server with no one in the room.
+	forged := invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, room, spec.Invite, edge, []string{state[rooms_key(spec.MRoomCreate, "")], state[rooms_key(spec.MRoomPowerLevels, "")], state[rooms_key(spec.MRoomJoinRules, "")]})
+	if status, _ := put(stranger, room, forged); status != 403 || held(room) || rooms_membership(room, invitee) != "" || rooms_direct(invitee, room) {
+		t.Errorf("THE POINT: an invitation the room refuses = %d, kept %v, membership %q, one-to-one %v", status, held(room), rooms_membership(room, invitee), rooms_direct(invitee, room))
+	}
+	if status, summary := clients_request(t, o, "GET", "/_matrix/client/v1/room_summary/"+url.PathEscape(room), nil); status == 200 {
+		t.Errorf("THE POINT: a private room's summary shown on an invitation it refused: %v", summary)
+	}
+	// From a member: the room's own, declined for good.
+	start, err := o.SyncRequest(ctx, 0, "", "", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := r.event(room, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Invite})
+	if status, body := put(r, room, asked); status != 200 || held(room) || rooms_membership(room, invitee) != spec.Invite {
+		t.Fatalf("THE POINT: an invitation from a member = %d %v, kept %v, membership %q", status, body, held(room), rooms_membership(room, invitee))
+	}
+	if invited, err := o.SyncRequest(ctx, 0, start.NextBatch, "", false, ""); err != nil || invited.Rooms.Invite[id.RoomID(room)] == nil {
+		t.Errorf("the invitation in root's sync = %+v %v", invited.Rooms, err)
+	}
+	if _, err := o.LeaveRoom(ctx, id.RoomID(room)); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := o.SyncRequest(ctx, 0, "", "", false, ""); err != nil || again.Rooms.Invite[id.RoomID(room)] != nil {
+		t.Errorf("THE POINT: the declined invitation came back = %+v %v", again.Rooms, err)
+	}
+
+	// A room no one here is in, in a version this server does not implement.
+	elsewhere := r.room("Elsewhere", "invite")
+	if status, body := put(r, elsewhere, invite(r, gomatrixserverlib.RoomVersionPseudoIDs, bob, elsewhere, spec.Invite, []string{}, []string{})); status != 400 || body["errcode"] != "M_INCOMPATIBLE_ROOM_VERSION" || held(elsewhere) {
+		t.Errorf("THE POINT: an invitation in a version this server does not implement = %d %v", status, body)
+	}
+	// The first of two servers' invitations stands.
+	away := r.room("Away", "invite")
+	status, body := put(r, away, r.event(away, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Invite}))
+	if status != 200 {
+		t.Fatalf("invite = %d %v", status, body)
+	}
+	// The room holds the invitation countersigned, as its server keeps it.
+	countersigned, err := r.version.NewEventFromUntrustedJSON(mustjson(body["event"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.lock.Lock()
+	r.take(countersigned)
+	r.lock.Unlock()
+	if status, body := put(stranger, away, invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, away, spec.Invite, []string{}, []string{})); status != 200 || body["event"] == nil {
+		t.Errorf("a second server's invitation = %d %v, want it countersigned", status, body)
+	}
+	if row, _ := networks_database().row("select sender from invites where room=? and user=?", away, invitee); row_string(row, "sender") != bob {
+		t.Errorf("THE POINT: the invitation kept = %v, want bob's", row)
+	}
+	if told := log.matching(func(e map[string]any) bool { return e["kind"] == "invite" && e["conversation"] == away }); len(told) != 1 {
+		t.Errorf("THE POINT: invitations told = %v, want bob's alone", told)
+	}
+	withdrawal := invite(stranger, gomatrixserverlib.RoomVersionV10, mallory, away, spec.Leave, []string{}, []string{})
+	if result, _ := stranger.push(t, "withdrawal", withdrawal)[withdrawal.EventID()].(map[string]any); result["error"] == nil || !held(away) {
+		t.Errorf("THE POINT: the second server withdrew the first's invitation: %v, kept %v", result, held(away))
+	}
+
+	// An invitation kept from before someone here joined the room speaks for
+	// root no longer once the room's timeline has his membership: withdrawn
+	// there, it does not come back.
+	matrix_join(t, r, alice, away)
+	if !held(away) {
+		t.Fatal("CONTROL: the invitation from before alice joined is not kept")
+	}
+	withdrawn := r.event(away, bob, spec.MRoomMember, &invitee, map[string]any{"membership": spec.Leave})
+	if result, _ := r.push(t, "withdrawn", withdrawn)[withdrawn.EventID()].(map[string]any); result == nil || result["error"] != nil || rooms_membership(away, invitee) != spec.Leave {
+		t.Errorf("CONTROL: the withdrawal = %v, membership %q", result, rooms_membership(away, invitee))
+	}
+	if again, err := o.SyncRequest(ctx, 0, "", "", false, ""); err != nil || held(away) || again.Rooms.Invite[id.RoomID(away)] != nil {
+		t.Errorf("THE POINT: the withdrawn invitation came back = %+v %v, kept %v", again.Rooms, err, held(away))
 	}
 }
 
@@ -2857,5 +3657,1449 @@ func TestClientsPresenceConcurrent(t *testing.T) {
 	}
 	if sync_last(networks_database(), "presences") <= before {
 		t.Error("THE POINT: the changes took no new position")
+	}
+}
+
+// TestClientsReceipts: a receipt's thread is the room's main timeline or an
+// event of the room, of an identifier's length; a public read receipt is
+// kept only of a member joined now, as only one in the room tells it, while
+// one who left keeps their own markers and private receipts; and markers set
+// at once are kept none of them where one is refused.
+func TestClientsReceipts(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	if _, err := o.JoinRoomByID(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	hello, err := a.SendText(ctx, made.RoomID, "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	later, err := a.SendText(ctx, made.RoomID, "later")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := func(kind string, event id.EventID, body map[string]any) (int, map[string]any) {
+		t.Helper()
+		return clients_request(t, o, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(room)+"/receipt/"+kind+"/"+url.PathEscape(string(event)), body)
+	}
+	kept := func(kind string) int {
+		row, _ := networks_database().row("select count(*) as count from receipts where room=? and user='@root:example.com' and type=?", room, kind)
+		return int(row_int(row, "count"))
+	}
+	for _, c := range []struct {
+		thread string
+		status int
+	}{
+		{"$nothing:example.com", 400},
+		{"$" + strings.Repeat("x", 300), 400},
+		{"main", 200},
+		{string(hello.EventID), 200},
+	} {
+		if status, body := receipt("m.read", later.EventID, map[string]any{"thread_id": c.thread}); status != c.status {
+			t.Errorf("THE POINT: a receipt in thread %.40s = %d %v, want %d", c.thread, status, body, c.status)
+		}
+	}
+	if n := kept("m.read"); n != 2 {
+		t.Errorf("THE POINT: root's read receipts kept = %d, want the main timeline's and the thread's", n)
+	}
+	// An event of the room whose id is longer than an identifier may be, as
+	// a server of the first room versions could name one.
+	long := "$" + strings.Repeat("y", 300)
+	networks_database().exec("insert into events (id, room, type, sender, depth, body, received) values (?, ?, 'm.room.message', '@alice:example.com', 1, '{}', 1)", long, room)
+	if status, body := receipt("m.read", later.EventID, map[string]any{"thread_id": long}); status != 400 {
+		t.Errorf("THE POINT: a receipt in a thread named past an identifier's length = %d %v", status, body)
+	}
+
+	// Root leaves: their markers and private receipts stay theirs, the room
+	// is told of no read of theirs.
+	if _, err := o.LeaveRoom(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	before := kept("m.read")
+	if status, body := receipt("m.read", hello.EventID, nil); status != 403 {
+		t.Errorf("THE POINT: a read receipt from root, who left = %d %v", status, body)
+	}
+	for _, kind := range []string{"m.read.private", "m.fully_read"} {
+		if status, body := receipt(kind, hello.EventID, nil); status != 200 {
+			t.Errorf("THE POINT: root's own %s, having left = %d %v", kind, status, body)
+		}
+	}
+	if status, body := clients_request(t, o, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(room)+"/read_markers", map[string]any{"m.fully_read": string(later.EventID), "m.read": string(later.EventID)}); status != 403 {
+		t.Errorf("THE POINT: read markers with a read receipt from root, who left = %d %v", status, body)
+	}
+	if marker := string(clients_setting("@root:example.com", room, "m.fully_read")); !strings.Contains(marker, string(hello.EventID)) {
+		t.Errorf("THE POINT: markers refused moved root's fully read marker to %s", marker)
+	}
+	if n := kept("m.read"); n != before {
+		t.Errorf("THE POINT: root's read receipts went from %d to %d having left", before, n)
+	}
+}
+
+// TestClientsPresenceShared: someone's presence is answered to themselves
+// and to those sharing a joined room with them, as /sync shows it, and to
+// no one else.
+func TestClientsPresenceShared(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	asked := func(person string) int {
+		t.Helper()
+		status, _ := clients_request(t, o, "GET", "/_matrix/client/v3/presence/"+url.PathEscape(person)+"/status", nil)
+		return status
+	}
+	if status := asked("@alice:example.com"); status != 403 {
+		t.Errorf("THE POINT: root, sharing no room with alice, asked her presence: %d", status)
+	}
+	if status := asked("@stranger:example.org"); status != 403 {
+		t.Errorf("THE POINT: root asked a stranger's presence: %d", status)
+	}
+	if status := asked("@root:example.com"); status != 200 {
+		t.Errorf("root asking his own presence = %d", status)
+	}
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.JoinRoomByID(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	if status := asked("@alice:example.com"); status != 200 {
+		t.Errorf("CONTROL: root, in a room with alice, asking her presence = %d", status)
+	}
+	if _, err := o.LeaveRoom(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	if status := asked("@alice:example.com"); status != 403 {
+		t.Errorf("THE POINT: root, having left the room he shared with alice, asked her presence: %d", status)
+	}
+}
+
+// TestClientsForgetAgain: a room forgotten and then joined and left again is
+// given as left, the mark naming the leave forgotten; and a mark from before
+// marks named their leave is stale, and goes.
+func TestClientsForgetAgain(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	shown := func(since string) bool {
+		t.Helper()
+		path := "/_matrix/client/v3/sync?timeout=0&filter=" + url.QueryEscape(`{"room":{"include_leave":true}}`)
+		if since != "" {
+			path += "&since=" + url.QueryEscape(since)
+		}
+		status, body := clients_request(t, o, "GET", path, nil)
+		if status != 200 {
+			t.Fatalf("sync = %d %v", status, body)
+		}
+		_, found := body["rooms"].(map[string]any)["leave"].(map[string]any)[string(room)]
+		return found
+	}
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := clients_request(t, o, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(string(room))+"/forget", map[string]any{}); status != 200 {
+		t.Fatalf("forget = %d %v", status, body)
+	}
+	if shown("") {
+		t.Error("CONTROL: the room forgotten is given as left")
+	}
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	start, err := o.SyncRequest(ctx, 0, "", "", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	if !shown(start.NextBatch) {
+		t.Error("THE POINT: the room joined and left again after it was forgotten is not given as left")
+	}
+
+	// A mark naming no leave.
+	clients_setting_set("@root:example.com", string(room), "org.mochi.forgotten", json.RawMessage(`{"forgotten":true}`))
+	if !shown("") {
+		t.Error("THE POINT: a mark naming no leave hid the room")
+	}
+	if clients_setting("@root:example.com", string(room), "org.mochi.forgotten") != nil {
+		t.Error("THE POINT: the stale mark was kept")
+	}
+}
+
+// TestClientsRestoring: a client of a user whose files a restore is
+// replacing is asked to come back later, keeping its session, and their
+// files are not opened.
+func TestClientsRestoring(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	db_open("db/users.db").exec("update users set status='pending-restore' where uid=?", alice.UID)
+	t.Cleanup(func() { db_open("db/users.db").exec("update users set status='active' where uid=?", alice.UID) })
+	request := httptest.NewRequest("GET", "http://example.com/_matrix/client/v3/account/whoami", nil)
+	request.Header.Set("Authorization", "Bearer "+a.AccessToken)
+	response, err := clients_transport{}.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	json.NewDecoder(response.Body).Decode(&body)
+	if response.StatusCode != 503 || body["errcode"] != "M_UNKNOWN" || response.Header.Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a restoring user's client = %d %v %v", response.StatusCode, body, response.Header)
+	}
+}
+
+// TestClientsSyncLimit: a filter's timeline limit is held to a page of
+// history's, however large it asks, the room marked limited.
+func TestClientsSyncLimit(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	made, err := a.CreateRoom(t.Context(), &mautrix.ReqCreateRoom{Preset: "private_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	for i := range clients_history_maximum + 5 {
+		if _, err := rooms_message(t.Context(), "m1", "@alice:example.com", room, "m.room.message", map[string]any{"msgtype": "m.text", "body": fmt.Sprint("said ", i)}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status, body := clients_request(t, a, "GET", "/_matrix/client/v3/sync?timeout=0&filter="+url.QueryEscape(`{"room":{"timeline":{"limit":9223372036854775807}}}`), nil)
+	if status != 200 {
+		t.Fatalf("sync = %d %v", status, body)
+	}
+	timeline := body["rooms"].(map[string]any)["join"].(map[string]any)[room].(map[string]any)["timeline"].(map[string]any)
+	if events := timeline["events"].([]any); len(events) != clients_history_maximum || timeline["limited"] != true {
+		t.Errorf("THE POINT: a sync asking every event of a room was given %d, limited %v, want %d and limited", len(events), timeline["limited"], clients_history_maximum)
+	}
+}
+
+// TestClientsSlidingBounded: a sliding sync asking for more lists, ranges or
+// state entries than a connection holds, or too much in all, is refused; the
+// same state entry asked by several lists, or by ranges overlapping, is held
+// once; and a sign-in holds eight connections, the least recently used let
+// go past them.
+func TestClientsSlidingBounded(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	made, err := a.CreateRoom(t.Context(), &mautrix.ReqCreateRoom{Preset: "private_chat", Name: "Bounded"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	refused := func(why string, body map[string]any) {
+		t.Helper()
+		if status, answer := clients_sliding(t, a, "", 0, body); status != 400 || answer["errcode"] != "M_INVALID_PARAM" {
+			t.Errorf("THE POINT: %s = %d %v", why, status, answer)
+		}
+	}
+	lists := map[string]any{}
+	for i := range sliding_lists_maximum + 1 {
+		lists[fmt.Sprint(i)] = map[string]any{"ranges": [][]int{{0, 0}}}
+	}
+	refused("a request with too many lists", map[string]any{"lists": lists})
+	var ranges [][]int
+	for range sliding_ranges_maximum + 1 {
+		ranges = append(ranges, []int{0, 0})
+	}
+	refused("a list with too many ranges", map[string]any{"lists": map[string]any{"all": map[string]any{"ranges": ranges}}})
+	var state [][]string
+	for i := range sliding_state_maximum + 1 {
+		state = append(state, []string{"m.room.name", fmt.Sprint(i)})
+	}
+	refused("a list asking too much state", map[string]any{"lists": map[string]any{"all": map[string]any{"ranges": [][]int{{0, 0}}, "required_state": state}}})
+	refused("a subscription asking too much state", map[string]any{"room_subscriptions": map[string]any{room: map[string]any{"required_state": state}}})
+	refused("a request asking too much in all", map[string]any{"room_subscriptions": map[string]any{room: map[string]any{"required_state": [][]string{{"m.room.name", strings.Repeat("x", sliding_request_maximum)}}}}})
+
+	connections := func() *bounded[string, *sliding_connection] {
+		held, _ := sliding_connections.get(token_hash(a.AccessToken))
+		return held
+	}
+	twice := []string{"m.room.name", ""}
+	if status, body := clients_sliding(t, a, "", 0, map[string]any{"conn_id": "once", "lists": map[string]any{
+		"one": map[string]any{"ranges": [][]int{{0, 0}, {0, 0}}, "required_state": [][]string{twice, twice}},
+		"two": map[string]any{"ranges": [][]int{{0, 0}}, "required_state": [][]string{twice}},
+	}}); status != 200 {
+		t.Fatalf("sliding sync = %d %v", status, body)
+	}
+	if held, _ := connections().get("once"); held == nil || held.rooms[room].state != `[["m.room.name",""]]` {
+		t.Errorf("THE POINT: the state the room is held as asked for = %+v", held)
+	}
+
+	status, first := clients_sliding(t, a, "", 0, map[string]any{"conn_id": "first"})
+	if status != 200 {
+		t.Fatalf("sliding sync = %d %v", status, first)
+	}
+	for i := range sliding_connections_maximum {
+		if status, body := clients_sliding(t, a, "", 0, map[string]any{"conn_id": fmt.Sprint("later ", i)}); status != 200 {
+			t.Fatalf("sliding sync = %d %v", status, body)
+		}
+	}
+	if n := connections().length(); n != sliding_connections_maximum {
+		t.Errorf("THE POINT: the sign-in holds %d connections, want %d", n, sliding_connections_maximum)
+	}
+	if status, body := clients_sliding(t, a, fmt.Sprint(first["pos"]), 0, map[string]any{"conn_id": "first"}); status != 400 || body["errcode"] != "M_UNKNOWN_POS" {
+		t.Errorf("THE POINT: the connection least recently used, past the bound = %d %v", status, body)
+	}
+}
+
+// TestClientsHierarchyWalks: a user holds sixteen walks of spaces at most,
+// the least recently used let go past them, and a walk past its time goes as
+// another is kept, whether or not its client pages on.
+func TestClientsHierarchyWalks(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	saved := clients_walks
+	clients_walks = bounded_create[string, *bounded[string, *clients_walk]](clients_walkers_maximum, clients_walk_kept, nil)
+	t.Cleanup(func() { clients_walks = saved })
+	space, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Name: "Home", Preset: "public_chat", CreationContent: map[string]any{"type": "m.space"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"One", "Two"} {
+		child, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Name: name, Preset: "public_chat"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.SendStateEvent(ctx, space.RoomID, event.StateSpaceChild, string(child.RoomID), map[string]any{"via": []string{"example.com"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	walked := func(from string) (int, string) {
+		t.Helper()
+		path := "/_matrix/client/v1/rooms/" + url.PathEscape(string(space.RoomID)) + "/hierarchy?limit=1"
+		if from != "" {
+			path += "&from=" + url.QueryEscape(from)
+		}
+		status, body := clients_request(t, a, "GET", path, nil)
+		next, _ := body["next_batch"].(string)
+		return status, next
+	}
+	walks := func() int {
+		held := clients_walks_of("@alice:example.com", false)
+		if held == nil {
+			return 0
+		}
+		return held.length()
+	}
+	_, first := walked("")
+	var last string
+	for range clients_walks_maximum {
+		_, last = walked("")
+	}
+	if n := walks(); n != clients_walks_maximum {
+		t.Errorf("THE POINT: alice holds %d walks, want %d", n, clients_walks_maximum)
+	}
+	if status, _ := walked(first); status != 400 {
+		t.Errorf("THE POINT: the walk least recently used, past the bound, paged on = %d", status)
+	}
+	if status, _ := walked(last); status != 200 {
+		t.Errorf("CONTROL: the latest walk paged on = %d", status)
+	}
+
+	clients_walks = bounded_create[string, *bounded[string, *clients_walk]](clients_walkers_maximum, clients_walk_kept, nil)
+	clients_walks_of("@alice:example.com", true).put("past", &clients_walk{user: "@alice:example.com"}, time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	walked("")
+	if n := walks(); n != 1 {
+		t.Errorf("THE POINT: a walk past its time kept as another is: %d walks, want 1", n)
+	}
+}
+
+// TestClientsInvitationWithdrawn: a room no one here is joined to, held for
+// an invitation still pending, takes the invitee's member event from a
+// server in it, so the invitation withdrawn reaches them and their sync
+// gives the room left; nothing else of the room is taken.
+func TestClientsInvitationWithdrawn(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	invitee, bob := "@root:example.com", r.user("bob")
+	room := r.room("Withdrawn", "public")
+	if _, err := a.JoinRoom(ctx, room, &mautrix.ReqJoinRoom{Via: []string{string(r.name)}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.InviteUser(ctx, id.RoomID(room), &mautrix.ReqInviteUser{UserID: id.UserID(invitee)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.LeaveRoom(ctx, id.RoomID(room)); err != nil {
+		t.Fatal(err)
+	}
+	if rooms_local(room) != "" || rooms_membership(room, invitee) != spec.Invite {
+		t.Fatalf("CONTROL: the room here = %q, root's membership %q", rooms_local(room), rooms_membership(room, invitee))
+	}
+	wait(t, "alice's leave at bob's server", func() bool {
+		for _, e := range r.received_of(spec.MRoomMember, "@alice:example.com") {
+			if membership, _ := e.Membership(); membership == spec.Leave && e.RoomID().String() == room {
+				return true
+			}
+		}
+		return false
+	})
+	start, err := o.SyncRequest(ctx, 0, "", "", false, "")
+	if err != nil || start.Rooms.Invite[id.RoomID(room)] == nil {
+		t.Fatalf("CONTROL: root's invitation = %+v %v", start.Rooms, err)
+	}
+	unheard := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "unheard"})
+	if result, _ := r.push(t, "unheard", unheard)[unheard.EventID()].(map[string]any); result["error"] == nil || rooms_known(unheard.EventID()) {
+		t.Errorf("THE POINT: a message of a room held only for an invitation = %v, taken %v", result, rooms_known(unheard.EventID()))
+	}
+	withdrawn := r.event(room, bob, spec.MRoomMember, &invitee, map[string]any{"membership": "leave"})
+	r.lock.Lock()
+	asked := len(r.asked)
+	r.lock.Unlock()
+	if result, _ := r.push(t, "withdrawn", withdrawn)[withdrawn.EventID()].(map[string]any); result["error"] != nil {
+		t.Errorf("THE POINT: the invitation's withdrawal = %v", result)
+	}
+	after, err := o.SyncRequest(ctx, 0, start.NextBatch, "", false, "")
+	if err != nil || !clients_left_with(after, room, invitee) {
+		t.Errorf("THE POINT: root's sync after the invitation was withdrawn = %+v %v", after.Rooms, err)
+	}
+	if full, err := o.SyncRequest(ctx, 0, "", "", false, ""); err != nil || full.Rooms.Invite[id.RoomID(room)] != nil {
+		t.Errorf("THE POINT: the withdrawn invitation is still given = %+v %v", full.Rooms, err)
+	}
+	// What the withdrawal follows is had only as the state it needs, never
+	// asked for to be taken into the room.
+	r.lock.Lock()
+	filled := slices.ContainsFunc(r.asked[asked:], func(request string) bool { return strings.Contains(request, "/get_missing_events/") })
+	r.lock.Unlock()
+	if filled {
+		t.Error("THE POINT: the events the withdrawal follows were asked for to be taken into the room")
+	}
+}
+
+// TestClientsNearestRemoteSeen: another server's answer to the event nearest
+// a time is taken only where the user may see it, and is asked for only
+// for a user in the room now.
+func TestClientsNearestRemoteSeen(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	bob := r.user("bob")
+	empty := ""
+	past := func(name string, visibility string) (string, gomatrixserverlib.PDU) {
+		t.Helper()
+		room := r.room(name, "public")
+		r.event(room, bob, spec.MRoomHistoryVisibility, &empty, map[string]any{"history_visibility": visibility})
+		time.Sleep(2 * time.Millisecond)
+		early := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "early"})
+		for i := range rooms_history + 5 {
+			time.Sleep(time.Millisecond)
+			r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": fmt.Sprint("later ", i)})
+		}
+		return room, early
+	}
+	nearest := func(cli *mautrix.Client, room string, early gomatrixserverlib.PDU) (int, map[string]any) {
+		return clients_request(t, cli, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(room)+"/timestamp_to_event?ts="+strconv.FormatInt(int64(early.OriginServerTS()), 10)+"&dir=b", nil)
+	}
+
+	// History for the joined: the answer is not the user's to see.
+	hidden, early := past("Hidden past", "joined")
+	if _, err := a.JoinRoom(ctx, hidden, &mautrix.ReqJoinRoom{Via: []string{string(r.name)}}); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := nearest(a, hidden, early); body["event_id"] == early.EventID() {
+		t.Errorf("THE POINT: alice was answered an event from before she joined a room for the joined: %d %v", status, body)
+	}
+
+	// One who left: the room's servers are not asked.
+	shared, early := past("Shared past", "shared")
+	for _, cli := range []*mautrix.Client{a, o} {
+		if _, err := cli.JoinRoom(ctx, shared, &mautrix.ReqJoinRoom{Via: []string{string(r.name)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := o.LeaveRoom(ctx, id.RoomID(shared)); err != nil {
+		t.Fatal(err)
+	}
+	asked := func() int {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		n := 0
+		for _, request := range r.asked {
+			if strings.Contains(request, "/timestamp_to_event/") {
+				n++
+			}
+		}
+		return n
+	}
+	before := asked()
+	if status, body := nearest(o, shared, early); status != 404 || asked() != before {
+		t.Errorf("THE POINT: root, who left, had the room's servers asked: %d %v, asked %d times", status, body, asked()-before)
+	}
+	if status, body := nearest(a, shared, early); status != 200 || body["event_id"] != early.EventID() {
+		t.Errorf("CONTROL: alice, in the room, asking the event nearest a time of its past = %d %v", status, body)
+	}
+}
+
+// TestClientsReadablePages: a page read short of what the user may see, at
+// the scan's end, ends where the reading stopped, so paging on reaches what
+// lies past the events read there that are not theirs to see: in /messages
+// and in search, a room read to its scan's end keeping any other room's
+// matches below where it stopped for a later page.
+func TestClientsReadablePages(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	saved := clients_scan
+	clients_scan = 5
+	t.Cleanup(func() { clients_scan = saved })
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", InitialState: []*event.Event{{Type: event.StateHistoryVisibility, StateKey: new(string), Content: event.Content{Raw: map[string]any{"history_visibility": "joined"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	said := func(body string) {
+		t.Helper()
+		if _, err := a.SendText(ctx, room, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	said("alpha in")
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 * clients_scan {
+		said(fmt.Sprint("alpha out ", i))
+	}
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	said("alpha back")
+	if bodies, _ := clients_readable_by(t, o, room); !slices.Equal(bodies, []string{"alpha in", "alpha back"}) {
+		t.Errorf("THE POINT: paging back past more unseen events than one page reads gives %v", bodies)
+	}
+	var found []string
+	next := ""
+	for range 20 {
+		path := "/_matrix/client/v3/search"
+		if next != "" {
+			path += "?next_batch=" + url.QueryEscape(next)
+		}
+		status, body := clients_request(t, o, "POST", path, map[string]any{"search_categories": map[string]any{"room_events": map[string]any{"search_term": "alpha"}}})
+		if status != 200 {
+			t.Fatalf("search = %d %v", status, body)
+		}
+		events := body["search_categories"].(map[string]any)["room_events"].(map[string]any)
+		for _, result := range events["results"].([]any) {
+			found = append(found, fmt.Sprint(result.(map[string]any)["result"].(map[string]any)["content"].(map[string]any)["body"]))
+		}
+		next, _ = events["next_batch"].(string)
+		if next == "" {
+			break
+		}
+	}
+	if !slices.Equal(found, []string{"alpha back", "alpha in"}) {
+		t.Errorf("THE POINT: paging a search past more unseen matches than one page reads finds %v", found)
+	}
+}
+
+// TestClientsRelationsNarrowed: the events relating to one are read through
+// their relations, by the relation and type asked, so a page holds the
+// newest of those however many others relate to it or come after; it pages
+// on from where its reading stopped; an event of another room naming it is
+// not among them; and a redacted event relates to nothing its content named.
+func TestClientsRelationsNarrowed(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	hello, err := a.SendText(ctx, room, "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit, err := a.SendMessageEvent(ctx, room, event.EventMessage, map[string]any{"msgtype": "m.text", "body": "* hi", "m.new_content": map[string]any{"msgtype": "m.text", "body": "hi"}, "m.relates_to": map[string]any{"rel_type": "m.replace", "event_id": hello.EventID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reactions []id.EventID
+	for i := range 6 {
+		sent, err := o.SendMessageEvent(ctx, room, event.EventReaction, map[string]any{"m.relates_to": map[string]any{"rel_type": "m.annotation", "event_id": hello.EventID, "key": strconv.Itoa(i)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reactions = append(reactions, sent.EventID)
+	}
+	if _, err := o.SendMessageEvent(ctx, room, event.EventMessage, map[string]any{"msgtype": "m.text", "body": "in a thread", "m.relates_to": map[string]any{"rel_type": "m.thread", "event_id": hello.EventID}}); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SendMessageEvent(ctx, elsewhere.RoomID, event.EventReaction, map[string]any{"m.relates_to": map[string]any{"rel_type": "m.annotation", "event_id": hello.EventID, "key": "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Fewer events are read a page than come after the edit, so reading the
+	// timeline and sorting after would find it on no page.
+	saved := clients_scan
+	clients_scan = 3
+	t.Cleanup(func() { clients_scan = saved })
+	related := func(rest string) ([]string, string) {
+		t.Helper()
+		status, body := clients_request(t, a, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/relations/"+url.PathEscape(string(hello.EventID))+rest, nil)
+		if status != 200 {
+			t.Fatalf("relations%s = %d %v", rest, status, body)
+		}
+		var ids []string
+		for _, e := range body["chunk"].([]any) {
+			ids = append(ids, e.(map[string]any)["event_id"].(string))
+		}
+		next, _ := body["next_batch"].(string)
+		return ids, next
+	}
+	if found, _ := related("/m.replace"); !slices.Equal(found, []string{string(edit.EventID)}) {
+		t.Errorf("THE POINT: the edits past more reactions than a page reads = %v, want %s", found, edit.EventID)
+	}
+	if found, _ := related("/m.annotation/m.room.message"); len(found) != 0 {
+		t.Errorf("THE POINT: annotations of a type none has = %v", found)
+	}
+	// Paged, newest first, each page on from where the last stopped.
+	var paged []string
+	next := ""
+	for range 6 {
+		query := "/m.annotation/m.reaction?limit=2"
+		if next != "" {
+			query += "&from=" + url.QueryEscape(next)
+		}
+		found, more := related(query)
+		paged = append(paged, found...)
+		if next = more; next == "" {
+			break
+		}
+	}
+	want := []string{}
+	for i := len(reactions) - 1; i >= 0; i-- {
+		want = append(want, string(reactions[i]))
+	}
+	if !slices.Equal(paged, want) {
+		t.Errorf("THE POINT: the reactions paged = %v, want %v", paged, want)
+	}
+	// A reaction redacted relates to nothing.
+	if _, err := o.RedactEvent(ctx, room, reactions[5], mautrix.ReqRedact{}); err != nil {
+		t.Fatal(err)
+	}
+	if found, _ := related("/m.annotation?limit=2"); !slices.Equal(found, []string{string(reactions[4]), string(reactions[3])}) {
+		t.Errorf("THE POINT: the reactions once the newest was redacted = %v", found)
+	}
+	// A redaction in another room naming it is not its redaction; its own
+	// redaction is not among what relates to it.
+	if _, err := a.RedactEvent(ctx, elsewhere.RoomID, hello.EventID, mautrix.ReqRedact{}); err != nil {
+		t.Fatal(err)
+	}
+	if stored := rooms_event(string(hello.EventID)); stored == nil || stored.Redacted() || clients_redaction(stored) != nil {
+		t.Errorf("THE POINT: a redaction in another room taken as the event's: %v", stored)
+	}
+	redaction, err := a.RedactEvent(ctx, room, hello.EventID, mautrix.ReqRedact{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored := rooms_event(string(hello.EventID)); stored == nil || clients_redaction(stored) == nil || clients_redaction(stored).EventID() != string(redaction.EventID) {
+		t.Errorf("CONTROL: the event's own redaction is not found")
+	}
+	if found, _ := related(""); slices.Contains(found, string(redaction.EventID)) {
+		t.Errorf("THE POINT: the event's redaction is among what relates to it: %v", found)
+	}
+}
+
+// TestClientsThreadsPaged: a room's threads are listed a page at a time, the
+// one with the latest reply first, each once, a page going on from where the
+// last stopped.
+func TestClientsThreadsPaged(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	var roots []id.EventID
+	for _, body := range []string{"one", "two", "three"} {
+		sent, err := a.SendText(ctx, room, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, sent.EventID)
+	}
+	// Replies to one, two, one, three, two: two has the latest, then three,
+	// then one.
+	for _, i := range []int{0, 1, 0, 2, 1} {
+		if _, err := o.SendMessageEvent(ctx, room, event.EventMessage, map[string]any{"msgtype": "m.text", "body": "reply", "m.relates_to": map[string]any{"rel_type": "m.thread", "event_id": roots[i]}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	threads := func(query string) ([]string, string) {
+		t.Helper()
+		status, body := clients_request(t, a, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/threads"+query, nil)
+		if status != 200 {
+			t.Fatalf("threads = %d %v", status, body)
+		}
+		var ids []string
+		for _, e := range body["chunk"].([]any) {
+			ids = append(ids, e.(map[string]any)["event_id"].(string))
+		}
+		next, _ := body["next_batch"].(string)
+		return ids, next
+	}
+	want := []string{string(roots[1]), string(roots[2]), string(roots[0])}
+	if found, next := threads(""); !slices.Equal(found, want) || next != "" {
+		t.Errorf("THE POINT: the threads on one page = %v %q, want %v", found, next, want)
+	}
+	var paged []string
+	next := ""
+	for range 6 {
+		query := "?limit=1"
+		if next != "" {
+			query += "&from=" + url.QueryEscape(next)
+		}
+		found, more := threads(query)
+		paged = append(paged, found...)
+		if next = more; next == "" {
+			break
+		}
+	}
+	if !slices.Equal(paged, want) {
+		t.Errorf("THE POINT: the threads paged one at a time = %v, want %v", paged, want)
+	}
+}
+
+// TestClientsNearestByTime: the event nearest a time is found by the time
+// each event is kept with, a page at a time past those the user may not
+// read; where several share a time, the earlier in the room's order going
+// forward and the later going back.
+func TestClientsNearestByTime(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", InitialState: []*event.Event{{Type: event.StateHistoryVisibility, StateKey: new(string), Content: event.Content{Raw: map[string]any{"history_visibility": "joined"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	var said []id.EventID
+	for i := range 110 {
+		sent, err := a.SendText(ctx, room, fmt.Sprintf("said %d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		said = append(said, sent.EventID)
+	}
+	joined, err := o.JoinRoomByID(ctx, room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nearest := func(cli *mautrix.Client, when int64, direction string) (int, string) {
+		t.Helper()
+		status, body := clients_request(t, cli, "GET", "/_matrix/client/v1/rooms/"+url.PathEscape(string(room))+"/timestamp_to_event?ts="+strconv.FormatInt(when, 10)+"&dir="+direction, nil)
+		found, _ := body["event_id"].(string)
+		return status, found
+	}
+	first := int64(rooms_event(string(said[0])).OriginServerTS())
+	// Root may read nothing said before they joined: going forward from its
+	// start, the first they may read is their own joining, past more events
+	// than a page reads.
+	var join string
+	if state := rooms_current_view(string(room)); state != nil {
+		join = state[rooms_key(spec.MRoomMember, "@root:example.com")]
+	}
+	if join == "" || joined == nil {
+		t.Fatal("CONTROL: root's join is not held")
+	}
+	if status, found := nearest(o, first, "f"); status != 200 || found != join {
+		t.Errorf("THE POINT: the first event root may read after a time = %d %s, want their join %s", status, found, join)
+	}
+	if status, found := nearest(a, first, "f"); status != 200 || rooms_event(found) == nil || int64(rooms_event(found).OriginServerTS()) < first {
+		t.Errorf("the first event alice may read after a time = %d %s", status, found)
+	}
+	// Three sharing a time later than any other.
+	when := time.Now().UnixMilli() + 3600_000
+	for _, id := range said[10:13] {
+		networks_database().exec("update events set ts=? where id=?", when, string(id))
+	}
+	if status, found := nearest(a, when, "f"); status != 200 || found != string(said[10]) {
+		t.Errorf("THE POINT: forward among events sharing a time = %d %s, want the earliest %s", status, found, said[10])
+	}
+	if status, found := nearest(a, when, "b"); status != 200 || found != string(said[12]) {
+		t.Errorf("THE POINT: back among events sharing a time = %d %s, want the latest %s", status, found, said[12])
+	}
+}
+
+// TestClientsBackfillBelowZero: history fetched from other servers is put
+// below the timeline at positions under 0, which stands for an event not in
+// it, however low the timeline begins.
+func TestClientsBackfillBelowZero(t *testing.T) {
+	create_clients_test_env(t)
+	db := networks_database()
+	db.exec("delete from stream")
+	rooms_below("!r:example.org", []string{"$a", "$b"})
+	db.exec("insert into stream (room, event) values ('!r:example.org', '$live')")
+	rooms_below("!r:example.org", []string{"$c", "$d"})
+	for _, event := range []string{"$a", "$b", "$c", "$d"} {
+		if position := clients_position(event); position >= 0 {
+			t.Errorf("THE POINT: %s fetched from the past is at position %d, which is not below the timeline or reads as not in it", event, position)
+		}
+	}
+	if clients_position("$c") >= clients_position("$a") || clients_position("$a") >= clients_position("$b") {
+		t.Errorf("the history's order: a %d, b %d, c %d", clients_position("$a"), clients_position("$b"), clients_position("$c"))
+	}
+}
+
+// TestClientsSyncLeftFiltered: a left room's timeline is given as the
+// filter's timeline settings say, as a joined room's is, and says it was cut
+// where it was; a leave of a room this server keeps nothing of is filtered
+// too.
+func TestClientsSyncLeftFiltered(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	if _, err := o.JoinRoomByID(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"one", "two", "three"} {
+		if _, err := a.SendText(ctx, room, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := o.LeaveRoom(ctx, room); err != nil {
+		t.Fatal(err)
+	}
+	synced := func(filter map[string]any) map[string]any {
+		t.Helper()
+		status, body := clients_request(t, o, "GET", "/_matrix/client/v3/sync?filter="+url.QueryEscape(json_encode(filter)), nil)
+		if status != 200 {
+			t.Fatalf("sync = %d %v", status, body)
+		}
+		left, _ := body["rooms"].(map[string]any)["leave"].(map[string]any)
+		return left
+	}
+	left := synced(map[string]any{"room": map[string]any{"include_leave": true, "timeline": map[string]any{"limit": 2, "not_types": []string{"m.room.message"}}}})
+	entry, _ := left[string(room)].(map[string]any)
+	if entry == nil {
+		t.Fatalf("CONTROL: the left room is not in the sync: %v", left)
+	}
+	timeline := entry["timeline"].(map[string]any)
+	var kinds []string
+	for _, e := range timeline["events"].([]any) {
+		kinds = append(kinds, e.(map[string]any)["type"].(string))
+	}
+	if slices.Contains(kinds, "m.room.message") || !slices.Contains(kinds, "m.room.member") {
+		t.Errorf("THE POINT: the left room's timeline under a filter leaving out messages = %v", kinds)
+	}
+	if timeline["limited"] != true {
+		t.Errorf("THE POINT: the left room's timeline cut at its limit says it was not: %v", timeline)
+	}
+
+	// A room this server keeps nothing of, left before it was ever held.
+	gone := "!gone:example.org"
+	clients_pending(gone, "@root:example.com", spec.Leave, "", json_encode([]any{map[string]any{"type": "m.room.member", "sender": "@root:example.com", "state_key": "@root:example.com", "event_id": "$left", "content": map[string]any{"membership": "leave"}}}))
+	for _, c := range []struct {
+		filter map[string]any
+		count  int
+	}{
+		{map[string]any{"room": map[string]any{"include_leave": true}}, 1},
+		{map[string]any{"room": map[string]any{"include_leave": true, "timeline": map[string]any{"types": []string{"m.room.message"}}}}, 0},
+	} {
+		entry, _ := synced(c.filter)[gone].(map[string]any)
+		if entry == nil {
+			t.Fatalf("CONTROL: the room left before it was held is not in the sync")
+		}
+		if events := entry["timeline"].(map[string]any)["events"].([]any); len(events) != c.count {
+			t.Errorf("THE POINT: the leave of a room not held under %v = %v", c.filter, events)
+		}
+	}
+}
+
+// TestRulesWeighedOutsideTheHold: the events a room takes, built here or sent
+// by another server, are weighed against its members' push rules once the
+// room is let go, so no event of the room waits on the weighing, and the
+// syncs they concern are woken after that, their counts holding the
+// notification.
+func TestRulesWeighedOutsideTheHold(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Invite: []id.UserID{"@root:example.com"}, IsDirect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	if _, err := o.JoinRoomByID(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	remote := r.room("Remote", "public")
+	if _, err := o.JoinRoom(ctx, remote, &mautrix.ReqJoinRoom{Via: []string{string(r.name)}}); err != nil {
+		t.Fatal(err)
+	}
+	// While watched, each time root's syncs are woken, what they would count
+	// of the room watched, and whether it is held, are noted.
+	var lock sync.Mutex
+	watched := ""
+	var counts []int64
+	var held []bool
+	clients_woken = func(user string) {
+		lock.Lock()
+		defer lock.Unlock()
+		if user != "@root:example.com" || watched == "" {
+			return
+		}
+		free := false
+		if value, found := rooms_locks.Load(watched); found {
+			if free = value.(*sync.Mutex).TryLock(); free {
+				value.(*sync.Mutex).Unlock()
+			}
+		}
+		count, _ := notifications_counts(user, watched)
+		counts, held = append(counts, count), append(held, !free)
+	}
+	t.Cleanup(func() { clients_woken = nil })
+	// Root's sync, synced up to now, waiting for what comes, the room watched
+	// meanwhile; act brings it, and the sync's answer is handed back.
+	since := ""
+	waited := func(room string, act func()) *mautrix.RespSync {
+		t.Helper()
+		for range 2 {
+			caught, err := o.SyncRequest(ctx, 0, since, "", false, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			since = caught.NextBatch
+			presence_settle()
+		}
+		done := make(chan *mautrix.RespSync, 1)
+		go func() {
+			answer, _ := o.SyncRequest(ctx, 10000, since, "", false, "")
+			done <- answer
+		}()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			clients_waking_lock.Lock()
+			waiting := clients_waking["@root:example.com"] != nil
+			clients_waking_lock.Unlock()
+			if waiting {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("CONTROL: root's sync never waited")
+			}
+		}
+		lock.Lock()
+		watched, counts, held = room, nil, nil
+		lock.Unlock()
+		act()
+		select {
+		case answer := <-done:
+			lock.Lock()
+			watched = ""
+			lock.Unlock()
+			if answer != nil {
+				since = answer.NextBatch
+			}
+			return answer
+		case <-time.After(10 * time.Second):
+			t.Fatal("root's sync was never woken")
+		}
+		return nil
+	}
+	unread := func(room string, answer *mautrix.RespSync) int64 {
+		if answer == nil || answer.Rooms.Join[id.RoomID(room)] == nil || answer.Rooms.Join[id.RoomID(room)].UnreadNotifications == nil {
+			return -1
+		}
+		return int64(answer.Rooms.Join[id.RoomID(room)].UnreadNotifications.NotificationCount)
+	}
+
+	before := notifications_unread(t, "@root:example.com", made.RoomID)
+	answer := waited(room, func() {
+		version := rooms_version(room)
+		var out rooms_outbox
+		rooms_hold(room, func() {
+			message, failure := rooms_build(version, room, "@alice:example.com", "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "weigh me"})
+			if failure == nil {
+				failure = rooms_commit(version, message, &out)
+			}
+			err = failure
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if notifications_unread(t, "@root:example.com", made.RoomID) != before {
+			t.Error("THE POINT: the event was weighed for root before the room was let go")
+		}
+		out.flush()
+	})
+	if notifications_unread(t, "@root:example.com", made.RoomID) != before+1 {
+		t.Errorf("THE POINT: the event was never weighed for root: %d unread", notifications_unread(t, "@root:example.com", made.RoomID))
+	}
+	lock.Lock()
+	if unread(room, answer) != before+1 || len(counts) == 0 || counts[0] != before+1 || held[0] {
+		t.Errorf("THE POINT: root's sync was woken by an event built here with %v unread, the room held %v, and answered %d; want %d, not held", counts, held, unread(room, answer), before+1)
+	}
+	lock.Unlock()
+
+	before = notifications_unread(t, "@root:example.com", id.RoomID(remote))
+	answer = waited(remote, func() {
+		r.push(t, "weighed", r.event(remote, r.user("bob"), "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "from afar"}))
+	})
+	lock.Lock()
+	if unread(remote, answer) != before+1 || len(counts) == 0 || counts[0] != before+1 || held[0] {
+		t.Errorf("THE POINT: root's sync was woken by an event another server sent with %v unread, the room held %v, and answered %d; want %d, not held", counts, held, unread(remote, answer), before+1)
+	}
+	lock.Unlock()
+}
+
+// TestRulesBounded: a rule's pattern, its conditions and a user's own rules
+// are bounded, and a pattern kept past the bound matches nothing; a plain
+// pattern is matched as an expression would match it, without one, and one
+// with wildcards compiled once; a display name is text, not a pattern; and
+// the push rules' paths with no scope or kind are only read.
+func TestRulesBounded(t *testing.T) {
+	_, root := create_clients_test_env(t)
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	put := func(kind string, rule string, body map[string]any) int {
+		t.Helper()
+		status, _ := clients_request(t, o, "PUT", "/_matrix/client/v3/pushrules/global/"+kind+"/"+rule, body)
+		return status
+	}
+	conditions := func(n int, pattern string) []any {
+		var out []any
+		for range n {
+			out = append(out, map[string]any{"kind": "event_match", "key": "content.body", "pattern": pattern})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name   string
+		kind   string
+		body   map[string]any
+		status int
+	}{
+		{"pattern at the bound", "content", map[string]any{"actions": []any{}, "pattern": strings.Repeat("a", rules_pattern_maximum)}, 200},
+		{"pattern past the bound", "content", map[string]any{"actions": []any{}, "pattern": strings.Repeat("a", rules_pattern_maximum+1)}, 400},
+		{"conditions at the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(rules_conditions_maximum, "x")}, 200},
+		{"conditions past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(rules_conditions_maximum+1, "x")}, 400},
+		{"a condition's pattern past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(1, strings.Repeat("*a", rules_pattern_maximum))}, 400},
+	} {
+		if status := put(c.kind, strings.ReplaceAll(c.name, " ", "-"), c.body); status != c.status {
+			t.Errorf("THE POINT: a rule with %s = %d, want %d", c.name, status, c.status)
+		}
+	}
+	db := db_user_brief(root, "networks")
+	for i := db.integer("select count(*) from rules where user='@root:example.com' and id not like '.%'"); i < rules_maximum; i++ {
+		db.exec("insert into rules (user, kind, id, priority, body, enabled) values ('@root:example.com', 'room', ?, 0, '{}', 1)", fmt.Sprintf("!filler%d:example.com", i))
+	}
+	if status := put("content", "one-more", map[string]any{"actions": []any{}, "pattern": "more"}); status != 400 {
+		t.Errorf("THE POINT: a rule past the user's %d = %d", rules_maximum, status)
+	}
+	if status := put("content", "pattern-at-the-bound", map[string]any{"actions": []any{}, "pattern": "again"}); status != 200 {
+		t.Errorf("THE POINT: a rule of the user's changed at their bound = %d", status)
+	}
+	for _, path := range []string{"/pushrules", "/pushrules/", "/pushrules/global", "/pushrules/global/"} {
+		for _, method := range []string{"PUT", "POST", "DELETE"} {
+			if status, body := clients_request(t, o, method, "/_matrix/client/v3"+path, map[string]any{}); status != http.StatusMethodNotAllowed || body["errcode"] != "M_UNRECOGNIZED" {
+				t.Errorf("THE POINT: %s %s = %d %v", method, path, status, body)
+			}
+		}
+	}
+
+	// As the expressions they were matched by before.
+	glob := func(pattern string, value string) bool {
+		matched, _ := regexp.MatchString("(?is)^"+strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(pattern))+"$", value)
+		return matched
+	}
+	word := func(pattern string, value string) bool {
+		matched, _ := regexp.MatchString(`(?is)(^|\W)`+strings.NewReplacer(`\*`, `\S*`, `\?`, `\S`).Replace(regexp.QuoteMeta(pattern))+`(\W|$)`, value)
+		return matched
+	}
+	values := []string{"", "alice", "Alice", "ALICE!", "hi alice", "hi alice.", "hi alices", "malice", "alice_x", "x_alice", "über alice", "aliceé", "éalice", "Kelvin", "kelvin", "ſ", "s", "straße", "STRASSE", "a.b", "a.b.c", "hello  world", "line\nalice", "naïve", "NAÏVE text", "1alice", "alice1", "alice-1", "alice\u212a", "\u017falice", "hi alice\u017f", "\u212a alice"}
+	patterns := []string{"alice", "ALICE", "kelvin", "KELVIN", "s", "ſ", "straße", "a.b", "naïve", "hello", "world", "1", "-", "é", "über"}
+	for _, pattern := range patterns {
+		for _, value := range values {
+			if got, want := rules_glob(pattern, value), glob(pattern, value); got != want {
+				t.Errorf("THE POINT: the glob %q on %q = %v, the expression %v", pattern, value, got, want)
+			}
+			if got, want := rules_word(pattern, value), word(pattern, value); got != want {
+				t.Errorf("THE POINT: the word %q in %q = %v, the expression %v", pattern, value, got, want)
+			}
+		}
+	}
+	long := strings.Repeat("a", rules_pattern_maximum+1)
+	if rules_glob(long, long) || rules_word(long, long) || rules_glob(long+"*", long) || rules_word(long+"*", long) {
+		t.Error("THE POINT: a pattern kept past the bound matched")
+	}
+	wildcard := "ali*?"
+	expressions := rules_expressions.length()
+	for range 3 {
+		if !rules_glob(wildcard, "alice") || !rules_word(wildcard, "hi alice") {
+			t.Errorf("the pattern %q matched nothing", wildcard)
+		}
+	}
+	if added := rules_expressions.length() - expressions; added != 2 {
+		t.Errorf("THE POINT: a pattern's expressions matched three times were compiled %d times, want once each", added)
+	}
+	rc := &rules_context{fields: map[string]any{"content.body": "abc"}, name: "a*"}
+	if rc.condition(map[string]any{"kind": "contains_display_name"}) {
+		t.Error("THE POINT: a display name was matched as a pattern")
+	}
+	rc.fields["content.body"] = "say a* now"
+	if !rc.condition(map[string]any{"kind": "contains_display_name"}) {
+		t.Error("THE POINT: a display name said was not found")
+	}
+}
+
+// TestClientsNotificationsPaged: the notifications are paged from the last
+// row read, shown or not, so a page whose events are all gone does not send
+// the client back to the first; and a room forgotten takes its members'
+// notifications with it.
+func TestClientsNotificationsPaged(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Invite: []id.UserID{"@root:example.com"}, IsDirect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.JoinRoomByID(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	shown, err := a.SendText(ctx, made.RoomID, "shown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := db_user_brief(root, "networks")
+	db.exec("delete from notifications where event!=?", string(shown.EventID))
+	for i := range 3 {
+		db.exec("insert into notifications (user, room, event, position, actions, created) values ('@root:example.com', '!gone:example.org', ?, 1, '[\"notify\"]', 1)", fmt.Sprintf("$gone%d", i))
+	}
+	var seen []string
+	from := ""
+	for range 5 {
+		path := "/_matrix/client/v3/notifications?limit=2"
+		if from != "" {
+			path += "&from=" + from
+		}
+		status, body := clients_request(t, o, "GET", path, nil)
+		if status != 200 {
+			t.Fatalf("notifications = %d %v", status, body)
+		}
+		for _, n := range body["notifications"].([]any) {
+			seen = append(seen, n.(map[string]any)["event"].(map[string]any)["event_id"].(string))
+		}
+		next, _ := body["next_token"].(string)
+		if next == "" || next == from || next == "0" {
+			if next == "0" || (next != "" && next == from) {
+				t.Errorf("THE POINT: a page of notifications whose events are gone goes on from %q", next)
+			}
+			break
+		}
+		from = next
+	}
+	if !slices.Equal(seen, []string{string(shown.EventID)}) {
+		t.Errorf("THE POINT: the notifications paged = %v, want the one whose event is held", seen)
+	}
+
+	// Both leave and the room is forgotten: root's notification of it goes,
+	// and what its events related to.
+	if _, err := a.SendText(ctx, made.RoomID, "last"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SendMessageEvent(ctx, made.RoomID, event.EventReaction, map[string]any{"m.relates_to": map[string]any{"rel_type": "m.annotation", "event_id": shown.EventID, "key": "+"}}); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := db.row("select count(*) as n from notifications where room=?", string(made.RoomID)); row_int(row, "n") == 0 {
+		t.Fatal("CONTROL: root has no notification of the room")
+	}
+	if row, _ := networks_database().row("select count(*) as n from relations where room=?", string(made.RoomID)); row_int(row, "n") == 0 {
+		t.Fatal("CONTROL: the room's reaction relates to nothing")
+	}
+	for _, cli := range []*mautrix.Client{o, a} {
+		if _, err := cli.LeaveRoom(ctx, made.RoomID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if row, _ := networks_database().row("select state from rooms where id=?", string(made.RoomID)); row_int(row, "state") != -1 {
+		t.Fatalf("CONTROL: the room was not forgotten: %v", row)
+	}
+	if row, _ := db.row("select count(*) as n from notifications where room=?", string(made.RoomID)); row_int(row, "n") != 0 {
+		t.Errorf("THE POINT: %d notifications of a forgotten room were kept", row_int(row, "n"))
+	}
+	if row, _ := networks_database().row("select count(*) as n from relations where room=?", string(made.RoomID)); row_int(row, "n") != 0 {
+		t.Errorf("THE POINT: %d relations of a forgotten room were kept", row_int(row, "n"))
+	}
+}
+
+// TestClientsUploadQuota: a file a client or an app sends through a hosted
+// account is held to the user's storage quota as their other files are:
+// charged once kept, and refused, kept nowhere, where it does not fit.
+func TestClientsUploadQuota(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	saved := file_maximum_storage
+	t.Cleanup(func() { file_maximum_storage = saved; storage_forget(alice.UID) })
+	storage_forget(alice.UID)
+	used, err := dir_size(user_storage_dir(alice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file_maximum_storage = used + 50
+	upload := func(data string) (int, map[string]any) {
+		t.Helper()
+		request := httptest.NewRequest("POST", "http://example.com/_matrix/media/v3/upload?filename=a.txt", strings.NewReader(data))
+		request.Header.Set("Authorization", "Bearer "+a.AccessToken)
+		request.Header.Set("Content-Type", "text/plain")
+		response, err := clients_transport{}.RoundTrip(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var answer map[string]any
+		body, _ := io.ReadAll(response.Body)
+		json.Unmarshal(body, &answer)
+		return response.StatusCode, answer
+	}
+	// The first, with nothing yet measured, is held to what the storage
+	// holds.
+	if status, answer := upload(strings.Repeat("w", 60)); status != http.StatusForbidden || answer["errcode"] != "M_RESOURCE_LIMIT_EXCEEDED" {
+		t.Errorf("THE POINT: a first upload past the quota = %d %v", status, answer)
+	}
+	file_maximum_storage = used + 100
+	if status, answer := upload(strings.Repeat("x", 60)); status != 200 || answer["content_uri"] == nil {
+		t.Fatalf("CONTROL: an upload that fits = %d %v", status, answer)
+	}
+	if remaining, _ := storage_remaining(nil, alice); remaining > 40 {
+		t.Errorf("THE POINT: the upload kept was not charged: %d left", remaining)
+	}
+	files := func() int {
+		entries, _ := os.ReadDir(filepath.Dir(media_path(alice, "x")))
+		return len(entries)
+	}
+	kept := files()
+	if status, answer := upload(strings.Repeat("y", 60)); status != http.StatusForbidden || answer["errcode"] != "M_RESOURCE_LIMIT_EXCEEDED" {
+		t.Errorf("THE POINT: an upload past the quota = %d %v", status, answer)
+	}
+	if files() != kept {
+		t.Errorf("THE POINT: an upload refused left a file: %d, was %d", files(), kept)
+	}
+	// The same for what an app sends through a hosted account.
+	if _, err := content_store(alice, "example.com", []byte(strings.Repeat("z", 60)), "text/plain", "b.txt"); !errors.Is(err, storage_exceeded) {
+		t.Errorf("THE POINT: content_store past the quota: %v", err)
+	}
+	if _, err := xmpp_upload_store(alice, "", "example.com", []byte(strings.Repeat("z", 60)), "text/plain", "c.txt"); !errors.Is(err, storage_exceeded) {
+		t.Errorf("THE POINT: xmpp_upload_store past the quota: %v", err)
+	}
+	if files() != kept {
+		t.Errorf("THE POINT: the uploads refused left files: %d, was %d", files(), kept)
+	}
+}
+
+// TestClientsPasswordLimited: a password tried on the Matrix client
+// interface, to sign in or for an action that asks for it, counts against the
+// sign-in limit per address, which a right one lets go.
+func TestClientsPasswordLimited(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	password := password_mint(alice, "", "m1", "matrix", "Laptop")
+	login := func(given string) (int, map[string]any) {
+		return clients_request(t, nil, "POST", "/_matrix/client/v3/login", map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "alice"}, "password": given})
+	}
+	for range 2 {
+		if status, _ := login("mochi-wrong"); status != http.StatusForbidden {
+			t.Fatalf("CONTROL: a wrong password = %d", status)
+		}
+	}
+	if status, body := login(password); status != http.StatusTooManyRequests || body["errcode"] != "M_LIMIT_EXCEEDED" || body["retry_after_ms"] == nil {
+		t.Errorf("THE POINT: a password past the limit = %d %v", status, body)
+	}
+	rate_limit_login.reset("192.0.2.1")
+	if status, body := login("mochi-wrong"); status != http.StatusForbidden {
+		t.Fatalf("CONTROL: a wrong password after the wait = %d %v", status, body)
+	}
+	if status, body := login(password); status != 200 {
+		t.Fatalf("CONTROL: the right password = %d %v", status, body)
+	}
+	for range 2 {
+		if status, _ := login("mochi-wrong"); status != http.StatusForbidden {
+			t.Errorf("THE POINT: a right password did not let the address go: %d", status)
+		}
+	}
+
+	// An action asking for the password counts against the same limit.
+	rate_limit_login.reset("192.0.2.1")
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	clients_client(t, alice, "m1", "@alice:example.com", "PHONE")
+	remove := func(given string) (int, map[string]any) {
+		return clients_request(t, a, "DELETE", "/_matrix/client/v3/devices/PHONE", map[string]any{"auth": map[string]any{"type": "m.login.password", "password": given}})
+	}
+	for range 2 {
+		if status, _ := remove("mochi-wrong"); status != http.StatusUnauthorized {
+			t.Fatalf("CONTROL: a wrong password for an action = %d", status)
+		}
+	}
+	if status, body := remove(password); status != http.StatusTooManyRequests || body["errcode"] != "M_LIMIT_EXCEEDED" {
+		t.Errorf("THE POINT: a password for an action past the limit = %d %v", status, body)
+	}
+	rate_limit_login.reset("192.0.2.1")
+	remove("mochi-wrong")
+	if status, body := remove(password); status != 200 {
+		t.Fatalf("CONTROL: the right password for an action = %d %v", status, body)
+	}
+	if !rate_limit_login.allow("192.0.2.1") || !rate_limit_login.allow("192.0.2.1") {
+		t.Error("THE POINT: a right password for an action did not let the address go")
+	}
+}
+
+// TestClientsMainReceipt: a client's receipt of the main timeline is kept as
+// one, apart from its receipt of the whole room, as the specification holds
+// them and as another server's are kept.
+func TestClientsMainReceipt(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	ctx := t.Context()
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	if _, err := o.JoinRoomByID(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	first, err := a.SendText(ctx, made.RoomID, "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := a.SendText(ctx, made.RoomID, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := o.SyncRequest(ctx, 0, "", "", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := func(event id.EventID, body map[string]any) {
+		t.Helper()
+		if status, answer := clients_request(t, o, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(room)+"/receipt/m.read/"+url.PathEscape(string(event)), body); status != 200 {
+			t.Fatalf("receipt = %d %v", status, answer)
+		}
+	}
+	receipt(second.EventID, map[string]any{"thread_id": "main"})
+	receipt(first.EventID, nil)
+	rows, _ := networks_database().rows("select thread, event from receipts where room=? and user='@root:example.com' and type='m.read' order by thread", room)
+	var kept []string
+	for _, row := range rows {
+		kept = append(kept, row_string(row, "thread")+"="+row_string(row, "event"))
+	}
+	if want := []string{"=" + string(first.EventID), "main=" + string(second.EventID)}; !slices.Equal(kept, want) {
+		t.Errorf("THE POINT: root's receipts kept = %v, want %v", kept, want)
+	}
+	status, body := clients_request(t, o, "GET", "/_matrix/client/v3/sync?since="+url.QueryEscape(start.NextBatch), nil)
+	if status != 200 {
+		t.Fatalf("sync = %d %v", status, body)
+	}
+	threads := map[string]any{}
+	joined, _ := body["rooms"].(map[string]any)["join"].(map[string]any)
+	ephemeral, _ := joined[room].(map[string]any)["ephemeral"].(map[string]any)
+	for _, e := range ephemeral["events"].([]any) {
+		if e.(map[string]any)["type"] != "m.receipt" {
+			continue
+		}
+		for event, kinds := range e.(map[string]any)["content"].(map[string]any) {
+			if receipt, _ := kinds.(map[string]any)["m.read"].(map[string]any)["@root:example.com"].(map[string]any); receipt != nil {
+				threads[event] = receipt["thread_id"]
+			}
+		}
+	}
+	if threads[string(second.EventID)] != "main" || threads[string(first.EventID)] != nil {
+		t.Errorf("THE POINT: root's receipts as a sync gives them = %v", threads)
+	}
+}
+
+// TestMatrixMainReceiptSent: a client's receipt of a room's main timeline is
+// sent to the room's servers as one, apart from a receipt of the whole room,
+// and its receipt of a thread with the thread's root.
+func TestMatrixMainReceiptSent(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Read", "public")
+	bob := r.user("bob")
+	said := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "read me"})
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	if _, err := a.JoinRoom(ctx, room, &mautrix.ReqJoinRoom{Via: []string{string(r.name)}}); err != nil {
+		t.Fatal(err)
+	}
+	if rooms_event(said.EventID()) == nil {
+		t.Fatal("CONTROL: the message did not come with the join")
+	}
+	receipt := func(body map[string]any) {
+		t.Helper()
+		if status, answer := clients_request(t, a, "POST", "/_matrix/client/v3/rooms/"+url.PathEscape(room)+"/receipt/m.read/"+url.PathEscape(said.EventID()), body); status != 200 {
+			t.Fatalf("receipt = %d %v", status, answer)
+		}
+	}
+	receipt(map[string]any{"thread_id": "main"})
+	wait(t, "the main timeline's receipt", func() bool { return len(r.edus_of("m.receipt")) >= 1 })
+	receipt(nil)
+	wait(t, "the whole room's receipt", func() bool { return len(r.edus_of("m.receipt")) >= 2 })
+	receipt(map[string]any{"thread_id": said.EventID()})
+	wait(t, "the thread's receipt", func() bool { return len(r.edus_of("m.receipt")) >= 3 })
+	threads := []any{}
+	for _, edu := range r.edus_of("m.receipt") {
+		var content map[string]map[string]map[string]struct {
+			Data map[string]any `json:"data"`
+		}
+		json.Unmarshal(edu.Content, &content)
+		threads = append(threads, content[room]["m.read"]["@alice:example.com"].Data["thread_id"])
+	}
+	if len(threads) != 3 || threads[0] != "main" || threads[1] != nil || threads[2] != said.EventID() {
+		t.Errorf("THE POINT: the receipts sent name the threads %v, want main, none and the thread's root", threads)
 	}
 }

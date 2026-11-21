@@ -517,7 +517,7 @@ func TestClientsWakeOnlyThoseConcerned(t *testing.T) {
 		want string
 	}{
 		"typing":            {func() { typing_set("!shared:example.com", amy, true, time.Minute) }, "[@amy:example.com @ben:example.com]"},
-		"receipt":           {func() { receipts_set("!apart:example.com", cat, "m.read", "", "$e", 0) }, "[@cat:example.com]"},
+		"receipt":           {func() { receipts_set("!apart:example.com", cat, "m.read", "", "$!apart:example.com"+cat, 0) }, "[@cat:example.com]"},
 		"setting":           {func() { clients_setting_set(ben, "", "m.test", json.RawMessage(`{}`)) }, "[@ben:example.com]"},
 		"invitation":        {func() { clients_pending("!elsewhere:example.org", cat, "invite", "example.org", "[]") }, "[@cat:example.com]"},
 		"notifications":     {func() { notifications_read(amy, "!shared:example.com", 1) }, "[@amy:example.com]"},

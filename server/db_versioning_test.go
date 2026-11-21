@@ -84,6 +84,12 @@ func TestFreshInstallLaysTheNetworkDatabases(t *testing.T) {
 	if !versioning_column(networks, "outbox", "origin") || !versioning_column(networks, "changes", "gone") {
 		t.Error("a fresh networks.db lacks outbox.origin or changes.gone")
 	}
+	if !versioning_column(networks, "events", "ts") || !versioning_has(networks, "events_time") || !versioning_has(networks, "relations") || !versioning_has(networks, "relations_target") || !versioning_has(networks, "relations_room") {
+		t.Error("THE POINT: a fresh networks.db lacks the events' times or their relations")
+	}
+	if versioning_has(networks, "data") {
+		t.Error("THE POINT: a fresh networks.db lays the key store's data table, which nothing reads")
+	}
 	for _, name := range []string{"conferences", "uploads", "chatlog_archive"} {
 		if !versioning_has(networks, name) {
 			t.Errorf("THE POINT: a fresh networks.db has no XMPP %s", name)
@@ -607,7 +613,7 @@ func TestSystemDatabaseIsVersioned(t *testing.T) {
 func TestEncryptionDatabaseIsVersioned(t *testing.T) {
 	test_data_directory(t)
 	db := encryption_database(&User{UID: "alice"})
-	if !versioning_has(db, "devices") || !versioning_has(db, "omemo") || db.integer("pragma user_version") != 1 {
+	if !versioning_has(db, "devices") || !versioning_has(db, "omemo") || !versioning_has(db, "rooms") || db.integer("pragma user_version") != len(encryption_steps) {
 		t.Error("THE POINT: encryption.db was not laid and versioned")
 	}
 }
@@ -841,6 +847,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_27.users", versioning_schema(users))
 	db_upgrade_28()
 	check("db_upgrade_28.queue", versioning_schema(queue))
+	db_upgrade_29()
+	check("db_upgrade_29.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -858,6 +866,68 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 			}
 			check(fmt.Sprintf("%s_upgrade_%d", name, k+1), versioning_schema(db))
 		}
+	}
+}
+
+// TestSchema29KeepsTimesAndRelations: schema 29 gives the events kept before
+// it their time, read from their bodies, and the relations their bodies name -
+// a reply in a thread, a reaction, and the event a redaction redacts, beside
+// its content before room version 11 and in it from then - and none where a
+// field is not text or a "redaction" is a state event; and it drops the key
+// store's data table.
+func TestSchema29KeepsTimesAndRelations(t *testing.T) {
+	test_bare_directory(t)
+	db_upgrade_18()
+	db_upgrade_22()
+	networks := db_open("db/networks.db")
+	if !versioning_has(networks, "data") || versioning_column(networks, "events", "ts") {
+		t.Fatal("CONTROL: step 18 did not lay the store as it was")
+	}
+	for _, e := range []struct{ id, kind, key, body string }{
+		{"$reply", "m.room.message", "", `{"origin_server_ts":1234,"content":{"body":"in a thread","m.relates_to":{"rel_type":"m.thread","event_id":"$root"}}}`},
+		{"$reaction", "m.reaction", "", `{"origin_server_ts":1235,"content":{"m.relates_to":{"rel_type":"m.annotation","event_id":"$root","key":"+"}}}`},
+		{"$old", "m.room.redaction", "", `{"origin_server_ts":1236,"redacts":"$reply","content":{}}`},
+		{"$new", "m.room.redaction", "", `{"origin_server_ts":1237,"content":{"redacts":"$reaction"}}`},
+		{"$odd", "m.room.message", "", `{"origin_server_ts":"late","content":{"m.relates_to":{"rel_type":7,"event_id":"$root"}}}`},
+		{"$state", "m.room.redaction", "x", `{"origin_server_ts":1238,"content":{"redacts":"$root"}}`},
+	} {
+		var key any
+		if e.key != "" {
+			key = e.key
+		}
+		networks.exec("insert into events (id, room, type, key, sender, depth, body, received) values (?, '!r', ?, ?, '@a:b', 1, ?, 1)", e.id, e.kind, key, e.body)
+	}
+	db_upgrade_29()
+
+	if !versioning_column(networks, "events", "ts") {
+		t.Fatal("THE POINT: events has no time")
+	}
+	for id, want := range map[string]int64{"$reply": 1234, "$new": 1237, "$odd": 0} {
+		if row, _ := networks.row("select ts from events where id=?", id); row_int(row, "ts") != want {
+			t.Errorf("THE POINT: %s's time = %d, want %d", id, row_int(row, "ts"), want)
+		}
+	}
+	rows, _ := networks.rows("select event, room, target, relation, type from relations order by event, relation")
+	var got []string
+	for _, row := range rows {
+		got = append(got, strings.Join([]string{row_string(row, "event"), row_string(row, "room"), row_string(row, "target"), row_string(row, "relation"), row_string(row, "type")}, " "))
+	}
+	want := []string{
+		"$new !r $reaction  m.room.redaction",
+		"$old !r $reply  m.room.redaction",
+		"$reaction !r $root m.annotation m.reaction",
+		"$reply !r $root m.thread m.room.message",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: the relations filled in = %q, want %q", got, want)
+	}
+	if versioning_has(networks, "data") {
+		t.Error("THE POINT: the key store's data table outlived schema 29")
+	}
+	// Run again, as a start cut short runs it, it changes nothing.
+	db_upgrade_29()
+	if count := networks.integer("select count(*) from relations"); count != len(want) {
+		t.Errorf("the step run again left %d relations", count)
 	}
 }
 

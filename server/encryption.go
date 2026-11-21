@@ -44,6 +44,7 @@ import (
 	"maunium.net/go/mautrix/crypto"
 	"maunium.net/go/mautrix/crypto/attachment"
 	"maunium.net/go/mautrix/crypto/backup"
+	"maunium.net/go/mautrix/crypto/olm"
 	"maunium.net/go/mautrix/crypto/signatures"
 	"maunium.net/go/mautrix/crypto/ssss"
 	"maunium.net/go/mautrix/crypto/verificationhelper"
@@ -69,9 +70,19 @@ type encryption_matrix struct {
 	// device's deliveries are read once.
 	lock sync.Mutex
 	// The verifications under way, as the apps are shown them, and those in
-	// rooms this device takes part in: one it asked for or accepted.
+	// rooms this device takes part in: one it asked for or accepted. guard
+	// holds a verification's fields while one is changed or read: the
+	// library's callbacks change them on the step worker and the sync's
+	// goroutine, and an app's action on its own.
 	verifying sync.Map
 	taking    sync.Map
+	guard     sync.Mutex
+	// news are the changes to the verifications the apps are yet to be told,
+	// in the order they came, and heralding whether they are being told
+	// (tell).
+	herald    sync.Mutex
+	news      []encryption_verification
+	heralding bool
 	// The other side's MAC in a room's verification, held until the user
 	// confirms the emoji, and the flows confirmed. The library's confirm,
 	// taken after the MAC came, checks the other person's master key
@@ -91,13 +102,41 @@ type encryption_matrix struct {
 
 var (
 	encryption_lock     sync.Mutex
-	encryption_opening  sync.Mutex
 	encryption_matrices = map[string]*encryption_matrix{}
 	encryption_stores   = map[string]*dbutil.Database{}
+	// encryption_failures are the linked accounts' devices whose opening
+	// failed lately, by user and account, answered from here until the
+	// failure's time is up rather than asked of the account's server again
+	// by every request that wants the device.
+	encryption_failures = map[string]encryption_failure{}
+	// encryption_retrying are the linked accounts whose device an opening
+	// begun by encryption_matrix_retry is opening, by user and account.
+	encryption_retrying = map[string]bool{}
 	// encryption_running counts the devices' work under way away from what
 	// asked for it.
 	encryption_running sync.WaitGroup
 )
+
+// encryption_backlog_maximum bounds what an account's backlog holds of the
+// messages and device changes its closed device missed, in bytes. What a
+// sync brings past it while the device stays closed is lost.
+const encryption_backlog_maximum = 1 << 20
+
+// An encryption_failure is a device's opening that failed, and until when it
+// is answered so.
+type encryption_failure struct {
+	err   error
+	until int64
+}
+
+// encryption_opening_deadline bounds the opening of a device, whose requests
+// to a linked account's server each wait for its answer and for the
+// account's budget there.
+var encryption_opening_deadline = 2 * time.Minute
+
+// encryption_failure_seconds is how long a linked account's device that
+// failed to open is answered as failed.
+const encryption_failure_seconds = 60
 
 // encryption_log is where the crypto library's warnings go: core's log.
 type encryption_log struct{}
@@ -138,8 +177,9 @@ func encryption_store(user *User) (*dbutil.Database, error) {
 
 // encryption_database is the user's encryption database as core's own,
 // brought to its current version (encryption_steps): the Matrix devices, the
-// events waiting for their keys and the keys of files sent encrypted here, and
-// the OMEMO devices' (omemo.go). The crypto library's own are its to make.
+// events waiting for their keys, what the devices missed while closed, the
+// rooms found encrypted and the keys of files sent encrypted here, and the
+// OMEMO devices' (omemo.go). The crypto library's own are its to make.
 func encryption_database(user *User) *DB {
 	path := fmt.Sprintf("users/%s/encryption.db", user.UID)
 	db := db_open(path)
@@ -148,7 +188,7 @@ func encryption_database(user *User) *DB {
 }
 
 // encryption_steps are encryption.db's versioned steps (db_upgrade_file).
-var encryption_steps = []func(*DB) error{encryption_upgrade_1}
+var encryption_steps = []func(*DB) error{encryption_upgrade_1, encryption_upgrade_2}
 
 // encryption_upgrade_1 lays encryption.db's own tables as they were when it
 // gained a version.
@@ -161,7 +201,87 @@ func encryption_upgrade_1(db *DB) error {
 	return nil
 }
 
-// encryption_pickle is the key a device's pickled keys are kept under.
+// encryption_upgrade_2 gives each event waiting for its key its id, one row
+// an event, so an event that waits again is not kept twice and its row goes
+// only once it is read; binds the key of a file to the event that carried
+// it, by the event's id ("" where it is bound to none: the user's own upload
+// until its message is sent, and the keys kept before this step); keeps the
+// rooms each account found encrypted, whose encryption cannot be turned off;
+// and lays the backlog of what each account's device missed while it could
+// not be opened (encryption_miss).
+func encryption_upgrade_2(db *DB) error {
+	column := func(table string, name string) (bool, error) {
+		return db.exists("select 1 from pragma_table_info(?) where name=?", table, name)
+	}
+	table := func(name string) (bool, error) {
+		return db.exists("select 1 from sqlite_master where type='table' and name=?", name)
+	}
+	found, err := column("pending", "id")
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := db.exec_e("alter table pending add column id text not null default ''"); err != nil {
+			return err
+		}
+	}
+	for _, statement := range []string{
+		"update pending set id=coalesce(json_extract(event, '$.event_id'), '') where id=''",
+		// An event without an id is never handed to the apps once read.
+		"delete from pending where id=''",
+		"delete from pending where rowid not in (select max(rowid) from pending group by account, room, id)",
+		"create unique index if not exists pending_event on pending(account, room, id)",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			return err
+		}
+	}
+	// files' key becomes (account, url, event): the table is laid again,
+	// its rows copied from the one before, which is put aside under another
+	// name first so a step cut short is finished when tried again.
+	bound, err := column("files", "event")
+	if err != nil {
+		return err
+	}
+	former, err := table("former")
+	if err != nil {
+		return err
+	}
+	if !bound && !former {
+		if err := db.exec_e("alter table files rename to former"); err != nil {
+			return err
+		}
+		former = true
+	}
+	if former {
+		for _, statement := range []string{
+			"create table if not exists files (account text not null, url text not null, event text not null default '', file text not null, created integer not null, primary key (account, url, event))",
+			"insert or ignore into files (account, url, event, file, created) select account, url, '', file, created from former",
+			"drop table former",
+		} {
+			if err := db.exec_e(statement); err != nil {
+				return err
+			}
+		}
+	}
+	for _, statement := range []string{
+		"create table if not exists rooms (account text not null, room text not null, content text not null, created integer not null, primary key (account, room))",
+		"create table if not exists backlog (account text not null, event text not null default '', person text not null default '', created integer not null)",
+		"create index if not exists backlog_account on backlog(account)",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// encryption_pickle is the key a device's pickled keys are kept under. It is
+// derived from the user's id, so it protects nothing on its own: the
+// server's files are the trust boundary, as they are for the user's other
+// keys. encryption.db is not in a user's export, and a copy of the server's
+// files already holds the entity and account private keys in plaintext, so a
+// copy of encryption.db is never safe to hand around.
 func encryption_pickle(user *User) []byte {
 	sum := sha256.Sum256([]byte("mochi encryption " + user.UID))
 	return sum[:]
@@ -171,24 +291,187 @@ func encryption_pickle(user *User) []byte {
 // first time: made on the account's server, its keys uploaded.
 func encryption_matrix_of(user *User, account string) (*encryption_matrix, error) {
 	key := user.UID + "|" + account
+	if d, err := encryption_held(key); d != nil || err != nil {
+		return d, err
+	}
+	// A user's devices are opened one at a time: their accounts share one
+	// store, and two machines over it would each make and upload keys.
+	// Another user's opening waits on none of this user's, whose account's
+	// server may be slow to answer.
+	l := lock("encryption " + user.UID)
+	l.Lock()
+	defer l.Unlock()
+	if d, err := encryption_held(key); d != nil || err != nil {
+		return d, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), encryption_opening_deadline)
+	defer cancel()
+	d, err := encryption_open(ctx, user, account)
 	encryption_lock.Lock()
-	d := encryption_matrices[key]
+	if err != nil {
+		// A hosted account's device is opened here, in process: a failure
+		// passes and is tried again at once.
+		if d != nil && d.linked != nil {
+			encryption_failures[key] = encryption_failure{err: err, until: now() + encryption_failure_seconds}
+		}
+		encryption_lock.Unlock()
+		return nil, err
+	}
+	delete(encryption_failures, key)
+	encryption_matrices[key] = d
 	encryption_lock.Unlock()
-	if d != nil {
+	if d.hosted != nil {
+		// What was sent to it waited in the key store; the events that came
+		// while it could not be opened waited for it (encryption_closed).
+		d.poll(ctx)
+		d.missed(ctx, "")
+	}
+	return d, nil
+}
+
+// encryption_matrix_retry is the device of a linked account whose session
+// began without it, once it is open. Where it is neither open nor failed
+// lately (encryption_failures), it is opened away from the caller, one
+// opening at a time, for the caller to take on a later call; so a session
+// tries it at most once a sync, and once a failure's time is up.
+func encryption_matrix_retry(user *User, account string) *encryption_matrix {
+	key := user.UID + "|" + account
+	if d, err := encryption_held(key); d != nil || err != nil {
+		return d
+	}
+	encryption_lock.Lock()
+	defer encryption_lock.Unlock()
+	if encryption_retrying[key] {
+		return nil
+	}
+	encryption_retrying[key] = true
+	encryption_running.Go(func() {
+		if _, err := encryption_matrix_of(user, account); err != nil {
+			debug("Encryption: account %s: device not opened: %v", account, err)
+		}
+		encryption_lock.Lock()
+		delete(encryption_retrying, key)
+		encryption_lock.Unlock()
+	})
+	return nil
+}
+
+// encryption_miss keeps in the account's backlog what a sync brought a
+// linked account's device that could not be opened, for it to take once it
+// opens (missed), a restart of the server between: the messages sent to it,
+// the room keys among them, which their senders never send again; and whose
+// devices changed. A sync that brought neither, and an event of a hosted
+// account's read while its device could not be opened (raw nil), still mark
+// the device as having missed one with a row holding neither, so it reads
+// again what waited for it. The backlog holds encryption_backlog_maximum
+// bytes at most; only the account's own sync adds to what it holds.
+func encryption_miss(user *User, account string, raw []byte) {
+	var brought struct {
+		Device struct {
+			Events []json.RawMessage `json:"events"`
+		} `json:"to_device"`
+		Lists struct {
+			Changed []string `json:"changed"`
+		} `json:"device_lists"`
+	}
+	json.Unmarshal(raw, &brought)
+	db := encryption_database(user)
+	if db == nil {
+		return
+	}
+	failed := func(err error) {
+		debug("Encryption: account %s: what its closed device missed not kept: %v", account, err)
+	}
+	size := db.integer64("select coalesce(sum(length(cast(event as blob))+length(cast(person as blob))), 0) from backlog where account=?", account)
+	tx, err := db.internal.Begin()
+	if err != nil {
+		failed(err)
+		return
+	}
+	defer tx.Rollback()
+	for _, e := range brought.Device.Events {
+		if size+int64(len(e)) > encryption_backlog_maximum {
+			debug("Encryption: account %s: a message to its closed device lost, over %d bytes kept", account, encryption_backlog_maximum)
+			continue
+		}
+		if _, err := tx.Exec("insert into backlog (account, event, created) values (?, ?, ?)", account, string(e), now()); err != nil {
+			failed(err)
+			return
+		}
+		size += int64(len(e))
+	}
+	for _, person := range brought.Lists.Changed {
+		if person == "" || size+int64(len(person)) > encryption_backlog_maximum {
+			continue
+		}
+		added, err := tx.Exec("insert into backlog (account, person, created) select ?, ?, ? where not exists (select 1 from backlog where account=? and person=?)", account, person, now(), account, person)
+		if err != nil {
+			failed(err)
+			return
+		}
+		if n, _ := added.RowsAffected(); n > 0 {
+			size += int64(len(person))
+		}
+	}
+	if _, err := tx.Exec("insert into backlog (account, created) select ?, ? where not exists (select 1 from backlog where account=?)", account, now(), account); err != nil {
+		failed(err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		failed(err)
+	}
+}
+
+// missed hands the device what its account's backlog holds, as the syncs
+// brought it while the device could not be opened, and reads again every
+// event that waited for a key: the key may have been held all along, or come
+// among what was missed. The backlog goes once handed over, so a server
+// stopped part way through hands it over again.
+func (d *encryption_matrix) missed(ctx context.Context, since string) {
+	db := encryption_database(d.user)
+	if db == nil {
+		return
+	}
+	rows, err := db.rows("select rowid, event, person from backlog where account=? order by rowid", d.account)
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	events, changed := []json.RawMessage{}, []string{}
+	for _, row := range rows {
+		if e := row_string(row, "event"); e != "" {
+			events = append(events, json.RawMessage(e))
+		}
+		if person := row_string(row, "person"); person != "" {
+			changed = append(changed, person)
+		}
+	}
+	if len(events) > 0 || len(changed) > 0 {
+		d.sync(ctx, []byte(json_encode(map[string]any{"to_device": map[string]any{"events": events}, "device_lists": map[string]any{"changed": changed}})), since)
+	}
+	db.exec_bg("encryption backlog", "delete from backlog where account=? and rowid<=?", d.account, row_int(rows[len(rows)-1], "rowid"))
+	d.retry(ctx)
+}
+
+// encryption_held is a device already open, or the failure of its opening
+// while that is still answered; neither where it is to be opened.
+func encryption_held(key string) (*encryption_matrix, error) {
+	encryption_lock.Lock()
+	defer encryption_lock.Unlock()
+	if d := encryption_matrices[key]; d != nil {
 		return d, nil
 	}
-	// Devices are opened one at a time: two machines over one store would
-	// each make and upload keys.
-	encryption_opening.Lock()
-	defer encryption_opening.Unlock()
-	encryption_lock.Lock()
-	d = encryption_matrices[key]
-	encryption_lock.Unlock()
-	if d != nil {
-		return d, nil
+	if failed, found := encryption_failures[key]; found && now() < failed.until {
+		return nil, failed.err
 	}
+	return nil, nil
+}
+
+// encryption_open opens the device of a user's Matrix account: made on the
+// account's server where it is new, its keys uploaded. A failure answers the
+// device as far as it was made, nil where the account is none.
+func encryption_open(ctx context.Context, user *User, account string) (*encryption_matrix, error) {
 	row, _ := db_user_brief(user, "user").row("select * from accounts where id=?", account)
-	d = &encryption_matrix{user: user, account: account}
+	d := &encryption_matrix{user: user, account: account}
 	if h := matrix_hosted_of(user, row); h != nil {
 		d.hosted, d.address = h, h.address
 	} else if l := linked_from(user, row); l != nil && l.kind == "matrix" {
@@ -198,7 +481,7 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	}
 	store, err := encryption_store(user)
 	if err != nil {
-		return nil, err
+		return d, err
 	}
 	db := encryption_database(user)
 	if found, _ := db.row("select device, since from devices where account=?", account); found != nil {
@@ -207,14 +490,27 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	switch {
 	case d.device != "":
 	case d.hosted != nil:
-		d.device = keyring_device(d.address, "Mochi")
-		db.exec("insert or replace into devices (account, device, created) values (?, ?, ?)", account, d.device, now())
+		device, err := keyring_device(d.address, "Mochi")
+		if err != nil {
+			return d, err
+		}
+		d.device = device
+		if err := db.exec_e("insert or replace into devices (account, device, created) values (?, ?, ?)", account, d.device, now()); err != nil {
+			// The key store's device goes too, so an opening tried again
+			// leaves none behind.
+			if failed := keyring_delete(d.address, d.device); failed != nil {
+				warn("Encryption device %s of %s could not be removed after a failed opening: %v", d.device, d.address, failed)
+			}
+			return d, err
+		}
 	default:
 		d.device = d.linked.get("device")
 		if d.device == "" {
-			return nil, fmt.Errorf("the account's session has no device")
+			return d, fmt.Errorf("the account's session has no device")
 		}
-		db.exec("insert or replace into devices (account, device, created) values (?, ?, ?)", account, d.device, now())
+		if err := db.exec_e("insert or replace into devices (account, device, created) values (?, ?, ?)", account, d.device, now()); err != nil {
+			return d, err
+		}
 	}
 	base := "https://mochi.invalid"
 	if d.linked != nil {
@@ -222,7 +518,7 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	}
 	client, err := mautrix.NewClient(base, id.UserID(d.address), "")
 	if err != nil {
-		return nil, err
+		return d, err
 	}
 	client.DeviceID = id.DeviceID(d.device)
 	// No bound on the whole call: request bounds each attempt, and waits
@@ -232,9 +528,8 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	d.client = client
 
 	cryptostore := crypto.NewSQLCryptoStore(store, dbutil.NoopLogger, account, id.DeviceID(d.device), encryption_pickle(user))
-	ctx := context.Background()
 	if err := cryptostore.DB.Upgrade(ctx); err != nil {
-		return nil, err
+		return d, err
 	}
 	memory, _ := mautrix.NewMemoryStateStore().(*mautrix.MemoryStateStore)
 	d.rooms = &encryption_rooms{MemoryStateStore: memory, d: d}
@@ -245,7 +540,7 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	d.machine.ShareKeysMinTrust = id.TrustStateUnset
 	d.machine.SessionReceived = d.received
 	if err := d.machine.Load(ctx); err != nil {
-		return nil, err
+		return d, err
 	}
 	client.Crypto = &encryption_crypto{d: d}
 	d.syncer = mautrix.NewDefaultSyncer()
@@ -254,22 +549,12 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	client.Syncer = d.syncer
 	d.helper = verificationhelper.NewVerificationHelper(client, d.machine, nil, d, false, false, true)
 	if err := d.helper.Init(ctx); err != nil {
-		return nil, err
+		return d, err
 	}
 	if err := d.machine.ShareKeys(ctx, -1); err != nil {
-		return nil, fmt.Errorf("the device's keys were not uploaded: %w", err)
+		return d, fmt.Errorf("the device's keys were not uploaded: %w", err)
 	}
 	d.restore(ctx)
-	encryption_lock.Lock()
-	if existing := encryption_matrices[key]; existing != nil {
-		encryption_lock.Unlock()
-		return existing, nil
-	}
-	encryption_matrices[key] = d
-	encryption_lock.Unlock()
-	if d.hosted != nil {
-		d.poll(ctx)
-	}
 	return d, nil
 }
 
@@ -281,6 +566,11 @@ func encryption_drop_user(uid string) {
 		if strings.HasPrefix(key, uid+"|") {
 			d.end()
 			delete(encryption_matrices, key)
+		}
+	}
+	for key := range encryption_failures {
+		if strings.HasPrefix(key, uid+"|") {
+			delete(encryption_failures, key)
 		}
 	}
 	delete(encryption_stores, uid)
@@ -295,7 +585,8 @@ func encryption_drop_user(uid string) {
 }
 
 // encryption_forget forgets the encryption device of an account as it goes:
-// its keys, its sessions and what waited for it, and a hosted Matrix
+// its keys, its sessions, what waited for it, what its syncs brought it
+// while closed and the rooms it found encrypted, and a hosted Matrix
 // account's device in the key store, of which the account's rooms are told.
 func encryption_forget(user *User, row map[string]any) {
 	account := row_string(row, "id")
@@ -304,6 +595,7 @@ func encryption_forget(user *User, row map[string]any) {
 		d.end()
 	}
 	delete(encryption_matrices, user.UID+"|"+account)
+	delete(encryption_failures, user.UID+"|"+account)
 	encryption_lock.Unlock()
 	omemo_device_close(user, account)
 	db := encryption_database(user)
@@ -312,10 +604,10 @@ func encryption_forget(user *User, row map[string]any) {
 	}
 	if h := matrix_hosted_of(user, row); h != nil {
 		if found, _ := db.row("select device from devices where account=?", account); found != nil {
-			keyring_delete(h.address, row_string(found, "device"))
+			must(keyring_delete(h.address, row_string(found, "device")))
 		}
 	}
-	for _, table := range []string{"devices", "pending", "files"} {
+	for _, table := range []string{"devices", "pending", "backlog", "files", "rooms"} {
 		db.exec("delete from "+table+" where account=?", account)
 	}
 	tables, _ := db.rows("select name from sqlite_master where type='table' and name like 'crypto_%'")
@@ -442,31 +734,114 @@ func (r *encryption_rooms) IsEncrypted(ctx context.Context, room id.RoomID) (boo
 	return content != nil, err
 }
 
+// GetEncryptionEvent is a room's encryption, nil where it has none; an error
+// where that cannot be read, which fails what would be sent, never sends it
+// in the clear.
 func (r *encryption_rooms) GetEncryptionEvent(ctx context.Context, room id.RoomID) (*event.EncryptionEventContent, error) {
 	if content, _ := r.MemoryStateStore.GetEncryptionEvent(ctx, room); content != nil {
 		return content, nil
 	}
-	var raw map[string]any
-	if r.d.hosted != nil {
-		raw = encryption_room_state(room.String(), "m.room.encryption")
-	} else {
+	content, err := encryption_state(ctx, r.d.user, r.d.account, room.String(), func(ctx context.Context) (*event.EncryptionEventContent, error) {
+		if r.d.hosted != nil {
+			return encryption_engine(room.String())
+		}
 		code, body, err := r.d.request(ctx, "GET", &url.URL{Path: "/_matrix/client/v3/rooms/" + room.String() + "/state/m.room.encryption/"}, nil)
 		if err != nil {
 			return nil, err
 		}
-		if code == 200 {
-			json.Unmarshal(body, &raw)
+		return encryption_answered(code, body)
+	})
+	if content != nil {
+		r.MemoryStateStore.SetEncryptionEvent(ctx, room, content)
+	}
+	return content, err
+}
+
+// SetEncryptionEvent takes a room's encryption from its state as a sync
+// carries it, kept for the account.
+func (r *encryption_rooms) SetEncryptionEvent(ctx context.Context, room id.RoomID, content *event.EncryptionEventContent) error {
+	if content == nil || content.Algorithm == "" {
+		return nil
+	}
+	encryption_record(r.d.user, r.d.account, room.String(), content)
+	return r.MemoryStateStore.SetEncryptionEvent(ctx, room, content)
+}
+
+// encryption_state is a room's encryption: as kept for the account, else as
+// read, and then kept. Encryption cannot be turned off in a Matrix room, so
+// a room found encrypted stays so whatever its server answers later; and a
+// lookup that fails is an error, never a room without encryption, since the
+// server answering it is the party encryption keeps out.
+func encryption_state(ctx context.Context, user *User, account string, room string, read func(context.Context) (*event.EncryptionEventContent, error)) (*event.EncryptionEventContent, error) {
+	if content := encryption_recorded(user, account, room); content != nil {
+		return content, nil
+	}
+	content, err := read(ctx)
+	if err != nil || content == nil {
+		return nil, err
+	}
+	encryption_record(user, account, room, content)
+	return content, nil
+}
+
+// encryption_recorded is the encryption kept for a room of an account, or
+// nil.
+func encryption_recorded(user *User, account string, room string) *event.EncryptionEventContent {
+	row, _ := encryption_database(user).row("select content from rooms where account=? and room=?", account, room)
+	if row == nil {
+		return nil
+	}
+	var content event.EncryptionEventContent
+	if json.Unmarshal([]byte(row_string(row, "content")), &content) != nil || content.Algorithm == "" {
+		// Kept, so encrypted: its settings are the library's defaults.
+		return &event.EncryptionEventContent{Algorithm: id.AlgorithmMegolmV1}
+	}
+	return &content
+}
+
+// encryption_record keeps a room of an account found encrypted, with its
+// encryption's settings as last seen.
+func encryption_record(user *User, account string, room string, content *event.EncryptionEventContent) {
+	if content == nil || content.Algorithm == "" {
+		return
+	}
+	encryption_database(user).exec_bg("encryption rooms", "insert into rooms (account, room, content, created) values (?, ?, ?, ?) on conflict(account, room) do update set content=excluded.content", account, room, json_encode(content), now())
+}
+
+// encryption_answered is a room's encryption as its server answered the
+// lookup of its m.room.encryption state: the state with an algorithm is
+// encrypted, 404 M_NOT_FOUND has none, and anything else - a failure, a
+// limit, a proxy's page, state without an algorithm - is an error.
+func encryption_answered(status int, body []byte) (*event.EncryptionEventContent, error) {
+	switch status {
+	case http.StatusOK:
+		var content event.EncryptionEventContent
+		if json.Unmarshal(body, &content) != nil || content.Algorithm == "" {
+			return nil, fmt.Errorf("the room's encryption names no algorithm")
+		}
+		return &content, nil
+	case http.StatusNotFound:
+		var answer struct {
+			Code string `json:"errcode"`
+		}
+		if json.Unmarshal(body, &answer) == nil && answer.Code == "M_NOT_FOUND" {
+			return nil, nil
 		}
 	}
+	return nil, fmt.Errorf("the room's encryption could not be read: %w", linked_failure(status, body))
+}
+
+// encryption_engine is a hosted room's encryption, from the engine's own
+// state: an error where its state names no algorithm.
+func encryption_engine(room string) (*event.EncryptionEventContent, error) {
+	raw := encryption_room_state(room, "m.room.encryption")
 	if raw == nil {
 		return nil, nil
 	}
 	var content event.EncryptionEventContent
-	json.Unmarshal([]byte(json_encode(raw)), &content)
-	if content.Algorithm == "" {
-		return nil, nil
+	if json.Unmarshal([]byte(json_encode(raw)), &content) != nil || content.Algorithm == "" {
+		return nil, fmt.Errorf("the room's encryption names no algorithm")
 	}
-	r.MemoryStateStore.SetEncryptionEvent(ctx, room, &content)
 	return &content, nil
 }
 
@@ -526,7 +901,7 @@ func (d *encryption_matrix) poll(ctx context.Context) {
 			resp.FallbackKeys = append(resp.FallbackKeys, id.KeyAlgorithm(algorithm))
 		}
 		d.syncer.ProcessResponse(ctx, resp, since)
-		db.exec("update devices set since=? where account=?", next, d.account)
+		db.exec_bg("encryption devices", "update devices set since=? where account=?", next, d.account)
 		if next == since || (len(events) == 0 && len(changed) == 0) {
 			return
 		}
@@ -560,17 +935,23 @@ func (d *encryption_matrix) sync(ctx context.Context, raw []byte, since string) 
 	}
 	d.lock.Lock()
 	defer d.lock.Unlock()
-	// Rooms' state, which tells the device which are encrypted and who is
-	// in them; the timeline is the account's sync loop's to read.
+	// Rooms' state, which tells the device which are encrypted, kept for
+	// the account (SetEncryptionEvent), and who is in them; the timeline is
+	// the account's sync loop's to read. The store takes an event by its
+	// content as parsed.
+	update := func(room id.RoomID, e *event.Event) {
+		e.RoomID = room
+		e.Type.Class = event.StateEventType
+		e.Content.ParseRaw(e.Type)
+		mautrix.UpdateStateStore(ctx, d.rooms, e)
+	}
 	for room, joined := range resp.Rooms.Join {
 		for _, e := range joined.State.Events {
-			e.RoomID = room
-			mautrix.UpdateStateStore(ctx, d.rooms, e)
+			update(room, e)
 		}
 		for _, e := range joined.Timeline.Events {
 			if e.StateKey != nil {
-				e.RoomID = room
-				mautrix.UpdateStateStore(ctx, d.rooms, e)
+				update(room, e)
 			}
 		}
 		joined.Timeline.Events = nil
@@ -592,13 +973,12 @@ func (d *encryption_matrix) decrypt(ctx context.Context, room string, e *matrix_
 	}
 	decrypted, err := d.machine.DecryptMegolmEvent(ctx, evt)
 	if err != nil {
-		if errors.Is(err, crypto.ErrNoSessionFound) {
-			// It waits for its key, for thirty days at most.
-			if content, ok := evt.Content.Parsed.(*event.EncryptedEventContent); ok {
-				db := encryption_database(d.user)
-				db.exec("delete from pending where account=? and created<?", d.account, now()-30*86400)
-				db.exec("insert into pending (account, room, session, event, created) values (?, ?, ?, ?, ?)", d.account, room, content.SessionID.String(), json_encode(e), now())
-			}
+		if encryption_awaited(err) {
+			// It waits for its key: the key not come, one come from later in
+			// its session than the event, as a device that has just joined
+			// is given, or the session withheld, which the whole session may
+			// yet undo.
+			encryption_wait(d.user, d.account, room, e)
 		} else {
 			debug("Encryption: account %s: event %s in %s not decrypted: %v", d.account, e.ID, room, err)
 		}
@@ -610,7 +990,62 @@ func (d *encryption_matrix) decrypt(ctx context.Context, room string, e *matrix_
 	if out.Content == nil {
 		json.Unmarshal(decrypted.Content.VeryRaw, &out.Content)
 	}
+	out.Warning = encryption_warning(decrypted.Mautrix.TrustState)
 	return &out
+}
+
+// encryption_wait keeps an encrypted event of a room until its key comes,
+// once, for thirty days at most: received reads it again then. An event
+// without an id or a session is never read again, so it is not kept.
+func encryption_wait(user *User, account string, room string, e *matrix_event) {
+	session, _ := e.Content["session_id"].(string)
+	if e.ID == "" || session == "" {
+		return
+	}
+	db := encryption_database(user)
+	db.exec_bg("encryption pending", "delete from pending where account=? and created<?", account, now()-30*86400)
+	db.exec_bg("encryption pending", "insert into pending (account, room, session, id, event, created) values (?, ?, ?, ?, ?, ?) on conflict(account, room, id) do nothing", account, room, session, e.ID, json_encode(e), now())
+}
+
+// encryption_closed keeps an encrypted event of a hosted account's room that
+// came while the account's device could not be opened: it waits for its key,
+// and the device is marked as having missed an event (encryption_miss), so
+// that once open it reads again every event that waited, its key held or
+// not. A device opened meanwhile is answered instead, keeping nothing, for
+// the caller to read the event with. Kept under the lock the user's devices
+// open under, an opening either came first or finds the mark.
+func encryption_closed(user *User, account string, room string, e *matrix_event) *encryption_matrix {
+	l := lock("encryption " + user.UID)
+	l.Lock()
+	defer l.Unlock()
+	if d, _ := encryption_held(user.UID + "|" + account); d != nil {
+		return d
+	}
+	encryption_wait(user, account, room, e)
+	encryption_miss(user, account, nil)
+	return nil
+}
+
+// encryption_awaited reports whether an event that failed to decrypt waits
+// for a key still to come.
+func encryption_awaited(err error) bool {
+	return errors.Is(err, crypto.ErrNoSessionFound) || errors.Is(err, olm.ErrUnknownMessageIndex) || errors.Is(err, crypto.ErrGroupSessionWithheld)
+}
+
+// encryption_warning is what the apps are told of the device a message was
+// decrypted from, where it is one to warn of: "distrusted" for a device the
+// user distrusted, "mismatched" for one whose keys are not those the message
+// was sent with. Either is shown with the warning, not hidden; any other is
+// shown as normal, a key restored from the key backup among them, which
+// every message read through recovery has.
+func encryption_warning(trust id.TrustState) string {
+	switch trust {
+	case id.TrustStateBlacklisted:
+		return "distrusted"
+	case id.TrustStateDeviceKeyMismatch:
+		return "mismatched"
+	}
+	return ""
 }
 
 // parse is a room's event as the library reads it.
@@ -708,11 +1143,15 @@ func (d *encryption_matrix) end() {
 }
 
 // received reads again the events of a room that waited for a key now come,
-// and hands them to the apps.
+// and hands them to the apps. An event leaves its wait only once read: the
+// key that came may be from later in its session than the event, and an
+// earlier one, from the key backup say, is still to come. Every event of the
+// session is tried whatever index the key begins at, since the store may
+// hold an earlier copy than the one that came.
 func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, session id.SessionID, first uint32) {
 	encryption_running.Go(func() { d.backup(context.Background(), room, session) })
 	db := encryption_database(d.user)
-	rows, _ := db.rows("select rowid, event from pending where account=? and room=? and session=?", d.account, room.String(), session.String())
+	rows, _ := db.rows("select id, event from pending where account=? and room=? and session=?", d.account, room.String(), session.String())
 	if len(rows) == 0 {
 		return
 	}
@@ -721,10 +1160,15 @@ func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, sessio
 		for _, row := range rows {
 			var e matrix_event
 			if json.Unmarshal([]byte(row_string(row, "event")), &e) != nil {
+				db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), row_string(row, "id"))
 				continue
 			}
-			db.exec("delete from pending where rowid=?", row_int(row, "rowid"))
-			events = append(events, d.conversation(context.Background(), room.String(), &e)...)
+			message, read := d.conversation(context.Background(), room.String(), &e)
+			if !read {
+				continue
+			}
+			db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), row_string(row, "id"))
+			events = append(events, message...)
 		}
 		if len(events) > 0 {
 			linked_inbound(d.user, d.account, "matrix", events)
@@ -733,8 +1177,9 @@ func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, sessio
 }
 
 // conversation is what an event decrypted late is to the apps: a message
-// that was shown waiting is filled in, anything else comes as itself.
-func (d *encryption_matrix) conversation(ctx context.Context, room string, e *matrix_event) []map[string]any {
+// that was shown waiting is filled in, anything else comes as itself; and
+// whether it was decrypted, nothing coming where it was not.
+func (d *encryption_matrix) conversation(ctx context.Context, room string, e *matrix_event) ([]map[string]any, bool) {
 	reader := &matrix_state{user: d.address, typing: map[string][]string{}, direct: map[string]bool{}, names: map[string]string{}, download: content_address}
 	if d.linked != nil {
 		reader.download = func(mxc string) string { return matrix_download(d.linked, mxc) }
@@ -743,17 +1188,25 @@ func (d *encryption_matrix) conversation(ctx context.Context, room string, e *ma
 		reader.direct[room] = rooms_direct(d.address, room)
 		reader.names = rooms_names(room, state)
 	}
-	reader.decrypt = func(ctx context.Context, room string, e *matrix_event) *matrix_event { return d.decrypt(ctx, room, e) }
+	read := false
+	reader.decrypt = func(ctx context.Context, room string, e *matrix_event) *matrix_event {
+		decrypted := d.decrypt(ctx, room, e)
+		read = decrypted != nil
+		return decrypted
+	}
 	reader.remember, reader.verify = d.remember, d.dispatch
 	message := reader.timeline(room, e)
+	if !read {
+		return nil, false
+	}
 	if message == nil {
-		return nil
+		return nil, true
 	}
 	// The message was shown waiting when it came: now it is filled in.
 	if message["kind"] == "message" {
 		message["kind"] = "decrypted"
 	}
-	return []map[string]any{message}
+	return []map[string]any{message}, true
 }
 
 // === Encrypting ===
@@ -834,49 +1287,112 @@ func (d *encryption_matrix) backup(ctx context.Context, room id.RoomID, session 
 
 // === Files ===
 
-// remember keeps the key of an encrypted file a message carries, by the
-// address the apps fetch it at, so the fetch is decrypted.
-func (d *encryption_matrix) remember(address string, file map[string]any) {
-	encryption_database(d.user).exec("insert or replace into files (account, url, file, created) values (?, ?, ?, ?)", d.account, address, json_encode(file), now())
+// A file's key is kept by the address the apps fetch it at and the event
+// that carried it, so a message can open only its own file: another message
+// naming the same address with a key of its own, which anyone who can put a
+// message in front of the account could send, binds that key to itself
+// alone. encryption_unsent is the event of a key bound to none: the user's
+// own upload, on Matrix until the message naming it is sent
+// (encryption_bound) and on XMPP for every message that names it, whose
+// address carries the key (omemo_seal_message); and the keys kept before
+// keys were bound to events.
+const encryption_unsent = ""
+
+// remember keeps the key of an encrypted file a message carries, bound to
+// the message, so the fetch the apps make naming it is decrypted. The
+// timeline calls it only for a message that came encrypted.
+func (d *encryption_matrix) remember(event string, address string, file map[string]any) {
+	encryption_remember(d.user, d.account, event, address, file)
+}
+
+// encryption_remember keeps the key of a file a message carried encrypted,
+// on Matrix or XMPP, bound to the message by the id the apps know it by. A
+// message with no id binds nothing, since no fetch can name it. The first
+// message with an id keeps its key: an XMPP message's id is its sender's to
+// choose, and another sending one under an id already seen is not the
+// message the apps keep by it.
+func encryption_remember(user *User, account string, event string, address string, file any) {
+	if event == encryption_unsent {
+		return
+	}
+	encryption_database(user).exec_bg("encryption files", "insert into files (account, url, event, file, created) values (?, ?, ?, ?, ?) on conflict(account, url, event) do nothing", account, address, event, json_encode(file), now())
+}
+
+// encryption_bound binds the key of a file the user uploaded to the message
+// that carried it, once that is sent.
+func encryption_bound(user *User, account string, address string, event string) {
+	encryption_database(user).exec("update files set event=? where account=? and url=? and event=?", event, account, address, encryption_unsent)
+}
+
+// encryption_kept is the key kept for a file at an address by the event that
+// carried it, as it is stored, or "".
+func encryption_kept(user *User, account string, address string, event string) string {
+	row, _ := encryption_database(user).row("select file from files where account=? and url=? and event=?", account, address, event)
+	return row_string(row, "file")
+}
+
+// encryption_carried is the key of a file an app fetches, as the message it
+// names carried it. An app that names no message is given the key the latest
+// message naming the address carried: drop that once chat names the message,
+// a release on.
+func encryption_carried(user *User, account string, address string, message string) string {
+	if message != "" {
+		return encryption_kept(user, account, address, message)
+	}
+	row, _ := encryption_database(user).row("select file from files where account=? and url=? order by created desc, rowid desc limit 1", account, address)
+	return row_string(row, "file")
 }
 
 // encryption_file is the key of a file sent encrypted to a Matrix room at an
-// address, or nil.
-func encryption_file(user *User, account string, address string) *event.EncryptedFileInfo {
-	row, _ := encryption_database(user).row("select file from files where account=? and url=?", account, address)
-	if row == nil {
-		return nil
-	}
+// address by an event, or nil.
+func encryption_file(user *User, account string, address string, event string) *event.EncryptedFileInfo {
+	return encryption_file_of(encryption_kept(user, account, address, event))
+}
+
+// encryption_media is the key of a Matrix file an app fetches, as the
+// message it names carried it (encryption_carried).
+func encryption_media(user *User, account string, address string, message string) *event.EncryptedFileInfo {
+	return encryption_file_of(encryption_carried(user, account, address, message))
+}
+
+// encryption_file_of is a kept Matrix file's key, or nil where it is none.
+func encryption_file_of(kept string) *event.EncryptedFileInfo {
 	var file event.EncryptedFileInfo
-	if json.Unmarshal([]byte(row_string(row, "file")), &file) != nil || file.Key.Key == "" {
+	if kept == "" || json.Unmarshal([]byte(kept), &file) != nil || file.Key.Key == "" {
 		return nil
 	}
 	return &file
 }
 
-// encryption_shared is the key of a file shared encrypted on XMPP at an
-// address, as its aesgcm address names it, or "".
-func encryption_shared(user *User, account string, address string) string {
-	row, _ := encryption_database(user).row("select file from files where account=? and url=?", account, address)
+// encryption_aesgcm is a kept XMPP file's key, as its aesgcm address names
+// it, or "".
+func encryption_aesgcm(kept string) string {
 	var file struct {
 		Key string `json:"aesgcm"`
 	}
-	if row == nil || json.Unmarshal([]byte(row_string(row, "file")), &file) != nil {
+	if kept == "" || json.Unmarshal([]byte(kept), &file) != nil {
 		return ""
 	}
 	return file.Key
 }
 
-// encryption_opened is a fetched file as the apps are given it: decrypted
-// where it was sent encrypted.
-func encryption_opened(user *User, account string, address string, data []byte) ([]byte, error) {
-	if key := encryption_shared(user, account, address); key != "" {
+// encryption_shared is the key of a file shared encrypted on XMPP that an app
+// fetches, as the message it names carried it (encryption_carried), or "".
+func encryption_shared(user *User, account string, address string, message string) string {
+	return encryption_aesgcm(encryption_carried(user, account, address, message))
+}
+
+// encryption_opened is a fetched file shared on XMPP as the apps are given
+// it: decrypted where the message an app names shared it encrypted.
+func encryption_opened(user *User, account string, address string, message string, data []byte) ([]byte, error) {
+	if key := encryption_shared(user, account, address, message); key != "" {
 		return omemo_file_open(key, data)
 	}
-	file := encryption_file(user, account, address)
-	if file == nil {
-		return data, nil
-	}
+	return data, nil
+}
+
+// encryption_unsealed is a fetched Matrix file opened with its key.
+func encryption_unsealed(file *event.EncryptedFileInfo, data []byte) ([]byte, error) {
 	if err := file.PrepareForDecryption(); err != nil {
 		return nil, err
 	}
@@ -899,48 +1415,65 @@ func encryption_sealed(data []byte) ([]byte, *event.EncryptedFileInfo) {
 
 // encryption_seal is an event of a room as it is sent: encrypted for its
 // members' devices where the room is encrypted, a file it names by an
-// address uploaded encrypted named with its key.
-func encryption_seal(ctx context.Context, user *User, account string, room string, kind string, content map[string]any) (string, map[string]any, error) {
+// address uploaded encrypted named with its key; and, where it names one,
+// what binds that key to the event once it is sent, given its id, else nil.
+// Where whether the room is encrypted cannot be read the event is not sent.
+func encryption_seal(ctx context.Context, user *User, account string, room string, kind string, content map[string]any) (string, map[string]any, func(string), error) {
 	d, err := encryption_matrix_of(user, account)
 	if err != nil {
-		if encryption_room_encrypted(ctx, user, account, room) {
-			return "", nil, fmt.Errorf("the room is encrypted and the account's device is unavailable: %w", err)
+		encrypted, failure := encryption_room_encrypted(ctx, user, account, room)
+		if failure != nil {
+			return "", nil, nil, failure
 		}
-		return kind, content, nil
+		if encrypted {
+			return "", nil, nil, fmt.Errorf("the room is encrypted and the account's device is unavailable: %w", err)
+		}
+		return kind, content, nil, nil
 	}
+	var sent func(string)
 	if mxc, _ := content["url"].(string); mxc != "" {
-		if file := encryption_file(user, account, mxc); file != nil {
+		if file := encryption_file(user, account, mxc, encryption_unsent); file != nil {
 			file.URL = id.ContentURIString(mxc)
 			var described map[string]any
 			json.Unmarshal([]byte(json_encode(file)), &described)
 			content = maps.Clone(content)
 			delete(content, "url")
 			content["file"] = described
+			sent = func(event string) { encryption_bound(user, account, mxc, event) }
 		}
 	}
 	sealed, err := d.encrypt(ctx, room, kind, content)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if sealed == nil {
-		return kind, content, nil
+		return kind, content, sent, nil
 	}
-	return "m.room.encrypted", sealed, nil
+	return "m.room.encrypted", sealed, sent, nil
 }
 
 // encryption_room_encrypted reports whether a room of an account is
-// encrypted, without its device: from the engine's state, or the account's
-// server.
-func encryption_room_encrypted(ctx context.Context, user *User, account string, room string) bool {
+// encrypted, without its device: as kept for the account, else from the
+// engine's state or the account's server; an error where that cannot be
+// read.
+func encryption_room_encrypted(ctx context.Context, user *User, account string, room string) (bool, error) {
 	row, _ := db_user_brief(user, "user").row("select * from accounts where id=?", account)
+	var read func(context.Context) (*event.EncryptionEventContent, error)
 	if matrix_hosted_of(user, row) != nil {
-		return encryption_room_state(room, "m.room.encryption") != nil
+		read = func(context.Context) (*event.EncryptionEventContent, error) { return encryption_engine(room) }
+	} else if l := linked_from(user, row); l != nil && l.kind == "matrix" {
+		read = func(ctx context.Context) (*event.EncryptionEventContent, error) {
+			code, body, err := matrix_request(ctx, l, "GET", "client/v3/rooms/"+url.PathEscape(room)+"/state/m.room.encryption/", nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			return encryption_answered(code, body)
+		}
+	} else {
+		return false, nil
 	}
-	if l := linked_from(user, row); l != nil && l.kind == "matrix" {
-		code, _, err := matrix_request(ctx, l, "GET", "client/v3/rooms/"+url.PathEscape(room)+"/state/m.room.encryption/", nil, nil)
-		return err != nil || code == 200
-	}
-	return false
+	content, err := encryption_state(ctx, user, account, room, read)
+	return content != nil, err
 }
 
 // === Verification ===
@@ -960,11 +1493,69 @@ type encryption_verification struct {
 	Updated int64    `json:"updated"`
 }
 
-func (d *encryption_matrix) verification(flow id.VerificationTransactionID, change func(v *encryption_verification)) {
+// verification changes a verification as the apps are shown it, and answers
+// it as changed, a copy of its own; the apps are told of the change.
+func (d *encryption_matrix) verification(flow id.VerificationTransactionID, change func(v *encryption_verification)) *encryption_verification {
+	d.guard.Lock()
 	value, _ := d.verifying.LoadOrStore(flow.String(), &encryption_verification{Flow: flow.String()})
 	v := value.(*encryption_verification)
 	change(v)
 	v.Updated = now()
+	changed := v.copy()
+	d.guard.Unlock()
+	d.tell(changed)
+	return changed
+}
+
+// copy is a verification apart from the one the device changes.
+func (v *encryption_verification) copy() *encryption_verification {
+	out := *v
+	out.Emoji, out.Names = slices.Clone(v.Emoji), slices.Clone(v.Names)
+	return &out
+}
+
+// tell hands the apps the changes to the device's verifications, in the
+// order they came, as events of the account's conversations (kind
+// "verification", with the verification's fields as verifications lists
+// them): the app shows what changed without asking again and again. The
+// telling is the device's own work: a change is made on its step worker, on
+// its sync and as a hosted room's events are read, none of which waits on an
+// app.
+func (d *encryption_matrix) tell(v *encryption_verification) {
+	if d.user == nil {
+		return
+	}
+	d.herald.Lock()
+	d.news = append(d.news, *v)
+	if d.heralding {
+		d.herald.Unlock()
+		return
+	}
+	d.heralding = true
+	d.herald.Unlock()
+	encryption_running.Go(func() {
+		for {
+			d.herald.Lock()
+			news := d.news
+			d.news = nil
+			if len(news) == 0 {
+				d.heralding = false
+				d.herald.Unlock()
+				return
+			}
+			d.herald.Unlock()
+			events := make([]map[string]any, 0, len(news))
+			for _, v := range news {
+				told, _ := encryption_plain(v).(map[string]any)
+				if told == nil {
+					continue
+				}
+				told["kind"] = "verification"
+				events = append(events, told)
+			}
+			linked_inbound(d.user, d.account, "matrix", events)
+		}
+	})
 }
 
 func (d *encryption_matrix) VerificationRequested(ctx context.Context, flow id.VerificationTransactionID, from id.UserID, device id.DeviceID) {
@@ -1011,15 +1602,17 @@ func (d *encryption_matrix) VerificationDone(ctx context.Context, flow id.Verifi
 // verifications are those under way, and those ended in the last minutes.
 func (d *encryption_matrix) verifications() []*encryption_verification {
 	var out []*encryption_verification
+	d.guard.Lock()
 	d.verifying.Range(func(key, value any) bool {
 		v := value.(*encryption_verification)
 		if (v.Phase == "done" || v.Phase == "cancelled") && now()-v.Updated > 300 {
 			d.verifying.Delete(key)
 			return true
 		}
-		out = append(out, v)
+		out = append(out, v.copy())
 		return true
 	})
+	d.guard.Unlock()
 	slices.SortFunc(out, func(a, b *encryption_verification) int { return int(a.Updated - b.Updated) })
 	return out
 }
@@ -1046,11 +1639,9 @@ func (d *encryption_matrix) verify(ctx context.Context, person string, room stri
 		return nil, err
 	}
 	d.taking.Store(flow.String(), true)
-	d.verification(flow, func(v *encryption_verification) {
+	return d.verification(flow, func(v *encryption_verification) {
 		v.Person, v.Room, v.Phase, v.Started = person, room, "requested", true
-	})
-	value, _ := d.verifying.Load(flow.String())
-	return value.(*encryption_verification), nil
+	}), nil
 }
 
 // act takes a step of a verification: accepting it, starting the emoji
@@ -1235,15 +1826,36 @@ func (d *encryption_matrix) ssss(ctx context.Context, recovery string) (*ssss.Ke
 	return key, nil
 }
 
-// encryption_recovery_refused is a recovery key that is not the account's.
-var encryption_recovery_refused = errors.New("that is not the account's recovery key")
+// encryption_recovery_refused is a recovery key that is not the account's,
+// and encryption_recovery_missing an account with no secret storage to take
+// one against.
+var (
+	encryption_recovery_refused = errors.New("that is not the account's recovery key")
+	encryption_recovery_missing = errors.New("the account has no recovery set up")
+)
 
 // recover takes a recovery key the user set up on another client: the
 // account's cross-signing keys, which sign this device, and the history's
-// keys from the key backup, with which the messages that waited are read.
+// keys from the key backup, with which the messages that waited are read. A
+// key is refused only where it is not the account's; a failure of anything
+// else - the account's server, secret storage without a key in it - is
+// answered as itself.
 func (d *encryption_matrix) recover(ctx context.Context, recovery string) (int, error) {
+	_, data, err := d.machine.SSSS.GetDefaultKeyData(ctx)
+	if errors.Is(err, ssss.ErrNoDefaultKeyID) || errors.Is(err, mautrix.MNotFound) {
+		return 0, encryption_recovery_missing
+	}
+	if err != nil {
+		return 0, err
+	}
 	if err := d.machine.VerifyWithRecoveryKey(ctx, recovery); err != nil {
-		return 0, encryption_recovery_refused
+		// A key secret storage cannot check is told wrong only by what it
+		// fails to open.
+		unverifiable := data.MAC == "" || data.IV == ""
+		if errors.Is(err, ssss.ErrIncorrectSSSSKey) || errors.Is(err, ssss.ErrInvalidRecoveryKey) || (unverifiable && errors.Is(err, ssss.ErrKeyDataMACMismatch)) {
+			return 0, encryption_recovery_refused
+		}
+		return 0, err
 	}
 	key, err := d.ssss(ctx, recovery)
 	if err != nil {
@@ -1535,7 +2147,7 @@ func api_account_encryption_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 	return sl_encode(encryption_plain(v)), nil
 }
 
-// mochi.account.encryption.verifications(account) -> list: A Matrix account's verifications under way and those ended in the last minutes, oldest first: [{flow, person, device, room, phase, started, emoji, names, reason, updated}], phase being requested, ready, compare (emoji and their names given), confirmed (this side confirmed the emoji, the other has yet to), done or cancelled, started whether this side asked. An XMPP account has none. Requires the account's permission
+// mochi.account.encryption.verifications(account) -> list: A Matrix account's verifications under way and those ended in the last minutes, oldest first: [{flow, person, device, room, phase, started, emoji, names, reason, updated}], phase being requested, ready, compare (emoji and their names given), confirmed (this side confirmed the emoji, the other has yet to), done or cancelled, started whether this side asked. Each change to one is also handed to the apps declaring linked/receive as an event of kind "verification" with these fields. An XMPP account has none. Requires the account's permission
 func api_account_encryption_verifications(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account); err != nil {
@@ -1602,7 +2214,7 @@ func api_account_encryption_setup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, k
 	return sl_encode(map[string]any{"recovery": recovery}), nil
 }
 
-// mochi.account.encryption.recover(account, key) -> dict: Take a Matrix account's recovery key set up on another client: the account's cross-signing keys, which sign core's device, and the room keys of its history from the key backup, with which the messages that waited are read. Answers {restored} with how many room keys came, or {refused: True} where the key is not the account's. Requires the account's permission
+// mochi.account.encryption.recover(account, key) -> dict: Take a Matrix account's recovery key set up on another client: the account's cross-signing keys, which sign core's device, and the room keys of its history from the key backup, with which the messages that waited are read. Answers {restored} with how many room keys came; {refused: True} where the key is not the account's; {missing: True} where the account has no recovery set up to take a key against; or {failed} with why where anything else failed, the account's server not answering say. For one release missing and failed also carry refused: True, for apps that read only refused. Requires the account's permission
 func api_account_encryption_recover(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account, key string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "key", &key); err != nil {
@@ -1613,11 +2225,15 @@ func api_account_encryption_recover(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 		return sl_error(fn, "%v", err)
 	}
 	restored, err := m.recover(thread_context(t), strings.TrimSpace(key))
-	if errors.Is(err, encryption_recovery_refused) {
+	// refused beside missing and failed is for apps that read only refused,
+	// which this release keeps answering: drop it once chat reads them.
+	switch {
+	case errors.Is(err, encryption_recovery_refused):
 		return sl_encode(map[string]any{"refused": true}), nil
-	}
-	if err != nil {
-		return sl_error(fn, "%v", err)
+	case errors.Is(err, encryption_recovery_missing):
+		return sl_encode(map[string]any{"missing": true, "refused": true}), nil
+	case err != nil:
+		return sl_encode(map[string]any{"failed": err.Error(), "refused": true}), nil
 	}
 	return sl_encode(map[string]any{"restored": restored}), nil
 }

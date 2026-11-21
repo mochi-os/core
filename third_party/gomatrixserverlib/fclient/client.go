@@ -41,6 +41,10 @@ import (
 // Default HTTPS request timeout
 const requestTimeout time.Duration = time.Duration(30) * time.Second
 
+// errorContentsMaximum is the most of an error answer DoRequestAndParseResponse
+// keeps: a Matrix error is a short JSON object.
+const errorContentsMaximum = 64 << 10
+
 // A Client makes HTTP requests to remote servers. It is used to
 // centralise a number of configurable options, such as DNS caching,
 // timeouts etc.
@@ -600,8 +604,12 @@ func (fc *Client) DoRequestAndParseResponse(
 
 	if response.StatusCode/100 != 2 { // not 2xx
 		// Adapted from https://github.com/matrix-org/gomatrix/blob/master/client.go
+		// An error answer is a short JSON object: at most errorContentsMaximum
+		// of it is read, and it is kept once, in Contents, which callers
+		// read for its code and message. It is not copied into the message
+		// as well, and HTTPError.Error renders Contents again besides.
 		var contents []byte
-		contents, err = io.ReadAll(response.Body)
+		contents, err = io.ReadAll(io.LimitReader(response.Body, errorContentsMaximum))
 		if err != nil {
 			return err
 		}
@@ -612,12 +620,7 @@ func (fc *Client) DoRequestAndParseResponse(
 			wrap = respErr
 		}
 
-		// If we failed to decode as RespError, don't just drop the HTTP body, include it in the
-		// HTTP error instead (e.g proxy errors which return HTML).
 		msg := fmt.Sprintf("Failed to %s JSON (hostname %q path %q)", req.Method, req.Host, req.URL.Path)
-		if wrap == nil {
-			msg += ": " + string(contents)
-		}
 
 		return gomatrix.HTTPError{
 			Code:         response.StatusCode,

@@ -28,6 +28,39 @@ func media_path(user *User, id string) string {
 	return filepath.Join(user_storage_dir(user), "media", id)
 }
 
+// media_keep writes an account's file where media_path keeps it, held to the
+// user's storage quota as every writer of their storage is: refused with
+// storage_exceeded where it does not fit, and charged as it lands
+// (storage_meter), so writes running at once are held to it together. The
+// user's storage is measured first, for the meter to hold the write to. What
+// a refused or failed write left is removed and its charge returned.
+func media_keep(user *User, id string, data []byte) error {
+	if _, err := storage_remaining(nil, user); err != nil {
+		return err
+	}
+	directory := filepath.Dir(media_path(user, id))
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	file, err := root.OpenFile(id, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = (&storage_meter{writer: file, owner: user.UID}).Write(data)
+	if closed := file.Close(); err == nil {
+		err = closed
+	}
+	if err != nil {
+		storage_remove(root, user.UID, id)
+	}
+	return err
+}
+
 // media_store keeps a file for a hosted fediverse account and answers the
 // reference an object names it by: {id, url, data}, data being the Document
 // the object may list.
@@ -42,11 +75,7 @@ func media_store(user *User, row map[string]any, data []byte, kind string, name 
 		return nil, fmt.Errorf("invalid type")
 	}
 	id := uid()
-	path := media_path(user, id)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := media_keep(user, id, data); err != nil {
 		return nil, err
 	}
 	db_user_brief(user, "user").exec("insert into media (id, account, type, name, description, size, created) values (?, ?, ?, ?, ?, ?, ?)", id, account, kind, name, description, len(data), now())

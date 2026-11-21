@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -150,13 +151,17 @@ func sync_type_matches(kind string, patterns []string) bool {
 
 // allows says whether an event passes the filter.
 func (f sync_events) allows(event gomatrixserverlib.PDU) bool {
-	if f.Types != nil && !sync_type_matches(event.Type(), f.Types) {
+	return f.passes(event.Type(), string(event.SenderID()))
+}
+
+// passes says whether an event of a type and sender passes the filter.
+func (f sync_events) passes(kind string, sender string) bool {
+	if f.Types != nil && !sync_type_matches(kind, f.Types) {
 		return false
 	}
-	if sync_type_matches(event.Type(), f.NotTypes) {
+	if sync_type_matches(kind, f.NotTypes) {
 		return false
 	}
-	sender := string(event.SenderID())
 	if f.Senders != nil && !slices.Contains(f.Senders, sender) {
 		return false
 	}
@@ -300,10 +305,14 @@ func sync_build(s *clients_session, from sync_position, initial bool, full bool,
 	deliveries, delivered := keyring_deliveries(address, s.device, from.delivered)
 	changed, gone, changes := keyring_changes(address, from.changes, initial)
 	next.delivered, next.changes = delivered, changes
+	// A filter's limit is held to what a page of history holds, as every
+	// other reader of a room's timeline is: unbounded, one request could
+	// have every room's whole timeline read at once.
 	limit := filter.Room.Timeline.Limit
 	if limit <= 0 {
 		limit = 10
 	}
+	limit = min(limit, clients_history_maximum)
 	joined, invited, left, knocked := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
 	for room, membership := range clients_memberships(address) {
 		if !filter.allows_room(room) {
@@ -324,7 +333,7 @@ func sync_build(s *clients_session, from sync_position, initial bool, full bool,
 			}
 		case spec.Leave, spec.Ban:
 			if (!initial || filter.Room.Leave) && !clients_forgotten(address, room) {
-				if entry := sync_left(s, room, from, next, limit); entry != nil {
+				if entry := sync_left(s, room, from, next, limit, filter); entry != nil {
 					left[room] = entry
 				}
 			}
@@ -356,29 +365,30 @@ func sync_presence(user string, since int64, initial bool) []any {
 	if initial {
 		since = 0
 	}
-	db := networks_database()
-	rows, _ := db.rows("select user, presence, message, active, updated from presences where position>? order by position", since)
 	shown := []any{}
-	if len(rows) == 0 {
+	db := networks_database()
+	// Nothing new is the usual case, and spares walking the user's rooms.
+	if changed, _ := db.exists("select 1 from presences where position>?", since); !changed {
 		return shown
 	}
-	people := map[string]bool{user: true}
-	for room, membership := range clients_memberships(user) {
-		if membership != spec.Join {
-			continue
-		}
-		state, _ := rooms_current(room)
-		for member, membership := range rooms_members(state) {
-			if membership == spec.Join {
-				people[member] = true
-			}
-		}
+	// Read for the people shown alone, not the whole table.
+	people := slices.Collect(maps.Keys(signals_sharing(user)))
+	if !slices.Contains(people, user) {
+		people = append(people, user)
 	}
+	var rows []map[string]any
+	for start := 0; start < len(people); start += 500 {
+		batch := people[start:min(start+500, len(people))]
+		values := []any{since}
+		for _, person := range batch {
+			values = append(values, person)
+		}
+		found, _ := db.rows("select position, user, presence, message, active, updated from presences where position>? and user in ("+strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")+")", values...)
+		rows = append(rows, found...)
+	}
+	sort.Slice(rows, func(i, j int) bool { return row_int(rows[i], "position") < row_int(rows[j], "position") })
 	for _, row := range rows {
 		person := row_string(row, "user")
-		if !people[person] {
-			continue
-		}
 		content := map[string]any{"presence": row_string(row, "presence"), "last_active_ago": max(int64(0), (now()-row_int(row, "updated"))*1000)}
 		if message := row_string(row, "message"); message != "" {
 			content["status_msg"] = message
@@ -391,9 +401,51 @@ func sync_presence(user string, since int64, initial bool) []any {
 	return shown
 }
 
-// clients_forgotten says whether the account forgot a room it left.
+// clients_forgotten says whether the account forgot a room it left: the
+// leave it forgot is still where it stands. A mark from before a later
+// membership, joining again or invited back, or from before marks named
+// their leave, is stale, and goes.
 func clients_forgotten(user string, room string) bool {
-	return clients_setting(user, room, "org.mochi.forgotten") != nil
+	raw := clients_setting(user, room, "org.mochi.forgotten")
+	if raw == nil {
+		return false
+	}
+	var mark struct {
+		Event *string `json:"event"`
+	}
+	json.Unmarshal(raw, &mark)
+	if mark.Event != nil && *mark.Event == clients_member_event(room, user) {
+		return true
+	}
+	if db := clients_database(user); db != nil {
+		db.exec("delete from settings where user=? and room=? and type='org.mochi.forgotten'", user, room)
+		db.close()
+	}
+	return false
+}
+
+// clients_member_event is the event a user's place in a room rests on as
+// their syncs give it: their member event in the room's state here, or, for a
+// room this server no longer keeps, the leave its pending row holds; "" where
+// neither is.
+func clients_member_event(room string, user string) string {
+	if id := rooms_current_view(room)[rooms_key(spec.MRoomMember, user)]; id != "" {
+		return id
+	}
+	db := clients_database(user)
+	if db == nil {
+		return ""
+	}
+	defer db.close()
+	row, _ := db.row("select state from pending where room=? and user=? and kind='leave'", room, user)
+	var events []struct {
+		Event string `json:"event_id"`
+	}
+	json.Unmarshal([]byte(row_string(row, "state")), &events)
+	if len(events) == 0 {
+		return ""
+	}
+	return events[0].Event
 }
 
 // sync_data is the account's data changed since a position, global or a
@@ -425,30 +477,19 @@ func sync_data(user string, room string, since int64, initial bool) []map[string
 // a first sync, is given whole.
 func sync_joined(s *clients_session, room string, from sync_position, next sync_position, whole bool, limit int, filter *sync_filter) map[string]any {
 	address := s.h.address
-	floor, ceiling := clients_window(room, address)
-	ceiling = min(ceiling, next.stream)
+	judge := clients_judging(room, address)
+	ceiling := min(judge.ceiling, next.stream)
 	join := clients_join_position(room, address)
 	if join > from.stream {
 		whole = true
 	}
-	var timeline []clients_entry
-	limited := false
+	after := from.stream
 	if whole {
-		timeline = clients_timeline(room, floor-1, ceiling+1, limit+1, true)
-	} else {
-		timeline = clients_timeline(room, max(from.stream, floor-1), ceiling+1, limit+1, true)
+		after = -clients_unbounded - 1
 	}
-	if len(timeline) > limit {
-		limited = true
-		timeline = timeline[:limit]
-	}
-	slices.Reverse(timeline)
-	var events []gomatrixserverlib.PDU
+	events, timeline, limited, back := sync_timeline(judge, after, ceiling+1, limit, filter)
 	ids := map[string]bool{}
 	for _, entry := range timeline {
-		if filter.Room.Timeline.allows(entry.event) {
-			events = append(events, entry.event)
-		}
 		ids[entry.event.EventID()] = true
 	}
 	// The state before the timeline: all of it for a room given whole, else
@@ -459,7 +500,7 @@ func sync_joined(s *clients_session, room string, from sync_position, next sync_
 		var skipped map[string]bool
 		if !whole && len(timeline) > 0 {
 			skipped = map[string]bool{}
-			gap := clients_timeline(room, max(from.stream, floor-1), timeline[0].position, 5000, false)
+			gap := clients_timeline(room, from.stream, timeline[0].position, 5000, false)
 			for _, entry := range gap {
 				if key := entry.event.StateKey(); key != nil {
 					skipped[rooms_key(entry.event.Type(), *key)] = true
@@ -504,12 +545,24 @@ func sync_joined(s *clients_session, room string, from sync_position, next sync_
 		"unread_notifications": map[string]any{"notification_count": notify, "highlight_count": highlight},
 		"summary":              sync_summary(room, address),
 	}
-	if len(timeline) > 0 {
-		entry["timeline"].(map[string]any)["prev_batch"] = "p" + strconv.FormatInt(timeline[0].position, 10)
-	} else {
-		entry["timeline"].(map[string]any)["prev_batch"] = "p" + strconv.FormatInt(ceiling+1, 10)
-	}
+	entry["timeline"].(map[string]any)["prev_batch"] = "p" + strconv.FormatInt(back, 10)
 	return entry
+}
+
+// sync_timeline is a room's timeline as a sync gives it: the latest between
+// two positions that a judge lets its user read, up to a limit, of which the
+// events the filter's timeline settings let through are given. It answers
+// those, the timeline read, whether more of it came before, and where paging
+// back goes on from.
+func sync_timeline(judge *clients_judge, after int64, before int64, limit int, filter *sync_filter) ([]gomatrixserverlib.PDU, []clients_entry, bool, int64) {
+	timeline, limited, back := clients_recent(judge, after, before, limit)
+	var events []gomatrixserverlib.PDU
+	for _, entry := range timeline {
+		if filter.Room.Timeline.allows(entry.event) {
+			events = append(events, entry.event)
+		}
+	}
+	return events, timeline, limited, back
 }
 
 // clients_join_position is the position of a user's latest joining a room,
@@ -659,32 +712,38 @@ func sync_knocked(s *clients_session, room string, from sync_position, initial b
 }
 
 // sync_left is a room left since the position: its timeline up to the
-// leaving, or nothing but the leaving of a room this server is not in.
-func sync_left(s *clients_session, room string, from sync_position, next sync_position, limit int) map[string]any {
+// leaving, or nothing but the leaving of a room this server is not in, as the
+// filter's timeline settings let through.
+func sync_left(s *clients_session, room string, from sync_position, next sync_position, limit int, filter *sync_filter) map[string]any {
 	if row, _ := s.database().row("select position, state from pending where room=? and user=? and kind='leave'", room, s.h.address); row != nil && rooms_membership(room, s.h.address) == "" {
 		if row_int(row, "position") <= from.invites {
 			return nil
 		}
+		var held []map[string]any
+		json.Unmarshal([]byte(row_string(row, "state")), &held)
 		events := []any{}
-		json.Unmarshal([]byte(row_string(row, "state")), &events)
+		for _, event := range held {
+			kind, _ := event["type"].(string)
+			sender, _ := event["sender"].(string)
+			if filter.Room.Timeline.passes(kind, sender) {
+				events = append(events, event)
+			}
+		}
 		return map[string]any{
 			"timeline":     map[string]any{"events": events, "limited": false},
 			"state":        map[string]any{"events": []any{}},
 			"account_data": map[string]any{"events": []any{}},
 		}
 	}
-	_, ceiling := clients_window(room, s.h.address)
-	if ceiling <= from.stream || ceiling > next.stream {
+	// Up to the leaving, of what the user may read: as one who never joined,
+	// as little as their own membership.
+	judge := clients_judging(room, s.h.address)
+	if judge.ceiling <= from.stream || judge.ceiling > next.stream {
 		return nil
 	}
-	timeline := clients_timeline(room, from.stream, ceiling+1, limit, true)
-	slices.Reverse(timeline)
-	var events []gomatrixserverlib.PDU
-	for _, entry := range timeline {
-		events = append(events, entry.event)
-	}
+	events, _, limited, back := sync_timeline(judge, from.stream, judge.ceiling+1, limit, filter)
 	return map[string]any{
-		"timeline":     map[string]any{"events": clients_events(events, s.h.address, s.device, false), "limited": false},
+		"timeline":     map[string]any{"events": clients_events(events, s.h.address, s.device, false), "limited": limited, "prev_batch": "p" + strconv.FormatInt(back, 10)},
 		"state":        map[string]any{"events": []any{}},
 		"account_data": map[string]any{"events": []any{}},
 	}
@@ -769,29 +828,76 @@ type sliding_connection struct {
 	marks    sync_position
 	before   sync_position
 	request  sliding_request
-	used     time.Time
 }
 
-var sliding_connections = map[string]*sliding_connection{}
+// What one sliding sync request may ask for, past which it is refused, and
+// what each sign-in keeps: the lists, the ranges of each, the state entries
+// each list or subscription asks for, the size of the request a connection
+// keeps, and the connections. Element X keeps one or two connections, a few
+// lists and a handful of state entries; a request multiplying ranges by
+// state entries, or a connection made for each request, would otherwise
+// hold the server's memory for as long as the client goes on.
+const (
+	sliding_lists_maximum       = 16
+	sliding_ranges_maximum      = 16
+	sliding_state_maximum       = 64
+	sliding_request_maximum     = 128 << 10
+	sliding_connections_maximum = 8
+	sliding_tokens_maximum      = 10000
+)
+
+// sliding_idle is how long a connection is kept unused.
+const sliding_idle = 30 * time.Minute
+
+// sliding_connections are the devices' connections, by sign-in and each
+// sign-in's by connection id: the least recently used past the bounds let
+// go, as is one unused for sliding_idle. A client whose connection was let
+// go is told its position is unknown, and starts again.
+var sliding_connections = bounded_create[string, *bounded[string, *sliding_connection]](sliding_tokens_maximum, sliding_idle, nil)
 var sliding_lock sync.Mutex
 
 // sliding_connection_of finds or makes a device's connection.
 func sliding_connection_of(s *clients_session, id string) *sliding_connection {
-	key := s.token.Hash + "|" + id
 	sliding_lock.Lock()
 	defer sliding_lock.Unlock()
-	for k, c := range sliding_connections {
-		if time.Since(c.used) > 30*time.Minute {
-			delete(sliding_connections, k)
+	held, found := sliding_connections.get(s.token.Hash)
+	if !found {
+		held = bounded_create[string, *sliding_connection](sliding_connections_maximum, sliding_idle, nil)
+		sliding_connections.put(s.token.Hash, held, sliding_idle)
+	}
+	c, found := held.get(id)
+	if !found {
+		c = &sliding_connection{rooms: map[string]sliding_sent{}}
+		held.put(id, c, sliding_idle)
+	}
+	return c
+}
+
+// sliding_refusal is why a request asks for more than a connection may
+// hold, or "".
+func sliding_refusal(body sliding_request) string {
+	if len(body.Lists) > sliding_lists_maximum {
+		return fmt.Sprintf("At most %d lists", sliding_lists_maximum)
+	}
+	interests := make([]sliding_interest, 0, len(body.Lists)+len(body.Rooms))
+	for _, list := range body.Lists {
+		if len(list.Ranges) > sliding_ranges_maximum {
+			return fmt.Sprintf("At most %d ranges in a list", sliding_ranges_maximum)
+		}
+		interests = append(interests, list.sliding_interest)
+	}
+	for _, interest := range body.Rooms {
+		interests = append(interests, interest)
+	}
+	for _, interest := range interests {
+		if len(interest.State) > sliding_state_maximum {
+			return fmt.Sprintf("At most %d required state entries", sliding_state_maximum)
 		}
 	}
-	c := sliding_connections[key]
-	if c == nil {
-		c = &sliding_connection{rooms: map[string]sliding_sent{}}
-		sliding_connections[key] = c
+	if len(json_encode(body)) > sliding_request_maximum {
+		return "The request asks for too much"
 	}
-	c.used = time.Now()
-	return c
+	return ""
 }
 
 // sliding_enabled reads an extension's switch.
@@ -809,6 +915,10 @@ func sliding_enabled(enabled *bool, held bool) bool {
 func sliding_sync(c *gin.Context, s *clients_session) {
 	var body sliding_request
 	if !clients_body(c, &body) {
+		return
+	}
+	if refusal := sliding_refusal(body); refusal != "" {
+		clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", refusal)
 		return
 	}
 	conn := sliding_connection_of(s, body.Connection)
@@ -921,11 +1031,22 @@ func sliding_build(s *clients_session, conn *sliding_connection, body sliding_re
 		return candidates[i].room < candidates[j].room
 	})
 	// What each room is wanted for: the lists whose window holds it and the
-	// subscriptions to it.
+	// subscriptions to it, each state entry once however many ask for it.
 	wanted := map[string]sliding_interest{}
+	entries := map[string]map[string]bool{}
 	merge := func(room string, interest sliding_interest) {
 		held := wanted[room]
-		held.State = append(held.State, interest.State...)
+		taken := entries[room]
+		if taken == nil {
+			taken = map[string]bool{}
+			entries[room] = taken
+		}
+		for _, pair := range interest.State {
+			if key := strings.Join(pair, "\x00"); !taken[key] {
+				taken[key] = true
+				held.State = append(held.State, pair)
+			}
+		}
 		held.Timeline = max(held.Timeline, interest.Timeline)
 		wanted[room] = held
 	}
@@ -959,12 +1080,17 @@ func sliding_build(s *clients_session, conn *sliding_connection, body sliding_re
 		if len(ranges) == 0 {
 			ranges = [][]int{{0, 19}}
 		}
+		// A room in more than one of a list's ranges is wanted by it once.
+		merged := map[int]bool{}
 		for _, window := range ranges {
 			if len(window) != 2 {
 				continue
 			}
 			for i := max(window[0], 0); i <= window[1] && i < len(members); i++ {
-				merge(members[i].room, list.sliding_interest)
+				if !merged[i] {
+					merged[i] = true
+					merge(members[i].room, list.sliding_interest)
+				}
 			}
 		}
 	}
@@ -1045,20 +1171,13 @@ func sliding_room(s *clients_session, room string, membership string, interest s
 		}
 		return map[string]any{"initial": true, "invite_state": events, "is_dm": direct, "bump_stamp": 0}, sliding_sent{math.MaxInt32, fingerprint, membership}
 	}
-	floor, ceiling := clients_window(room, address)
-	latest := min(ceiling, sync_maximum())
-	var timeline []clients_entry
-	limited := false
+	judge := clients_judging(room, address)
+	latest := min(judge.ceiling, sync_maximum())
+	after := held.position
 	if whole {
-		timeline = clients_timeline(room, floor-1, latest+1, limit+1, true)
-	} else {
-		timeline = clients_timeline(room, max(held.position, floor-1), latest+1, max(limit, 1)+1, true)
+		after = -clients_unbounded - 1
 	}
-	if len(timeline) > max(limit, 0) && (whole || len(timeline) > limit) {
-		limited = true
-		timeline = timeline[:limit]
-	}
-	slices.Reverse(timeline)
+	timeline, limited, back := clients_recent(judge, after, latest+1, limit)
 	if !whole && len(timeline) == 0 && held.counts == counts {
 		return nil, held
 	}
@@ -1091,8 +1210,8 @@ func sliding_room(s *clients_session, room string, membership string, interest s
 	if !whole {
 		entry["num_live"] = len(events)
 	}
-	if len(timeline) > 0 {
-		entry["prev_batch"] = "p" + strconv.FormatInt(timeline[0].position, 10)
+	if len(timeline) > 0 || limited {
+		entry["prev_batch"] = "p" + strconv.FormatInt(back, 10)
 	}
 	summary := sync_summary(room, address)
 	entry["joined_count"], entry["invited_count"] = summary["m.joined_member_count"], summary["m.invited_member_count"]

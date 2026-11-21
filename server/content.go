@@ -56,11 +56,7 @@ func content_store(user *User, domain string, data []byte, kind string, name str
 		return nil, fmt.Errorf("invalid type")
 	}
 	id := strings.ReplaceAll(uid(), "-", "")
-	path := media_path(user, id)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := media_keep(user, id, data); err != nil {
 		return nil, err
 	}
 	networks_database().exec("insert into media (id, domain, user, type, name, size, created) values (?, ?, ?, ?, ?, ?, ?)", id, domain, user.UID, kind, name, len(data), now())
@@ -115,15 +111,44 @@ func content_serve(c *gin.Context, r *fclient.FederationRequest, id string) {
 // sent, named by its mxc address: the federation path on its server, which
 // mochi.account.media fetches signed for a hosted account.
 func content_address(mxc string) string {
-	rest, ok := strings.CutPrefix(mxc, "mxc://")
+	server, id, ok := content_mxc(mxc)
 	if !ok {
 		return ""
 	}
+	return "https://" + server + "/_matrix/federation/v1/media/download/" + id
+}
+
+// content_mxc reads an mxc address: the server a file is on and its id
+// there, each of the shape the specification gives it, so that neither can
+// name anything but the file once put in an address; false where it is not
+// one.
+func content_mxc(mxc string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(mxc, "mxc://")
+	if !ok {
+		return "", "", false
+	}
 	server, id, found := strings.Cut(rest, "/")
-	if !found || server == "" || !content_id_re.MatchString(id) {
+	if !found || !content_id_re.MatchString(id) {
+		return "", "", false
+	}
+	// A name of dots alone passes as a DNS name, and as a path's part names
+	// the directory or the one above.
+	if _, _, valid := spec.ParseAndValidateServerName(spec.ServerName(server)); !valid || server == "." || server == ".." {
+		return "", "", false
+	}
+	return server, id, true
+}
+
+// content_download is the path on a home server's client interface a file is
+// fetched from by its mxc address, or "" where it is not one: what a member
+// sent names only a file there, never another path the account's credential
+// would be sent to.
+func content_download(mxc string) string {
+	server, id, ok := content_mxc(mxc)
+	if !ok {
 		return ""
 	}
-	return "https://" + server + "/_matrix/federation/v1/media/download/" + id
+	return "/_matrix/client/v1/media/download/" + url.PathEscape(server) + "/" + url.PathEscape(id)
 }
 
 // content_cached is where a fetched file is kept in the cache, and the files

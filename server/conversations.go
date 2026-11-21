@@ -16,8 +16,13 @@
 //	          type, size}); a Mastodon message names its people instead of
 //	          a conversation, and a hosted XMPP account's encrypted message
 //	          carries its content as it came (payload), which the app keeps
-//	          for the account's archive
-//	edit      a new version of a message: conversation, from, id, body or html
+//	          for the account's archive; a Matrix message decrypted from a
+//	          device the user distrusted, or one whose keys are not those it
+//	          was sent with, carries warning: distrusted or mismatched
+//	decrypted a Matrix message that came encrypted before its key did, as
+//	          message, now its key has come
+//	edit      a new version of a message: conversation, from, id, body or
+//	          html, and on Matrix warning as for a message
 //	delete    a message withdrawn: conversation, from, id
 //	sent      the id a room gave a message the account sent: conversation,
 //	          id, archive
@@ -34,6 +39,8 @@
 //	invite    an invitation to a room: conversation, from, name, direct
 //	session   the account's session began; the app answers by saying whether
 //	          the user's presence is shared
+//	verification  a Matrix account's emoji verification changed, with the
+//	          fields mochi.account.encryption.verifications lists
 //
 // A conversation is a Matrix room's id, an XMPP person's or room's address
 // (xmpp:name@host), and a person is known as the network knows them
@@ -353,7 +360,7 @@ func api_account_read(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	l, h := c.l, c.h
 	if h != nil {
 		if shared {
-			signals_read(h, conversation, id)
+			signals_read(h, conversation, "", id)
 		}
 		return sl.None, nil
 	}
@@ -404,10 +411,12 @@ func api_account_presence(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		xmpp_hosted_share(c.x, shared)
 		return sl.None, nil
 	}
-	if shared {
-		l.store("hidden", nil)
-	} else {
-		l.store("hidden", true)
+	var hidden any
+	if !shared {
+		hidden = true
+	}
+	if err := l.store("hidden", hidden); err != nil {
+		return sl_error(fn, "%v", err)
 	}
 	linked_presence_notify(l.user.UID)
 	return sl.None, nil

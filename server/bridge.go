@@ -31,6 +31,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/matrix-org/gomatrixserverlib"
@@ -281,7 +282,7 @@ func bridge_seat(ctx context.Context, user *User, r *bridge, domain string, enti
 		}
 		var out rooms_outbox
 		var err error
-		rooms_hold(r.room, func() { err = rooms_invite_locked(ctx, version, r.room, r.standin, standin, false, &out) })
+		err = rooms_invite(ctx, version, r.room, r.standin, standin, false, &out)
 		out.flush()
 		if err != nil {
 			return "", err
@@ -360,7 +361,7 @@ func api_bridge_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		if err != nil {
 			return bridge_failed(fn, chat, err)
 		}
-		if !strings.Contains(strings.Join(addresses, "\n"), address) {
+		if !slices.Contains(addresses, address) {
 			addresses = append(addresses, address)
 			found = append(found, map[string]any{"id": address, "name": person})
 		}
@@ -418,7 +419,7 @@ func api_bridge_invite(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl_encode(map[string]any{"id": address, "name": name}), nil
 	}
 	var out rooms_outbox
-	rooms_hold(room, func() { err = rooms_invite_locked(ctx, version, room, r.standin, address, false, &out) })
+	err = rooms_invite(ctx, version, room, r.standin, address, false, &out)
 	out.flush()
 	if err != nil {
 		return bridge_failed(fn, room, err)
@@ -741,7 +742,7 @@ func api_bridge_media(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	return result, nil
 }
 
-// mochi.bridge.join(room, entity) -> dict | None: Accept, as a Mochi member's stand-in, an invitation a person from Matrix sent it to a conversation of their own, relayed by the user's server from then on: the stand-in joins, and the room's recent past comes through bridge/receive. Returns {room}. Requires the bridge/write permission
+// mochi.bridge.join(room, entity) -> dict | None: Accept, as a Mochi member's stand-in, an invitation a person from Matrix sent it to a conversation of their own, relayed by the user's server from then on: the stand-in joins, and the room's recent past comes through bridge/receive. Returns {room}; None where another user's server relays the room already or the join fails. Requires the bridge/write permission
 func api_bridge_join(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var room, entity, chat string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "room", &room, "entity", &entity, "chat?", &chat); err != nil {
@@ -756,9 +757,29 @@ func api_bridge_join(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return bridge_failed(fn, room, fmt.Errorf("no such invitation"))
 	}
 	standin := row_string(row, "id")
-	networks_database().exec("insert into bridges (room, user, standin, chat, created) values (?, ?, ?, ?, ?) on conflict(room) do update set user=excluded.user, standin=excluded.standin, chat=excluded.chat", room, user.UID, standin, chat, now())
+	// A room relays to one user: one another user's server relays already
+	// is not taken over, which would hand that user's people to the caller's
+	// apps. The relay is claimed before the join, which tells the relaying
+	// user of the room as it goes (rooms_welcome), and let go where the join
+	// fails only where this call claimed it.
+	db := networks_database()
+	claimed := int64(0)
+	if r := bridge_of(room); r == nil {
+		result, err := db.internal.Exec("insert into bridges (room, user, standin, chat, created) values (?, ?, ?, ?, ?) on conflict(room) do nothing", room, user.UID, standin, chat, now())
+		if err != nil {
+			return bridge_failed(fn, room, err)
+		}
+		claimed, _ = result.RowsAffected()
+	} else if r.user == user.UID {
+		db.exec("update bridges set standin=?, chat=? where room=? and user=?", standin, chat, room, user.UID)
+	}
+	if r := bridge_of(room); r == nil || r.user != user.UID {
+		return bridge_failed(fn, room, fmt.Errorf("another user relays the room"))
+	}
 	if _, err := rooms_join(thread_context(t), standin, room); err != nil {
-		networks_database().exec("delete from bridges where room=?", room)
+		if claimed > 0 {
+			db.exec("delete from bridges where room=? and user=? and standin=?", room, user.UID, standin)
+		}
 		return bridge_failed(fn, room, err)
 	}
 	return sl_encode(map[string]any{"room": room}), nil

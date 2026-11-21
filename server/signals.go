@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrix-org/gomatrixserverlib"
 	"github.com/matrix-org/gomatrixserverlib/spec"
 )
 
@@ -33,6 +34,14 @@ var signals_typing_held = 10 * time.Second
 // signals_presence_renewed is how long a presence told stands before the
 // account's own traffic tells it again.
 const signals_presence_renewed = 20 * 60
+
+// signals_pushes bounds the people one presence event from another server is
+// read for.
+const signals_pushes = 100
+
+// signals_message_maximum bounds the status text kept of someone elsewhere,
+// in bytes, as Mochi bounds its own users'.
+const signals_message_maximum = 200
 
 // signals_tables makes the engine's presence table: whether each hosted
 // account shows the user's presence, what it last told, and when.
@@ -96,7 +105,9 @@ func signals_receive(origin spec.ServerName, raw json.RawMessage, out *rooms_out
 				if !theirs(user) || rooms_membership(room, user) != spec.Join || len(receipt.Events) == 0 {
 					continue
 				}
-				receipts_set(room, user, "m.read", receipt.Data.Thread, receipt.Events[len(receipt.Events)-1], receipt.Data.Time)
+				if !receipts_set(room, user, "m.read", receipt.Data.Thread, receipt.Events[len(receipt.Events)-1], receipt.Data.Time) {
+					continue
+				}
 				signals_tell(room, user, out, map[string]any{"kind": "receipt", "conversation": room, "from": user, "id": receipt.Events[len(receipt.Events)-1], "displayed": true})
 			}
 		}
@@ -112,10 +123,16 @@ func signals_receive(origin spec.ServerName, raw json.RawMessage, out *rooms_out
 		if json.Unmarshal(edu.Content, &presence) != nil {
 			return
 		}
-		for _, p := range presence.Push {
-			if !theirs(p.User) {
+		// Taken only of people sharing a joined room with an account here,
+		// whom someone here is shown: a row kept for anyone a server names
+		// would grow without end. What one event can make the server look
+		// up, and the text kept, are bounded.
+		hosted := map[string]bool{}
+		for _, p := range presence.Push[:min(len(presence.Push), signals_pushes)] {
+			if !theirs(p.User) || !signals_shared(p.User, hosted) {
 				continue
 			}
+			p.Message = conference_cut(p.Message, signals_message_maximum)
 			status := "offline"
 			switch p.State {
 			case "online":
@@ -148,6 +165,72 @@ func signals_rooms(user string) []string {
 		}
 	}
 	return out
+}
+
+// signals_sharing is everyone who shares a joined room with someone, of the
+// rooms this server keeps: whose presence they are shown, and who is shown
+// theirs.
+func signals_sharing(user string) map[string]bool {
+	out := map[string]bool{}
+	for _, room := range signals_rooms(user) {
+		for member, membership := range rooms_members(rooms_current_view(room)) {
+			if membership == spec.Join {
+				out[member] = true
+			}
+		}
+	}
+	return out
+}
+
+// signals_shared says whether someone shares a joined room with an account
+// here, hosted holding what is known of which rooms have one joined, for a
+// caller asking of many people.
+func signals_shared(user string, hosted map[string]bool) bool {
+	for _, room := range signals_rooms(user) {
+		here, asked := hosted[room]
+		if !asked {
+			here = rooms_local(room) != ""
+			hosted[room] = here
+		}
+		if here {
+			return true
+		}
+	}
+	return false
+}
+
+// signals_departed forgets the presence of the people a membership the room
+// took leaves sharing no joined room with an account here: the member, where
+// they are another server's, or, where they were the last account here
+// joined, the room's other members. Nothing here shows it any more, and
+// rows kept for everyone once seen would only grow.
+func signals_departed(event gomatrixserverlib.PDU) {
+	if event.Type() != spec.MRoomMember || event.StateKey() == nil {
+		return
+	}
+	if membership, _ := event.Membership(); membership == spec.Join {
+		return
+	}
+	member := *event.StateKey()
+	room := event.RoomID().String()
+	domains := rooms_domains{}
+	var people []string
+	if !domains.local(member) {
+		people = []string{member}
+	} else if rooms_local(room) == "" {
+		for other, membership := range rooms_members(rooms_current_view(room)) {
+			if membership == spec.Join && !domains.local(other) {
+				people = append(people, other)
+			}
+		}
+	}
+	hosted := map[string]bool{}
+	db := networks_database()
+	for _, person := range people {
+		if !signals_shared(person, hosted) {
+			db.exec("delete from presences where user=?", person)
+		}
+	}
 }
 
 // signals_tell queues an event for every account here joined to a room,
@@ -230,15 +313,21 @@ func signals_typing_send(h *matrix_hosted, room string, typing bool) {
 }
 
 // signals_read tells a room how far a hosted account has read it, where the
-// user shares that: a read receipt for the event named.
-func signals_read(h *matrix_hosted, room string, id string) {
+// user shares that: a read receipt for the event named, of the whole room
+// where the thread is "", of its main timeline where it is "main", or of the
+// thread whose root the thread names, which the specification holds apart.
+func signals_read(h *matrix_hosted, room string, thread string, id string) {
 	if rooms_membership(room, h.address) != spec.Join || rooms_event(id) == nil {
 		return
 	}
-	receipts_set(room, h.address, "m.read", "", id, time.Now().UnixMilli())
+	receipts_set(room, h.address, "m.read", thread, id, time.Now().UnixMilli())
 	user, _ := spec.NewUserID(h.address, true)
 	state, _ := rooms_current(room)
-	content := map[string]any{room: map[string]any{"m.read": map[string]any{h.address: map[string]any{"event_ids": []string{id}, "data": map[string]any{"ts": time.Now().UnixMilli()}}}}}
+	data := map[string]any{"ts": time.Now().UnixMilli()}
+	if thread != "" {
+		data["thread_id"] = thread
+	}
+	content := map[string]any{room: map[string]any{"m.read": map[string]any{h.address: map[string]any{"event_ids": []string{id}, "data": data}}}}
 	federation_signal(rooms_servers(state), string(user.Domain()), "m.receipt", content)
 	var out rooms_outbox
 	signals_tell(room, h.address, &out, map[string]any{"kind": "receipt", "conversation": room, "from": h.address, "id": id, "displayed": true})
@@ -424,8 +513,15 @@ func typing_position() int64 {
 
 // receipts_set records how far someone has read a room, of a kind - m.read,
 // or m.read.private, which only their own clients see - in a thread or the
-// whole room, at a new position.
-func receipts_set(room string, user string, kind string, thread string, event string, ts int64) {
+// whole room, at a new position, and says whether it did. The event read and
+// the thread, where one other than the main timeline is named, must be events
+// of the room: each thread is a row every member is sent on each full sync,
+// which a client or another server naming threads at will could add without
+// end.
+func receipts_set(room string, user string, kind string, thread string, event string, ts int64) bool {
+	if !receipts_names(room, event) || !receipts_threaded(room, thread) {
+		return false
+	}
 	if ts <= 0 {
 		ts = time.Now().UnixMilli()
 	}
@@ -433,4 +529,22 @@ func receipts_set(room string, user string, kind string, thread string, event st
 	db.exec("delete from receipts where room=? and user=? and type=? and thread=?", room, user, kind, thread)
 	db.exec("insert into receipts (room, user, type, thread, event, ts) values (?, ?, ?, ?, ?, ?)", room, user, kind, thread, event, ts)
 	clients_wake_room(room, user)
+	return true
+}
+
+// receipts_threaded says whether a receipt may name a thread of a room: none,
+// for the whole room, the main timeline ("main"), kept apart from it as the
+// specification has them, or a thread's root, an event of the room.
+func receipts_threaded(room string, thread string) bool {
+	return thread == "" || thread == "main" || receipts_names(room, thread)
+}
+
+// receipts_names says whether an id names an event of a room held here: no
+// longer than an identifier may be, as the specification bounds them.
+func receipts_names(room string, id string) bool {
+	if id == "" || len(id) > 255 {
+		return false
+	}
+	found, _ := networks_database().exists("select 1 from events where id=? and room=?", id, room)
+	return found
 }

@@ -289,7 +289,9 @@ func TestXMPPLink(t *testing.T) {
 		t.Errorf("%d dials, want 3: the refused sign-in, the link and the session", dials)
 	}
 
-	linked_stop(alice.UID, id)
+	// The session ends with what it began (its device's opening, the
+	// archive), before the test's databases go.
+	linked_halted(t, alice.UID, id)
 	if connected, _ := linked_connected(alice.UID, id); connected {
 		t.Error("connected after the stop")
 	}

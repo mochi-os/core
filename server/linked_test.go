@@ -61,6 +61,16 @@ func create_linked_test_env(t *testing.T) *User {
 	return alice
 }
 
+// linked_halted ends an account's session and waits for it to end, with all
+// it started, so nothing it writes is left running as the test's databases
+// go: a session stopped is no longer one the test's end waits for.
+func linked_halted(t *testing.T, uid string, id string) {
+	t.Helper()
+	if !linked_halt(uid, id) {
+		t.Fatalf("the session of account %s did not end", id)
+	}
+}
+
 // encryption_reset waits for the devices' work under way and forgets the
 // devices held, whose databases go with the test.
 func encryption_reset() {
@@ -79,6 +89,8 @@ func encryption_reset() {
 	}
 	encryption_matrices = map[string]*encryption_matrix{}
 	encryption_stores = map[string]*dbutil.Database{}
+	encryption_failures = map[string]encryption_failure{}
+	encryption_retrying = map[string]bool{}
 	encryption_lock.Unlock()
 	omemo_lock.Lock()
 	omemo_devices = map[string]*omemo_device{}
@@ -785,6 +797,7 @@ type matrix_fake struct {
 	expired  bool
 	refreshs int
 	logouts  int
+	answered string
 }
 
 func create_matrix_fake(t *testing.T) *matrix_fake {
@@ -818,7 +831,13 @@ func create_matrix_fake(t *testing.T) *matrix_fake {
 			answer(w, 403, map[string]any{"errcode": "M_FORBIDDEN", "error": "Invalid password"})
 			return
 		}
-		answer(w, 200, map[string]any{"user_id": identifier["user"], "access_token": "mt1", "device_id": "DEV1", "refresh_token": "mr1", "expires_in_ms": 3600000})
+		user := identifier["user"]
+		f.lock.Lock()
+		if f.answered != "" {
+			user = f.answered
+		}
+		f.lock.Unlock()
+		answer(w, 200, map[string]any{"user_id": user, "access_token": "mt1", "device_id": "DEV1", "refresh_token": "mr1", "expires_in_ms": 3600000})
 	})
 	mux.HandleFunc("GET /_matrix/client/v3/profile/", func(w http.ResponseWriter, r *http.Request) {
 		answer(w, 200, map[string]any{"displayname": "Alice", "avatar_url": "mxc://" + fake_host(f.server) + "/abc"})
@@ -962,6 +981,112 @@ func TestLinkedMatrix(t *testing.T) {
 	}
 }
 
+// TestLinkedMatrixAnswered: a Matrix account links only where the server
+// signs in the account asked for, by a user id that is one: the address typed,
+// case aside, or the user name typed on the server's own name; any other is
+// refused, never a panic, and the device it made signed out again.
+func TestLinkedMatrixAnswered(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_matrix_fake(t)
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	host := fake_host(fake.server)
+	for _, c := range []struct {
+		username string
+		server   string
+		answered string
+		linked   bool
+	}{
+		{"@alice:" + host, "", "alice", false},
+		{"@alice:" + host, "", ":" + host, false},
+		{"@alice:" + host, "", "@mallory:" + host, false},
+		{"@alice:" + host, "", "@alice:elsewhere.example", false},
+		{"alice", host, "@bob:elsewhere.example", false},
+		{"alice", host, "alice", false},
+		{"@alice:" + host, "", "@ALICE:" + host, true},
+		{"alice", host, "@Alice:elsewhere.example", true},
+	} {
+		fake.lock.Lock()
+		fake.answered = c.answered
+		before := fake.logouts
+		fake.lock.Unlock()
+		var value sl.Value
+		var err error
+		func() {
+			defer func() {
+				if failure := recover(); failure != nil {
+					err = fmt.Errorf("panic: %v", failure)
+				}
+			}()
+			fields := []string{"username", c.username, "password", "secret"}
+			if c.server != "" {
+				fields = append(fields, "server", c.server)
+			}
+			value, err = api_account_link(thread, fn, sl.Tuple{sl.String("matrix")}, linked_kwargs(fields...))
+		}()
+		fake.lock.Lock()
+		logouts := fake.logouts - before
+		fake.lock.Unlock()
+		if !c.linked {
+			if err == nil || strings.Contains(err.Error(), "panic") || logouts != 1 {
+				t.Errorf("THE POINT: %s signed in as %q = %v %v, %d logouts", c.username, c.answered, value, err, logouts)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("THE POINT: %s signed in as %q was refused: %v", c.username, c.answered, err)
+			continue
+		}
+		account := decoded(t)(value, nil)
+		if account["identifier"] != c.answered {
+			t.Errorf("the account linked = %v", account)
+		}
+		api_account_remove(thread, fn, sl.Tuple{sl.String(account["id"].(string))}, nil)
+	}
+}
+
+// TestContentAddressesChecked: an mxc address names a file by a server name
+// and an id of the shapes the specification gives them, each escaped in the
+// path built from it, and anything else names none: a member's message
+// cannot name another path the account's credential would be sent to.
+func TestContentAddressesChecked(t *testing.T) {
+	for mxc, want := range map[string]string{
+		"mxc://example.org/abc":          "/_matrix/client/v1/media/download/example.org/abc",
+		"mxc://example.org:8448/a_b-1":   "/_matrix/client/v1/media/download/example.org:8448/a_b-1",
+		"mxc://[::1]:8448/abc":           "/_matrix/client/v1/media/download/%5B::1%5D:8448/abc",
+		"mxc://../x":                     "",
+		"mxc://./x":                      "",
+		"mxc://example.org/..":           "",
+		"mxc://example.org/a%2Fb":        "",
+		"mxc://example.org/a/b":          "",
+		"mxc://example.org/abc?x=1":      "",
+		"mxc://example.org/abc#x":        "",
+		"mxc://example.org%2F..%2F/abc":  "",
+		"mxc://user@example.org/abc":     "",
+		"mxc://ex ample.org/abc":         "",
+		"mxc:///abc":                     "",
+		"mxc://example.org/":             "",
+		"https://example.org/abc":        "",
+		`mxc://example.org\..\x/abc`:     "",
+		"mxc://[::1/abc":                 "",
+		"mxc://example.org:8448:1/abcde": "",
+	} {
+		if got := content_download(mxc); got != want {
+			t.Errorf("THE POINT: the path of %q = %q, want %q", mxc, got, want)
+		}
+		if want == "" && content_address(mxc) != "" {
+			t.Errorf("THE POINT: %q is fetched over federation from %q", mxc, content_address(mxc))
+		}
+	}
+	l := &linked{kind: "matrix", data: map[string]any{"base": "https://home.example"}}
+	if got := matrix_download(l, "mxc://example.org/abc"); got != "https://home.example/_matrix/client/v1/media/download/example.org/abc" {
+		t.Errorf("a file's address = %q", got)
+	}
+	if got := matrix_download(l, "mxc://../_matrix/client/v3/account/whoami"); got != "" {
+		t.Errorf("THE POINT: a member's address names %q", got)
+	}
+}
+
 // TestLinkedManagerStartsAtBoot: the manager starts a session for every
 // enabled linked chat account of every active user, and disabling an account
 // stops its session.
@@ -1002,6 +1127,57 @@ func TestLinkedManagerStartsAtBoot(t *testing.T) {
 
 // TestLinkedStopUserWaits: stopping a user's sessions waits for them to end,
 // since what they write goes in the databases a purge then removes.
+// TestLinkedSaveRefused: a linked account's data the database refuses to
+// keep is answered, not raised, since a session saves on its own goroutine,
+// and the keys stay changed for the next save to write.
+func TestLinkedSaveRefused(t *testing.T) {
+	alice := create_linked_test_env(t)
+	db := db_user(alice, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'lemmy', 'Alice', 'alice@lemmy.example', '{}', 1, 1, 1)")
+	row, _ := db.row("select id, type, label, identifier, data, created, verified, enabled from accounts where id='l1'")
+	l := linked_from(alice, row)
+	if l == nil {
+		t.Fatal("CONTROL: the account is linked")
+	}
+	allow := encryption_refusing(t, db, "accounts")
+	unpanicked(t, "saving a linked account's data", func() {
+		if err := l.store("position", "p1"); err == nil {
+			t.Error("THE POINT: a refused save was answered as written")
+		}
+	})
+	allow()
+	if err := l.save(); err != nil {
+		t.Fatalf("CONTROL: the next save: %v", err)
+	}
+	saved, _ := db.row("select data from accounts where id='l1'")
+	if account_data(saved)["position"] != "p1" {
+		t.Errorf("THE POINT: the next save did not write the key the refused one held: %v", saved["data"])
+	}
+}
+
+// TestLinkedForgetWaits: forgetting a linked account ends its session and
+// waits for it to end, so nothing the session was still writing lands after
+// the account's rows are removed.
+func TestLinkedForgetWaits(t *testing.T) {
+	alice := create_linked_test_env(t)
+	ended := make(chan struct{})
+	s := &linked_session{ended: ended, cancel: func() {
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			close(ended)
+		}()
+	}}
+	linked_lock.Lock()
+	linked_sessions[linked_session_key(alice.UID, "l1")] = s
+	linked_lock.Unlock()
+	linked_forget(context.Background(), &linked{user: alice, id: "l1", kind: "lemmy", data: map[string]any{}})
+	select {
+	case <-ended:
+	default:
+		t.Error("THE POINT: forgetting the account returned before its session ended")
+	}
+}
+
 func TestLinkedStopUserWaits(t *testing.T) {
 	create_linked_test_env(t)
 	ended := make(chan struct{})

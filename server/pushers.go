@@ -27,6 +27,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/matrix-org/gomatrixserverlib"
@@ -175,19 +177,124 @@ func rules_flatten(prefix string, value any, out map[string]any) {
 	}
 }
 
+// Bounds on a user's push rules: a pattern's bytes, a rule's conditions, and
+// the rules of their own. Each event in each room the user is in is weighed
+// against every one, and a pattern is matched in time its length times the
+// value's.
+const (
+	rules_pattern_maximum    = 256
+	rules_conditions_maximum = 16
+	rules_maximum            = 500
+)
+
+// rules_expressions are the expressions patterns with wildcards are matched
+// by, each compiled once, by its text.
+var rules_expressions = bounded_create[string, *regexp.Regexp](4096, time.Hour, nil)
+
+// rules_expression is an expression compiled, from those kept where it is,
+// or nil where it does not compile.
+func rules_expression(text string) *regexp.Regexp {
+	if expression, found := rules_expressions.get(text); found {
+		return expression
+	}
+	expression, err := regexp.Compile(text)
+	if err != nil {
+		return nil
+	}
+	rules_expressions.put(text, expression, time.Hour)
+	return expression
+}
+
+// rules_plain says whether a pattern has no wildcards, and so is matched as
+// text, not by an expression.
+func rules_plain(pattern string) bool {
+	return pattern != "" && !strings.ContainsAny(pattern, "*?")
+}
+
 // rules_glob matches a glob pattern to a value, case-insensitively and
-// whole.
+// whole. A pattern longer than a rule may hold, kept before rules were
+// bounded, matches nothing.
 func rules_glob(pattern string, value string) bool {
-	expression := "(?is)^" + strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(pattern)) + "$"
-	matched, _ := regexp.MatchString(expression, value)
-	return matched
+	if len(pattern) > rules_pattern_maximum {
+		return false
+	}
+	if rules_plain(pattern) {
+		return strings.EqualFold(pattern, value)
+	}
+	expression := rules_expression("(?is)^" + strings.NewReplacer(`\*`, ".*", `\?`, ".").Replace(regexp.QuoteMeta(pattern)) + "$")
+	return expression != nil && expression.MatchString(value)
 }
 
 // rules_word says whether a value holds a pattern as a word.
 func rules_word(pattern string, value string) bool {
-	expression := `(?is)(^|\W)` + strings.NewReplacer(`\*`, `\S*`, `\?`, `\S`).Replace(regexp.QuoteMeta(pattern)) + `(\W|$)`
-	matched, _ := regexp.MatchString(expression, value)
-	return matched
+	if len(pattern) > rules_pattern_maximum {
+		return false
+	}
+	if rules_plain(pattern) {
+		return rules_literal(pattern, value)
+	}
+	expression := rules_expression(`(?is)(^|\W)` + strings.NewReplacer(`\*`, `\S*`, `\?`, `\S`).Replace(regexp.QuoteMeta(pattern)) + `(\W|$)`)
+	return expression != nil && expression.MatchString(value)
+}
+
+// rules_literal says whether a value holds a text as a word,
+// case-insensitively: as rules_word's expression reads it, between the ends
+// of the value and characters that are not of a word.
+func rules_literal(text string, value string) bool {
+	for start := 0; start <= len(value); {
+		previous, _ := utf8.DecodeLastRuneInString(value[:start])
+		if start == 0 || !rules_wordy(previous) {
+			if length, found := rules_fold_prefix(value[start:], text); found {
+				next, _ := utf8.DecodeRuneInString(value[start+length:])
+				if start+length == len(value) || !rules_wordy(next) {
+					return true
+				}
+			}
+		}
+		if start == len(value) {
+			break
+		}
+		_, size := utf8.DecodeRuneInString(value[start:])
+		start += size
+	}
+	return false
+}
+
+// rules_wordy says whether a character is of a word, as an expression's \w
+// reads it with case folded: ASCII letters, digits and the underscore, and
+// the two characters that fold to one of them (the Kelvin sign and long s).
+func rules_wordy(r rune) bool {
+	return r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '\u212a' || r == '\u017f'
+}
+
+// rules_fold_prefix says whether a value begins with a text, each character
+// the same with case folded, and how many of the value's bytes it takes.
+func rules_fold_prefix(value string, text string) (int, bool) {
+	taken := 0
+	for _, want := range text {
+		if taken >= len(value) {
+			return 0, false
+		}
+		have, size := utf8.DecodeRuneInString(value[taken:])
+		if !rules_fold(have, want) {
+			return 0, false
+		}
+		taken += size
+	}
+	return taken, true
+}
+
+// rules_fold says whether two characters are the same with case folded.
+func rules_fold(a rune, b rune) bool {
+	if a == b {
+		return true
+	}
+	for r := unicode.SimpleFold(a); r != a; r = unicode.SimpleFold(r) {
+		if r == b {
+			return true
+		}
+	}
+	return false
 }
 
 // A rules_context is what an event is weighed in: its fields, the user's
@@ -248,8 +355,9 @@ func (rc *rules_context) condition(condition map[string]any) bool {
 		}
 		return false
 	case "contains_display_name":
+		// The name is text, not a pattern, as the specification has it.
 		body, ok := rc.fields["content.body"].(string)
-		return ok && rc.name != "" && rules_word(rc.name, body)
+		return ok && rc.name != "" && len(rc.name) <= rules_pattern_maximum && rules_literal(rc.name, body)
 	case "room_member_count":
 		is, _ := condition["is"].(string)
 		return rules_count(is, rc.members)
@@ -355,8 +463,10 @@ func rules_notifies(actions []any) (bool, bool) {
 // notifications_tell weighs an event a room took for each account here in it
 // but its sender, keeping a notification where it notifies and sending it to
 // the account's pushers. members is the state's, and domains what is known of
-// which are this server's, both from rooms_tell. Called with the room held,
-// so the pushing waits for nothing.
+// which are this server's, both from rooms_tell. Called once the room is no
+// longer held (rooms_outbox.flush), so no event of the room waits on the
+// weighing, and before the syncs the event concerns are woken, so they count
+// it.
 func notifications_tell(event gomatrixserverlib.PDU, state rooms_state, members map[string]string, domains rooms_domains) {
 	room := event.RoomID().String()
 	position := clients_position(event.EventID())
@@ -436,6 +546,18 @@ func notifications_read(user string, room string, position int64) {
 	clients_wake(user)
 }
 
+// notifications_forget deletes a user's notifications of a room this server
+// has forgotten, whose events they name are gone: none would be shown, and
+// those unread would count in the user's badge for good.
+func notifications_forget(user string, room string) {
+	db := clients_database(user)
+	if db == nil {
+		return
+	}
+	defer db.close()
+	db.exec("delete from notifications where user=? and room=?", user, room)
+}
+
 // === Routing ===
 
 // pushers_dispatch answers push rules, pushers and the notifications list,
@@ -467,7 +589,12 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 	}
 	rules := rules_rules(s.h.address)
 	method := c.Request.Method
-	if len(parts) == 0 && method == "GET" {
+	// All the rules, and a scope's, are only read.
+	if len(parts) == 0 {
+		if method != "GET" {
+			clients_error(c, http.StatusMethodNotAllowed, "M_UNRECOGNIZED", "Unrecognised request")
+			return
+		}
 		c.JSON(http.StatusOK, rules_ruleset(s.h.address))
 		return
 	}
@@ -475,7 +602,11 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 		clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "Push rules are global")
 		return
 	}
-	if len(parts) == 1 && method == "GET" {
+	if len(parts) == 1 {
+		if method != "GET" {
+			clients_error(c, http.StatusMethodNotAllowed, "M_UNRECOGNIZED", "Unrecognised request")
+			return
+		}
 		c.JSON(http.StatusOK, rules_ruleset(s.h.address)["global"])
 		return
 	}
@@ -575,6 +706,10 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "The rule is not complete")
 			return
 		}
+		if refusal := rules_bounded(s.h.address, kind, id, body.Pattern, body.Conditions, rules[kind]); refusal != "" {
+			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", refusal)
+			return
+		}
 		priority := rules_priority(s.h.address, kind, rules[kind], c.Query("before"), c.Query("after"))
 		rules_keep(s.h.address, kind, id, priority, map[string]any{"actions": body.Actions, "conditions": body.Conditions, "pattern": body.Pattern}, true)
 		c.JSON(http.StatusOK, map[string]any{})
@@ -591,6 +726,39 @@ func rules_route(c *gin.Context, s *clients_session, parts []string) {
 	default:
 		clients_error(c, http.StatusNotFound, "M_UNRECOGNIZED", "Unrecognised request")
 	}
+}
+
+// rules_bounded is why a rule of the user's may not be kept as asked, or ""
+// where it may: a pattern, its own or a condition's, longer than
+// rules_pattern_maximum, more conditions than rules_conditions_maximum, or a
+// rule past the rules_maximum of the user's own.
+func rules_bounded(user string, kind string, id string, pattern string, conditions []map[string]any, held []rules_rule) string {
+	if len(pattern) > rules_pattern_maximum {
+		return "The pattern is too long"
+	}
+	if len(conditions) > rules_conditions_maximum {
+		return "The rule has too many conditions"
+	}
+	for _, condition := range conditions {
+		if text, _ := condition["pattern"].(string); len(text) > rules_pattern_maximum {
+			return "A condition's pattern is too long"
+		}
+	}
+	// One that replaces a rule of the user's adds none.
+	for _, rule := range held {
+		if rule.ID == id && !rule.Default {
+			return ""
+		}
+	}
+	db := clients_database(user)
+	if db == nil {
+		return ""
+	}
+	defer db.close()
+	if db.integer("select count(*) from rules where user=? and id not like '.%'", user) >= rules_maximum {
+		return "Too many push rules"
+	}
+	return ""
 }
 
 // rules_priority is where a new rule goes among the user's own of its kind:
@@ -845,6 +1013,10 @@ func notifications_list(c *gin.Context, s *clients_session) {
 	notifications := []any{}
 	last := int64(0)
 	for _, row := range rows {
+		// The next page goes on from the last row read, shown or not: one
+		// whose event is gone, all of a page's skipped, would otherwise leave
+		// the token at the start, and the client paging the first page again.
+		last = row_int(row, "id")
 		event := rooms_event(row_string(row, "event"))
 		if event == nil {
 			continue
@@ -858,7 +1030,6 @@ func notifications_list(c *gin.Context, s *clients_session) {
 			"room_id": row_string(row, "room"),
 			"ts":      row_int(row, "created") * 1000,
 		})
-		last = row_int(row, "id")
 	}
 	answer := map[string]any{"notifications": notifications}
 	if len(rows) == limit {

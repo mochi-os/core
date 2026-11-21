@@ -12,6 +12,8 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/xml"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"regexp"
 	"strconv"
@@ -294,14 +296,14 @@ func TestOmemoFiles(t *testing.T) {
 			t.Errorf("%q read as a shared file", bad)
 		}
 	}
-	encryption_database(user).exec("insert into files (account, url, file, created) values ('x1', ?, ?, 1)", address, json_encode(map[string]string{"aesgcm": key}))
-	if plain, err := encryption_opened(user, "x1", address, sealed); err != nil || string(plain) != "picture" {
+	encryption_remember(user, "x1", "m1", address, map[string]string{"aesgcm": key})
+	if plain, err := encryption_opened(user, "x1", address, "m1", sealed); err != nil || string(plain) != "picture" {
 		t.Errorf("THE POINT: the file decrypted: %q %v", plain, err)
 	}
-	if plain, _ := encryption_opened(user, "x1", "https://files.example.com/other", []byte("as is")); string(plain) != "as is" {
+	if plain, _ := encryption_opened(user, "x1", "https://files.example.com/other", "m1", []byte("as is")); string(plain) != "as is" {
 		t.Errorf("a file with no key changed: %q", plain)
 	}
-	if _, err := encryption_opened(user, "x1", address, []byte("not sealed")); err == nil {
+	if _, err := encryption_opened(user, "x1", address, "m1", []byte("not sealed")); err == nil {
 		t.Error("THE POINT: a file that does not decrypt given")
 	}
 }
@@ -382,7 +384,7 @@ func TestOmemoFilesHosted(t *testing.T) {
 	address := uploaded["url"].(string)
 	row, _ := networks_database().row("select id from uploads where user='u-bob' order by created desc limit 1")
 	stored, _ := os.ReadFile(media_path(env.bob, row_string(row, "id")))
-	if bytes.Contains(stored, []byte("a picture")) || uploaded["type"] != "image/png" || encryption_shared(env.bob, "x2", address) == "" {
+	if bytes.Contains(stored, []byte("a picture")) || uploaded["type"] != "image/png" || encryption_aesgcm(encryption_kept(env.bob, "x2", address, encryption_unsent)) == "" {
 		t.Fatalf("THE POINT: the file uploaded encrypted, its key kept: %v %q", uploaded, stored)
 	}
 	sent := sl_decode(xmpp_call(t, env.bob, api_account_object_create, sl.Tuple{sl.String("x2"), sl.Value(sl_encode(map[string]any{"conversation": "xmpp:alice@example.com", "file": uploaded}))}, sl.Tuple{sl.String("key"), sl.String("chat|f1")})).(map[string]any)
@@ -394,8 +396,92 @@ func TestOmemoFilesHosted(t *testing.T) {
 	if len(files) != 1 || files[0].(map[string]any)["url"] != address || got["body"] != "" {
 		t.Fatalf("THE POINT: alice's apps given the file's address: %v", got)
 	}
-	if plain, err := encryption_opened(env.alice, "x1", address, stored); err != nil || string(plain) != "a picture" {
+	if plain, err := encryption_opened(env.alice, "x1", address, "chat|f1", stored); err != nil || string(plain) != "a picture" {
 		t.Errorf("THE POINT: the file decrypted with the key alice's device kept: %q %v", plain, err)
+	}
+}
+
+// TestOmemoFilesBound: a file's key is kept for the message that shared it,
+// by the id the apps know the message by: a second message naming the same
+// address with a key of its own, as anyone who can send the account a
+// message could, binds that key to itself and leaves the first message's
+// file opening with the first's key, and so does one sent again under the
+// first's id, which the apps keep only once. The apps' fetch opens a file
+// with the key of the message it names, and naming none, the latest's.
+func TestOmemoFilesBound(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	address := "https://files.example.com/photo.jpg"
+	first, key := omemo_file_seal([]byte("a picture"))
+	second, other := omemo_file_seal([]byte("another"))
+	// Bob shares the address in three messages, each time with a key of his
+	// choosing, the third under the first's id.
+	share := func(key string, message string, count int) {
+		t.Helper()
+		encryption_database(env.bob).exec("insert or replace into files (account, url, event, file, created) values ('x2', ?, ?, ?, ?)", address, encryption_unsent, json_encode(map[string]string{"aesgcm": key}), now())
+		sent := sl_decode(xmpp_call(t, env.bob, api_account_object_create, sl.Tuple{sl.String("x2"), sl.Value(sl_encode(map[string]any{"conversation": "xmpp:alice@example.com", "file": map[string]any{"url": address}}))}, sl.Tuple{sl.String("key"), sl.String(message)})).(map[string]any)
+		if sent["encrypted"] != true {
+			t.Fatalf("the file's message encrypted: %v", sent)
+		}
+		var got []map[string]any
+		wait(t, "alice's device read the message "+message, func() bool {
+			got = env.log.matching(func(e map[string]any) bool {
+				return e["kind"] == "message" && e["account"] == "x1" && e["id"] == message
+			})
+			return len(got) == count
+		})
+		if files, _ := got[count-1]["files"].([]any); len(files) != 1 || files[0].(map[string]any)["url"] != address {
+			t.Fatalf("alice's apps given the file's address: %v", got)
+		}
+	}
+	share(key, "chat|b1", 1)
+	share(other, "chat|b2", 1)
+	_, again := omemo_file_seal([]byte("again"))
+	share(again, "chat|b1", 2)
+	if found := encryption_shared(env.alice, "x1", address, "chat|b1"); found != key {
+		t.Errorf("THE POINT: the first message's key kept for it after a second named the address and a third its id: %q", found)
+	}
+	if found := encryption_shared(env.alice, "x1", address, "chat|b2"); found != other {
+		t.Errorf("THE POINT: the second message's key kept for it: %q", found)
+	}
+	if plain, err := encryption_opened(env.alice, "x1", address, "chat|b1", first); err != nil || string(plain) != "a picture" {
+		t.Errorf("THE POINT: the first message's file opened with its own key: %q %v", plain, err)
+	}
+	if plain, err := encryption_opened(env.alice, "x1", address, "chat|b2", second); err != nil || string(plain) != "another" {
+		t.Errorf("THE POINT: the second message's file opened with its own key: %q %v", plain, err)
+	}
+	if found := encryption_shared(env.alice, "x1", address, "chat|b3"); found != "" {
+		t.Errorf("a message that shared nothing given a key: %q", found)
+	}
+
+	// The apps' fetch, of a file served here: opened with the key of the
+	// message named, as fetched where that message shared none, and with the
+	// latest's where none is named.
+	files := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(first)
+	}))
+	defer files.Close()
+	served := files.URL + "/photo.jpg"
+	encryption_remember(env.alice, "x1", "chat|s1", served, map[string]string{"aesgcm": key})
+	fetch := func(message string) string {
+		t.Helper()
+		var kwargs []sl.Tuple
+		if message != "" {
+			kwargs = []sl.Tuple{{sl.String("event"), sl.String(message)}}
+		}
+		fetched, _ := sl_decode(xmpp_call(t, env.alice, api_account_media, sl.Tuple{sl.String("x1"), sl.String(served)}, kwargs...)).(map[string]any)
+		return string(repository_bytes(fetched["data"]))
+	}
+	if data := fetch("chat|s1"); data != "a picture" {
+		t.Errorf("THE POINT: the file fetched for its message decrypted: %q", data)
+	}
+	if data := fetch("chat|s2"); data != string(first) {
+		t.Errorf("THE POINT: the file fetched for a message that shared no key given as fetched: %q", data)
+	}
+	if data := fetch(""); data != "a picture" {
+		t.Errorf("the file fetched naming no message, with the latest message's key: %q", data)
 	}
 }
 
@@ -801,7 +887,7 @@ func TestOmemoUnreadableHistory(t *testing.T) {
 		if err := xml.Unmarshal([]byte(raw), &m); err != nil {
 			t.Fatal(err)
 		}
-		omemo_read(env.bob, "x2", &m, jid.MustParse("alice@example.com"), "")
+		omemo_read(env.bob, "x2", &m, jid.MustParse("alice@example.com"), "", "")
 		delay := &xmpp_delay{Stamp: time.Unix(sent, 0).UTC().Format(time.RFC3339)}
 		events := xmpp_events(&m, delay, jid.MustParse("alice@example.com/phone"), "xmpp:alice@example.com", "xmpp:alice@example.com", "", "", false)
 		if len(events) != 1 || events[0]["encrypted"] != true || events[0]["body"] != "" {
@@ -818,4 +904,120 @@ func TestOmemoUnreadableHistory(t *testing.T) {
 	if e := heard(mine, made-100); e["unreadable"] != nil {
 		t.Errorf("THE POINT: one sent for the device that it failed to open: %v", e)
 	}
+}
+
+// TestOmemoDeviceWhole: a device is made whole or not at all. A write that
+// fails as it is made - a full disk, a closed database - is answered as a
+// failure, on the session's own goroutine as anywhere, with no panic and no
+// row of the device left; made once the database takes writes again, it
+// holds every row.
+func TestOmemoDeviceWhole(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	db := omemo_database(env.alice)
+	count := func(table string) int {
+		return db.integer("select count(*) from " + table + " where account='x1'")
+	}
+	if count("omemo") != 0 {
+		t.Fatal("CONTROL: the device made before the test")
+	}
+	db.exec(`create trigger "refuse prekey" before insert on prekeys when new.id=50 begin select raise(abort, 'refused'); end`)
+	unpanicked(t, "making a device that cannot be kept", func() {
+		if d, err := omemo_device_of(env.alice, "x1"); err == nil || d != nil {
+			t.Errorf("THE POINT: a device made that could not be kept: %v", err)
+		}
+		omemo_start(env.alice, "x1")
+	})
+	for _, table := range []string{"omemo", "signed", "prekeys"} {
+		if n := count(table); n != 0 {
+			t.Errorf("THE POINT: %d rows of %s left of a device not made", n, table)
+		}
+	}
+	db.exec(`drop trigger "refuse prekey"`)
+	if _, err := omemo_device_of(env.alice, "x1"); err != nil {
+		t.Fatal(err)
+	}
+	if count("omemo") != 1 || count("signed") != 1 || count("prekeys") != omemo_prekeys {
+		t.Errorf("CONTROL: the device made whole: %d, %d, %d", count("omemo"), count("signed"), count("prekeys"))
+	}
+}
+
+// TestOmemoWritesRefused: a device's writes made away from any request fail
+// without ending the server where the database refuses them. A signed
+// pre-key not renewed fails the device's publication and keeps the key it
+// had; device lists read, told and published are answered, unkept; a key
+// exchange whose session cannot be kept is not read and leaves its one-time
+// pre-key, so it is read once writes are taken again, a first-seen identity
+// and the message read kept or not; one-time pre-keys are replaced together
+// with the count of those made, or not at all; and a message whose sessions
+// cannot be kept is not sent.
+func TestOmemoWritesRefused(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	alice := omemo_published(t, env.alice, "x1")
+	bob := omemo_published(t, env.bob, "x2")
+	ctx := context.Background()
+	mine, theirs := omemo_database(env.alice), omemo_database(env.bob)
+	person := jid.MustParse("bob@example.com")
+
+	// The signed pre-key due to be renewed.
+	mine.exec("update signed set created=0 where account='x1'")
+	signed := mine.integer("select max(id) from signed where account='x1'")
+	allow := encryption_refusing(t, mine, "signed")
+	unpanicked(t, "renewing a signed pre-key", func() {
+		if err := alice.announce(ctx, true); err == nil {
+			t.Error("THE POINT: the device published with its signed pre-key not renewed")
+		}
+	})
+	allow()
+	if kept := mine.integer("select max(id) from signed where account='x1'"); kept != signed {
+		t.Errorf("THE POINT: the signed pre-key had = %d, want %d", kept, signed)
+	}
+	mine.exec("update signed set created=? where account='x1'", now())
+
+	allow = encryption_refusing(t, mine, "lists")
+	unpanicked(t, "keeping a device list read", func() {
+		if listed, err := alice.listed(ctx, person, omemo_current, true); err != nil || len(listed) != 1 || listed[0] != bob.id {
+			t.Errorf("THE POINT: the list read answered = %v %v", listed, err)
+		}
+	})
+	unpanicked(t, "keeping a device list told", func() {
+		alice.heard(ctx, person, omemo_current_list, `<devices xmlns="`+omemo_current+`"><device id="5"/></devices>`)
+	})
+	unpanicked(t, "keeping the account's own list published", func() { alice.list_publish(ctx, omemo_current, []uint32{alice.id}) })
+	allow()
+
+	// Bob's device reads a key exchange whose session it cannot keep.
+	allow = encryption_refusing(t, theirs, "sessions")
+	omemo_send(t, env.alice, "x1", "bob@example.com", "Secret", "chat|w1")
+	if got := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["id"] == "chat|w1" }); got["body"] == "Secret" {
+		t.Errorf("THE POINT: a message read on a session not kept: %v", got)
+	}
+	if n := theirs.integer("select count(*) from prekeys where account='x2'"); n != omemo_prekeys {
+		t.Errorf("THE POINT: %d one-time pre-keys left once a session was not kept, want %d", n, omemo_prekeys)
+	}
+	allow()
+	allow = encryption_refusing(t, theirs, "identities", "opened")
+	omemo_send(t, env.alice, "x1", "bob@example.com", "Again", "chat|w2")
+	if got := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["id"] == "chat|w2" }); got["body"] != "Again" {
+		t.Errorf("THE POINT: the key exchange read once its session could be kept: %v", got)
+	}
+	encryption_running.Wait()
+	allow()
+
+	// The pre-keys made, but not the count of them.
+	theirs.exec("delete from prekeys where account='x2' and id=(select min(id) from prekeys where account='x2')")
+	before := theirs.integer("select count(*) from prekeys where account='x2'")
+	allow = encryption_refusing(t, theirs, "omemo")
+	unpanicked(t, "replacing one-time pre-keys", func() { bob.replenish(ctx) })
+	if n := theirs.integer("select count(*) from prekeys where account='x2'"); n != before {
+		t.Errorf("THE POINT: %d one-time pre-keys once their count could not be kept, want %d", n, before)
+	}
+	allow()
+
+	// Alice's sessions cannot be kept: nothing goes.
+	allow = encryption_refusing(t, mine, "sessions")
+	if value, _ := api_account_object_create(linked_thread(env.alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x1"), xmpp_object("conversation", "xmpp:bob@example.com", "content", "Unkept")}, nil); value != sl.None {
+		t.Errorf("THE POINT: a message sent whose sessions could not be kept: %v", value)
+	}
+	allow()
 }

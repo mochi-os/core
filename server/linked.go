@@ -227,12 +227,15 @@ func (l *linked) set(key string, value any) {
 }
 
 // save writes the keys changed since the last save to the account's row,
-// leaving every other key as the row has it.
-func (l *linked) save() {
+// leaving every other key as the row has it. A session saves on its own
+// goroutine, where a panicking write would end the server, so a failed write
+// is answered: the keys stay changed, for the next save to write.
+func (l *linked) save() error {
 	l.lock.Lock()
+	changed := l.changed
 	var removed []any
 	var set []any
-	for key := range l.changed {
+	for key := range changed {
 		if value, found := l.data[key]; found {
 			set = append(set, "$."+key, json_encode(value))
 		} else {
@@ -242,7 +245,7 @@ func (l *linked) save() {
 	l.changed = nil
 	l.lock.Unlock()
 	if len(removed) == 0 && len(set) == 0 {
-		return
+		return nil
 	}
 	expression := "coalesce(nullif(data, ''), '{}')"
 	if len(removed) > 0 {
@@ -251,13 +254,25 @@ func (l *linked) save() {
 	if len(set) > 0 {
 		expression = "json_set(" + expression + strings.Repeat(", ?, json(?)", len(set)/2) + ")"
 	}
-	db_user_brief(l.user, "user").exec("update accounts set data="+expression+" where id=?", append(append(removed, set...), l.id)...)
+	err := db_user_brief(l.user, "user").exec_e("update accounts set data="+expression+" where id=?", append(append(removed, set...), l.id)...)
+	if err != nil {
+		warn("Linked %s account %s: saving its data failed: %v", l.kind, l.id, err)
+		l.lock.Lock()
+		if l.changed == nil {
+			l.changed = map[string]bool{}
+		}
+		for key := range changed {
+			l.changed[key] = true
+		}
+		l.lock.Unlock()
+	}
+	return err
 }
 
 // store changes one key and writes it.
-func (l *linked) store(key string, value any) {
+func (l *linked) store(key string, value any) error {
 	l.set(key, value)
-	l.save()
+	return l.save()
 }
 
 // linked_store keeps a newly linked account: the row of the same kind and
@@ -332,7 +347,9 @@ func linked_forget(ctx context.Context, l *linked) {
 	if l.kind == "xmpp" {
 		omemo_withdraw(ctx, l.user, l.id)
 	}
-	linked_stop(l.user.UID, l.id)
+	// The session ends before the caller removes the account's rows: one
+	// still starting would write its devices and keys again after them.
+	linked_halt(l.user.UID, l.id)
 	switch l.kind {
 	case "matrix":
 		matrix_logout(ctx, l)
@@ -1602,7 +1619,20 @@ func api_account_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	if conversation != "" {
 		switch row["type"] {
 		case "matrix":
-			if encryption_room_encrypted(thread_context(t), user, account, conversation) {
+			// Where whether the room is encrypted cannot be read, nothing
+			// goes up: a file sent in the clear to an encrypted room is
+			// readable by its servers.
+			encrypted, err := encryption_room_encrypted(thread_context(t), user, account, conversation)
+			if err != nil {
+				if h := matrix_hosted_of(user, row); h != nil {
+					return hosted_failed(h, fn, err)
+				}
+				if l := linked_from(user, row); l != nil {
+					return linked_upload_failed(t, l, fn, err)
+				}
+				return sl_error(fn, "%v", err)
+			}
+			if encrypted {
 				data, sealed = encryption_sealed(data)
 			}
 		case "xmpp":
@@ -1618,8 +1648,10 @@ func api_account_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 	kept := func(result map[string]any) map[string]any {
 		if sealed != nil {
+			// Bound to no event until the message naming it is sent
+			// (encryption_bound).
 			if address, _ := result["url"].(string); address != "" {
-				encryption_database(user).exec("insert or replace into files (account, url, file, created) values (?, ?, ?, ?)", account, address, json_encode(sealed), now())
+				encryption_database(user).exec("insert or replace into files (account, url, event, file, created) values (?, ?, ?, ?, ?)", account, address, encryption_unsent, json_encode(sealed), now())
 			}
 			result["type"], result["size"] = given, len(plain)
 		}
@@ -1945,8 +1977,25 @@ func linked_stop_user(uid string) {
 	linked_end(running, 10*time.Second)
 }
 
+// linked_halt ends an account's session and waits a while for it to end,
+// with all it started, as linked_stop does not: for a caller about to remove
+// what the session writes. A session cannot halt itself. Reports whether it
+// ended in time.
+func linked_halt(uid string, id string) bool {
+	key := linked_session_key(uid, id)
+	linked_lock.Lock()
+	s := linked_sessions[key]
+	delete(linked_sessions, key)
+	linked_lock.Unlock()
+	if s == nil {
+		return true
+	}
+	return linked_end([]*linked_session{s}, 10*time.Second)
+}
+
 // linked_end cancels sessions and waits up to a limit for them to end.
-func linked_end(sessions []*linked_session, limit time.Duration) {
+// Reports whether they all did.
+func linked_end(sessions []*linked_session, limit time.Duration) bool {
 	for _, s := range sessions {
 		s.cancel()
 	}
@@ -1958,9 +2007,10 @@ func linked_end(sessions []*linked_session, limit time.Duration) {
 		select {
 		case <-s.ended:
 		case <-deadline:
-			return
+			return false
 		}
 	}
+	return true
 }
 
 // linked_refresh starts or stops an account's session after its row changed:

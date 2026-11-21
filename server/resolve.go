@@ -814,8 +814,8 @@ func resolve_matrix(ctx context.Context, address string) (*resolved, error) {
 		r.Name = address[1:strings.IndexByte(address, ':')]
 	}
 	// An mxc:// avatar is served by the home server's media endpoint.
-	if rest, ok := strings.CutPrefix(profile.Avatar, "mxc://"); ok && strings.Count(rest, "/") == 1 {
-		r.Avatar = base + "/_matrix/client/v1/media/download/" + rest
+	if path := content_download(profile.Avatar); path != "" {
+		r.Avatar = base + path
 	}
 	return r, nil
 }

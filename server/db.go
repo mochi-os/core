@@ -102,7 +102,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 28
+	schema_version = 29
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -1869,6 +1869,8 @@ func db_upgrade() {
 			db_upgrade_27()
 		case 28:
 			db_upgrade_28()
+		case 29:
+			db_upgrade_29()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -3426,12 +3428,29 @@ func db_upgrade_18_federation(db *DB) {
 	db.exec("create table if not exists invites (room text not null, user text not null, version text not null, sender text not null, body text not null, state text not null, created integer not null, primary key (room, user))")
 	db.exec("create table if not exists directs (user text not null, room text not null, person text not null, primary key (user, room))")
 	db.exec("create table if not exists sent (account text not null, key text not null, event text not null, created integer not null, primary key (account, key))")
-	keyring_tables(db)
+	db_upgrade_18_keyring(db)
 	db_upgrade_18_clients(db)
 	signals_tables(db)
 	content_tables(db)
 	bridge_tables(db)
 	db.exec("create table if not exists notices (user text not null, account text not null, room text not null, created integer not null, primary key (user, account))")
+}
+
+// db_upgrade_18_keyring is keyring_tables as it was before schema 29 dropped
+// the data table, which db_upgrade_18 reads: account data moved into each
+// owner's settings.
+func db_upgrade_18_keyring(db *DB) {
+	db.exec("create table if not exists devices (user text not null, device text not null, name text not null default '', keys text not null default '', created integer not null, seen integer not null default 0, primary key (user, device))")
+	db.exec("create table if not exists onetime (user text not null, device text not null, id text not null, key text not null, primary key (user, device, id))")
+	db.exec("create table if not exists fallbacks (user text not null, device text not null, algorithm text not null, id text not null, key text not null, used integer not null default 0, primary key (user, device, algorithm))")
+	db.exec("create table if not exists signing (user text not null, purpose text not null, key text not null, primary key (user, purpose))")
+	db.exec("create table if not exists signatures (user text not null, target text not null, signer text not null, id text not null, value text not null, primary key (user, target, signer, id))")
+	db.exec("create table if not exists messages (id integer primary key autoincrement, user text not null, device text not null, sender text not null, type text not null, content text not null, created integer not null)")
+	db.exec("create index if not exists messages_device on messages(user, device, id)")
+	db.exec("create table if not exists changes (id integer primary key autoincrement, user text not null, viewer text not null default '', gone integer not null default 0, created integer not null)")
+	db.exec("create table if not exists backups (user text not null, version integer not null, algorithm text not null, auth text not null, etag integer not null default 0, deleted integer not null default 0, primary key (user, version))")
+	db.exec("create table if not exists sessions (user text not null, version integer not null, room text not null, session text not null, data text not null, primary key (user, version, room, session))")
+	db.exec("create table if not exists data (user text not null, type text not null, content text not null, primary key (user, type))")
 }
 
 // db_upgrade_18_clients is clients_tables as it was before schema 25 moved the
@@ -3894,6 +3913,37 @@ func db_upgrade_28() {
 		return
 	}
 	queue.exec("create index if not exists queue_created on queue (created)")
+}
+
+// db_upgrade_29 keeps with each Matrix event its time, indexed by room, which
+// the event nearest a time is found by; lays the relations between events by
+// the event they name - a reply in a thread, an edit, a reaction, the event a
+// redaction redacts - which relations, threads and an event's redactions are
+// read by; and fills both in from the events already kept, as rooms_keep
+// fills them from then. It drops the key store's data table, whose account
+// data db_upgrade_18 moved into settings and nothing reads since.
+// rooms_tables and keyring_tables lay the same for new installs.
+func db_upgrade_29() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='events'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 29: events table lookup: %v", err))
+	}
+	if found {
+		if have, _ := networks.exists("select 1 from pragma_table_info('events') where name='ts'"); !have {
+			networks.exec("alter table events add column ts integer not null default 0")
+		}
+		networks.exec("update events set ts=json_extract(body, '$.origin_server_ts') where ts=0 and json_type(body, '$.origin_server_ts')='integer'")
+		networks.exec("create index if not exists events_time on events(room, ts)")
+		networks.exec("create table if not exists relations (event text not null, room text not null, target text not null, relation text not null, type text not null, primary key (event, relation))")
+		networks.exec("create index if not exists relations_target on relations(target, relation, type)")
+		networks.exec("create index if not exists relations_room on relations(room, relation)")
+		networks.exec(`insert or ignore into relations (event, room, target, relation, type) select id, room, json_extract(body, '$.content."m.relates_to".event_id'), json_extract(body, '$.content."m.relates_to".rel_type'), type from events where json_type(body, '$.content."m.relates_to".event_id')='text' and json_type(body, '$.content."m.relates_to".rel_type')='text' and json_extract(body, '$.content."m.relates_to".event_id')!='' and json_extract(body, '$.content."m.relates_to".rel_type')!=''`)
+		// A redaction names its event beside its content before room version
+		// 11, and in it from then.
+		networks.exec(`insert or ignore into relations (event, room, target, relation, type) select id, room, coalesce(nullif(iif(json_type(body, '$.redacts')='text', json_extract(body, '$.redacts'), ''), ''), json_extract(body, '$.content.redacts')), '', type from events where type='m.room.redaction' and key is null and ((json_type(body, '$.redacts')='text' and json_extract(body, '$.redacts')!='') or (json_type(body, '$.content.redacts')='text' and json_extract(body, '$.content.redacts')!=''))`)
+	}
+	networks.exec("drop table if exists data")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

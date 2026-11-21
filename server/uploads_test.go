@@ -151,3 +151,36 @@ func TestXMPPUploads(t *testing.T) {
 	xmpp_call(t, env.alice, api_account_object_create, sl.Tuple{sl.String("x1"), object})
 	b.expect(t, "THE POINT: chat's file sent as its address", link+"</body>", "jabber:x:oob", link+"</url>")
 }
+
+// TestXMPPUploadsQuota: a slot is refused for a file larger than the user may
+// still store, naming the largest they may, and a put that no longer fits
+// when it comes is refused and keeps nothing.
+func TestXMPPUploadsQuota(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	web := xmpp_web(t).URL
+	c := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	saved := file_maximum_storage
+	t.Cleanup(func() { file_maximum_storage = saved; storage_forget(env.alice.UID) })
+	storage_forget(env.alice.UID)
+	used, err := dir_size(user_storage_dir(env.alice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file_maximum_storage = used + 10
+
+	c.send(`<iq xmlns="jabber:client" type="get" id="q1" to="example.com"><request xmlns="urn:xmpp:http:upload:0" filename="big.txt" size="11" content-type="text/plain"/></iq>`)
+	c.expect(t, "THE POINT: a file past the storage left refused", `id="q1"`, "file-too-large", "<max-file-size>10</max-file-size>")
+
+	c.send(`<iq xmlns="jabber:client" type="get" id="q2" to="example.com"><request xmlns="urn:xmpp:http:upload:0" filename="fits.txt" size="8" content-type="text/plain"/></iq>`)
+	slot := c.expect(t, "a slot for a file that fits", `id="q2"`, "<slot")
+	address := strings.ReplaceAll(regexp.MustCompile(`<put url="([^"]+)">`).FindStringSubmatch(slot)[1], "&amp;", "&")
+	token := regexp.MustCompile(`Bearer ([A-Za-z0-9]+)`).FindStringSubmatch(slot)[1]
+	// Something else takes the storage before the file is put.
+	file_maximum_storage = used + 4
+	if status, _, _ := xmpp_web_request(t, web, "PUT", address, "example.com", token, "8 bytes!", "text/plain"); status != http.StatusRequestEntityTooLarge {
+		t.Errorf("THE POINT: a put past the storage left = %d", status)
+	}
+	if status, _, _ := xmpp_web_request(t, web, "GET", address, "example.com", "", "", ""); status != http.StatusNotFound {
+		t.Errorf("THE POINT: a put refused is fetched: %d", status)
+	}
+}

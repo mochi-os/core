@@ -2,9 +2,10 @@
 // federation plan, phase 27): each account's devices with their keys, the
 // one-time and fallback keys others claim to start a session with them, the
 // account's cross-signing keys and the signatures on them, the messages sent
-// to a device, which devices changed, the key backup and the account's own
-// data, where secret storage is kept. The keys are public or encrypted to
-// someone: the server reads none of what they protect.
+// to a device, which devices changed and the key backup. The account's own
+// data, where secret storage is kept, is its owner's (keyring_data). The keys
+// are public or encrypted to someone: the server reads none of what they
+// protect.
 //
 // keyring_request answers a device's requests by the paths of the Matrix
 // client interface they would take, so that interface (phase 28) serves other
@@ -39,6 +40,8 @@ import (
 )
 
 // keyring_tables lays the key store in networks.db, part of federation_create.
+// A change here is also a new db_upgrade_N step; db_upgrade_18 keeps its own
+// copy as it was (db_upgrade_18_keyring).
 func keyring_tables(db *DB) {
 	// A device of an account here: its name and its uploaded keys.
 	db.exec("create table if not exists devices (user text not null, device text not null, name text not null default '', keys text not null default '', created integer not null, seen integer not null default 0, primary key (user, device))")
@@ -61,9 +64,6 @@ func keyring_tables(db *DB) {
 	// The account's key backup: its versions, and the room keys backed up.
 	db.exec("create table if not exists backups (user text not null, version integer not null, algorithm text not null, auth text not null, etag integer not null default 0, deleted integer not null default 0, primary key (user, version))")
 	db.exec("create table if not exists sessions (user text not null, version integer not null, room text not null, session text not null, data text not null, primary key (user, version, room, session))")
-	// What the account's clients keep on the server: secret storage, above
-	// all, encrypted under the user's recovery key.
-	db.exec("create table if not exists data (user text not null, type text not null, content text not null, primary key (user, type))")
 }
 
 // keyring_body_maximum bounds a request's body: a key backup of many rooms
@@ -91,16 +91,20 @@ func keyring_ok(body any) keyring_answer {
 
 // === Devices ===
 
-// keyring_device makes a device of a user's, named, and answers its id.
-func keyring_device(user string, name string) string {
+// keyring_device makes a device of a user's, named, and answers its id. A
+// device's opening reaches it on background goroutines, so a failed write is
+// answered, never raised.
+func keyring_device(user string, name string) (string, error) {
 	db := networks_database()
 	for {
 		id := strings.ToUpper(random_alphanumeric(10))
 		if exists, _ := db.exists("select 1 from devices where user=? and device=?", user, id); exists {
 			continue
 		}
-		db.exec("insert into devices (user, device, name, created, seen) values (?, ?, ?, ?, ?)", user, id, name, now(), now())
-		return id
+		if err := db.exec_e("insert into devices (user, device, name, created, seen) values (?, ?, ?, ?, ?)", user, id, name, now(), now()); err != nil {
+			return "", err
+		}
+		return id, nil
 	}
 }
 
@@ -112,25 +116,34 @@ func keyring_known(user string, device string) bool {
 }
 
 // keyring_delete forgets a device of a user's with its keys and what waited
-// for it, and tells those who share a room with the user.
-func keyring_delete(user string, device string) {
+// for it, and tells those who share a room with the user. A failed write is
+// answered, as a device's opening that fails on a background goroutine
+// deletes the device it made; a request's caller raises it.
+func keyring_delete(user string, device string) error {
 	db := networks_database()
 	if !keyring_known(user, device) {
-		return
+		return nil
 	}
 	for _, table := range []string{"devices", "onetime", "fallbacks", "messages"} {
-		db.exec("delete from "+table+" where user=? and device=?", user, device)
+		if err := db.exec_e("delete from "+table+" where user=? and device=?", user, device); err != nil {
+			return err
+		}
 	}
-	db.exec("delete from signatures where user=? and target=?", user, device)
-	keyring_changed(user, device, nil, true)
+	if err := db.exec_e("delete from signatures where user=? and target=?", user, device); err != nil {
+		return err
+	}
+	return keyring_changed(user, device, nil, true)
 }
 
 // keyring_changed records that a user's devices changed and tells the other
-// servers they share a room with: one device's keys, or its deletion.
-func keyring_changed(user string, device string, keys json.RawMessage, deleted bool) {
+// servers they share a room with: one device's keys, or its deletion. A
+// failed write is answered, and no one is told.
+func keyring_changed(user string, device string, keys json.RawMessage, deleted bool) error {
 	db := networks_database()
 	previous, _ := db.row("select max(id) as id from changes where user=? and viewer=''", user)
-	db.exec("insert into changes (user, created) values (?, ?)", user, now())
+	if err := db.exec_e("insert into changes (user, created) values (?, ?)", user, now()); err != nil {
+		return err
+	}
 	row, _ := db.row("select max(id) as id from changes where user=?", user)
 	content := map[string]any{"user_id": user, "device_id": device, "stream_id": row_int(row, "id"), "deleted": deleted}
 	if id := row_int(previous, "id"); id > 0 {
@@ -146,6 +159,7 @@ func keyring_changed(user string, device string, keys json.RawMessage, deleted b
 	}
 	keyring_tell(user, "m.device_list_update", content)
 	clients_wake_sharing(user)
+	return nil
 }
 
 // keyring_signing_changed records that a user's cross-signing keys changed
@@ -334,7 +348,7 @@ func keyring_upload(user string, device string, body json.RawMessage) keyring_an
 		}
 		if stored == "" {
 			db.exec("update devices set keys=? where user=? and device=?", string(keyring_strip(request.Device)), user, device)
-			keyring_changed(user, device, keyring_strip(request.Device), false)
+			must(keyring_changed(user, device, keyring_strip(request.Device), false))
 		}
 	}
 	for id, key := range request.Onetime {
@@ -666,16 +680,20 @@ func keyring_claim(ctx context.Context, user string, body json.RawMessage) keyri
 }
 
 // keyring_take claims a key of each of a user's devices named, by algorithm:
-// a one-time key, used once, else the device's fallback key.
+// a one-time key, used once, else the device's fallback key. A one-time key
+// is taken and deleted in one statement, so two claims at once - every device
+// in a room with a device just signed in claims for it together - are never
+// given the same key, which the device accepts once. The algorithm is matched
+// as written: an underscore in it is no wildcard.
 func keyring_take(user string, wanted map[string]string) map[string]map[string]json.RawMessage {
 	db := networks_database()
 	out := map[string]map[string]json.RawMessage{}
 	for device, algorithm := range wanted {
-		row, _ := db.row("select id, key from onetime where user=? and device=? and id like ? order by id limit 1", user, device, algorithm+":%")
-		if row != nil {
-			db.exec("delete from onetime where user=? and device=? and id=?", user, device, row_string(row, "id"))
-		} else if row, _ = db.row("select id, key from fallbacks where user=? and device=? and algorithm=?", user, device, algorithm); row != nil {
-			db.exec("update fallbacks set used=1 where user=? and device=? and algorithm=?", user, device, algorithm)
+		row, _ := db.row(`delete from onetime where rowid=(select rowid from onetime where user=? and device=? and id like ? escape '\' order by id limit 1) returning id, key`, user, device, like_escape(algorithm)+":%")
+		if row == nil {
+			if row, _ = db.row("select id, key from fallbacks where user=? and device=? and algorithm=?", user, device, algorithm); row != nil {
+				db.exec("update fallbacks set used=1 where user=? and device=? and algorithm=?", user, device, algorithm)
+			}
 		}
 		if row != nil {
 			out[device] = map[string]json.RawMessage{row_string(row, "id"): json.RawMessage(row_string(row, "key"))}
@@ -685,6 +703,22 @@ func keyring_take(user string, wanted map[string]string) map[string]map[string]j
 }
 
 // === Signing ===
+
+// keyring_replacing reports whether a cross-signing upload replaces the
+// account's master key with another: the account's identity, which its
+// contacts are shown changing, and the one upload a client must confirm with
+// the account's password (clients_dispatch). A first master key, and the same
+// one uploaded again, are not.
+func keyring_replacing(user string, body json.RawMessage) bool {
+	var request struct {
+		Master json.RawMessage `json:"master_key"`
+	}
+	if json.Unmarshal(body, &request) != nil || len(request.Master) == 0 || string(request.Master) == "null" {
+		return false
+	}
+	row, _ := networks_database().row("select key from signing where user=? and purpose='master'", user)
+	return row != nil && keyring_public(row_string(row, "key")) != keyring_public(string(request.Master))
+}
 
 // keyring_signing_upload keeps the account's cross-signing keys: its master
 // key, the self-signing key it signs, which signs the account's devices, and
@@ -840,7 +874,7 @@ func keyring_sign(user string, body json.RawMessage) keyring_answer {
 	for target := range changed {
 		if keyring_known(user, target) {
 			row, _ := db.row("select keys from devices where user=? and device=?", user, target)
-			keyring_changed(user, target, keyring_signed(user, target, row_string(row, "keys"), ""), false)
+			must(keyring_changed(user, target, keyring_signed(user, target, row_string(row, "keys"), ""), false))
 		} else {
 			signing = true
 		}
@@ -996,19 +1030,39 @@ func keyring_backup(user string, method string, parts []string, query url.Values
 		}
 		switch method {
 		case "PUT":
+			type sessions struct {
+				Sessions map[string]json.RawMessage `json:"sessions"`
+			}
 			var request struct {
-				Rooms map[string]struct {
-					Sessions map[string]json.RawMessage `json:"sessions"`
-				} `json:"rooms"`
+				Rooms map[string]sessions `json:"rooms"`
 			}
-			if json.Unmarshal(body, &request) != nil {
-				return keyring_error(http.StatusBadRequest, "M_NOT_JSON", "Invalid keys")
+			switch len(parts) {
+			case 1:
+				if json.Unmarshal(body, &request) != nil {
+					return keyring_error(http.StatusBadRequest, "M_NOT_JSON", "Invalid keys")
+				}
+			case 2:
+				// One room's sessions: keys/{room} as the path, its
+				// sessions the body.
+				var room sessions
+				if json.Unmarshal(body, &room) != nil {
+					return keyring_error(http.StatusBadRequest, "M_NOT_JSON", "Invalid keys")
+				}
+				request.Rooms = map[string]sessions{parts[1]: room}
+			case 3:
+				// One session: keys/{room}/{session} as the path.
+				request.Rooms = map[string]sessions{parts[1]: {Sessions: map[string]json.RawMessage{parts[2]: body}}}
+			default:
+				return keyring_error(http.StatusNotFound, "M_UNRECOGNIZED", "Unrecognised request")
 			}
-			if len(parts) == 3 {
-				// One session: rooms/{room}/{session} as the path.
-				request.Rooms = map[string]struct {
-					Sessions map[string]json.RawMessage `json:"sessions"`
-				}{parts[1]: {Sessions: map[string]json.RawMessage{parts[2]: body}}}
+			// A body that names no session - one shaped for another path - is
+			// refused, not answered as kept.
+			count := 0
+			for _, room := range request.Rooms {
+				count += len(room.Sessions)
+			}
+			if count == 0 {
+				return keyring_error(http.StatusBadRequest, "M_BAD_JSON", "No room keys given")
 			}
 			for room, sessions := range request.Rooms {
 				for session, data := range sessions.Sessions {
@@ -1053,9 +1107,28 @@ func keyring_backup(user string, method string, parts []string, query url.Values
 			}
 			return keyring_ok(map[string]any{"rooms": rooms})
 		case "DELETE":
-			db.exec("delete from sessions where user=? and version=?", user, version)
+			// The whole backup's keys, one room's, or one session's, as the
+			// path names them; answered with the count that remains.
+			args := []any{user, version}
+			filter := ""
+			if len(parts) >= 2 {
+				filter += " and room=?"
+				args = append(args, parts[1])
+			}
+			if len(parts) == 3 {
+				filter += " and session=?"
+				args = append(args, parts[2])
+			}
+			if len(parts) > 3 {
+				return keyring_error(http.StatusNotFound, "M_UNRECOGNIZED", "Unrecognised request")
+			}
+			db.exec("delete from sessions where user=? and version=?"+filter, args...)
 			db.exec("update backups set etag=etag+1 where user=? and version=?", user, version)
-			return keyring_ok(map[string]any{"etag": strconv.FormatInt(row_int(current(), "etag"), 10), "count": 0})
+			row, _ := db.row("select version, algorithm, auth, etag from backups where user=? and version=?", user, version)
+			if row == nil {
+				row = current()
+			}
+			return keyring_ok(map[string]any{"etag": strconv.FormatInt(row_int(row, "etag"), 10), "count": describe(row)["count"]})
 		}
 	}
 	return keyring_error(http.StatusNotFound, "M_UNRECOGNIZED", "Unrecognised request")
@@ -1209,6 +1282,9 @@ func keyring_membership(event gomatrixserverlib.PDU) {
 	}
 	if joined {
 		keyring_introduce(member, event.RoomID().String())
+	}
+	if left {
+		signals_departed(event)
 	}
 	db := networks_database()
 	// Who is an account here, and who shares a room with whom, are asked once

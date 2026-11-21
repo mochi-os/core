@@ -63,6 +63,18 @@ func xrpc_fail(c *gin.Context, status int, name string, message string) {
 	c.JSON(status, map[string]any{"error": name, "message": message}) // i18n-ok: XRPC errors are protocol, read by clients
 }
 
+// xrpc_password_allowed says whether the client's address may try a
+// password (rate_limit_password), and refuses it where it has had its tries.
+func xrpc_password_allowed(c *gin.Context) bool {
+	ip := rate_limit_client_ip(c)
+	if rate_limit_password(ip, "bluesky") {
+		return true
+	}
+	c.Header("Retry-After", strconv.Itoa(max(rate_limit_login.retry(ip), 1)))
+	xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "Too many sign-in attempts")
+	return false
+}
+
 // === Sessions ===
 
 // An xrpc_session is a request of an app's signed in to a hosted Bluesky
@@ -347,11 +359,15 @@ func xrpc_create_session(c *gin.Context) {
 	if !xrpc_body(c, &body) {
 		return
 	}
+	if !xrpc_password_allowed(c) {
+		return
+	}
 	user, row, password := password_check("bluesky", strings.TrimPrefix(body.Identifier, "@"), body.Password)
 	if user == nil || row == nil || atproto_did(row) == "" {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 		return
 	}
+	rate_limit_login.reset(rate_limit_client_ip(c))
 	access, refresh, err := xrpc_mint(c, user, row, password.Name, password.Hash)
 	if err != nil {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
@@ -1239,11 +1255,15 @@ func xrpc_create_account(c *gin.Context) {
 	if password == "" {
 		password = body.InviteCode
 	}
+	if !xrpc_password_allowed(c) {
+		return
+	}
 	user, row, minted := password_check("bluesky", strings.ToLower(body.Handle), password)
 	if user == nil || row == nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidInviteCode", "Make the account ready in Mochi first, and give the password it mints")
 		return
 	}
+	rate_limit_login.reset(rate_limit_client_ip(c))
 	data := account_data(row)
 	if arriving, _ := data["arriving"].(bool); !arriving || atproto_did(row) != "" {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The account is not waiting for one to arrive")

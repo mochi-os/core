@@ -332,7 +332,7 @@ func xmpp_client_message(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to j
 	conversation := "xmpp:" + to.Bare().String()
 	// What one of the account's clients encrypted is encrypted to its
 	// device here too.
-	omemo_read(a.user, a.id, &m, a.address, "")
+	omemo_read(a.user, a.id, &m, a.address, "", archive)
 	events := xmpp_events(&m, nil, r.full, conversation, "xmpp:"+a.address.String(), "", archive, true)
 	xmpp_payload_add(events, s)
 	xmpp_tell(a, events)
@@ -441,7 +441,7 @@ func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, 
 	if nick := strings.TrimSpace(m.Nick); nick != "" && len(nick) <= 200 {
 		name = nick
 	}
-	omemo_read(a.user, a.id, &m, from.Bare(), "")
+	omemo_read(a.user, a.id, &m, from.Bare(), "", archive)
 	events := xmpp_events(&m, m.Delay, from, conversation, conversation, name, archive, false)
 	if len(events) > 0 && events[len(events)-1]["kind"] == "message" && m.Markable != nil {
 		xmpp_markable_set(a, conversation, events[len(events)-1]["id"].(string))

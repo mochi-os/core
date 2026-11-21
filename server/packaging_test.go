@@ -41,7 +41,7 @@ func packaging_read(t *testing.T, parts ...string) string {
 func packaging_unit(t *testing.T) map[string][]string {
 	t.Helper()
 	directives := map[string][]string{}
-	for _, line := range strings.Split(packaging_read(t, "install", "etc", "systemd", "system", "mochi-server.service"), "\n") {
+	for _, line := range strings.Split(packaging_read(t, "install", "usr", "lib", "systemd", "system", "mochi-server.service"), "\n") {
 		if key, value, found := strings.Cut(line, "="); found && !strings.HasPrefix(line, "#") {
 			directives[key] = append(directives[key], value)
 		}

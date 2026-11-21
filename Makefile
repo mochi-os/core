@@ -647,7 +647,7 @@ release-publish-platforms:
 	# fetches, since this rsync is not atomic and the stable path is overwritten in
 	# place. The stable name is a relative symlink to the stamped file in the same
 	# directory - a.write.file opens through os.Root and refuses a link that leaves
-	# the served directory. See the two-pass rsync below.
+	# the served directory. See the passes of the rsync below.
 	rm -f ../packages/windows/mochi-server-*.msi
 	gpg --armor --export `cat local/gpg.txt | tr -d '\n'` > ../packages/mochi.asc
 	cp $(msi) ../packages/windows/mochi-server-$(version).msi
@@ -670,20 +670,23 @@ release-publish-sign:
 	./build/scripts/sign-manifest local/update-signing.key $(foreach platform,apt rpm windows macos docker android,../packages/$(platform)/versions.json)
 
 # Publish to yuzu by name, not the packages.mochi-os.org alias, so the target
-# is deterministic. Two passes: rsync creates the stable-name symlinks in its
-# generator pass, before the version-stamped files they point at arrive, so a
-# single pass leaves every download URL broken for the whole upload. Pass one
-# deletes nothing, so the previous build keeps the links resolving; pass two
-# repoints them and prunes with --delete-after. The apt index waits for pass two
-# as well: rsync sends in sorted order, dists/ before pool/, so in one pass every
-# suite's index named packages still on their way, and an install during the
-# upload fetched files that were not there. A development publish uploads the
-# apt tree alone, the only part it changed.
+# is deterministic. rsync creates the stable-name symlinks in its generator
+# pass, before the version-stamped files they point at arrive, so a single pass
+# leaves every download URL broken for the whole upload. Pass one deletes
+# nothing, so the previous build keeps the links resolving; the last pass
+# repoints them and prunes with --delete-after. The apt index waits for pass one
+# to finish: rsync sends in sorted order, dists/ before pool/, so in one pass
+# every suite's index named packages still on their way, and an install during
+# the upload fetched files that were not there. Inside a suite it sorts
+# InRelease and Release ahead of main/, so pass two sends the Packages files
+# alone and the signed index that hashes them goes up last. A development
+# publish uploads the apt tree alone, the only part it changed.
 index = $(if $(publish),/dists/,/apt/dists/)
 release-publish-rsync:
 	@t0=$$(date +%s); \
 	rsync -av --exclude=/windows/mochi-server.msi --exclude=/android/mochi.apk --exclude=$(index) \
 	    ../packages/$(publish) root@yuzu.mochi-os.org:/srv/packages/$(publish) || exit 1; \
+	rsync -av --exclude=InRelease --exclude=Release ../packages/apt/dists/ root@yuzu.mochi-os.org:/srv/packages/apt/dists/ || exit 1; \
 	rsync -av --delete-after ../packages/$(publish) root@yuzu.mochi-os.org:/srv/packages/$(publish) || exit 1; \
 	echo ">>> rsync local->yuzu: $$(($$(date +%s)-t0))s" | tee -a $(timing)
 

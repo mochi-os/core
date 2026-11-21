@@ -521,6 +521,128 @@ func TestActivityPubFollow(t *testing.T) {
 	}
 }
 
+// TestActivityPubFollowAfterRefusedLookup: bob's server gives his document to
+// signed requests only, as GoToSocial does, and a lookup it refused has made
+// him from WebFinger alone, with no inbox. His signed Follow is put off while
+// his server will not give his document even signed, as GoToSocial will not
+// while it is still reading the account's own, and is then recorded with his
+// inbox and answered there.
+func TestActivityPubFollowAfterRefusedLookup(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	answer := resolve_fetch
+	withheld := false
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, "https://remote.example/.well-known/webfinger?") {
+			return []byte(`{"subject":"acct:bob@remote.example","links":[{"rel":"self","type":"application/activity+json","href":"` + bob.id + `"}]}`), nil
+		}
+		if address == bob.id {
+			request, _ := http.NewRequestWithContext(ctx, "GET", address, nil)
+			if sign := resolve_signed_by(ctx); sign != nil {
+				sign(request)
+			}
+			if withheld || request.Header.Get("Signature") == "" {
+				return nil, &resolve_refusal{Status: 401}
+			}
+		}
+		return answer(ctx, address, accept)
+	}
+	if r, err := author_resolve(context.Background(), bob.id); err != nil || r.Inbox != "" {
+		t.Fatalf("an unsigned lookup of bob = %+v, %v, want him from WebFinger alone", r, err)
+	}
+	// His key is kept from before, so the signature is checked.
+	signature_keys[bob.key_id] = signature_key_entry{public: bob.public, expires: time.Now().Add(time.Hour)}
+	db := db_user(alice, "user")
+
+	withheld = true
+	w := signed_post(t, bob, "/~f1/inbox", follow_activity(bob, "https://remote.example/follows/1"), nil)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a Follow whose sender's document is withheld even signed answered %d, want 503 with Retry-After for it to be sent again", w.Code)
+	}
+	if found, _ := db.exists("select 1 from followers where account='f1'"); found {
+		t.Error("a follower was recorded without their document")
+	}
+
+	// His server sends it again after the Retry-After, by when the refused
+	// signed lookup no longer stands.
+	withheld = false
+	entry := resolve_cache[bob.id]
+	entry.signed = entry.signed.Add(-2 * resolve_cache_transient)
+	resolve_cache[bob.id] = entry
+	w = signed_post(t, bob, "/~f1/inbox", follow_activity(bob, "https://remote.example/follows/1"), nil)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("follow sent again: %d %s", w.Code, w.Body.String())
+	}
+	row, _ := db.row("select inbox from followers where account='f1' and actor=?", bob.id)
+	if row == nil || row["inbox"] != bob.inbox {
+		t.Fatalf("THE POINT: bob's signed Follow after a refused lookup of him: followers row = %v, want his inbox", row)
+	}
+	if rows := delivery_rows(t); len(rows) != 1 || rows[0]["inbox"] != bob.inbox {
+		t.Errorf("deliveries = %v, want the Accept to bob's inbox", rows)
+	}
+}
+
+// TestActivityPubKeyDocumentOwner: carol signs with a key whose URL is not
+// her actor's, as GoToSocial publishes keys, so the inbox checks the owner the
+// key's document names. The owner is taken from the document the key was
+// read from, at no second fetch, and an owner that cannot be read for now,
+// this server's budget of requests to her server spent, is put off for her
+// server to send again rather than refused as not hers.
+func TestActivityPubKeyDocumentOwner(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	carol := &remote_person{id: "https://remote.example/users/carol", key_id: "https://remote.example/users/carol/main-key", inbox: "https://remote.example/users/carol/inbox", public: bob.public, private: bob.private}
+	answer := resolve_fetch
+	reads := 0
+	var refusal error
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		switch address {
+		case carol.key_id:
+			reads++
+			if refusal != nil {
+				return nil, refusal
+			}
+			return []byte(`{"id":"` + carol.key_id + `","owner":"` + carol.id + `","publicKeyPem":` + json_encode(carol.public) + `}`), nil
+		case carol.id:
+			return []byte(`{"id":"` + carol.id + `","type":"Person","preferredUsername":"carol","inbox":"` + carol.inbox + `","publicKey":{"id":"` + carol.key_id + `","owner":"` + carol.id + `","publicKeyPem":` + json_encode(carol.public) + `}}`), nil
+		}
+		return answer(ctx, address, accept)
+	}
+	follow := func(id string) map[string]any {
+		return map[string]any{"@context": activitystreams, "id": id, "type": "Follow", "actor": carol.id, "object": "https://example.com/~f1"}
+	}
+
+	if w := signed_post(t, carol, "/~f1/inbox", follow("https://remote.example/follows/c1"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("follow: %d %s", w.Code, w.Body.String())
+	}
+	if found, _ := db_user(alice, "user").exists("select 1 from followers where account='f1' and actor=?", carol.id); !found {
+		t.Fatal("carol's Follow recorded no follower")
+	}
+	if reads != 1 {
+		t.Errorf("THE POINT: carol's key document was read %d times for one Follow, want once, for the key and its owner", reads)
+	}
+
+	// A key kept without its owner, the owner's document then refused by
+	// this server's own limiter.
+	signature_keys = map[string]signature_key_entry{carol.key_id: {public: carol.public, expires: time.Now().Add(time.Hour)}}
+	refusal = &RateLimitError{Retry: 30}
+	w := signed_post(t, carol, "/~f1/inbox", follow("https://remote.example/follows/c2"), nil)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "30" {
+		t.Errorf("THE POINT: an owner that could not be read for now answered %d (Retry-After %q), want 429 for the activity to be sent again", w.Code, w.Header().Get("Retry-After"))
+	}
+	// A key document that names no owner is no key of hers.
+	refusal = nil
+	signature_keys = map[string]signature_key_entry{}
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == carol.key_id {
+			return []byte(`{"id":"` + carol.key_id + `","publicKeyPem":` + json_encode(carol.public) + `}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	if w := signed_post(t, carol, "/~f1/inbox", follow("https://remote.example/follows/c3"), nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("a key whose document names no owner answered %d, want 401", w.Code)
+	}
+}
+
 // TestActivityPubInboxMessageSignature: a Follow signed in the RFC 9421 form,
 // as WordPress signs it, is taken by the inbox though it arrives over plain
 // http from a proxy that ended TLS, and the same signature over another body is

@@ -343,7 +343,8 @@ func TestBridgedPeerAddressIsNotRecorded(t *testing.T) {
 // libp2p's default transports with the WebSocket one replaced by the bridge's,
 // so the 443 bridge has its listener and no default transport is lost; and
 // AutoRelay waiting for, and holding, the relays it wants rather than its
-// defaults, which net_relay_candidates' configured-first rule relies on.
+// defaults, which net_relay_candidates' configured-first rule relies on, and
+// leaving a relay it tried alone for as long as that rule leaves it out.
 func TestNetStartInstallsTheBridgeAndTheRelayCandidates(t *testing.T) {
 	source, err := os.ReadFile("net.go")
 	if err != nil {
@@ -358,6 +359,7 @@ func TestNetStartInstallsTheBridgeAndTheRelayCandidates(t *testing.T) {
 		"autorelay.WithNumRelays(relay_wanted)",
 		"autorelay.WithMinCandidates(relay_wanted)",
 		"autorelay.WithMaxCandidates(relay_candidates_maximum)",
+		"autorelay.WithBackoff(relay_backoff)",
 	} {
 		if !strings.Contains(string(source), want) {
 			t.Errorf("net.go no longer contains %q", want)

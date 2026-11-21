@@ -1364,8 +1364,16 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 		return
 	}
 	// The key must belong to the actor: the same host at least, and the actor
-	// document the key came from must name this actor as its owner.
-	if activitypub_host_of(key_id) != host || !activitypub_key_owner(ctx, key_id, remote) {
+	// document the key came from must name this actor as its owner. An owner
+	// that could not be read for now is put off, as a key that could not be.
+	owned := false
+	if activitypub_host_of(key_id) == host {
+		owned, err = activitypub_key_owner(ctx, key_id, remote)
+		if err != nil && activitypub_deferred(c, err) {
+			return
+		}
+	}
+	if !owned {
 		debug("ActivityPub inbox refused %s: key %s is not %s's", kind, key_id, remote)
 		respond_error(c, http.StatusUnauthorized, "signature", "errors.signature_invalid", nil)
 		return
@@ -1406,6 +1414,12 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 // another host than the activity's actor.
 var activitypub_key_elsewhere = errors.New("the key is not on the actor's host")
 
+// activitypub_withheld is a follower whose server would not give their
+// document even to a signed request, as GoToSocial will not while it is still
+// reading the account's own. Their Follow is put off for their server to send
+// again, since without the document there is no inbox to accept it at.
+var activitypub_withheld = errors.New("the follower's server would not give their document")
+
 // activitypub_deferred answers a request as one to send again later when what
 // it needs could not be read for now - this server's own limit on requests to
 // the sender's host, which a burst of new people from one large server
@@ -1422,7 +1436,7 @@ func activitypub_deferred(c *gin.Context, err error) bool {
 		}
 		c.Header("Retry-After", strconv.Itoa(retry))
 		c.AbortWithStatus(http.StatusTooManyRequests)
-	case resolve_transient(err):
+	case resolve_transient(err), errors.Is(err, activitypub_withheld):
 		c.Header("Retry-After", strconv.Itoa(int(resolve_cache_transient.Seconds())))
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 	default:
@@ -1534,14 +1548,18 @@ func activitypub_user_live(uid string) *User {
 // activitypub_key_owner checks that the actor document a key came from is the
 // actor's: the key's URL without its fragment is the actor id, as Mastodon and
 // Lemmy publish keys, or the document at the key's URL names the actor as the
-// key's owner, as GoToSocial does.
-func activitypub_key_owner(ctx context.Context, key_id string, remote string) bool {
+// key's owner, as GoToSocial does. The error is why the owner could not be
+// read, for the caller to tell a failure that may pass from a refusal.
+func activitypub_key_owner(ctx context.Context, key_id string, remote string) (bool, error) {
 	address, _, _ := strings.Cut(key_id, "#")
 	if address == remote {
-		return true
+		return true, nil
 	}
 	owner, err := signature_key_owner(ctx, key_id)
-	return err == nil && owner == remote
+	if err != nil {
+		return false, err
+	}
+	return owner == remote, nil
 }
 
 // activitypub_targets finds the accounts a shared-inbox activity is for: those
@@ -1679,9 +1697,12 @@ func activitypub_dispatch(ctx context.Context, user *User, a *actor, remote stri
 			return nil
 		}
 		r, err := author_resolve(ctx, remote)
+		if err == nil && resolve_partial(r) && resolve_signed_by(ctx) != nil {
+			err = activitypub_withheld
+		}
 		if err != nil || r.Inbox == "" {
 			debug("ActivityPub follow from %s not resolved: %v", remote, err)
-			if resolve_transient(err) {
+			if resolve_transient(err) || errors.Is(err, activitypub_withheld) {
 				return err
 			}
 			return nil

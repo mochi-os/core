@@ -15,7 +15,10 @@ import (
 	p2p "github.com/libp2p/go-libp2p"
 	p2p_host "github.com/libp2p/go-libp2p/core/host"
 	p2p_peer "github.com/libp2p/go-libp2p/core/peer"
+	relay_client "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	pbv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/pb"
+	relay "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
+	multiaddr "github.com/multiformats/go-multiaddr"
 )
 
 // TestRelayAddrinfo: a relay candidate's dial target keeps only direct
@@ -548,5 +551,192 @@ func TestNetRelayCandidatesPrefersConfiguredRelays(t *testing.T) {
 	}
 	if extra != relay_wanted || len(got) != relay_wanted {
 		t.Errorf("with neither configured relay usable, offered %v: want %d announced", got, relay_wanted)
+	}
+}
+
+// relay_test_refusing is a relay's admission that refuses everyone.
+type relay_test_refusing struct{}
+
+func (relay_test_refusing) AllowReserve(p2p_peer.ID, multiaddr.Multiaddr) bool { return false }
+func (relay_test_refusing) AllowConnect(p2p_peer.ID, multiaddr.Multiaddr, p2p_peer.ID) bool {
+	return false
+}
+
+// TestRelayGrantedAsksTheRelay: the reservation relay_granted asks for is a
+// real one, over circuit v2: a relay that refuses it is recorded as tried, and
+// one that grants it is not.
+func TestRelayGrantedAsksTheRelay(t *testing.T) {
+	relay_held_lock.Lock()
+	saved_held, saved_tried := relay_held, relay_tried
+	relay_held, relay_tried = map[string]bool{}, map[string]int64{}
+	relay_held_lock.Unlock()
+	t.Cleanup(func() {
+		relay_held_lock.Lock()
+		relay_held, relay_tried = saved_held, saved_tried
+		relay_held_lock.Unlock()
+	})
+	host := func() p2p_host.Host {
+		h, err := p2p.New(p2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		if err != nil {
+			t.Fatalf("test host: %v", err)
+		}
+		t.Cleanup(func() { h.Close() })
+		return h
+	}
+	refusing, granting, client := host(), host(), host()
+	for h, options := range map[p2p_host.Host][]relay.Option{refusing: {relay.WithACL(relay_test_refusing{})}, granting: nil} {
+		r, err := relay.New(h, options...)
+		if err != nil {
+			t.Fatalf("relay: %v", err)
+		}
+		t.Cleanup(func() { r.Close() })
+	}
+	saved_me := net_me
+	net_me = client
+	t.Cleanup(func() { net_me = saved_me })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if relay_granted(ctx, p2p_peer.AddrInfo{ID: refusing.ID(), Addrs: refusing.Addrs()}) {
+		t.Error("THE POINT: a relay that refused the reservation was taken as granting it")
+	}
+	if !relay_granted(ctx, p2p_peer.AddrInfo{ID: granting.ID(), Addrs: granting.Addrs()}) {
+		t.Error("CONTROL: a relay that grants reservations was taken as refusing")
+	}
+	relay_held_lock.Lock()
+	_, tried := relay_tried[refusing.ID().String()]
+	_, mistaken := relay_tried[granting.ID().String()]
+	relay_held_lock.Unlock()
+	if !tried || mistaken {
+		t.Errorf("THE POINT: the refusal was not recorded as AutoRelay's try (%v), or the grant was (%v)", tried, mistaken)
+	}
+}
+
+// TestNetRelayCandidatesLeaveOutARefusingRelay is #2151. AutoRelay backs a
+// relay off for an hour once it has tried it, granted or not, and does not
+// say which relay refused it, so a configured relay that refuses this server
+// must stop counting as configured for that hour, or the place it holds
+// stays empty: the shortfall rule fills it with an announced relay instead.
+// So must one whose reservation AutoRelay held and lost within the hour. A
+// relay AutoRelay holds is not asked again, nor is any while AutoRelay holds
+// all it wants, and a relay that cannot be reached has not refused.
+func TestNetRelayCandidatesLeaveOutARefusingRelay(t *testing.T) {
+	setup_peer_discovery_test(t)
+	reset_peer_reachability(t)
+	relay_held_lock.Lock()
+	saved_held, saved_tried := relay_held, relay_tried
+	relay_held, relay_tried = map[string]bool{}, map[string]int64{}
+	relay_held_lock.Unlock()
+	saved_reserve := relay_reserve
+	t.Cleanup(func() {
+		relay_held_lock.Lock()
+		relay_held, relay_tried = saved_held, saved_tried
+		relay_held_lock.Unlock()
+		relay_reserve = saved_reserve
+	})
+
+	first, _ := test_host(t)
+	second, _ := test_host(t)
+	address := map[string]string{first: "/ip4/198.51.100.11/tcp/1443/p2p/" + first, second: "/ip4/198.51.100.12/tcp/1443/p2p/" + second}
+	saved := peers_bootstrap
+	peers_bootstrap = []Peer{{ID: first, addresses: []PeerAddress{{Address: address[first]}}}, {ID: second, addresses: []PeerAddress{{Address: address[second]}}}}
+	t.Cleanup(func() { peers_bootstrap = saved })
+	peer_relay_seen(first, 0)
+	peer_relay_seen(second, 0)
+	announced := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		id, _ := test_host(t)
+		peer_discovered_address(id, fmt.Sprintf("/ip4/203.0.113.%d/tcp/1443/p2p/%s", 30+i, id))
+		peer_relay_seen(id, 0)
+		announced[id] = true
+	}
+
+	// The relays' answers, and who was asked.
+	answers := map[string]error{}
+	asked := map[string]int{}
+	relay_reserve = func(ctx context.Context, ai p2p_peer.AddrInfo) error {
+		asked[ai.ID.String()]++
+		return answers[ai.ID.String()]
+	}
+	refused := relay_client.ReservationError{Status: pbv2.Status_RESERVATION_REFUSED, Reason: "reservation failed"}
+	offered := func() (map[string]bool, int) {
+		got, extra := map[string]bool{}, 0
+		for ai := range net_relay_candidates(context.Background(), relay_candidates_maximum) {
+			got[ai.ID.String()] = true
+			if announced[ai.ID.String()] {
+				extra++
+			}
+		}
+		return got, extra
+	}
+	holding := func(ids ...string) {
+		var addresses []multiaddr.Multiaddr
+		for _, id := range ids {
+			addresses = append(addresses, multiaddr.StringCast(address[id]+"/p2p-circuit"))
+		}
+		relay_reservations_seen(addresses)
+	}
+	backdate := func(id string) {
+		relay_held_lock.Lock()
+		relay_tried[id] -= int64(relay_backoff/time.Second) + 1
+		relay_held_lock.Unlock()
+	}
+
+	got, extra := offered()
+	if !got[first] || !got[second] || extra != 0 {
+		t.Fatalf("CONTROL: with both configured relays granting, offered %v (%d announced)", got, extra)
+	}
+	if asked[first] != 1 || asked[second] != 1 {
+		t.Errorf("with AutoRelay holding no reservation, the configured relays were asked %v times: want once each", asked)
+	}
+
+	// The first refuses: an announced relay takes its place, and it is not
+	// asked again while AutoRelay leaves it alone.
+	answers[first] = refused
+	holding(second)
+	got, extra = offered()
+	if !got[second] || extra != 1 {
+		t.Errorf("THE POINT: with a configured relay refusing, offered %v: want the other configured relay and one announced", got)
+	}
+	if asked[second] != 1 {
+		t.Errorf("the relay AutoRelay holds a reservation on was asked again (%d)", asked[second])
+	}
+	got, extra = offered()
+	if extra != 1 || asked[first] != 2 {
+		t.Errorf("THE POINT: the refusing relay was not left out for the backoff: offered %v, asked %d times", got, asked[first])
+	}
+
+	// Retried once the backoff has passed, and counted again once it grants.
+	delete(answers, first)
+	backdate(first)
+	got, extra = offered()
+	if !got[first] || !got[second] || extra != 0 || asked[first] != 3 {
+		t.Errorf("THE POINT: the refusing relay was not tried again after the backoff: offered %v, asked %d times", got, asked[first])
+	}
+
+	// AutoRelay holding all it wants: no relay is asked.
+	holding(first, second)
+	before := asked[first] + asked[second]
+	if got, extra = offered(); !got[first] || !got[second] || extra != 0 || asked[first]+asked[second] != before {
+		t.Errorf("with every reservation held, offered %v and asked %d more", got, asked[first]+asked[second]-before)
+	}
+
+	// A reservation lost within the hour: AutoRelay will not try the relay
+	// again until it has passed, so neither is it counted.
+	holding(second)
+	if got, extra = offered(); got[first] || extra != 1 {
+		t.Errorf("THE POINT: a relay whose reservation was lost within the backoff was counted: offered %v", got)
+	}
+	if asked[first] != 3 {
+		t.Errorf("a relay AutoRelay is leaving alone was asked (%d)", asked[first])
+	}
+
+	// A relay that cannot be reached has not refused: asked again next time.
+	backdate(first)
+	answers[first] = relay_client.ReservationError{Status: pbv2.Status_CONNECTION_FAILED, Reason: "failed to open stream"}
+	offered()
+	offered()
+	if asked[first] != 5 {
+		t.Errorf("a relay that could not be reached was taken for one refusing: asked %d times, want 5", asked[first])
 	}
 }

@@ -188,6 +188,75 @@ func TestObjectAddressing(t *testing.T) {
 	}
 }
 
+// TestObjectDeleteSigned: the Delete of an object and the Undo of a boost
+// find the inboxes of the people they address as the Create and the
+// Announce did, signed as the account, so a person on a server that gives
+// its documents to signed requests only, as GoToSocial does, is sent them.
+func TestObjectDeleteSigned(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	thread := create_acting_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		request, _ := http.NewRequestWithContext(ctx, "GET", address, nil)
+		if sign := resolve_signed_by(ctx); sign != nil {
+			sign(request)
+		}
+		if request.Header.Get("Signature") == "" {
+			return nil, &resolve_refusal{Status: 401}
+		}
+		switch address {
+		case "https://remote.example/u/bob":
+			return []byte(`{"id":"https://remote.example/u/bob","type":"Person","preferredUsername":"bob","inbox":"https://remote.example/u/bob/inbox"}`), nil
+		case "https://remote.example/u/bob/notes/1":
+			return []byte(`{"id":"https://remote.example/u/bob/notes/1","type":"Note","attributedTo":"https://remote.example/u/bob"}`), nil
+		}
+		return nil, &resolve_refusal{Status: 404}
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	inboxes := func() []string {
+		var found []string
+		for _, row := range delivery_rows(t) {
+			found = append(found, row["inbox"].(string))
+		}
+		return found
+	}
+
+	value, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("f1"), object_dict("type", "Note", "content", "<p>@bob</p>", "to", "https://remote.example/u/bob")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := result_id(value)
+	value, err = api_account_announce(thread, fn, sl.Tuple{sl.String("f1"), sl.String("https://remote.example/u/bob/notes/1")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	announce := result_id(value)
+	if found := inboxes(); len(found) != 2 || found[0] != "https://remote.example/u/bob/inbox" || found[1] != "https://remote.example/u/bob/inbox" {
+		t.Fatalf("deliveries of the Create and the Announce = %v, want bob's inbox", found)
+	}
+
+	// Asked again, as once the lookup is no longer kept.
+	resolve_lock.Lock()
+	resolve_cache = map[string]resolve_entry{}
+	resolve_lock.Unlock()
+	if _, err := api_account_object_delete(thread, fn, sl.Tuple{sl.String("f1"), sl.String(note)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if inbox, activity := delivery_body(t); activity["type"] != "Delete" || inbox != "https://remote.example/u/bob/inbox" {
+		t.Errorf("THE POINT: the Delete was queued %v to %q, want bob's inbox", activity["type"], inbox)
+	}
+	resolve_lock.Lock()
+	resolve_cache = map[string]resolve_entry{}
+	resolve_lock.Unlock()
+	if _, err := api_account_object_delete(thread, fn, sl.Tuple{sl.String("f1"), sl.String(announce)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if inbox, activity := delivery_body(t); activity["type"] != "Undo" || inbox != "https://remote.example/u/bob/inbox" {
+		t.Errorf("THE POINT: the Undo of the boost was queued %v to %q, want bob's inbox", activity["type"], inbox)
+	}
+}
+
 // TestObjectAddressingLoopback: a person addressed by an http id on a
 // stand-in server on loopback is delivered to under the development allowance,
 // as the engine takes their activities, and not without it.

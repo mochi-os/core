@@ -473,6 +473,10 @@ func api_account_object_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	db.exec("update objects set deleted=? where id=?", now(), id)
 
 	to, cc := object_stored_addressing(row)
+	// The inboxes are found as the Create and the Announce found them,
+	// signed as the account, or a person on a server that gives its
+	// documents to signed requests only would not be told.
+	ctx := activitypub_signing(thread_context(t), user, account)
 	if row["type"] == "Announce" {
 		// A boost is taken back with an Undo of the Announce, not a Delete.
 		undo := map[string]any{
@@ -484,7 +488,7 @@ func api_account_object_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 			"cc":       cc,
 			"object":   map[string]any{"id": remote, "type": "Announce", "actor": actor, "object": object_announced(row)},
 		}
-		object_deliver(thread_context(t), user, account, actor, undo, to, cc)
+		object_deliver(ctx, user, account, actor, undo, to, cc)
 		return sl.True, nil
 	}
 	activity := map[string]any{
@@ -496,7 +500,7 @@ func api_account_object_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		"cc":       cc,
 		"object":   map[string]any{"id": remote, "type": "Tombstone"},
 	}
-	object_deliver(thread_context(t), user, account, actor, activity, to, cc)
+	object_deliver(ctx, user, account, actor, activity, to, cc)
 	return sl.True, nil
 }
 

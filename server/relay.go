@@ -5,7 +5,8 @@
 // that have completed a /mochi/2 hello with this host. Discover: AutoRelay
 // candidates come from net_relay_candidates - the configured (bootstrap)
 // relays, and peers whose publish carries a `relay` flag only to make up for
-// configured relays that are unreachable, full or not relaying.
+// configured relays that are unreachable, full, not relaying or refusing this
+// server's reservation.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -16,6 +17,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"sort"
 	"strings"
@@ -23,8 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	p2p_event "github.com/libp2p/go-libp2p/core/event"
 	p2p_network "github.com/libp2p/go-libp2p/core/network"
 	p2p_peer "github.com/libp2p/go-libp2p/core/peer"
+	p2p_eventbus "github.com/libp2p/go-libp2p/p2p/host/eventbus"
+	relay_client "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	pbv2 "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/pb"
 	relay "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 	multiaddr "github.com/multiformats/go-multiaddr"
@@ -56,6 +61,15 @@ const (
 	// relay_probe_timeout bounds a relay admission probe.
 	relay_probe_timeout = 5 * time.Second
 
+	// relay_backoff is how long AutoRelay leaves a relay alone after trying
+	// to reserve on it, granted or not: its default, set explicitly because
+	// net_relay_candidates leaves a relay out for as long.
+	relay_backoff = time.Hour
+
+	// relay_reserve_timeout bounds a reservation asked of a configured relay,
+	// as AutoRelay bounds its own.
+	relay_reserve_timeout = 10 * time.Second
+
 	// peer_greetings_maximum bounds the record of peers that completed a
 	// /mochi/2 hello with this host; past it the oldest is dropped. A dropped
 	// peer is probed again when it next asks the relay for anything.
@@ -83,6 +97,15 @@ var (
 	// stream, can join.
 	peer_greetings      = map[string]int64{}
 	peer_greetings_lock = &sync.Mutex{}
+
+	// relay_held is the relays AutoRelay holds a reservation on, as the
+	// host's event bus last said. relay_tried is when this host last knew
+	// AutoRelay to try a relay: it came to hold a reservation there, or the
+	// relay refused one this host asked for (relay_granted), as it does
+	// AutoRelay's. Both guarded by relay_held_lock.
+	relay_held      = map[string]bool{}
+	relay_tried     = map[string]int64{}
+	relay_held_lock = &sync.Mutex{}
 )
 
 // relay_metrics implements libp2p's relay MetricsTracer, surfacing live relay
@@ -467,7 +490,8 @@ func peer_relays_fresh() []string {
 	return out
 }
 
-// peer_relays_sweep drops stale relay flags. Called from the daily
+// peer_relays_sweep drops stale relay flags, and the tries of relays
+// AutoRelay has long since stopped leaving alone. Called from the daily
 // maintenance pass.
 func peer_relays_sweep() {
 	cutoff := now() - peer_relay_maximum_age
@@ -478,6 +502,14 @@ func peer_relays_sweep() {
 		}
 	}
 	peer_relays_lock.Unlock()
+	tried := now() - int64(relay_backoff/time.Second)
+	relay_held_lock.Lock()
+	for id, at := range relay_tried {
+		if at < tried {
+			delete(relay_tried, id)
+		}
+	}
+	relay_held_lock.Unlock()
 }
 
 // relay_addrinfo builds the dial target for a relay candidate from its
@@ -549,14 +581,98 @@ func relay_reachable(id string) bool {
 	return false
 }
 
+// relay_watch_reservations keeps relay_held as AutoRelay's reservations
+// change, from the relay addresses it tells the host's event bus of.
+func relay_watch_reservations() {
+	sub, err := net_me.EventBus().Subscribe(&p2p_event.EvtAutoRelayAddrsUpdated{}, p2p_eventbus.Name("relay reservations"))
+	if err != nil {
+		warn("Net unable to subscribe to relay reservation events: %v", err)
+		return
+	}
+	defer sub.Close()
+	for e := range sub.Out() {
+		relay_reservations_seen(e.(p2p_event.EvtAutoRelayAddrsUpdated).RelayAddrs)
+	}
+}
+
+// relay_reservations_seen records the relays AutoRelay holds a reservation
+// on, each named by its circuit addresses. One newly held was just tried.
+func relay_reservations_seen(addresses []multiaddr.Multiaddr) {
+	held := map[string]bool{}
+	for _, a := range addresses {
+		if id, err := a.ValueForProtocol(multiaddr.P_P2P); err == nil {
+			held[id] = true
+		}
+	}
+	relay_held_lock.Lock()
+	defer relay_held_lock.Unlock()
+	for id := range held {
+		if !relay_held[id] {
+			relay_tried[id] = now()
+		}
+	}
+	relay_held = held
+}
+
+// relay_reserve asks a relay for a reservation, as AutoRelay does. A variable
+// so tests stand in for the relay.
+var relay_reserve = func(ctx context.Context, ai p2p_peer.AddrInfo) error {
+	if net_me == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, relay_reserve_timeout)
+	defer cancel()
+	_, err := relay_client.Reserve(ctx, net_me, ai)
+	return err
+}
+
+// relay_granted says whether a configured relay can take one of the
+// reservations AutoRelay wants. AutoRelay does not say which relay refused
+// it, and leaves a relay it tried alone for relay_backoff, so a relay that
+// refused stays offered for that long, holding a place the shortfall would
+// otherwise fill. A relay AutoRelay holds a reservation on can. One it tried
+// within relay_backoff and holds none on cannot: it refused, or the
+// reservation was lost, and AutoRelay will not try it again until then.
+// Otherwise, while AutoRelay holds fewer than it wants, the relay is asked
+// for a reservation as AutoRelay would ask it, which it grants AutoRelay
+// again as a renewal; a refusal starts the backoff AutoRelay's own attempt
+// would. A failure to reach the relay is not a refusal.
+func relay_granted(ctx context.Context, ai p2p_peer.AddrInfo) bool {
+	id := ai.ID.String()
+	relay_held_lock.Lock()
+	held, short := relay_held[id], len(relay_held) < relay_wanted
+	tried, found := relay_tried[id]
+	relay_held_lock.Unlock()
+	switch {
+	case held:
+		return true
+	case found && tried > now()-int64(relay_backoff/time.Second):
+		return false
+	case !short:
+		return true
+	}
+	err := relay_reserve(ctx, ai)
+	if err == nil {
+		return true
+	}
+	var refusal relay_client.ReservationError
+	if errors.As(err, &refusal) && refusal.Status != pbv2.Status_CONNECTION_FAILED && ctx.Err() == nil {
+		debug("Net relay %q refused a reservation: %v", id, err)
+		relay_held_lock.Lock()
+		relay_tried[id] = now()
+		relay_held_lock.Unlock()
+	}
+	return false
+}
+
 // net_relay_candidates is the AutoRelay candidate source. AutoRelay reserves on
 // candidates picked at random from what it is given, so while at least
-// relay_wanted of the configured relays are reachable and announcing a relay
-// with room, those are all it is given; a relay that merely announces itself
-// could otherwise land both reservations and decide whether this server can be
-// reached at all. Only to make up the shortfall are peers that
-// announced a relay flag added, best first - lowest load tier, then nearest
-// latency bucket - and after them the configured relays left out.
+// relay_wanted of the configured relays are reachable, announcing a relay with
+// room and taking reservations, those are all it is given; a relay that merely
+// announces itself could otherwise land both reservations and decide whether
+// this server can be reached at all. Only to make up the shortfall are peers
+// that announced a relay flag added, best first - lowest load tier, then
+// nearest latency bucket - and after them the configured relays left out.
 func net_relay_candidates(ctx context.Context, num int) <-chan p2p_peer.AddrInfo {
 	out := make(chan p2p_peer.AddrInfo, num)
 	go func() {
@@ -598,9 +714,9 @@ func net_relay_candidates(ctx context.Context, num int) <-chan p2p_peer.AddrInfo
 		}
 
 		// Configured relays that announce a relay with room (below the full
-		// tier) and are not known unreachable; the rest - full, unreachable, or
-		// running no relay this host has heard of - wait behind the announced
-		// ones.
+		// tier), are not known unreachable and can take a reservation
+		// (relay_granted); the rest - full, unreachable, running no relay this
+		// host has heard of, or refusing it - wait behind the announced ones.
 		fresh := map[string]bool{}
 		for _, id := range peer_relays_fresh() {
 			fresh[id] = true
@@ -611,7 +727,7 @@ func net_relay_candidates(ctx context.Context, num int) <-chan p2p_peer.AddrInfo
 			if !ok {
 				continue
 			}
-			if fresh[bp.ID] && c.tier < relay_load_tier(100) && relay_reachable(bp.ID) {
+			if fresh[bp.ID] && c.tier < relay_load_tier(100) && relay_reachable(bp.ID) && relay_granted(ctx, c.ai) {
 				configured = append(configured, c)
 			} else {
 				others = append(others, c)

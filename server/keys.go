@@ -1134,6 +1134,7 @@ const signature_key_refresh = time.Minute
 
 type signature_key_entry struct {
 	public    string
+	owner     string // the actor the document the key was read from names
 	expires   time.Time
 	refreshed time.Time
 	signed    bool
@@ -1219,7 +1220,7 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 
 // signature_key_keep fetches a key and keeps what was learnt of it.
 func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, error) {
-	public, err := signature_key_read(ctx, key_id)
+	public, owner, err := signature_key_read(ctx, key_id)
 
 	signature_keys_lock.Lock()
 	defer signature_keys_lock.Unlock()
@@ -1232,7 +1233,7 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 	var limited *RateLimitError
 	switch {
 	case err == nil:
-		signature_keys[key_id] = signature_key_entry{public: public, expires: now.Add(resolve_cache_success), refreshed: entry.refreshed}
+		signature_keys[key_id] = signature_key_entry{public: public, owner: owner, expires: now.Add(resolve_cache_success), refreshed: entry.refreshed}
 	case errors.As(err, &limited):
 		// Refused by our own limiter: nothing was learnt about the key.
 	case found && entry.public != "" && now.Before(entry.expires):
@@ -1244,23 +1245,34 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 	return public, err
 }
 
-// signature_key_read reads the key from the actor document, uncached.
-func signature_key_read(ctx context.Context, key_id string) (string, error) {
+// signature_key_read reads the key from the actor document, uncached, with the
+// owner the document names for it, empty where it names none.
+func signature_key_read(ctx context.Context, key_id string) (string, string, error) {
 	key, err := signature_key_document(ctx, key_id)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	public, _ := key["publicKeyPem"].(string)
 	if public == "" {
-		return "", fmt.Errorf("actor document carries no key %s", key_id)
+		return "", "", fmt.Errorf("actor document carries no key %s", key_id)
 	}
-	return public, nil
+	owner, _ := key["owner"].(string)
+	return public, owner, nil
 }
 
 // signature_key_owner reads the owner the actor document names for a key: the
-// actor the key signs for. Uncached beyond the document fetch; asked only when
-// the key's URL is not the actor's own.
+// actor the key signs for. Asked only when the key's URL is not the actor's
+// own, as GoToSocial's is not, so once for each activity such a server sends:
+// the owner named by the document the kept key was read from is taken, and
+// the document is read again only where none was kept, so a burst of
+// activities costs the budget of requests to their server nothing more.
 func signature_key_owner(ctx context.Context, key_id string) (string, error) {
+	signature_keys_lock.Lock()
+	entry, found := signature_keys[key_id]
+	signature_keys_lock.Unlock()
+	if found && entry.public != "" && entry.owner != "" && time.Now().Before(entry.expires) {
+		return entry.owner, nil
+	}
 	key, err := signature_key_document(ctx, key_id)
 	if err != nil {
 		return "", err

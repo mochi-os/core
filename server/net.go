@@ -247,11 +247,13 @@ func net_start() {
 	// bootstraps. Our own relay service starts when AutoNAT finds us public.
 	// AutoRelay picks among the candidates it is given at random, so the source
 	// gives the configured relays alone while they have room, and the number it
-	// waits for is the number of relays it wants.
+	// waits for is the number of relays it wants. A relay it tried is left out
+	// for as long as AutoRelay leaves it alone.
 	opts = append(opts, p2p.EnableAutoRelayWithPeerSource(net_relay_candidates,
 		autorelay.WithNumRelays(relay_wanted),
 		autorelay.WithMinCandidates(relay_wanted),
-		autorelay.WithMaxCandidates(relay_candidates_maximum)))
+		autorelay.WithMaxCandidates(relay_candidates_maximum),
+		autorelay.WithBackoff(relay_backoff)))
 
 	net_me = must(p2p.New(opts...))
 	net_id = net_me.ID().String()
@@ -287,6 +289,9 @@ func net_start() {
 	// them so a flapping verdict doesn't churn the relay service.
 	go net_watch_reachability()
 	go net_reachability_manager()
+
+	// Watch event bus for the relays AutoRelay holds reservations on
+	go relay_watch_reservations()
 
 	// Start keepalive ping manager
 	go net_ping_manager()

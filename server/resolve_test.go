@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -370,6 +371,107 @@ func TestResolveSecureModeAccount(t *testing.T) {
 	d := resolve_test_install(t, map[string]string{finger: answer, lookup: details})
 	if _, err := author_resolve(context.Background(), actor); err == nil || d.fetches != 1 {
 		t.Errorf("a missing actor resolved, or WebFinger was asked: %v, fetches %d", err, d.fetches)
+	}
+}
+
+// TestResolveSecureModeSigned: a person resolved without their actor document
+// stands for a hosted account's signed lookup only briefly. A server in
+// secure mode that refused an unsigned fetch answers a signed one with the
+// document, and so the inbox a message to them is sent to; one that refused a
+// signed fetch, as GoToSocial does while it cannot yet fetch a new account's
+// key, answers the next a minute on. What a signed lookup finds then serves
+// every lookup, and where it finds nothing the person stays as found.
+func TestResolveSecureModeSigned(t *testing.T) {
+	const actor = "https://gts.example/users/bob"
+	finger := "https://gts.example/.well-known/webfinger?resource=" + url.QueryEscape(actor)
+	handle := "https://gts.example/.well-known/webfinger?resource=acct%3Abob%40gts.example"
+	answer := `{"subject":"acct:bob@gts.example","links":[{"rel":"self","type":"application/activity+json","href":"` + actor + `"}]}`
+	document := `{"id":"` + actor + `","type":"Person","preferredUsername":"bob","name":"Bob","inbox":"` + actor + `/inbox"}`
+	// verifies says the server can check a signature; down that it answers
+	// nothing.
+	var fetches int
+	verifies, down := true, false
+	install := func() {
+		resolve_test_install(t, map[string]string{})
+		resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+			fetches++
+			switch {
+			case down:
+				return nil, &resolve_refusal{Status: 503}
+			case address == finger || address == handle:
+				return []byte(answer), nil
+			case address == actor && (resolve_signed_by(ctx) == nil || !verifies):
+				return nil, &resolve_refusal{Status: 401}
+			case address == actor:
+				return []byte(document), nil
+			}
+			return nil, &resolve_refusal{Status: 404}
+		}
+	}
+	signing := resolve_signing(context.Background(), func(r *http.Request) {})
+	age := func(identifier string) {
+		resolve_lock.Lock()
+		entry := resolve_cache[identifier]
+		entry.signed = entry.signed.Add(-2 * resolve_cache_transient)
+		resolve_cache[identifier] = entry
+		resolve_lock.Unlock()
+	}
+
+	// An unsigned refusal does not stand for a signed lookup, by the
+	// account's URL or its handle.
+	for _, identifier := range []string{actor, "@bob@gts.example"} {
+		install()
+		r, err := author_resolve(context.Background(), identifier)
+		if err != nil || r.ID != actor || r.Inbox != "" {
+			t.Fatalf("CONTROL: %s unsigned resolved as %+v, %v: want the person WebFinger gives, without an inbox", identifier, r, err)
+		}
+		before := fetches
+		r, err = author_resolve(signing, identifier)
+		if err != nil || r.Inbox != actor+"/inbox" || fetches == before {
+			t.Errorf("THE POINT: %s signed resolved from the unsigned refusal as %+v, %v, so nothing could be sent to them", identifier, r, err)
+		}
+		before = fetches
+		for _, ctx := range []context.Context{signing, context.Background()} {
+			if r, err := author_resolve(ctx, identifier); err != nil || r.Inbox != actor+"/inbox" || fetches != before {
+				t.Errorf("what the signed lookup of %s found was not kept for every lookup: %+v, %v, %d more fetches", identifier, r, err, fetches-before)
+			}
+		}
+	}
+
+	// A refused signed fetch is kept a minute, then asked again.
+	install()
+	verifies = false
+	if r, err := author_resolve(signing, actor); err != nil || r.Inbox != "" {
+		t.Fatalf("CONTROL: a refused signed fetch resolved as %+v, %v: want the person WebFinger gives", r, err)
+	}
+	before := fetches
+	if r, err := author_resolve(signing, actor); err != nil || r.Inbox != "" || fetches != before {
+		t.Errorf("a signed lookup straight after a refused one fetched again (%d fetches): %+v, %v", fetches-before, r, err)
+	}
+	verifies = true
+	age(actor)
+	if r, err := author_resolve(signing, actor); err != nil || r.Inbox != actor+"/inbox" {
+		t.Errorf("THE POINT: one refused signed fetch left the person without an inbox past a minute: %+v, %v", r, err)
+	}
+
+	// A server that answers nothing leaves the person as found, and is not
+	// asked again for a minute.
+	install()
+	if r, err := author_resolve(context.Background(), actor); err != nil || r.Inbox != "" {
+		t.Fatalf("CONTROL: unsigned %+v, %v", r, err)
+	}
+	down = true
+	if r, err := author_resolve(signing, actor); err != nil || r.ID != actor {
+		t.Errorf("a signed lookup the server did not answer lost the person found before: %+v, %v", r, err)
+	}
+	before = fetches
+	if r, err := author_resolve(signing, actor); err != nil || r.ID != actor || fetches != before {
+		t.Errorf("a signed lookup straight after an unanswered one fetched again (%d fetches): %+v, %v", fetches-before, r, err)
+	}
+	down = false
+	age(actor)
+	if r, err := author_resolve(signing, actor); err != nil || r.Inbox != actor+"/inbox" {
+		t.Errorf("once the server answered, a signed lookup still had no inbox: %+v, %v", r, err)
 	}
 }
 

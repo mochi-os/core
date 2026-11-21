@@ -200,6 +200,34 @@ type resolve_entry struct {
 	value   *resolved
 	expires time.Time
 	failure error
+	// signed is when a lookup carrying a signer made the entry, zero where
+	// the lookup carried none.
+	signed time.Time
+}
+
+// resolve_partial says whether a fediverse person was resolved without their
+// actor document, from what WebFinger and the public account details say
+// (resolve_refused): it has no inbox, so nothing can be sent to them from it.
+func resolve_partial(r *resolved) bool {
+	return r != nil && r.Network == "fediverse" && r.Inbox == ""
+}
+
+// resolve_kept says whether a signed lookup takes a cached entry as it is.
+// A server in secure mode answers a signed fetch where it refused an unsigned
+// one, so neither a failure nor a person resolved without their document
+// stands for it; and a refusal of a signed fetch may pass, as while the server
+// cannot yet fetch a new account's key to check its signature, so a person it
+// left without their document is kept for that lookup a minute only, like a
+// failure that may pass. Otherwise one refusal would leave the person with no
+// inbox for a day, and nothing sent to them from anyone here.
+func resolve_kept(entry resolve_entry) bool {
+	if entry.value == nil {
+		return false
+	}
+	if !resolve_partial(entry.value) {
+		return true
+	}
+	return !entry.signed.IsZero() && time.Since(entry.signed) < resolve_cache_transient
 }
 
 // resolve_failure is how long a failed lookup is remembered.
@@ -309,12 +337,16 @@ const resolve_document_maximum = 512 << 10
 // author_resolve looks an identifier up, from the cache or the network.
 func author_resolve(ctx context.Context, identifier string) (*resolved, error) {
 	identifier = strings.TrimSpace(identifier)
+	var stamp time.Time
+	if resolve_signed_by(ctx) != nil {
+		stamp = time.Now()
+	}
+	// held is a person a signed lookup asks again about, which stands where
+	// the lookup finds nothing better.
+	var held *resolve_entry
 	resolve_lock.Lock()
 	if entry, found := resolve_cache[identifier]; found && time.Now().Before(entry.expires) {
-		// A failure remembered from an unsigned fetch does not bind a signed
-		// one: a server in secure mode answers the second where it refused
-		// the first.
-		if entry.value != nil || resolve_signed_by(ctx) == nil {
+		if stamp.IsZero() || resolve_kept(entry) {
 			resolve_lock.Unlock()
 			if entry.value == nil {
 				if entry.failure != nil {
@@ -323,6 +355,9 @@ func author_resolve(ctx context.Context, identifier string) (*resolved, error) {
 				return nil, fmt.Errorf("not resolved")
 			}
 			return entry.value, nil
+		}
+		if entry.value != nil {
+			held = &entry
 		}
 	}
 	resolve_lock.Unlock()
@@ -334,15 +369,24 @@ func author_resolve(ctx context.Context, identifier string) (*resolved, error) {
 		resolve_cache = map[string]resolve_entry{}
 	}
 	var limited *RateLimitError
-	if errors.As(err, &limited) {
+	switch {
+	case errors.As(err, &limited):
 		// Refused by our own limiter: nothing was learnt about the person,
 		// and the next lookup may go ahead.
-	} else if err != nil {
-		resolve_cache[identifier] = resolve_entry{nil, time.Now().Add(resolve_failure(err)), err}
-	} else {
-		resolve_cache[identifier] = resolve_entry{value, time.Now().Add(resolve_cache_success), nil}
+	case err != nil && held != nil:
+		// Nothing better: the person stays as found, and for a minute no
+		// other signed lookup asks again.
+		held.signed = stamp
+		resolve_cache[identifier] = *held
+	case err != nil:
+		resolve_cache[identifier] = resolve_entry{expires: time.Now().Add(resolve_failure(err)), failure: err, signed: stamp}
+	default:
+		resolve_cache[identifier] = resolve_entry{value: value, expires: time.Now().Add(resolve_cache_success), signed: stamp}
 	}
 	resolve_lock.Unlock()
+	if err != nil && held != nil {
+		return held.value, nil
+	}
 	return value, err
 }
 
@@ -607,9 +651,9 @@ func resolve_handle_kept(ctx context.Context, handle string) (string, error) {
 		// Refused by our own limiter, or the asking request gave up: nothing
 		// was learnt about the handle.
 	} else if err != nil {
-		resolve_handles[handle] = resolve_entry{nil, time.Now().Add(resolve_failure(err)), err}
+		resolve_handles[handle] = resolve_entry{expires: time.Now().Add(resolve_failure(err)), failure: err}
 	} else {
-		resolve_handles[handle] = resolve_entry{&resolved{Network: "bluesky", ID: did}, time.Now().Add(resolve_handle_success), nil}
+		resolve_handles[handle] = resolve_entry{value: &resolved{Network: "bluesky", ID: did}, expires: time.Now().Add(resolve_handle_success)}
 	}
 	return did, err
 }

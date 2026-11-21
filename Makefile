@@ -674,11 +674,15 @@ release-publish-sign:
 # generator pass, before the version-stamped files they point at arrive, so a
 # single pass leaves every download URL broken for the whole upload. Pass one
 # deletes nothing, so the previous build keeps the links resolving; pass two
-# repoints them and prunes with --delete-after. A development publish uploads
-# the apt tree alone, the only part it changed.
+# repoints them and prunes with --delete-after. The apt index waits for pass two
+# as well: rsync sends in sorted order, dists/ before pool/, so in one pass every
+# suite's index named packages still on their way, and an install during the
+# upload fetched files that were not there. A development publish uploads the
+# apt tree alone, the only part it changed.
+index = $(if $(publish),/dists/,/apt/dists/)
 release-publish-rsync:
 	@t0=$$(date +%s); \
-	rsync -av --exclude=/windows/mochi-server.msi --exclude=/android/mochi.apk \
+	rsync -av --exclude=/windows/mochi-server.msi --exclude=/android/mochi.apk --exclude=$(index) \
 	    ../packages/$(publish) root@yuzu.mochi-os.org:/srv/packages/$(publish) || exit 1; \
 	rsync -av --delete-after ../packages/$(publish) root@yuzu.mochi-os.org:/srv/packages/$(publish) || exit 1; \
 	echo ">>> rsync local->yuzu: $$(($$(date +%s)-t0))s" | tee -a $(timing)

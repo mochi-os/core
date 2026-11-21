@@ -145,8 +145,10 @@ fi
 # reliably across macOS versions.
 # pipefail above makes a cpio failure fail the build; its message stays on
 # stderr, since a silent short archive would still be signed and shipped.
-(cd "$ROOT_DIR" && find . | cpio -o --format odc | gzip -c) > "$COMP_DIR/Payload"
-(cd "$SCRIPTS_DIR" && find . | cpio -o --format odc | gzip -c) > "$COMP_DIR/Scripts"
+# Owned by root, as the Bom says: without --owner cpio records the account that
+# built the package, and launchd refuses a LaunchDaemons plist root does not own.
+(cd "$ROOT_DIR" && find . | cpio -o --format odc --owner 0:0 | gzip -c) > "$COMP_DIR/Payload"
+(cd "$SCRIPTS_DIR" && find . | cpio -o --format odc --owner 0:0 | gzip -c) > "$COMP_DIR/Scripts"
 
 # Calculate payload size in KB
 PAYLOAD_SIZE=$(du -sk "$ROOT_DIR" | cut -f1)

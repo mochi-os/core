@@ -21,6 +21,7 @@
 package main
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -65,8 +66,9 @@ var (
 )
 
 // xmpp_ask sends a request from Mochi's own sessions on an account and waits
-// for its answer, failing on an error answer.
-func xmpp_ask(a *xmpp_account, to jid.JID, kind string, inner string) (*xmpp_stanza, error) {
+// for its answer, failing on an error answer, on xmpp_query_timeout, or
+// once its caller no longer wants the answer.
+func xmpp_ask(ctx context.Context, a *xmpp_account, to jid.JID, kind string, inner string) (*xmpp_stanza, error) {
 	id := "ask-" + uid()
 	answer := make(chan *xmpp_stanza, 1)
 	xmpp_asks_lock.Lock()
@@ -86,6 +88,8 @@ func xmpp_ask(a *xmpp_account, to jid.JID, kind string, inner string) (*xmpp_sta
 		return s, nil
 	case <-time.After(xmpp_query_timeout):
 		return nil, fmt.Errorf("%s did not answer", to)
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%s was not waited for: %w", to, ctx.Err())
 	}
 }
 
@@ -243,6 +247,8 @@ func xmpp_room_echo(a *xmpp_account, id string) bool {
 // An xmpp_joining is a join waiting for the room: the nick asked for, and
 // what the room says until its history ends, kept to be told in one batch;
 // once the batch is queued, what the room says goes to the apps after it.
+// Once the join is settled, over is closed and outcome holds how it went,
+// for any other join of the room that waited for it.
 type xmpp_joining struct {
 	room    string
 	nick    string
@@ -252,13 +258,51 @@ type xmpp_joining struct {
 	events  []map[string]any
 	entered bool
 	closed  bool
+	over    chan struct{}
+	outcome error
 }
 
-// The joins waiting, by account and room.
+// The joins waiting, by account and room, one at a time for each; the rooms
+// being joined again after an error, which another error does not start
+// again; and the rooms Mochi's own sessions said they were leaving, for ten
+// minutes, by which the room's echo is told from the room putting the
+// account out.
 var (
 	xmpp_joinings      = map[string]*xmpp_joining{}
+	xmpp_rejoining     = map[string]bool{}
+	xmpp_leavings      = map[string]time.Time{}
 	xmpp_joinings_lock sync.Mutex
 )
+
+// xmpp_room_withdraw has Mochi's own sessions on an account leave a room
+// under a nick, kept as said so the room's echo is not taken for the account
+// being put out.
+func xmpp_room_withdraw(a *xmpp_account, room jid.JID, nick string) {
+	full, err := room.Bare().WithResource(nick)
+	if err != nil {
+		return
+	}
+	xmpp_joinings_lock.Lock()
+	for key, at := range xmpp_leavings {
+		if time.Since(at) > 10*time.Minute {
+			delete(xmpp_leavings, key)
+		}
+	}
+	xmpp_leavings[a.id+" "+strings.ToLower(room.Bare().String())] = time.Now()
+	xmpp_joinings_lock.Unlock()
+	xmpp_route(xmpp_make("presence", "", "type", "unavailable"), a.mochi(), full)
+}
+
+// xmpp_room_left reports whether Mochi's own sessions said they were leaving
+// a room, and forgets it: the room's echo comes once.
+func xmpp_room_left(a *xmpp_account, room string) bool {
+	key := a.id + " " + strings.ToLower(room)
+	xmpp_joinings_lock.Lock()
+	defer xmpp_joinings_lock.Unlock()
+	at, found := xmpp_leavings[key]
+	delete(xmpp_leavings, key)
+	return found && time.Since(at) <= 10*time.Minute
+}
 
 // xmpp_joining_of is the join waiting for a room, or nil.
 func xmpp_joining_of(a *xmpp_account, room string) *xmpp_joining {
@@ -297,15 +341,23 @@ func xmpp_room_presence(a *xmpp_account) string {
 // it and send its history - what came since a moment, or its latest messages
 // the first time. Once it has, the room is kept, and the apps are told of it,
 // of who is in it and of what it sent, in one batch ahead of anything the
-// room says after; with wait, the join returns once they have been told.
-func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, since int64, wait bool) error {
+// room says after; with wait, the join returns once they have been told. It
+// answers the nick the account went in under: a join of the room already
+// under way for the account is waited for and its outcome answered, since
+// the room's answer settles one join alone.
+func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, since int64, wait bool) (string, error) {
 	full, err := room.WithResource(nick)
 	if err != nil {
-		return fmt.Errorf("invalid nick")
+		return "", fmt.Errorf("invalid nick")
 	}
-	key := a.id + " " + room.String()
-	j := &xmpp_joining{room: room.String(), nick: nick, done: make(chan error, 1)}
+	key := a.id + " " + strings.ToLower(room.String())
+	j := &xmpp_joining{room: room.String(), nick: nick, done: make(chan error, 1), over: make(chan struct{})}
 	xmpp_joinings_lock.Lock()
+	if under := xmpp_joinings[key]; under != nil {
+		xmpp_joinings_lock.Unlock()
+		<-under.over
+		return under.nick, under.outcome
+	}
 	xmpp_joinings[key] = j
 	xmpp_joinings_lock.Unlock()
 	defer func() {
@@ -315,9 +367,19 @@ func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, si
 		}
 		xmpp_joinings_lock.Unlock()
 	}()
+	err = xmpp_room_await(a, j, room, full, name, since, wait)
+	j.outcome = err
+	close(j.over)
+	return nick, err
+}
+
+// xmpp_room_await sends a join and waits for the room, as xmpp_room_enter
+// describes; a join the room does not answer is withdrawn.
+func xmpp_room_await(a *xmpp_account, j *xmpp_joining, room jid.JID, full jid.JID, name string, since int64, wait bool) error {
+	var err error
 	history := `<history maxstanzas="20"/>`
 	if since > 0 {
-		history = `<history since="` + time.Unix(since, 0).UTC().Format(time.RFC3339) + `"/>`
+		history = `<history since="` + time.Unix(min(since, now()), 0).UTC().Format(time.RFC3339) + `"/>`
 	}
 	xmpp_route(xmpp_make("presence", `<x xmlns="`+xmpp_ns_muc+`">`+history+`</x>`+xmpp_room_presence(a)), a.mochi(), full)
 	select {
@@ -330,18 +392,21 @@ func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, si
 	events := j.events
 	if err != nil {
 		j.lock.Unlock()
-		if full, e := room.WithResource(nick); e == nil && !strings.Contains(err.Error(), "refused") {
-			xmpp_route(xmpp_make("presence", "", "type", "unavailable"), a.mochi(), full)
+		var refused xmpp_denial
+		if !errors.As(err, &refused) {
+			xmpp_room_withdraw(a, room, j.nick)
 		}
 		return err
 	}
+	// The room's latest message is as late as the history it replays says,
+	// but never later than now.
 	seen := since
 	for _, event := range events {
 		if event["kind"] == "message" {
-			seen = max(seen, as_int64(event["created"]))
+			seen = max(seen, min(as_int64(event["created"]), now()))
 		}
 	}
-	db_user_brief(a.user, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(account, room) do update set nick=excluded.nick, name=excluded.name, seen=max(seen, excluded.seen)", a.id, a.address.String(), room.String(), nick, name, seen, now())
+	db_user_brief(a.user, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(account, room) do update set nick=excluded.nick, name=excluded.name, seen=min(max(seen, excluded.seen), excluded.created)", a.id, a.address.String(), room.String(), j.nick, name, seen, now())
 	batch := append([]map[string]any{{"kind": "room", "conversation": "xmpp:" + room.String(), "room": true, "name": name}}, events...)
 	told := make(chan struct{})
 	user, account := a.user, a.id
@@ -361,8 +426,8 @@ func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, si
 
 // xmpp_room_name is a room's name as discovery gives it, else its local
 // part, and whether the address is a room at all.
-func xmpp_room_name(a *xmpp_account, room jid.JID) (string, bool, error) {
-	answer, err := xmpp_ask(a, room, "get", `<query xmlns="`+xmpp_ns_info+`"/>`)
+func xmpp_room_name(ctx context.Context, a *xmpp_account, room jid.JID) (string, bool, error) {
+	answer, err := xmpp_ask(ctx, a, room, "get", `<query xmlns="`+xmpp_ns_info+`"/>`)
 	if err != nil {
 		return "", false, err
 	}
@@ -389,7 +454,7 @@ func xmpp_room_name(a *xmpp_account, room jid.JID) (string, bool, error) {
 // bookmarks too, answering its conversation and name. The apps hear of the
 // room, who is in it and its recent past before the join returns. An address
 // that is not a room is refused.
-func xmpp_room_join(a *xmpp_account, address string) (string, string, error) {
+func xmpp_room_join(ctx context.Context, a *xmpp_account, address string) (string, string, error) {
 	room, err := xmpp_address(address)
 	if err != nil || room.Localpart() == "" {
 		return "", "", xmpp_unknown{"invalid address"}
@@ -398,7 +463,7 @@ func xmpp_room_join(a *xmpp_account, address string) (string, string, error) {
 	if j := xmpp_joined_of(a, room.String()); j != nil {
 		return "xmpp:" + j.room, j.name, nil
 	}
-	name, conference, err := xmpp_room_name(a, room)
+	name, conference, err := xmpp_room_name(ctx, a, room)
 	if err != nil {
 		return "", "", xmpp_unknown{"the room could not be reached: " + err.Error()}
 	}
@@ -419,8 +484,9 @@ func xmpp_room_join(a *xmpp_account, address string) (string, string, error) {
 func xmpp_room_seat(a *xmpp_account, room jid.JID, nick string, name string, since int64, wait bool) (string, error) {
 	var err error
 	for _, candidate := range xmpp_nicks(nick) {
-		if err = xmpp_room_enter(a, room, candidate, name, since, wait); !xmpp_taken(err) {
-			return candidate, err
+		var taken string
+		if taken, err = xmpp_room_enter(a, room, candidate, name, since, wait); !xmpp_taken(err) {
+			return taken, err
 		}
 	}
 	return "", err
@@ -441,6 +507,65 @@ func xmpp_room_leave(a *xmpp_account, room string) {
 	}
 }
 
+// xmpp_rooms_gone has Mochi's own sessions on an account that is going leave
+// every room they are in, each kept no longer before it is told, so its
+// answer is not taken for the account being put out.
+func xmpp_rooms_gone(a *xmpp_account) {
+	db := db_user(a.user, "networks")
+	defer db.close()
+	rows, _ := db.rows("select room, nick from joined where account=?", a.id)
+	db.exec("delete from joined where account=?", a.id)
+	for _, row := range rows {
+		if full, err := jid.Parse(row_string(row, "room") + "/" + row_string(row, "nick")); err == nil {
+			xmpp_route(xmpp_make("presence", "", "type", "unavailable"), a.mochi(), full)
+		}
+	}
+}
+
+// xmpp_rooms_elsewhere are the rooms on other servers an account is known
+// to be in: those Mochi's own sessions are in, and those in its bookmarks,
+// which its clients join. A room it is of but was never known to be in is
+// not among them.
+func xmpp_rooms_elsewhere(a *xmpp_account) []jid.JID {
+	db := db_user(a.user, "networks")
+	defer db.close()
+	joined, _ := db.rows("select room from joined where account=?", a.id)
+	bookmarked, _ := db.rows("select item as room from items where account=? and node=?", a.id, xmpp_ns_bookmarks)
+	seen := map[string]bool{}
+	var out []jid.JID
+	for _, row := range append(joined, bookmarked...) {
+		room, err := jid.Parse(row_string(row, "room"))
+		if err != nil || room.Localpart() == "" {
+			continue
+		}
+		room = room.Bare()
+		key := strings.ToLower(room.String())
+		if seen[key] || xmpp_local(room.Domainpart()) {
+			continue
+		}
+		seen[key] = true
+		out = append(out, room)
+	}
+	return out
+}
+
+// xmpp_room_unregister asks a room on another server to drop the account's
+// affiliation with it (XEP-0045 7.10), since a room keeps its members by
+// address and the address may be someone else's next. It goes through the
+// delivery queue, as a change to a subscription does
+// (xmpp_subscription_send), which keeps it until the room's server has
+// answered the ping that follows it.
+func xmpp_room_unregister(a *xmpp_account, room jid.JID) {
+	address := strings.ToLower(room.Bare().String())
+	inbox := "xmpp:" + address + "#register"
+	host := "xmpp:" + strings.ToLower(room.Domainpart())
+	body := xmpp_make("iq", `<query xmlns="jabber:iq:register"><remove/></query>`, "type", "set", "id", "unregister-"+uid(), "from", a.mochi().String(), "to", address).text(xmpp_ns_server)
+	db := networks_database()
+	db.exec("delete from deliveries where network='xmpp' and account=? and inbox=?", a.id, inbox)
+	db.exec("insert into deliveries (id, user, account, network, inbox, host, body, next, created, address) values (?, ?, ?, 'xmpp', ?, ?, ?, ?, ?, ?)", uid(), a.user.UID, a.id, inbox, host, body, delivery_held(db, host), now(), address)
+	delivery_wake()
+}
+
 // xmpp_room_create makes a room on the account's domain's room service for
 // people: persistent, members only, each person's address shown to the
 // others, the account its owner and each person a member, invited by the
@@ -455,8 +580,8 @@ func xmpp_room_create(a *xmpp_account, people []jid.JID, name string) (string, e
 		return "", err
 	}
 	conference_make(room.String(), name, a.address)
-	nick := a.address.Localpart()
-	if err := xmpp_room_enter(a, room, nick, name, 0, false); err != nil {
+	nick, err := xmpp_room_enter(a, room, a.address.Localpart(), name, 0, false)
+	if err != nil {
 		return "", err
 	}
 	xmpp_bookmark_keep(a, room.String(), name, nick)
@@ -484,7 +609,7 @@ func xmpp_room_in(a *xmpp_account, s *xmpp_stanza, from jid.JID) {
 	switch {
 	case kind == "error":
 		if joined != nil && from.Resourcepart() == "" && xmpp_condition(s) == "not-acceptable" {
-			go xmpp_room_rejoin(a, joined)
+			xmpp_room_recover(a, joined)
 		}
 		return
 	case kind != "groupchat":
@@ -544,9 +669,12 @@ func xmpp_room_in(a *xmpp_account, s *xmpp_stanza, from jid.JID) {
 	if joining != nil && joining.add(events...) {
 		return
 	}
+	// The room's latest message, a live one, came now, whatever time it
+	// claims.
 	for _, event := range events {
 		if event["kind"] == "message" {
-			db_user_brief(a.user, "networks").exec("update joined set seen=max(seen, ?) where account=? and room=?", as_int64(event["created"]), a.id, room)
+			db_user_brief(a.user, "networks").exec("update joined set seen=? where account=? and room=?", now(), a.id, room)
+			break
 		}
 	}
 	xmpp_tell(a, events)
@@ -554,8 +682,12 @@ func xmpp_room_in(a *xmpp_account, s *xmpp_stanza, from jid.JID) {
 
 // xmpp_room_heard takes a room's presence for Mochi's own sessions: whether a
 // join worked, who is in the room and in what role, and the account being
-// put out of it, which the apps hear as the room left. It reports whether the
-// presence was a room's.
+// put out of it, which the apps hear as the room left. The account is put out
+// only where the room says so: put out (307), banned (301), no longer a
+// member (321), the room become for members (322), or the room ended. Its
+// echo of Mochi's own sessions leaving, a nick changed (303), the service
+// going down (332) or no reason given leave the room kept, and the next check
+// joins it again. It reports whether the presence was a room's.
 func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 	room := from.Bare().String()
 	joining := xmpp_joining_of(a, room)
@@ -582,11 +714,21 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 			joining.finish(xmpp_denial{xmpp_condition(s)})
 		}
 	case self && p.Type == "unavailable":
+		var ended struct {
+			User *struct {
+				Destroy *struct{} `xml:"destroy"`
+			} `xml:"http://jabber.org/protocol/muc#user x"`
+		}
+		s.decode(&ended)
+		removed := codes["307"] || codes["301"] || codes["321"] || codes["322"] || (ended.User != nil && ended.User.Destroy != nil)
+		if !removed && xmpp_room_left(a, room) {
+			return true
+		}
 		if joining != nil {
 			joining.finish(fmt.Errorf("the room put the account out"))
 			return true
 		}
-		if codes["303"] {
+		if !removed {
 			return true
 		}
 		db_user_brief(a.user, "networks").exec("delete from joined where account=? and room=?", a.id, room)
@@ -646,6 +788,28 @@ func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 		return err
 	}
 	return nil
+}
+
+// xmpp_room_recover joins a room again that has said it no longer has the
+// account in it, unless a join or another such rejoin of it is under way:
+// one error after another starts one rejoin.
+func xmpp_room_recover(a *xmpp_account, j *xmpp_joined) {
+	key := a.id + " " + strings.ToLower(j.room)
+	xmpp_joinings_lock.Lock()
+	if xmpp_joinings[key] != nil || xmpp_rejoining[key] {
+		xmpp_joinings_lock.Unlock()
+		return
+	}
+	xmpp_rejoining[key] = true
+	xmpp_joinings_lock.Unlock()
+	go func() {
+		defer func() {
+			xmpp_joinings_lock.Lock()
+			delete(xmpp_rejoining, key)
+			xmpp_joinings_lock.Unlock()
+		}()
+		xmpp_room_rejoin(a, j)
+	}()
 }
 
 // xmpp_rooms_retry tries again the rooms not joined at start for a passing
@@ -709,7 +873,7 @@ func xmpp_rooms_check(start bool) {
 			if err != nil {
 				continue
 			}
-			if _, err := xmpp_ask(a, full, "get", `<ping xmlns="`+xmpp_ns_ping+`"/>`); err != nil {
+			if _, err := xmpp_ask(context.Background(), a, full, "get", `<ping xmlns="`+xmpp_ns_ping+`"/>`); err != nil {
 				xmpp_room_rejoin(a, j)
 			}
 		}

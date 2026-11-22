@@ -1229,8 +1229,9 @@ func TestAtprotoProfilePinned(t *testing.T) {
 		return named, nil
 	}
 	apps_lock.Lock()
-	apps["pins"] = &App{id: "pins", internal: &AppVersion{Functions: map[string]AppFunction{"atproto/featured": {Function: "featured"}}}}
+	apps["pins"] = &App{id: "pins", internal: &AppVersion{Services: []string{"feeds"}, Functions: map[string]AppFunction{"atproto/featured": {Function: "featured"}}}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	saved_delay := account_change_delay
 	t.Cleanup(func() {
 		account_changing_lock.Lock()
@@ -1244,6 +1245,7 @@ func TestAtprotoProfilePinned(t *testing.T) {
 		apps_lock.Lock()
 		delete(apps, "pins")
 		apps_lock.Unlock()
+		resolution_invalidate()
 	})
 
 	featured := func(thread *sl.Thread, account string) error {

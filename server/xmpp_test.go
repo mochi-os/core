@@ -351,12 +351,300 @@ func TestXMPPInvitationNamed(t *testing.T) {
 	}
 	log := &inbound_log{}
 	log.install(t)
+	xmpp_names_reset(t)
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
 	decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
 	invite := log.find(t, "invite", nil)
-	if invite["conversation"] != "xmpp:0a1b2c@rooms.example.org" || invite["name"] != "Book club" {
-		t.Errorf("THE POINT: the invitation as chat hears it: %v", invite)
+	if invite["conversation"] != "xmpp:0a1b2c@rooms.example.org" || invite["name"] != "0a1b2c" {
+		t.Errorf("THE POINT: the invitation as chat hears it at once, named by its room's local part: %v", invite)
+	}
+	named := log.find(t, "named", nil)
+	if named["conversation"] != "xmpp:0a1b2c@rooms.example.org" || named["name"] != "Book club" {
+		t.Errorf("THE POINT: the room's name told once it answers: %v", named)
+	}
+}
+
+// xmpp_names_reset forgets the rooms' names asked in another test.
+func xmpp_names_reset(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		xmpp_names_lock.Lock()
+		xmpp_names = map[string]xmpp_asked{}
+		xmpp_names_lock.Unlock()
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// TestXMPPInvitationNotAwaited: an invitation to a room whose server never
+// answers holds up nothing the session hears after it, on a linked account
+// as on a hosted one; it keeps its room's local part as its name.
+func TestXMPPInvitationNotAwaited(t *testing.T) {
+	t.Run("linked", func(t *testing.T) {
+		alice := create_linked_test_env(t)
+		fake := create_xmpp_fake(t, "secret",
+			`<message xmlns="jabber:client" id="i1" from="silent@rooms.example.org" to="alice@example.org"><x xmlns="http://jabber.org/protocol/muc#user"><invite from="bob@example.org/phone"/></x></message>`,
+			`<message xmlns="jabber:client" type="chat" id="m1" from="bob@example.org/phone" to="alice@example.org"><body>After it</body></message>`)
+		// The room's answer is held until the test ends.
+		held := make(chan struct{})
+		t.Cleanup(func() { close(held) })
+		fake.answer = func(text string) []string {
+			if !strings.HasPrefix(text, "<iq") {
+				return nil
+			}
+			if strings.Contains(text, "silent@rooms.example.org") {
+				<-held
+			}
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		}
+		log := &inbound_log{}
+		log.install(t)
+		xmpp_names_reset(t)
+		decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+		if invite := log.find(t, "invite", nil); invite["name"] != "silent" {
+			t.Errorf("THE POINT: the invitation named by its room's local part: %v", invite)
+		}
+		log.find(t, "message", func(e map[string]any) bool { return e["body"] == "After it" })
+	})
+	t.Run("hosted", func(t *testing.T) {
+		env := create_xmpp_server_env(t)
+		saved := xmpp_query_timeout
+		xmpp_query_timeout = 10 * time.Second
+		t.Cleanup(func() { xmpp_query_timeout = saved })
+		// The room's server takes the link and never answers.
+		remote := env.remote(t, "remote.test")
+		if _, answer := remote.link(t, false); answer != "valid" {
+			t.Fatalf("the remote's link refused: %s", answer)
+		}
+		xmpp_names_reset(t)
+		a := &xmpp_account{user: env.bob, id: "x2", address: jid.MustParse("bob@example.com")}
+		xmpp_tell(a, []map[string]any{{"kind": "invite", "conversation": "xmpp:silent@remote.test", "from": "xmpp:alice@example.com", "name": "silent"}})
+		xmpp_tell(a, []map[string]any{{"kind": "message", "conversation": "xmpp:alice@example.com", "from": "xmpp:alice@example.com", "id": "m1", "body": "After it"}})
+		if invite := env.log.find(t, "invite", nil); invite["name"] != "silent" {
+			t.Errorf("THE POINT: the invitation named by its room's local part: %v", invite)
+		}
+		env.log.find(t, "message", func(e map[string]any) bool { return e["body"] == "After it" })
+	})
+}
+
+// TestXMPPInvitationNamingGivesUp: a hosted account's question for a room's
+// name gives up when the lookup's own time runs out, freeing its place among
+// the few asked at once, rather than waiting on a room that never answers
+// for as long as any question may take.
+func TestXMPPInvitationNamingGivesUp(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	saved_query, saved_naming := xmpp_query_timeout, xmpp_naming_timeout
+	xmpp_query_timeout, xmpp_naming_timeout = 30*time.Second, 300*time.Millisecond
+	t.Cleanup(func() { xmpp_query_timeout, xmpp_naming_timeout = saved_query, saved_naming })
+	// The room's server takes the link and never answers.
+	remote := env.remote(t, "remote.test")
+	if _, answer := remote.link(t, false); answer != "valid" {
+		t.Fatalf("the remote's link refused: %s", answer)
+	}
+	xmpp_names_reset(t)
+	a := &xmpp_account{user: env.bob, id: "x2", address: jid.MustParse("bob@example.com")}
+	xmpp_tell(a, []map[string]any{{"kind": "invite", "conversation": "xmpp:silent@remote.test", "from": "xmpp:alice@example.com", "name": "silent"}})
+	env.log.find(t, "invite", nil)
+	wait(t, "THE POINT: the unanswered question given up within the lookup's time, its place freed", func() bool {
+		xmpp_names_lock.Lock()
+		asked := xmpp_names["x2|silent@remote.test"].asked
+		xmpp_names_lock.Unlock()
+		return asked != 0 && len(xmpp_naming) == 0
+	})
+}
+
+// TestXMPPEmitEnded: a session that has ended takes no more events, rather
+// than holding whatever hands them on for ever.
+func TestXMPPEmitEnded(t *testing.T) {
+	c := &xmpp_client{queue: make(chan []map[string]any, 1), done: make(chan struct{})}
+	c.emit([]map[string]any{{"kind": "typing"}})
+	close(c.done)
+	returned := make(chan struct{})
+	go func() {
+		c.emit([]map[string]any{{"kind": "typing"}})
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("THE POINT: an event for a session that ended held its sender")
+	}
+}
+
+// TestXMPPEventsEncrypted: a correction, a withdrawal and a reaction say
+// whether the account's device read them encrypted.
+func TestXMPPEventsEncrypted(t *testing.T) {
+	from := jid.MustParse("bob@example.org/phone")
+	for _, inner := range []string{
+		`<body>New text</body><replace xmlns="urn:xmpp:message-correct:0" id="X"/>`,
+		`<retract xmlns="urn:xmpp:message-retract:1" id="X"/>`,
+		`<reactions xmlns="urn:xmpp:reactions:0" id="X"><reaction>+</reaction></reactions>`,
+	} {
+		for _, opened := range []bool{false, true} {
+			m := omemo_test_message(t, `<message from="bob@example.org/phone" type="chat" id="c1">`+inner+`</message>`)
+			if opened {
+				// As the device gives a message what it read in the original
+				// version, the stanza's elements beside it.
+				omemo_apply(m, omemo_legacy, "New text")
+			}
+			events := xmpp_events(m, nil, from, "xmpp:bob@example.org", "xmpp:bob@example.org", "", "", false)
+			if len(events) != 1 || events[0]["encrypted"] != opened {
+				t.Errorf("THE POINT: %s read encrypted %v: %v", inner, opened, events)
+			}
+		}
+	}
+}
+
+// TestXMPPModeration: a withdrawal is the room's moderation only where it
+// says so (XEP-0425, either version) from the room's own address; the same
+// from someone in the room, or a plain withdrawal, is not. A Matrix
+// redaction, which the room's rules allowed before it came, is.
+func TestXMPPModeration(t *testing.T) {
+	for _, c := range []struct {
+		from, inner string
+		moderated   bool
+	}{
+		{"club@rooms.example.org", `<retract xmlns="urn:xmpp:message-retract:1" id="X"><moderated xmlns="urn:xmpp:message-moderate:1" by="club@rooms.example.org/mod"/><reason>Spam</reason></retract>`, true},
+		{"club@rooms.example.org", `<apply-to xmlns="urn:xmpp:fasten:0" id="X"><moderated xmlns="urn:xmpp:message-moderate:0" by="club@rooms.example.org/mod"><retract xmlns="urn:xmpp:message-retract:0"/></moderated></apply-to>`, true},
+		{"club@rooms.example.org/mallory", `<retract xmlns="urn:xmpp:message-retract:1" id="X"><moderated xmlns="urn:xmpp:message-moderate:1" by="club@rooms.example.org/mallory"/></retract>`, false},
+		{"club@rooms.example.org/mallory", `<retract xmlns="urn:xmpp:message-retract:1" id="X"/>`, false},
+	} {
+		m := omemo_test_message(t, `<message from="`+c.from+`" type="groupchat" id="w1">`+c.inner+`</message>`)
+		from := jid.MustParse(c.from)
+		events := xmpp_events(m, nil, from, "xmpp:club@rooms.example.org", "xmpp:"+c.from, from.Resourcepart(), "", false)
+		if len(events) != 1 || events[0]["kind"] != "delete" || events[0]["id"] != "X" || events[0]["moderated"] != c.moderated {
+			t.Errorf("THE POINT: a withdrawal from %s moderation %v: %v", c.from, c.moderated, events)
+		}
+	}
+	state := &matrix_state{user: "@me:example.org"}
+	if event := state.timeline("!room:example.org", &matrix_event{Type: "m.room.redaction", Sender: "@mod:example.org", Redacts: "$x"}); event == nil || event["moderated"] != true {
+		t.Errorf("THE POINT: a Matrix redaction as the room's moderation: %v", event)
+	}
+}
+
+// TestXMPPDelayStamped: a message's own delay is taken only from whoever may
+// stamp it - the room for its message, the account's own server or archive
+// for a message between people - and a delay a forwarder gives apart from
+// the message is its own; none is ever later than now.
+func TestXMPPDelayStamped(t *testing.T) {
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	future := "2099-01-01T00:00:00Z"
+	for _, c := range []struct {
+		kind, from, stamper, stamp string
+		taken                      bool
+	}{
+		{"groupchat", "club@rooms.example.org/bob", "club@rooms.example.org", past, true},
+		{"groupchat", "club@rooms.example.org/bob", "rooms.example.org", past, true},
+		{"groupchat", "club@rooms.example.org/bob", "bob@example.org", past, false},
+		{"groupchat", "club@rooms.example.org/bob", "club@rooms.example.org/bob", past, false},
+		{"groupchat", "club@rooms.example.org/bob", "", past, false},
+		{"chat", "bob@remote.test/phone", "example.org", past, true},
+		{"chat", "bob@remote.test/phone", "alice@example.org", past, true},
+		{"chat", "bob@remote.test/phone", "remote.test", past, false},
+		{"chat", "bob@remote.test/phone", "bob@remote.test", past, false},
+	} {
+		m := omemo_test_message(t, `<message from="`+c.from+`" to="alice@example.org/mochi" type="`+c.kind+`" id="d1"><body>Hi</body><delay xmlns="urn:xmpp:delay" from="`+c.stamper+`" stamp="`+c.stamp+`"/></message>`)
+		from := jid.MustParse(c.from)
+		events := xmpp_events(m, m.Delay, from, "xmpp:club@rooms.example.org", "xmpp:"+c.from, "", "", false)
+		stamped := as_int64(events[len(events)-1]["created"]) < now()-60
+		if stamped != c.taken {
+			t.Errorf("THE POINT: a %s message's delay stamped by %q taken %v: %v", c.kind, c.stamper, c.taken, events)
+		}
+	}
+	m := omemo_test_message(t, `<message from="club@rooms.example.org/bob" to="alice@example.org" type="groupchat" id="d2"><body>Hi</body><delay xmlns="urn:xmpp:delay" from="club@rooms.example.org" stamp="`+future+`"/></message>`)
+	if created := as_int64(xmpp_events(m, m.Delay, jid.MustParse("club@rooms.example.org/bob"), "xmpp:club@rooms.example.org", "xmpp:club@rooms.example.org/bob", "bob", "", false)[0]["created"]); created > now() {
+		t.Errorf("THE POINT: a message's time never later than now: %d", created)
+	}
+	forwarded := &xmpp_delay{Stamp: future}
+	if created := as_int64(xmpp_events(m, forwarded, jid.MustParse("club@rooms.example.org/bob"), "xmpp:club@rooms.example.org", "xmpp:club@rooms.example.org/bob", "bob", "", false)[0]["created"]); created > now() {
+		t.Errorf("THE POINT: a forwarder's time never later than now: %d", created)
+	}
+	forwarded.Stamp = past
+	if created := as_int64(xmpp_events(m, forwarded, jid.MustParse("club@rooms.example.org/bob"), "xmpp:club@rooms.example.org", "xmpp:club@rooms.example.org/bob", "bob", "", false)[0]["created"]); created >= now()-60 {
+		t.Errorf("THE POINT: a forwarder's delay taken: %d", created)
+	}
+}
+
+// TestXMPPRoomSeen: a linked account keeps when a room's latest message came
+// never later than now, a time kept from the future giving way, and asks for
+// a room's history since no later than now.
+func TestXMPPRoomSeen(t *testing.T) {
+	alice := create_linked_test_env(t)
+	saved := xmpp_query_timeout
+	xmpp_query_timeout = time.Second
+	t.Cleanup(func() { xmpp_query_timeout = saved })
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		if strings.HasPrefix(text, "<iq") {
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		}
+		return nil
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	row, _ := db_user_brief(alice, "user").row("select * from accounts where id=?", id)
+	c, err := linked_client(linked_from(alice, row))
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := "club@rooms.example.org"
+	c.keep(room, "alice", "Club")
+	c.seen(room, now()+86400*365*70)
+	if seen := as_int64(xmpp_rooms(c.l)[room]["seen"]); seen > now() {
+		t.Errorf("THE POINT: a room's latest message kept as come from the future: %d", seen)
+	}
+	rooms := xmpp_rooms(c.l)
+	rooms[room]["seen"] = now() + 86400*365*70
+	c.l.store("rooms", rooms)
+	c.seen(room, now()-10)
+	if seen := as_int64(xmpp_rooms(c.l)[room]["seen"]); seen > now() {
+		t.Errorf("THE POINT: a time kept from the future gives way: %d", seen)
+	}
+	c.join(context.Background(), room, "alice", now()+86400*365*70)
+	joins := fake.heard(`to="club@rooms.example.org/alice"`, "<history ")
+	if len(joins) == 0 || strings.Contains(joins[0], "2096") || strings.Contains(joins[0], "2095") || !strings.Contains(joins[0], time.Now().UTC().Format("2006-01-02")) {
+		t.Errorf("THE POINT: the room's history asked for since no later than now: %v", joins)
+	}
+}
+
+// TestXMPPFallbacks: a reply's fallback cuts what it marks from a message in
+// the clear; from a body read in OMEMO 2 only the envelope's fallbacks cut;
+// from one read in the original version, which carries none inside, only a
+// quote of the message replied to at its start is cut.
+func TestXMPPFallbacks(t *testing.T) {
+	cut := `<fallback xmlns="urn:xmpp:fallback:0" for="urn:xmpp:reply:0"><body start="3" end="7"/></fallback>`
+	quote := `<fallback xmlns="urn:xmpp:fallback:0" for="urn:xmpp:reply:0"><body start="0" end="9"/></fallback>`
+	reply := `<reply xmlns="urn:xmpp:reply:0" id="r1"/>`
+	clear := omemo_test_message(t, `<message><body>do not pay</body>`+cut+`</message>`)
+	if text := clear.text(); text != "do pay" {
+		t.Errorf("a message in the clear cut where its fallback marks: %q", text)
+	}
+	legacy := omemo_test_message(t, `<message><body>fallback</body>`+reply+cut+`</message>`)
+	omemo_apply(legacy, omemo_legacy, "do not pay")
+	if text := legacy.text(); text != "do not pay" {
+		t.Errorf("THE POINT: a body read in the original version not cut by a fallback outside its encryption: %q", text)
+	}
+	quoted := omemo_test_message(t, `<message><body>fallback</body>`+reply+quote+`</message>`)
+	omemo_apply(quoted, omemo_legacy, "> quoted\nanswer")
+	if text := quoted.text(); text != "answer" {
+		t.Errorf("THE POINT: the quote of the message replied to cut: %q", text)
+	}
+	unreplied := omemo_test_message(t, `<message><body>fallback</body>`+quote+`</message>`)
+	omemo_apply(unreplied, omemo_legacy, "> quoted\nanswer")
+	if text := unreplied.text(); text != "> quoted\nanswer" {
+		t.Errorf("THE POINT: a quote cut where the message replies to nothing: %q", text)
+	}
+	current := omemo_test_message(t, `<message><body>fallback</body>`+cut+`</message>`)
+	omemo_apply(current, omemo_current, `<body xmlns="jabber:client">do not pay</body>`)
+	if text := current.text(); text != "do not pay" {
+		t.Errorf("THE POINT: a body read in OMEMO 2 not cut by a fallback outside its envelope: %q", text)
+	}
+	inner := omemo_test_message(t, `<message><body>fallback</body></message>`)
+	omemo_apply(inner, omemo_current, `<body xmlns="jabber:client">&gt; quoted&#10;answer</body>`+reply+quote)
+	if text := inner.text(); text != "answer" {
+		t.Errorf("THE POINT: a body read in OMEMO 2 cut by its envelope's fallback: %q", text)
 	}
 }
 

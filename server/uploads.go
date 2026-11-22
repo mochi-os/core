@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -225,6 +226,41 @@ func xmpp_upload_put(c *gin.Context, user *User, row map[string]any) {
 
 // xmpp_uploads_lock takes the slots one put at a time.
 var xmpp_uploads_lock sync.Mutex
+
+// xmpp_uploads_gone drops the files a hosted account's clients uploaded, and
+// those chat sent through it, with the account: their addresses answer not
+// found from then.
+func xmpp_uploads_gone(user *User, account string) {
+	rows, _ := networks_database().rows("select id from uploads where user=? and account=?", user.UID, account)
+	xmpp_uploads_remove(user, rows)
+}
+
+// xmpp_uploads_user_gone drops every file kept for a user's uploads, the
+// relayed rooms' among them, with the user.
+func xmpp_uploads_user_gone(user *User) {
+	rows, _ := networks_database().rows("select id from uploads where user=?", user.UID)
+	xmpp_uploads_remove(user, rows)
+}
+
+// xmpp_uploads_remove removes uploads, their files' room given back to the
+// user's storage.
+func xmpp_uploads_remove(user *User, rows []map[string]any) {
+	if len(rows) == 0 {
+		return
+	}
+	db := networks_database()
+	root, err := os.OpenRoot(filepath.Dir(media_path(user, "upload")))
+	if err == nil {
+		defer root.Close()
+	}
+	for _, row := range rows {
+		id := row_string(row, "id")
+		if root != nil {
+			storage_remove(root, user.UID, id)
+		}
+		db.exec("delete from uploads where id=?", id)
+	}
+}
 
 // xmpp_uploads_prune drops the slots never used.
 func xmpp_uploads_prune() {

@@ -1634,9 +1634,9 @@ func account_profile_flag(db *DB, id string) bool {
 
 // accounts_shown_changed follows a change to the accounts the user shows on
 // their profile: every hosted fediverse account's document links them, and
-// each app that keeps the user's friends told of them (People, which gives
-// friends' servers the XMPP and Matrix addresses among them) is asked to tell
-// them, after the change and apart from the caller.
+// the app that keeps the user's friends (the friends service's: People, which
+// gives friends' servers the XMPP and Matrix addresses among them) is asked to
+// tell them, after the change and apart from the caller.
 func accounts_shown_changed(user *User) {
 	for _, row := range accounts_hosted(user, "fediverse") {
 		if !account_group(row) {
@@ -1647,20 +1647,18 @@ func accounts_shown_changed(user *User) {
 	if identity == nil {
 		return
 	}
-	found := apps_for_function(user, "profile/accounts")
-	if len(found) == 0 {
+	app := app_for_function(user, "profile/accounts")
+	if app == nil {
 		return
 	}
 	go func() {
 		// One call at a time, so a later call reads what the profile shows
-		// later: each app versions what it sends as it reads, and a friend
+		// later: the app versions what it sends as it reads, and a friend
 		// keeps the newest.
 		accounts_shown_lock.Lock()
 		defer accounts_shown_lock.Unlock()
-		for _, app := range found {
-			if _, err := activitypub_call(user, app, "profile/accounts", Map{"identity": identity.ID}); err != nil {
-				info("Profile accounts of %s: %s: %v", user.UID, app.id, err)
-			}
+		if _, err := activitypub_call(user, app, "profile/accounts", Map{"identity": identity.ID}); err != nil {
+			info("Profile accounts of %s: %s: %v", user.UID, app.id, err)
 		}
 	}()
 }

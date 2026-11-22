@@ -46,16 +46,30 @@ func xmpp_rows(a *xmpp_account) map[string]*xmpp_item {
 	rows, _ := db_user_brief(a.user, "networks").rows("select * from roster where account=?", a.id)
 	out := map[string]*xmpp_item{}
 	for _, row := range rows {
-		out[row_string(row, "address")] = &xmpp_item{
-			address:      row_string(row, "address"),
-			name:         row_string(row, "name"),
-			subscription: row_string(row, "subscription"),
-			ask:          row_int(row, "ask") == 1,
-			pending:      row_int(row, "pending") == 1,
-			listed:       row_int(row, "listed") == 1,
-		}
+		out[row_string(row, "address")] = xmpp_item_of(row)
 	}
 	return out
+}
+
+// xmpp_row reads one of an account's stored contacts by address, or nil.
+func xmpp_row(a *xmpp_account, address string) *xmpp_item {
+	row, _ := db_user_brief(a.user, "networks").row("select * from roster where account=? and address=?", a.id, address)
+	if row == nil {
+		return nil
+	}
+	return xmpp_item_of(row)
+}
+
+// xmpp_item_of is a stored contact as its row holds it.
+func xmpp_item_of(row map[string]any) *xmpp_item {
+	return &xmpp_item{
+		address:      row_string(row, "address"),
+		name:         row_string(row, "name"),
+		subscription: row_string(row, "subscription"),
+		ask:          row_int(row, "ask") == 1,
+		pending:      row_int(row, "pending") == 1,
+		listed:       row_int(row, "listed") == 1,
+	}
 }
 
 // xmpp_roster lists an account's contacts: those stored, and its user's
@@ -83,7 +97,7 @@ func xmpp_roster(a *xmpp_account) []*xmpp_item {
 // xmpp_roster_item is one contact of an account's by address, or nil.
 func xmpp_roster_item(a *xmpp_account, address string) *xmpp_item {
 	address = strings.ToLower(address)
-	item := xmpp_rows(a)[address]
+	item := xmpp_row(a, address)
 	if name, friend := xmpp_friends(a)[address]; friend {
 		if item == nil {
 			item = &xmpp_item{address: address, name: name}
@@ -187,10 +201,7 @@ func xmpp_roster_iq(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) *xmpp_sta
 		if item == nil {
 			item = &xmpp_item{address: bare, subscription: "none"}
 		}
-		item.name, item.listed = strings.TrimSpace(entry.Name), true
-		if len(item.name) > 200 {
-			item.name = item.name[:200]
-		}
+		item.name, item.listed = text_cut(strings.TrimSpace(entry.Name), 200), true
 		xmpp_roster_save(a, item)
 		xmpp_roster_push(a, bare)
 		return xmpp_result(s, "")
@@ -339,13 +350,42 @@ func xmpp_subscription_out(a *xmpp_account, kind string, contact jid.JID) {
 	xmpp_people(a, address, "")
 }
 
+// The most subscription requests an account keeps waiting for the user, how
+// long one waits before it goes, and how many one domain may ask of one
+// account and of all of them in a minute.
+var (
+	xmpp_pending_maximum            = 100
+	xmpp_pending_age                = int64(30 * 86400)
+	rate_limit_subscription_account = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
+	rate_limit_subscription_domain  = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
+)
+
+// xmpp_request_taken reports whether a subscription request from someone the
+// account has nothing with is kept for the user: not past what the sender's
+// domain may ask in a minute, of the account and of all, nor past the
+// requests the account keeps.
+func xmpp_request_taken(a *xmpp_account, contact jid.JID) bool {
+	domain := strings.ToLower(contact.Domainpart())
+	if !rate_limit_subscription_account.allow(a.id+" "+domain) || !rate_limit_subscription_domain.allow(domain) {
+		debug("XMPP subscription request from %s to %s refused: %s asks too often", contact, a.address, domain)
+		return false
+	}
+	row, _ := db_user_brief(a.user, "networks").row("select count(*) as count from roster where account=? and pending=1", a.id)
+	if row_int(row, "count") >= int64(xmpp_pending_maximum) {
+		debug("XMPP subscription request from %s to %s refused: as many wait as may", contact, a.address)
+		return false
+	}
+	return true
+}
+
 // xmpp_subscription_in takes a contact's subscription request or answer: a
 // request from someone already allowed is approved at once, else it waits
-// for the user in their clients and in people; an answer settles the account's
-// own request, and an end takes the subscription away.
+// for the user in their clients and in people where it is taken, and is
+// refused where not; an answer settles the account's own request, and an end
+// takes the subscription away.
 func xmpp_subscription_in(a *xmpp_account, kind string, contact jid.JID, s *xmpp_stanza) {
 	address := strings.ToLower(contact.String())
-	item := xmpp_rows(a)[address]
+	item := xmpp_row(a, address)
 	_, friend := xmpp_friends(a)[address]
 	var request struct {
 		Nick string `xml:"http://jabber.org/protocol/nick nick"`
@@ -360,6 +400,15 @@ func xmpp_subscription_in(a *xmpp_account, kind string, contact jid.JID, s *xmpp
 			if xmpp_local(contact.Domainpart()) {
 				xmpp_presence_send(a, contact)
 			}
+			return
+		}
+		if item == nil || !item.pending {
+			if !xmpp_request_taken(a, contact) {
+				xmpp_route(xmpp_make("presence", "", "type", "unsubscribed"), a.address, contact)
+				return
+			}
+		} else if !rate_limit_subscription_account.allow(a.id + " " + strings.ToLower(contact.Domainpart())) {
+			// The same request again, faster than a person would ask it.
 			return
 		}
 		if item == nil {
@@ -416,10 +465,24 @@ func xmpp_subscription_in(a *xmpp_account, kind string, contact jid.JID, s *xmpp
 	xmpp_people(a, address, event)
 }
 
-// xmpp_people tells the apps declaring xmpp/roster of a contact as it now
-// stands, and what just happened: an invitation, an acceptance, a removal,
-// or nothing to tell the user of. They are told in order with what the
-// account hears.
+// xmpp_pending_expire drops the subscription requests that have waited
+// longer than any is kept, from someone the account has nothing else with,
+// telling people of each.
+func xmpp_pending_expire(a *xmpp_account) {
+	db := db_user(a.user, "networks")
+	defer db.close()
+	rows, _ := db.rows("select address from roster where account=? and pending=1 and subscription='none' and ask=0 and listed=0 and created<?", a.id, now()-xmpp_pending_age)
+	for _, row := range rows {
+		address := row_string(row, "address")
+		db.exec("delete from roster where account=? and address=? and pending=1 and subscription='none' and ask=0 and listed=0", a.id, address)
+		xmpp_people(a, address, "")
+	}
+}
+
+// xmpp_people tells the contacts service's app (People), through its
+// xmpp/roster, of a contact as it now stands, and what just happened: an
+// invitation, an acceptance, a removal, or nothing to tell the user of. It is
+// told in order with what the account hears.
 func xmpp_people(a *xmpp_account, address string, event string) {
 	identity := a.user.identity()
 	if identity == nil {
@@ -431,10 +494,12 @@ func xmpp_people(a *xmpp_account, address string, event string) {
 	}
 	user := a.user
 	xmpp_queue(user, func() {
-		for _, app := range apps_for_function(user, "xmpp/roster") {
-			if _, err := activitypub_call(user, app, "xmpp/roster", args); err != nil {
-				info("XMPP roster of %s: %s did not take %s: %v", a.id, app.id, address, err)
-			}
+		app := app_for_function(user, "xmpp/roster")
+		if app == nil {
+			return
+		}
+		if _, err := activitypub_call(user, app, "xmpp/roster", args); err != nil {
+			info("XMPP roster of %s: %s did not take %s: %v", a.id, app.id, address, err)
 		}
 	})
 }
@@ -464,40 +529,42 @@ func xmpp_friends(a *xmpp_account) map[string]string {
 		return cached.addresses
 	}
 	out := map[string]string{}
+	// The friends service's app (People) keeps the user's friends.
+	var list []any
 	if identity := a.user.identity(); identity != nil {
-		for _, app := range apps_for_function(a.user, "xmpp/friends") {
+		if app := app_for_function(a.user, "xmpp/friends"); app != nil {
 			result, err := activitypub_call(a.user, app, "xmpp/friends", Map{"identity": identity.ID})
 			if err != nil {
 				info("XMPP friends of %s: %s: %v", a.id, app.id, err)
-				continue
+			} else {
+				list, _ = result.([]any)
 			}
-			list, _ := result.([]any)
-			for _, entry := range list {
-				friend, _ := entry.(map[string]any)
-				if friend == nil {
-					continue
-				}
-				name, _ := friend["name"].(string)
-				var addresses []string
-				for _, value := range object_strings(friend["addresses"]) {
-					if address, err := xmpp_address(value); err == nil {
+		}
+	}
+	for _, entry := range list {
+		friend, _ := entry.(map[string]any)
+		if friend == nil {
+			continue
+		}
+		name, _ := friend["name"].(string)
+		var addresses []string
+		for _, value := range object_strings(friend["addresses"]) {
+			if address, err := xmpp_address(value); err == nil {
+				addresses = append(addresses, strings.ToLower(address.String()))
+			}
+		}
+		if person, _ := friend["person"].(string); len(addresses) == 0 && person != "" {
+			if local := user_by_identity(person); local != nil && local.UID != a.user.UID {
+				for _, row := range accounts_hosted(local, "xmpp") {
+					if address, err := xmpp_address(row_string(row, "identifier")); err == nil {
 						addresses = append(addresses, strings.ToLower(address.String()))
 					}
 				}
-				if person, _ := friend["person"].(string); len(addresses) == 0 && person != "" {
-					if local := user_by_identity(person); local != nil && local.UID != a.user.UID {
-						for _, row := range accounts_hosted(local, "xmpp") {
-							if address, err := xmpp_address(row_string(row, "identifier")); err == nil {
-								addresses = append(addresses, strings.ToLower(address.String()))
-							}
-						}
-					}
-				}
-				for _, address := range addresses {
-					if address != strings.ToLower(a.address.String()) {
-						out[address] = name
-					}
-				}
+			}
+		}
+		for _, address := range addresses {
+			if address != strings.ToLower(a.address.String()) {
+				out[address] = name
 			}
 		}
 	}
@@ -539,16 +606,17 @@ func xmpp_friends_changed(user *User) {
 // === The queue ===
 
 // xmpp_queue runs work for a user after what came before it, on the user's
-// queue to the apps.
+// queue to the apps. The work is put on the queue under the lock its teller
+// ends under, so a teller cannot end with it unread.
 func xmpp_queue(user *User, work func()) {
 	xmpp_queues_lock.Lock()
+	defer xmpp_queues_lock.Unlock()
 	queue := xmpp_queues[user.UID]
 	if queue == nil {
 		queue = make(chan xmpp_batch, 1000)
 		xmpp_queues[user.UID] = queue
 		go xmpp_teller(user.UID, queue)
 	}
-	xmpp_queues_lock.Unlock()
 	xmpp_running.Add(1)
 	select {
 	case queue <- xmpp_batch{work: work}:
@@ -639,10 +707,7 @@ func api_account_roster_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 		item = &xmpp_item{address: bare, subscription: "none"}
 	}
 	if name = strings.TrimSpace(name); name != "" {
-		item.name = name
-		if len(item.name) > 200 {
-			item.name = item.name[:200]
-		}
+		item.name = text_cut(name, 200)
 	}
 	item.listed = true
 	xmpp_roster_save(a, item)

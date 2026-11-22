@@ -547,6 +547,7 @@ func TestPermissionAccountGrant(t *testing.T) {
 
 	user := create_permission_test_user(t, "u1")
 	app := "test-app-123"
+	permission_test_account(t, user, "f1", "alice@example.com", "")
 
 	if permission_granted(user, app, "account:f1") {
 		t.Error("account:f1 granted before any grant")
@@ -646,6 +647,7 @@ func TestPermissionAccountRequire(t *testing.T) {
 	app := create_external_app("test-app-123")
 	thread := create_test_thread(user, app)
 	fn := sl.NewBuiltin("test", nil)
+	permission_test_account(t, user, "f1", "alice@example.com", "")
 
 	err := require_permission_account(thread, fn, "f1")
 	var perr *PermissionError
@@ -1081,9 +1083,9 @@ func TestDefaultPermissionsMenuApp(t *testing.T) {
 		t.Error("Default permission notifications/send not granted for menu app")
 	}
 
-	// Check if permission/manage is granted (new default for shell permission dialog)
+	// Check if permissions/write is granted (new default for shell permission dialog)
 	if !permission_granted(user, menu_app_id, "permissions/write") {
-		t.Error("Default permission permission/manage not granted for menu app")
+		t.Error("Default permission permissions/write not granted for menu app")
 	}
 }
 
@@ -1093,13 +1095,13 @@ func TestMenuAppCanGrantPermissionViaAPI(t *testing.T) {
 
 	user := create_permission_test_user(t, "u1")
 
-	// Menu app with permission/manage
+	// Menu app with permissions/write
 	menu_app_id := "121eB4VBoaHhBQuBpwoNN7BVtACiEBHzvRLx1FtoHkKgyLBZQdN"
 	menu_app := create_external_app(menu_app_id)
 	thread := create_test_thread(user, menu_app)
 	fn := sl.NewBuiltin("mochi.permission.grant", nil)
 
-	// Grant permission/manage to menu app (simulates lazy grant from app_user_setup)
+	// Grant permissions/write to menu app (simulates lazy grant from app_user_setup)
 	permission_grant(user, menu_app_id, "permissions/write")
 
 	target_app_id := "feeds-app-id-12345"
@@ -1107,7 +1109,7 @@ func TestMenuAppCanGrantPermissionViaAPI(t *testing.T) {
 	// Menu app should be able to grant standard permissions to other apps
 	_, err := api_permission_grant(thread, fn, sl.Tuple{sl.String(target_app_id), sl.String("accounts/read")}, nil)
 	if err != nil {
-		t.Fatalf("Menu app with permission/manage could not grant permission: %v", err)
+		t.Fatalf("Menu app with permissions/write could not grant permission: %v", err)
 	}
 
 	// Verify permission was actually granted
@@ -1269,14 +1271,14 @@ func TestAPIPermissionGrantRevoke(t *testing.T) {
 	setup_test_data_dir(t)
 	defer cleanup_test_data_dir(t)
 
-	// Need to use an app with permission/manage permission (settings app)
+	// Need to use an app with permissions/write permission (settings app)
 	user := create_permission_test_user(t, "u1")
 	settings_app := create_external_app("1FEuUQ9D5usB16Rb5d2QruSbVr6AYqaLkcu3DLhpqCA49VF8Ky")
 	thread := create_test_thread(user, settings_app)
 
 	target_app_id := "target-app-123"
 
-	// Grant permission/manage to settings app first (it's a default)
+	// Grant permissions/write to settings app first (it's a default)
 	permission_grant(user, settings_app.id, "permissions/write")
 
 	// Test granting a permission
@@ -1312,11 +1314,11 @@ func TestAPIPermissionGrantWithoutManagePermission(t *testing.T) {
 	app := create_external_app("test-app")
 	thread := create_test_thread(user, app)
 
-	// Try to grant without permission/manage permission
+	// Try to grant without permissions/write permission
 	_, err := api_permission_grant(thread, sl.NewBuiltin("test", nil),
 		sl.Tuple{sl.String("target-app"), sl.String("groups/write")}, nil)
 	if err == nil {
-		t.Error("api_permission_grant without permission/manage should return error")
+		t.Error("api_permission_grant without permissions/write should return error")
 	}
 }
 
@@ -1678,20 +1680,22 @@ func TestSettingsAppPermissionsManageProtection(t *testing.T) {
 	thread := create_test_thread(user, settings_app)
 	fn := sl.NewBuiltin("test", nil)
 
-	// Grant permission/manage to settings app
+	// Grant permissions/write to settings app
 	permission_grant(user, settings_app_id, "permissions/write")
 
-	// Try to revoke permission/manage from settings app via API
+	// Try to revoke permissions/write from settings app via API
 	// This should fail to prevent lockout
 	_, err := api_permission_revoke(thread, fn,
 		sl.Tuple{sl.String(settings_app_id), sl.String("permissions/write")}, nil)
 	if err == nil {
-		t.Error("Should not be able to revoke permission/manage from settings app")
+		t.Error("Should not be able to revoke permissions/write from settings app")
+	} else if !strings.Contains(err.Error(), "cannot revoke permissions/write from self") {
+		t.Errorf("the refusal names %q; it should name permissions/write, the permission an app can hold", err)
 	}
 
 	// Verify it's still granted
 	if !permission_granted(user, settings_app_id, "permissions/write") {
-		t.Error("permission/manage should still be granted to settings app after failed revoke")
+		t.Error("permissions/write should still be granted to settings app after failed revoke")
 	}
 }
 
@@ -2158,8 +2162,9 @@ func TestAPIServiceCallPermissionless(t *testing.T) {
 	thread := create_test_thread(user, app)
 	fn := sl.NewBuiltin("mochi.service.call", nil)
 
-	// Services are permissionless - calls may fail for other reasons (service not found, etc.)
-	// but should not fail for permission reasons
+	// The builtin itself needs no permission: what gates a call is the called
+	// function's manifest entry (service_test.go), and a service no installed app
+	// provides answers None
 	_, err := api_service_call(thread, fn, sl.Tuple{sl.String("friends"), sl.String("list")}, nil)
 	if err != nil && contains_permission_error(err) {
 		t.Errorf("api_service_call should not require permission: %v", err)
@@ -2703,5 +2708,218 @@ func TestAPIUserCountFilters(t *testing.T) {
 	}
 	if _, err := api_user_count(thread, fn, nil, kw("uid", "a1")); err == nil {
 		t.Error("an unknown keyword should be refused")
+	}
+}
+
+// =============================================================================
+// Default-Permission Set Changes
+// =============================================================================
+
+// permission_test_defaults makes one app the only default app, with the given
+// default grants, for the rest of the test.
+func permission_test_defaults(t *testing.T, app string, permissions ...string) {
+	t.Helper()
+	saved := apps_default
+	t.Cleanup(func() { apps_default = saved })
+	var list []struct{ Permission, Object string }
+	for _, p := range permissions {
+		name, object := permission_split(p)
+		list = append(list, struct{ Permission, Object string }{name, object})
+	}
+	apps_default = []DefaultApp{{app, "Digest", list}}
+}
+
+// TestChatHoldsContactsRead: chat asks people's contacts/known whether an
+// address belongs to one of the user's contacts, which answers from the whole
+// address book and so is gated on contacts/read, not friends/read.
+func TestChatHoldsContactsRead(t *testing.T) {
+	held := false
+	for _, p := range apps_default_get("Chat") {
+		held = held || (p.Permission == "contacts/read" && p.Object == "")
+	}
+	if !held {
+		t.Error("Chat's default permissions lack contacts/read, so its contacts/known call is refused")
+	}
+}
+
+// TestPermissionDefaultsChangedAtTheSameSize: a release that swaps one default
+// grant for another leaves the number of defaults unchanged, and a user who has
+// already used the app still receives the new one; the default the user
+// revoked stays revoked through the reseed.
+func TestPermissionDefaultsChangedAtTheSameSize(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	user := create_permission_test_user(t, "u1")
+	app := "1digestapp"
+
+	permission_test_defaults(t, app, "groups/read", "entity/read")
+	app_user_setup(user, app)
+	if !permission_granted(user, app, "groups/read") || !permission_granted(user, app, "entity/read") {
+		t.Fatal("CONTROL: the first setup did not seed the defaults")
+	}
+	permission_revoke(user, app, "groups/read")
+
+	permission_test_defaults(t, app, "groups/read", "access/read")
+	app_user_setup(user, app)
+	if !permission_granted(user, app, "access/read") {
+		t.Error("THE POINT: a default replaced by another of the same count was never seeded for a user already set up")
+	}
+	if permission_granted(user, app, "groups/read") {
+		t.Error("the reseed re-granted a default the user revoked")
+	}
+}
+
+// TestPermissionDefaultsMarkerBeforeTheDigest: a user set up before the digest
+// holds the count of defaults plus one, and is seeded once more.
+func TestPermissionDefaultsMarkerBeforeTheDigest(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	user := create_permission_test_user(t, "u1")
+	app := "1digestapp"
+	permission_test_defaults(t, app, "groups/read", "entity/read")
+
+	db := db_user(user, "user")
+	db.apps_setup()
+	db.exec("replace into apps (app, setup) values (?, ?)", app, 3)
+	app_user_setup(user, app)
+	if !permission_granted(user, app, "entity/read") {
+		t.Error("a user with a count marker was not seeded")
+	}
+	if setup := db.integer64("select setup from apps where app=?", app); setup != permissions_digest(apps_default_get(app)) {
+		t.Errorf("setup marker = %d, want the default set's digest", setup)
+	}
+}
+
+// TestPermissionDefaultsDigest: the digest follows the set's content, the
+// object included, and not its order.
+func TestPermissionDefaultsDigest(t *testing.T) {
+	set := func(pairs ...string) []struct{ Permission, Object string } {
+		var list []struct{ Permission, Object string }
+		for i := 0; i+1 < len(pairs); i += 2 {
+			list = append(list, struct{ Permission, Object string }{pairs[i], pairs[i+1]})
+		}
+		return list
+	}
+	a := permissions_digest(set("url", "a.example.com", "groups/read", ""))
+	if a != permissions_digest(set("groups/read", "", "url", "a.example.com")) {
+		t.Error("the digest depends on the order of the defaults")
+	}
+	if a == permissions_digest(set("url", "b.example.com", "groups/read", "")) {
+		t.Error("the digest ignores the object")
+	}
+	if a < 0 || permissions_digest(nil) < 0 {
+		t.Error("the digest is negative")
+	}
+}
+
+// =============================================================================
+// Grantable url: Hosts
+// =============================================================================
+
+// TestURLPermissionGrantableHosts: a url: permission is standard only for a
+// lower-case host name of two labels or more that is not a public suffix, or
+// for an IP literal; a suffix, a single label, an empty host, a numeric last
+// label or free text would stand for every host under it, and is restricted.
+func TestURLPermissionGrantableHosts(t *testing.T) {
+	for _, host := range []string{"example.com", "api.github.com", "example.co.uk", "my_host.example.org", "xn--bcher-kva.example", "10.0.0.1", "::1", "localhost"} {
+		if permission_restricted("url:" + host) {
+			t.Errorf("url:%s is restricted; it names one host", host)
+		}
+	}
+	for _, host := range []string{"", "com", "io", "co.uk", "github.io", "localhost.", "printer", "1", "0.0.1", "0.1", ".example.com", "example.com.", "example..com", "Example.com", "example.com:8080", "example.com/path", "your saved photos so this page can load", "photos. so this page can load"} {
+		if !permission_restricted("url:" + host) {
+			t.Errorf("THE POINT: url:%q is standard, so one Allow in the consent dialog grants every host under it", host)
+		}
+	}
+	if !permission_restricted("url:*") {
+		t.Error("url:* is no longer restricted")
+	}
+}
+
+// TestDomainMatchesOnlyUnderGrantableHosts: a grant for a suffix, a single
+// label, an empty host or an IP literal matches that host alone, never the
+// hosts that end with it.
+func TestDomainMatchesOnlyUnderGrantableHosts(t *testing.T) {
+	for _, c := range []struct {
+		permission string
+		request    string
+		want       bool
+	}{
+		{"com", "evil.com", false},
+		{"co.uk", "bbc.co.uk", false},
+		{"github.io", "victim.github.io", false},
+		{"1", "10.0.0.1", false},
+		{"0.0.1", "10.0.0.1", false},
+		{"", "example.com.", false},
+		{"10.0.0.1", "x.10.0.0.1", false},
+		{"localhost", "evil.localhost", false},
+		{"localhost", "localhost", true},
+		{"com", "com", true},
+		{"10.0.0.1", "10.0.0.1", true},
+		{"example.com", "api.example.com", true},
+		{"example.co.uk", "www.example.co.uk", true},
+	} {
+		if got := domain_matches(c.permission, c.request); got != c.want {
+			t.Errorf("domain_matches(%q, %q) = %v, want %v", c.permission, c.request, got, c.want)
+		}
+	}
+
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	user := create_permission_test_user(t, "u1")
+	permission_grant(user, "app1", "url:com")
+	if permission_granted(user, "app1", "url:evil.com") {
+		t.Error("THE POINT: a grant for url:com reaches evil.com")
+	}
+}
+
+// =============================================================================
+// Account Objects
+// =============================================================================
+
+// TestPermissionAccountGrantNamesOwnAccount: an account permission is granted
+// only for one of the user's accounts, or for every one, and the consent
+// dialog's level for any other is restricted, so the menu's grant needs no
+// rule of its own.
+func TestPermissionAccountGrantNamesOwnAccount(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	user := create_permission_test_user(t, "u1")
+	permission_test_account(t, user, "f1", "alice@example.com", "")
+
+	if err := permission_grant(user, "app1", "account:f9"); err == nil {
+		t.Error("THE POINT: a grant for an account the user does not have was accepted")
+	}
+	if permission_granted(user, "app1", "account:f9") {
+		t.Error("the refused grant left a row")
+	}
+	if err := permission_grant(user, "app1", "account:"); err == nil {
+		t.Error("a grant naming no account was accepted")
+	}
+	if err := permission_grant(user, "app1", "account:f1"); err != nil || !permission_granted(user, "app1", "account:f1") {
+		t.Errorf("a grant for the user's own account was refused: %v", err)
+	}
+	if err := permission_grant(user, "app1", "account:*"); err != nil {
+		t.Errorf("a grant for every account was refused: %v", err)
+	}
+
+	menu := create_external_app("121eB4VBoaHhBQuBpwoNN7BVtACiEBHzvRLx1FtoHkKgyLBZQdN")
+	permission_grant(user, menu.id, "permissions/write")
+	thread := create_test_thread(user, menu)
+	fn := sl.NewBuiltin("test", nil)
+	level := func(permission string) string {
+		value, err := api_permission_level(thread, fn, sl.Tuple{sl.String(permission)}, nil)
+		if err != nil {
+			t.Fatalf("api_permission_level(%q): %v", permission, err)
+		}
+		return string(value.(sl.String))
+	}
+	for permission, want := range map[string]string{"account:f1": "standard", "account:f9": "restricted", "account:": "restricted", "account:*": "restricted", "url:com": "restricted", "url:example.com": "standard"} {
+		if got := level(permission); got != want {
+			t.Errorf("level(%q) = %q, want %q", permission, got, want)
+		}
+	}
+	if _, err := api_permission_grant(thread, fn, sl.Tuple{sl.String("app2"), sl.String("account:f9")}, nil); err == nil {
+		t.Error("mochi.permission.grant accepted an account the user does not have")
 	}
 }

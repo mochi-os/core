@@ -40,10 +40,6 @@ type App struct {
 	// internal Go apps). Set at load; drives dev-precedence in service/path/class
 	// selection. Never inferred from the id's shape.
 	development bool
-	// published holds the versions the publisher's tracks named at the last
-	// check (app_check_install downloads each of them), so the daily cleanup
-	// keeps them rather than removing what the same pass installed.
-	published map[string]bool
 }
 
 type AppAction struct {
@@ -103,9 +99,14 @@ type AppError struct {
 	Function string `json:"function"`
 }
 
+// AppFunction is one entry in an app's `functions` block. Another app may call
+// it through mochi.service.call only when it holds Permission, or when Open
+// says any app may; a function declaring neither answers its own app and
+// core's engines alone.
 type AppFunction struct {
 	Function   string `json:"function"`
 	Permission string `json:"permission,omitempty"`
+	Open       bool   `json:"open,omitempty"`
 }
 
 // AppTheme is one theme entry in an app's `themes` array. Bundled themes live
@@ -172,13 +173,12 @@ type AppVersion struct {
 		} `json:"downgrade"`
 		create_function func(*DB) `json:"-"`
 	} `json:"database"`
-	Icon         string                 `json:"icon"`
-	IconSymbolic string                 `json:"icon_symbolic"`
-	Icons        []Icon                 `json:"icons"`
-	Actions      map[string]AppAction   `json:"actions"`
-	Events       map[string]AppEvent    `json:"events"`
-	Errors       map[string]AppError    `json:"errors"`
-	Functions    map[string]AppFunction `json:"functions"`
+	Icon      string                 `json:"icon"`
+	Icons     []Icon                 `json:"icons"`
+	Actions   map[string]AppAction   `json:"actions"`
+	Events    map[string]AppEvent    `json:"events"`
+	Errors    map[string]AppError    `json:"errors"`
+	Functions map[string]AppFunction `json:"functions"`
 	// Commit.Function names a Starlark function called after any committed write
 	// to this app's per-user DB. Handlers MUST be idempotent: commit_hook_drain
 	// retries a row whose handler failed.
@@ -188,7 +188,7 @@ type AppVersion struct {
 	Themes []AppTheme `json:"themes"`
 	// ThemeIcons lets an app declare per-theme icon variants of itself,
 	// keyed by namespaced theme id ("<app_id>:<theme_id>"). Counterpart
-	// to AppTheme.Icons — see apps.go:2110 for the resolution priority.
+	// to AppTheme.Icons — see api_app_icons for the resolution priority.
 	ThemeIcons map[string]string `json:"theme_icons"`
 	Publisher  struct {
 		Peer string `json:"peer,omitempty"`
@@ -241,9 +241,12 @@ func (av *AppVersion) icon() string {
 	return ""
 }
 
-// Get the primary path for URL generation
+// Get the primary path for URL generation. Read under apps_lock: a version's
+// paths change when a contest for one is settled (apps_paths_settle_locked).
 func (a *App) url_path(user *User) string {
-	if av := a.active(user); av != nil && len(av.Paths) > 0 {
+	apps_lock.Lock()
+	defer apps_lock.Unlock()
+	if av := a.active_locked(user); av != nil && len(av.Paths) > 0 {
 		return av.Paths[0]
 	}
 	return a.id
@@ -310,9 +313,61 @@ func (a *App) tracks() map[string]string {
 	return result
 }
 
+// published_record is what the app's publisher answered at the last check
+// (app_published_record): the track it names the default and that track's
+// version then, or "" for both when no check has recorded an answer.
+func (a *App) published_record() (track, version string) {
+	db := db_apps()
+	row, _ := db.row("select track, version from published where app=?", a.id)
+	if row == nil {
+		return "", ""
+	}
+	return row_string(row, "track"), row_string(row, "version")
+}
+
+// track_version is the installed version a track naming version runs: that
+// version, or while it has not arrived - its download is pending or failed -
+// the highest installed below it, so the track's own line runs rather than a
+// newer version another track names. Nil when none is at or below it.
+// Must be called with apps_lock held.
+func (a *App) track_version(version string) *AppVersion {
+	if av, found := a.versions[version]; found {
+		return av
+	}
+	var below *AppVersion
+	for v, av := range a.versions {
+		if !version_greater(v, version) && (below == nil || version_greater(v, below.Version)) {
+			below = av
+		}
+	}
+	return below
+}
+
+// published resolves the version an app runs when neither its user nor the
+// server binds one: that of the track its publisher names the default
+// (track_version), and true, or false when no check has recorded the
+// publisher's answer.
+// Must be called with apps_lock held.
+func (a *App) published() (*AppVersion, bool) {
+	track, version := a.published_record()
+	if version == "" {
+		return nil, false
+	}
+	if track != "" {
+		if v := a.track(track); v != "" {
+			version = v
+		}
+	}
+	if av := a.track_version(version); av != nil {
+		return av, true
+	}
+	return a.latest, true
+}
+
 // active resolves which version a user should see: the user's preference, then
-// the system default, then the highest installed version. A track resolves to a
-// version. For anonymous entity access, pass the entity owner as the user.
+// the system default, then the version of the track the publisher names its
+// default, then the highest installed version. A track resolves to a version.
+// For anonymous entity access, pass the entity owner as the user.
 func (a *App) active(user *User) *AppVersion {
 	apps_lock.Lock()
 	defer apps_lock.Unlock()
@@ -357,19 +412,29 @@ func (a *App) resolve_active_locked(user *User) *AppVersion {
 		return av
 	}
 
-	// 3. Fallback to highest installed version
+	// 3. The publisher's default track, as the last check recorded it
+	if av, recorded := a.published(); recorded {
+		return av
+	}
+
+	// 4. Fallback to highest installed version, for an app no publisher has
+	// answered for
 	return a.latest
 }
 
-// resolve_version resolves a version or track to an AppVersion.
+// resolve_version resolves a version or track to an AppVersion. A track
+// resolves to the version its row names (track_version), which each check
+// records from the publisher (app_published_record), so a binding to a track
+// follows it; the version stored beside the track answers for a track the
+// table does not know.
 // Must be called with apps_lock held.
 func (a *App) resolve_version(version, track string) *AppVersion {
-	// If a track is specified, try to resolve it to a version
 	if track != "" {
 		if tv := a.track(track); tv != "" {
-			version = tv
+			if av := a.track_version(tv); av != nil {
+				return av
+			}
 		}
-		// If track lookup fails, fall through to use the version parameter
 	}
 
 	if version == "" {
@@ -599,6 +664,7 @@ var (
 			// Relaying a group's members to Matrix and its people from
 			// there back (phase 24).
 			{"bridge/write", ""},
+			{"contacts/read", ""},
 			// The user's identity, for a direct message the engine hands chat
 			// with no action or event to carry it.
 			{"entity/read", ""},
@@ -661,6 +727,9 @@ var (
 			{"webpush/send", ""},
 		}},
 		{"1gGcjxdhV2VjuEMLs7UZiQwMaY2jvx1ARbu8g9uqM5QeS2vFJV", "People", []struct{ Permission, Object string }{
+			// Chat's reachable and directory functions, which list the
+			// user's accounts on other networks.
+			{"accounts/read", ""},
 			{"entity/read", ""},
 			{"groups/read", ""},
 			{"groups/write", ""},
@@ -738,7 +807,9 @@ var (
 			{"friends/read", ""},
 		}},
 	}
-	apps_bootstrap_ready = false // True once Login and Home are installed
+	// apps_bootstrap_ready is set by apps_manager once the apps a first visit
+	// needs are loaded (apps_bootstrapped), and read by every request.
+	apps_bootstrap_ready atomic.Bool
 	apps                 = map[string]*App{}
 	apps_lock            = &sync.Mutex{}
 
@@ -760,6 +831,7 @@ var (
 
 	api_app_package = sls.FromStringDict(sl.String("mochi.app.package"), sl.StringDict{
 		"check":   sl.NewBuiltin("mochi.app.package.check", api_app_package_check),
+		"create":  sl.NewBuiltin("mochi.app.package.create", api_app_package_create),
 		"get":     sl.NewBuiltin("mochi.app.package.get", api_app_package_get),
 		"install": sl.NewBuiltin("mochi.app.package.install", api_app_package_install),
 	})
@@ -789,6 +861,7 @@ var (
 		"download": sl.NewBuiltin("mochi.app.version.download", api_app_version_download),
 		"get":      sl.NewBuiltin("mochi.app.version.get", api_app_version_get),
 		"list":     sl.NewBuiltin("mochi.app.version.list", api_app_version_list),
+		"refresh":  sl.NewBuiltin("mochi.app.version.refresh", api_app_version_refresh),
 		"set":      sl.NewBuiltin("mochi.app.version.set", api_app_version_set),
 	})
 
@@ -814,6 +887,7 @@ var (
 		"package":  api_app_package,
 		"path":     api_app_path,
 		"presets":  sl.NewBuiltin("mochi.app.presets", api_app_presets),
+		"remove":   sl.NewBuiltin("mochi.app.remove", api_app_remove),
 		"service":  api_app_service,
 		"services": sl.NewBuiltin("mochi.app.services", api_app_services),
 		"themes":   sl.NewBuiltin("mochi.app.themes", api_app_themes),
@@ -823,41 +897,36 @@ var (
 	})
 )
 
-// Get existing app, loading it into memory as new internal app if necessary
+// Get existing app, loading it into memory as new internal app if necessary.
+// The lookup and the insert share one hold of apps_lock, so two callers
+// registering the same id at once end with one App.
 func app(id string) *App {
 	apps_lock.Lock()
+	defer apps_lock.Unlock()
 	a, found := apps[id]
-	apps_lock.Unlock()
-
 	if !found {
 		a = &App{id: id, fingerprint: fingerprint(id), versions: make(map[string]*AppVersion), development: true}
 		a.internal = &AppVersion{}
 		a.internal.app = a
 		a.internal.Actions = make(map[string]AppAction)
 		a.internal.Events = make(map[string]AppEvent)
-
-		apps_lock.Lock()
 		apps[id] = a
-		apps_lock.Unlock()
 	}
-
 	return a
 }
 
-// Get existing external app, or create a new one for loading Starlark apps
+// Get existing external app, or create a new one for loading Starlark apps.
+// One hold of apps_lock covers the lookup and the insert: two installs of a
+// new app at once otherwise each made an App, and the version loaded into the
+// one the second insert replaced was lost from routing.
 func app_external(id string) *App {
 	apps_lock.Lock()
+	defer apps_lock.Unlock()
 	a, found := apps[id]
-	apps_lock.Unlock()
-
 	if !found {
 		a = &App{id: id, fingerprint: fingerprint(id), versions: make(map[string]*AppVersion)}
-
-		apps_lock.Lock()
 		apps[id] = a
-		apps_lock.Unlock()
 	}
-
 	return a
 }
 
@@ -909,81 +978,135 @@ func app_by_root(user *User) *App {
 	return app_for_path(user, "")
 }
 
-// Check whether app is the correct version, and if not download and install new version
-// Downloads all track versions for instant track switching
+// app_check_install brings an app up to date with its publisher: asks it for
+// its tracks, downloads the version each names that is not installed, the
+// default track's first, so switching track needs no download, and records
+// what it answered (app_published_record), which the server's own version and
+// every binding to a track then follow. Reports whether the publisher answered;
+// a download that fails is tried again at the next check.
 func app_check_install(id string) bool {
 	if !valid(id, "entity") {
 		debug("App %q ignoring install status", id)
 		return true
 	}
-	// debug("App %q checking install status", id)
 
-	// Get all track versions from publisher
-	tracks, _, default_version, ok := app_check_version(id)
+	tracks, default_track, default_version, ok := app_check_version(id)
 	if !ok {
 		return false
 	}
-	defer app_published_record(id, tracks, default_version)
 
-	// Download each track's version if not already installed
-	// This enables instant track switching without additional downloads
-	downloaded := false
-	for track, version := range tracks {
+	names := []string{}
+	for _, version := range tracks {
+		if version != default_version && !slices.Contains(names, version) {
+			names = append(names, version)
+		}
+	}
+	slices.SortFunc(names, version_order)
+	for _, version := range append([]string{default_version}, names...) {
 		if app_has_version(id, version) {
-			debug("App %q track %q version %q already installed", id, track, version)
 			continue
 		}
-		debug("App %q downloading track %q version %q", id, track, version)
-		if app_download_version(id, version) {
-			downloaded = true
-		}
+		debug("App %q downloading version %q", id, version)
+		app_download_version(id, version)
 	}
 
-	// If no new versions were downloaded and we already have the default version, we're done
-	if !downloaded && app_has_version(id, default_version) {
-		debug("App %q all versions up to date", id)
-		return true
-	}
-
-	// Ensure we have at least the default version
-	if !app_has_version(id, default_version) {
-		debug("App %q downloading default version %q as fallback", id, default_version)
-		if !app_download_version(id, default_version) {
-			return false
-		}
-	}
-
+	app_published_record(id, tracks, default_track, default_version)
 	return true
 }
 
-// app_published_record keeps on the app the versions its publisher's tracks
-// name, once they are installed (App.published).
-func app_published_record(id string, tracks map[string]string, version string) {
-	published := map[string]bool{}
-	for _, v := range tracks {
-		published[v] = true
+// app_published_record records what an app's publisher answered at a check:
+// the version each of its tracks names, in place of the tracks recorded before,
+// and the track it names the default with that track's version. Each track is
+// written before those it no longer names go, so a reader never finds one
+// missing that the answer names.
+func app_published_record(id string, tracks map[string]string, track, version string) {
+	db := db_apps()
+	for name, v := range tracks {
+		db.exec("replace into tracks (app, track, version) values (?, ?, ?)", id, name, v)
 	}
-	if version != "" {
-		published[version] = true
+	rows, _ := db.rows("select track from tracks where app=?", id)
+	for _, row := range rows {
+		if name := row_string(row, "track"); tracks[name] == "" {
+			db.exec("delete from tracks where app=? and track=?", id, name)
+		}
 	}
-	apps_lock.Lock()
-	if a := apps[id]; a != nil {
-		a.published = published
-	}
-	apps_lock.Unlock()
+	db.exec("replace into published (app, track, version) values (?, ?, ?)", id, track, version)
+	resolution_invalidate() // the publisher's tracks and default changed
 }
+
+// app_publisher_recorded is the publisher an app's installed versions record
+// (app_install), the highest version's where several do, or "".
+func app_publisher_recorded(id string) string {
+	apps_lock.Lock()
+	defer apps_lock.Unlock()
+	a := apps[id]
+	if a == nil {
+		return ""
+	}
+	highest, peer := "", ""
+	for v, av := range a.versions {
+		if av.Publisher.Peer != "" && (highest == "" || version_greater(v, highest)) {
+			highest, peer = v, av.Publisher.Peer
+		}
+	}
+	return peer
+}
+
+// app_publisher_open opens a request to an app's publisher: at peer, a libp2p
+// id or a publisher entity, when one is named, and otherwise wherever the
+// directory locates the app's entity, then the project's publisher. The stream
+// handshake makes the answering host prove it holds the app's id, so where to
+// ask never decides what may be served. A var so a test can stand in for the
+// publisher.
+var app_publisher_open = func(id, peer, event string, request map[string]any) (*Stream, error) {
+	if peer != "" {
+		target := peer
+		if valid(target, "entity") {
+			target = entity_peer(target)
+			if target == "" {
+				return nil, fmt.Errorf("publisher entity %q not found in directory", peer)
+			}
+		}
+		return stream_to_peer(context.Background(), target, "", id, "publisher", event, "", nil, request)
+	}
+	s, err := stream("", id, "publisher", event, "", nil, request)
+	if err != nil {
+		// Cold-start fallback: a freshly installed server has no directory
+		// yet, so it asks the project's publisher for the apps it needs.
+		s, err = stream_to_peer(context.Background(), peer_default_publisher, "", id, "publisher", event, "", nil, request)
+	}
+	return s, err
+}
+
+// app_publisher_ask opens a request to an app's publisher, and answers the
+// publisher an installed version should record. A peer the caller names is the
+// only one asked. Otherwise the publisher the installed versions record is
+// asked first - an app installed by link is listed nowhere else - then
+// wherever the directory and the project's publisher say (app_publisher_open).
+func app_publisher_ask(id, event string, request map[string]any, peer string) (*Stream, string, error) {
+	if peer != "" {
+		s, err := app_publisher_open(id, peer, event, request)
+		return s, peer, err
+	}
+	recorded := app_publisher_recorded(id)
+	if recorded != "" {
+		if s, err := app_publisher_open(id, recorded, event, request); err == nil {
+			return s, recorded, nil
+		}
+	}
+	s, err := app_publisher_open(id, "", event, request)
+	return s, recorded, err
+}
+
+// tracks_maximum is the most tracks a publisher's version answer may name.
+const tracks_maximum = 32
 
 // Check all track versions of an app on the remote server
 // Returns: tracks map (track->version), default track name, default version, success
 func app_check_version(id string) (map[string]string, string, string, bool) {
 	// Empty content: no track lets the publisher use its default_track.
-	s, err := stream("", id, "publisher", "version", "", nil, map[string]any{})
+	s, _, err := app_publisher_ask(id, "version", map[string]any{}, "")
 	if err != nil {
-		// debug("App %q using fallback to default publisher", id)
-		s, err = stream_to_peer(context.Background(), peer_default_publisher, "", id, "publisher", "version", "", nil, map[string]any{})
-	}
-	if err != nil {
-		// debug("App %q version check failed: %v", id, err)
 		return nil, "", "", false
 	}
 	defer s.close()
@@ -1010,22 +1133,42 @@ func app_check_version(id string) (map[string]string, string, string, bool) {
 	if !valid(default_version, "version") {
 		return nil, "", "", false
 	}
+	if !valid(default_track, "constant") {
+		default_track = ""
+	}
 
-	// Build tracks map from tracks array
+	// Build tracks map from tracks array. Every distinct version a track names
+	// is downloaded and each track recorded, so a publisher may name no more
+	// than tracks_maximum of them; its default track is kept past the bound.
 	tracks := make(map[string]string)
-	if tracks_array, ok := v["tracks"].([]interface{}); ok {
+	if tracks_array, ok := v["tracks"].([]any); ok {
 		for _, t := range tracks_array {
-			if tm, ok := t.(map[string]interface{}); ok {
-				track, _ := tm["track"].(string)
-				version, _ := tm["version"].(string)
-				if valid(track, "constant") && valid(version, "version") {
-					tracks[track] = version
-				}
+			track, version := app_track_entry(t)
+			if !valid(track, "constant") || !valid(version, "version") {
+				continue
 			}
+			if _, held := tracks[track]; !held && track != default_track && len(tracks) >= tracks_maximum {
+				continue
+			}
+			tracks[track] = version
 		}
 	}
 
 	return tracks, default_track, default_version, true
+}
+
+// app_track_entry reads one entry of a publisher's tracks array. A map nested
+// in a CBOR segment decodes with interface keys, not string ones.
+func app_track_entry(entry any) (track, version string) {
+	switch m := entry.(type) {
+	case map[any]any:
+		track, _ = m["track"].(string)
+		version, _ = m["version"].(string)
+	case map[string]any:
+		track, _ = m["track"].(string)
+		version, _ = m["version"].(string)
+	}
+	return track, version
 }
 
 // Check if a specific version of an app is already installed
@@ -1055,6 +1198,11 @@ func app_download_offset(partial string) int64 {
 	return information.Size()
 }
 
+// app_download_maximum is the largest release a download takes: an archive
+// larger than what one may unpack to could never be installed. A var so a test
+// can lower it.
+var app_download_maximum int64 = unzip_maximum_bytes
+
 // app_download_receive writes a publisher's answer to a release request to
 // zip, by way of zip.partial, as attachments are resumed: the answer echoes the
 // offset it was asked for when it sends from there, and the body is then
@@ -1064,9 +1212,12 @@ func app_download_offset(partial string) int64 {
 // take, so the partial goes and the next attempt starts over. A body cut short
 // is kept to resume from: a publisher whose send fails ends the stream as
 // cleanly as one that finished, so the size it names for the whole release
-// decides, where it names one. The result is checked as a whole when it is
-// installed (app_install), so a resumed release is trusted no more than one
-// downloaded in one go.
+// decides, where it names one. What the partial may hold is bounded by that
+// size and by app_download_maximum, and a body that would carry it past either
+// is refused and the partial removed: a publisher answering with an endless
+// body would otherwise fill the volume. The result is checked as a whole when
+// it is installed (app_install), so a resumed release is trusted no more than
+// one downloaded in one go.
 func app_download_receive(zip string, offset int64, response map[string]any, body io.Reader) bool {
 	partial := zip + ".partial"
 	size, sized := app_download_echo(response["size"])
@@ -1080,30 +1231,40 @@ func app_download_receive(zip string, offset int64, response map[string]any, bod
 		return false
 	}
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	held := int64(0)
 	if has {
 		flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		held = app_download_offset(partial)
+	}
+	limit := app_download_maximum
+	if sized && size < limit {
+		limit = size
+	}
+	room := limit - held
+	if room < 0 {
+		_ = os.Remove(partial)
+		return false
 	}
 	file, err := os.OpenFile(partial, flags, 0644)
 	if err != nil {
 		warn("Unable to open %q for writing: %v", partial, err)
 		return false
 	}
-	if _, err := io.Copy(file, body); err != nil {
+	written, err := io.Copy(file, io.LimitReader(body, room+1))
+	if written > room {
+		_ = file.Close()
+		_ = os.Remove(partial)
+		return false
+	}
+	if err != nil {
 		_ = file.Close()
 		return false
 	}
 	if err := file.Close(); err != nil {
 		return false
 	}
-	if sized {
-		got := app_download_offset(partial)
-		if got < size {
-			return false
-		}
-		if got > size {
-			_ = os.Remove(partial)
-			return false
-		}
+	if sized && app_download_offset(partial) < size {
+		return false
 	}
 	if err := os.Rename(partial, zip); err != nil {
 		_ = os.Remove(partial)
@@ -1131,6 +1292,9 @@ func app_download_echo(value any) (int64, bool) {
 // Download and install a specific version of an app, without activating it. An
 // optional peer (libp2p id or entity id) names where to ask for an app the
 // directory does not list; the stream handshake still proves the host holds id.
+// Without one, the publisher the installed versions record is asked first
+// (app_publisher_ask). The installed version records the publisher, so a later
+// check or upgrade knows where to ask.
 func app_download_version(id, version string, peer ...string) bool {
 	debug("App %q downloading version %q", id, version)
 
@@ -1150,8 +1314,6 @@ func app_download_version(id, version string, peer ...string) bool {
 		return true
 	}
 
-	var s *Stream
-	var err error
 	request := map[string]any{"version": version}
 	// What an interrupted download left is asked for from where it ends
 	// (app_download_receive).
@@ -1159,26 +1321,11 @@ func app_download_version(id, version string, peer ...string) bool {
 	if offset > 0 {
 		request["offset"] = offset
 	}
-	if len(peer) > 0 && peer[0] != "" {
-		target := peer[0]
-		if valid(target, "entity") {
-			target = entity_peer(target)
-			if target == "" {
-				debug("App %q publisher entity %q not found in directory", id, peer[0])
-				return false
-			}
-		}
-		s, err = stream_to_peer(context.Background(), target, "", id, "publisher", "get", "", nil, request)
-	} else {
-		s, err = stream("", id, "publisher", "get", "", nil, request)
-		if err != nil {
-			// Cold-start fallback: a freshly installed server has no
-			// directory yet, so it asks the project's publisher for the
-			// apps it needs. Safe for the same reason the override is —
-			// that host can only answer for entities it holds.
-			s, err = stream_to_peer(context.Background(), peer_default_publisher, "", id, "publisher", "get", "", nil, request)
-		}
+	named := ""
+	if len(peer) > 0 {
+		named = peer[0]
 	}
+	s, publisher, err := app_publisher_ask(id, "get", request, named)
 	if err != nil {
 		debug("App %q download stream failed: %v", id, err)
 		return false
@@ -1200,13 +1347,13 @@ func app_download_version(id, version string, peer ...string) bool {
 		return false
 	}
 
-	av, err := app_install(id, version, zip, false)
+	// The archive is unpacked into the version's directory, so it goes either
+	// way: kept, every release installed stayed in the cache for a week.
+	av, err := app_install(id, version, zip, false, publisher)
+	_ = os.Remove(zip)
 	if err != nil {
-		_ = os.Remove(zip)
 		return false
 	}
-
-	app_resolve_paths(av, id)
 
 	a := app_external(id)
 	a.load_version(av)
@@ -1441,55 +1588,75 @@ func app_for_path_fallback(user *User, path string) *App {
 	return app_select_best(candidates)
 }
 
-// apps_for_function returns the apps whose active version declares a manifest
-// function of the given name, for a protocol engine that calls apps rather than
-// the reverse. The DAV engine finds its app through the route it was reached
-// by; an engine answering a fixed core path has no route to follow and asks
-// here which apps answer, say, "activitypub/receive". Ordered as
-// app_select_best orders a single choice: development apps first, then by
-// install time, ties on the id. Of a development app and the published app
-// declaring the same path, only the one that path opens answers (see
-// app_twin): the other's storage does not hold the user's data.
-func apps_for_function(user *User, name string) []*App {
-	type candidate struct {
-		app     *App
-		version *AppVersion
+// engine_functions names, for each manifest function a protocol engine hands
+// to an app, the services whose apps take it; a key ending in "/" stands for
+// every function under it. Core names the service, never the receiving app's
+// manifest: any installed app can declare any function or service, and a
+// user's data for a service belongs to the app they, or failing that the
+// server, bind it to, where their P2P events for it go too (event_target). A
+// function not named here goes to no app.
+var engine_functions = map[string][]string{
+	"activitypub/profile": {"people"},
+	"activitypub/receive": {"feeds", "forums", "chat"},
+	"atproto/featured":    {"feeds"},
+	"atproto/skeleton":    {"feeds"},
+	"atproto/written":     {"feeds"},
+	"bridge/receive":      {"chat"},
+	"direct/":             {"chat"},
+	"lemmy/":              {"forums"},
+	"linked/accept":       {"chat"},
+	"linked/archive":      {"chat"},
+	"linked/receive":      {"chat"},
+	"mastodon/":           {"feeds"},
+	"profile/accounts":    {"friends"},
+	"profile/media":       {"people"},
+	"xmpp/friends":        {"friends"},
+	"xmpp/roster":         {"contacts"},
+}
+
+// engine_services are the services whose apps take a manifest function, by
+// engine_functions: its own entry, else the entry for its first segment.
+func engine_services(name string) []string {
+	if services, found := engine_functions[name]; found {
+		return services
 	}
-	var candidates []candidate
-	apps_lock.Lock()
-	for _, a := range apps {
-		av := a.active_locked(user)
+	if slash := strings.Index(name, "/"); slash > 0 {
+		return engine_functions[name[:slash+1]]
+	}
+	return nil
+}
+
+// apps_for_function are the apps a protocol engine hands a manifest function
+// to for a user: for each of the function's services, the app it resolves to
+// (app_for_service), when that app declares the function, each app once.
+// Declaring the function is not enough to be handed it, as an installed app
+// is active for every user of the server.
+func apps_for_function(user *User, name string) []*App {
+	var found []*App
+	for _, service := range engine_services(name) {
+		a := app_for_service(user, service)
+		if a == nil || slices.Contains(found, a) {
+			continue
+		}
+		av := a.active(user)
 		if av == nil {
 			continue
 		}
-		if _, declared := av.Functions[name]; declared {
-			candidates = append(candidates, candidate{a, av})
+		if _, declared := av.Functions[name]; !declared {
+			continue
 		}
+		found = append(found, a)
 	}
-	apps_lock.Unlock()
-
-	// app_for_path takes apps_lock, so twins are found once it is released.
-	var found []*App
-	for _, c := range candidates {
-		if app_twin(c.app, c.version, user) == nil {
-			found = append(found, c.app)
-		}
-	}
-	sort.SliceStable(found, func(i, j int) bool {
-		a, b := found[i], found[j]
-		if a.development != b.development {
-			return a.development
-		}
-		at, bt := apps_installed(a.id), apps_installed(b.id)
-		if at != bt {
-			if at == 0 || bt == 0 {
-				return at > 0
-			}
-			return at < bt
-		}
-		return a.id < b.id
-	})
 	return found
+}
+
+// app_for_function is the app a protocol engine hands a manifest function of
+// one service to for a user (apps_for_function), or nil.
+func app_for_function(user *User, name string) *App {
+	if found := apps_for_function(user, name); len(found) > 0 {
+		return found[0]
+	}
+	return nil
 }
 
 // app_declares_class returns true if the app's active version declares the given class.
@@ -1711,18 +1878,20 @@ func apps_path_get(path string) string {
 	return row["app"].(string)
 }
 
-// apps_path_set binds a path to an app ID. Emits system-set.
+// apps_path_set binds a path to an app ID, which then holds it among the
+// published apps declaring it (apps_paths_settle).
 func apps_path_set(path, app string) {
 	db := db_apps()
 	db.exec("replace into paths (path, app) values (?, ?)", path, app)
-	resolution_invalidate() // system path binding changed
+	apps_paths_settle() // system path binding changed
 }
 
-// apps_path_delete removes a path binding (empty-value op).
+// apps_path_delete removes a path binding; the app installed first among
+// those declaring the path holds it again.
 func apps_path_delete(path string) {
 	db := db_apps()
 	db.exec("delete from paths where path = ?", path)
-	resolution_invalidate() // system path binding removed
+	apps_paths_settle() // system path binding removed
 }
 
 // apps_record stamps an app's install timestamp, once - load_version runs on
@@ -1893,6 +2062,23 @@ func apps_dir_create() error {
 	return os.MkdirAll(apps_dir(), 0700)
 }
 
+// apps_bootstrap_retry is how long a first start waits before asking again for
+// a bootstrap app that did not arrive.
+const apps_bootstrap_retry = time.Minute
+
+// apps_bootstrapped reports whether the apps a first visit needs are loaded:
+// Login, Menu and Home, which apps_default names first - each where a visit
+// reaches it, the login path, the menu and the root, so a development server
+// whose checkouts serve them needs no published copy.
+func apps_bootstrapped() bool {
+	for _, a := range []*App{app_login(), app_for_path(nil, "menu"), app_by_root(nil)} {
+		if a == nil || a.active(nil) == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // Manage which apps and their versions are installed
 func apps_manager() {
 	time.Sleep(time.Second)
@@ -1900,23 +2086,32 @@ func apps_manager() {
 	// If we already have apps installed, skip the setup wait
 	apps_root := apps_dir()
 	if existing, err := file_list(apps_root); err == nil && len(existing) >= 2 {
-		apps_bootstrap_ready = true
+		apps_bootstrap_ready.Store(true)
 		debug("Apps already installed, skipping setup wait")
+	}
+
+	// A first start shows the setup page until the bootstrap apps are loaded,
+	// so their installs are tried again until they are, not at the next pass
+	// a day later.
+	for !apps_bootstrap_ready.Load() {
+		for _, app := range apps_default[:3] {
+			app_check_install(app.ID)
+		}
+		if apps_bootstrapped() {
+			apps_bootstrap_ready.Store(true)
+			debug("Essential apps installed")
+			break
+		}
+		time.Sleep(apps_bootstrap_retry)
 	}
 
 	for {
 		todo := map[string]bool{}
 
-		// Install default apps in priority order (Login and Home first)
-		for i, app := range apps_default {
+		// Install default apps in priority order (Login, Menu and Home first)
+		for _, app := range apps_default {
 			todo[app.ID] = true
 			app_check_install(app.ID)
-
-			// Mark bootstrap ready after Login and Home (first two) are installed
-			if i == 1 && !apps_bootstrap_ready {
-				apps_bootstrap_ready = true
-				debug("Essential apps installed")
-			}
 		}
 
 		// Check any other installed apps
@@ -1931,10 +2126,12 @@ func apps_manager() {
 			}
 		}
 
-		// Pin each default app's declared services to it so name-based service
-		// resolution can't fall through to an imposter app claiming the same
-		// service name (see apps_pin_default_services).
+		// Pin each default app's declared services and paths to it so
+		// resolution by name can't fall through to an imposter app claiming
+		// the same service or path (see apps_pin_default_services and
+		// apps_pin_default_paths).
 		apps_pin_default_services(apps_default)
+		apps_pin_default_paths(apps_default)
 
 		// Re-apply default apps' permission grants to already-set-up users (see
 		// apps_seed_default_permissions).
@@ -1970,7 +2167,7 @@ func apps_pin_default_services(defaults []DefaultApp) {
 	failed := slices.Clone(apps_dev_failed)
 	apps_lock.Unlock()
 	for _, base := range failed {
-		services, read := app_manifest_services(base)
+		services, _, read := app_manifest_declared(base)
 		if !read {
 			return
 		}
@@ -2009,6 +2206,67 @@ func apps_pin_default_services(defaults []DefaultApp) {
 		}
 		apps_service_set(c.service, c.app)
 		debug("Pinned default service %q to app %q", c.service, c.app)
+	}
+}
+
+// apps_pin_default_paths binds each default app's declared paths to it, as
+// apps_pin_default_services binds its services, so a path such as `login`
+// cannot be held by another app whatever the install times say: the binding
+// decides who holds a contested path (apps_paths_settle_locked). Never
+// overwrites an existing binding, skips a path a development app declares,
+// loaded or not, and pins nothing while one's manifest cannot be read.
+func apps_pin_default_paths(defaults []DefaultApp) {
+	default_ids := map[string]bool{}
+	for _, d := range defaults {
+		default_ids[d.ID] = true
+	}
+
+	type binding struct{ path, app string }
+	var candidates []binding
+	dev := map[string]bool{}
+
+	apps_lock.Lock()
+	failed := slices.Clone(apps_dev_failed)
+	apps_lock.Unlock()
+	for _, base := range failed {
+		_, paths, read := app_manifest_declared(base)
+		if !read {
+			return
+		}
+		for _, p := range paths {
+			dev[p] = true
+		}
+	}
+
+	apps_lock.Lock()
+	for _, a := range apps {
+		av := a.active_locked(nil)
+		if av == nil {
+			continue
+		}
+		if a.development {
+			for _, p := range av.Paths {
+				dev[p] = true
+			}
+			continue
+		}
+		if default_ids[a.id] {
+			for _, p := range app_manifest_paths(av) {
+				candidates = append(candidates, binding{p, a.id})
+			}
+		}
+	}
+	apps_lock.Unlock()
+
+	for _, c := range candidates {
+		if dev[c.path] || app_path_reserved(c.path) {
+			continue
+		}
+		if apps_path_get(c.path) != "" {
+			continue
+		}
+		apps_path_set(c.path, c.app)
+		debug("Pinned default path %q to app %q", c.path, c.app)
 	}
 }
 
@@ -2195,6 +2453,10 @@ func manifest_validate(av *AppVersion) error {
 		if !valid(f.Function, "function") {
 			return fmt.Errorf("App bad function function %q", f.Function)
 		}
+
+		if f.Open && f.Permission != "" {
+			return fmt.Errorf("App function %q is both open and gated by %q", function, f.Permission)
+		}
 	}
 
 	return themes_validate(av)
@@ -2268,72 +2530,161 @@ func app_by_id(id string) *App {
 	return apps[id]
 }
 
-// Check if a path is already used by another app (excluding the given app ID)
-// Checks internal apps and all versions of external apps
-func app_path_taken(path string, exclude string) bool {
-	apps_lock.Lock()
-	defer apps_lock.Unlock()
+// app_manifest_paths are the paths a version's manifest declares, whether it
+// serves them or was demoted to its fingerprint (apps_paths_settle_locked).
+// Must be called with apps_lock held, or on a version not yet registered.
+func app_manifest_paths(av *AppVersion) []string {
+	if av.declared != nil {
+		return av.declared
+	}
+	return av.Paths
+}
+
+// apps_installed_all is every recorded install time (apps_record), by app.
+func apps_installed_all() map[string]int64 {
+	db := db_apps()
+	rows, _ := db.rows("select app, installed from apps")
+	installed := make(map[string]int64, len(rows))
+	for _, row := range rows {
+		installed[row_string(row, "app")] = row_int(row, "installed")
+	}
+	return installed
+}
+
+// apps_paths_bound is every system path binding, by path.
+func apps_paths_bound() map[string]string {
+	db := db_apps()
+	rows, _ := db.rows("select path, app from paths")
+	bound := make(map[string]string, len(rows))
+	for _, row := range rows {
+		bound[row_string(row, "path")] = row_string(row, "app")
+	}
+	return bound
+}
+
+// app_installed_before reports whether app a was installed before app b, as
+// app_select_best orders them: a recorded install before none, the earlier
+// before the later, and the lower id on a tie.
+func app_installed_before(a, b *App, installed map[string]int64) bool {
+	ta, tb := installed[a.id], installed[b.id]
+	switch {
+	case ta > 0 && tb == 0:
+		return true
+	case ta == 0 && tb > 0:
+		return false
+	case ta != tb:
+		return ta < tb
+	}
+	return a.id < b.id
+}
+
+// apps_paths_settle_locked decides which published app serves each path more
+// than one declares, and demotes every version of the others that declares it
+// to its fingerprint, restoring a version whose contest has since gone its
+// way. A path a development or internal app declares stays that app's; one the
+// server binds (apps_path_set) to a published app declaring it is that app's,
+// which is how a default app's paths are kept (apps_pin_default_paths);
+// otherwise the app installed first holds it. Settled on the whole registry
+// each time a version is registered or a binding changes, so neither the order
+// the app directories are listed in at a start nor the order of installs since
+// can hand a path, `login` included, to an app installed after its holder.
+// Must be called with apps_lock held; installed and bound are
+// apps_installed_all and apps_paths_bound, read before taking it.
+func apps_paths_settle_locked(installed map[string]int64, bound map[string]string) {
+	held := map[string]bool{}
+	owner := map[string]*App{}
 	for _, a := range apps {
-		if a.id == exclude {
-			continue
-		}
-		// Check internal app paths
 		if a.internal != nil {
 			for _, p := range a.internal.Paths {
-				if p == path {
-					return true
+				held[p] = true
+			}
+			continue
+		}
+		if a.development {
+			for _, av := range a.versions {
+				for _, p := range av.Paths {
+					held[p] = true
 				}
 			}
+			continue
 		}
-		// Check all external app version paths
 		for _, av := range a.versions {
-			for _, p := range av.Paths {
-				if p == path {
-					return true
+			for _, p := range app_manifest_paths(av) {
+				if current, found := owner[p]; !found || (current != a && app_installed_before(a, current, installed)) {
+					owner[p] = a
 				}
 			}
 		}
 	}
-	return false
-}
+	for path, id := range bound {
+		a := apps[id]
+		if a == nil || a.development || a.internal != nil {
+			continue
+		}
+		for _, av := range a.versions {
+			if slices.Contains(app_manifest_paths(av), path) {
+				owner[path] = a
+				break
+			}
+		}
+	}
 
-// Resolve path conflicts for a published app. If any path conflicts with an
-// already-loaded app, replaces paths with the app's fingerprint.
-func app_resolve_paths(av *AppVersion, id string) {
-	for _, path := range av.Paths {
-		if app_path_taken(path, id) {
-			fp := fingerprint(id)
-			// debug("Published app %s path %q conflicts, using fingerprint %s", id, path, fp)
-			av.declared = av.Paths
-			av.Paths = []string{fp}
-			return
+	for _, a := range apps {
+		if a.development || a.internal != nil {
+			continue
+		}
+		for _, av := range a.versions {
+			paths := app_manifest_paths(av)
+			kept := true
+			for _, p := range paths {
+				if held[p] || owner[p] != a {
+					kept = false
+					break
+				}
+			}
+			if kept {
+				av.Paths, av.declared = paths, nil
+			} else {
+				av.Paths, av.declared = []string{fingerprint(a.id)}, paths
+			}
 		}
 	}
 }
 
-// Load development apps from dev_apps_dir (unversioned)
-// app_manifest_services answers the services an app's app.json declares,
-// read on their own so an app that fails to load for another reason (a core
-// too old for it, an invalid field) still says what it provides, and whether
-// the manifest could be read at all.
-func app_manifest_services(base string) ([]string, bool) {
+// apps_paths_settle is apps_paths_settle_locked for a caller not holding
+// apps_lock.
+func apps_paths_settle() {
+	installed, bound := apps_installed_all(), apps_paths_bound()
+	apps_lock.Lock()
+	apps_paths_settle_locked(installed, bound)
+	apps_lock.Unlock()
+	resolution_invalidate() // paths an app serves changed
+}
+
+// app_manifest_declared answers the services and paths an app's app.json
+// declares, read on their own so an app that fails to load for another reason
+// (a core too old for it, an invalid field) still says what it provides, and
+// whether the manifest could be read at all.
+func app_manifest_declared(base string) ([]string, []string, bool) {
 	raw, err := os.ReadFile(base + "/app.json")
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	data, err := hujson.Standardize(raw)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var manifest struct {
 		Services []string `json:"services"`
+		Paths    []string `json:"paths"`
 	}
 	if json.Unmarshal(data, &manifest) != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	return manifest.Services, true
+	return manifest.Services, manifest.Paths, true
 }
 
+// Load development apps from dev_apps_dir (unversioned)
 func apps_load_dev() {
 	ids, err := file_list(dev_apps_dir)
 	if err != nil {
@@ -2440,11 +2791,9 @@ func apps_load_published() {
 				continue
 			}
 
-			// Check for path conflicts with already-loaded apps (e.g., dev apps)
-			// TODO: Remove this workaround in v0.3 when multiple versions of the same app
-			// can run simultaneously and users choose which version to use.
-			app_resolve_paths(av, id)
-
+			// A contested path is settled on the whole registry as each
+			// version is registered (load_version), so the order the
+			// directories are listed in decides nothing.
 			a.load_version(av)
 		}
 	}
@@ -2478,7 +2827,10 @@ func (a *App) label(u *User, av *AppVersion, key string, args ...map[string]any)
 	return resolve_label(av, language, key, kwargs)
 }
 
-// Loads a new version into the versions map, updating a.latest if this is the highest version
+// Loads a new version into the versions map, updating a.latest if this is the
+// highest version, and settles the paths it contests in the same hold of
+// apps_lock (apps_paths_settle_locked), so no request finds it serving a path
+// an app installed before it holds.
 func (a *App) load_version(av *AppVersion) {
 	if a == nil || av == nil {
 		return
@@ -2494,6 +2846,7 @@ func (a *App) load_version(av *AppVersion) {
 
 	av.labels.Store(labels_list(av.base + "/labels"))
 
+	installed, bound := apps_installed_all(), apps_paths_bound()
 	apps_lock.Lock()
 	av.app = a
 	a.versions[av.Version] = av
@@ -2507,6 +2860,7 @@ func (a *App) load_version(av *AppVersion) {
 	if latest == av.Version {
 		a.latest = av
 	}
+	apps_paths_settle_locked(installed, bound)
 	apps_lock.Unlock()
 	resolution_invalidate() // installed version set changed
 
@@ -2532,6 +2886,14 @@ func (av *AppVersion) event(name string) (AppEvent, bool) {
 		ae, found = av.Events[""]
 	}
 	return ae, found
+}
+
+// provides reports whether this version declares a service. Under apps_lock,
+// which a development reload replaces the list under.
+func (av *AppVersion) provides(service string) bool {
+	apps_lock.Lock()
+	defer apps_lock.Unlock()
+	return slices.Contains(av.Services, service)
 }
 
 // find_action resolves a path to one of the version's actions: an exact name,
@@ -2898,14 +3260,25 @@ func (av *AppVersion) reload() {
 	av.Execute = fresh.Execute
 	av.Themes = fresh.Themes
 	av.ThemeIcons = fresh.ThemeIcons
-	av.IconSymbolic = fresh.IconSymbolic
 	av.labels.Store(labels)
 	av.app_json_mtime = mtime
 	apps_lock.Unlock()
 	resolution_invalidate() // declared services / version metadata changed
 }
 
-// mochi.app.get(id) -> dict or None: Get details of an app
+// app_default reports whether an app is one of apps_default, which the server
+// installs and keeps itself and so never removes: by its id, and for a
+// development app by its name, as apps_default_get matches one.
+func app_default(a *App) bool {
+	for _, d := range apps_default {
+		if d.ID == a.id || a.development && strings.EqualFold(d.Name, a.id) {
+			return true
+		}
+	}
+	return false
+}
+
+// mochi.app.get(id) -> dict or None: Get details of an app: id, name, latest, icon, development, default (one of the apps the server installs itself, which cannot be removed), and publisher where its version records one. None for an id no app with a loaded version has.
 func api_app_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "apps/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -2927,6 +3300,10 @@ func api_app_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple)
 	if found {
 		user := principal_caller(t)
 		av := a.active(user)
+		// Registered with no version loaded: every version failed to read.
+		if av == nil {
+			return sl.None, nil
+		}
 		latest := av.Version
 		if a.latest != nil {
 			latest = a.latest.Version
@@ -2937,6 +3314,7 @@ func api_app_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple)
 			"latest":      latest,
 			"icon":        av.icon(),
 			"development": a.development,
+			"default":     app_default(a),
 		}
 		if av.Publisher.Peer != "" {
 			result["publisher"] = map[string]string{"peer": av.Publisher.Peer}
@@ -3209,10 +3587,9 @@ func app_twinned(a *App, av *AppVersion, user *User, shown map[*App]bool) bool {
 // own path, declares none, or shares it only with other published apps.
 // Takes apps_lock through app_for_path.
 func app_twin(a *App, av *AppVersion, user *User) *App {
-	paths := av.declared
-	if len(paths) == 0 {
-		paths = av.Paths
-	}
+	apps_lock.Lock()
+	paths := app_manifest_paths(av)
+	apps_lock.Unlock()
 	if len(paths) == 0 {
 		return nil
 	}
@@ -3223,7 +3600,7 @@ func app_twin(a *App, av *AppVersion, user *User) *App {
 	return serving
 }
 
-// mochi.app.package.get(file) -> dict: Read app info from a .zip file without installing
+// mochi.app.package.get(file) -> dict | None: Read app info from a .zip file without installing: version, label, name and paths. None for a file that is not a readable archive holding a readable app.json, which is the caller's input to refuse rather than a fault.
 func api_app_package_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <file: string>")
@@ -3244,28 +3621,41 @@ func api_app_package_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "no app")
 	}
 
+	information := app_package_information(api_file_path(user, a, file))
+	if information == nil {
+		return sl.None, nil
+	}
+	return sl_encode(information), nil
+}
+
+// app_package_information reads a package's version, label, name and paths,
+// or nil for a file that is not a readable archive holding a readable
+// app.json.
+func app_package_information(path string) map[string]any {
 	// Read the two entries this needs straight out of the archive rather than
 	// extracting the package: an app must not be able to have a bomb written to
 	// disk for a metadata read.
-	archive, err := zip.OpenReader(api_file_path(user, a, file))
+	archive, err := zip.OpenReader(path)
 	if err != nil {
-		return sl_error(fn, "failed to open archive: %v", err)
+		debug("App package %q: unable to open archive: %v", path, err)
+		return nil
 	}
 	defer archive.Close()
 
 	raw, err := zip_entry_read(&archive.Reader, "app.json", app_metadata_maximum)
 	if err != nil {
-		return sl_error(fn, "no readable app.json in archive: %v", err)
+		debug("App package %q: no readable app.json: %v", path, err)
+		return nil
 	}
 
 	var av AppVersion
 	data, err := hujson.Standardize(raw)
-	if err != nil {
-		return sl_error(fn, "bad app.json: %v", err)
+	if err == nil {
+		err = json.Unmarshal(data, &av)
 	}
-	err = json.Unmarshal(data, &av)
 	if err != nil {
-		return sl_error(fn, "bad app.json: %v", err)
+		debug("App package %q: bad app.json: %v", path, err)
+		return nil
 	}
 
 	// Read label from labels/en.conf
@@ -3281,12 +3671,12 @@ func api_app_package_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		}
 	}
 
-	return sl_encode(map[string]any{
+	return map[string]any{
 		"version": av.Version,
 		"label":   av.Label,
 		"name":    name,
 		"paths":   av.Paths,
-	}), nil
+	}
 }
 
 // app_check reports why a package cannot be installed, or "" when it can: the
@@ -3328,6 +3718,58 @@ func api_app_package_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 
 	return sl.String(app_check(api_file_path(user, a, file))), nil
+}
+
+// mochi.app.package.create(file) -> dict: Install an app new to this server from a .zip file under a private entity core creates for it, owned by the caller and named from the package. Returns id and version. Removing the app deletes the entity. Requires administrator role, or apps_install_user setting to be "true"
+func api_app_package_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission(t, fn, "apps/install"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	if len(args) != 1 {
+		return sl_error(fn, "syntax: <file: string>")
+	}
+
+	file, ok := sl.AsString(args[0])
+	if !ok || !valid(file, "filepath") {
+		return sl_error(fn, "invalid file %q", file)
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+	if !user.administrator() && setting_effective("apps_install_user") != "true" {
+		return sl_error(fn, "not administrator")
+	}
+
+	a := principal_app(t)
+	if a == nil {
+		return sl_error(fn, "no app")
+	}
+
+	path := api_file_path(user, a, file)
+	information := app_package_information(path)
+	if information == nil {
+		return sl_error(fn, "file %q is not an app package", file)
+	}
+	name, _ := information["name"].(string)
+
+	e, err := entity_create(user, "app", name, "private", "")
+	if err != nil {
+		return sl_error(fn, "unable to create the app's entity: %v", err)
+	}
+
+	av, err := app_install(e.ID, "", path, false, "")
+	if err != nil {
+		e.delete()
+		return sl_error(fn, fmt.Sprintf("App install failed: '%v'", err))
+	}
+
+	db_apps().exec("replace into entities (app) values (?)", e.ID)
+	app_external(e.ID).load_version(av)
+
+	return sl_encode(map[string]any{"id": e.ID, "version": av.Version}), nil
 }
 
 // mochi.app.package.install(id, file, check_only?, peer?, version?) -> string: Install an app from a .zip file, returns version
@@ -3408,11 +3850,10 @@ func api_app_package_install(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	}
 
 	if !check_only {
-		// Demote to the fingerprint if the manifest's paths are already taken, as
-		// app_download_version and the startup load do; otherwise a package keeps a
-		// contested prefix, `login` included, which core exempts from auth gates.
-		app_resolve_paths(av, id)
-
+		// load_version settles the paths the package contests, as for a
+		// download and the startup load, so a package installed after the
+		// app holding a prefix - `login` included, which core exempts from
+		// auth gates - is demoted to its fingerprint.
 		na := app_external(id)
 		na.load_version(av)
 	}
@@ -3660,16 +4101,12 @@ func api_app_presets(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	return sl_encode(result), nil
 }
 
-// mochi.app.class.get(class) -> string | None: Get the app bound to a class (admin only)
+// mochi.app.class.get(class) -> string | None: Get the app bound to a class. Requires apps/read, as mochi.app.class.list does
 func api_app_class_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "apps/read"); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
-	user := principal_caller(t)
-	if user == nil || !user.administrator() {
-		return sl_error(fn, "not administrator")
-	}
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <class: string>")
 	}
@@ -3728,6 +4165,7 @@ func api_app_class_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "invalid class")
 	}
 	apps_class_delete(class)
+	audit_default_routing_changed(user.Username, "class", class, "")
 	return sl.True, nil
 }
 
@@ -3746,16 +4184,12 @@ func api_app_class_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	return sl_encode(result), nil
 }
 
-// mochi.app.service.get(service) -> string | None: Get the app bound to a service (admin only)
+// mochi.app.service.get(service) -> string | None: Get the app bound to a service. Requires apps/read, as mochi.app.service.list does
 func api_app_service_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "apps/read"); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
-	user := principal_caller(t)
-	if user == nil || !user.administrator() {
-		return sl_error(fn, "not administrator")
-	}
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <service: string>")
 	}
@@ -3814,6 +4248,7 @@ func api_app_service_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 		return sl_error(fn, "invalid service")
 	}
 	apps_service_delete(service)
+	audit_default_routing_changed(user.Username, "service", service, "")
 	return sl.True, nil
 }
 
@@ -3859,16 +4294,12 @@ func api_app_services(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	return sl_encode(app_services(app, user)), nil
 }
 
-// mochi.app.path.get(path) -> string | None: Get the app bound to a path (admin only)
+// mochi.app.path.get(path) -> string | None: Get the app bound to a path. Requires apps/read, as mochi.app.path.list does
 func api_app_path_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "apps/read"); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
-	user := principal_caller(t)
-	if user == nil || !user.administrator() {
-		return sl_error(fn, "not administrator")
-	}
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <path: string>")
 	}
@@ -3930,6 +4361,7 @@ func api_app_path_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "invalid path")
 	}
 	apps_path_delete(path)
+	audit_default_routing_changed(user.Username, "path", path, "")
 	return sl.True, nil
 }
 
@@ -4055,6 +4487,31 @@ func api_app_version_download(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	return sl.True, nil
 }
 
+// mochi.app.version.refresh(app_id) -> bool: Bring an app up to date with its publisher: ask it, at the publisher the installed versions record and then wherever the directory says, for its tracks, download the version each names, and record them and its default track, which a binding to a track and a server with no binding of its own then follow. True when the publisher answered. Requires the apps/install permission, and the administrator role unless the apps_install_user setting is "true", as mochi.app.version.download does
+func api_app_version_refresh(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	// Gated as mochi.app.version.download, which reaches the same downloads.
+	if err := require_permission(t, fn, "apps/install"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+	if !user.administrator() && setting_effective("apps_install_user") != "true" {
+		return sl_error(fn, "not allowed to install apps")
+	}
+	if len(args) != 1 {
+		return sl_error(fn, "syntax: <app_id: string>")
+	}
+	app_id, ok := sl.AsString(args[0])
+	if !ok || !valid(app_id, "entity") {
+		return sl_error(fn, "invalid app_id")
+	}
+
+	return sl.Bool(app_check_install(app_id)), nil
+}
+
 // mochi.app.track.set(app_id, track, version) -> bool: Set the version for a track (admin only)
 func api_app_track_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "apps/write"); err != nil {
@@ -4135,7 +4592,7 @@ func api_app_version_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 				versions = append(versions, v)
 			}
 		}
-		sort.Strings(versions)
+		slices.SortFunc(versions, version_order)
 		return sl_encode(versions), nil
 	}
 
@@ -4150,8 +4607,21 @@ func api_app_version_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		versions = append(versions, v)
 	}
 	apps_lock.Unlock()
-	sort.Strings(versions)
+	slices.SortFunc(versions, version_order)
 	return sl_encode(versions), nil
+}
+
+// version_order orders versions lowest first, numerically as version_greater
+// compares them, so 0.9 comes before 0.10; two it holds equal, such as 1.0 and
+// 1.0.0, are ordered as text.
+func version_order(a, b string) int {
+	switch {
+	case version_greater(a, b):
+		return 1
+	case version_greater(b, a):
+		return -1
+	}
+	return strings.Compare(a, b)
 }
 
 // mochi.app.cleanup() -> int: Remove unused app versions (admin only)
@@ -4166,6 +4636,119 @@ func api_app_cleanup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 	removed := apps_cleanup_unused_versions(0)
 	return sl.MakeInt(removed), nil
+}
+
+// mochi.app.remove(app_id) -> bool: Remove an installed app: unregister every version, clear the server's and every user's version, track, class, service and path bindings naming it, delete the entity mochi.app.package.create made for it, and delete its directory once requests already running in it have finished. True when removed, False for an id no installed app has. Refuses a default app and a development app. Requires the administrator role and the apps/write permission
+func api_app_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission(t, fn, "apps/write"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	user := principal_caller(t)
+	if user == nil || !user.administrator() {
+		return sl_error(fn, "not administrator")
+	}
+	if len(args) != 1 {
+		return sl_error(fn, "syntax: <app_id: string>")
+	}
+	app_id, ok := sl.AsString(args[0])
+	if !ok || app_id == "" {
+		return sl_error(fn, "invalid app_id")
+	}
+
+	a := app_by_id(app_id)
+	if a == nil {
+		return sl.False, nil
+	}
+	if app_default(a) {
+		return sl_error(fn, "app %q is a default app and cannot be removed", app_id)
+	}
+	if a.development {
+		return sl_error(fn, "app %q is a development app and cannot be removed", app_id)
+	}
+	if !app_remove(a) {
+		return sl.False, nil
+	}
+	audit_app_removed(user.Username, app_id)
+	return sl.True, nil
+}
+
+// app_remove unregisters a published app and every version of it, clears the
+// rows naming it in apps.db and in each user's bindings, deletes the entity
+// mochi.app.package.create made for it, settles the paths it held on the apps
+// left, and deletes its directory after apps_removal_delay, as an unused
+// version's is. An entity core did not make - a publisher's own app, an
+// install before the entities table - is left to its owner. False when the
+// app was no longer registered.
+func app_remove(a *App) bool {
+	apps_lock.Lock()
+	if apps[a.id] != a {
+		apps_lock.Unlock()
+		return false
+	}
+	delete(apps, a.id)
+	versions := make([]string, 0, len(a.versions))
+	for v := range a.versions {
+		versions = append(versions, v)
+	}
+	apps_lock.Unlock()
+
+	db := db_apps()
+	made, _ := db.exists("select app from entities where app=?", a.id)
+	for _, table := range []string{"versions", "tracks", "published", "classes", "services", "paths", "apps", "entities"} {
+		db.exec("delete from "+table+" where app=?", a.id)
+	}
+	if made {
+		var e Entity
+		if db_open("db/users.db").scan(&e, "select * from entities where id=?", a.id) {
+			e.delete()
+		}
+	}
+
+	users := db_open("db/users.db")
+	rows, _ := users.rows("select uid from users")
+	for _, row := range rows {
+		uid := row_string(row, "uid")
+		if uid == "" || !file_exists(filepath.Join(data_dir, "users", uid, "user.db")) {
+			continue
+		}
+		bindings := db_user(&User{UID: uid}, "user")
+		for _, table := range []string{"versions", "classes", "services", "paths"} {
+			bindings.exec("delete from "+table+" where app=?", a.id)
+		}
+		bindings.close()
+	}
+
+	apps_paths_settle()
+	if valid(a.id, "entity") {
+		dirs := app_version_directories(a.id, versions)
+		time.AfterFunc(apps_removal_delay(), func() { app_directory_delete(a.id, dirs) })
+	}
+	return true
+}
+
+// app_directory_delete removes a removed app's version directories, each only
+// while it is still the directory that was (apps_versions_delete), then the
+// app's own directory once no version directory is left in it: an install
+// since puts its version's directory there under compressed_lock before the
+// app is registered again.
+func app_directory_delete(id string, dirs []app_version_directory) {
+	apps_versions_delete(dirs)
+	path := filepath.Join(data_dir, "apps", id)
+	compressed_lock.Lock()
+	defer compressed_lock.Unlock()
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			return
+		}
+	}
+	if err := os.RemoveAll(path); err != nil {
+		warn("Failed to delete app directory %s: %v", path, err)
+	}
 }
 
 // apps_versions_previous is how many versions below the highest the daily pass
@@ -4209,10 +4792,15 @@ func apps_cleanup_unused_versions(previous int) int {
 		for v := range a.versions {
 			known[v] = true
 		}
-		for v := range a.published {
-			in_use[v] = true
+		// The version the server runs by its publisher's default track; the
+		// tracks' own versions are kept below.
+		if av, recorded := a.published(); recorded && av != nil {
+			in_use[av.Version] = true
 		}
 		apps_lock.Unlock()
+		if _, version := a.published_record(); version != "" {
+			in_use[version] = true
+		}
 
 		// Highest version is always kept as fallback. Numerically: as strings
 		// "0.9" sorts above "0.10", and the one that lost was a.latest.
@@ -4310,22 +4898,34 @@ func apps_cleanup_unused_versions(previous int) int {
 		// in the meantime - a new directory renamed into the same path - is
 		// left alone.
 		if valid(app_id, "entity") && len(to_delete) > 0 {
-			grace := apps_removal_grace
-			if grace <= 0 {
-				grace = max(starlark_default_timeout, starlark_file_timeout) + 5*time.Minute
-			}
-			var dirs []app_version_directory
-			for _, v := range to_delete {
-				path := fmt.Sprintf("%s/apps/%s/%s", data_dir, app_id, v)
-				if information, err := os.Stat(path); err == nil {
-					dirs = append(dirs, app_version_directory{path: path, information: information})
-				}
-			}
-			time.AfterFunc(grace, func() { apps_versions_delete(dirs) })
+			dirs := app_version_directories(app_id, to_delete)
+			time.AfterFunc(apps_removal_delay(), func() { apps_versions_delete(dirs) })
 		}
 	}
 
 	return removed
+}
+
+// apps_removal_delay is how long an unregistered version's directory stays on
+// disk (apps_removal_grace).
+func apps_removal_delay() time.Duration {
+	if apps_removal_grace > 0 {
+		return apps_removal_grace
+	}
+	return max(starlark_default_timeout, starlark_file_timeout) + 5*time.Minute
+}
+
+// app_version_directories are the directories of an app's versions as they
+// are now, for apps_versions_delete once they are unregistered.
+func app_version_directories(id string, versions []string) []app_version_directory {
+	var dirs []app_version_directory
+	for _, v := range versions {
+		path := fmt.Sprintf("%s/apps/%s/%s", data_dir, id, v)
+		if information, err := os.Stat(path); err == nil {
+			dirs = append(dirs, app_version_directory{path: path, information: information})
+		}
+	}
+	return dirs
 }
 
 // app_version_directory is an unregistered version's directory as it was when

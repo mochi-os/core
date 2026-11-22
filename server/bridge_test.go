@@ -1,0 +1,154 @@
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the
+// Mochi Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"fmt"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/matrix-org/gomatrixserverlib"
+	"github.com/matrix-org/gomatrixserverlib/spec"
+	sl "go.starlark.net/starlark"
+)
+
+// bridge_test_left reports whether a remote server was told a stand-in left.
+func bridge_test_left(r *matrix_remote, standin string) bool {
+	for _, event := range r.received_of(spec.MRoomMember, standin) {
+		if membership, _ := event.Membership(); membership == spec.Leave {
+			return true
+		}
+	}
+	return false
+}
+
+// TestMatrixRelaysGoWithTheUser: a user deleted takes their Matrix relays
+// with them, as closing each does: every stand-in leaves the room, the room
+// is relayed no more, and their stand-ins go at once. The stand-ins were all
+// that made the domain one this server speaks for on Matrix, and the room's
+// other server is unreachable for longer than anything waits: the leaves go
+// out all the same once it can be reached, signed as the domain and checked
+// by its keys, after which the domain is no longer one this server sends as.
+func TestMatrixRelaysGoWithTheUser(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	thread, _ := matrix_bridge_env(t, alice)
+	fn := sl.NewBuiltin("test", nil)
+	bob := r.user("bob")
+	member := "1MemberEntityForTheGoneTestXXXXXXXXXXXXXXXXXXXXXXXX"
+	made := decoded(t)(api_bridge_create(thread, fn, sl.Tuple{sl.String("chat1"), sl.String("Group"), sl.NewList([]sl.Value{sl.String(bob)})}, []sl.Tuple{{sl.String("members"), sl_encode([]any{map[string]any{"entity": member, "name": "Member"}})}}))
+	room, _ := made["room"].(string)
+	if room == "" {
+		t.Fatalf("create = %v", made)
+	}
+	matrix_remote_join(t, r, room, bob)
+	standins := []string{bridge_of(room).standin, "@mochi-" + fmt.Sprintf("%x", fingerprint(member)) + ":example.com"}
+	for _, standin := range standins {
+		if rooms_membership(room, standin) != spec.Join {
+			t.Fatalf("CONTROL: %s is not in the room", standin)
+		}
+	}
+	// The domain is this server's on Matrix through the stand-ins alone.
+	networks_database().exec("delete from actors where id='m1'")
+	if !federation_local("example.com") {
+		t.Fatal("CONTROL: the stand-ins do not make the domain this server's")
+	}
+	// The room's other server cannot be reached for an hour, as far as the
+	// worker sending to it knows.
+	destination := string(r.name)
+	wait(t, "what the room sent the other server so far gone", func() bool {
+		return networks_database().integer("select count(*) from outbox where destination=?", destination) == 0
+	})
+	networks_database().exec("insert into destinations (name, failures, retry) values (?, 1, ?) on conflict(name) do update set retry=excluded.retry", destination, now()+3600)
+
+	// The rest of core's schema, which a purge goes through.
+	db_create()
+	if _, err := user_purge_local(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if bridge_of(room) != nil {
+		t.Error("THE POINT: a deleted user's room is still relayed")
+	}
+	for _, standin := range standins {
+		if bridge_standin_of(standin) != nil {
+			t.Errorf("THE POINT: the deleted user's stand-in %s is still kept", standin)
+		}
+	}
+	if federation_local("example.com") {
+		t.Fatal("CONTROL: the domain is still one this server speaks for")
+	}
+	if bridge_test_left(r, standins[0]) || bridge_test_left(r, standins[1]) {
+		t.Fatal("CONTROL: the leaves went while the other server could not be reached")
+	}
+	get := func(path string) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "http://example.com"+path, nil)
+		if !federation_route(c) {
+			return 0
+		}
+		return w.Code
+	}
+	if federation_identity_of("example.com") == nil || get("/.well-known/matrix/server") != 200 || get("/_matrix/key/v2/server") != 200 {
+		t.Errorf("THE POINT: the domain is not found, or its keys not answered for, while its leaves wait: %d %d", get("/.well-known/matrix/server"), get("/_matrix/key/v2/server"))
+	}
+	// Asked of an event, unsigned: refused for want of a signature, not as
+	// no server's.
+	event := "/_matrix/federation/v1/event/$unknown"
+	if status := get(event); status == 404 || status == 0 {
+		t.Errorf("THE POINT: the domain is not asked of its events while its leaves wait: %d", status)
+	}
+
+	// The other server is reached again.
+	networks_database().exec("update destinations set retry=0 where name=?", destination)
+	federation_worker_start(destination)
+	wait(t, "THE POINT: the room's other server told each stand-in left, the leaves checked by the domain's keys", func() bool {
+		return bridge_test_left(r, standins[0]) && bridge_test_left(r, standins[1])
+	})
+	wait(t, "THE POINT: the domain no longer one this server sends as, its leaves sent", func() bool {
+		return federation_identity_of("example.com") == nil && get("/_matrix/key/v2/server") == 404 && get("/.well-known/matrix/server") == 0 && get(event) == 404
+	})
+}
+
+// TestMatrixRelayStandinKept: a stand-in of a deleted user's that another
+// user's relayed room has in it too leaves only the deleted user's room, and
+// is kept, the other user's from then on.
+func TestMatrixRelayStandinKept(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	thread, _ := matrix_bridge_env(t, alice)
+	fn := sl.NewBuiltin("test", nil)
+	administrator := user_by_uid("u-root")
+	other := linked_thread(administrator)
+	if app, _ := other.Local("app").(*App); app != nil {
+		permission_grant(administrator, app.id, "bridge/write")
+	}
+	shared := "1SharedEntityForTheKeptTestXXXXXXXXXXXXXXXXXXXXXXXX"
+	members := []sl.Tuple{{sl.String("members"), sl_encode([]any{map[string]any{"entity": shared, "name": "Shared"}})}}
+	people := sl.NewList([]sl.Value{sl.String(r.user("bob"))})
+	mine := decoded(t)(api_bridge_create(thread, fn, sl.Tuple{sl.String("chat1"), sl.String("Mine"), people}, members))["room"].(string)
+	theirs := decoded(t)(api_bridge_create(other, fn, sl.Tuple{sl.String("chat2"), sl.String("Theirs"), people}, members))["room"].(string)
+	standin := "@mochi-" + fmt.Sprintf("%x", fingerprint(shared)) + ":example.com"
+	if row := bridge_standin_of(standin); row == nil || row_string(row, "user") != alice.UID || rooms_membership(mine, standin) != spec.Join || rooms_membership(theirs, standin) != spec.Join {
+		t.Fatalf("CONTROL: the shared stand-in, alice's, in both rooms: %v", row)
+	}
+	own := bridge_of(mine).standin
+
+	db_create()
+	if _, err := user_purge_local(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if rooms_membership(theirs, standin) != spec.Join || bridge_of(theirs) == nil {
+		t.Error("THE POINT: the stand-in left the other user's room")
+	}
+	if row := bridge_standin_of(standin); row == nil || row_string(row, "user") != administrator.UID {
+		t.Errorf("THE POINT: the stand-in in the other user's room is not theirs to keep: %v", row)
+	}
+	if bridge_standin_of(own) != nil {
+		t.Error("THE POINT: the deleted user's own stand-in is still kept")
+	}
+}

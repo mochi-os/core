@@ -9,6 +9,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -257,8 +259,9 @@ func TestAccountProfileChat(t *testing.T) {
 	t.Cleanup(func() { activitypub_call = saved_call })
 	apps_lock.Lock()
 	saved_apps := apps
-	apps = map[string]*App{"people": {id: "people", internal: &AppVersion{Functions: map[string]AppFunction{"profile/accounts": {Function: "function_profile_accounts"}}}}}
+	apps = map[string]*App{"people": {id: "people", internal: &AppVersion{Services: []string{"people", "friends", "contacts", "books"}, Functions: map[string]AppFunction{"profile/accounts": {Function: "function_profile_accounts"}}}}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		apps = saved_apps
@@ -358,5 +361,175 @@ func TestAccountNetworksAlphabetical(t *testing.T) {
 	}
 	if got := fmt.Sprint(sl_decode(v)); got != "[fediverse bluesky matrix xmpp]" {
 		t.Errorf("THE POINT: mochi.account.networks = %s, want [fediverse bluesky matrix xmpp]", got)
+	}
+}
+
+// TestXMPPAccountGoneTakesItsState: a hosted XMPP account going - removed,
+// its handle released, or its user deleted - takes with it what it held, so
+// whoever takes its address next holds none of it: its contacts are told the
+// subscriptions are over, and the changes still waiting to go are dropped;
+// Mochi's own sessions leave the rooms they are in; it is of no room here,
+// a room it alone owned given to its admin or, with none, ended; it is no
+// longer in any room; its files go; its rows in the user's networks.db go;
+// and its actor is marked gone. A deleted user's relayed rooms end, and the
+// files kept for them go.
+func TestXMPPAccountGoneTakesItsState(t *testing.T) {
+	for _, way := range []string{"removed", "released", "deleted"} {
+		t.Run(way, func(t *testing.T) {
+			env := create_xmpp_server_env(t)
+			env.apps(t)
+			remote := env.remote(t, "remote.test")
+			bob := mustjid("bob@example.com")
+			networks := networks_database()
+			own := db_user_brief(env.bob, "networks")
+			own.exec("insert into roster (account, address, subscription, listed, created, updated) values ('x2', 'carol@remote.test', 'both', 1, 1, 1), ('x2', 'dave@remote.test', 'none', 1, 1, 1), ('x2', 'alice@example.com', 'from', 1, 1, 1)")
+			db_user_brief(env.alice, "networks").exec("insert into roster (account, address, subscription, listed, created, updated) values ('x1', 'bob@example.com', 'to', 1, 1, 1)")
+			own.exec("insert into offline (account, stanza, created) values ('x2', '<message/>', 1)")
+			own.exec("insert into pushes (account, service, node, created) values ('x2', 'push.remote.test', 'n', 1)")
+			own.exec("insert into nodes (account, node, created) values ('x2', 'urn:xmpp:avatar:data', 1)")
+			own.exec("insert into items (account, node, item, payload, updated) values ('x2', 'urn:xmpp:avatar:data', 'i', '<data/>', 1)")
+			own.exec("insert into joined (account, address, room, nick, created) values ('x2', 'bob@example.com', 'club@remote.test', 'bob', 1)")
+			for _, room := range []string{"lounge@remote.test", "club@remote.test", "shared@rooms.example.com"} {
+				own.exec("insert into items (account, node, item, payload, updated) values ('x2', 'urn:xmpp:bookmarks:1', ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", room)
+			}
+			networks.exec("insert into deliveries (id, user, account, network, inbox, host, body, next, created, address) values ('waiting', 'u-bob', 'x2', 'xmpp', 'xmpp:eve@remote.test#to', 'xmpp:remote.test', '<presence type=\"subscribe\"/>', 0, 1, 'eve@remote.test')")
+			uploaded, err := xmpp_upload_store(env.bob, "x2", "example.com", []byte("a file"), "text/plain", "note.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			upload := networks.integer("select count(*) from uploads where user='u-bob'")
+			if upload != 1 || uploaded["url"] == "" {
+				t.Fatalf("the upload kept: %d %v", upload, uploaded)
+			}
+			row, _ := networks.row("select id from uploads where user='u-bob'")
+			file := media_path(env.bob, row_string(row, "id"))
+			if _, err := os.Stat(file); err != nil {
+				t.Fatalf("the uploaded file: %v", err)
+			}
+
+			owned := conference_make("owned@rooms.example.com", "Owned", bob)
+			owned.lock.Lock()
+			owned.affiliate("carol@remote.test", "admin", "")
+			owned.lock.Unlock()
+			conference_make("lonely@rooms.example.com", "Lonely", bob)
+			shared := conference_make("shared@rooms.example.com", "Shared", mustjid("alice@example.com"))
+			shared.lock.Lock()
+			shared.affiliate("bob@example.com", "member", "Bob")
+			shared.occupants["Bob"] = &conference_occupant{nick: "Bob", bare: "bob@example.com", sessions: map[string]string{"bob@example.com/phone": ""}, latest: "bob@example.com/phone", role: "participant"}
+			shared.lock.Unlock()
+			networks.exec("insert into occupants (room, address, nick, bare, role, presence) values ('shared@rooms.example.com', 'bob@example.com/laptop', 'Bob', 'bob@example.com', 'participant', '')")
+			var relayed string
+			if way == "deleted" {
+				made, err := relay_create(env.bob, "chat-1", "Friends", []string{"carol@remote.test"}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				relayed = made["room"].(string)
+				if _, err := relay_upload(env.bob, relayed, []byte("a picture"), "image/png", "p.png"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			switch way {
+			case "removed":
+				app := create_external_app("remover")
+				permission_grant(env.bob, app.id, "accounts/write")
+				if _, err := api_account_remove(create_test_thread(env.bob, app), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x2")}, nil); err != nil {
+					t.Fatal(err)
+				}
+			case "released":
+				if err := handle_release(env.bob, "example.com", "bob"); err != nil {
+					t.Fatal(err)
+				}
+			case "deleted":
+				// The rest of core's schema, which a purge goes through.
+				db_create()
+				if _, err := user_purge_local(env.bob.UID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			told := func(inbox string, kind string) bool {
+				found, _ := networks.exists("select 1 from deliveries where account='x2' and network='xmpp' and inbox=? and body like ?", inbox, `%type="`+kind+`"%`)
+				return found
+			}
+			if !told("xmpp:carol@remote.test#to", "unsubscribe") || !told("xmpp:carol@remote.test#from", "unsubscribed") {
+				t.Error("THE POINT: a contact subscribed both ways was not told the subscriptions are over")
+			}
+			if found, _ := networks.exists("select 1 from deliveries where account='x2' and (id='waiting' or inbox like 'xmpp:dave@%')"); found {
+				t.Error("THE POINT: a change waiting to go, or one for a contact with no subscription, is queued")
+			}
+			if row, _ := db_user_brief(env.alice, "networks").row("select subscription from roster where account='x1' and address='bob@example.com'"); row_string(row, "subscription") == "to" {
+				t.Error("THE POINT: a contact here still sees the account's presence")
+			}
+			if c := conference_of("owned@rooms.example.com"); c == nil || c.affiliation("bob@example.com") != "none" || c.affiliation("carol@remote.test") != "owner" {
+				t.Error("THE POINT: a room the account alone owned was not given to its admin")
+			}
+			if conference_of("lonely@rooms.example.com") != nil {
+				t.Error("THE POINT: a room the account alone owned, with no admin, was not ended")
+			}
+			c := conference_of("shared@rooms.example.com")
+			c.lock.Lock()
+			affiliation, nick, in := c.affiliation("bob@example.com"), c.nicks["bob@example.com"], c.occupants["Bob"] != nil
+			c.lock.Unlock()
+			if affiliation != "none" || nick != "" || in {
+				t.Errorf("THE POINT: the account is still of a room here (%s, nick %q) or in it (%v)", affiliation, nick, in)
+			}
+			if n := networks.integer("select count(*) from affiliations where address='bob@example.com'") + networks.integer("select count(*) from occupants where bare='bob@example.com'"); n != 0 {
+				t.Errorf("THE POINT: %d affiliations or seats of the account kept", n)
+			}
+			if n := networks.integer("select count(*) from uploads where user='u-bob'"); n != 0 {
+				t.Errorf("THE POINT: %d of the account's uploads kept, still served", n)
+			}
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Errorf("THE POINT: the account's uploaded file is still there: %v", err)
+			}
+			if a := actor_get("x2"); a == nil || a.Deleted == 0 {
+				t.Errorf("THE POINT: the account's actor is not marked gone: %+v", a)
+			}
+			if way == "deleted" {
+				if bridge_of(relayed) != nil || conference_of(strings.TrimPrefix(relayed, "xmpp:")) != nil {
+					t.Error("THE POINT: a deleted user's relayed room outlived them")
+				}
+			} else {
+				for _, table := range []string{"roster", "offline", "pushes", "nodes", "items", "joined"} {
+					if n := db_user_brief(env.bob, "networks").integer("select count(*) from " + table + " where account='x2'"); n != 0 {
+						t.Errorf("THE POINT: %d of the account's rows kept in %s", n, table)
+					}
+				}
+			}
+			wait(t, "THE POINT: Mochi's own sessions leave the rooms they are in", func() bool {
+				return len(remote.heard(`to="club@remote.test/bob"`, `type="unavailable"`)) > 0
+			})
+
+			// Each room elsewhere the account was known to be in - joined
+			// or bookmarked - is asked to drop its affiliation, once, through
+			// the delivery queue; a room here is not asked, being done with
+			// above.
+			asked := func(room string) int {
+				return networks.integer("select count(*) from deliveries where account='x2' and network='xmpp' and inbox=? and body like '%jabber:iq:register%' and body like '%<remove/>%'", "xmpp:"+room+"#register")
+			}
+			if asked("club@remote.test") != 1 || asked("lounge@remote.test") != 1 {
+				t.Errorf("THE POINT: the rooms elsewhere were asked %d and %d times to drop the account, want once each", asked("club@remote.test"), asked("lounge@remote.test"))
+			}
+			if n := asked("shared@rooms.example.com"); n != 0 {
+				t.Errorf("a room here was asked %d times", n)
+			}
+			saved := xmpp_confirm_timeout
+			xmpp_confirm_timeout = 5 * time.Second
+			t.Cleanup(func() { xmpp_confirm_timeout = saved })
+			remote.answering(true)
+			rows, _ := delivery_claim("xmpp:remote.test")
+			for i := range rows {
+				if strings.HasSuffix(rows[i].Inbox, "#register") {
+					delivery_attempt(&rows[i])
+				}
+			}
+			for _, room := range []string{"club@remote.test", "lounge@remote.test"} {
+				if heard := remote.heard(`to="`+room+`"`, `type="set"`, "jabber:iq:register", "<remove/>"); len(heard) != 1 {
+					t.Errorf("THE POINT: %s heard the account's registration cancelled %d times, want once", room, len(heard))
+				}
+			}
+		})
 	}
 }

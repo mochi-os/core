@@ -342,7 +342,8 @@ func api_service_exists(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	return sl.Bool(app_for_service(user, service) != nil), nil
 }
 
-// mochi.service.call(service, function, params...) -> any: Call a function in another app
+// mochi.service.call(service, function, params...) -> any: Call a function in
+// another app, which must declare a permission the calling app holds or be open
 func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) < 2 {
 		return sl_error(fn, "syntax: <service: string>, <function: string>, [parameters: variadic any]")
@@ -368,11 +369,14 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "reached maximum service recursion depth")
 	}
 
-	// Capture calling app ID before switching context
-	caller_id := ""
-	if caller, ok := t.Local("app").(*App); ok && caller != nil {
-		caller_id = caller.id
+	// The calling app, captured before switching context. Only an app's own
+	// module-level code runs with none, while its files load, and that is no
+	// app the call could be attributed to.
+	caller := principal_app(t)
+	if caller == nil {
+		return sl_error(fn, "no calling app")
 	}
+	caller_id := caller.id
 
 	// Look for matching app function, using user preferences
 	user := principal_caller(t)
@@ -393,11 +397,26 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "unknown function %q for service %q", function, service)
 	}
 
-	// Enforce permission if declared on the function (skip when app calls its own service)
-	if f.Permission != "" && caller_id != a.id {
-		if !permission_granted(user, caller_id, f.Permission) {
-			return sl_error(fn, "permission %q required to call %s/%s", f.Permission, service, function)
+	// Another app calls a function only as the manifest allows: holding the
+	// permission the function declares, or any app where it is open. One that
+	// declares neither answers its own app and core's engines
+	// (app_call_as_server) alone, so a function left undeclared fails closed.
+	if caller_id != a.id {
+		if f.Permission != "" {
+			if !permission_granted(user, caller_id, f.Permission) {
+				return sl_error(fn, "permission %q required to call %s/%s", f.Permission, service, function)
+			}
+		} else if !f.Open {
+			return sl_error(fn, "%s/%s is not open to other apps", service, function)
 		}
+	}
+
+	// The function works on the account its caller works on: the caller's
+	// storage local where a dispatcher set one, else what principal_storage
+	// decides from the caller's action, which the nested thread does not have.
+	storage, err := principal_storage(t)
+	if err != nil && !errors.Is(err, storage_absent) {
+		return sl_error(fn, "%v", err)
 	}
 
 	// Refuse service calls into an account whose per-user replication
@@ -416,7 +435,19 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	s.set("app", a)
 	s.set("user", principal_caller(t))
 	s.set("owner", principal_owner(t))
+	if storage != nil {
+		s.set("storage", storage)
+	}
+	// The request's language, which a label resolves in for an anonymous caller.
+	if language, ok := t.Local("language").(string); ok && language != "" {
+		s.set("language", language)
+	}
 	s.set("depth", depth+1)
+	// A credential that travelled in a URL may not mint or revoke tokens
+	// (token_carried), and a service call must not shed that limit.
+	if token_carried(t) {
+		s.set("carried", true)
+	}
 	// Carried across the call so an app reached from inside a require.function
 	// still knows it is in one, and the app listings refuse rather than recurse.
 	if visibility_checking(t) {
@@ -443,9 +474,7 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		}
 	}
 
-	var result sl.Value
-	var err error
-	result, err = s.call(f.Function, call_args, kwargs)
+	result, err := s.call(f.Function, call_args, kwargs)
 	if err != nil {
 		info("mochi.service.call() error: %v", err)
 		// The service's call was abandoned, not the caller's: the nested
@@ -758,7 +787,7 @@ func api_server_update_info(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 	checked, _ := strconv.ParseInt(setting_get("update_checked", "0"), 10, 64)
 	pending := setting_get("update_pending", "")
 	platform := update_platform_full()
-	available := latest != "" && version_compare(latest, build_version) > 0
+	available := latest != "" && version_greater(latest, build_version)
 	return sl_encode(map[string]any{
 		"available": available,
 		"current":   build_version,

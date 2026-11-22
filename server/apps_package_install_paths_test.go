@@ -1,7 +1,7 @@
-// Mochi server: installing a package resolves path conflicts. All three
-// manifest-load sites must run app_resolve_paths, or a package keeps a
-// contested prefix - `login` included, which core exempts from its
-// authentication gates.
+// Mochi server: installing a package resolves path conflicts. Every version
+// is registered through load_version, which settles the paths it contests, or
+// a package keeps a contested prefix - `login` included, which core exempts
+// from its authentication gates.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -162,8 +162,9 @@ func TestPackageInstallKeepsAnUncontestedPath(t *testing.T) {
 	}
 }
 
-// TestPackageInstallMatchesItsSiblings pins all three manifest-load sites; the
-// behavioural test above cannot see a second site regressing.
+// TestPackageInstallMatchesItsSiblings pins the one place a version is
+// registered; the behavioural test above cannot see another site registering
+// a version without settling its paths.
 func TestPackageInstallMatchesItsSiblings(t *testing.T) {
 	source, err := os.ReadFile("apps.go")
 	if err != nil {
@@ -171,12 +172,19 @@ func TestPackageInstallMatchesItsSiblings(t *testing.T) {
 	}
 	text := string(source)
 
-	body := text[strings.Index(text, "func api_app_package_install("):]
+	body := text[strings.Index(text, "func (a *App) load_version("):]
 	body = body[:strings.Index(body, "\n}\n")]
-	if !strings.Contains(body, "app_resolve_paths(av, id)") {
-		t.Error("api_app_package_install no longer resolves path conflicts before loading")
+	if !strings.Contains(body, "apps_paths_settle_locked(") {
+		t.Error("load_version no longer settles the paths a version contests")
 	}
-	if n := strings.Count(text, "app_resolve_paths(av, id)"); n != 3 {
-		t.Errorf("%d call sites resolve paths, want all 3 (download, startup load, package install)", n)
+	if n := strings.Count(text, ".versions[av.Version] = av"); n != 1 || !strings.Contains(body, "a.versions[av.Version] = av") {
+		t.Errorf("%d sites register a version, want only load_version's", n)
+	}
+	for _, site := range []string{"func app_download_version(", "func api_app_package_install(", "func apps_load_published("} {
+		function := text[strings.Index(text, site):]
+		function = function[:strings.Index(function, "\n}\n")]
+		if !strings.Contains(function, ".load_version(av)") {
+			t.Errorf("%s no longer registers through load_version", site)
+		}
 	}
 }

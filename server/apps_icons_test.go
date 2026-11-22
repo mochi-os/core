@@ -19,21 +19,19 @@ import (
 	sl "go.starlark.net/starlark"
 )
 
-// icons_app registers an app with one icon, the way the loaders do. A
-// published app runs through app_resolve_paths first, so one declaring a path
-// an app already registered holds lands on its fingerprint.
+// icons_app registers an app with one icon, the way the loaders do: its
+// install is recorded and the paths it contests settled, so a published app
+// declaring a path an app installed before it holds lands on its fingerprint.
 func icons_app(t *testing.T, id string, development bool, paths ...string) *App {
 	t.Helper()
 	av := &AppVersion{Version: "1.0", Paths: paths, Icons: []Icon{{Label: "app.name", File: "images/icon.svg"}}}
-	if !development {
-		app_resolve_paths(av, id)
-	}
 	a := &App{id: id, development: development, versions: map[string]*AppVersion{"1.0": av}, latest: av}
 	av.app = a
+	apps_record(id)
 	apps_lock.Lock()
 	apps[id] = a
 	apps_lock.Unlock()
-	resolution_invalidate()
+	apps_paths_settle()
 	return a
 }
 

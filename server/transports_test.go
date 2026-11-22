@@ -228,6 +228,62 @@ func TestXMPPBosh(t *testing.T) {
 	wait(t, "the resource to go", func() bool { return xmpp_resource_get("alice@example.com", "bosh") == nil })
 }
 
+// TestXMPPBoshNoWait: a session that asks to wait for nothing, as a polling
+// client does, has every stanza it sends taken.
+func TestXMPPBoshNoWait(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	web := xmpp_web(t)
+	b := &xmpp_bosh_client{address: web.URL + "/xmpp/bosh", rid: 2000}
+	first := b.post(t, `to="example.com" wait="0" hold="1" ver="1.6" xmlns:xmpp="urn:xmpp:xbosh" xmpp:version="1.0"`, "")
+	match := regexp.MustCompile(`sid="([^"]+)"`).FindStringSubmatch(first)
+	if match == nil {
+		t.Fatalf("the session's first answer: %s", first)
+	}
+	b.sid = match[1]
+	password := env.mint(t, env.alice, "x1", "Browser")
+	if answer := b.post(t, "", `<auth xmlns="urn:ietf:params:xml:ns:xmpp-sasl" mechanism="PLAIN">`+base64.StdEncoding.EncodeToString([]byte("\x00alice\x00"+password))+`</auth>`); strings.Contains(answer, "terminate") {
+		t.Fatalf("THE POINT: the sign-in: %s", answer)
+	}
+	if answer := b.post(t, `to="example.com" xmlns:xmpp="urn:xmpp:xbosh" xmpp:restart="true"`, ""); strings.Contains(answer, "terminate") {
+		t.Fatalf("the restart: %s", answer)
+	}
+	if answer := b.post(t, "", `<iq xmlns="jabber:client" type="set" id="b1"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind"><resource>poll</resource></bind></iq>`); strings.Contains(answer, "terminate") {
+		t.Fatalf("THE POINT: the binding: %s", answer)
+	}
+	wait(t, "the resource bound", func() bool { return xmpp_resource_get("alice@example.com", "poll") != nil })
+	var pings strings.Builder
+	for i := range 12 {
+		pings.WriteString(`<iq xmlns="jabber:client" type="get" id="p` + itoa(i) + `" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	}
+	for range 4 {
+		if answer := b.post(t, "", pings.String()); strings.Contains(answer, "policy-violation") {
+			t.Fatalf("THE POINT: stanzas of a session that waits for nothing refused: %s", answer)
+		}
+	}
+}
+
+// TestXMPPBoshBytes: a session whose client has let more wait than any client
+// may is ended.
+func TestXMPPBoshBytes(t *testing.T) {
+	b := &xmpp_bosh{inbound: make(chan xmpp_bosh_item, 64), changed: make(chan struct{}), answers: map[int64]string{}}
+	text := strings.Repeat("a", 1<<20)
+	for range 4 {
+		if err := b.write(text); err != nil {
+			t.Fatalf("four megabytes refused: %v", err)
+		}
+	}
+	if err := b.write(text); err == nil {
+		t.Error("THE POINT: more than four megabytes waiting taken")
+	}
+	b.lock.Lock()
+	ended, condition := b.ended, b.condition
+	b.lock.Unlock()
+	if !ended || condition != "policy-violation" {
+		t.Errorf("THE POINT: the session past its bytes: ended %v, %q", ended, condition)
+	}
+}
+
 // TestXMPPHostMeta: host-meta names a domain's WebSocket and BOSH addresses
 // (XEP-0156), as XML and JSON, beside WebFinger's template while the
 // fediverse is on; a host with no XMPP accounts has no XMPP links.

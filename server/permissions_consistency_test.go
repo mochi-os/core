@@ -289,9 +289,10 @@ func TestVerificationCodesAreNotExport(t *testing.T) {
 
 var _ = sl.None
 
-// TestDefaultGrantsReachExistingInstalls pins app_user_setup's counter to
-// len(defaults)+1: re-running when the count changes is what carries a newly
-// added apps_default grant to accounts that already exist.
+// TestDefaultGrantsReachExistingInstalls pins app_user_setup's marker to the
+// default set's digest: re-running when the set changes is what carries a newly
+// added or replaced apps_default grant to accounts that already exist
+// (TestPermissionDefaultsChangedAtTheSameSize runs it).
 func TestDefaultGrantsReachExistingInstalls(t *testing.T) {
 	body, err := os.ReadFile("permissions.go")
 	if err != nil {
@@ -308,8 +309,8 @@ func TestDefaultGrantsReachExistingInstalls(t *testing.T) {
 	}
 	function := text[start : start+end]
 
-	if !strings.Contains(function, "expected := len(defaults) + 1") {
-		t.Error("app_user_setup no longer derives its setup counter from the size of the default set, so adding a permission to apps_default would never reach an account that already exists")
+	if !strings.Contains(function, "expected := permissions_digest(defaults)") {
+		t.Error("app_user_setup no longer derives its setup marker from the content of the default set, so changing apps_default would not reach an account that already exists")
 	}
 	if !strings.Contains(function, "setup == expected") {
 		t.Error("app_user_setup no longer compares the recorded counter against the current default set, so a changed default set would not re-run setup")

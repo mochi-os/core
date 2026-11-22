@@ -50,11 +50,11 @@ const (
 	xmpp_ns_muc_unique = "http://jabber.org/protocol/muc#unique"
 )
 
-// The most messages a room keeps, and the most a new occupant is given.
-const (
-	conference_kept    = 5000
-	conference_history = 20
-)
+// The most messages a room keeps, a variable so tests can lower it, and the
+// most a new occupant is given.
+var conference_kept = 5000
+
+const conference_history = 20
 
 // xmpp_room_base is the domain a room service's host serves, or "" for a host
 // that is not one: rooms.<domain>, for a domain this server answers for on
@@ -204,7 +204,38 @@ type conference struct {
 	// kept is the seats saved, by session, so a stanza writes only the
 	// seats it changes.
 	kept map[string]conference_seat
+	// asked is the requests passed on from one occupant to another waiting
+	// for their answers, by the session asked and the id the room gave it.
+	asked map[string]conference_ask
+	// invited is who the room has invited lately and on whose behalf, by
+	// the bare address of the invited.
+	invited map[string]conference_invitation
 }
+
+// A conference_ask is a request the room passed on to an occupant: the
+// session that asked, the id it asked under, and when.
+type conference_ask struct {
+	session string
+	id      string
+	at      time.Time
+}
+
+// A conference_invitation is an invitation the room sent: who it was on
+// behalf of, and when.
+type conference_invitation struct {
+	inviter string
+	at      time.Time
+}
+
+// How long the room waits for an occupant's answer to another's request; how
+// long it knows of an invitation it sent, and of how many at most; and the
+// most bytes of the reason a decline gives that it passes on.
+const (
+	conference_answer      = 2 * time.Minute
+	conference_invitations = 1000
+	conference_remembered  = 7 * 24 * time.Hour
+	conference_reason      = 500
+)
 
 // A conference_occupant is someone in a room: their nick, their address
 // (empty for a Mochi member of a relayed group, whom the member names), each
@@ -364,7 +395,9 @@ func (c *conference) role(affiliation string) string {
 }
 
 // conference_open makes a room an account of this server's joins where none
-// is: locked until its owner configures it, the account its owner.
+// is: locked until its owner configures it, the account its owner. The room
+// is found by others only once it is kept and has its owner: its lock is
+// held from before it is entered among the rooms until then.
 func conference_open(address string, by jid.JID) *conference {
 	if xmpp_account_of(by.Bare()) == nil {
 		return nil
@@ -375,30 +408,39 @@ func conference_open(address string, by jid.JID) *conference {
 	}
 	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, created: true}
 	c.config = conference_config{name: room.Localpart(), public: true, whois: "moderators", history: conference_history, locked: true}
+	c.lock.Lock()
+	defer c.lock.Unlock()
 	conferences_lock.Lock()
 	if existing := conferences[c.address]; existing != nil {
 		conferences_lock.Unlock()
 		return existing
 	}
 	conferences[c.address] = c
+	conference_entered(c)
 	conferences_lock.Unlock()
 	c.save()
 	c.affiliate(by.Bare().String(), "owner", "")
 	return c
 }
 
+// conference_entered is told of each room made here as it is entered among
+// the rooms; a variable so tests can look at the room then.
+var conference_entered = func(c *conference) {}
+
 // conference_make makes a room for a conversation of a hosted account or a
 // relayed group: named, persistent, members only, each address shown to all,
 // the account its owner where there is one. Its people are made members by
-// their invitations.
+// their invitations. Its lock is held from before it is entered among the
+// rooms until it is kept and has its owner.
 func conference_make(address string, name string, owner jid.JID) *conference {
 	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}}
 	c.config = conference_config{name: name, persistent: true, members: true, whois: "anyone", history: conference_history}
-	conferences_lock.Lock()
-	conferences[c.address] = c
-	conferences_lock.Unlock()
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	conferences_lock.Lock()
+	conferences[c.address] = c
+	conference_entered(c)
+	conferences_lock.Unlock()
 	c.save()
 	if owner.Localpart() != "" {
 		c.affiliate(owner.Bare().String(), "owner", "")
@@ -418,6 +460,80 @@ func conference_invite(address string, inviter jid.JID, person jid.JID, reason s
 	c.invite_send(inviter.Bare().String(), person, reason, &out)
 	c.lock.Unlock()
 	out.flush()
+}
+
+// conferences_gone takes an address that is no one's any more, a hosted
+// account's that is going, out of every room here: out of each it is in, of
+// none, and its kept seats dropped. A room it was the last owner of is given
+// to its first admin, or with none ended where it is not relayed. Whoever
+// takes the address next comes to these rooms as anyone else does.
+func conferences_gone(address string) {
+	address = strings.ToLower(address)
+	rooms := map[string]bool{}
+	rows, _ := networks_database().rows("select room from affiliations where address=? union select room from occupants where bare=?", address, address)
+	for _, row := range rows {
+		rooms[row_string(row, "room")] = true
+	}
+	// This server's own sessions are in memory alone.
+	conferences_lock.Lock()
+	held := make([]*conference, 0, len(conferences))
+	for _, c := range conferences {
+		held = append(held, c)
+	}
+	conferences_lock.Unlock()
+	for _, c := range held {
+		c.lock.Lock()
+		for _, o := range c.occupants {
+			if o.bare == address {
+				rooms[c.address] = true
+			}
+		}
+		c.lock.Unlock()
+	}
+	for room := range rooms {
+		c := conference_of(room)
+		if c == nil {
+			continue
+		}
+		out := &conference_outbox{relay: c.relay, room: "xmpp:" + c.address}
+		c.lock.Lock()
+		for _, o := range c.sorted() {
+			if o.bare == address {
+				c.remove(o, out, "321")
+			}
+		}
+		delete(c.invited, address)
+		owner := c.affiliation(address) == "owner"
+		c.affiliate(address, "none", "")
+		ended := false
+		if owner && c.owners() == 0 {
+			var admins []string
+			for who, affiliation := range c.affiliations {
+				if affiliation == "admin" && !strings.HasPrefix(who, "mochi:") {
+					admins = append(admins, who)
+				}
+			}
+			sort.Strings(admins)
+			switch {
+			case len(admins) > 0:
+				c.affiliate(admins[0], "owner", "")
+				c.affiliated(admins[0], "owner", out)
+			case c.relay == "":
+				c.destroy("", out)
+				ended = true
+			}
+		}
+		if !ended {
+			c.keep()
+		}
+		gone := !ended && !c.config.persistent && len(c.occupants) == 0 && !c.created
+		c.lock.Unlock()
+		if gone {
+			c.forget()
+		}
+		out.flush()
+	}
+	networks_database().exec("delete from occupants where bare=?", address)
 }
 
 // forget drops a room that has gone: its configuration, affiliations and
@@ -967,10 +1083,7 @@ func (c *conference) message_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *c
 			c.refuse(s, from, to, "forbidden", "auth", out)
 			return
 		}
-		c.config.subject = strings.TrimSpace(*m.Subject)
-		if len(c.config.subject) > 1000 {
-			c.config.subject = c.config.subject[:1000]
-		}
+		c.config.subject = text_cut(strings.TrimSpace(*m.Subject), 1000)
 		c.config.subjector = o.nick
 		c.save()
 		for _, other := range c.occupants {
@@ -985,17 +1098,20 @@ func (c *conference) message_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *c
 
 // say sends an occupant's message to everyone in the room, themselves too,
 // with the id the room gives it, keeping it where it is one the archive
-// keeps; a relayed room's apps are told what someone from XMPP said.
+// keeps; a relayed room's apps are told what someone from XMPP said. A time
+// the sender claims for it is taken out: a message to the room is sent now,
+// and only the room stamps its history.
 func (c *conference) say(o *conference_occupant, s *xmpp_stanza, m *xmpp_message, out *conference_outbox) string {
 	archive := uid()
 	message := s.copy()
 	message.set("from", "")
 	message.set("to", "")
+	message.strip(func(child *xmpp_child) bool {
+		return (child.space == xmpp_ns_delay && child.name == "delay") || (child.space == "jabber:x:delay" && child.name == "x")
+	})
 	xmpp_stanza_id(message, c.address, archive)
 	if conference_keeps(m) {
-		db := networks_database()
-		db.exec("insert into chatlog (room, archive, nick, sender, stanza, created) values (?, ?, ?, ?, ?, ?)", c.address, archive, o.nick, o.bare, message.text(xmpp_ns_client), now())
-		db.exec("delete from chatlog where room=? and id<=(select id from chatlog where room=? order by id desc limit 1 offset ?)", c.address, c.address, conference_kept)
+		c.log(archive, o.nick, o.bare, message)
 	}
 	for _, other := range c.occupants {
 		for session := range other.sessions {
@@ -1012,6 +1128,14 @@ func (c *conference) say(o *conference_occupant, s *xmpp_stanza, m *xmpp_message
 	return archive
 }
 
+// log keeps a message in the room's history under the id the room gave it,
+// and lets go of those past the most it keeps.
+func (c *conference) log(archive string, nick string, sender string, message *xmpp_stanza) {
+	db := networks_database()
+	db.exec("insert into chatlog (room, archive, nick, sender, stanza, created) values (?, ?, ?, ?, ?, ?)", c.address, archive, nick, sender, message.text(xmpp_ns_client), now())
+	db.exec("delete from chatlog where room=? and id<=(select id from chatlog where room=? order by id desc limit 1 offset ?)", c.address, c.address, conference_kept)
+}
+
 // conference_keeps reports whether the room keeps a message: one with
 // content, or one changing another - a correction, a withdrawal, a reaction.
 func conference_keeps(m *xmpp_message) bool {
@@ -1020,7 +1144,9 @@ func conference_keeps(m *xmpp_message) bool {
 
 // invitation_in takes a message to the room itself: an invitation an
 // occupant sends through it, made a member where the room is for members, or
-// someone declining one, passed to who invited them.
+// someone declining one, passed to who invited them where the room invited
+// them on that one's behalf, or where they are a member of a room for
+// members and the one they decline to is in the room or of it.
 func (c *conference) invitation_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *conference_outbox) {
 	var request struct {
 		User *struct {
@@ -1039,10 +1165,10 @@ func (c *conference) invitation_in(s *xmpp_stanza, from jid.JID, to jid.JID, out
 	}
 	if d := request.User.Decline; d != nil {
 		inviter, err := jid.Parse(d.To)
-		if err != nil {
+		if err != nil || !c.declinable(from, inviter) {
 			return
 		}
-		out.add(xmpp_make("message", `<x xmlns="`+xmpp_ns_muc_user+`"><decline from="`+xmpp_escape(from.Bare().String())+`"><reason>`+xmpp_escape(d.Reason)+`</reason></decline></x>`, "id", uid()), c.address, inviter.String())
+		out.add(xmpp_make("message", `<x xmlns="`+xmpp_ns_muc_user+`"><decline from="`+xmpp_escape(from.Bare().String())+`"><reason>`+xmpp_escape(text_cut(d.Reason, conference_reason))+`</reason></decline></x>`, "id", uid()), c.address, inviter.String())
 		return
 	}
 	o := c.session_of(from)
@@ -1064,6 +1190,54 @@ func (c *conference) invitation_in(s *xmpp_stanza, from jid.JID, to jid.JID, out
 	}
 }
 
+// invitation keeps that the room invited someone on another's behalf, for
+// as long as the room remembers its invitations, the oldest let go past the
+// most it keeps.
+func (c *conference) invitation(invited string, inviter string) {
+	if c.invited == nil {
+		c.invited = map[string]conference_invitation{}
+	}
+	oldest := ""
+	for who, i := range c.invited {
+		if time.Since(i.at) >= conference_remembered {
+			delete(c.invited, who)
+		} else if oldest == "" || i.at.Before(c.invited[oldest].at) {
+			oldest = who
+		}
+	}
+	if _, found := c.invited[invited]; !found && len(c.invited) >= conference_invitations && oldest != "" {
+		delete(c.invited, oldest)
+	}
+	c.invited[invited] = conference_invitation{inviter: inviter, at: time.Now()}
+}
+
+// declinable reports whether someone may decline through the room an
+// invitation from another: the room invited them on that one's behalf, or
+// the room is for members, they are one, and the other is in the room or of
+// it.
+func (c *conference) declinable(from jid.JID, inviter jid.JID) bool {
+	target := strings.ToLower(inviter.Bare().String())
+	if target == c.address {
+		return false
+	}
+	invitation, found := c.invited[strings.ToLower(from.Bare().String())]
+	if found && invitation.inviter == target && time.Since(invitation.at) < conference_remembered {
+		return true
+	}
+	if !c.config.members || conference_rank(c.affiliation(from.Bare().String())) < conference_rank("member") {
+		return false
+	}
+	if conference_rank(c.affiliation(target)) >= conference_rank("member") {
+		return true
+	}
+	for _, o := range c.occupants {
+		if o.bare == target {
+			return true
+		}
+	}
+	return false
+}
+
 // invite_send invites someone to the room on another's behalf, making them a
 // member where it is for members.
 func (c *conference) invite_send(inviter string, person jid.JID, reason string, out *conference_outbox) {
@@ -1071,6 +1245,7 @@ func (c *conference) invite_send(inviter string, person jid.JID, reason string, 
 	if c.config.members && conference_rank(c.affiliation(bare)) < conference_rank("member") {
 		c.affiliate(bare, "member", "")
 	}
+	c.invitation(strings.ToLower(bare), strings.ToLower(inviter))
 	inner := `<x xmlns="` + xmpp_ns_muc_user + `"><invite from="` + xmpp_escape(inviter) + `">`
 	if reason != "" {
 		inner += `<reason>` + xmpp_escape(reason) + `</reason>`
@@ -1092,12 +1267,16 @@ func (c *conference) iq_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *confer
 	if nick := to.Resourcepart(); nick != "" {
 		target := c.occupants[nick]
 		if kind == "result" || kind == "error" {
-			// An occupant's answer to another's request.
-			if o != nil && target != nil {
-				for session := range target.sessions {
-					out.add(s.copy(), c.occupant_address(o.nick), session)
-					break
-				}
+			// An occupant's answer to another's request goes to the session
+			// that asked, under the id it asked with; an answer to nothing
+			// the room passed on goes nowhere.
+			key := from.String() + " " + s.get("id")
+			asked, found := c.asked[key]
+			delete(c.asked, key)
+			if o != nil && found && c.holds(asked.session) {
+				answer := s.copy()
+				answer.set("id", asked.id)
+				out.add(answer, c.occupant_address(o.nick), asked.session)
 			}
 			return
 		}
@@ -1113,10 +1292,7 @@ func (c *conference) iq_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *confer
 		case target.bare == "":
 			c.refuse(s, from, to, "service-unavailable", "cancel", out)
 		default:
-			for session := range target.sessions {
-				out.add(s.copy(), c.occupant_address(o.nick), session)
-				break
-			}
+			c.ask(s, from, o, target, out)
 		}
 		return
 	}
@@ -1151,6 +1327,46 @@ func (c *conference) iq_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *confer
 	if reply != nil {
 		out.add(reply, c.address, from.String())
 	}
+}
+
+// ask passes an occupant's request on to another, as from the asker's nick:
+// to the session the target last showed itself from, under an id of the
+// room's, by which its answer is taken back to the session that asked.
+func (c *conference) ask(s *xmpp_stanza, from jid.JID, o *conference_occupant, target *conference_occupant, out *conference_outbox) {
+	session := target.latest
+	if _, found := target.sessions[session]; !found {
+		session = ""
+		for other := range target.sessions {
+			session = other
+			break
+		}
+	}
+	if session == "" {
+		return
+	}
+	if c.asked == nil {
+		c.asked = map[string]conference_ask{}
+	}
+	for key, waiting := range c.asked {
+		if time.Since(waiting.at) > conference_answer {
+			delete(c.asked, key)
+		}
+	}
+	id := uid()
+	c.asked[session+" "+id] = conference_ask{session: from.String(), id: s.get("id"), at: time.Now()}
+	request := s.copy()
+	request.set("id", id)
+	out.add(request, c.occupant_address(o.nick), session)
+}
+
+// holds reports whether a session is in the room.
+func (c *conference) holds(session string) bool {
+	for _, o := range c.occupants {
+		if _, found := o.sessions[session]; found {
+			return true
+		}
+	}
+	return false
 }
 
 // sorted lists the occupants by nick.
@@ -1274,9 +1490,9 @@ func (c *conference) owner_iq(s *xmpp_stanza, from jid.JID, kind string, out *co
 		yes := value == "1" || value == "true"
 		switch f.Var {
 		case "muc#roomconfig_roomname":
-			c.config.name = conference_cut(value, 200)
+			c.config.name = text_cut(value, 200)
 		case "muc#roomconfig_roomdesc":
-			c.config.description = conference_cut(value, 1000)
+			c.config.description = text_cut(value, 1000)
 		case "muc#roomconfig_persistentroom":
 			c.config.persistent = yes
 		case "muc#roomconfig_membersonly":
@@ -1325,18 +1541,6 @@ func (c *conference) owner_iq(s *xmpp_stanza, from jid.JID, kind string, out *co
 	return xmpp_result(s, "")
 }
 
-// conference_cut shortens text to a number of bytes, whole characters only.
-func conference_cut(text string, limit int) string {
-	if len(text) <= limit {
-		return text
-	}
-	cut := []rune(text[:limit])
-	if len(cut) > 0 && cut[len(cut)-1] == '�' {
-		cut = cut[:len(cut)-1]
-	}
-	return string(cut)
-}
-
 // form is the room's configuration as a form to fill.
 func (c *conference) form() string {
 	g := c.config
@@ -1382,9 +1586,9 @@ func (c *conference) destroy(reason string, out *conference_outbox) {
 
 // admin_iq answers lists of the room's people by affiliation or role, and
 // changes to them: an affiliation to who may make it - owners any, admins
-// those below them - and a role to moderators, over those below admin.
-// Members of a room for members see its members, so they can write to all of
-// them.
+// those below them - and a role to moderators, as conference_role_allowed
+// orders them. Members of a room for members that shows its occupants'
+// addresses to all see its members, so they can write to all of them.
 func (c *conference) admin_iq(s *xmpp_stanza, from jid.JID, o *conference_occupant, kind string, out *conference_outbox) *xmpp_stanza {
 	var request struct {
 		Items []struct {
@@ -1404,7 +1608,7 @@ func (c *conference) admin_iq(s *xmpp_stanza, from jid.JID, o *conference_occupa
 		var text strings.Builder
 		switch {
 		case item.Affiliation != "":
-			allowed := conference_rank(mine) >= conference_rank("admin") || (c.config.members && conference_rank(mine) >= conference_rank("member") && item.Affiliation != "outcast")
+			allowed := conference_rank(mine) >= conference_rank("admin") || (c.config.members && c.config.whois == "anyone" && conference_rank(mine) >= conference_rank("member") && item.Affiliation != "outcast")
 			if !allowed {
 				return xmpp_failure(s, "forbidden", "auth", "")
 			}
@@ -1468,8 +1672,7 @@ func (c *conference) admin_iq(s *xmpp_stanza, from jid.JID, o *conference_occupa
 			if target.bare != "" {
 				theirs = c.affiliation(target.bare)
 			}
-			allowed := o.moderator() && conference_rank(theirs) < conference_rank("admin") && (item.Role != "moderator" || conference_rank(mine) >= conference_rank("admin"))
-			if !allowed || !slices.Contains(conference_roles, item.Role) {
+			if !o.moderator() || !conference_role_allowed(mine, theirs, target, item.Role) {
 				return xmpp_failure(s, "not-allowed", "cancel", "")
 			}
 			if item.Role == "none" {
@@ -1483,6 +1686,26 @@ func (c *conference) admin_iq(s *xmpp_stanza, from jid.JID, o *conference_occupa
 		}
 	}
 	return xmpp_result(s, "")
+}
+
+// conference_role_allowed reports whether a moderator of one affiliation may
+// give an occupant of another a role (XEP-0045 8 and 9): never one who is an
+// admin or owner; making a moderator, or a moderator anything but put out, an
+// admin's to do; putting out one of no higher affiliation than theirs; taking
+// voice from one of lower; giving voice, any moderator's.
+func conference_role_allowed(mine string, theirs string, target *conference_occupant, role string) bool {
+	admin := conference_rank(mine) >= conference_rank("admin")
+	switch {
+	case !slices.Contains(conference_roles, role) || conference_rank(theirs) >= conference_rank("admin"):
+		return false
+	case role == "none":
+		return admin || conference_rank(theirs) <= conference_rank(mine)
+	case role == "moderator" || target.moderator():
+		return admin
+	case role == "visitor":
+		return admin || conference_rank(theirs) < conference_rank(mine)
+	}
+	return true
 }
 
 // owners counts the room's owners.
@@ -1649,7 +1872,7 @@ func (c *conference) speak(member string, inner string, out *conference_outbox) 
 	message := s.copy()
 	xmpp_stanza_id(message, c.address, archive)
 	if conference_keeps(&m) {
-		networks_database().exec("insert into chatlog (room, archive, nick, sender, stanza, created) values (?, ?, ?, ?, ?, ?)", c.address, archive, o.nick, "", message.text(xmpp_ns_client), now())
+		c.log(archive, o.nick, "", message)
 	}
 	for _, other := range c.occupants {
 		for session := range other.sessions {

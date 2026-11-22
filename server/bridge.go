@@ -133,8 +133,8 @@ var bridge_avatar = func(user *User, entity string) ([]byte, string) {
 }
 
 // bridge_inbound hands what the outside people of a relayed room did to the
-// relaying user's apps declaring bridge/receive. A variable so tests can
-// watch it.
+// relaying user's chat service app, through its bridge/receive. A variable so
+// tests can watch it.
 var bridge_inbound = func(user *User, room string, events []map[string]any) {
 	if user == nil || len(events) == 0 || user_quiet(user) {
 		return
@@ -143,10 +143,12 @@ var bridge_inbound = func(user *User, room string, events []map[string]any) {
 	for _, event := range events {
 		list = append(list, event)
 	}
-	for _, a := range apps_for_function(user, "bridge/receive") {
-		if _, err := activitypub_call(user, a, "bridge/receive", Map{"room": room, "events": list}); err != nil {
-			info("Matrix relay %s: %s did not take %d events: %v", room, a.id, len(events), err)
-		}
+	a := app_for_function(user, "bridge/receive")
+	if a == nil {
+		return
+	}
+	if _, err := activitypub_call(user, a, "bridge/receive", Map{"room": room, "events": list}); err != nil {
+		info("Matrix relay %s: %s did not take %d events: %v", room, a.id, len(events), err)
 	}
 }
 
@@ -805,25 +807,70 @@ func api_bridge_close(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	ctx := thread_context(t)
-	state, _ := rooms_current(room)
+	bridge_close(thread_context(t), r)
+	return sl.None, nil
+}
+
+// bridge_close stops relaying a room on Matrix: every stand-in in it leaves,
+// the one that made it last, holding it until then, and the room is relayed
+// no more and forgotten but for the leaves still to go.
+func bridge_close(ctx context.Context, r *bridge) {
+	state, _ := rooms_current(r.room)
 	var standins []string
 	for member, membership := range rooms_members(state) {
 		if membership == spec.Join && bridge_standin_of(member) != nil && member != r.standin {
 			standins = append(standins, member)
 		}
 	}
-	// The stand-in that made the room leaves last, holding it until then.
 	for _, standin := range append(standins, r.standin) {
-		if rooms_membership(room, standin) == spec.Join {
-			if _, err := rooms_send(ctx, room, standin, spec.MRoomMember, &standin, map[string]any{"membership": spec.Leave}); err != nil {
-				info("Matrix relay %s: %s not left: %v", room, standin, err)
+		if rooms_membership(r.room, standin) == spec.Join {
+			if _, err := rooms_send(ctx, r.room, standin, spec.MRoomMember, &standin, map[string]any{"membership": spec.Leave}); err != nil {
+				info("Matrix relay %s: %s not left: %v", r.room, standin, err)
 			}
 		}
 	}
-	networks_database().exec("delete from bridges where room=?", room)
-	rooms_hold(room, func() { rooms_forget(room) })
-	return sl.None, nil
+	networks_database().exec("delete from bridges where room=?", r.room)
+	rooms_hold(r.room, func() { rooms_forget(r.room) })
+}
+
+// bridges_gone ends what a user being deleted relays: each room on XMPP, as
+// relay_close ends it, and each on Matrix, as bridge_close leaves it. Their
+// stand-ins go with them, the leaves still queued going out as the domain
+// was all the same (federation_sending); one still in another user's relayed
+// room is that user's to keep from then.
+func bridges_gone(ctx context.Context, user *User) {
+	db := networks_database()
+	rows, _ := db.rows("select room from bridges where user=?", user.UID)
+	for _, row := range rows {
+		room := row_string(row, "room")
+		if bridge_xmpp(room) {
+			if err := relay_close(user, room); err != nil {
+				db.exec("delete from bridges where room=?", room)
+			}
+			continue
+		}
+		if r := bridge_of(room); r != nil {
+			bridge_close(ctx, r)
+		}
+	}
+	standins, _ := db.rows("select id from standins where user=?", user.UID)
+	others, _ := db.rows("select room, user from bridges where user!=? and room not like 'xmpp:%'", user.UID)
+	for _, row := range standins {
+		standin := row_string(row, "id")
+		keeper := ""
+		for _, other := range others {
+			if rooms_membership(row_string(other, "room"), standin) == spec.Join {
+				keeper = row_string(other, "user")
+				break
+			}
+		}
+		if keeper != "" {
+			db.exec("update standins set user=? where id=?", keeper, standin)
+			continue
+		}
+		db.exec("delete from invites where user=?", standin)
+		db.exec("delete from standins where id=?", standin)
+	}
 }
 
 // bridge_events turns what a bridge's own stand-in sees of an event into

@@ -2422,8 +2422,8 @@ func web_path(c *gin.Context) {
 	// Get user for path-based routing preferences
 	user := web_auth(c)
 
-	// During bootstrap, show setup page until Login and Home are installed
-	if !apps_bootstrap_ready {
+	// During bootstrap, show setup page until Login, Menu and Home are loaded
+	if !apps_bootstrap_ready.Load() {
 		c.Header("Refresh", "2")
 		c.Data(http.StatusOK, "text/html", []byte(`<!DOCTYPE html>
 <html>

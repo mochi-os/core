@@ -8,9 +8,14 @@
 package main
 
 import (
+	"crypto/sha1"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +25,7 @@ import (
 	"time"
 
 	sl "go.starlark.net/starlark"
+	"mellium.im/sasl"
 )
 
 // versioning_has reports whether a database holds a table or index of a name.
@@ -849,6 +855,12 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_28.queue", versioning_schema(queue))
 	db_upgrade_29()
 	check("db_upgrade_29.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_30()
+	check("db_upgrade_30.users", versioning_schema(users))
+	db_upgrade_31()
+	check("db_upgrade_31.apps", versioning_schema(db_open("db/apps.db")))
+	db_upgrade_32()
+	check("db_upgrade_32.apps", versioning_schema(db_open("db/apps.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -928,6 +940,62 @@ func TestSchema29KeepsTimesAndRelations(t *testing.T) {
 	db_upgrade_29()
 	if count := networks.integer("select count(*) from relations"); count != len(want) {
 		t.Errorf("the step run again left %d relations", count)
+	}
+}
+
+// TestSchema30KeepsSCRAMKeys: schema 30 turns each minted password's salted
+// forms into the stored key and server key made from them, which sign the
+// account in as before and from which no client's proof can be made; a form
+// already converted, and a token with none, are left as they are, and the
+// step run again changes nothing.
+func TestSchema30KeepsSCRAMKeys(t *testing.T) {
+	test_bare_directory(t)
+	users := db_open("db/users.db")
+	users.exec("create table tokens (hash text primary key not null, user text not null, app text not null, name text not null default '', scopes text not null default '', action text not null default '', entity text not null default '', created integer not null, expires integer not null default 0, kind text not null default '', client text not null default '', account text not null default '', network text not null default '', jkt text not null default '', refresh text not null default '', device text not null default '', scram text not null default '', password text not null default '')")
+	salt := []byte("0123456789abcdef")
+	salted := map[string][]byte{"sha1": sasl.SCRAMSaltPassword(sha1.New, []byte("mochi-old"), salt, 4096), "sha256": sasl.SCRAMSaltPassword(sha256.New, []byte("mochi-old"), salt, 4096)}
+	old := json_encode(map[string]any{"salt": base64.StdEncoding.EncodeToString(salt), "iterations": 4096, "sha1": base64.StdEncoding.EncodeToString(salted["sha1"]), "sha256": base64.StdEncoding.EncodeToString(salted["sha256"])})
+	converted := `{"iterations":4096,"salt":"c2FsdA==","sha1":{"server":"AA==","stored":"AQ=="},"sha256":{"server":"Ag==","stored":"Aw=="}}`
+	users.exec("insert into tokens (hash, user, app, created, kind, account, network, scram) values ('old', 'u', '', 1, 'password', 'x1', 'xmpp', ?)", old)
+	users.exec("insert into tokens (hash, user, app, created, kind, account, network, scram) values ('new', 'u', '', 1, 'password', 'x1', 'xmpp', ?)", converted)
+	users.exec("insert into tokens (hash, user, app, created, kind) values ('app', 'u', 'a', 1, '')")
+	db_upgrade_30()
+
+	scram := func(hash string) string {
+		row, _ := users.row("select scram from tokens where hash=?", hash)
+		return row_string(row, "scram")
+	}
+	var form struct {
+		Salt       string `json:"salt"`
+		Iterations int    `json:"iterations"`
+		SHA1       struct{ Stored, Server string }
+		SHA256     struct{ Stored, Server string }
+	}
+	if err := json.Unmarshal([]byte(scram("old")), &form); err != nil {
+		t.Fatalf("THE POINT: the converted form is not read: %v: %s", err, scram("old"))
+	}
+	for name, got := range map[string]struct{ Stored, Server string }{"sha1": form.SHA1, "sha256": form.SHA256} {
+		hasher := map[string]func() hash.Hash{"sha1": sha1.New, "sha256": sha256.New}[name]
+		client := hasher()
+		client.Write(xmpp_hmac(hasher, salted[name], "Client Key"))
+		if got.Stored != base64.StdEncoding.EncodeToString(client.Sum(nil)) || got.Server != base64.StdEncoding.EncodeToString(xmpp_hmac(hasher, salted[name], "Server Key")) {
+			t.Errorf("THE POINT: the %s form converted to %+v, not the stored key and server key of the salted password", name, got)
+		}
+		if strings.Contains(scram("old"), base64.StdEncoding.EncodeToString(salted[name])) {
+			t.Errorf("THE POINT: the %s salted password outlived schema 30", name)
+		}
+	}
+	if form.Salt != base64.StdEncoding.EncodeToString(salt) || form.Iterations != 4096 {
+		t.Errorf("the salt and iterations converted to %q %d", form.Salt, form.Iterations)
+	}
+	if scram("new") != converted || scram("app") != "" {
+		t.Errorf("THE POINT: forms the step had nothing to do for changed: %s, %q", scram("new"), scram("app"))
+	}
+	// Run again, as a start cut short runs it, it changes nothing.
+	before := scram("old")
+	db_upgrade_30()
+	if scram("old") != before || scram("new") != converted {
+		t.Error("THE POINT: the step run again changed a converted form")
 	}
 }
 

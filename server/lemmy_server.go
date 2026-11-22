@@ -544,19 +544,20 @@ var lemmy_caller = func(s *lemmy_session, a *App, function string, args Map) (an
 	return app_call_as_server(s.user, a, function, args)
 }
 
-// lemmy_call calls a function of the app that keeps the communities, or of
-// the one that keeps conversations for direct/*, as the account.
+// lemmy_call calls a function of the forums service's app, which keeps the
+// communities, or of the chat service's, which keeps conversations, for
+// direct/*, as the account.
 func lemmy_call(s *lemmy_session, function string, args Map) (any, error) {
 	name := function
 	if !strings.HasPrefix(function, "direct/") {
 		name = "lemmy/" + function
 	}
-	found := apps_for_function(s.user, name)
-	if len(found) == 0 {
+	a := app_for_function(s.user, name)
+	if a == nil {
 		return nil, fmt.Errorf("no app here keeps it")
 	}
 	args["account"] = s.account
-	return lemmy_caller(s, found[0], name, args)
+	return lemmy_caller(s, a, name, args)
 }
 
 // lemmy_ask calls a function and answers what it answered, as lemmy_answer.

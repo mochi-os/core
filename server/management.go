@@ -44,22 +44,29 @@ const (
 var xmpp_resume_timeout = 5 * time.Minute
 
 // The most stanzas waiting for a client, written or not, before it is taken
-// to have fallen behind; how many unacknowledged stanzas prompt the server to
-// ask for an acknowledgement; and the most presence an inactive client is
-// spared before the oldest goes.
+// to have fallen behind, and the most bytes of them and of the presence it is
+// spared; how many unacknowledged stanzas prompt the server to ask for an
+// acknowledgement; the most presence an inactive client is spared before the
+// oldest goes; and the most stanzas of what waited for a client while it was
+// away that wait for it at once, leaving the rest of the queue to what comes
+// as it happens.
 const (
-	xmpp_queue_maximum = 1000
-	xmpp_ask_after     = 5
-	xmpp_held_maximum  = 500
+	xmpp_queue_maximum   = 1000
+	xmpp_queue_size      = 4 << 20
+	xmpp_ask_after       = 5
+	xmpp_held_maximum    = 500
+	xmpp_backlog_maximum = xmpp_queue_maximum / 4
 )
 
 // An xmpp_resource is a client signed in to an account and bound to a
-// resource: what it last said of its presence and to whom it sent presence of
-// its own; what waits to be written to it; whether it takes copies of the
-// account's other messages (carbons); and, where it manages its stream, the
-// counts both ways, what it has not acknowledged and the token it resumes
-// with; and the hash of the minted password its stream signed in with, which
-// ends it when revoked. Its stream is nil while it waits to be resumed.
+// resource: what it last said of its presence, to whom it sent presence of
+// its own, the rooms it joined and is joining, and the archives it is
+// querying; what waits to be written to it, and its size with what it is
+// spared; whether it takes copies of the account's other messages (carbons);
+// and, where it manages its stream, the counts both ways, what it has not
+// acknowledged and the token it resumes with; and the hash of the minted
+// password its stream signed in with, which ends it when revoked. Its stream
+// is nil while it waits to be resumed.
 type xmpp_resource struct {
 	user       *User
 	account    string
@@ -70,7 +77,10 @@ type xmpp_resource struct {
 	lock       sync.Mutex
 	stream     xmpp_stream
 	queue      []xmpp_queued
+	writing    int
+	size       int
 	wake       chan struct{}
+	drained    chan struct{}
 	done       chan struct{}
 	ended      bool
 	once       sync.Once
@@ -79,6 +89,9 @@ type xmpp_resource struct {
 	presence   string
 	connection string
 	directed   map[string]bool
+	rooms      map[string]bool
+	joining    map[string]bool
+	lookups    map[string]xmpp_lookup
 	carbons    bool
 	counting   bool
 	managed    bool
@@ -87,7 +100,7 @@ type xmpp_resource struct {
 	handled    uint32
 	sent       uint32
 	acked      uint32
-	unacked    []string
+	unacked    []xmpp_queued
 	asked      bool
 	expiry     *time.Timer
 	inactive   bool
@@ -96,11 +109,14 @@ type xmpp_resource struct {
 
 // An xmpp_queued is text waiting for a client: a stanza, which stream
 // management counts, or an element of the stream itself, one of them the
-// answer enabling it, from which the counting starts.
+// answer enabling it, from which the counting starts. A message kept for the
+// account while no client was online names its row, which goes once the
+// client has it.
 type xmpp_queued struct {
-	text   string
-	stanza bool
-	enable bool
+	text    string
+	stanza  bool
+	enable  bool
+	offline int64
 }
 
 // An xmpp_held is presence an inactive client is spared, by whom it is from.
@@ -117,7 +133,7 @@ var (
 
 // xmpp_resource_new is a resource of an account, not yet bound.
 func xmpp_resource_new(user *User, account string, address jid.JID, full jid.JID) *xmpp_resource {
-	return &xmpp_resource{user: user, account: account, address: address, full: full, wake: make(chan struct{}, 1), done: make(chan struct{}), connection: "xmpp-" + uid(), directed: map[string]bool{}}
+	return &xmpp_resource{user: user, account: account, address: address, full: full, wake: make(chan struct{}, 1), drained: make(chan struct{}, 1), done: make(chan struct{}), connection: "xmpp-" + uid(), directed: map[string]bool{}, rooms: map[string]bool{}, joining: map[string]bool{}, lookups: map[string]xmpp_lookup{}}
 }
 
 // xmpp_password_ended ends every resource whose stream signed in with a minted
@@ -180,24 +196,69 @@ func xmpp_live(a *xmpp_account) bool {
 // send queues a stanza for the client, ending a resource that has let too
 // much wait. An inactive client is spared what it can do without.
 func (r *xmpp_resource) send(text string) {
+	r.enqueue(xmpp_queued{text: text, stanza: true})
+}
+
+// enqueue queues a stanza for the client, or spares an inactive one it, and
+// reports whether it was taken: not by a resource that has ended, nor by one
+// that has let more wait than any client may, which it ends.
+func (r *xmpp_resource) enqueue(q xmpp_queued) bool {
 	r.lock.Lock()
 	if r.ended {
 		r.lock.Unlock()
-		return
+		return false
 	}
-	if r.inactive && r.spare(text) {
-		r.lock.Unlock()
-		return
+	spared := r.inactive && r.spare(q.text)
+	behind := r.size > xmpp_queue_size
+	if !spared {
+		behind = behind || len(r.queue)+len(r.unacked) >= xmpp_queue_maximum || r.size+len(q.text) > xmpp_queue_size
 	}
-	if len(r.queue)+len(r.unacked) >= xmpp_queue_maximum {
+	if behind {
 		r.lock.Unlock()
 		info("XMPP client %s fell behind; closing its stream", r.full)
 		r.end("policy-violation")
-		return
+		return false
 	}
-	r.queue = append(r.queue, xmpp_queued{text: text, stanza: true})
+	if spared {
+		r.lock.Unlock()
+		return true
+	}
+	r.queue = append(r.queue, q)
+	r.size += len(q.text)
 	r.lock.Unlock()
 	r.poke()
+	return true
+}
+
+// room waits until the client has taken enough of what waits for it that more
+// of what waited while it was away may be queued, leaving room for what comes
+// as it happens, and reports false where the resource ends meanwhile.
+func (r *xmpp_resource) room() bool {
+	for {
+		r.lock.Lock()
+		ended := r.ended
+		free := len(r.queue)+r.writing+len(r.unacked) < xmpp_backlog_maximum && r.size < xmpp_queue_size/4
+		r.lock.Unlock()
+		if ended {
+			return false
+		}
+		if free {
+			return true
+		}
+		select {
+		case <-r.drained:
+		case <-r.done:
+			return false
+		}
+	}
+}
+
+// drain tells what waits for room that the client has taken some.
+func (r *xmpp_resource) drain() {
+	select {
+	case r.drained <- struct{}{}:
+	default:
+	}
 }
 
 // control queues an element of the stream, in order with the stanzas.
@@ -205,6 +266,7 @@ func (r *xmpp_resource) control(text string, enable bool) {
 	r.lock.Lock()
 	if !r.ended {
 		r.queue = append(r.queue, xmpp_queued{text: text, enable: enable})
+		r.size += len(text)
 	}
 	r.lock.Unlock()
 	r.poke()
@@ -221,7 +283,10 @@ func (r *xmpp_resource) poke() {
 // writer writes what is queued for the client on one stream until the stream
 // breaks or the resource ends. Where the client manages its stream, each
 // stanza written is kept until it is acknowledged, and an acknowledgement is
-// asked for once enough wait.
+// asked for once enough wait; where it does not, a stanza written is the
+// client's, and a message kept for it while it was away goes from the store.
+// What it had taken to write when the resource ended, and did not write or
+// had no acknowledgement for, is kept as what waited for the resource is.
 func (r *xmpp_resource) writer(stream xmpp_stream, broken chan struct{}) {
 	for {
 		r.lock.Lock()
@@ -231,32 +296,67 @@ func (r *xmpp_resource) writer(stream xmpp_stream, broken chan struct{}) {
 		}
 		queue := r.queue
 		r.queue = nil
+		r.writing = len(queue)
 		r.lock.Unlock()
+		var delivered []int64
 		for i, q := range queue {
 			if err := stream.write(q.text); err != nil {
 				r.lock.Lock()
-				r.queue = append(append([]xmpp_queued{}, queue[i:]...), r.queue...)
+				ended := r.ended
+				if !ended {
+					r.queue = append(append([]xmpp_queued{}, queue[i:]...), r.queue...)
+				}
+				r.writing = 0
 				r.lock.Unlock()
 				stream.abort()
+				xmpp_offline_delivered(r, delivered)
+				if ended {
+					xmpp_resource_keep(r, queue[i:])
+				}
 				return
 			}
 			r.lock.Lock()
+			if r.ended {
+				managed := r.managed
+				r.lock.Unlock()
+				left := queue[i+1:]
+				if managed && q.stanza {
+					left = queue[i:]
+				} else if q.offline != 0 {
+					delivered = append(delivered, q.offline)
+				}
+				xmpp_offline_delivered(r, delivered)
+				xmpp_resource_keep(r, left)
+				return
+			}
+			r.writing--
 			if q.enable {
 				r.managed = true
-				r.sent, r.acked, r.unacked = 0, 0, nil
+				r.sent, r.acked = 0, 0
+				for _, u := range r.unacked {
+					r.size -= len(u.text)
+				}
+				r.unacked = nil
 			}
 			ask := false
 			if q.stanza && r.managed {
-				r.unacked = append(r.unacked, q.text)
+				r.unacked = append(r.unacked, q)
 				r.sent++
 				ask = !r.asked && len(r.unacked) >= xmpp_ask_after
 				r.asked = r.asked || ask
+			} else {
+				r.size -= len(q.text)
+				if q.offline != 0 {
+					delivered = append(delivered, q.offline)
+				}
 			}
 			r.lock.Unlock()
+			r.drain()
 			if ask {
 				stream.write(`<r xmlns="` + xmpp_ns_management + `"/>`)
 			}
 		}
+		xmpp_offline_delivered(r, delivered)
 		select {
 		case <-r.wake:
 		case <-broken:
@@ -302,9 +402,10 @@ func xmpp_client_run(r *xmpp_resource, stream xmpp_stream) {
 		stream.deadline(time.Now().Add(xmpp_idle_timeout))
 		s, err := stream.next()
 		if err != nil {
-			if err == xmpp_too_large {
+			// What the stream is ended for ends the resource with it.
+			if condition := xmpp_condition_of(err); condition != "" {
 				close(broken)
-				r.end("policy-violation")
+				r.end(condition)
 				return
 			}
 			clean = err == io.EOF
@@ -371,13 +472,13 @@ func (r *xmpp_resource) end(condition string) {
 		if r.expiry != nil {
 			r.expiry.Stop()
 		}
-		pending := append([]string{}, r.unacked...)
+		pending := append([]xmpp_queued{}, r.unacked...)
 		for _, q := range r.queue {
 			if q.stanza {
-				pending = append(pending, q.text)
+				pending = append(pending, q)
 			}
 		}
-		r.unacked, r.queue = nil, nil
+		r.unacked, r.queue, r.held, r.size = nil, nil, nil, 0
 		r.lock.Unlock()
 		close(r.done)
 		// Forgotten before its stream is closed, which may wait on the client.
@@ -393,11 +494,9 @@ func (r *xmpp_resource) end(condition string) {
 }
 
 // xmpp_resource_end forgets a client that has ended: its presence goes, to
-// the account's contacts and to wherever it sent presence of its own. The
-// messages it was not given are kept for the account's next client where no
-// other is online, and those for it alone go to the others that did not take
-// a copy.
-func xmpp_resource_end(r *xmpp_resource, pending []string) {
+// the account's contacts and to wherever it sent presence of its own, and the
+// messages it was not given are kept (xmpp_resource_keep).
+func xmpp_resource_end(r *xmpp_resource, pending []xmpp_queued) {
 	xmpp_resources_lock.Lock()
 	if xmpp_resources[r.address.String()][r.full.Resourcepart()] == r {
 		delete(xmpp_resources[r.address.String()], r.full.Resourcepart())
@@ -422,6 +521,15 @@ func xmpp_resource_end(r *xmpp_resource, pending []string) {
 			xmpp_route(xmpp_make("presence", "", "type", "unavailable"), r.full, address)
 		}
 	}
+	xmpp_offline_release(&xmpp_account{user: r.user, id: r.account, address: r.address}, r)
+	xmpp_resource_keep(r, pending)
+}
+
+// xmpp_resource_keep keeps the messages a client that has ended was not
+// given: for the account's next client where no other is online, else those
+// for it alone for the others that did not take a copy. One kept already
+// while no client was online stays kept for the next.
+func xmpp_resource_keep(r *xmpp_resource, pending []xmpp_queued) {
 	if len(pending) == 0 {
 		return
 	}
@@ -437,7 +545,11 @@ func xmpp_resource_end(r *xmpp_resource, pending []string) {
 			others = append(others, nil)
 		}
 	}
-	for _, text := range pending {
+	for _, q := range pending {
+		if q.offline != 0 || !q.stanza {
+			continue
+		}
+		text := q.text
 		s, err := xmpp_parse(text)
 		if err != nil || s.name != "message" || !xmpp_keepable(s) {
 			continue
@@ -514,11 +626,27 @@ func (r *xmpp_resource) manage(stream xmpp_stream, s *xmpp_stanza) {
 			r.end("undefined-condition")
 			return
 		}
-		r.unacked = r.unacked[count:]
+		delivered := r.handed(count)
 		r.acked = uint32(h)
 		r.asked = false
 		r.lock.Unlock()
+		r.drain()
+		xmpp_offline_delivered(r, delivered)
 	}
+}
+
+// handed drops the oldest unacknowledged stanzas, which the client has
+// acknowledged, answering the stored messages among them. The lock is held.
+func (r *xmpp_resource) handed(count int) []int64 {
+	var delivered []int64
+	for _, q := range r.unacked[:count] {
+		r.size -= len(q.text)
+		if q.offline != 0 {
+			delivered = append(delivered, q.offline)
+		}
+	}
+	r.unacked = r.unacked[count:]
+	return delivered
 }
 
 // xmpp_resume takes up a resource waiting to be resumed on a new stream, for
@@ -550,11 +678,8 @@ func xmpp_resume(x xmpp_stream, user *User, address jid.JID, s *xmpp_stanza, pas
 		x.write(`<failed xmlns="` + xmpp_ns_management + `"><undefined-condition xmlns="` + xmpp_ns_stanzas + `"/></failed>`)
 		return nil
 	}
-	again := make([]xmpp_queued, 0, len(r.unacked)-count)
-	for _, text := range r.unacked[count:] {
-		again = append(again, xmpp_queued{text: text, stanza: true})
-	}
-	r.queue = append(again, r.queue...)
+	delivered := r.handed(count)
+	r.queue = append(append([]xmpp_queued{}, r.unacked...), r.queue...)
 	r.unacked = nil
 	r.acked, r.sent = uint32(h), uint32(h)
 	r.asked = false
@@ -563,6 +688,7 @@ func xmpp_resume(x xmpp_stream, user *User, address jid.JID, s *xmpp_stanza, pas
 	r.stream = nil
 	handled := r.handled
 	r.lock.Unlock()
+	xmpp_offline_delivered(r, delivered)
 	if old != nil {
 		old.abort()
 	}
@@ -592,6 +718,9 @@ func (r *xmpp_resource) state(name string) {
 		r.inactive = false
 		held := r.held
 		r.held = nil
+		for _, h := range held {
+			r.size -= len(h.text)
+		}
 		r.lock.Unlock()
 		for _, h := range held {
 			r.send(h.text)
@@ -600,8 +729,8 @@ func (r *xmpp_resource) state(name string) {
 }
 
 // spare reports whether an inactive client can do without a stanza for now:
-// presence, of which only each contact's latest is kept for later, and
-// typing, which is dropped. The lock is held.
+// presence, of which only each contact's latest is kept for later, counted
+// with what waits for it, and typing, which is dropped. The lock is held.
 func (r *xmpp_resource) spare(text string) bool {
 	if !strings.HasPrefix(text, "<presence") && !strings.HasPrefix(text, "<message") {
 		return false
@@ -617,12 +746,15 @@ func (r *xmpp_resource) spare(text string) bool {
 		from := s.get("from")
 		for i, h := range r.held {
 			if h.from == from {
+				r.size -= len(h.text)
 				r.held = append(r.held[:i], r.held[i+1:]...)
 				break
 			}
 		}
 		r.held = append(r.held, xmpp_held{from: from, text: text})
+		r.size += len(text)
 		if len(r.held) > xmpp_held_maximum {
+			r.size -= len(r.held[0].text)
 			r.held = r.held[1:]
 		}
 		return true

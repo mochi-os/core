@@ -1208,7 +1208,7 @@ func (o *rooms_outbox) bridge(user *User, room string, events ...map[string]any)
 	o.bridges = append(o.bridges, rooms_bridged{user: user, room: room, events: events})
 }
 
-// rooms_inbound hands a hosted account's events to the apps declaring
+// rooms_inbound hands a hosted account's events to the chat service's app by
 // linked/receive, an invitation from a friend's account here marked as one.
 func rooms_inbound(user *User, account string, events []map[string]any) {
 	invitations_mark(events, func() map[string]string { return friends_hosted(user, "matrix") })

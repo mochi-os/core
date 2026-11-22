@@ -132,7 +132,7 @@ func signals_receive(origin spec.ServerName, raw json.RawMessage, out *rooms_out
 			if !theirs(p.User) || !signals_shared(p.User, hosted) {
 				continue
 			}
-			p.Message = conference_cut(p.Message, signals_message_maximum)
+			p.Message = text_cut(p.Message, signals_message_maximum)
 			status := "offline"
 			switch p.State {
 			case "online":

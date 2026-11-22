@@ -8,10 +8,15 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -102,7 +107,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 29
+	schema_version = 32
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -486,14 +491,17 @@ func db_apps() *DB {
 
 // apps_create lays apps.db, for db_create: the system-wide bindings of
 // classes, services and paths to apps, the version each app runs and the one
-// each track follows, and when each app was installed.
+// each track follows, the track each app's publisher names its default with
+// that track's version, and when each app was installed.
 func apps_create(db *DB) {
 	db.exec("create table if not exists classes (class text not null primary key, app text not null)")
 	db.exec("create table if not exists services (service text not null primary key, app text not null)")
 	db.exec("create table if not exists paths (path text not null primary key, app text not null)")
 	db.exec("create table if not exists versions (app text not null primary key, version text, track text)")
 	db.exec("create table if not exists tracks (app text not null, track text not null, version text not null, primary key (app, track))")
+	db.exec("create table if not exists published (app text not null primary key, track text not null default '', version text not null default '')")
 	db.exec("create table if not exists apps (app text not null primary key, installed integer not null)")
+	db.exec("create table if not exists entities (app text not null primary key)")
 }
 
 // db_user opens a database in the user's directory, brought to its current
@@ -1890,6 +1898,12 @@ func db_upgrade() {
 			db_upgrade_28()
 		case 29:
 			db_upgrade_29()
+		case 30:
+			db_upgrade_30()
+		case 31:
+			db_upgrade_31()
+		case 32:
+			db_upgrade_32()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -3963,6 +3977,78 @@ func db_upgrade_29() {
 		networks.exec(`insert or ignore into relations (event, room, target, relation, type) select id, room, coalesce(nullif(iif(json_type(body, '$.redacts')='text', json_extract(body, '$.redacts'), ''), ''), json_extract(body, '$.content.redacts')), '', type from events where type='m.room.redaction' and key is null and ((json_type(body, '$.redacts')='text' and json_extract(body, '$.redacts')!='') or (json_type(body, '$.content.redacts')='text' and json_extract(body, '$.content.redacts')!=''))`)
 	}
 	networks.exec("drop table if exists data")
+}
+
+// db_upgrade_30 keeps each minted password's SCRAM form as the server's
+// (RFC 5802 3) rather than the salted password, from which a client's proof
+// can be made: for each hash, the stored key, H(HMAC(salted, "Client Key")),
+// and the server key, HMAC(salted, "Server Key"), both made from the salted
+// password kept until now. It changes no schema, and a form already the
+// server's is left as it is.
+func db_upgrade_30() {
+	users := db_open("db/users.db")
+	found, err := users.exists("select 1 from sqlite_master where type='table' and name='tokens'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 30: tokens table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	rows, err := users.rows("select hash, scram from tokens where scram!=''")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 30: tokens read: %v", err))
+	}
+	keys := func(hasher func() hash.Hash, value any) (map[string]any, bool) {
+		text, kept := value.(string)
+		if !kept {
+			return nil, false
+		}
+		salted, err := base64.StdEncoding.DecodeString(text)
+		if err != nil || len(salted) == 0 {
+			return nil, false
+		}
+		sign := func(key []byte, text string) []byte {
+			m := hmac.New(hasher, key)
+			m.Write([]byte(text))
+			return m.Sum(nil)
+		}
+		stored := hasher()
+		stored.Write(sign(salted, "Client Key"))
+		return map[string]any{"stored": base64.StdEncoding.EncodeToString(stored.Sum(nil)), "server": base64.StdEncoding.EncodeToString(sign(salted, "Server Key"))}, true
+	}
+	for _, row := range rows {
+		var scram map[string]any
+		if json.Unmarshal([]byte(row_string(row, "scram")), &scram) != nil {
+			continue
+		}
+		changed := false
+		for name, hasher := range map[string]func() hash.Hash{"sha1": sha1.New, "sha256": sha256.New} {
+			if converted, salted := keys(hasher, scram[name]); salted {
+				scram[name] = converted
+				changed = true
+			}
+		}
+		if changed {
+			users.exec("update tokens set scram=? where hash=?", json_encode(scram), row_string(row, "hash"))
+		}
+	}
+}
+
+// db_upgrade_31 keeps in apps.db the track each app's publisher names its
+// default, with that track's version, recorded at each check, which a server
+// with no binding of its own runs; apps_create lays the same table for new
+// installs.
+func db_upgrade_31() {
+	apps := db_open("db/apps.db")
+	apps.exec("create table if not exists published (app text not null primary key, track text not null default '', version text not null default '')")
+}
+
+// db_upgrade_32 keeps in apps.db the apps whose entity core made when it
+// installed them from a file (mochi.app.package.create), which removing the
+// app deletes; apps_create lays the same table for new installs.
+func db_upgrade_32() {
+	apps := db_open("db/apps.db")
+	apps.exec("create table if not exists entities (app text not null primary key)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

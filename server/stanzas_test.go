@@ -20,6 +20,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"mellium.im/xmlstream"
 	"mellium.im/xmpp"
 	"mellium.im/xmpp/jid"
+	"nhooyr.io/websocket"
 )
 
 // An xmpp_env is two users with hosted XMPP accounts on example.com - alice
@@ -119,7 +121,7 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		conferences = map[string]*conference{}
 		conferences_lock.Unlock()
 		xmpp_joinings_lock.Lock()
-		xmpp_joinings = map[string]*xmpp_joining{}
+		xmpp_joinings, xmpp_rejoining, xmpp_leavings = map[string]*xmpp_joining{}, map[string]bool{}, map[string]time.Time{}
 		xmpp_joinings_lock.Unlock()
 		xmpp_echoes_lock.Lock()
 		xmpp_echoes = map[string]time.Time{}
@@ -127,6 +129,14 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		xmpp_acceptances_lock.Lock()
 		xmpp_acceptances = map[string]xmpp_acceptance{}
 		xmpp_acceptances_lock.Unlock()
+		xmpp_written_lock.Lock()
+		xmpp_written = map[string]time.Time{}
+		xmpp_written_lock.Unlock()
+		for _, limiter := range []*rate_limiter{rate_limit_dialback, rate_limit_subscription_account, rate_limit_subscription_domain} {
+			limiter.lock.Lock()
+			limiter.entries = map[string]*rate_limit_entry{}
+			limiter.lock.Unlock()
+		}
 		relay_keys_lock.Lock()
 		relay_keys = map[string]relay_key{}
 		relay_keys_lock.Unlock()
@@ -408,6 +418,28 @@ func TestXMPPSignIn(t *testing.T) {
 	}
 	if strings.HasPrefix(env.raw(t, "alice@example.com", phone, "mochi").full, "alice@example.com/mochi-") == false {
 		t.Error("a client took the resource Mochi's own sessions show under")
+	}
+}
+
+// TestXMPPStandInSalt: the salt a SCRAM sign-in for an address with no
+// account is given has the form of a real one - sixteen letters and digits -
+// and is the same each time for the address, and another for another.
+func TestXMPPStandInSalt(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.mint(t, env.alice, "x1", "Phone")
+	kept, _, candidates := xmpp_scram_candidates("alice@example.com", "sha256")
+	salt, iterations, none := xmpp_scram_candidates("nobody@example.com", "sha256")
+	shaped := regexp.MustCompile(`^[0-9A-Za-z]{16}$`)
+	if len(candidates) != 1 || !shaped.Match(kept) {
+		t.Fatalf("CONTROL: the real salt %q, %d candidates", kept, len(candidates))
+	}
+	if !shaped.Match(salt) || iterations != password_scram_iterations || len(none) != 0 {
+		t.Errorf("THE POINT: the stand-in salt %q is not in a real one's form", salt)
+	}
+	again, _, _ := xmpp_scram_candidates("Nobody@example.com", "sha256")
+	other, _, _ := xmpp_scram_candidates("somebody@example.com", "sha256")
+	if string(again) != string(salt) || string(other) == string(salt) || !shaped.Match(other) {
+		t.Errorf("THE POINT: the stand-in salts %q, %q and %q are not the same for an address and another for another", salt, again, other)
 	}
 }
 
@@ -814,4 +846,233 @@ func TestXMPPListeners(t *testing.T) {
 	}
 	taken.Close()
 	wait(t, "THE POINT: the listener tried again until it opens", func() bool { return xmpp_unavailable() == "" })
+}
+
+// xmpp_stream_over reads a stream written as text, as a connection's.
+func xmpp_stream_over(text string, maximum int) *xmpp_conn {
+	server, client := net.Pipe()
+	go func() {
+		client.Write([]byte(text))
+		client.Close()
+	}()
+	return xmpp_conn_new(server, maximum)
+}
+
+// TestXMPPStanzaChecked: a stanza is refused with the stream error its
+// content calls for - a prefix declared nowhere, a comment, processing
+// instruction or declaration, an attribute written twice or twice by
+// namespace, an end that does not match its start, or content that writes out
+// too large - and one taken is written out again with every element naming
+// its namespace and every prefixed attribute declaring its prefix, those of
+// the stream's header and of the elements around it included, so that a part
+// taken from it stands on its own.
+func TestXMPPStanzaChecked(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		text      string
+		condition string
+	}{
+		{"a prefix declared nowhere", `<message xmlns="jabber:client" to="bob@example.com"><a:b/></message>`, "bad-namespace-prefix"},
+		{"an attribute's prefix declared nowhere", `<message xmlns="jabber:client"><x a:b="1"/></message>`, "bad-namespace-prefix"},
+		{"a comment", `<message xmlns="jabber:client"><body>hi<!-- there --></body></message>`, "restricted-xml"},
+		{"a processing instruction", `<message xmlns="jabber:client"><?mochi now?></message>`, "restricted-xml"},
+		{"a declaration", `<message xmlns="jabber:client"><!DOCTYPE x [<!ENTITY y "z">]></message>`, "restricted-xml"},
+		{"the stanza's attribute twice", `<message xmlns="jabber:client" type="chat" type="groupchat"/>`, "not-well-formed"},
+		{"an attribute twice inside", `<message xmlns="jabber:client"><x a="1" a="2"/></message>`, "not-well-formed"},
+		{"an attribute twice by namespace", `<message xmlns="jabber:client" xmlns:p="urn:p" xmlns:q="urn:p"><x p:a="1" q:a="2"/></message>`, "not-well-formed"},
+		{"an end that is not the start's", `<message xmlns="jabber:client"><a:x xmlns:a="urn:x" xmlns:b="urn:x"></b:x></message>`, "not-well-formed"},
+		{"a prefix undeclared", `<message xmlns="jabber:client"><x xmlns:p=""/></message>`, "not-well-formed"},
+	} {
+		_, err := xmpp_parse(c.text)
+		if condition := xmpp_condition_of(err); condition != c.condition {
+			t.Errorf("THE POINT: %s: %q (%v), not %q", c.name, condition, err, c.condition)
+		}
+	}
+
+	s, err := xmpp_parse(`<message xmlns="jabber:client" xmlns:x="urn:x" to="a@example.com" xml:lang="en"><x:y x:z="1" a="2" xml:lang="de"><x:w/>this &amp; &lt;that&gt; ]]&gt;</x:y><body>hi</body><q xmlns="urn:q"><r xmlns=""/></q></message>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `<y xmlns="urn:x" xmlns:x="urn:x" x:z="1" a="2" xml:lang="de"><w/>this &amp; &lt;that> ]]&gt;</y><body>hi</body><q xmlns="urn:q"><r xmlns=""/></q>`; s.inner != want {
+		t.Errorf("THE POINT: written out again as\n%s\nnot\n%s", s.inner, want)
+	}
+	if text := s.text(xmpp_ns_server); text != `<message xmlns="jabber:server" to="a@example.com" xml:lang="en">`+s.inner+`</message>` {
+		t.Errorf("the stanza: %s", text)
+	}
+
+	// The stream header's namespaces are the stanza's to use, and are
+	// declared where they are used.
+	x := xmpp_stream_over(`<?xml version='1.0'?><stream:stream xmlns="jabber:client" xmlns:stream="`+xmpp_ns_stream+`" xmlns:x="urn:x" to="example.com"><message><x:y/></message><stream:features/></stream:stream>`, 1<<20)
+	if _, err := x.header(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := x.next(); err != nil || s.space != xmpp_ns_client || s.inner != `<y xmlns="urn:x"/>` {
+		t.Errorf("THE POINT: a prefix the stream's header declares: %v %+v", err, s)
+	}
+	if s, err := x.next(); err != nil || s.space != xmpp_ns_stream || s.name != "features" {
+		t.Errorf("an element in the stream's own namespace: %v %+v", err, s)
+	}
+	if _, err := x.next(); err != io.EOF {
+		t.Errorf("the stream's end: %v", err)
+	}
+	broken := xmpp_stream_over(`<stream:stream xmlns="jabber:client" xmlns:stream="`+xmpp_ns_stream+`" to="example.com"><message/>`, 1<<20)
+	broken.header()
+	broken.next()
+	if _, err := broken.next(); err == nil || err == io.EOF {
+		t.Errorf("a stream that stops before its end: %v", err)
+	}
+
+	// A part taken from inside a stanza stands on its own, in the namespaces
+	// declared on the elements around it.
+	iq, err := xmpp_parse(`<iq xmlns="jabber:client" type="set" xmlns:x="urn:x"><pubsub xmlns="` + xmpp_ns_pubsub + `"><publish node="n"><item id="i"><x:y x:z="1"/><plain/></item></publish></pubsub></iq>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request xmpp_pep_request
+	if err := iq.decode(&request); err != nil || request.Pubsub == nil || request.Pubsub.Publish == nil || request.Pubsub.Publish.Item == nil {
+		t.Fatalf("the request: %v", err)
+	}
+	payload, err := xmpp_fragment(request.Pubsub.Publish.Item.Inner, xmpp_ns_pubsub)
+	if want := `<y xmlns="urn:x" xmlns:x="urn:x" x:z="1"/><plain xmlns="` + xmpp_ns_pubsub + `"/>`; err != nil || payload != want {
+		t.Errorf("THE POINT: the item taken out: %v\n%s\nnot\n%s", err, payload, want)
+	}
+
+	// Written out larger than the stream's stanzas may be: a prefix with a
+	// long name declared once on the header and used on many elements.
+	long := strings.Repeat("u", 1000)
+	large := xmpp_stream_over(`<stream:stream xmlns="jabber:client" xmlns:stream="`+xmpp_ns_stream+`" xmlns:p="urn:`+long+`" to="example.com"><message>`+strings.Repeat(`<b p:c=""/>`, 40)+`</message>`, 4096)
+	if _, err := large.header(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := large.next(); xmpp_condition_of(err) != "policy-violation" {
+		t.Errorf("THE POINT: a stanza written out too large: %v", err)
+	}
+}
+
+// TestXMPPStanzaCheckedEndsStreams: a client's stanza with a prefix declared
+// nowhere ends its stream with bad-namespace-prefix and reaches no one; a
+// BOSH request carrying a comment ends its session with the stream error; and
+// an encrypted message's content the archive gives back is given checked.
+func TestXMPPStanzaCheckedEndsStreams(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.bob, "alice@example.com")
+	_, b := env.pair(t)
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Desk"), "desk")
+	alice.send(`<message xmlns="jabber:client" to="bob@example.com" type="chat" id="u1"><a:b/><body>Unbound</body></message>`)
+	alice.expect(t, "THE POINT: the stream ended for the prefix", "bad-namespace-prefix")
+	b.silent(t, "THE POINT: the stanza reached bob", "Unbound")
+	wait(t, "the resource to end", func() bool { return xmpp_resource_get("alice@example.com", "desk") == nil })
+
+	body, err := xmpp_bosh_read(`<body xmlns="` + xmpp_ns_bosh + `" rid="5" sid="s1"><message xmlns="jabber:client"><!-- c --></message></body>`)
+	if xmpp_condition_of(err) != "restricted-xml" || body == nil || body.attrs["sid"] != "s1" {
+		t.Errorf("THE POINT: a BOSH body carrying a comment: %v %+v", err, body)
+	}
+	web := xmpp_web(t)
+	session := &xmpp_bosh_client{address: web.URL + "/xmpp/bosh", rid: 30}
+	first := session.post(t, `to="example.com" wait="2" hold="1" ver="1.6" xmlns:xmpp="urn:xmpp:xbosh" xmpp:version="1.0"`, "")
+	match := regexp.MustCompile(`sid="([^"]+)"`).FindStringSubmatch(first)
+	if match == nil {
+		t.Fatalf("the session's first answer: %s", first)
+	}
+	session.sid = match[1]
+	if answer := session.post(t, "", `<message xmlns="jabber:client" to="bob@example.com"><!-- c --></message>`); !strings.Contains(answer, "remote-stream-error") || !strings.Contains(answer, "<restricted-xml") {
+		t.Errorf("THE POINT: the session's answer to a comment: %s", answer)
+	}
+	if answer := session.post(t, "", ""); !strings.Contains(answer, `type="terminate"`) {
+		t.Errorf("THE POINT: the session after the stream error: %s", answer)
+	}
+	if body, err := xmpp_bosh_read(`<body xmlns="` + xmpp_ns_bosh + `" xmlns:x="urn:x" rid="5"><message xmlns="jabber:client"><x:y/></message></body>`); err != nil || len(body.stanzas) != 1 || body.stanzas[0].inner != `<y xmlns="urn:x"/>` {
+		t.Errorf("THE POINT: a prefix the body declares: %v %+v", err, body)
+	}
+
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	message := func(payload string) string {
+		items := xmpp_archive_items(a, map[string]any{"archive": "a1", "person": "xmpp:bob@example.com", "id": "m1", "body": "Text", "payload": payload, "created": int64(1)})
+		if len(items) != 1 {
+			t.Fatalf("items = %v", items)
+		}
+		return items[0].text
+	}
+	if text := message(`<encrypted xmlns="eu.siacs.conversations.axolotl"><!-- c --></encrypted>`); strings.Contains(text, "encrypted") || !strings.Contains(text, "Text") {
+		t.Errorf("THE POINT: content with a comment given back: %s", text)
+	}
+	if text := message(`<o:encrypted xmlns:o="urn:xmpp:omemo:2"/>`); !strings.Contains(text, `<encrypted xmlns="urn:xmpp:omemo:2"/>`) {
+		t.Errorf("THE POINT: content given back as it was written: %s", text)
+	}
+
+	// An item published is kept standing on its own.
+	iq, err := xmpp_parse(`<iq xmlns="jabber:client" type="set" id="p1" xmlns:x="urn:x"><pubsub xmlns="` + xmpp_ns_pubsub + `"><publish node="urn:test"><item id="i1"><x:y x:z="1"/><plain/></item></publish></pubsub></iq>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply := xmpp_pep_iq(a, iq); reply == nil || reply.get("type") != "result" {
+		t.Errorf("THE POINT: the publish: %+v", reply)
+	}
+	row, _ := db_user_brief(env.alice, "networks").row("select payload from items where account='x1' and node='urn:test' and item='i1'")
+	if payload, want := row_string(row, "payload"), `<y xmlns="urn:x" xmlns:x="urn:x" x:z="1"/><plain xmlns="`+xmpp_ns_pubsub+`"/>`; payload != want {
+		t.Errorf("THE POINT: the item kept as\n%s\nnot\n%s", payload, want)
+	}
+
+	// A push's options are kept with the prefixes declared around them.
+	enable, err := xmpp_parse(`<iq xmlns="jabber:client" type="set" id="e1" xmlns:p="urn:p"><enable xmlns="urn:xmpp:push:0" jid="push.remote.test" node="n1"><x xmlns="jabber:x:data" type="submit"><field var="secret" p:a="1"><value>s</value></field></x></enable></iq>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply := xmpp_push_iq(a, enable, "enable"); reply == nil || reply.get("type") != "result" {
+		t.Errorf("THE POINT: push options using a prefix declared around them: %+v", reply)
+	}
+	row, _ = db_user_brief(env.alice, "networks").row("select options from pushes where account='x1'")
+	if options := row_string(row, "options"); !strings.Contains(options, `<field var="secret" xmlns:p="urn:p" p:a="1">`) {
+		t.Errorf("THE POINT: the push's options kept as %s", options)
+	}
+}
+
+// TestXMPPStreamsAdmitted: an address may hold only so many streams not yet
+// signed in, whatever carries them: one more is closed at once, a stream
+// that signs in gives its place up, and one that ends gives it back.
+func TestXMPPStreamsAdmitted(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	saved := xmpp_unproven_each
+	xmpp_unproven_each = 2
+	t.Cleanup(func() { xmpp_unproven_each = saved })
+	unproven := func() int {
+		xmpp_unproven_lock.Lock()
+		defer xmpp_unproven_lock.Unlock()
+		return xmpp_unproven["127.0.0.1"]
+	}
+	open := func() net.Conn {
+		conn, err := net.Dial("tcp", env.client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}
+	first, second := open(), open()
+	wait(t, "the two streams taken", func() bool { return unproven() == 2 })
+	third := open()
+	third.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := third.Read(make([]byte, 1)); err != io.EOF {
+		t.Errorf("THE POINT: a third stream not yet signed in was taken: %v", err)
+	}
+	second.Close()
+	wait(t, "THE POINT: the place of a stream that ended given back", func() bool { return unproven() == 1 })
+	env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Desk"), "desk")
+	if n := unproven(); n != 1 {
+		t.Errorf("THE POINT: a stream that signed in kept its place: %d", n)
+	}
+	first.Close()
+
+	xmpp_unproven_each = 0
+	web := xmpp_web(t)
+	bosh := &xmpp_bosh_client{address: web.URL + "/xmpp/bosh", rid: 10}
+	if answer := bosh.post(t, `to="example.com" wait="2" hold="1" xmlns:xmpp="urn:xmpp:xbosh" xmpp:version="1.0"`, ""); !strings.Contains(answer, "policy-violation") {
+		t.Errorf("THE POINT: a BOSH session past the limit: %s", answer)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, response, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(web.URL, "http")+"/xmpp/websocket", &websocket.DialOptions{Subprotocols: []string{"xmpp"}}); err == nil || response == nil || response.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a WebSocket past the limit: %v", err)
+	}
 }

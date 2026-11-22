@@ -8,8 +8,8 @@
 // A linked XMPP or Matrix account's conversations and rooms, and a linked
 // Mastodon account's direct messages, are chat's (the federation plan, phase
 // 23). Each account's session reads what arrives in its protocol's own form
-// and hands it to the apps declaring linked/receive as events of one shape,
-// whatever the network:
+// and hands it to the app of the user's chat service, by linked/receive, as
+// events of one shape, whatever the network:
 //
 //	message   conversation, room, from, name, id, archive, body or html,
 //	          created, own, encrypted, reply, thread, files ({url, name,
@@ -18,12 +18,23 @@
 //	          carries its content as it came (payload), which the app keeps
 //	          for the account's archive; a Matrix message decrypted from a
 //	          device the user distrusted, or one whose keys are not those it
-//	          was sent with, carries warning: distrusted or mismatched
+//	          was sent with, carries warning: distrusted or mismatched; an
+//	          XMPP message that could not be read says why (unreadable):
+//	          before or excluded where it was not encrypted for the
+//	          account's device, distrusted or changed where the user's word
+//	          on the sending device refused it
 //	decrypted a Matrix message that came encrypted before its key did, as
 //	          message, now its key has come
 //	edit      a new version of a message: conversation, from, id, body or
-//	          html, and on Matrix warning as for a message
-//	delete    a message withdrawn: conversation, from, id
+//	          html, and on Matrix warning as for a message; on XMPP whether
+//	          the account's device read it encrypted (encrypted), which a
+//	          change to a message that came encrypted must be, a clear one
+//	          being anyone's on the way
+//	delete    a message withdrawn: conversation, from, id, moderated (a
+//	          room's moderation, which alone withdraws another's message:
+//	          on XMPP said by the room from its own address, on Matrix every
+//	          redaction, the room's rules allowing it first), and on XMPP
+//	          encrypted as for an edit
 //	sent      the id a room gave a message the account sent: conversation,
 //	          id, archive
 //	typing    someone typing, or stopped: conversation, from, typing
@@ -35,8 +46,15 @@
 //	member    someone joining or leaving a room: conversation, id, name, left,
 //	          and on XMPP their role and affiliation there
 //	reaction  a reaction to a message, or its withdrawal: conversation, from,
-//	          id (the message's), reaction, event (the reaction's own id)
-//	invite    an invitation to a room: conversation, from, name, direct
+//	          id (the message's), reaction, event (the reaction's own id),
+//	          and on XMPP encrypted as for an edit
+//	invite    an invitation to a room: conversation, from, name, direct; on
+//	          XMPP delivered at once, named by the local part of the room's
+//	          address
+//	named     the name an XMPP room gave once asked, after its invitation:
+//	          conversation, name
+//	identity  an XMPP person's device presented an identity other than the
+//	          one it had: person, device, version, fingerprint
 //	session   the account's session began; the app answers by saying whether
 //	          the user's presence is shared
 //	verification  a Matrix account's emoji verification changed, with the
@@ -67,8 +85,9 @@ import (
 	"mellium.im/xmpp/jid"
 )
 
-// linked_inbound hands what an account's session heard to the apps declaring
-// linked/receive, in one call per batch. A variable so tests can watch it.
+// linked_inbound hands what an account's session heard to the chat service's
+// app, through its linked/receive, in one call per batch. A variable so tests
+// can watch it.
 var linked_inbound = func(user *User, account string, network string, events []map[string]any) {
 	if user == nil || len(events) == 0 || user_quiet(user) {
 		return
@@ -82,10 +101,13 @@ var linked_inbound = func(user *User, account string, network string, events []m
 	if len(list) == 0 {
 		return
 	}
-	for _, a := range apps_for_function(user, "linked/receive") {
-		if _, err := activitypub_call(user, a, "linked/receive", Map{"account": account, "network": network, "events": list}); err != nil {
-			info("Linked %s account %s: %s did not take %d events: %v", network, account, a.id, len(events), err)
-		}
+	// Only the app the user keeps their conversations in hears them.
+	a := app_for_function(user, "linked/receive")
+	if a == nil {
+		return
+	}
+	if _, err := activitypub_call(user, a, "linked/receive", Map{"account": account, "network": network, "events": list}); err != nil {
+		info("Linked %s account %s: %s did not take %d events: %v", network, account, a.id, len(events), err)
 	}
 }
 
@@ -285,7 +307,10 @@ func xmpp_create(ctx context.Context, l *linked, object map[string]any, key stri
 	if id == "" {
 		id = uid()
 	}
-	if err := c.message_send(ctx, conversation, id, text, file, reply, ""); err != nil {
+	// The user's choice to send it in the clear where the conversation was
+	// encrypted and can no longer be (omemo_seal_outgoing).
+	clear, _ := object["unencrypted"].(bool)
+	if err := c.message_out(ctx, conversation, id, omemo_outgoing{body: text, file: file, reply: reply, clear: clear}); err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": id, "url": "", "data": map[string]any{}}, nil
@@ -566,7 +591,7 @@ func api_account_room_join(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 	l, h := c.l, c.h
 	if c.x != nil {
-		room, name, err := xmpp_room_join(c.x, address)
+		room, name, err := xmpp_room_join(thread_context(t), c.x, address)
 		if err != nil {
 			return xmpp_unjoined(fn, "Hosted XMPP account "+c.x.id, err)
 		}

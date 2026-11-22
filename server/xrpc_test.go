@@ -78,9 +78,10 @@ func create_xrpc_test_env(t *testing.T) (*User, *xrpc_feeds, *appview_fake, *plc
 	// Two apps declare the function, as a development copy of feeds beside
 	// the installed one does; one of them keeps the posts.
 	apps_lock.Lock()
-	apps["feeds1"] = &App{id: "feeds1", internal: &AppVersion{Functions: map[string]AppFunction{"atproto/written": {Function: "function_atproto_written"}}}}
-	apps["feeds2"] = &App{id: "feeds2", internal: &AppVersion{Functions: map[string]AppFunction{"atproto/written": {Function: "function_atproto_written"}}}}
+	apps["feeds1"] = &App{id: "feeds1", internal: &AppVersion{Services: []string{"feeds"}, Functions: map[string]AppFunction{"atproto/written": {Function: "function_atproto_written"}}}}
+	apps["feeds2"] = &App{id: "feeds2", internal: &AppVersion{Services: []string{"feeds"}, Functions: map[string]AppFunction{"atproto/written": {Function: "function_atproto_written"}}}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		xrpc_caller, xrpc_notify = saved_caller, saved_notify
 		apps_lock.Lock()

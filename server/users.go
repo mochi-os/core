@@ -1335,7 +1335,9 @@ func user_purge_local(id string) (string, error) {
 	// The user's linked accounts are forgotten as removing them forgets
 	// them - their servers told, a Matrix device signed out and an OMEMO
 	// device withdrawn - and each hosted account's network is told it is
-	// gone as removing it tells it (account_hosted_gone); then their
+	// gone as removing it tells it (account_hosted_gone); the rooms they
+	// relay end - on XMPP, and on Matrix with their stand-ins - and the files
+	// kept for them go, which the server's networks.db holds; then their
 	// sessions end and encryption devices go, before their identities and
 	// databases do.
 	if user := user_by_uid(id); user != nil {
@@ -1348,6 +1350,10 @@ func user_purge_local(id string) (string, error) {
 				account_hosted_gone(user, row)
 			}
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		bridges_gone(ctx, user)
+		cancel()
+		xmpp_uploads_user_gone(user)
 	}
 	linked_stop_user(id)
 	encryption_drop_user(id)

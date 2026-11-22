@@ -11,7 +11,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,6 +40,18 @@ func omemo_published(t *testing.T, user *User, account string) *omemo_device {
 		t.Fatalf("device not published: %v", err)
 	}
 	return d
+}
+
+// omemo_present shows a user in Mochi for the rest of the test, so their
+// hosted accounts send presence and are told when the lists they keep change.
+func omemo_present(t *testing.T, user *User) {
+	t.Helper()
+	presence_connect(user.UID, "present", "", "web", "")
+	t.Cleanup(func() {
+		presence_lock.Lock()
+		delete(presence_connections, user.UID)
+		presence_lock.Unlock()
+	})
 }
 
 // omemo_send sends a message of a conversation from Mochi's own sessions on a
@@ -181,23 +195,24 @@ func TestOmemoTrust(t *testing.T) {
 
 	db := omemo_database(env.alice)
 	db.exec("insert into identities (account, person, device, key, trust, created) values ('x1', 'bob@example.com', 7, 'a2V5', '', 1)")
-	if !alice.usable(person, bob.id) || !alice.usable(person, 7) {
+	seven := []byte("key")
+	if !alice.usable(person, bob.id, bob.identity.Public) || !alice.usable(person, 7, seven) {
 		t.Fatal("THE POINT: devices used blindly before any is verified")
 	}
-	if err := alice.trust(person, bob.id, "verified"); err != nil {
+	if err := alice.trust(person, bob.id, "verified", ""); err != nil {
 		t.Fatal(err)
 	}
-	if !alice.usable(person, bob.id) || alice.usable(person, 7) {
+	if !alice.usable(person, bob.id, bob.identity.Public) || alice.usable(person, 7, seven) {
 		t.Errorf("THE POINT: once one is verified, only those verified")
 	}
-	if err := alice.trust(person, 7, "verified"); err != nil || !alice.usable(person, 7) {
+	if err := alice.trust(person, 7, "verified", ""); err != nil || !alice.usable(person, 7, seven) {
 		t.Errorf("a second device verified: %v", err)
 	}
-	if err := alice.trust(person, 99, "verified"); err == nil {
+	if err := alice.trust(person, 99, "verified", ""); err == nil {
 		t.Error("an unknown device's trust recorded")
 	}
 
-	if err := bob.trust(jid.MustParse("alice@example.com"), alice.id, "distrusted"); err != nil {
+	if err := bob.trust(jid.MustParse("alice@example.com"), alice.id, "distrusted", ""); err != nil {
 		t.Fatal(err)
 	}
 	omemo_send(t, env.alice, "x1", "bob@example.com", "Unread", "chat|t2")
@@ -205,8 +220,23 @@ func TestOmemoTrust(t *testing.T) {
 	if got["body"] != "" || got["encrypted"] != true {
 		t.Errorf("THE POINT: a distrusted device's message not read: %v", got)
 	}
-	if value, _ := api_account_object_create(linked_thread(env.bob), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x2"), xmpp_object("conversation", "xmpp:alice@example.com", "content", "Nobody")}, nil); value != sl.None {
-		t.Errorf("THE POINT: a message whose only device is distrusted sent: %v", value)
+	// Bob's lists of alice's devices name only the one he distrusts: the
+	// conversation can no longer be encrypted, so the message is refused for
+	// him to choose the clear, and goes so only once he has. The lists, still
+	// fresh enough to be used as they are, are read again before that.
+	encryption_running.Wait()
+	omemo_database(env.bob).exec("update lists set fetched=? where account='x2' and person='alice@example.com'", now()-100)
+	refused, _ := sl_decode(xmpp_call(t, env.bob, api_account_object_create, sl.Tuple{sl.String("x2"), xmpp_object("conversation", "xmpp:alice@example.com", "content", "Nobody")})).(map[string]any)
+	if refused["refused"] != "unencrypted" {
+		t.Errorf("THE POINT: a message whose only device is distrusted refused as encryption lost: %v", refused)
+	}
+	if listed := omemo_database(env.bob).integer("select count(*) from lists where account='x2' and person='alice@example.com' and fetched>=?", now()-1); listed != 2 {
+		t.Errorf("THE POINT: alice's lists read again before the message was refused: %d", listed)
+	}
+	chosen := sl_encode(map[string]any{"conversation": "xmpp:alice@example.com", "content": "In the clear", "unencrypted": true})
+	sent, _ := sl_decode(xmpp_call(t, env.bob, api_account_object_create, sl.Tuple{sl.String("x2"), chosen})).(map[string]any)
+	if sent["encrypted"] == true || sent["id"] == nil {
+		t.Errorf("THE POINT: bob's choice of the clear sends it so: %v", sent)
 	}
 }
 
@@ -237,8 +267,8 @@ func TestOmemoBundle(t *testing.T) {
 
 // TestOmemoContent: the original version's payload is read with its tag after
 // the key or after the payload; OMEMO 2's envelope is read where it came from
-// the sender and, in a room, was for it; and what it protected is given to
-// the message.
+// the sender and was for the room or the person it is read for, both named;
+// and what it protected is given to the message.
 func TestOmemoContent(t *testing.T) {
 	material, payload := omemo_envelope(`<body xmlns="jabber:client">Hi &amp; bye</body><reply xmlns="urn:xmpp:reply:0" id="r1"/>`, "alice@example.com", "club@rooms.example.com")
 	sealed, _ := base64.StdEncoding.DecodeString(payload)
@@ -246,11 +276,30 @@ func TestOmemoContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("THE POINT: the envelope read: %v", err)
 	}
-	if _, err := omemo_unenvelope(material, sealed, "mallory@example.com", "", "bob@example.com"); err == nil {
+	if _, err := omemo_unenvelope(material, sealed, "mallory@example.com", "club@rooms.example.com", "bob@example.com"); err == nil {
 		t.Error("THE POINT: an envelope naming another sender read")
 	}
 	if _, err := omemo_unenvelope(material, sealed, "alice@example.com", "other@rooms.example.com", "bob@example.com"); err == nil {
 		t.Error("THE POINT: an envelope for another room read")
+	}
+	// A room's message given as a private one, as its room's server could.
+	if _, err := omemo_unenvelope(material, sealed, "alice@example.com", "", "bob@example.com"); err == nil {
+		t.Error("THE POINT: an envelope for a room read as a message between two people")
+	}
+	for _, named := range [][2]string{{"", "bob@example.com"}, {"alice@example.com", ""}} {
+		material, payload := omemo_envelope(`<body xmlns="jabber:client">Hi</body>`, named[0], named[1])
+		sealed, _ := base64.StdEncoding.DecodeString(payload)
+		if _, err := omemo_unenvelope(material, sealed, "alice@example.com", "", "bob@example.com"); err == nil {
+			t.Errorf("THE POINT: an envelope naming nobody as from %q or to %q read", named[0], named[1])
+		}
+	}
+	direct, payload := omemo_envelope(`<body xmlns="jabber:client">Hi</body>`, "alice@example.com", "bob@example.com")
+	plain, _ := base64.StdEncoding.DecodeString(payload)
+	if _, err := omemo_unenvelope(direct, plain, "alice@example.com", "", "bob@example.com"); err != nil {
+		t.Errorf("THE POINT: an envelope for the person read: %v", err)
+	}
+	if _, err := omemo_unenvelope(direct, plain, "alice@example.com", "", "carol@example.com"); err == nil {
+		t.Error("THE POINT: an envelope for another person read")
 	}
 	changed := bytes.Clone(sealed)
 	changed[0] ^= 1
@@ -322,8 +371,9 @@ func omemo_test_gcm(t *testing.T, key []byte, iv []byte, text string) []byte {
 // TestOmemoRoom: in a room that shows who its people are, each of whom has a
 // device, a message goes encrypted to their devices, OMEMO 2's envelope
 // naming the room, and the other's device reads it from the person the room
-// shows the sender to be. A room where someone has no device takes it in
-// the clear.
+// shows the sender to be. Once it went encrypted, someone with no device or
+// shown only by nick refuses the next message, which goes in the clear only
+// where the user chooses so; a room never encrypted takes it in the clear.
 func TestOmemoRoom(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	env.both()
@@ -356,17 +406,38 @@ func TestOmemoRoom(t *testing.T) {
 		t.Errorf("THE POINT: the room's message read by bob's device: %v %v", got, sent)
 	}
 
-	// Someone with no device joins: the room takes messages in the clear.
-	omemo_occupant("x1", room, "carol", "carol@example.com", false)
-	omemo_send(t, env.alice, "x1", room, "To everyone", "chat|r2")
-	clear := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["body"] == "To everyone" })
-	if clear["encrypted"] != false {
-		t.Errorf("THE POINT: a room with someone of no device takes it in the clear: %v", clear)
+	// Bob's device read a message of the room, so his side holds it as
+	// encrypted too.
+	if !omemo_devices["u-bob|x2"].encrypted(room) {
+		t.Error("THE POINT: a room whose encrypted message was read held as encrypted")
 	}
-	// One shown only by nick: nothing can be encrypted to them.
+
+	// Someone with no device joins: the room no longer takes messages in the
+	// clear unasked.
+	omemo_occupant("x1", room, "carol", "carol@example.com", false)
+	if value, _ := sl_decode(xmpp_call(t, env.alice, api_account_object_create, sl.Tuple{sl.String("x1"), xmpp_object("conversation", conversation, "content", "To everyone")})).(map[string]any); value["refused"] != "unencrypted" {
+		t.Errorf("THE POINT: a message to a room gone encrypted refused, not sent in the clear to someone with no device: %v", value)
+	}
+	target := jid.MustParse(room)
+	if _, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", target, true, omemo_outgoing{body: "To everyone"}); !errors.Is(err, omemo_downgrade) {
+		t.Errorf("THE POINT: the refusal says why: %v", err)
+	}
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", target, true, omemo_outgoing{body: "To everyone", clear: true}); sealed != "" || err != nil {
+		t.Errorf("THE POINT: the user's choice of the clear sends it so: %q %v", sealed, err)
+	}
+	// One shown only by nick: nothing can be encrypted to them, and the room
+	// refuses the message likewise.
 	omemo_occupant("x1", room, "carol", "", false)
-	if people := omemo_people("x1", jid.MustParse(room), true); people != nil {
+	if people := omemo_people("x1", target, true); people != nil {
 		t.Errorf("THE POINT: a room hiding someone's address encrypted to: %v", people)
+	}
+	if _, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", target, true, omemo_outgoing{body: "To everyone"}); !errors.Is(err, omemo_downgrade) {
+		t.Errorf("THE POINT: a room gone encrypted showing someone by nick alone refuses the clear: %v", err)
+	}
+	// A room never encrypted takes it in the clear.
+	omemo_occupant("x1", "open@rooms.example.com", "carol", "", false)
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", jid.MustParse("open@rooms.example.com"), true, omemo_outgoing{body: "Hello"}); sealed != "" || err != nil {
+		t.Errorf("THE POINT: a room never encrypted takes it in the clear: %q %v", sealed, err)
 	}
 }
 
@@ -615,7 +686,7 @@ func TestOmemoLinkedNotHeldSealing(t *testing.T) {
 	encryption_running.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*xmpp_query_timeout)
 		defer cancel()
-		d.seal(ctx, []jid.JID{jid.MustParse("bob@example.org")}, "", "Hello")
+		d.seal(ctx, []jid.JID{jid.MustParse("bob@example.org")}, "", omemo_outgoing{body: "Hello"})
 	})
 	fake.await(t, "bob's devices asked for", `to="bob@example.org"`)
 	fake.push(t, `<message xmlns="jabber:client" type="chat" id="o2" from="carol@example.org/phone"><encrypted xmlns="eu.siacs.conversations.axolotl"><payload>abc</payload></encrypted></message>`)
@@ -693,13 +764,13 @@ func TestOmemoLinkedLists(t *testing.T) {
 			t.Errorf("THE POINT: %s lists nothing to encrypt to: %v %v", person, listed, err)
 		}
 	}
-	if sealed, err := omemo_seal_message(context.Background(), alice, id, jid.MustParse("hana@example.org"), false, "Hello", ""); sealed != "" || err != nil {
+	if sealed, err := omemo_seal_outgoing(context.Background(), alice, id, jid.MustParse("hana@example.org"), false, omemo_outgoing{body: "Hello"}); sealed != "" || err != nil {
 		t.Errorf("THE POINT: a message to hana goes in the clear: %q %v", sealed, err)
 	}
 	// Erin's server does not answer, and her lists were never read: nothing
 	// goes to her in the clear, and a file for her goes encrypted.
 	erin := jid.MustParse("erin@example.org")
-	if sealed, err := omemo_seal_message(context.Background(), alice, id, erin, false, "Hello", ""); err == nil {
+	if sealed, err := omemo_seal_outgoing(context.Background(), alice, id, erin, false, omemo_outgoing{body: "Hello"}); err == nil {
 		t.Errorf("THE POINT: a message refused where her devices cannot be read: %q", sealed)
 	}
 	if !omemo_encrypted(context.Background(), alice, id, erin, false) {
@@ -1020,4 +1091,662 @@ func TestOmemoWritesRefused(t *testing.T) {
 		t.Errorf("THE POINT: a message sent whose sessions could not be kept: %v", value)
 	}
 	allow()
+
+	// Nor where no session was had and the one begun cannot be kept: this
+	// server's failure, not the conversation's encryption lost.
+	mine.exec("delete from sessions where account='x1' and person='bob@example.com'")
+	allow = encryption_refusing(t, mine, "sessions")
+	if value, _ := api_account_object_create(linked_thread(env.alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x1"), xmpp_object("conversation", "xmpp:bob@example.com", "content", "Unbegun")}, nil); value != sl.None {
+		t.Errorf("THE POINT: a message whose session could not be begun is not sent, nor refused as encryption lost: %v", value)
+	}
+	allow()
+}
+
+// omemo_test_bundle is a device's OMEMO 2 bundle as its database holds it,
+// with the first of its one-time pre-keys.
+func omemo_test_bundle(t *testing.T, d *omemo_device) *omemo_bundle {
+	t.Helper()
+	db := omemo_database(d.user)
+	signed, _ := db.row("select * from signed where account=? order by id desc limit 1", d.account)
+	prekey, _ := db.row("select id, key from prekeys where account=? order by id limit 1", d.account)
+	if signed == nil || prekey == nil {
+		t.Fatal("the device has no bundle")
+	}
+	var key, once omemo_pair
+	json.Unmarshal([]byte(row_string(signed, "key")), &key)
+	json.Unmarshal([]byte(row_string(prekey, "key")), &once)
+	signature, _ := base64.StdEncoding.DecodeString(row_string(signed, "current"))
+	return &omemo_bundle{identity: d.identity.Public, edwards: omemo_identity(d.identity.Public), signed: uint32(row_int(signed, "id")), key: key.Public, signature: signature, prekey: uint32(row_int(prekey, "id")), once: once.Public}
+}
+
+// An omemo_test_sender is someone's device, of an id and an identity of the
+// test's choosing, writing OMEMO 2 messages to a device here.
+type omemo_test_sender struct {
+	identity omemo_pair
+	id       uint32
+	session  *omemo_session
+}
+
+// write is an OMEMO 2 element for the device d carrying content in an
+// envelope from one address to another; the first begins the session.
+func (s *omemo_test_sender) write(t *testing.T, d *omemo_device, content string, from string, to string) string {
+	t.Helper()
+	if s.session == nil {
+		session, err := omemo_begin(omemo_current, s.identity, omemo_test_bundle(t, d))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.session = session
+	}
+	material, payload := omemo_envelope(content, from, to)
+	sealed, kex, err := s.session.encrypt(s.identity.Public, material, s.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flag := ""
+	if kex {
+		flag = ` kex="true"`
+	}
+	return `<encrypted xmlns="` + omemo_current + `"><header sid="` + strconv.FormatUint(uint64(s.id), 10) + `"><keys jid="` + d.address.String() + `"><key rid="` + strconv.FormatUint(uint64(d.id), 10) + `"` + flag + `>` + base64.StdEncoding.EncodeToString(sealed) + `</key></keys></header><payload>` + payload + `</payload></encrypted>`
+}
+
+// omemo_test_message is a message as it came, read.
+func omemo_test_message(t *testing.T, raw string) *xmpp_message {
+	t.Helper()
+	var m xmpp_message
+	if err := xml.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatal(err)
+	}
+	return &m
+}
+
+// omemo_test_reader reads a message of dave's to bob's device here, as it
+// came by an id.
+func omemo_test_reader(t *testing.T, user *User) func(id string, element string) *xmpp_message {
+	return func(id string, element string) *xmpp_message {
+		t.Helper()
+		m := omemo_test_message(t, `<message from="dave@remote.test/phone" to="bob@example.com" type="chat" id="`+id+`"><body>fallback</body>`+element+`</message>`)
+		omemo_read(user, "x2", m, jid.MustParse("dave@remote.test"), "", "")
+		return m
+	}
+}
+
+// TestOmemoIdentityKept: an identity is a device's key. A key exchange naming
+// a device the user verified, with a key other than the one verified, is
+// refused, the device's session kept, the message handed on unreadable with
+// why; the new key is kept beside the verified one, undecided, the apps told
+// the device's identity changed; the person stays verified; and the user's
+// word names the key compared, by its fingerprint where one is given.
+func TestOmemoIdentityKept(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := omemo_test_reader(t, env.bob)
+	person := jid.MustParse("dave@remote.test")
+	real := &omemo_test_sender{identity: omemo_generate(), id: 4242}
+	if m := read("d1", real.write(t, bob, `<body xmlns="jabber:client">First</body>`, "dave@remote.test", "bob@example.com")); m.opened == nil || *m.opened != "First" {
+		t.Fatalf("CONTROL: dave's first message read: %+v", m)
+	}
+	if err := bob.trust(person, 4242, "verified", "00"); err == nil {
+		t.Error("THE POINT: a device verified by a fingerprint not its own")
+	}
+	if err := bob.trust(person, 4242, "verified", omemo_fingerprint(real.identity.Public, omemo_current)); err != nil {
+		t.Fatal(err)
+	}
+	kept := bob.session(omemo_current, person, 4242)
+
+	// Whoever can deliver dave's messages begins a session as his verified
+	// device, with a key of their own.
+	forged := &omemo_test_sender{identity: omemo_generate(), id: 4242}
+	m := read("d2", forged.write(t, bob, `<body xmlns="jabber:client">Pay me</body>`, "dave@remote.test", "bob@example.com"))
+	if m.opened != nil || m.refused != "changed" {
+		t.Errorf("THE POINT: a key exchange of another identity for a verified device refused: %q %q", m.Body, m.refused)
+	}
+	events := xmpp_events(m, nil, jid.MustParse("dave@remote.test/phone"), "xmpp:dave@remote.test", "xmpp:dave@remote.test", "", "", false)
+	if len(events) != 1 || events[0]["unreadable"] != "changed" || events[0]["body"] != "" {
+		t.Errorf("THE POINT: handed on unreadable, saying why: %v", events)
+	}
+	if after := bob.session(omemo_current, person, 4242); after == nil || !bytes.Equal(after.Base, kept.Base) {
+		t.Error("THE POINT: the verified device's session not replaced")
+	}
+	db := omemo_database(env.bob)
+	rows, _ := db.rows("select key, trust from identities where account='x2' and person='dave@remote.test' and device=4242 order by created, rowid")
+	if len(rows) != 2 || row_string(rows[0], "trust") != "verified" || row_string(rows[1], "trust") != "" || row_string(rows[1], "key") != base64.StdEncoding.EncodeToString(forged.identity.Public) {
+		t.Errorf("THE POINT: the new identity kept beside the verified one, undecided: %v", rows)
+	}
+	env.log.find(t, "identity", func(e map[string]any) bool {
+		return e["person"] == "xmpp:dave@remote.test" && e["device"] == "4242" && e["fingerprint"] == omemo_fingerprint(forged.identity.Public, omemo_current)
+	})
+
+	// Nothing goes to the new identity, the real device's session goes on,
+	// and the person is still verified: a device new to the user waits.
+	if bob.usable(person, 4242, forged.identity.Public) || !bob.usable(person, 4242, real.identity.Public) {
+		t.Error("THE POINT: only the verified identity encrypted to")
+	}
+	if m := read("d3", real.write(t, bob, `<body xmlns="jabber:client">Second</body>`, "dave@remote.test", "bob@example.com")); m.opened == nil || *m.opened != "Second" {
+		t.Errorf("THE POINT: the verified device's next message read: %+v", m)
+	}
+	db.exec("insert into identities (account, person, device, key, trust, created) values ('x2', 'dave@remote.test', 77, 'a2V5', '', 1)")
+	if bob.usable(person, 77, []byte("key")) {
+		t.Error("THE POINT: the person still verified, a device new to the user waits for them")
+	}
+
+	// The device's word goes on the key it last presented: the old
+	// fingerprint no longer passes for it, the new one's does.
+	if err := bob.trust(person, 4242, "verified", omemo_fingerprint(real.identity.Public, omemo_current)); err == nil {
+		t.Error("THE POINT: the device's new identity verified by the old one's fingerprint")
+	}
+	if err := bob.trust(person, 4242, "distrusted", omemo_fingerprint(forged.identity.Public, omemo_legacy)); err != nil {
+		t.Errorf("the new identity distrusted by its fingerprint: %v", err)
+	}
+	if trust := bob.trusted(person, 4242, forged.identity.Public); trust != "distrusted" {
+		t.Errorf("the new identity's word = %q", trust)
+	}
+}
+
+// TestOmemoIdentityBundle: a bundle presenting a key other than the one the
+// user verified for its device begins no session, and nothing goes to it.
+func TestOmemoIdentityBundle(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	bob := omemo_published(t, env.bob, "x2")
+	// Bob is in Mochi, so the lists he keeps of alice stand while fresh.
+	omemo_present(t, env.bob)
+	person := jid.MustParse("alice@example.com")
+	verified := omemo_generate()
+	db := omemo_database(env.bob)
+	db.exec("insert into identities (account, person, device, key, trust, created) values ('x2', 'alice@example.com', 4242, ?, 'verified', 1)", base64.StdEncoding.EncodeToString(verified.Public))
+	db.exec("insert or replace into lists (account, person, version, devices, fetched) values ('x2', 'alice@example.com', ?, '[4242]', ?)", omemo_current, now())
+	db.exec("insert or replace into lists (account, person, version, devices, fetched) values ('x2', 'alice@example.com', ?, '[]', ?)", omemo_legacy, now())
+	// The bundle alice's server gives for the device is another's.
+	other := omemo_test_new()
+	b := other.bundle(omemo_current)
+	a := &xmpp_account{user: env.alice, id: "x1", address: person}
+	xmpp_pep_publish(a, omemo_current_nodes, "4242", `<bundle xmlns="`+omemo_current+`"><spk id="7">`+base64.StdEncoding.EncodeToString(b.key)+`</spk><spks>`+base64.StdEncoding.EncodeToString(b.signature)+`</spks><ik>`+base64.StdEncoding.EncodeToString(b.edwards)+`</ik><prekeys><pk id="9">`+base64.StdEncoding.EncodeToString(b.once)+`</pk></prekeys></bundle>`, map[string]string{"pubsub#access_model": "open", "pubsub#max_items": "max"})
+	if sealed, err := bob.seal(context.Background(), []jid.JID{person}, "", omemo_outgoing{body: "Hello"}); err == nil {
+		t.Errorf("THE POINT: a message encrypted to a bundle of another identity: %s", sealed)
+	}
+	if bob.session(omemo_current, person, 4242) != nil {
+		t.Error("THE POINT: a session begun from it")
+	}
+	if trust := bob.trusted(person, 4242, other.identity.Public); trust != "" || bob.trusted(person, 4242, verified.Public) != "verified" {
+		t.Errorf("THE POINT: the bundle's identity kept undecided beside the verified one: %q", trust)
+	}
+}
+
+// TestOmemoReplay: a message read before is given again from what was read
+// only for the message it came as; the same keys under another id, as a
+// server on the way could send them, are refused by the session, and a file
+// they share binds no key to the new id.
+func TestOmemoReplay(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := omemo_test_reader(t, env.bob)
+	dave := &omemo_test_sender{identity: omemo_generate(), id: 5151}
+	element := dave.write(t, bob, `<body xmlns="jabber:client">Yes, go ahead</body>`, "dave@remote.test", "bob@example.com")
+	if m := read("q1", element); m.opened == nil || *m.opened != "Yes, go ahead" {
+		t.Fatalf("CONTROL: the message read: %+v", m)
+	}
+	if m := read("q1", element); m.opened == nil || *m.opened != "Yes, go ahead" {
+		t.Errorf("THE POINT: the message given again as the archive gives it back: %+v", m)
+	}
+	if m := read("q2", element); m.opened != nil {
+		t.Errorf("THE POINT: the message's keys sent again under another id read as a new message: %q", *m.opened)
+	}
+	_, key := omemo_file_seal([]byte("picture"))
+	shared := dave.write(t, bob, `<body xmlns="jabber:client">aesgcm://files.example.com/p.jpg#`+key+`</body>`, "dave@remote.test", "bob@example.com")
+	read("f1", shared)
+	read("f2", shared)
+	if found := encryption_shared(env.bob, "x2", "https://files.example.com/p.jpg", "f1"); found != key {
+		t.Errorf("CONTROL: the file's key kept for its message: %q", found)
+	}
+	if found := encryption_shared(env.bob, "x2", "https://files.example.com/p.jpg", "f2"); found != "" {
+		t.Errorf("THE POINT: a file's keys sent again bound to another id: %q", found)
+	}
+}
+
+// TestOmemoAddressed: OMEMO 2's envelope must name whom it was for: the
+// account for a message between two people, the room for a room's message,
+// and for a copy of what the account's other device sent, the person it went
+// to. One for a room given as a private message, or for another person, is
+// refused.
+func TestOmemoAddressed(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := omemo_test_reader(t, env.bob)
+	body := `<body xmlns="jabber:client">Hello</body>`
+	for _, c := range []struct {
+		to     string
+		opened bool
+	}{{"bob@example.com", true}, {"club@rooms.example.com", false}, {"carol@example.com", false}} {
+		dave := &omemo_test_sender{identity: omemo_generate(), id: 6000 + uint32(len(c.to))}
+		if m := read("a-"+c.to, dave.write(t, bob, body, "dave@remote.test", c.to)); (m.opened != nil) != c.opened {
+			t.Errorf("THE POINT: dave's private message for %s read %v, want %v", c.to, m.opened != nil, c.opened)
+		}
+	}
+	// The room's message, as from the person the room shows its sender to
+	// be.
+	dave := &omemo_test_sender{identity: omemo_generate(), id: 6100}
+	m := omemo_test_message(t, `<message from="club@rooms.example.com/dave" to="bob@example.com" type="groupchat" id="g1"><body>fallback</body>`+dave.write(t, bob, body, "dave@remote.test", "club@rooms.example.com")+`</message>`)
+	if omemo_read(env.bob, "x2", m, jid.MustParse("dave@remote.test"), "club@rooms.example.com", ""); m.opened == nil {
+		t.Error("THE POINT: the room's message for the room read")
+	}
+	// What bob's other device sent dave, copied here.
+	for _, c := range []struct {
+		to     string
+		opened bool
+	}{{"dave@remote.test", true}, {"carol@example.com", false}} {
+		own := &omemo_test_sender{identity: omemo_generate(), id: 6200 + uint32(len(c.to))}
+		m := omemo_test_message(t, `<message from="bob@example.com/phone" to="dave@remote.test" type="chat" id="o-`+c.to+`"><body>fallback</body>`+own.write(t, bob, body, "bob@example.com", c.to)+`</message>`)
+		if omemo_read(env.bob, "x2", m, jid.MustParse("bob@example.com"), "", ""); (m.opened != nil) != c.opened {
+			t.Errorf("THE POINT: the account's own copy to dave of an envelope for %s read %v, want %v", c.to, m.opened != nil, c.opened)
+		}
+	}
+}
+
+// TestOmemoEnvelopeWins: Mochi's own OMEMO 2 envelope carries what a message
+// corrects and replies to, and what an envelope carries is the message's:
+// the copies outside the encryption, which any server on the way can add,
+// are not taken. The original version, which protects the body alone, keeps
+// them.
+func TestOmemoEnvelopeWins(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	alice := omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	sealed, err := alice.seal(context.Background(), []jid.JID{jid.MustParse("bob@example.com")}, "", omemo_outgoing{body: "Fixed", correct: "c1", reply: "r1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := `<replace xmlns="urn:xmpp:message-correct:0" id="X"/><reply xmlns="urn:xmpp:reply:0" id="X"/><reactions xmlns="urn:xmpp:reactions:0" id="X"><reaction>+</reaction></reactions><x xmlns="jabber:x:oob"><url>https://files.example.com/x</url></x>`
+	m := omemo_test_message(t, `<message from="alice@example.com/phone" to="bob@example.com" type="chat" id="e1"><body>fallback</body>`+sealed+added+`</message>`)
+	omemo_read(env.bob, "x2", m, jid.MustParse("alice@example.com"), "", "")
+	if m.opened == nil || *m.opened != "Fixed" || m.Replace == nil || m.Replace.ID != "c1" || m.Reply == nil || m.Reply.ID != "r1" {
+		t.Fatalf("THE POINT: the correction and reply as the envelope carries them: %+v", m)
+	}
+	if m.Reactions != nil || len(m.Links) != 0 {
+		t.Errorf("THE POINT: what the stanza adds outside the envelope not taken: %+v %+v", m.Reactions, m.Links)
+	}
+	events := xmpp_events(m, nil, jid.MustParse("alice@example.com/phone"), "xmpp:alice@example.com", "xmpp:alice@example.com", "", "", false)
+	if len(events) != 1 || events[0]["kind"] != "edit" || events[0]["id"] != "c1" || events[0]["encrypted"] != true {
+		t.Errorf("THE POINT: the correction of the message the envelope names: %v", events)
+	}
+	var legacy xmpp_message
+	xml.Unmarshal([]byte(`<message><replace xmlns="urn:xmpp:message-correct:0" id="Y"/></message>`), &legacy)
+	omemo_apply(&legacy, omemo_legacy, "Fixed")
+	if legacy.Replace == nil || legacy.Replace.ID != "Y" {
+		t.Errorf("the original version keeps what the stanza carries: %+v", legacy.Replace)
+	}
+}
+
+// TestOmemoOpenedPruned: what the device read goes once older than kept, as
+// the device reads again, and a message's as it is withdrawn.
+func TestOmemoOpenedPruned(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := omemo_database(env.bob)
+	db.exec("insert into opened (account, digest, message, body, created) values ('x2', 'old', 'm0', 'Old', ?)", now()-omemo_kept-60)
+	read := omemo_test_reader(t, env.bob)
+	dave := &omemo_test_sender{identity: omemo_generate(), id: 7171}
+	read("p1", dave.write(t, bob, `<body xmlns="jabber:client">New</body>`, "dave@remote.test", "bob@example.com"))
+	if found, _ := db.exists("select 1 from opened where digest='old'"); found {
+		t.Error("THE POINT: a message read longer ago than kept still kept")
+	}
+	if found, _ := db.exists("select 1 from opened where account='x2' and message='p1'"); !found {
+		t.Fatal("CONTROL: the message read kept, bound to its id")
+	}
+	xmpp_tell(&xmpp_account{user: env.bob, id: "x2", address: jid.MustParse("bob@example.com")}, []map[string]any{{"kind": "delete", "conversation": "xmpp:dave@remote.test", "from": "xmpp:dave@remote.test", "id": "p1"}})
+	env.log.find(t, "delete", nil)
+	if found, _ := db.exists("select 1 from opened where account='x2' and message='p1'"); found {
+		t.Error("THE POINT: a withdrawn message's text still kept")
+	}
+}
+
+// TestOmemoSticky: once the account had a session with a person's device, a
+// list of theirs that names none refuses the next message, which goes in the
+// clear only where the user chooses so; someone never seen with a device
+// takes it in the clear.
+func TestOmemoSticky(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "Secret", "chat|s1"); sent["encrypted"] != true {
+		t.Fatalf("CONTROL: the first message encrypted: %v", sent)
+	}
+	// Bob's server now lists no devices of his, as alice's device last read
+	// them. (Bob's own device would publish itself again were his list
+	// changed on his server.) Alice is in Mochi, so the list she keeps stands
+	// while fresh.
+	omemo_present(t, env.alice)
+	omemo_database(env.alice).exec("update lists set devices='[]', fetched=? where account='x1' and person='bob@example.com'", now())
+	if value, _ := sl_decode(xmpp_call(t, env.alice, api_account_object_create, sl.Tuple{sl.String("x1"), xmpp_object("conversation", "xmpp:bob@example.com", "content", "In the clear?")})).(map[string]any); value["refused"] != "unencrypted" {
+		t.Errorf("THE POINT: a message to a person whose devices went refused, not sent in the clear: %v", value)
+	}
+	person := jid.MustParse("bob@example.com")
+	if _, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", person, false, omemo_outgoing{body: "In the clear?"}); !errors.Is(err, omemo_downgrade) {
+		t.Errorf("THE POINT: the refusal says why: %v", err)
+	}
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", person, false, omemo_outgoing{body: "In the clear", clear: true}); sealed != "" || err != nil {
+		t.Errorf("THE POINT: the user's choice of the clear sends it so: %q %v", sealed, err)
+	}
+	if !omemo_encrypted(context.Background(), env.alice, "x1", person, false) {
+		t.Error("THE POINT: a file for him goes encrypted, since his message will not go in the clear unasked")
+	}
+	// Carol was never seen with a device.
+	if sealed, err := omemo_seal_outgoing(context.Background(), env.alice, "x1", jid.MustParse("carol@example.com"), false, omemo_outgoing{body: "Hello"}); sealed != "" || err != nil {
+		t.Errorf("THE POINT: someone never seen with a device takes it in the clear: %q %v", sealed, err)
+	}
+}
+
+// TestOmemoRefusedListKept: a person's server refusing their device list
+// takes away no devices once listed: the last list naming any stands.
+func TestOmemoRefusedListKept(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		if !strings.HasPrefix(text, "<iq") {
+			return nil
+		}
+		id := xml_attribute(text, "id")
+		if strings.Contains(text, `to="dave@example.org"`) {
+			return []string{`<iq xmlns="jabber:client" type="error" id="` + id + `"><error type="auth"><forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>`}
+		}
+		return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	d, err := omemo_device_of(alice, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	omemo_database(alice).exec("insert or replace into lists (account, person, version, devices, fetched) values (?, 'dave@example.org', ?, '[5]', 1)", id, omemo_current)
+	if listed, err := d.listed(context.Background(), jid.MustParse("dave@example.org"), omemo_current, true); err != nil || len(listed) != 1 || listed[0] != 5 {
+		t.Errorf("THE POINT: the list last read stands through a refusal: %v %v", listed, err)
+	}
+	if listed, err := d.listed(context.Background(), jid.MustParse("erin@example.org"), omemo_current, true); err != nil || len(listed) != 0 {
+		t.Errorf("a refusal for someone never listed lists nothing: %v %v", listed, err)
+	}
+}
+
+// TestOmemoListsOrdered: reads of someone's device list asked together go to
+// their server once; a read that a newer list overtook keeps nothing, and a
+// read asked after the newer list asks anew; an event without its list has
+// the list read again; one with no sender is of the account's own lists; and
+// a device taken out of the account's lists as it goes is not put back by the
+// change its server tells of.
+func TestOmemoListsOrdered(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret")
+	var gate atomic.Pointer[chan struct{}]
+	hold := func() chan struct{} {
+		c := make(chan struct{})
+		gate.Store(&c)
+		return c
+	}
+	free := func(c chan struct{}) {
+		gate.Store(nil)
+		close(c)
+	}
+	var listing atomic.Value
+	listing.Store("77")
+	fake.answer = func(text string) []string {
+		if !strings.HasPrefix(text, "<iq") {
+			return nil
+		}
+		id := xml_attribute(text, "id")
+		if strings.Contains(text, `to="bob@example.org"`) && strings.Contains(text, "<items ") && strings.Contains(text, `node="urn:xmpp:omemo:2:devices"`) {
+			// The answer is the list as it stands when asked, sent once the
+			// gate opens.
+			answer := []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:omemo:2:devices"><item id="current"><devices xmlns="urn:xmpp:omemo:2"><device id="` + listing.Load().(string) + `"/></devices></item></items></pubsub></iq>`}
+			if g := gate.Load(); g != nil {
+				<-*g
+			}
+			return answer
+		}
+		return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	d, err := omemo_device_of(alice, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "the device published", func() bool { return d.published.Load() })
+	encryption_running.Wait()
+	bob := jid.MustParse("bob@example.org")
+	asked := func() int {
+		return len(fake.heard("<items ", `to="bob@example.org"`, `node="urn:xmpp:omemo:2:devices"`))
+	}
+	type result struct {
+		devices []uint32
+		err     error
+	}
+	read := func(into chan result) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		devices, err := d.listed(ctx, bob, omemo_current, true)
+		into <- result{devices, err}
+	}
+
+	// Five reads asked while one is under way.
+	c := hold()
+	results := make(chan result, 5)
+	for range 5 {
+		go read(results)
+	}
+	wait(t, "bob's list asked for", func() bool { return asked() == 1 })
+	time.Sleep(200 * time.Millisecond)
+	free(c)
+	for range 5 {
+		if r := <-results; r.err != nil || len(r.devices) != 1 || r.devices[0] != 77 {
+			t.Errorf("CONTROL: bob's device read: %v %v", r.devices, r.err)
+		}
+	}
+	if n := asked(); n != 1 {
+		t.Errorf("THE POINT: reads asked together went to bob's server %d times, want once", n)
+	}
+
+	// A read under way when bob's server tells of his list changing.
+	c = hold()
+	first := make(chan result, 1)
+	go read(first)
+	wait(t, "bob's list asked for again", func() bool { return asked() == 2 })
+	listing.Store("5")
+	d.heard(context.Background(), bob, omemo_current_list, `<devices xmlns="urn:xmpp:omemo:2"><device id="5"/></devices>`)
+	second := make(chan result, 1)
+	go read(second)
+	time.Sleep(200 * time.Millisecond)
+	free(c)
+	if r := <-first; r.err != nil || len(r.devices) != 1 || r.devices[0] != 5 {
+		t.Errorf("THE POINT: a read the told change overtook answers the newer list: %v %v", r.devices, r.err)
+	}
+	if r := <-second; r.err != nil || len(r.devices) != 1 || r.devices[0] != 5 {
+		t.Errorf("CONTROL: the read asked after the change: %v %v", r.devices, r.err)
+	}
+	if n := asked(); n != 3 {
+		t.Errorf("THE POINT: a read asked after the change asks anew: bob's server asked %d times, want 3", n)
+	}
+	if kept := d.list_kept(bob, omemo_current); len(kept) != 1 || kept[0] != 5 {
+		t.Errorf("THE POINT: the list kept is the newer one: %v", kept)
+	}
+
+	// An event that does not carry the list.
+	listing.Store("9")
+	d.heard(context.Background(), bob, omemo_current_list, "")
+	wait(t, "THE POINT: bob's list read again on an event without it", func() bool {
+		kept := d.list_kept(bob, omemo_current)
+		return len(kept) == 1 && kept[0] == 9
+	})
+
+	// An event with no sender is of the account's own list, which lacks this
+	// device and is published again with it.
+	own := strconv.FormatUint(uint64(d.id), 10)
+	d.heard(context.Background(), jid.JID{}, omemo_current_list, `<devices xmlns="urn:xmpp:omemo:2"><device id="88"/></devices>`)
+	encryption_running.Wait()
+	if published := fake.heard("<publish ", `node="urn:xmpp:omemo:2:devices"`, `id="88"`, `id="`+own+`"`); len(published) != 1 {
+		t.Errorf("THE POINT: the account's own list published again with this device: %d", len(published))
+	}
+	if stray := omemo_database(alice).integer("select count(*) from lists where account=? and person=''", id); stray != 0 {
+		t.Errorf("THE POINT: no list kept for nobody: %d", stray)
+	}
+
+	// Once the device has taken itself out as the account goes, a change
+	// told of does not put it back.
+	omemo_withdraw(context.Background(), alice, id)
+	d.heard(context.Background(), jid.JID{}, omemo_current_list, `<devices xmlns="urn:xmpp:omemo:2"><device id="99"/></devices>`)
+	encryption_running.Wait()
+	if published := fake.heard("<publish ", `node="urn:xmpp:omemo:2:devices"`, `id="99"`); len(published) != 0 {
+		t.Errorf("THE POINT: a withdrawn device not published again: %v", published)
+	}
+}
+
+// TestOmemoListUnpublished: a device whose list its account's server refuses
+// is not taken as published, so it is published again when next it is
+// wanted.
+func TestOmemoListUnpublished(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		if !strings.HasPrefix(text, "<iq") {
+			return nil
+		}
+		id := xml_attribute(text, "id")
+		if strings.Contains(text, "<publish ") && (strings.Contains(text, `node="urn:xmpp:omemo:2:devices"`) || strings.Contains(text, `node="eu.siacs.conversations.axolotl.devicelist"`)) {
+			return []string{`<iq xmlns="jabber:client" type="error" id="` + id + `"><error type="cancel"><not-allowed xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>`}
+		}
+		return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	d, err := omemo_device_of(alice, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "the list publication refused", func() bool {
+		return len(fake.heard("<publish ", `node="eu.siacs.conversations.axolotl.devicelist"`)) > 0
+	})
+	encryption_running.Wait()
+	if d.published.Load() {
+		t.Error("THE POINT: a device whose list was refused is not taken as published")
+	}
+	if err := d.announce(context.Background(), false); err == nil {
+		t.Error("THE POINT: the refused list publication reported")
+	}
+}
+
+// TestOmemoListsStale: a message whose kept lists, fresh enough to be used as
+// they are, name only a device the person no longer has reads the lists
+// again, and goes encrypted to the device they list now.
+func TestOmemoListsStale(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "First", "chat|l1"); sent["encrypted"] != true {
+		t.Fatalf("CONTROL: the first message encrypted: %v", sent)
+	}
+	encryption_running.Wait()
+	omemo_database(env.alice).exec("update lists set devices='[999]', fetched=? where account='x1' and person='bob@example.com'", now()-100)
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "Second", "chat|l2"); sent["encrypted"] != true {
+		t.Errorf("THE POINT: the message goes encrypted to the device bob lists now: %v", sent)
+	}
+	if got := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["id"] == "chat|l2" }); got["body"] != "Second" {
+		t.Errorf("THE POINT: bob's device reads it: %v", got)
+	}
+}
+
+// TestOmemoListsUnheard: a hosted account whose user is not in Mochi sends no
+// presence, so it is told of no change to the lists it keeps: a kept list,
+// though fresh, is read again before a message is sealed. Once the user is in
+// Mochi the kept list stands.
+func TestOmemoListsUnheard(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "First", "chat|u1"); sent["encrypted"] != true {
+		t.Fatalf("CONTROL: the first message encrypted: %v", sent)
+	}
+	encryption_running.Wait()
+	kept := func() {
+		omemo_database(env.alice).exec("update lists set devices='[]', fetched=? where account='x1' and person='bob@example.com'", now())
+	}
+	kept()
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "Second", "chat|u2"); sent["encrypted"] != true {
+		t.Errorf("THE POINT: alice's kept lists, which she is told of no change to, read again before the message: %v", sent)
+	}
+	if got := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["id"] == "chat|u2" }); got["body"] != "Second" {
+		t.Errorf("THE POINT: bob's device reads it: %v", got)
+	}
+	encryption_running.Wait()
+	omemo_present(t, env.alice)
+	account := &xmpp_account{user: env.alice, id: "x1", address: jid.MustParse("alice@example.com")}
+	xmpp_hosted_share(account, false)
+	kept()
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "Hidden", "chat|u3"); sent["encrypted"] != true {
+		t.Errorf("THE POINT: in Mochi but hiding the account, alice's kept lists read again: %v", sent)
+	}
+	encryption_running.Wait()
+	xmpp_hosted_share(account, true)
+	kept()
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "Shown", "chat|u4"); sent["refused"] != "unencrypted" {
+		t.Errorf("CONTROL: with alice in Mochi and shown, the fresh list stands: %v", sent)
+	}
+}
+
+// TestOmemoStickyChosen: a hosted account's correction goes in OMEMO 2's
+// envelope, which the other side's device takes it from; a message to a
+// conversation that can no longer be encrypted tells the app why it was
+// refused, and the user's choice of the clear sends it so.
+func TestOmemoStickyChosen(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	if sent := omemo_send(t, env.alice, "x1", "bob@example.com", "Secret", "chat|c1"); sent["encrypted"] != true {
+		t.Fatalf("CONTROL: the first message encrypted: %v", sent)
+	}
+	env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["id"] == "chat|c1" })
+	xmpp_call(t, env.alice, api_account_object_update, sl.Tuple{sl.String("x1"), sl.String("chat|c1"), xmpp_object("conversation", "xmpp:bob@example.com", "content", "Fixed")})
+	edit := env.log.find(t, "edit", func(e map[string]any) bool { return e["account"] == "x2" })
+	if edit["id"] != "chat|c1" || edit["body"] != "Fixed" || edit["encrypted"] != true {
+		t.Errorf("THE POINT: the correction read from the envelope: %v", edit)
+	}
+
+	// Alice is in Mochi, so the lists she keeps of bob stand while fresh.
+	omemo_present(t, env.alice)
+	omemo_database(env.alice).exec("update lists set devices='[]', fetched=? where account='x1' and person='bob@example.com'", now())
+	refused, _ := sl_decode(xmpp_call(t, env.alice, api_account_object_create, sl.Tuple{sl.String("x1"), xmpp_object("conversation", "xmpp:bob@example.com", "content", "In the clear?")}, sl.Tuple{sl.String("key"), sl.String("chat|c2")})).(map[string]any)
+	if refused["refused"] != "unencrypted" {
+		t.Errorf("THE POINT: the app told why the message was refused: %v", refused)
+	}
+	chosen := sl_encode(map[string]any{"conversation": "xmpp:bob@example.com", "content": "In the clear", "unencrypted": true})
+	sent, _ := sl_decode(xmpp_call(t, env.alice, api_account_object_create, sl.Tuple{sl.String("x1"), chosen}, sl.Tuple{sl.String("key"), sl.String("chat|c3")})).(map[string]any)
+	if sent["id"] != "chat|c3" || sent["encrypted"] == true {
+		t.Errorf("THE POINT: the user's choice of the clear sends it so: %v", sent)
+	}
+	got := env.log.find(t, "message", func(e map[string]any) bool { return e["account"] == "x2" && e["id"] == "chat|c3" })
+	if got["body"] != "In the clear" || got["encrypted"] != false {
+		t.Errorf("THE POINT: it went in the clear: %v", got)
+	}
 }

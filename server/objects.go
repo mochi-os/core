@@ -266,7 +266,7 @@ func object_stored_addressing(row map[string]any) (to []string, cc []string) {
 	return stored.To, stored.Cc
 }
 
-// mochi.account.object.create(account, object, key="", sourced=False) -> dict: Publish an object as an account and return {id, url, data}: its id on the network, its page where the network has one, and the object as published. As a hosted fediverse account, the object is an ActivityStreams object the app has already put in the network's form (its type, HTML content, attachments, tags); core gives it its id under the account, attributedTo and published, and sends Create to everyone it addresses, which is the public and the account's followers unless the object says otherwise. As a hosted Bluesky account, the object is a record, with $type naming its collection (a post when absent); core writes it to the account's repository and commits, at once or, for a sourced post (sourced=True), when the relay's budget allows, and data says whether the commit went out. As a linked account, the object is in the network's own form - a Mastodon status, a Bluesky record, a Lemmy post or comment; as a linked XMPP or Matrix account or a hosted Matrix account, a message: its conversation, its content, and the message it replies to or the thread it is in. key makes the post once however often it is asked while it lasts: once it is deleted, asking again makes it anew
+// mochi.account.object.create(account, object, key="", sourced=False) -> dict: Publish an object as an account and return {id, url, data}: its id on the network, its page where the network has one, and the object as published. As a hosted fediverse account, the object is an ActivityStreams object the app has already put in the network's form (its type, HTML content, attachments, tags); core gives it its id under the account, attributedTo and published, and sends Create to everyone it addresses, which is the public and the account's followers unless the object says otherwise. As a hosted Bluesky account, the object is a record, with $type naming its collection (a post when absent); core writes it to the account's repository and commits, at once or, for a sourced post (sourced=True), when the relay's budget allows, and data says whether the commit went out. As a linked account, the object is in the network's own form - a Mastodon status, a Bluesky record, a Lemmy post or comment; as a linked XMPP or Matrix account or a hosted Matrix account, a message: its conversation, its content, and the message it replies to or the thread it is in. An XMPP message whose conversation was encrypted and can no longer be encrypted to everyone in it is not sent and answers {refused: "unencrypted"}; unencrypted=True in the object is the user's choice to send it in the clear then. key makes the post once however often it is asked while it lasts: once it is deleted, asking again makes it anew
 func api_account_object_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account, key string
 	var value sl.Value
@@ -279,8 +279,15 @@ func api_account_object_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		return sl_error(fn, "%v", err)
 	}
 	object := sl_decode_map(value)
+	// An XMPP message refused because its conversation was encrypted and
+	// can no longer be encrypted to everyone in it says so, for the app to
+	// offer sending it unencrypted, which unencrypted in the object chooses.
+	refused := sl_encode(map[string]any{"refused": "unencrypted"})
 	if x := xmpp_hosted_of(user, row); x != nil {
 		result, err := xmpp_object_create(x, object, key)
+		if errors.Is(err, omemo_downgrade) {
+			return refused, nil
+		}
 		if err != nil {
 			return xmpp_failed(x, fn, err)
 		}
@@ -288,6 +295,9 @@ func api_account_object_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	}
 	if l := linked_from(user, row); l != nil {
 		result, err := linked_create(thread_context(t), l, object, key)
+		if errors.Is(err, omemo_downgrade) {
+			return refused, nil
+		}
 		if err != nil {
 			return linked_failed(l, fn, err)
 		}
@@ -362,7 +372,7 @@ func api_account_object_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		if text == "" {
 			return xmpp_failed(x, fn, fmt.Errorf("a correction needs the new text"))
 		}
-		if _, _, err := xmpp_hosted_send(x, conversation, uid(), text, "", "", remote); err != nil {
+		if _, _, err := xmpp_hosted_send(x, conversation, uid(), omemo_outgoing{body: text, correct: remote}); err != nil {
 			return xmpp_failed(x, fn, err)
 		}
 		return sl_encode(map[string]any{"id": remote, "url": "", "data": map[string]any{}}), nil

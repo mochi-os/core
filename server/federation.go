@@ -145,11 +145,48 @@ func federation_local(name spec.ServerName) bool {
 	return found
 }
 
+// federation_sending reports whether this server sends as a server name: one
+// of its Matrix domains, or one that was, whose key it still has, with events
+// queued from it while it was. What a domain queued goes out however long the
+// other server takes, signed as the domain and with its keys answered for -
+// the leaves of a deleted user's stand-ins, the domain's last, among them -
+// until it is sent or given up on (federation_worker).
+func federation_sending(name spec.ServerName) bool {
+	if federation_local(name) {
+		return true
+	}
+	domain := strings.ToLower(string(name))
+	if domain == "" {
+		return false
+	}
+	db := networks_database()
+	if kept, _ := db.exists("select 1 from keys where name=?", "matrix "+domain); !kept {
+		return false
+	}
+	queued, _ := db.exists("select 1 from outbox where origin=? limit 1", domain)
+	return queued
+}
+
+// federation_senders are the domains this server still sends as that are no
+// longer among its Matrix domains (federation_sending).
+func federation_senders() []spec.ServerName {
+	rows, _ := networks_database().rows("select distinct origin from outbox where origin!=''")
+	var out []spec.ServerName
+	for _, row := range rows {
+		domain := spec.ServerName(strings.ToLower(row_string(row, "origin")))
+		if !federation_local(domain) && federation_sending(domain) {
+			out = append(out, domain)
+		}
+	}
+	return out
+}
+
 // federation_identity_of is a Matrix domain's identity, its key made on first
-// use; nil for a domain that is not one.
+// use, or the identity of a domain this server still sends as; nil for any
+// other.
 func federation_identity_of(name spec.ServerName) *federation_identity {
 	domain := spec.ServerName(strings.ToLower(string(name)))
-	if !federation_local(domain) {
+	if !federation_sending(domain) {
 		return nil
 	}
 	federation_identities_lock.Lock()
@@ -196,11 +233,12 @@ func federation_domains() []spec.ServerName {
 	return out
 }
 
-// federation_signing lists every Matrix domain's identity, for the client to
-// sign with whichever a request comes from.
+// federation_signing lists every Matrix domain's identity, and those of the
+// domains it still sends as, for the client to sign with whichever a request
+// comes from.
 func federation_signing() []*fclient.SigningIdentity {
 	var out []*fclient.SigningIdentity
-	for _, domain := range federation_domains() {
+	for _, domain := range append(federation_domains(), federation_senders()...) {
 		if id := federation_identity_of(domain); id != nil {
 			out = append(out, &fclient.SigningIdentity{ServerName: id.domain, KeyID: id.key, PrivateKey: id.private})
 		}
@@ -809,9 +847,12 @@ func federation_route(c *gin.Context) bool {
 	path := c.Request.URL.Path
 	method := c.Request.Method
 	domain := federation_domain(c)
+	// A domain this server still sends as is found, and asked of the events
+	// it is sent, as before: the server sent to checks them by its keys and
+	// may ask for those they follow.
 	switch {
 	case path == "/.well-known/matrix/server":
-		if !federation_local(domain) {
+		if !federation_sending(domain) {
 			return false
 		}
 		c.JSON(http.StatusOK, map[string]any{"m.server": string(domain) + ":443"})
@@ -837,7 +878,7 @@ func federation_route(c *gin.Context) bool {
 		c.JSON(http.StatusOK, map[string]any{"server": map[string]any{"name": "Mochi", "version": build_version}})
 		return true
 	case strings.HasPrefix(path, "/_matrix/federation/"):
-		if !federation_local(domain) {
+		if !federation_sending(domain) {
 			federation_error(c, http.StatusNotFound, "M_NOT_FOUND", "no Matrix server here")
 			return true
 		}
@@ -1167,8 +1208,10 @@ func federation_worker(destination string, wake chan struct{}) {
 			continue
 		}
 		origin := row_string(first, "origin")
-		// A row this server cannot sign for would hold up the rest.
-		if !federation_local(spec.ServerName(origin)) {
+		// A row this server cannot sign for would hold up the rest. One
+		// queued from a domain it no longer speaks for still goes, signed as
+		// the domain was (federation_sending).
+		if !federation_sending(spec.ServerName(origin)) {
 			db.exec("delete from outbox where destination=? and origin=?", destination, origin)
 			continue
 		}

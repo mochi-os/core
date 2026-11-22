@@ -135,8 +135,15 @@ var xmpp_dropped = errors.New("the connection closed without the stream")
 
 // xmpp_websocket_serve takes a WebSocket a client opens for the xmpp
 // subprotocol, from any origin: its sign-in is the stream's, never the
-// browser's cookies.
+// browser's cookies. One from an address with as many streams not yet signed
+// in as it may have is refused.
 func xmpp_websocket_serve(c *gin.Context) {
+	admission := xmpp_admit(c.ClientIP())
+	if admission == nil {
+		c.AbortWithStatus(http.StatusTooManyRequests)
+		return
+	}
+	defer admission.release()
 	conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{Subprotocols: []string{"xmpp"}, InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -148,7 +155,7 @@ func xmpp_websocket_serve(c *gin.Context) {
 	conn.SetReadLimit(xmpp_stanza_client)
 	w := &xmpp_websocket{conn: conn, ctx: c.Request.Context()}
 	w.until = time.Now().Add(xmpp_negotiate_timeout)
-	xmpp_client_negotiate(w, c.ClientIP(), true, nil)
+	xmpp_client_negotiate(w, c.ClientIP(), true, nil, admission)
 	conn.Close(websocket.StatusNormalClosure, "")
 }
 
@@ -281,14 +288,15 @@ type xmpp_bosh_item struct {
 var xmpp_bosh_inactive = errors.New("no request came for the session's inactivity")
 
 // An xmpp_bosh is a BOSH session and the stream it carries: what the
-// requests brought, waiting to be read; what waits to be sent; the request
-// held for it; and the answers to the latest requests, for a client that asks
-// again.
+// requests brought, waiting to be read; what waits to be sent, and its size;
+// the request held for it; and the answers to the latest requests, for a
+// client that asks again.
 type xmpp_bosh struct {
 	sid       string
 	lock      sync.Mutex
 	inbound   chan xmpp_bosh_item
 	outbound  []string
+	size      int
 	changed   chan struct{}
 	held      chan struct{}
 	rid       int64
@@ -318,16 +326,21 @@ type xmpp_bosh_body struct {
 	end     bool
 }
 
-// xmpp_bosh_read reads a request's body.
+// xmpp_bosh_read reads a request's body, each element it carries checked and
+// written out again as a stream's are (xmpp_element), in the namespaces the
+// body declares. Where an element is refused, the body's attributes are
+// answered with the error, so its session can be ended.
 func xmpp_bosh_read(text string) (*xmpp_bosh_body, error) {
 	d := xml.NewDecoder(strings.NewReader(text))
 	d.Strict = true
 	b := &xmpp_bosh_body{attrs: map[string]string{}}
-	depth := 0
+	var body xml.Name
+	var scope map[string]string
+	opened, closed := false, false
 	for {
-		t, err := d.Token()
+		t, err := d.RawToken()
 		if err == io.EOF {
-			if depth != 0 || len(b.attrs) == 0 && !b.end {
+			if !opened || !closed {
 				return nil, fmt.Errorf("not a body")
 			}
 			return b, nil
@@ -337,49 +350,53 @@ func xmpp_bosh_read(text string) (*xmpp_bosh_body, error) {
 		}
 		switch t := t.(type) {
 		case xml.StartElement:
-			if depth == 0 {
-				if t.Name.Space != xmpp_ns_bosh || t.Name.Local != "body" {
+			if closed {
+				return nil, fmt.Errorf("not a body")
+			}
+			if !opened {
+				if scope, err = xmpp_declare(nil, t.Attr); err != nil {
+					return nil, err
+				}
+				if space, err := xmpp_resolve(scope, t.Name, true); err != nil || space != xmpp_ns_bosh || t.Name.Local != "body" {
 					return nil, fmt.Errorf("not a body")
 				}
-				for _, a := range t.Attr {
-					switch {
-					case a.Name.Space == "":
+				attrs, err := xmpp_attributes(scope, t.Attr)
+				if err != nil {
+					return nil, err
+				}
+				for _, a := range attrs {
+					switch a.Name.Space {
+					case "":
 						b.attrs[a.Name.Local] = a.Value
-					case a.Name.Space == xmpp_ns_xbosh:
+					case xmpp_ns_xbosh:
 						b.attrs["xmpp:"+a.Name.Local] = a.Value
-					case a.Name.Space == xmpp_ns_xml:
+					case xmpp_ns_xml:
 						b.attrs["xml:"+a.Name.Local] = a.Value
 					}
 				}
 				b.restart = b.attrs["xmpp:restart"] == "true"
 				b.end = b.attrs["type"] == "terminate"
-				depth++
+				body, opened = t.Name, true
 				continue
 			}
-			var body struct {
-				Inner []byte `xml:",innerxml"`
+			s, err := xmpp_element(d, t, scope, 2*xmpp_stanza_client)
+			if err != nil {
+				return b, err
 			}
-			if err := d.DecodeElement(&body, &t); err != nil {
-				return nil, err
-			}
-			s := &xmpp_stanza{space: t.Name.Space, name: t.Name.Local, inner: string(body.Inner)}
 			// An element the body's own namespace qualifies is in the
 			// stream's.
 			if s.space == xmpp_ns_bosh || s.space == "" {
 				s.space = xmpp_ns_client
 			}
-			for _, a := range t.Attr {
-				if a.Name.Space == "" && a.Name.Local == "xmlns" {
-					continue
-				}
-				s.attrs = append(s.attrs, a)
-			}
 			b.stanzas = append(b.stanzas, s)
 		case xml.EndElement:
-			depth--
+			if !opened || closed || t.Name != body {
+				return nil, fmt.Errorf("not a body")
+			}
+			closed = true
 		case xml.CharData:
 		default:
-			return nil, fmt.Errorf("restricted XML in a body")
+			return b, &xmpp_violation{condition: "restricted-xml"}
 		}
 	}
 }
@@ -422,6 +439,18 @@ func xmpp_bosh_serve(c *gin.Context) {
 	}
 	b, err := xmpp_bosh_read(string(data))
 	if err != nil {
+		// A session's stream is ended with the error what it carried calls
+		// for.
+		if condition := xmpp_condition_of(err); condition != "" && b != nil && b.attrs["sid"] != "" {
+			xmpp_bosh_sessions_lock.Lock()
+			session := xmpp_bosh_sessions[b.attrs["sid"]]
+			xmpp_bosh_sessions_lock.Unlock()
+			if session != nil {
+				session.finish("remote-stream-error", io.EOF)
+				xmpp_bosh_answer(c, `<body xmlns="`+xmpp_ns_bosh+`" xmlns:stream="`+xmpp_ns_stream+`" type="terminate" condition="remote-stream-error"><stream:error><`+condition+` xmlns="`+xmpp_ns_streams+`"/></stream:error></body>`)
+				return
+			}
+		}
 		xmpp_bosh_answer(c, xmpp_bosh_ended("bad-request"))
 		return
 	}
@@ -446,11 +475,18 @@ func xmpp_bosh_serve(c *gin.Context) {
 }
 
 // xmpp_bosh_start makes a session for a stream to a domain of this server's,
-// its stream negotiated as any client's.
+// its stream negotiated as any client's. One from an address with as many
+// streams not yet signed in as it may have is refused.
 func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 	to := strings.ToLower(b.attrs["to"])
 	if !xmpp_local(to) || xmpp_room_base(to) != "" {
 		xmpp_bosh_answer(c, xmpp_bosh_ended("host-unknown"))
+		return
+	}
+	ip := c.ClientIP()
+	admission := xmpp_admit(ip)
+	if admission == nil {
+		xmpp_bosh_answer(c, xmpp_bosh_ended("policy-violation"))
 		return
 	}
 	wait := xmpp_bosh_wait
@@ -472,9 +508,9 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 		attrs["lang"] = lang
 	}
 	session.inbound <- xmpp_bosh_item{attrs: attrs}
-	ip := c.ClientIP()
 	go func() {
-		xmpp_client_negotiate(session, ip, true, nil)
+		defer admission.release()
+		xmpp_client_negotiate(session, ip, true, nil, admission)
 		session.finish("", io.EOF)
 	}()
 	session.hold_request(c, rid)
@@ -519,14 +555,15 @@ func (b *xmpp_bosh) request(c *gin.Context, body *xmpp_bosh_body, rid int64) {
 		xmpp_bosh_answer(c, xmpp_bosh_ended(b.condition))
 		return
 	}
+	items := make([]xmpp_bosh_item, 0, len(body.stanzas)+1)
 	if body.restart {
-		attrs := map[string]string{"xmlns": xmpp_ns_client, "to": strings.ToLower(body.attrs["to"]), "version": "1.0"}
-		b.inbound <- xmpp_bosh_item{attrs: attrs}
+		items = append(items, xmpp_bosh_item{attrs: map[string]string{"xmlns": xmpp_ns_client, "to": strings.ToLower(body.attrs["to"]), "version": "1.0"}})
 	}
 	for _, s := range body.stanzas {
-		select {
-		case b.inbound <- xmpp_bosh_item{stanza: s}:
-		case <-time.After(b.wait):
+		items = append(items, xmpp_bosh_item{stanza: s})
+	}
+	for _, item := range items {
+		if !b.hand(item) {
 			xmpp_bosh_answer(c, xmpp_bosh_ended("policy-violation"))
 			b.finish("policy-violation", xmpp_bosh_inactive)
 			return
@@ -541,6 +578,25 @@ func (b *xmpp_bosh) request(c *gin.Context, body *xmpp_bosh_body, rid int64) {
 		return
 	}
 	b.hold_request(c, rid)
+}
+
+// hand gives the stream what a request brought, waiting for it to be read at
+// most the longest a request is held, whatever the session's own wait, and
+// reports whether it was taken.
+func (b *xmpp_bosh) hand(item xmpp_bosh_item) bool {
+	select {
+	case b.inbound <- item:
+		return true
+	default:
+	}
+	timer := time.NewTimer(xmpp_bosh_wait)
+	defer timer.Stop()
+	select {
+	case b.inbound <- item:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // hold_request holds a request until the stream sends something, the wait
@@ -597,7 +653,7 @@ func (b *xmpp_bosh) hold_request(c *gin.Context, rid int64) {
 			}
 		}
 		text += `>` + strings.Join(b.outbound, "") + `</body>`
-		b.outbound = nil
+		b.outbound, b.size = nil, 0
 	}
 	b.answers[rid] = text
 	delete(b.answers, rid-2)
@@ -718,14 +774,24 @@ func (b *xmpp_bosh) next() (*xmpp_stanza, error) {
 	return item.stanza, nil
 }
 
+// write keeps text for the next request to carry, ending a session whose
+// client has let more wait than any client may.
 func (b *xmpp_bosh) write(text string) error {
 	b.lock.Lock()
-	defer b.lock.Unlock()
 	if b.ended {
+		b.lock.Unlock()
+		return io.ErrClosedPipe
+	}
+	if b.size+len(text) > xmpp_queue_size {
+		b.lock.Unlock()
+		info("XMPP BOSH client fell behind; ending its session")
+		b.finish("policy-violation", io.EOF)
 		return io.ErrClosedPipe
 	}
 	b.outbound = append(b.outbound, text)
+	b.size += len(text)
 	b.signal()
+	b.lock.Unlock()
 	return nil
 }
 

@@ -287,8 +287,17 @@ type xmpp_reference struct {
 	ID string `xml:"id,attr"`
 }
 
+// An xmpp_delay is when a message was sent, as whoever stamped it says
+// (XEP-0203): a room for its history, a server for what it kept.
 type xmpp_delay struct {
 	Stamp string `xml:"stamp,attr"`
+	From  string `xml:"from,attr"`
+}
+
+// An xmpp_moderation is a room's word that its moderator withdrew a message
+// (XEP-0425).
+type xmpp_moderation struct {
+	By string `xml:"by,attr"`
 }
 
 type xmpp_forwarded struct {
@@ -332,10 +341,17 @@ type xmpp_message struct {
 	Acknowledged *xmpp_reference `xml:"urn:xmpp:chat-markers:0 acknowledged"`
 
 	Replace *xmpp_reference `xml:"urn:xmpp:message-correct:0 replace"`
-	Retract *xmpp_reference `xml:"urn:xmpp:message-retract:1 retract"`
-	Fasten  *struct {
-		ID      string    `xml:"id,attr"`
-		Retract *struct{} `xml:"urn:xmpp:message-retract:0 retract"`
+	Retract *struct {
+		ID        string           `xml:"id,attr"`
+		Moderated *xmpp_moderation `xml:"urn:xmpp:message-moderate:1 moderated"`
+	} `xml:"urn:xmpp:message-retract:1 retract"`
+	Fasten *struct {
+		ID        string    `xml:"id,attr"`
+		Retract   *struct{} `xml:"urn:xmpp:message-retract:0 retract"`
+		Moderated *struct {
+			By      string    `xml:"by,attr"`
+			Retract *struct{} `xml:"urn:xmpp:message-retract:0 retract"`
+		} `xml:"urn:xmpp:message-moderate:0 moderated"`
 	} `xml:"urn:xmpp:fasten:0 apply-to"`
 	Reply     *xmpp_reference `xml:"urn:xmpp:reply:0 reply"`
 	Reactions *struct {
@@ -388,11 +404,14 @@ type xmpp_message struct {
 	} `xml:"http://jabber.org/protocol/pubsub#event event"`
 
 	// What the account's OMEMO device read of an encrypted message: its
-	// body, or that it carried only keys (omemo.go); and, for one not
-	// encrypted for the device, when the device was made.
+	// body and the version it read it in, or that it carried only keys
+	// (omemo.go); for one not encrypted for the device, when the device was
+	// made; and for one the user's word on the sending device refused, why.
 	opened    *string
+	version   string
 	transport bool
 	made      int64
+	refused   string
 }
 
 // encrypted reports whether a message's content is encrypted: by OMEMO, its
@@ -433,12 +452,18 @@ func (m *xmpp_message) identifier(archive string) string {
 }
 
 // text is the message's body without the parts a fallback marks as being for
-// clients that do not understand a reply: the quoted message.
+// clients that do not understand a reply: the quoted message. What the
+// account's device read in OMEMO 2 is cut only by the fallbacks its envelope
+// carried (omemo_apply). The original version carries none inside its
+// encryption, and what the stanza carries outside it any server on the way
+// can add, so a body read in it loses only the quote of the message it
+// replies to, at its start, as the "> " lines a reply's fallback quotes.
 func (m *xmpp_message) text() string {
 	body := m.Body
 	if m.opened != nil {
 		body = *m.opened
 	}
+	legacy := m.opened != nil && m.version == omemo_legacy
 	for _, f := range m.Fallbacks {
 		if f.For != "urn:xmpp:reply:0" {
 			continue
@@ -452,10 +477,24 @@ func (m *xmpp_message) text() string {
 			if start < 0 || end > len(runes) || start >= end {
 				continue
 			}
+			if legacy && (m.Reply == nil || start != 0 || !xmpp_quoted(string(runes[:end]))) {
+				continue
+			}
 			body = string(runes[:start]) + string(runes[end:])
 		}
 	}
 	return strings.TrimSpace(body)
+}
+
+// xmpp_quoted reports whether text is a quote as a reply's fallback writes
+// it: lines each beginning with ">".
+func xmpp_quoted(text string) bool {
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		if !strings.HasPrefix(line, ">") {
+			return false
+		}
+	}
+	return true
 }
 
 type xmpp_presence struct {
@@ -549,7 +588,9 @@ type xmpp_client struct {
 	joins    map[string]chan error
 	services map[string]string
 	queue    chan []map[string]any
-	shown    string
+	// done closes as the session ends.
+	done  chan struct{}
+	shown string
 }
 
 // An xmpp_query is an archive query collecting its results.
@@ -570,8 +611,8 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 	if err != nil {
 		return err
 	}
-	c := &xmpp_client{l: l, session: session, address: address, rooms: map[string]string{}, sent: map[string]int64{}, markable: map[string]string{}, typing: map[string]*time.Timer{}, queries: map[string]*xmpp_query{}, answers: map[string]chan []byte{}, joins: map[string]chan error{}, services: map[string]string{}, queue: make(chan []map[string]any, 256)}
 	done := make(chan struct{})
+	c := &xmpp_client{l: l, session: session, address: address, rooms: map[string]string{}, sent: map[string]int64{}, markable: map[string]string{}, typing: map[string]*time.Timer{}, queries: map[string]*xmpp_query{}, answers: map[string]chan []byte{}, joins: map[string]chan error{}, services: map[string]string{}, queue: make(chan []map[string]any, 256), done: done}
 	// What the session starts runs while it does, and ends before it does.
 	var started sync.WaitGroup
 	defer started.Wait()
@@ -621,27 +662,31 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 }
 
 // deliver hands the session's events to the app in the order they came, an
-// invitation named as its room names itself.
+// invitation named as its room last named itself, and asks the rooms not yet
+// asked once the events are delivered (invitations_rename).
 func (c *xmpp_client) deliver(done chan struct{}) {
 	for {
 		select {
 		case events := <-c.queue:
-			invitations_name(events, func(room jid.JID) string {
-				ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
-				defer cancel()
-				return c.room_name(ctx, room.String())
-			})
+			rooms := invitations_name(c.l.id, events)
+			omemo_withdrawals(c.l.user, c.l.id, events)
 			linked_inbound(c.l.user, c.l.id, "xmpp", events)
+			invitations_rename(c.l.id, rooms, func(ctx context.Context, room jid.JID) string { return c.room_name(ctx, room.String()) }, c.emit)
 		case <-done:
 			return
 		}
 	}
 }
 
-// emit queues events for the app.
+// emit queues events for the app, unless the session has ended, which stops
+// the queue's reader.
 func (c *xmpp_client) emit(events []map[string]any) {
-	if len(events) > 0 {
-		c.queue <- events
+	if len(events) == 0 {
+		return
+	}
+	select {
+	case c.queue <- events:
+	case <-c.done:
 	}
 }
 
@@ -958,18 +1003,23 @@ func (c *xmpp_client) read(m *xmpp_message, delay *xmpp_delay, sent bool) []map[
 		name = ""
 	}
 	// An encrypted message is read by the account's device: from the person
-	// a room shows the sender to be, from the account itself where it sent
-	// it from another client.
+	// a room shows the sender to be, a room's message or a private one from
+	// someone in it alike, and from the account itself where it sent it
+	// from another client. One from someone the room shows only by their
+	// nick is from nobody it can be read from: the room's own address is
+	// not a person.
 	if m.encrypted() {
-		author, room_address := peer.Bare(), ""
+		author, room_address, shown := peer.Bare(), "", true
+		if m.Type == "groupchat" {
+			room_address = bare
+		}
 		switch {
 		case own:
 			author = c.address
-		case m.Type == "groupchat":
-			room_address = bare
-			author, _ = omemo_sender(c.l.id, bare, from.Resourcepart())
+		case room:
+			author, shown = omemo_sender(c.l.id, bare, from.Resourcepart())
 		}
-		if m.Type != "groupchat" || author.String() != "" {
+		if shown {
 			omemo_read(c.l.user, c.l.id, m, author, room_address, archive)
 		}
 	}
@@ -992,10 +1042,41 @@ func (c *xmpp_client) read(m *xmpp_message, delay *xmpp_delay, sent bool) []map[
 	return events
 }
 
-// invitations_name names each invitation to a room as the room gives its
-// name, which neither form of invitation carries; where the room gives none,
-// it keeps the local part of its address.
-func invitations_name(events []map[string]any, named func(room jid.JID) string) {
+// The names rooms gave an account when asked, which neither form of
+// invitation carries: how many rooms are asked at once, how long each may
+// take, how long a name is kept and how many are.
+var (
+	xmpp_naming         = make(chan struct{}, 4)
+	xmpp_naming_timeout = 5 * time.Second
+)
+
+const (
+	xmpp_names_kept    = int64(3600)
+	xmpp_names_maximum = 1000
+)
+
+// An xmpp_asked is a room's name as asked of it for an account, "" while the
+// question is out or where it gave none.
+type xmpp_asked struct {
+	name  string
+	asked int64
+}
+
+var (
+	xmpp_names      = map[string]xmpp_asked{}
+	xmpp_names_lock sync.Mutex
+)
+
+// invitations_name names each invitation to a room among an account's events
+// by the name the room gave when last asked; the rest keep the local part of
+// the room's address they came with. Nothing is asked here: the events are
+// delivered in order, and a room's address is the inviter's choice, so its
+// server's answer is never waited for. It answers the rooms to ask, for
+// invitations_rename once the events are delivered.
+func invitations_name(account string, events []map[string]any) []jid.JID {
+	var ask []jid.JID
+	xmpp_names_lock.Lock()
+	defer xmpp_names_lock.Unlock()
 	for _, event := range events {
 		conversation, _ := event["conversation"].(string)
 		if event["kind"] != "invite" || !strings.HasPrefix(conversation, "xmpp:") {
@@ -1005,23 +1086,112 @@ func invitations_name(events []map[string]any, named func(room jid.JID) string) 
 		if err != nil {
 			continue
 		}
-		if name := strings.TrimSpace(named(room)); name != "" {
-			event["name"] = name
+		key := account + "|" + room.Bare().String()
+		if kept, found := xmpp_names[key]; found && kept.asked > now()-xmpp_names_kept {
+			if kept.name != "" {
+				event["name"] = kept.name
+			}
+			continue
+		}
+		if len(xmpp_names) >= xmpp_names_maximum {
+			for other, kept := range xmpp_names {
+				if kept.asked <= now()-xmpp_names_kept {
+					delete(xmpp_names, other)
+				}
+			}
+			if len(xmpp_names) >= xmpp_names_maximum {
+				continue
+			}
+		}
+		xmpp_names[key] = xmpp_asked{asked: now()}
+		ask = append(ask, room.Bare())
+	}
+	return ask
+}
+
+// invitations_rename asks rooms their names for an account, a few at a time
+// and away from the delivery of its events, and tells the apps of each that
+// names itself other than by the local part of its address its invitation
+// went with: {kind: named, conversation, name}. A room not asked for want of
+// room to ask it keeps its local part.
+func invitations_rename(account string, rooms []jid.JID, named func(ctx context.Context, room jid.JID) string, tell func(events []map[string]any)) {
+	for _, room := range rooms {
+		key := account + "|" + room.String()
+		select {
+		case xmpp_naming <- struct{}{}:
+		default:
+			xmpp_names_lock.Lock()
+			delete(xmpp_names, key)
+			xmpp_names_lock.Unlock()
+			continue
+		}
+		xmpp_running.Go(func() {
+			defer func() { <-xmpp_naming }()
+			ctx, cancel := context.WithTimeout(context.Background(), xmpp_naming_timeout)
+			defer cancel()
+			name := strings.TrimSpace(named(ctx, room))
+			xmpp_names_lock.Lock()
+			if _, found := xmpp_names[key]; found {
+				xmpp_names[key] = xmpp_asked{name: name, asked: now()}
+			}
+			xmpp_names_lock.Unlock()
+			if name != "" && name != room.Localpart() {
+				tell([]map[string]any{{"kind": "named", "conversation": "xmpp:" + room.String(), "name": name}})
+			}
+		})
+	}
+}
+
+// xmpp_stamped is when a message was sent, as a delay entitled to say so
+// stamps it, never later than now; 0 where there is none. A delay given
+// apart from the message is its forwarder's - the account's own server
+// copying it, or its archive giving it back - which the caller vouches for.
+// The message's own is taken only from a room for the room's message, its
+// stamp the room's or its service's, and for a message between people from
+// the account's own server or archive: any other sender's stamp would place
+// its message anywhere in the conversation.
+func xmpp_stamped(m *xmpp_message, delay *xmpp_delay, from jid.JID) int64 {
+	if delay == nil {
+		return 0
+	}
+	if delay == m.Delay {
+		by, err := jid.Parse(delay.From)
+		if err != nil || delay.From == "" {
+			return 0
+		}
+		party := from.Bare()
+		if m.Type != "groupchat" {
+			party, err = jid.Parse(m.To)
+			if err != nil {
+				return 0
+			}
+			party = party.Bare()
+		}
+		if !by.Equal(party) && (by.Localpart() != "" || by.Resourcepart() != "" || by.Domainpart() != party.Domainpart()) {
+			return 0
 		}
 	}
+	stamp, err := time.Parse(time.RFC3339, delay.Stamp)
+	if err != nil {
+		return 0
+	}
+	return min(stamp.Unix(), now())
 }
 
 // xmpp_events turns a message into the conversation events it carries, once
 // its conversation, its sender and the name they go by are known, whether it
 // was the account's own and the id an archive gave it: receipts, typing, a
 // reaction, a withdrawal, a correction, an invitation to a room, or the
-// message itself, which comes last.
+// message itself, which comes last. A reaction, a withdrawal and a
+// correction say whether the account's device read them encrypted, since a
+// change to an encrypted message is the encrypted sender's only where it is
+// encrypted too; and a withdrawal whether it is the room's moderation, its
+// own word from its own address (XEP-0425), which alone withdraws another's
+// message.
 func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation string, sender string, name string, archive string, own bool) []map[string]any {
 	created := now()
-	if delay != nil {
-		if stamp, err := time.Parse(time.RFC3339, delay.Stamp); err == nil {
-			created = stamp.Unix()
-		}
+	if stamp := xmpp_stamped(m, delay, from); stamp > 0 {
+		created = stamp
 	}
 	id := m.identifier(archive)
 	var events []map[string]any
@@ -1043,12 +1213,14 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 			}
 		}
 	}
-	retracted := ""
+	retracted, moderated := "", false
 	if m.Retract != nil {
-		retracted = m.Retract.ID
-	} else if m.Fasten != nil && m.Fasten.Retract != nil {
-		retracted = m.Fasten.ID
+		retracted, moderated = m.Retract.ID, m.Retract.Moderated != nil
+	} else if m.Fasten != nil && (m.Fasten.Retract != nil || (m.Fasten.Moderated != nil && m.Fasten.Moderated.Retract != nil)) {
+		retracted, moderated = m.Fasten.ID, m.Fasten.Moderated != nil && m.Fasten.Moderated.Retract != nil
 	}
+	moderated = moderated && m.Type == "groupchat" && from.Resourcepart() == ""
+	sealed := m.opened != nil
 	switch {
 	case m.Reactions != nil && m.Reactions.ID != "":
 		// A person's reactions to a message come whole (XEP-0444): the first
@@ -1060,9 +1232,9 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 				break
 			}
 		}
-		return append(events, map[string]any{"kind": "reaction", "conversation": conversation, "from": sender, "id": m.Reactions.ID, "reaction": reaction, "event": xmpp_reaction_prefix + m.Reactions.ID, "own": own})
+		return append(events, map[string]any{"kind": "reaction", "conversation": conversation, "from": sender, "id": m.Reactions.ID, "reaction": reaction, "event": xmpp_reaction_prefix + m.Reactions.ID, "own": own, "encrypted": sealed})
 	case retracted != "":
-		return append(events, map[string]any{"kind": "delete", "conversation": conversation, "from": sender, "id": retracted, "own": own})
+		return append(events, map[string]any{"kind": "delete", "conversation": conversation, "from": sender, "id": retracted, "own": own, "encrypted": sealed, "moderated": moderated})
 	case m.transport:
 		// Only keys, completing a session of the account's device.
 		return events
@@ -1070,7 +1242,7 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 		if m.encrypted() && m.opened == nil {
 			return events
 		}
-		return append(events, map[string]any{"kind": "edit", "conversation": conversation, "from": sender, "id": m.Replace.ID, "body": m.text(), "own": own})
+		return append(events, map[string]any{"kind": "edit", "conversation": conversation, "from": sender, "id": m.Replace.ID, "body": m.text(), "own": own, "encrypted": sealed})
 	case m.Invitation != nil && m.Invitation.Invite != nil && !own:
 		inviter, _ := jid.Parse(m.Invitation.Invite.From)
 		return append(events, map[string]any{"kind": "invite", "conversation": "xmpp:" + from.Bare().String(), "from": "xmpp:" + inviter.Bare().String(), "name": from.Localpart()})
@@ -1111,6 +1283,12 @@ func xmpp_events(m *xmpp_message, delay *xmpp_delay, from jid.JID, conversation 
 		if created < m.made {
 			event["unreadable"] = "before"
 		}
+	}
+	// One the user's word on the sending device refused: "distrusted", or
+	// "changed" where the device presented an identity other than the one
+	// the user decided on.
+	if encrypted && m.opened == nil && m.refused != "" {
+		event["unreadable"] = m.refused
 	}
 	if len(files) > 0 {
 		event["files"] = files
@@ -1408,14 +1586,17 @@ func xmpp_rooms(l *linked) map[string]map[string]any {
 }
 
 // seen keeps when a room's latest message came, from which the next join
-// asks for history.
+// asks for history: a live message's time is when it came, a message of the
+// room's history the time the room stamped it with (xmpp_events), never
+// later than now. One kept from the future is no time at all.
 func (c *xmpp_client) seen(room string, created int64) {
 	rooms := xmpp_rooms(c.l)
 	entry := rooms[room]
 	if entry == nil {
 		return
 	}
-	if as_int64(entry["seen"]) >= created {
+	created = min(created, now())
+	if kept := as_int64(entry["seen"]); kept >= created && kept <= now() {
 		return
 	}
 	entry["seen"] = created
@@ -1508,9 +1689,11 @@ func (c *xmpp_client) keep(room string, nick string, name string) {
 }
 
 // join enters a room under a nick and waits for the room to confirm, asking
-// for the history since a moment, or for the latest messages the first time.
+// for the history since a moment, never later than now, or for the latest
+// messages the first time.
 func (c *xmpp_client) join(ctx context.Context, room string, nick string, since int64) error {
 	history := `<history maxstanzas="20"/>`
+	since = min(since, now())
 	if since > 0 {
 		history = `<history since="` + time.Unix(since, 0).UTC().Format(time.RFC3339) + `"/>`
 	}
@@ -1765,17 +1948,24 @@ func (c *xmpp_client) kind(address jid.JID) string {
 // address, a reply to another, or a correction of an earlier one. The id is
 // the app's, so the room's echo is known.
 func (c *xmpp_client) message_send(ctx context.Context, conversation string, id string, body string, file string, reply string, correct string) error {
+	return c.message_out(ctx, conversation, id, omemo_outgoing{body: body, file: file, reply: reply, correct: correct})
+}
+
+// message_out sends a message of a conversation as it goes, in the clear
+// where the conversation was encrypted and can no longer be only where the
+// user chose so.
+func (c *xmpp_client) message_out(ctx context.Context, conversation string, id string, o omemo_outgoing) error {
 	to, err := xmpp_target(conversation)
 	if err != nil {
 		return err
 	}
 	kind := c.kind(to)
 	// A conversation whose people have OMEMO devices is encrypted.
-	sealed, err := omemo_seal_message(ctx, c.l.user, c.l.id, to, kind == "groupchat", body, file)
+	sealed, err := omemo_seal_outgoing(ctx, c.l.user, c.l.id, to, kind == "groupchat", o)
 	if err != nil {
 		return err
 	}
-	text := xmpp_message_text(to.String(), kind, id, body, file, reply, correct, sealed)
+	text := xmpp_message_text(to.String(), kind, id, o.body, o.file, o.reply, o.correct, sealed)
 	c.lock.Lock()
 	if timer := c.typing[conversation]; timer != nil {
 		timer.Stop()

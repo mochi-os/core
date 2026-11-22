@@ -6,6 +6,8 @@
 package main
 
 import (
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -282,6 +284,203 @@ func TestXMPPHostedRejoinPassing(t *testing.T) {
 	}
 }
 
+// occupancy_test_remote is the remote server remote.test with a link of its
+// own to this one, and bob's hosted account with each room given kept as
+// one Mochi's own sessions are in under the nick bob.
+func occupancy_test_remote(t *testing.T, env *xmpp_env, rooms ...string) (*xmpp_remote, *xmpp_conn, *xmpp_account) {
+	t.Helper()
+	remote := env.remote(t, "remote.test")
+	link, valid := remote.link(t, false)
+	if valid != "valid" {
+		t.Fatalf("the remote's link: %s", valid)
+	}
+	for i, room := range rooms {
+		db_user_brief(env.bob, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values ('x2', 'bob@example.com', ?, 'bob', '', 0, ?)", room, now()+int64(i))
+	}
+	return remote, link, xmpp_account_of(mustjid("bob@example.com"))
+}
+
+// occupancy_test_left reports whether chat was told a room was left.
+func occupancy_test_left(env *xmpp_env, room string) bool {
+	env.log.lock.Lock()
+	defer env.log.lock.Unlock()
+	for _, e := range env.log.events {
+		if e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] == true {
+			return true
+		}
+	}
+	return false
+}
+
+// TestXMPPRoomPutOutOnlyWhenSaid: a room's unavailable for Mochi's own
+// sessions puts the account out of it only where the room says so - put
+// out, banned, no longer a member, the room become for members, or ended;
+// an echo, a nick changed, the service going down or no reason given leave
+// it kept, for the next check to join again. The room's echo of a join it
+// did not answer in time being withdrawn does not settle the next join.
+func TestXMPPRoomPutOutOnlyWhenSaid(t *testing.T) {
+	saved_timeout, saved_history := xmpp_query_timeout, xmpp_history_wait
+	xmpp_history_wait = 5 * time.Second
+	t.Cleanup(func() { xmpp_query_timeout, xmpp_history_wait = saved_timeout, saved_history })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	kept := []string{"echo@remote.test", "service@remote.test", "renamed@remote.test", "silent@remote.test"}
+	removed := []string{"kicked@remote.test", "banned@remote.test", "unlisted@remote.test", "closed@remote.test", "ended@remote.test"}
+	remote, link, a := occupancy_test_remote(t, env, append(append([]string{"slow@remote.test"}, kept...), removed...)...)
+	out := func(room string, inner string) {
+		link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" to="bob@example.com/` + xmpp_mochi_resource + `" type="unavailable">` + inner + `</presence>`)
+	}
+	user := func(inner string) string {
+		return `<x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="none"/>` + inner + `<status code="110"/></x>`
+	}
+	out("echo@remote.test", user(""))
+	out("service@remote.test", user(`<status code="332"/>`))
+	out("renamed@remote.test", `<x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="none" nick="bobby"/><status code="303"/><status code="110"/></x>`)
+	out("silent@remote.test", "")
+	out("kicked@remote.test", user(`<status code="307"/>`))
+	out("banned@remote.test", user(`<status code="301"/>`))
+	out("unlisted@remote.test", user(`<status code="321"/>`))
+	out("closed@remote.test", user(`<status code="322"/>`))
+	out("ended@remote.test", `<x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="none" role="none"/><destroy/><status code="110"/></x>`)
+	for _, room := range removed {
+		wait(t, "THE POINT: the account put out of "+room+", as the room says", func() bool {
+			return xmpp_joined_of(a, room) == nil && occupancy_test_left(env, room)
+		})
+	}
+	for _, room := range kept {
+		if xmpp_joined_of(a, room) == nil || occupancy_test_left(env, room) {
+			t.Errorf("THE POINT: %s, which put no one out, is no longer kept or chat was told it was left", room)
+		}
+	}
+
+	// A join the room does not answer in time is withdrawn; the room, slow,
+	// then answers that join, its withdrawal and the next join in turn.
+	room := "slow@remote.test"
+	asked := func() int {
+		return len(remote.heard(`to="`+room+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`))
+	}
+	xmpp_query_timeout = 300 * time.Millisecond
+	if _, err := xmpp_room_enter(a, mustjid(room), "bob", "", 0, false); err == nil {
+		t.Fatal("a join the room did not answer worked")
+	}
+	wait(t, "the unanswered join withdrawn", func() bool {
+		return len(remote.heard(`to="`+room+`/bob"`, `type="unavailable"`)) == 1
+	})
+	xmpp_query_timeout = 5 * time.Second
+	next := make(chan error, 1)
+	go func() {
+		_, err := xmpp_room_enter(a, mustjid(room), "bob", "", 0, false)
+		next <- err
+	}()
+	wait(t, "the next join sent", func() bool { return asked() == 2 })
+	in := `<presence xmlns="jabber:server" from="` + room + `/bob" to="bob@example.com/` + xmpp_mochi_resource + `"><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`
+	link.write(in)
+	out(room, user(""))
+	link.write(in)
+	link.write(`<message xmlns="jabber:server" from="` + room + `" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="s1"><subject/></message>`)
+	if err := <-next; err != nil {
+		t.Errorf("THE POINT: the room's echo of the withdrawn join settled the next one: %v", err)
+	}
+}
+
+// TestXMPPRoomRejoinOnce: errors one after another saying the account is no
+// longer in a room start one rejoin, and the check finding the room not
+// answering meanwhile waits for it rather than sending another join.
+func TestXMPPRoomRejoinOnce(t *testing.T) {
+	saved := xmpp_history_wait
+	xmpp_history_wait = 5 * time.Second
+	t.Cleanup(func() { xmpp_history_wait = saved })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	room := "busy@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, room)
+	asked := func() int {
+		return len(remote.heard(`to="`+room+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`))
+	}
+	before := runtime.NumGoroutine()
+	for i := range 50 {
+		link.write(`<message xmlns="jabber:server" from="` + room + `" to="bob@example.com/` + xmpp_mochi_resource + `" type="error" id="e` + strconv.Itoa(i) + `"><error type="modify"><not-acceptable xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>`)
+	}
+	wait(t, "the room joined again", func() bool { return asked() == 1 })
+	checked := make(chan error, 1)
+	go func() { checked <- xmpp_room_rejoin(a, xmpp_joined_of(a, room)) }()
+	time.Sleep(300 * time.Millisecond)
+	if n := runtime.NumGoroutine() - before; n > 25 {
+		t.Errorf("THE POINT: fifty errors left %d more goroutines, a rejoin waiting for each", n)
+	}
+	if n := asked(); n != 1 {
+		t.Errorf("THE POINT: the room was asked to take the account %d times at once, want once", n)
+	}
+	link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" to="bob@example.com/` + xmpp_mochi_resource + `"><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+	link.write(`<message xmlns="jabber:server" from="` + room + `" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="s1"><subject/></message>`)
+	if err := <-checked; err != nil {
+		t.Errorf("THE POINT: the check waiting for the join under way: %v", err)
+	}
+	if n := asked(); n != 1 {
+		t.Errorf("the room was asked %d times in all, want once", n)
+	}
+}
+
+// TestXMPPRoomSeenAsReceived: the latest message of a room the account is in
+// is as late as a live message came, whatever time it claims, and as late as
+// the history a join replays says but never later than now; a latest time
+// later than now is asked for as now.
+func TestXMPPRoomSeenAsReceived(t *testing.T) {
+	saved := xmpp_history_wait
+	xmpp_history_wait = 5 * time.Second
+	t.Cleanup(func() { xmpp_history_wait = saved })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	live, replayed := "live@remote.test", "replayed@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, live, replayed)
+	start := now()
+	link.write(`<message xmlns="jabber:server" from="` + live + `/carol" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="m1"><body>From the future</body><delay xmlns="urn:xmpp:delay" from="` + live + `" stamp="2099-01-01T00:00:00Z"/></message>`)
+	env.log.find(t, "message", func(e map[string]any) bool { return e["body"] == "From the future" })
+	if seen := xmpp_joined_of(a, live).seen; seen < start || seen > now() {
+		t.Errorf("THE POINT: a live message claiming 2099 left the room's latest at %d, want the moment it came", seen)
+	}
+
+	future := time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	db_user_brief(env.bob, "networks").exec("update joined set seen=? where account='x2' and room=?", future, replayed)
+	joined := make(chan error, 1)
+	go func() { joined <- xmpp_room_rejoin(a, xmpp_joined_of(a, replayed)) }()
+	wait(t, "the join sent", func() bool {
+		return len(remote.heard(`to="`+replayed+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)) == 1
+	})
+	if asked := remote.heard(`to="`+replayed+`/bob"`, `<history since="2099`); len(asked) != 0 {
+		t.Errorf("THE POINT: the room asked for its history since a time later than now: %s", asked[0])
+	}
+	link.write(`<presence xmlns="jabber:server" from="` + replayed + `/bob" to="bob@example.com/` + xmpp_mochi_resource + `"><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+	link.write(`<message xmlns="jabber:server" from="` + replayed + `/carol" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="h1"><body>Kept</body><delay xmlns="urn:xmpp:delay" from="` + replayed + `" stamp="2099-01-01T00:00:00Z"/></message>`)
+	link.write(`<message xmlns="jabber:server" from="` + replayed + `" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="s1"><subject/></message>`)
+	if err := <-joined; err != nil {
+		t.Fatal(err)
+	}
+	if seen := xmpp_joined_of(a, replayed).seen; seen > now() {
+		t.Errorf("THE POINT: the history a join replayed left the room's latest at %d, later than now", seen)
+	}
+
+	// A room joined for the first time.
+	fresh := "fresh@remote.test"
+	entered := make(chan error, 1)
+	go func() {
+		_, err := xmpp_room_enter(a, mustjid(fresh), "bob", "", 0, false)
+		entered <- err
+	}()
+	wait(t, "the first join sent", func() bool {
+		return len(remote.heard(`to="`+fresh+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)) == 1
+	})
+	link.write(`<presence xmlns="jabber:server" from="` + fresh + `/bob" to="bob@example.com/` + xmpp_mochi_resource + `"><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+	link.write(`<message xmlns="jabber:server" from="` + fresh + `/carol" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="h2"><body>First</body><delay xmlns="urn:xmpp:delay" from="` + fresh + `" stamp="2099-01-01T00:00:00Z"/></message>`)
+	link.write(`<message xmlns="jabber:server" from="` + fresh + `" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="s2"><subject/></message>`)
+	if err := <-entered; err != nil {
+		t.Fatal(err)
+	}
+	if j := xmpp_joined_of(a, fresh); j == nil || j.seen > now() {
+		t.Errorf("THE POINT: the history the first join replayed left the room's latest later than now: %+v", j)
+	}
+}
+
 // TestXMPPHostedRoomCreate: chat starting a conversation with several
 // people through a hosted account makes a room for members on the account's
 // domain's room service, the account its owner and each person a member
@@ -345,10 +544,11 @@ func TestXMPPInvitationKept(t *testing.T) {
 
 // TestXMPPFriendInvitation: a room's invitation from a friend's account on
 // this server reaches chat marked as a friend's, which chat takes whatever
-// the user's policy; one from someone else does not. Each is named as the
-// room names itself, not by its address.
+// the user's policy; one from someone else does not. Each comes at once,
+// named by its room's local part, and its room's own name follows.
 func TestXMPPFriendInvitation(t *testing.T) {
 	env := create_xmpp_server_env(t)
+	xmpp_names_reset(t)
 	fake := env.apps(t)
 	fake.friends["u-bob"] = []any{map[string]any{"person": "e-alice", "name": "Alice", "addresses": []any{}}}
 	invite := func(name string) map[string]any {
@@ -360,8 +560,9 @@ func TestXMPPFriendInvitation(t *testing.T) {
 	if got["friend"] != true || got["from"] != "xmpp:alice@example.com" {
 		t.Errorf("THE POINT: a friend's invitation not marked as one: %v", got)
 	}
-	if got["name"] != "Planning" {
-		t.Errorf("THE POINT: the invitation named other than as the room names itself: %v", got["name"])
+	named := env.log.find(t, "named", func(e map[string]any) bool { return e["account"] == "x2" && e["conversation"] == got["conversation"] })
+	if named["name"] != "Planning" {
+		t.Errorf("THE POINT: the invitation's room named as it names itself: %v", named["name"])
 	}
 
 	fake.lock.Lock()

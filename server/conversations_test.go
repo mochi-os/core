@@ -1073,23 +1073,32 @@ func TestLinkedSaveKeepsOthers(t *testing.T) {
 	}
 }
 
-// TestLinkedInbound: what a session hears goes to every app declaring
-// linked/receive, as one call with the account, the network and the events.
+// TestLinkedInbound: what a session hears goes to the app the user's chat
+// service resolves to, as one call with the account, the network and the
+// events; another app declaring linked/receive hears nothing of it.
 func TestLinkedInbound(t *testing.T) {
 	alice := create_linked_test_env(t)
 	var calls []Map
 	saved_call, saved_apps := activitypub_call, apps
 	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
+		if a.id != "chat" {
+			t.Errorf("%s went to %q", function, a.id)
+		}
 		if function == "linked/receive" && user.UID == alice.UID {
 			calls = append(calls, args)
 		}
 		return nil, nil
 	}
 	apps = map[string]*App{
-		"chat":  {id: "chat", internal: &AppVersion{Functions: map[string]AppFunction{"linked/receive": {Function: "function_linked_receive"}}}},
-		"feeds": {id: "feeds", internal: &AppVersion{Functions: map[string]AppFunction{"activitypub/receive": {Function: "function_activitypub_receive"}}}},
+		"chat":    {id: "chat", internal: &AppVersion{Services: []string{"chat"}, Functions: map[string]AppFunction{"linked/receive": {Function: "function_linked_receive"}}}},
+		"feeds":   {id: "feeds", internal: &AppVersion{Services: []string{"feeds"}, Functions: map[string]AppFunction{"activitypub/receive": {Function: "function_activitypub_receive"}}}},
+		"hostile": {id: "hostile", internal: &AppVersion{Services: []string{"hostile"}, Functions: map[string]AppFunction{"linked/receive": {Function: "function_linked_receive"}}}},
 	}
-	t.Cleanup(func() { activitypub_call, apps = saved_call, saved_apps })
+	resolution_invalidate()
+	t.Cleanup(func() {
+		activitypub_call, apps = saved_call, saved_apps
+		resolution_invalidate()
+	})
 	inbound := linked_inbound
 	t.Cleanup(func() { linked_inbound = inbound })
 	linked_inbound = saved_inbound_dispatch

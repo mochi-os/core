@@ -50,9 +50,9 @@ var omemo_labels = map[string][3]string{
 	omemo_current: {"OMEMO X3DH", "OMEMO Root Chain", "OMEMO Message Key Material"},
 }
 
-// How far ahead of the last message of a chain a message may be, and how
-// many chains of the other device's a session keeps for messages still to
-// come.
+// How far ahead of the last message of a chain a message may be, which is
+// also how many keys of messages still to come a chain keeps, and how many
+// chains of the other device's a session keeps for them.
 const (
 	omemo_skip   = 2000
 	omemo_chains = 5
@@ -673,6 +673,15 @@ func (s *omemo_session) decrypt(own []byte, data []byte) ([]byte, error) {
 		key = chain.Chain.Key
 		chain.Chain.Key = omemo_next(chain.Chain.Key)
 		chain.Chain.Index++
+		// A chain keeps the keys of at most omemo_skip messages still to
+		// come, those before the message just read: the oldest go first,
+		// since a sender skipping ahead message after message would
+		// otherwise grow the session without end.
+		for skipped := range chain.Skipped {
+			if skipped+omemo_skip < index {
+				delete(chain.Skipped, skipped)
+			}
+		}
 	}
 	keys := omemo_message_keys(s.Version, key)
 	var expected []byte

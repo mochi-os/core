@@ -1398,20 +1398,11 @@ func mastodon_follow(c *gin.Context, s *mastodon_session, number string, key str
 
 // === The apps' functions ===
 
-// mastodon_app is the app answering a function, or nil.
-func mastodon_app(user *User, function string) *App {
-	found := apps_for_function(user, function)
-	if len(found) == 0 {
-		return nil
-	}
-	return found[0]
-}
-
-// mastodon_call calls a function the posting app declares, as the account,
-// naming the account's home feed, where posts made from its apps land
-// (decision 42).
+// mastodon_call calls a function the feeds service's app declares, as the
+// account, naming the account's home feed, where posts made from its apps
+// land (decision 42).
 func mastodon_call(s *mastodon_session, function string, args Map) (any, error) {
-	a := mastodon_app(s.user, function)
+	a := app_for_function(s.user, function)
 	if a == nil {
 		return nil, fmt.Errorf("No app here keeps posts")
 	}

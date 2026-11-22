@@ -236,8 +236,9 @@ func TestActivityPubActor(t *testing.T) {
 	t.Cleanup(func() { activitypub_call = saved })
 	apps_lock.Lock()
 	saved_apps := apps
-	apps = map[string]*App{"people": {id: "people", internal: &AppVersion{Functions: map[string]AppFunction{"activitypub/profile": {Function: "function_activitypub_profile"}}}}}
+	apps = map[string]*App{"people": {id: "people", internal: &AppVersion{Services: []string{"people"}, Functions: map[string]AppFunction{"activitypub/profile": {Function: "function_activitypub_profile"}}}}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		apps = saved_apps
@@ -1035,8 +1036,8 @@ func TestActivityPubLoopbackRemote(t *testing.T) {
 }
 
 // TestActivityPubQueue: an activity the engine does not handle itself is queued
-// for the account and handed to the apps declaring activitypub/receive in
-// batches, each account in turn, and the rows go once offered.
+// for the account and handed to the apps of the receiving services in batches,
+// each account in turn, and the rows go once offered.
 func TestActivityPubQueue(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	like := map[string]any{"@context": activitystreams, "id": "https://remote.example/likes/1", "type": "Like", "actor": bob.id, "object": "https://example.com/~f1/post1"}
@@ -1070,12 +1071,20 @@ func TestActivityPubQueue(t *testing.T) {
 	t.Cleanup(func() { activitypub_call, inbound_batch = saved_call, saved_batch })
 	apps_lock.Lock()
 	saved_apps := apps
-	apps = map[string]*App{"feeds": {id: "feeds", internal: &AppVersion{Functions: map[string]AppFunction{"activitypub/receive": {Function: "function_receive"}}}}}
+	// The feeds app holds two of the receiving services and hears each batch
+	// once; an app outside them declares the function and hears nothing.
+	receive := map[string]AppFunction{"activitypub/receive": {Function: "function_receive"}}
+	apps = map[string]*App{
+		"feeds":   {id: "feeds", internal: &AppVersion{Services: []string{"feeds", "forums"}, Functions: receive}},
+		"hostile": {id: "hostile", internal: &AppVersion{Services: []string{"hostile"}, Functions: receive}},
+	}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		apps = saved_apps
 		apps_lock.Unlock()
+		resolution_invalidate()
 	})
 
 	if n := inbound_process(); n != 3 {

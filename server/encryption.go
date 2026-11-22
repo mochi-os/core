@@ -188,7 +188,7 @@ func encryption_database(user *User) *DB {
 }
 
 // encryption_steps are encryption.db's versioned steps (db_upgrade_file).
-var encryption_steps = []func(*DB) error{encryption_upgrade_1, encryption_upgrade_2}
+var encryption_steps = []func(*DB) error{encryption_upgrade_1, encryption_upgrade_2, encryption_upgrade_3}
 
 // encryption_upgrade_1 lays encryption.db's own tables as they were when it
 // gained a version.
@@ -268,6 +268,62 @@ func encryption_upgrade_2(db *DB) error {
 		"create table if not exists rooms (account text not null, room text not null, content text not null, created integer not null, primary key (account, room))",
 		"create table if not exists backlog (account text not null, event text not null default '', person text not null default '', created integer not null)",
 		"create index if not exists backlog_account on backlog(account)",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// encryption_upgrade_3 keys each OMEMO identity by its key as well as its
+// device, so a device that presents another key is another identity, on
+// which the user has said nothing, and the user's word on the key it had
+// stays; and binds each message an OMEMO device read to the id of the
+// message it came as, so what was read is given again only for that
+// message. What was read before this step is bound to none and goes.
+func encryption_upgrade_3(db *DB) error {
+	keyed, err := db.exists("select 1 from pragma_table_info('identities') where name='key' and pk>0")
+	if err != nil {
+		return err
+	}
+	// The table is laid again, its rows copied from the one before, which is
+	// put aside under another name first so a step cut short is finished
+	// when tried again.
+	former, err := db.exists("select 1 from sqlite_master where type='table' and name='former'")
+	if err != nil {
+		return err
+	}
+	if !keyed && !former {
+		if err := db.exec_e("alter table identities rename to former"); err != nil {
+			return err
+		}
+		former = true
+	}
+	if former {
+		for _, statement := range []string{
+			"create table if not exists identities (account text not null, person text not null, device integer not null, key text not null, trust text not null default '', created integer not null, primary key (account, person, device, key))",
+			"insert or ignore into identities (account, person, device, key, trust, created) select account, person, device, key, trust, created from former",
+			"drop table former",
+		} {
+			if err := db.exec_e(statement); err != nil {
+				return err
+			}
+		}
+	}
+	bound, err := db.exists("select 1 from pragma_table_info('opened') where name='message'")
+	if err != nil {
+		return err
+	}
+	if !bound {
+		if err := db.exec_e("alter table opened add column message text not null default ''"); err != nil {
+			return err
+		}
+	}
+	for _, statement := range []string{
+		"delete from opened where message=''",
+		"create index if not exists opened_message on opened(account, message)",
+		"create index if not exists opened_created on opened(account, created)",
 	} {
 		if err := db.exec_e(statement); err != nil {
 			return err
@@ -1294,7 +1350,7 @@ func (d *encryption_matrix) backup(ctx context.Context, room id.RoomID, session 
 // alone. encryption_unsent is the event of a key bound to none: the user's
 // own upload, on Matrix until the message naming it is sent
 // (encryption_bound) and on XMPP for every message that names it, whose
-// address carries the key (omemo_seal_message); and the keys kept before
+// address carries the key (omemo_seal_outgoing); and the keys kept before
 // keys were bound to events.
 const encryption_unsent = ""
 
@@ -2097,10 +2153,10 @@ func api_account_encryption_devices(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	return sl_encode(found), nil
 }
 
-// mochi.account.encryption.trust(account, person, device, trust) -> None: Record the user's word on a device of a person's, having compared its fingerprint: "verified", "distrusted", or "undecided" to take it back. An XMPP person's devices are trusted blindly until one is verified, after which only those verified are encrypted to; a distrusted device is neither encrypted to nor read. Requires the account's permission
+// mochi.account.encryption.trust(account, person, device, trust, fingerprint="") -> None or dict: Record the user's word on a device of a person's, having compared its fingerprint: "verified", "distrusted", or "undecided" to take it back. On XMPP the word is on the identity the device last presented, and fingerprint, where given, is the one the user compared: where the device's identity is no longer that one nothing is recorded and {refused: "changed"} answered. An XMPP person's devices are trusted blindly until one is verified, after which only those verified are encrypted to; a distrusted device is neither encrypted to nor read; and a device presenting an identity other than the one the user verified or distrusted for it is refused until the user decides on the new one. Requires the account's permission
 func api_account_encryption_trust(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	var account, person, device, trust string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "person", &person, "device", &device, "trust", &trust); err != nil {
+	var account, person, device, trust, fingerprint string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "person", &person, "device", &device, "trust", &trust, "fingerprint?", &fingerprint); err != nil {
 		return nil, err
 	}
 	if trust != "verified" && trust != "distrusted" && trust != "undecided" {
@@ -2121,7 +2177,9 @@ func api_account_encryption_trust(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, k
 	if !ok || failure != nil {
 		return sl_error(fn, "invalid device")
 	}
-	if err := o.trust(address, uint32(id), trust); err != nil {
+	if err := o.trust(address, uint32(id), trust, fingerprint); errors.Is(err, omemo_uncompared) {
+		return sl_encode(map[string]any{"refused": "changed"}), nil
+	} else if err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	return sl.None, nil
@@ -2147,7 +2205,7 @@ func api_account_encryption_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 	return sl_encode(encryption_plain(v)), nil
 }
 
-// mochi.account.encryption.verifications(account) -> list: A Matrix account's verifications under way and those ended in the last minutes, oldest first: [{flow, person, device, room, phase, started, emoji, names, reason, updated}], phase being requested, ready, compare (emoji and their names given), confirmed (this side confirmed the emoji, the other has yet to), done or cancelled, started whether this side asked. Each change to one is also handed to the apps declaring linked/receive as an event of kind "verification" with these fields. An XMPP account has none. Requires the account's permission
+// mochi.account.encryption.verifications(account) -> list: A Matrix account's verifications under way and those ended in the last minutes, oldest first: [{flow, person, device, room, phase, started, emoji, names, reason, updated}], phase being requested, ready, compare (emoji and their names given), confirmed (this side confirmed the emoji, the other has yet to), done or cancelled, started whether this side asked. Each change to one is also handed to the user's chat app by linked/receive as an event of kind "verification" with these fields. An XMPP account has none. Requires the account's permission
 func api_account_encryption_verifications(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account); err != nil {

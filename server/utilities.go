@@ -978,6 +978,22 @@ func path_clean_trim(name string) string {
 	return name
 }
 
+// text_cut shortens text to at most maximum bytes, ending on a character
+// boundary: a character the cut would split is left out whole.
+func text_cut(text string, maximum int) string {
+	if len(text) <= maximum {
+		return text
+	}
+	if maximum <= 0 {
+		return ""
+	}
+	cut := maximum
+	for back := 0; cut > 0 && back < utf8.UTFMax-1 && !utf8.RuneStart(text[cut]); back++ {
+		cut--
+	}
+	return text[:cut]
+}
+
 // path_truncate shortens name to at most maximum bytes on a rune boundary,
 // keeping the extension when there is a plausible one - the extension decides
 // the content type on the way back out.

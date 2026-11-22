@@ -187,7 +187,7 @@ type xmpp_pep_request struct {
 
 // xmpp_pep_iq answers the account's own clients: publishing, reading,
 // withdrawing, configuring and deleting its nodes.
-func xmpp_pep_iq(a *xmpp_account, s *xmpp_stanza, own bool) *xmpp_stanza {
+func xmpp_pep_iq(a *xmpp_account, s *xmpp_stanza) *xmpp_stanza {
 	var request xmpp_pep_request
 	if s.decode(&request) != nil {
 		return xmpp_failure(s, "bad-request", "modify", "")
@@ -201,7 +201,12 @@ func xmpp_pep_iq(a *xmpp_account, s *xmpp_stanza, own bool) *xmpp_stanza {
 		if p.Node == "" || len(p.Node) > 1024 || p.Item == nil {
 			return xmpp_failure(s, "bad-request", "modify", "")
 		}
-		payload := strings.TrimSpace(p.Item.Inner)
+		// The item kept to stand on its own, each element at its top naming
+		// the namespace it had inside the item.
+		payload, err := xmpp_fragment(strings.TrimSpace(p.Item.Inner), xmpp_ns_pubsub)
+		if err != nil {
+			return xmpp_failure(s, "bad-request", "modify", "")
+		}
 		if len(payload) > xmpp_pep_size {
 			return xmpp_failure(s, "not-acceptable", "modify", "")
 		}
@@ -304,7 +309,7 @@ func xmpp_pep_items_answer(a *xmpp_account, s *xmpp_stanza, node string, maximum
 // presence. A node they may not read is not found.
 func xmpp_pep_iq_from(a *xmpp_account, s *xmpp_stanza, from jid.JID) *xmpp_stanza {
 	if from.Bare().Equal(a.address) {
-		return xmpp_pep_iq(a, s, true)
+		return xmpp_pep_iq(a, s)
 	}
 	var request xmpp_pep_request
 	if s.decode(&request) != nil || request.Pubsub == nil || request.Pubsub.Items == nil || s.get("type") != "get" {

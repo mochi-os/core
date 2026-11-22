@@ -17,10 +17,18 @@
 // conversation goes encrypted while its person has devices: to every usable
 // device of theirs and of the account's own, in the version each speaks, its
 // file shared encrypted (an aesgcm address). A room's message goes encrypted
-// where the room shows who its people are and each of them has devices. A
-// person's devices are trusted blindly until the user verifies one of them,
-// after which a new one waits for the user; a device the user distrusts is
-// neither encrypted to nor read.
+// where the room shows who its people are and each of them has devices. Once
+// a conversation has been encrypted it stays so: a person the account had a
+// session or an identity for who lists no devices, or someone in a room that
+// went encrypted shown only by their nick or with none, is an error, and the
+// message goes in the clear only where the user chooses so.
+//
+// An identity is a device's key, not its id: a device that presents another
+// key is another identity. A person's devices are trusted blindly until the
+// user verifies one of them, after which a new one waits for the user; a
+// device the user distrusts is neither encrypted to nor read; and a device
+// that presents a key other than the one the user verified or distrusted for
+// it is refused, its session kept, and the apps told its identity changed.
 
 package main
 
@@ -64,13 +72,37 @@ const (
 )
 
 // How many one-time pre-keys the device publishes, how long a signed pre-key
-// is used and then kept, and how long a person's device lists are read again
-// after.
+// is used and then kept, how long a person's device lists are read again
+// after, how long a message the device read is kept to be given again as an
+// archive gives it back, and how often what is older goes.
 var (
 	omemo_prekeys  = 100
 	omemo_rotation = int64(30 * 86400)
 	omemo_fresh    = int64(300)
+	omemo_kept     = int64(30 * 86400)
+	omemo_pruning  = int64(3600)
 )
+
+// Why a device's message or bundle is refused: a key the user distrusts, or a
+// key other than the one the user verified or distrusted for the device.
+var (
+	omemo_distrusted = errors.New("the user distrusts the sending device")
+	omemo_changed    = errors.New("the device presents an identity other than the one the user decided on")
+)
+
+// omemo_uncompared is the user's word on a device given with a fingerprint
+// that is no longer the device's: its identity changed since they compared.
+var omemo_uncompared = errors.New("the device's identity is no longer the one compared")
+
+// omemo_downgrade is a message that would go in the clear in a conversation
+// that was encrypted: a person who had devices lists none, or someone in a
+// room that went encrypted is shown only by their nick or has none.
+var omemo_downgrade = errors.New("the conversation was encrypted and can no longer be encrypted to everyone in it")
+
+// omemo_unreachable is a message none of whose recipients' listed devices
+// could be encrypted to: none had a session or a bundle, or the user trusts
+// none of them.
+var omemo_unreachable = errors.New("no device of theirs can be encrypted to")
 
 // omemo_fallback is the text clients that cannot read OMEMO show for an
 // encrypted message, the protocol's own.
@@ -97,6 +129,31 @@ type omemo_device struct {
 	// published records that the device's bundles and lists went to the
 	// account's server since it was opened.
 	published atomic.Bool
+	// pruned is when the messages the device read last went once they
+	// were older than omemo_kept.
+	pruned atomic.Int64
+	// withdrawn records that the device took itself out of the account's
+	// lists as the account goes, which a change its server tells of then
+	// does not undo.
+	withdrawn atomic.Bool
+
+	// listing orders the device lists kept for someone in a version: writes
+	// counts the lists kept, which a read takes before it asks so that an
+	// answer a publication or a told change overtook is not kept over it;
+	// reading are the reads asked and not yet answered, which another read
+	// of the same list waits on rather than asking again. It is never held
+	// across a request.
+	listing sync.Mutex
+	writes  map[string]uint64
+	reading map[string]*omemo_reading
+}
+
+// An omemo_reading is a read of someone's device list from their server,
+// which other reads of the list wait on.
+type omemo_reading struct {
+	done    chan struct{}
+	devices []uint32
+	err     error
 }
 
 var (
@@ -197,7 +254,7 @@ func omemo_device_close(user *User, account string) {
 	delete(omemo_devices, user.UID+"|"+account)
 	omemo_lock.Unlock()
 	if db := omemo_database(user); db != nil {
-		for _, table := range []string{"omemo", "signed", "prekeys", "sessions", "identities", "lists", "opened"} {
+		for _, table := range []string{"omemo", "signed", "prekeys", "sessions", "identities", "lists", "opened", "rooms"} {
 			db.exec("delete from "+table+" where account=?", account)
 		}
 	}
@@ -256,7 +313,7 @@ func (d *omemo_device) rotate(tx *sql.Tx) error {
 // the session of a linked one.
 func (d *omemo_device) request(ctx context.Context, to jid.JID, kind string, inner string, into any) error {
 	if d.hosted != nil {
-		answer, err := xmpp_ask(d.hosted, to, kind, inner)
+		answer, err := xmpp_ask(ctx, d.hosted, to, kind, inner)
 		if err != nil {
 			return err
 		}
@@ -390,8 +447,9 @@ func (d *omemo_device) announce(ctx context.Context, force bool) error {
 		if slices.Contains(listed, d.id) {
 			continue
 		}
-		listed = append(listed, d.id)
-		d.list_publish(ctx, version, listed)
+		if err := d.list_publish(ctx, version, append(listed, d.id)); err != nil {
+			return fmt.Errorf("the device list was not published: %w", err)
+		}
 	}
 	d.published.Store(true)
 	return nil
@@ -413,9 +471,54 @@ func (d *omemo_device) list_publish(ctx context.Context, version string, devices
 	}
 	err := d.publish(ctx, node, "current", payload, false)
 	if err == nil {
-		omemo_database(d.user).exec_bg("omemo lists", "insert or replace into lists (account, person, version, devices, fetched) values (?, ?, ?, ?, ?)", d.account, d.address.String(), version, json_encode(devices), now())
+		d.list_keep(d.address, version, devices)
 	}
 	return err
+}
+
+// list_key names someone's list in a version in the device's maps.
+func omemo_list_key(person jid.JID, version string) string {
+	return version + " " + person.String()
+}
+
+// list_keep keeps a list of someone's devices that is newer than any read
+// asked before it - one published, or a change their server told of - so
+// that the reads it overtook keep nothing, and reads asked after it ask
+// anew rather than waiting on them.
+func (d *omemo_device) list_keep(person jid.JID, version string, devices []uint32) {
+	d.listing.Lock()
+	defer d.listing.Unlock()
+	d.list_write(person, version, devices)
+}
+
+// list_write writes a list of someone's devices, the listing lock held.
+func (d *omemo_device) list_write(person jid.JID, version string, devices []uint32) {
+	d.list_touch(person, version)
+	omemo_database(d.user).exec_bg("omemo lists", "insert or replace into lists (account, person, version, devices, fetched) values (?, ?, ?, ?, ?)", d.account, person.String(), version, json_encode(devices), now())
+}
+
+// list_touch marks someone's list in a version changed, the listing lock
+// held: what a read asked before it answers is not kept, and the next read
+// asks again.
+func (d *omemo_device) list_touch(person jid.JID, version string) {
+	key := omemo_list_key(person, version)
+	if d.writes == nil {
+		d.writes = map[string]uint64{}
+	}
+	d.writes[key]++
+	delete(d.reading, key)
+}
+
+// list_kept is the list of someone's devices kept in a version, nil where
+// none is.
+func (d *omemo_device) list_kept(person jid.JID, version string) []uint32 {
+	row, _ := omemo_database(d.user).row("select devices from lists where account=? and person=? and version=?", d.account, person.String(), version)
+	if row == nil {
+		return nil
+	}
+	out := []uint32{}
+	json.Unmarshal([]byte(row_string(row, "devices")), &out)
+	return out
 }
 
 // omemo_unlisted reports whether a failure to read someone's device list is
@@ -431,62 +534,135 @@ func omemo_unlisted(err error) bool {
 	return false
 }
 
-// omemo_list_parse is the device ids a device list item holds.
-func omemo_list_parse(payload string) []uint32 {
+// omemo_list_parse is the device ids a device list item holds, and whether
+// it holds a list at all: an item can come without its payload.
+func omemo_list_parse(payload string) ([]uint32, bool) {
 	var list struct {
+		XMLName xml.Name
 		Devices []struct {
 			ID string `xml:"id,attr"`
 		} `xml:"device"`
 	}
-	if xml.Unmarshal([]byte(payload), &list) != nil {
-		return nil
+	out := []uint32{}
+	if xml.Unmarshal([]byte(payload), &list) != nil || (list.XMLName.Local != "list" && list.XMLName.Local != "devices") {
+		return out, false
 	}
-	var out []uint32
 	for _, device := range list.Devices {
 		if n, err := strconv.ParseUint(device.ID, 10, 32); err == nil && n > 0 && n < 1<<31 && !slices.Contains(out, uint32(n)) {
 			out = append(out, uint32(n))
 		}
 	}
-	return out
+	return out, true
 }
 
+// listed is someone's devices in a version: the list kept while it is
+// fresh and the account is told of changes to it, else one read from their
+// server, or read now where fresh is asked for.
 func (d *omemo_device) listed(ctx context.Context, person jid.JID, version string, fresh bool) ([]uint32, error) {
 	if person.String() == "" {
 		return nil, nil
 	}
-	db := omemo_database(d.user)
-	row, _ := db.row("select devices, fetched from lists where account=? and person=? and version=?", d.account, person.String(), version)
+	row, _ := omemo_database(d.user).row("select devices, fetched from lists where account=? and person=? and version=?", d.account, person.String(), version)
 	kept := func() []uint32 {
-		var out []uint32
+		out := []uint32{}
 		json.Unmarshal([]byte(row_string(row, "devices")), &out)
 		return out
 	}
-	if row != nil && !fresh && row_int(row, "fetched") > now()-omemo_fresh {
+	if row != nil && !fresh && d.hearing() && row_int(row, "fetched") > now()-omemo_fresh {
 		return kept(), nil
 	}
+	devices, err := d.read(ctx, person, version)
+	// Any failure but an answer that lists nothing says nothing of the
+	// list: the one last read stands in, unless one read now is asked for.
+	if err != nil && row != nil && !fresh {
+		return kept(), nil
+	}
+	return devices, err
+}
+
+// hearing is whether the account is told when the device lists it keeps
+// change. A linked account's session always announces the notifications it
+// wants; a hosted account sends presence, and with it that announcement, only
+// while its user shows one, so a list it keeps while they do not may have
+// changed unseen.
+func (d *omemo_device) hearing() bool {
+	if d.hosted == nil {
+		return true
+	}
+	_, _, shown := xmpp_mochi_shown(d.hosted)
+	return shown
+}
+
+// read asks someone's server for their device list in a version and keeps
+// what it answers, unless a newer list was kept while it was asked, which
+// it then answers instead. A read of a list already being asked for waits
+// on that one.
+func (d *omemo_device) read(ctx context.Context, person jid.JID, version string) ([]uint32, error) {
+	key := omemo_list_key(person, version)
+	d.listing.Lock()
+	if r := d.reading[key]; r != nil {
+		d.listing.Unlock()
+		select {
+		case <-r.done:
+			return slices.Clone(r.devices), r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	r := &omemo_reading{done: make(chan struct{})}
+	if d.reading == nil {
+		d.reading = map[string]*omemo_reading{}
+	}
+	d.reading[key] = r
+	mark := d.writes[key]
+	d.listing.Unlock()
+	defer close(r.done)
+	r.devices, r.err = d.ask(ctx, person, version, mark)
+	return slices.Clone(r.devices), r.err
+}
+
+// ask reads someone's device list in a version from their server for read,
+// which took mark before it asked.
+func (d *omemo_device) ask(ctx context.Context, person jid.JID, version string, mark uint64) ([]uint32, error) {
+	key := omemo_list_key(person, version)
 	node := omemo_legacy_list
 	if version == omemo_current {
 		node = omemo_current_list
 	}
-	// Any failure but an answer that lists nothing says nothing of the
-	// list: the one last read stands in, unless one read now is asked for.
 	items, err := d.fetch(ctx, person, node, "")
+	d.listing.Lock()
+	defer d.listing.Unlock()
+	if d.reading[key] != nil && d.writes[key] == mark {
+		delete(d.reading, key)
+	}
 	if err != nil && !omemo_unlisted(err) {
-		if row != nil && !fresh {
-			return kept(), nil
-		}
 		return nil, err
 	}
-	var out []uint32
-	if len(items) > 0 {
-		out = omemo_list_parse(items[0].Inner)
+	// A list kept since this read was asked is newer than its answer.
+	if d.writes[key] != mark {
+		return d.list_kept(person, version), nil
 	}
-	db.exec_bg("omemo lists", "insert or replace into lists (account, person, version, devices, fetched) values (?, ?, ?, ?, ?)", d.account, person.String(), version, json_encode(out), now())
+	// A refusal to show it is the person's server's word, the party
+	// encryption keeps out, so it does not take away devices once listed:
+	// the last list that named any stands.
+	if err != nil {
+		if kept := d.list_kept(person, version); len(kept) > 0 {
+			omemo_database(d.user).exec_bg("omemo lists", "update lists set fetched=? where account=? and person=? and version=?", now(), d.account, person.String(), version)
+			return kept, nil
+		}
+	}
+	out := []uint32{}
+	if len(items) > 0 {
+		out, _ = omemo_list_parse(items[0].Inner)
+	}
+	d.list_write(person, version, out)
 	return out, nil
 }
 
 // heard keeps a device list someone's server told of as it changed: the
-// account's own, published again where it no longer holds this device.
+// account's own, published again where it no longer holds this device. An
+// event that does not carry the list says only that it changed, and has
+// the list read again.
 func (d *omemo_device) heard(ctx context.Context, person jid.JID, node string, payload string) {
 	version := omemo_legacy
 	switch node {
@@ -496,10 +672,43 @@ func (d *omemo_device) heard(ctx context.Context, person jid.JID, node string, p
 	default:
 		return
 	}
-	devices := omemo_list_parse(payload)
-	omemo_database(d.user).exec_bg("omemo lists", "insert or replace into lists (account, person, version, devices, fetched) values (?, ?, ?, ?, ?)", d.account, person.Bare().String(), version, json_encode(devices), now())
-	if person.Bare().Equal(d.address) && !slices.Contains(devices, d.id) {
-		encryption_running.Go(func() { d.list_publish(context.Background(), version, append(devices, d.id)) })
+	// An event the server sends with no sender is of the account's own
+	// lists.
+	person = person.Bare()
+	if person.String() == "" {
+		person = d.address
+	}
+	devices, held := omemo_list_parse(payload)
+	if !held {
+		d.listing.Lock()
+		d.list_touch(person, version)
+		d.listing.Unlock()
+		encryption_running.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
+			defer cancel()
+			if devices, err := d.listed(ctx, person, version, true); err == nil {
+				d.relist(ctx, person, version, devices)
+			}
+		})
+		return
+	}
+	d.list_keep(person, version, devices)
+	encryption_running.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
+		defer cancel()
+		d.relist(ctx, person, version, devices)
+	})
+}
+
+// relist publishes the account's own list in a version again where it no
+// longer holds this device, unless the device took itself out as the
+// account goes.
+func (d *omemo_device) relist(ctx context.Context, person jid.JID, version string, devices []uint32) {
+	if !person.Equal(d.address) || slices.Contains(devices, d.id) || d.withdrawn.Load() {
+		return
+	}
+	if err := d.list_publish(ctx, version, append(devices, d.id)); err != nil {
+		debug("OMEMO %s: the %s device list was not published again: %v", d.address, version, err)
 	}
 }
 
@@ -540,47 +749,79 @@ func (d *omemo_device) targets(ctx context.Context, person jid.JID, fresh bool) 
 	return out, nil
 }
 
-// trusted is the user's word on a device of someone's: verified, distrusted,
-// or nothing yet.
-func (d *omemo_device) trusted(person jid.JID, id uint32) string {
-	row, _ := omemo_database(d.user).row("select trust from identities where account=? and person=? and device=?", d.account, person.String(), id)
+// trusted is the user's word on a key of a device of someone's: verified,
+// distrusted, or nothing yet.
+func (d *omemo_device) trusted(person jid.JID, id uint32, key []byte) string {
+	row, _ := omemo_database(d.user).row("select trust from identities where account=? and person=? and device=? and key=?", d.account, person.String(), id, base64.StdEncoding.EncodeToString(key))
 	return row_string(row, "trust")
 }
 
-// usable reports whether a message goes to a device: not one the user
-// distrusts, and once one of the person's devices is verified, only those
-// verified.
-func (d *omemo_device) usable(person jid.JID, id uint32) bool {
-	trust := d.trusted(person, id)
-	if trust == "distrusted" {
+// admitted answers why a key a device of someone's presents is refused, or
+// nil: a key the user distrusts, or one other than the key the user verified
+// or distrusted for the device, which whoever delivers the device's messages
+// could present as its own.
+func (d *omemo_device) admitted(person jid.JID, id uint32, key []byte) error {
+	switch d.trusted(person, id, key) {
+	case "verified":
+		return nil
+	case "distrusted":
+		return omemo_distrusted
+	}
+	if decided, _ := omemo_database(d.user).exists("select 1 from identities where account=? and person=? and device=? and key!=? and trust in ('verified', 'distrusted')", d.account, person.String(), id, base64.StdEncoding.EncodeToString(key)); decided {
+		return omemo_changed
+	}
+	return nil
+}
+
+// usable reports whether a message goes to a key of a device: one admitted,
+// and once a key of one of the person's devices is verified, only one
+// verified. A verified key is never replaced, so a device presenting another
+// key leaves the person verified.
+func (d *omemo_device) usable(person jid.JID, id uint32, key []byte) bool {
+	if d.admitted(person, id, key) != nil {
 		return false
 	}
 	verified, _ := omemo_database(d.user).exists("select 1 from identities where account=? and person=? and trust='verified'", d.account, person.String())
-	return !verified || trust == "verified"
+	return !verified || d.trusted(person, id, key) == "verified"
 }
 
-// identity keeps a device's identity as first seen. One that changes is a
-// new device to the user, whose word on the old one is dropped.
-func (d *omemo_device) remember(person jid.JID, id uint32, key []byte) {
+// remember keeps a key a device of someone's presents in a version. A key
+// not seen for the device before is a new identity, undecided, beside those
+// it had, and where it had one the apps are told its identity changed.
+func (d *omemo_device) remember(person jid.JID, id uint32, key []byte, version string) {
 	db := omemo_database(d.user)
 	encoded := base64.StdEncoding.EncodeToString(key)
-	row, _ := db.row("select key from identities where account=? and person=? and device=?", d.account, person.String(), id)
-	if row != nil && row_string(row, "key") == encoded {
+	if known, _ := db.exists("select 1 from identities where account=? and person=? and device=? and key=?", d.account, person.String(), id, encoded); known {
 		return
 	}
-	db.exec_bg("omemo identities", "insert or replace into identities (account, person, device, key, trust, created) values (?, ?, ?, ?, '', ?)", d.account, person.String(), id, encoded, now())
+	before, _ := db.exists("select 1 from identities where account=? and person=? and device=?", d.account, person.String(), id)
+	db.exec_bg("omemo identities", "insert or ignore into identities (account, person, device, key, trust, created) values (?, ?, ?, ?, '', ?)", d.account, person.String(), id, encoded, now())
+	if before {
+		d.tell([]map[string]any{{"kind": "identity", "person": "xmpp:" + person.String(), "device": strconv.FormatUint(uint64(id), 10), "version": version, "fingerprint": omemo_fingerprint(key, version)}})
+	}
 }
 
-// trust records the user's word on a device of someone's.
-func (d *omemo_device) trust(person jid.JID, id uint32, trust string) error {
-	db := omemo_database(d.user)
-	if found, _ := db.exists("select 1 from identities where account=? and person=? and device=?", d.account, person.String(), id); !found {
+// tell hands the apps events of the device's, away from whatever is under
+// way.
+func (d *omemo_device) tell(events []map[string]any) {
+	encryption_running.Go(func() { linked_inbound(d.user, d.account, "xmpp", events) })
+}
+
+// trust records the user's word on a device of someone's: on the key it last
+// presented, and where the fingerprint the user compared is given, only if
+// it is that key's.
+func (d *omemo_device) trust(person jid.JID, id uint32, trust string, fingerprint string) error {
+	key := d.identity_of(person, id)
+	if key == nil {
 		return fmt.Errorf("unknown device")
+	}
+	if fingerprint != "" && !omemo_fingerprinted(key, fingerprint) {
+		return omemo_uncompared
 	}
 	if trust == "undecided" {
 		trust = ""
 	}
-	db.exec("update identities set trust=? where account=? and person=? and device=?", trust, d.account, person.String(), id)
+	omemo_database(d.user).exec("update identities set trust=? where account=? and person=? and device=? and key=?", trust, d.account, person.String(), id, base64.StdEncoding.EncodeToString(key))
 	return nil
 }
 
@@ -591,6 +832,18 @@ func omemo_fingerprint(key []byte, version string) string {
 		return hex.EncodeToString(omemo_identity(key))
 	}
 	return hex.EncodeToString(key)
+}
+
+// omemo_fingerprinted reports whether a fingerprint as an app shows it,
+// grouped or not, is an identity's in either version.
+func omemo_fingerprinted(key []byte, fingerprint string) bool {
+	shown := strings.ToLower(strings.Map(func(r rune) rune {
+		if r == ' ' || r == ':' || r == '-' {
+			return -1
+		}
+		return r
+	}, fingerprint))
+	return shown == omemo_fingerprint(key, omemo_legacy) || shown == omemo_fingerprint(key, omemo_current)
 }
 
 // devices are someone's devices: each with its version, its fingerprint
@@ -606,18 +859,17 @@ func (d *omemo_device) devices(ctx context.Context, person jid.JID) ([]map[strin
 		key := d.identity_of(person, t.id)
 		if key == nil && !own {
 			if b, err := d.bundle(ctx, t); err == nil {
-				d.remember(person, t.id, b.identity)
+				d.remember(person, t.id, b.identity, t.version)
 				key = b.identity
 			}
 		}
 		if own {
 			key = d.identity.Public
 		}
-		fingerprint := ""
+		fingerprint, trust := "", ""
 		if key != nil {
-			fingerprint = omemo_fingerprint(key, t.version)
+			fingerprint, trust = omemo_fingerprint(key, t.version), d.trusted(person, t.id, key)
 		}
-		trust := d.trusted(person, t.id)
 		if trust == "" {
 			trust = "undecided"
 		}
@@ -626,9 +878,9 @@ func (d *omemo_device) devices(ctx context.Context, person jid.JID) ([]map[strin
 	return out, nil
 }
 
-// identity_of is a device's identity as kept, or nil.
+// identity_of is the identity a device last presented, as kept, or nil.
 func (d *omemo_device) identity_of(person jid.JID, id uint32) []byte {
-	row, _ := omemo_database(d.user).row("select key from identities where account=? and person=? and device=?", d.account, person.String(), id)
+	row, _ := omemo_database(d.user).row("select key from identities where account=? and person=? and device=? order by created desc, rowid desc limit 1", d.account, person.String(), id)
 	if row == nil {
 		return nil
 	}
@@ -797,10 +1049,18 @@ type omemo_element struct {
 }
 
 // wanted reports whether a message to people goes encrypted: each of them
-// has a device. It fails where someone's devices cannot be read and never
-// were, since whether they would be cannot then be told.
-func (d *omemo_device) wanted(ctx context.Context, people []jid.JID) (bool, error) {
+// has a device. people is nil where a room shows someone only by their nick.
+// It fails where someone's devices cannot be read and never were, since
+// whether they would be cannot then be told; and where the conversation was
+// encrypted and someone can no longer be encrypted to - a person the account
+// had a session or an identity for, or anyone in a room that went encrypted
+// - unless the user chose to send in the clear.
+func (d *omemo_device) wanted(ctx context.Context, people []jid.JID, room string, clear bool) (bool, error) {
+	sealed := room != "" && d.encrypted(room)
 	if len(people) == 0 {
+		if sealed && !clear {
+			return false, omemo_downgrade
+		}
 		return false, nil
 	}
 	for _, person := range people {
@@ -810,16 +1070,47 @@ func (d *omemo_device) wanted(ctx context.Context, people []jid.JID) (bool, erro
 			return false, err
 		}
 		if len(targets) == 0 {
+			if !clear && (sealed || (room == "" && d.held(person))) {
+				return false, omemo_downgrade
+			}
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-// seal encrypts a message's body for every usable device of the people given
-// and of the account's own: the encrypted elements it is sent with. In a
-// room OMEMO 2's envelope names the room.
-func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, body string) (string, error) {
+// held reports whether the account has had a session with, or kept an
+// identity of, a device of someone's.
+func (d *omemo_device) held(person jid.JID) bool {
+	db := omemo_database(d.user)
+	if found, _ := db.exists("select 1 from sessions where account=? and person=?", d.account, person.String()); found {
+		return true
+	}
+	found, _ := db.exists("select 1 from identities where account=? and person=?", d.account, person.String())
+	return found
+}
+
+// encrypted reports whether a room went encrypted for the account: a message
+// of its went encrypted, or one encrypted was read. Kept among the rooms the
+// account found encrypted, whose encryption cannot be turned off.
+func (d *omemo_device) encrypted(room string) bool {
+	found, _ := omemo_database(d.user).exists("select 1 from rooms where account=? and room=?", d.account, room)
+	return found
+}
+
+// sealed keeps a room as gone encrypted.
+func (d *omemo_device) sealed(room string) {
+	if room != "" && !d.encrypted(room) {
+		omemo_database(d.user).exec_bg("omemo rooms", "insert or ignore into rooms (account, room, content, created) values (?, ?, ?, ?)", d.account, room, json_encode(map[string]any{"algorithm": "omemo"}), now())
+	}
+}
+
+// seal encrypts a message for every usable device of the people given and of
+// the account's own: the encrypted elements it is sent with. The original
+// version carries its text alone; OMEMO 2's envelope carries what the
+// message replies to and corrects as well, and in a room names the room.
+func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, o omemo_outgoing) (string, error) {
+	body := o.body
 	if err := d.announce(ctx, false); err != nil {
 		return "", err
 	}
@@ -859,24 +1150,27 @@ func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, 
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	var targets []omemo_target
-	reached := false
+	// reached is a device of theirs with a session; begun one whose bundle
+	// the user's trust allowed, though its session may not have been kept.
+	reached, begun := false, false
 	for _, t := range found {
 		person := t.person
-		if !d.usable(person, t.id) {
-			continue
-		}
-		if d.session(t.version, person, t.id) == nil {
+		if s := d.session(t.version, person, t.id); s != nil {
+			if !d.usable(person, t.id, s.Identity) {
+				continue
+			}
+		} else {
 			b := bundles[t.key()]
 			if b == nil {
 				continue
 			}
-			if known := d.identity_of(person, t.id); known != nil && !slices.Equal(known, b.identity) {
-				d.remember(person, t.id, b.identity)
-				if !d.usable(person, t.id) {
-					continue
-				}
+			// A bundle whose identity is not the one the user decided on
+			// for the device begins no session.
+			d.remember(person, t.id, b.identity, t.version)
+			if !d.usable(person, t.id, b.identity) {
+				continue
 			}
-			d.remember(person, t.id, b.identity)
+			begun = begun || !person.Equal(d.address)
 			s, err := omemo_begin(t.version, d.identity, b)
 			if err == nil {
 				err = d.keep(person, t.id, s)
@@ -891,8 +1185,14 @@ func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, 
 			reached = true
 		}
 	}
+	// None of their devices listed has a session or a bundle the user's
+	// trust allows: what the conversation goes as is the caller's to judge.
+	// One whose session could not be kept here is this server's failure.
+	if !reached && !begun {
+		return "", omemo_unreachable
+	}
 	if !reached {
-		return "", fmt.Errorf("no device of theirs can be encrypted to")
+		return "", fmt.Errorf("no session with a device of theirs could be kept")
 	}
 	// Whether a key went to a device of theirs: one whose session could not
 	// be kept goes without, and a message no device of theirs can read is
@@ -929,7 +1229,7 @@ func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, 
 		if to == "" && len(people) > 0 {
 			to = people[0].String()
 		}
-		material, payload := omemo_envelope(`<body xmlns="jabber:client">`+xmpp_escape(body)+`</body>`, d.address.String(), to)
+		material, payload := omemo_envelope(o.content(), d.address.String(), to)
 		groups := map[string]*strings.Builder{}
 		var order []string
 		for _, t := range current {
@@ -959,7 +1259,34 @@ func (d *omemo_device) seal(ctx context.Context, people []jid.JID, room string, 
 	if !encrypted {
 		return "", fmt.Errorf("no device of theirs could be encrypted to")
 	}
+	d.sealed(room)
 	return out, nil
+}
+
+// An omemo_outgoing is a message of a conversation as it goes: its text, or
+// a file by its address; the message it replies to and the one it corrects,
+// which OMEMO 2's envelope carries as the stanza does, since a copy outside
+// the encryption is not taken from a message that has one inside; and
+// whether the user chose to send it in the clear where the conversation was
+// encrypted and can no longer be.
+type omemo_outgoing struct {
+	body    string
+	file    string
+	reply   string
+	correct string
+	clear   bool
+}
+
+// content is what OMEMO 2's envelope carries of a message.
+func (o omemo_outgoing) content() string {
+	content := `<body xmlns="jabber:client">` + xmpp_escape(o.body) + `</body>`
+	if o.correct != "" {
+		content += `<replace xmlns="urn:xmpp:message-correct:0" id="` + xmpp_escape(o.correct) + `"/>`
+	}
+	if o.reply != "" {
+		content += `<reply xmlns="urn:xmpp:reply:0" id="` + xmpp_escape(o.reply) + `"/>`
+	}
+	return content
 }
 
 // encrypt encrypts a message's key material for a device on its session.
@@ -986,25 +1313,38 @@ type omemo_opened struct {
 	transport bool
 }
 
+// An omemo_arrival is where a message came from and what it came as: the
+// person who sent it (in a room the person the room shows them to be), the
+// room or "", whom OMEMO 2's envelope must name it for, and the id the apps
+// know it by.
+type omemo_arrival struct {
+	sender jid.JID
+	room   string
+	to     string
+	id     string
+}
+
 // open decrypts a message sent to the device by someone, from the encrypted
 // elements it came with, in the version they hold a key for the device in.
-// In a room the sender is the person the room shows them to be. It asks
-// nothing of the network, running as the message is read from it; what it
-// sends afterwards goes once it returns.
-func (d *omemo_device) open(sender jid.JID, room string, latest *omemo_element, original *omemo_element) (*omemo_opened, error) {
+// It asks nothing of the network, running as the message is read from it;
+// what it sends afterwards goes once it returns.
+func (d *omemo_device) open(a omemo_arrival, latest *omemo_element, original *omemo_element) (*omemo_opened, error) {
 	d.lock.Lock()
 	var opened *omemo_opened
 	var answer *omemo_target
 	var err error = omemo_refused
 	if latest != nil {
-		opened, answer, err = d.open_version(omemo_current, sender, room, latest)
+		opened, answer, err = d.open_version(omemo_current, a, latest)
 	}
 	if opened == nil && original != nil {
-		opened, answer, err = d.open_version(omemo_legacy, sender, room, original)
+		opened, answer, err = d.open_version(omemo_legacy, a, original)
 	}
 	d.lock.Unlock()
 	if opened == nil {
 		return nil, err
+	}
+	if !opened.transport {
+		d.sealed(a.room)
 	}
 	// A session another device began is answered at once, so it stops
 	// sending its key exchange; the one-time pre-key it used is replaced.
@@ -1021,7 +1361,8 @@ func (d *omemo_device) open(sender jid.JID, room string, latest *omemo_element, 
 // open_version decrypts a message's element of a version where it holds a
 // key for the device, answering a device to send a key transport to where
 // the message began a session.
-func (d *omemo_device) open_version(version string, sender jid.JID, room string, e *omemo_element) (*omemo_opened, *omemo_target, error) {
+func (d *omemo_device) open_version(version string, a omemo_arrival, e *omemo_element) (*omemo_opened, *omemo_target, error) {
+	sender := a.sender
 	sid64, err := strconv.ParseUint(e.Header.SID, 10, 32)
 	if err != nil {
 		return nil, nil, omemo_refused
@@ -1050,22 +1391,22 @@ func (d *omemo_device) open_version(version string, sender jid.JID, room string,
 	if text == "" {
 		return nil, nil, omemo_missed
 	}
-	if d.trusted(sender, sid) == "distrusted" {
-		return nil, nil, fmt.Errorf("the user distrusts the sending device")
-	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
 	if err != nil {
 		return nil, nil, omemo_refused
 	}
 	digest := sha256.Sum256(append([]byte(version+"|"+sender.String()+"|"), raw...))
 	db := omemo_database(d.user)
-	// A message read before, as an archive gives it again.
-	if row, _ := db.row("select body from opened where account=? and digest=?", d.account, hex.EncodeToString(digest[:])); row != nil {
+	s := d.session(version, sender, sid)
+	// A message read before, as an archive gives it again: only as the
+	// message it came as, and not from a device distrusted since. Under
+	// another id it is the same keys sent again, which the session refuses,
+	// a message key being used once.
+	if row, _ := db.row("select body from opened where account=? and digest=? and message=?", d.account, hex.EncodeToString(digest[:]), a.id); row != nil && (s == nil || d.trusted(sender, sid, s.Identity) != "distrusted") {
 		return &omemo_opened{version: version, content: row_string(row, "body")}, nil, nil
 	}
 	var material []byte
 	var answer *omemo_target
-	s := d.session(version, sender, sid)
 	if kex || (version == omemo_current && len(raw) > 0 && raw[0] == 0x08) {
 		k, err := omemo_kex_parse(version, raw)
 		if err != nil {
@@ -1075,6 +1416,13 @@ func (d *omemo_device) open_version(version string, sender jid.JID, room string,
 			return nil, nil, err
 		}
 		if s == nil || !slices.Equal(s.Base, k.base) {
+			// A new session, from a key the user has not refused for the
+			// device; one refused replaces none, and is kept for the user
+			// to decide on.
+			if err := d.admitted(sender, sid, k.identity); err != nil {
+				d.remember(sender, sid, k.identity, version)
+				return nil, nil, err
+			}
 			signed, _ := db.row("select key from signed where account=? and id=?", d.account, k.signed)
 			if signed == nil {
 				return nil, nil, fmt.Errorf("the key exchange names an unknown signed pre-key")
@@ -1103,9 +1451,7 @@ func (d *omemo_device) open_version(version string, sender jid.JID, room string,
 			if err := d.keep(sender, sid, s); err != nil {
 				return nil, nil, err
 			}
-			if known := d.identity_of(sender, sid); known == nil || !slices.Equal(known, k.identity) {
-				d.remember(sender, sid, k.identity)
-			}
+			d.remember(sender, sid, k.identity, version)
 			if k.prekey != 0 {
 				db.exec_bg("omemo prekeys", "delete from prekeys where account=? and id=?", d.account, k.prekey)
 			}
@@ -1117,6 +1463,9 @@ func (d *omemo_device) open_version(version string, sender jid.JID, room string,
 plain:
 	if s == nil {
 		return nil, nil, fmt.Errorf("no session with the sending device")
+	}
+	if err := d.admitted(sender, sid, s.Identity); err != nil {
+		return nil, nil, err
 	}
 	material, err = s.decrypt(d.identity.Public, raw)
 	if err != nil {
@@ -1138,13 +1487,47 @@ payload:
 		iv, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(e.Header.IV))
 		content, err = omemo_gcm_open(material, iv, sealed)
 	} else {
-		content, err = omemo_unenvelope(material, sealed, sender.String(), room, d.address.String())
+		content, err = omemo_unenvelope(material, sealed, sender.String(), a.room, a.to)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	db.exec_bg("omemo opened", "insert or replace into opened (account, digest, body, created) values (?, ?, ?, ?)", d.account, hex.EncodeToString(digest[:]), content, now())
+	d.prune()
+	db.exec_bg("omemo opened", "insert or replace into opened (account, digest, message, body, created) values (?, ?, ?, ?, ?)", d.account, hex.EncodeToString(digest[:]), a.id, content, now())
 	return &omemo_opened{version: version, content: content}, answer, nil
+}
+
+// prune lets the messages the device read go once older than omemo_kept, at
+// most once in omemo_pruning: by then the archive has long given them back,
+// and one given again after is refused by its session, which chat has
+// already, by its id.
+func (d *omemo_device) prune() {
+	last := d.pruned.Load()
+	if last > now()-omemo_pruning || !d.pruned.CompareAndSwap(last, now()) {
+		return
+	}
+	omemo_database(d.user).exec_bg("omemo opened", "delete from opened where account=? and created<?", d.account, now()-omemo_kept)
+}
+
+// omemo_withdrawals lets go what an account's device read of each message
+// withdrawn among the events the apps are told: the apps keep a message
+// withdrawn no longer, so neither does the device. A withdrawal the apps do
+// not take leaves the message they have, which an archive giving it again
+// cannot change, it being known by its id.
+func omemo_withdrawals(user *User, account string, events []map[string]any) {
+	var db *DB
+	for _, event := range events {
+		id, _ := event["id"].(string)
+		if event["kind"] != "delete" || id == "" {
+			continue
+		}
+		if db == nil {
+			if db = omemo_database(user); db == nil {
+				return
+			}
+		}
+		db.exec_bg("omemo opened", "delete from opened where account=? and message=?", account, id)
+	}
 }
 
 // answer sends an empty message to a device that began a session, which
@@ -1257,8 +1640,11 @@ func omemo_envelope(content string, from string, to string) ([]byte, string) {
 }
 
 // omemo_unenvelope decrypts OMEMO 2's payload and answers what its envelope
-// holds, checking it came from the sender and, in a room, was for it.
-func omemo_unenvelope(material []byte, sealed []byte, sender string, room string, own string) (string, error) {
+// holds, which must name whom it came from and whom it was for (XEP-0384's
+// profile of the envelope requires both): the sender, and the room for a
+// room's message, else the address to given, so that what was encrypted for
+// one conversation is not shown as another's.
+func omemo_unenvelope(material []byte, sealed []byte, sender string, room string, to string) (string, error) {
 	if len(material) != 48 {
 		return "", omemo_refused
 	}
@@ -1285,57 +1671,50 @@ func omemo_unenvelope(material []byte, sealed []byte, sender string, room string
 	if xml.Unmarshal(plain, &envelope) != nil {
 		return "", omemo_refused
 	}
-	if from, err := jid.Parse(envelope.From.JID); envelope.From.JID != "" && (err != nil || from.Bare().String() != sender) {
+	if from, err := jid.Parse(envelope.From.JID); err != nil || envelope.From.JID == "" || from.Bare().String() != sender {
 		return "", fmt.Errorf("the envelope names another sender")
 	}
-	if to, err := jid.Parse(envelope.To.JID); room != "" && envelope.To.JID != "" && (err != nil || to.Bare().String() != room) {
-		return "", fmt.Errorf("the envelope names another room")
+	expected := to
+	if room != "" {
+		expected = room
+	}
+	if named, err := jid.Parse(envelope.To.JID); err != nil || envelope.To.JID == "" || expected == "" || named.Bare().String() != expected {
+		return "", fmt.Errorf("the envelope was for another conversation")
 	}
 	return envelope.Content.Inner, nil
 }
 
 // === Messages of conversations ===
 
-// omemo_apply gives a message what its device read: its body, and in OMEMO
-// 2 the elements its envelope protected, of those a message carries in the
-// clear only where it does not carry them.
+// omemo_apply gives a message what its device read in a version: its body,
+// and in OMEMO 2 what its envelope protected - its correction, reply,
+// reactions, withdrawal, file links and fallbacks - in place of what the
+// stanza carries outside the encryption, which any server on the way can
+// add. The original version protects the body alone, so what the stanza
+// carries stands beside it.
 func omemo_apply(m *xmpp_message, version string, content string) {
+	m.version = version
 	if version == omemo_legacy {
 		m.opened = &content
 		return
 	}
 	var inner xmpp_message
 	if xml.Unmarshal([]byte(`<message xmlns="jabber:client">`+content+`</message>`), &inner) != nil {
-		empty := ""
-		m.opened = &empty
-		return
+		inner = xmpp_message{}
 	}
 	body := inner.Body
 	m.opened = &body
-	if m.Replace == nil {
-		m.Replace = inner.Replace
-	}
-	if m.Reply == nil {
-		m.Reply = inner.Reply
-	}
-	if m.Reactions == nil {
-		m.Reactions = inner.Reactions
-	}
-	if m.Retract == nil {
-		m.Retract = inner.Retract
-	}
-	if len(m.Links) == 0 {
-		m.Links = inner.Links
-	}
-	m.Fallbacks = append(m.Fallbacks, inner.Fallbacks...)
+	m.Replace, m.Reply, m.Reactions, m.Retract, m.Fasten = inner.Replace, inner.Reply, inner.Reactions, inner.Retract, inner.Fasten
+	m.Links, m.Fallbacks = inner.Links, inner.Fallbacks
 }
 
 // omemo_read decrypts an encrypted message of an account's as it comes, from
 // the person who sent it - in a room, the person the room shows them to be -
 // and gives the message what it carried. A message that cannot be read
-// stays encrypted; one that carried only keys is marked so. archive is the id
-// an archive gave the message, which names it where nothing else does. It
-// asks nothing of the network.
+// stays encrypted, marked with why where the user's word on the device
+// refused it; one that carried only keys is marked so. archive is the id an
+// archive gave the message, which names it where nothing else does. It asks
+// nothing of the network.
 func omemo_read(user *User, account string, m *xmpp_message, sender jid.JID, room string, archive string) {
 	if m.OMEMO == nil && m.OMEMO2 == nil {
 		return
@@ -1344,9 +1723,25 @@ func omemo_read(user *User, account string, m *xmpp_message, sender jid.JID, roo
 	if err != nil {
 		return
 	}
-	opened, err := d.open(sender.Bare(), room, m.OMEMO2, m.OMEMO)
+	// OMEMO 2's envelope names whom the message was for: the room, else the
+	// account, or for a copy of what the account sent, the person it went
+	// to.
+	to := d.address.String()
+	if sender.Bare().Equal(d.address) {
+		to = ""
+		if person, err := jid.Parse(m.To); err == nil {
+			to = person.Bare().String()
+		}
+	}
+	opened, err := d.open(omemo_arrival{sender: sender.Bare(), room: room, to: to, id: m.identifier(archive)}, m.OMEMO2, m.OMEMO)
 	if err != nil {
 		debug("OMEMO %s: message from %s not decrypted: %v", d.address, sender, err)
+		switch {
+		case errors.Is(err, omemo_distrusted):
+			m.refused = "distrusted"
+		case errors.Is(err, omemo_changed):
+			m.refused = "changed"
+		}
 		// One sent for the account's devices of the time can be read by none
 		// made since (xmpp_events).
 		if errors.Is(err, omemo_missed) {
@@ -1398,6 +1793,7 @@ func omemo_withdraw(ctx context.Context, user *User, account string) {
 	if err != nil {
 		return
 	}
+	d.withdrawn.Store(true)
 	for _, version := range []string{omemo_legacy, omemo_current} {
 		listed, err := d.listed(ctx, d.address, version, true)
 		if err != nil || !slices.Contains(listed, d.id) {
@@ -1536,51 +1932,97 @@ func omemo_sender(account string, room string, nick string) (jid.JID, bool) {
 	return parsed, err == nil
 }
 
-// omemo_seal_message encrypts a message of a conversation where it goes
+// omemo_seal_outgoing encrypts a message of a conversation where it goes
 // encrypted, answering its encrypted elements, or "" where it goes in the
-// clear: its text, or a file shared encrypted by its address.
-func omemo_seal_message(ctx context.Context, user *User, account string, to jid.JID, room bool, body string, file string) (string, error) {
+// clear: its text, or a file shared encrypted by its address. A conversation
+// that was encrypted and can no longer be encrypted to everyone in it is
+// refused with omemo_downgrade, unless the user chose the clear.
+func omemo_seal_outgoing(ctx context.Context, user *User, account string, to jid.JID, room bool, o omemo_outgoing) (string, error) {
 	people := omemo_people(account, to, room)
 	d, err := omemo_device_of(user, account)
 	if err != nil {
 		return "", nil
 	}
+	destination := ""
+	if room {
+		destination = to.Bare().String()
+	}
 	// Nothing goes in the clear to someone who may read only encrypted.
-	wanted, err := d.wanted(ctx, people)
+	wanted, err := d.wanted(ctx, people, destination, o.clear)
+	if errors.Is(err, omemo_downgrade) {
+		return "", err
+	}
 	if err != nil {
 		return "", fmt.Errorf("their encryption devices could not be read: %w", err)
 	}
 	if !wanted {
 		return "", nil
 	}
-	if file != "" {
-		key := encryption_aesgcm(encryption_kept(user, account, file, encryption_unsent))
+	if o.file != "" {
+		key := encryption_aesgcm(encryption_kept(user, account, o.file, encryption_unsent))
 		if key == "" {
+			// A file the user chose to send in the clear went up so.
+			if o.clear {
+				return "", nil
+			}
 			return "", fmt.Errorf("a file for an encrypted conversation must be uploaded for it")
 		}
-		u, err := url.Parse(file)
+		u, err := url.Parse(o.file)
 		if err != nil {
 			return "", err
 		}
 		u.Scheme, u.Fragment = "aesgcm", key
-		body = u.String()
+		o.body = u.String()
 	}
-	destination := ""
-	if room {
-		destination = to.Bare().String()
+	sealed, err := d.seal(ctx, people, destination, o)
+	if !errors.Is(err, omemo_unreachable) {
+		return sealed, err
 	}
-	return d.seal(ctx, people, destination, body)
+	// The lists kept may name devices since gone: they are read again, and
+	// the conversation judged by what they name now.
+	for _, person := range people {
+		if _, err := d.targets(ctx, person, true); err != nil {
+			return "", fmt.Errorf("their encryption devices could not be read: %w", err)
+		}
+	}
+	wanted, err = d.wanted(ctx, people, destination, o.clear)
+	if errors.Is(err, omemo_downgrade) {
+		return "", err
+	}
+	if err != nil {
+		return "", fmt.Errorf("their encryption devices could not be read: %w", err)
+	}
+	if wanted {
+		sealed, err = d.seal(ctx, people, destination, o)
+		if !errors.Is(err, omemo_unreachable) {
+			return sealed, err
+		}
+	}
+	if !wanted || o.clear {
+		return "", nil
+	}
+	// Their devices are listed and none can be encrypted to: where the
+	// conversation was encrypted, the message goes in the clear only by the
+	// user's choice.
+	if d.encrypted(destination) || slices.ContainsFunc(people, d.held) {
+		return "", omemo_downgrade
+	}
+	return "", err
 }
 
 // omemo_encrypted reports whether a conversation's messages go encrypted:
-// where that cannot be told, a file for it goes encrypted, since its message
-// will not go in the clear.
+// where that cannot be told, or it was encrypted and can no longer be, a
+// file for it goes encrypted, since its message will not go in the clear.
 func omemo_encrypted(ctx context.Context, user *User, account string, to jid.JID, room bool) bool {
 	d, err := omemo_device_of(user, account)
 	if err != nil {
 		return false
 	}
-	wanted, err := d.wanted(ctx, omemo_people(account, to, room))
+	destination := ""
+	if room {
+		destination = to.Bare().String()
+	}
+	wanted, err := d.wanted(ctx, omemo_people(account, to, room), destination, false)
 	return wanted || err != nil
 }
 

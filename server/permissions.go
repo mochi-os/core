@@ -11,13 +11,17 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
 
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
+	"golang.org/x/net/publicsuffix"
 )
 
 // Permission defines a permission with its restriction level and admin requirement
@@ -195,8 +199,10 @@ var api_permission = sls.FromStringDict(sl.String("mochi.permission"), sl.String
 })
 
 // permissions_named lists the permissions that name an object after a colon:
-// url:<domain> and account:<id>. The wildcard object "*" makes each restricted,
-// a specific object is standard, and none needs the administrator role.
+// url:<domain> and account:<id>. The wildcard object "*" makes each restricted;
+// a url: object is standard only where domain_grantable says so, an account:
+// object only while it names one of the user's accounts (account_owned). None
+// needs the administrator role.
 var permissions_named = []string{"url", "account"}
 
 // permission_named returns the name and object of a permission that names an
@@ -211,10 +217,15 @@ func permission_named(permission string) (name, object string, ok bool) {
 }
 
 // permission_restricted returns whether a permission is restricted.
-// Dynamic permissions: url:* and account:* are restricted, url:<domain> and
-// account:<id> are standard.
+// Dynamic permissions: url:* and account:* are restricted, as is a url: object
+// that is not a grantable host; any other url:<domain> or account:<id> is
+// standard. Whether the id is one of the user's accounts needs the user, so
+// api_permission_level and permission_grant check that.
 func permission_restricted(name string) bool {
-	if _, object, ok := permission_named(name); ok {
+	if named, object, ok := permission_named(name); ok {
+		if named == "url" {
+			return !domain_grantable(object)
+		}
 		return object == "*"
 	}
 
@@ -354,13 +365,65 @@ func domain_matches(permission_domain, request_domain string) bool {
 		return true
 	}
 
-	// Subdomain match: "url:github.com" allows "api.github.com"
-	// Must end with ".github.com" (note the dot prefix)
-	if strings.HasSuffix(request_domain, "."+permission_domain) {
-		return true
+	// Only a grantable host name is a parent: a grant for a public suffix, a
+	// single label or an empty host matches that host alone, and so does one
+	// for a host that is only itself (an IP literal, localhost). No grantable
+	// name is the end of an IP address, whose last label is a number.
+	if !domain_grantable(permission_domain) || domain_single(permission_domain) {
+		return false
 	}
 
-	return false
+	// Subdomain match: "url:github.com" allows "api.github.com"
+	// Must end with ".github.com" (note the dot prefix)
+	return strings.HasSuffix(request_domain, "."+permission_domain)
+}
+
+// domain_grantable reports whether a url: permission's object is a host an
+// app may be granted through the consent dialog, and so one that may stand as
+// the parent of other hosts: a lower-case host name of letters, digits,
+// hyphens and underscores whose last label is not a number and which is not
+// itself a public suffix (com, co.uk, github.io; a single label always is
+// one). An IP literal or localhost is grantable too, and matches only itself.
+// Anything else - empty, one label, a suffix, free text - would grant every
+// host under it.
+func domain_grantable(host string) bool {
+	if domain_single(host) {
+		return true
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if label == "" {
+			return false
+		}
+		for _, c := range label {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+				return false
+			}
+		}
+	}
+	if strings.Trim(labels[len(labels)-1], "0123456789") == "" {
+		return false
+	}
+	suffix, _ := publicsuffix.PublicSuffix(host)
+	return suffix != host
+}
+
+// domain_single reports whether a host names one machine and is the parent of
+// none: an IP literal, or localhost, the name reserved for the loopback
+// address.
+func domain_single(host string) bool {
+	return net.ParseIP(host) != nil || host == "localhost"
+}
+
+// account_owned reports whether an id names one of the user's accounts.
+func account_owned(u *User, id string) bool {
+	if u == nil || id == "" {
+		return false
+	}
+	db := db_user(u, "user")
+	defer db.close()
+	owned, _ := db.exists("select 1 from accounts where id=?", id)
+	return owned
 }
 
 // app_is_internal returns true for Go-based internal apps that bypass permission checks
@@ -431,17 +494,24 @@ func permission_seeded(u *User, db *DB, app_id string, name string, object strin
 	return false
 }
 
-// permission_grant grants a permission to an app for a user
-func permission_grant(u *User, app_id string, permission string) {
+// permission_grant grants a permission to an app for a user. An account
+// permission names one of the user's own accounts, or every account (*): a
+// grant for any other id is refused rather than left to become live when an
+// account of that id appears.
+func permission_grant(u *User, app_id string, permission string) error {
 	if u == nil {
-		return
+		return fmt.Errorf("no user")
 	}
 
 	name, object := permission_split(permission)
+	if name == "account" && object != "*" && !account_owned(u, object) {
+		return fmt.Errorf("account %q is not one of the user's accounts", object)
+	}
 
 	db := db_user(u, "user")
 	defer db.close()
 	db.permissions_upsert(app_id, name, object, 1)
+	return nil
 }
 
 // permission_revoke revokes a permission from an app for a user
@@ -520,7 +590,8 @@ func (db *DB) apps_setup() {
 }
 
 // app_user_setup grants default permissions when a user first accesses an app.
-// Tracks the number of default permissions so new ones are applied after server updates.
+// Records a digest of the default set so a changed set, even one of the same
+// size, is applied after a server update.
 func app_user_setup(u *User, app_id string) {
 	if u == nil || app_id == "" {
 		return
@@ -537,10 +608,10 @@ func app_user_setup(u *User, app_id string) {
 	defer db.close()
 
 	defaults := apps_default_get(app_id)
-	expected := len(defaults) + 1
+	expected := permissions_digest(defaults)
 
 	// Check if already set up with the current set of default permissions
-	setup := db.integer("select setup from apps where app=?", app_id)
+	setup := db.integer64("select setup from apps where app=?", app_id)
 	if setup == expected {
 		return
 	}
@@ -552,11 +623,25 @@ func app_user_setup(u *User, app_id string) {
 		db.permissions_default(app_id, p.Permission, p.Object)
 	}
 
-	// Record permission count so we detect when defaults change. The counter is an
-	// optimisation only - it says the current default set has already been seeded,
-	// so the loop above is skipped on later calls. The permissions rows themselves
-	// are the authoritative state.
+	// Record the set's digest so we detect when defaults change. It is an
+	// optimisation only - it says the current default set has already been
+	// seeded, so the loop above is skipped on later calls. The permissions rows
+	// themselves are the authoritative state. A row written before the digest
+	// holds the set's size plus one, so it is seeded once more.
 	db.exec("replace into apps (app, setup) values (?, ?)", app_id, expected)
+}
+
+// permissions_digest identifies a default-permission set by its content: 63
+// bits of the SHA-256 of its sorted permission:object pairs, so it fits the
+// signed integer setup column and is never negative.
+func permissions_digest(defaults []struct{ Permission, Object string }) int64 {
+	pairs := make([]string, 0, len(defaults))
+	for _, p := range defaults {
+		pairs = append(pairs, p.Permission+":"+p.Object)
+	}
+	slices.Sort(pairs)
+	sum := sha256.Sum256([]byte(strings.Join(pairs, "\n")))
+	return int64(binary.BigEndian.Uint64(sum[:8]) >> 1)
 }
 
 // apps_default_get returns the default permissions for an app.
@@ -739,7 +824,7 @@ func api_permission_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	return sl.False, nil
 }
 
-// mochi.permission.grant(app, permission) -> None: Grant a permission (requires permission/manage)
+// mochi.permission.grant(app, permission) -> None: Grant a permission (requires permissions/write)
 func api_permission_grant(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 2 {
 		return sl_error(fn, "syntax: <app: string>, <permission: string>")
@@ -765,11 +850,13 @@ func api_permission_grant(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "no user")
 	}
 
-	permission_grant(user, app_id, permission)
+	if err := permission_grant(user, app_id, permission); err != nil {
+		return sl_error(fn, "%v", err)
+	}
 	return sl.None, nil
 }
 
-// mochi.permission.revoke(app, permission) -> None: Revoke a permission (requires permission/manage)
+// mochi.permission.revoke(app, permission) -> None: Revoke a permission (requires permissions/write)
 func api_permission_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 2 {
 		return sl_error(fn, "syntax: <app: string>, <permission: string>")
@@ -790,10 +877,10 @@ func api_permission_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "%v", err)
 	}
 
-	// Prevent an app from revoking its own permission/manage (prevents lockout)
+	// Prevent an app from revoking its own permissions/write (prevents lockout)
 	calling_app, _ := t.Local("app").(*App)
 	if permission == "permissions/write" && calling_app != nil && calling_app.id == app_id {
-		return sl_error(fn, "cannot revoke permission/manage from self")
+		return sl_error(fn, "cannot revoke permissions/write from self")
 	}
 
 	user := principal_caller(t)
@@ -806,7 +893,7 @@ func api_permission_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 }
 
 // mochi.permission.list(app) -> list: List permissions for an app.
-// Apps can list their own permissions freely, but require permission/manage to list other apps.
+// Apps can list their own permissions freely, but require permissions/read to list other apps.
 func api_permission_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <app: string>")
@@ -825,7 +912,7 @@ func api_permission_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	// Check if requesting permissions for a different app
 	calling_app, _ := t.Local("app").(*App)
 	if calling_app == nil || calling_app.id != app_id {
-		// Require permission/manage to list other apps' permissions
+		// Require permissions/read to list other apps' permissions
 		if err := require_permission(t, fn, "permissions/read"); err != nil {
 			return nil, err
 		}
@@ -892,6 +979,11 @@ func api_permission_level(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl.String("administrator"), nil
 	}
 	if permission_restricted(permission) {
+		return sl.String("restricted"), nil
+	}
+	// An account permission is standard only for one of the caller's own
+	// accounts; permission_grant would refuse any other.
+	if name, object, ok := permission_named(permission); ok && name == "account" && !account_owned(principal_caller(t), object) {
 		return sl.String("restricted"), nil
 	}
 	return sl.String("standard"), nil

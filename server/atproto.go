@@ -338,47 +338,51 @@ func atproto_account_remove(user *User, id string) {
 	repository_delete(user, id)
 }
 
-// atproto_profile_media asks the app that describes people (people, through
-// profile/media) for the person's avatar and banner as bytes, each
-// {data, type}, for the profile record's blobs.
+// atproto_profile_media asks the app that describes people (the people
+// service's, through profile/media) for the person's avatar and banner as
+// bytes, each {data, type}, for the profile record's blobs.
 func atproto_profile_media(user *User) map[string]any {
 	person := ""
 	if identity := user.identity(); identity != nil {
 		person = identity.ID
 	}
-	for _, a := range apps_for_function(user, "profile/media") {
-		result, err := activitypub_call(user, a, "profile/media", Map{"person": person})
-		if err != nil {
-			debug("Profile media from %s: %v", a.id, err)
-			continue
-		}
-		if media, ok := result.(map[string]any); ok {
-			return media
-		}
+	a := app_for_function(user, "profile/media")
+	if a == nil {
+		return map[string]any{}
+	}
+	result, err := activitypub_call(user, a, "profile/media", Map{"person": person})
+	if err != nil {
+		debug("Profile media from %s: %v", a.id, err)
+		return map[string]any{}
+	}
+	if media, ok := result.(map[string]any); ok {
+		return media
 	}
 	return map[string]any{}
 }
 
 // atproto_profile_pinned is the post an account's profile pins, as the
-// reference the record carries: the first of the posts the apps name through
-// atproto/featured, newest pin first, that is a post in the account's own
-// repository. Bluesky pins one post; nil when there is none.
+// reference the record carries: the first of the posts the feeds service's app
+// names through atproto/featured, newest pin first, that is a post in the
+// account's own repository. Bluesky pins one post; nil when there is none.
 func atproto_profile_pinned(user *User, id string, did string) map[string]any {
 	prefix := "at://" + did + "/app.bsky.feed.post/"
-	for _, a := range apps_for_function(user, "atproto/featured") {
-		result, err := activitypub_call(user, a, "atproto/featured", Map{"account": id})
-		if err != nil {
-			debug("Bluesky featured from %s: %v", a.id, err)
+	a := app_for_function(user, "atproto/featured")
+	if a == nil {
+		return nil
+	}
+	result, err := activitypub_call(user, a, "atproto/featured", Map{"account": id})
+	if err != nil {
+		debug("Bluesky featured from %s: %v", a.id, err)
+		return nil
+	}
+	for _, uri := range object_strings(result) {
+		rkey, found := strings.CutPrefix(uri, prefix)
+		if !found {
 			continue
 		}
-		for _, uri := range object_strings(result) {
-			rkey, found := strings.CutPrefix(uri, prefix)
-			if !found {
-				continue
-			}
-			if c, _ := repository_record(user, id, "app.bsky.feed.post", rkey); c != "" {
-				return map[string]any{"uri": uri, "cid": c}
-			}
+		if c, _ := repository_record(user, id, "app.bsky.feed.post", rkey); c != "" {
+			return map[string]any{"uri": uri, "cid": c}
 		}
 	}
 	return nil
@@ -1744,10 +1748,10 @@ func atproto_describe_generator(c *gin.Context) {
 	c.JSON(http.StatusOK, map[string]any{"did": "did:web:" + activitypub_host(c), "feeds": atproto_generators()})
 }
 
-// atproto_skeleton answers a feed's skeleton: the app that published the
-// generator record names the posts, through the manifest function
-// atproto/skeleton, given the account, the feed's URI, the cursor and the
-// limit, and answers {posts: [uri, ...], cursor}.
+// atproto_skeleton answers a feed's skeleton: the feeds service's app, which
+// publishes the generator records, names the posts through the manifest
+// function atproto/skeleton, given the account, the feed's URI, the cursor and
+// the limit, and answers {posts: [uri, ...], cursor}.
 func atproto_skeleton(c *gin.Context) {
 	feed := strings.TrimSpace(c.Query("feed"))
 	did, collection, rkey, err := bluesky_uri(feed)
@@ -1766,25 +1770,20 @@ func atproto_skeleton(c *gin.Context) {
 	}
 	limit := atproto_limit(c, 50, 100)
 	answer := map[string]any{"feed": []any{}}
-	for _, a := range apps_for_function(user, "atproto/skeleton") {
+	if a := app_for_function(user, "atproto/skeleton"); a != nil {
 		result, err := activitypub_call(user, a, "atproto/skeleton", Map{"account": r.account, "feed": feed, "cursor": c.Query("cursor"), "limit": limit})
 		if err != nil {
 			debug("Feed skeleton from %s: %v", a.id, err)
-			continue
+		} else if skeleton, ok := result.(map[string]any); ok {
+			posts := []any{}
+			for _, uri := range object_strings(skeleton["posts"]) {
+				posts = append(posts, map[string]any{"post": uri})
+			}
+			answer["feed"] = posts
+			if cursor, _ := skeleton["cursor"].(string); cursor != "" {
+				answer["cursor"] = cursor
+			}
 		}
-		skeleton, ok := result.(map[string]any)
-		if !ok {
-			continue
-		}
-		posts := []any{}
-		for _, uri := range object_strings(skeleton["posts"]) {
-			posts = append(posts, map[string]any{"post": uri})
-		}
-		answer["feed"] = posts
-		if cursor, _ := skeleton["cursor"].(string); cursor != "" {
-			answer["cursor"] = cursor
-		}
-		break
 	}
 	c.JSON(http.StatusOK, answer)
 }

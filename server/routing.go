@@ -7,13 +7,13 @@
 //
 // What a hosted account's clients send goes to its address, here or over a
 // server link, and what comes for the account goes to its clients and to the
-// apps declaring linked/receive, as the conversation events a linked account's
-// session hands them (conversations.go): one conversation with a person shows
+// app of the user's chat service, by linked/receive, as the conversation events
+// a linked account's session hands it (conversations.go): one conversation with a person shows
 // the same in an XMPP client and in Mochi's own. A message that finds no
 // client available waits for the next to come online.
 //
 // Chat's acceptance rule applies to whoever writes to the account: someone
-// not on its roster is asked of the apps declaring linked/accept, and a
+// not on its roster is asked of the chat service's app by linked/accept, and a
 // message the rule does not take is passed over unseen. The user's block list
 // is the account's (XEP-0191), people by their address and domains; what a
 // blocked sender sends is refused, and nothing goes to them.
@@ -196,10 +196,19 @@ func xmpp_result(s *xmpp_stanza, inner string) *xmpp_stanza {
 	return xmpp_make("iq", inner, "id", s.get("id"), "type", "result")
 }
 
-// xmpp_from_server takes a stanza another server sent over a link.
+// xmpp_from_server takes a stanza another server sent over a link, from and
+// to the addresses the link was checked for, written once and in normal form.
+// One larger than a client may send is not taken for anyone here. A domain
+// this server still sends from takes the answers to what it sent.
 func xmpp_from_server(s *xmpp_stanza, from jid.JID, to jid.JID) {
 	s.space = xmpp_ns_client
-	if !xmpp_local(to.Domainpart()) {
+	if !xmpp_sending(to.Domainpart()) {
+		return
+	}
+	s.set("from", from.String())
+	s.set("to", to.String())
+	if to.Localpart() != "" && len(s.text(xmpp_ns_client)) > xmpp_stanza_client {
+		xmpp_answer(s, xmpp_failure(s, "policy-violation", "modify", ""))
 		return
 	}
 	xmpp_deliver(s, from, to)
@@ -317,6 +326,9 @@ func xmpp_client_message(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to j
 	if decoded && !self && !room && to.Localpart() != "" && xmpp_archivable(kind, &m) {
 		archive = uid()
 	}
+	if !self {
+		xmpp_wrote(a, to)
+	}
 	xmpp_route(s, r.full, to)
 	if !self && xmpp_carbon_eligible(s) {
 		sent := s.copy()
@@ -348,18 +360,61 @@ func xmpp_in_room(a *xmpp_account, room jid.JID) bool {
 	return false
 }
 
-// joined reports whether the client has sent presence to a room: a room's
-// address it has joined under some nick.
+// joined reports whether the client is in a room: it asked to join it, and
+// the room took it in.
 func (r *xmpp_resource) joined(room jid.JID) bool {
-	prefix := room.Bare().String() + "/"
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	for to := range r.directed {
-		if strings.HasPrefix(to, prefix) {
-			return true
+	return r.rooms[room.Bare().String()]
+}
+
+// xmpp_room_codes are the status codes a room's presence carries (XEP-0045):
+// 110 for the occupant it is sent to, 303 for a nick that changes.
+func xmpp_room_codes(s *xmpp_stanza) map[string]bool {
+	var p struct {
+		X *struct {
+			Status []struct {
+				Code string `xml:"code,attr"`
+			} `xml:"status"`
+		} `xml:"http://jabber.org/protocol/muc#user x"`
+	}
+	codes := map[string]bool{}
+	if s.decode(&p) == nil && p.X != nil {
+		for _, status := range p.X.Status {
+			codes[status.Code] = true
 		}
 	}
-	return false
+	return codes
+}
+
+// rooms_heard keeps what a room the client asked to join says of it: the
+// client is in the room once the room tells it its own presence, and out of
+// it once the room tells it it is gone - but for a change of nick - or
+// refuses it before it was in.
+func (r *xmpp_resource) rooms_heard(s *xmpp_stanza, from jid.JID) {
+	room := from.Bare().String()
+	kind := s.get("type")
+	r.lock.Lock()
+	asked := r.joining[room] || r.rooms[room]
+	r.lock.Unlock()
+	if !asked {
+		return
+	}
+	codes := xmpp_room_codes(s)
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	switch {
+	case kind == "error":
+		delete(r.joining, room)
+	case kind == "" && codes["110"]:
+		delete(r.joining, room)
+		if len(r.rooms) < xmpp_directed_maximum {
+			r.rooms[room] = true
+		}
+	case kind == "unavailable" && codes["110"] && !codes["303"]:
+		delete(r.joining, room)
+		delete(r.rooms, room)
+	}
 }
 
 // xmpp_payload_add gives a message event the encrypted content its stanza
@@ -379,24 +434,28 @@ func xmpp_payload_add(events []map[string]any, s *xmpp_stanza) {
 // message of a conversation is given its id in the account's archive; one
 // no client takes waits for the next, and where no client has a connection
 // their push services are told. What a room sends is for the client in it,
-// or for Mochi's own sessions.
+// or for Mochi's own sessions. An id the message claims the account's archive
+// gave it, which only the archive may, is taken out of every message.
 func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, own bool) {
 	kind := s.get("type")
+	s = s.copy()
+	xmpp_stanza_id_strip(s, a.address.String())
 	if to.Resourcepart() == xmpp_mochi_resource && (xmpp_joining_of(a, from.Bare().String()) != nil || xmpp_joined_of(a, from.Bare().String()) != nil) {
 		xmpp_room_in(a, s, from)
 		return
 	}
 	if kind == "groupchat" {
-		// A room's message for a client not online is dropped (RFC 6121).
-		if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil && to.Resourcepart() != "" {
+		// A room's message is for a client in the room; one for a client not
+		// online is dropped (RFC 6121).
+		if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil && to.Resourcepart() != "" && r.joined(from.Bare()) {
 			r.send(s.text(xmpp_ns_client))
 		}
 		return
 	}
 	// What a room one of the account's clients is in sends that client - a
 	// private message from someone there, the room's archive - is the
-	// client's, as is the archive's answer to a query the client asked.
-	if to.Resourcepart() != "" && (xmpp_in_room(a, from.Bare()) || xmpp_archive_result(s)) {
+	// client's, as is the answer of an archive the client is querying.
+	if to.Resourcepart() != "" && (xmpp_in_room(a, from.Bare()) || xmpp_archive_answer_for(a, s, from, to)) {
 		xmpp_message_deliver(a, to, s, true)
 		return
 	}
@@ -409,14 +468,20 @@ func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, 
 			d.heard(context.Background(), from, m.Event.Items.Node, m.Event.Items.Item[0].Inner)
 		}
 	}
-	// A room's invitation is the inviter's, whom the acceptance rule asks of.
+	// A room's invitation is the inviter's, whom the acceptance rule asks of,
+	// where the room is on the inviter's domain or one under it, whose server
+	// speaks for the inviter. One through a room elsewhere is the room's own.
 	sender := from.Bare()
-	if decoded && m.Invitation != nil && m.Invitation.Invite != nil {
-		if inviter, err := jid.Parse(m.Invitation.Invite.From); err == nil {
-			sender = inviter.Bare()
+	mediated := decoded && m.Invitation != nil && m.Invitation.Invite != nil
+	confirmed := false
+	if mediated {
+		if inviter, err := jid.Parse(m.Invitation.Invite.From); err == nil && xmpp_domain_under(from.Domainpart(), inviter.Domainpart()) {
+			sender, confirmed = inviter.Bare(), true
 		}
 	}
-	if !own && kind != "error" && !xmpp_accepted(a, sender) {
+	// An error is taken from an address the account wrote to; any other
+	// message, and an error from anyone else, as the rule takes its sender.
+	if !own && (kind != "error" || !xmpp_answering(a, from)) && !xmpp_accepted(a, sender) {
 		debug("XMPP message from %s to %s passed over: the acceptance rule does not take it", sender, a.address)
 		return
 	}
@@ -443,6 +508,15 @@ func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, 
 	}
 	omemo_read(a.user, a.id, &m, from.Bare(), "", archive)
 	events := xmpp_events(&m, m.Delay, from, conversation, conversation, name, archive, false)
+	// An invitation through a room elsewhere is from the room, which is all
+	// that can be told of who sent it.
+	if mediated && !confirmed {
+		for _, event := range events {
+			if event["kind"] == "invite" {
+				event["from"] = "xmpp:" + from.Bare().String()
+			}
+		}
+	}
 	if len(events) > 0 && events[len(events)-1]["kind"] == "message" && m.Markable != nil {
 		xmpp_markable_set(a, conversation, events[len(events)-1]["id"].(string))
 	}
@@ -576,14 +650,90 @@ func xmpp_offline_keep(a *xmpp_account, s *xmpp_stanza) {
 }
 
 // xmpp_offline_send gives a client that has come online the messages kept
-// for the account.
+// for the account, no faster than it takes them; each stays kept until the
+// client has it, and is not given meanwhile to another client coming online.
 func xmpp_offline_send(a *xmpp_account, r *xmpp_resource) {
-	db := db_user(a.user, "networks")
-	defer db.close()
-	rows, _ := db.rows("select id, stanza from offline where account=? order by id", a.id)
-	for _, row := range rows {
-		r.send(row_string(row, "stanza"))
-		db.exec("delete from offline where id=?", row["id"])
+	last := int64(0)
+	for {
+		rows, _ := db_user_brief(a.user, "networks").rows("select id, stanza from offline where account=? and id>? order by id limit ?", a.id, last, xmpp_backlog_maximum)
+		if len(rows) == 0 {
+			return
+		}
+		for _, row := range rows {
+			last = row_int(row, "id")
+			if !r.room() {
+				return
+			}
+			if xmpp_offline_take(r, last) && !r.enqueue(xmpp_queued{text: row_string(row, "stanza"), stanza: true, offline: last}) {
+				return
+			}
+		}
+	}
+}
+
+// The messages kept for each account, by user and account, that a client is
+// being given, by row, with the client.
+var (
+	xmpp_offline_taken      = map[string]map[int64]*xmpp_resource{}
+	xmpp_offline_taken_lock sync.Mutex
+)
+
+// xmpp_offline_take marks a kept message as being given to a client, and
+// reports false where another is being given it or the client has ended.
+func xmpp_offline_take(r *xmpp_resource, id int64) bool {
+	key := r.user.UID + " " + r.account
+	xmpp_offline_taken_lock.Lock()
+	defer xmpp_offline_taken_lock.Unlock()
+	r.lock.Lock()
+	ended := r.ended
+	r.lock.Unlock()
+	if ended || xmpp_offline_taken[key][id] != nil {
+		return false
+	}
+	if xmpp_offline_taken[key] == nil {
+		xmpp_offline_taken[key] = map[int64]*xmpp_resource{}
+	}
+	xmpp_offline_taken[key][id] = r
+	return true
+}
+
+// xmpp_offline_delivered drops from the store the kept messages a client has
+// had.
+func xmpp_offline_delivered(r *xmpp_resource, ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	key := r.user.UID + " " + r.account
+	xmpp_offline_taken_lock.Lock()
+	for _, id := range ids {
+		delete(xmpp_offline_taken[key], id)
+	}
+	if len(xmpp_offline_taken[key]) == 0 {
+		delete(xmpp_offline_taken, key)
+	}
+	xmpp_offline_taken_lock.Unlock()
+	values := []any{r.account}
+	marks := make([]string, 0, len(ids))
+	for _, id := range ids {
+		values = append(values, id)
+		marks = append(marks, "?")
+	}
+	db_user_brief(r.user, "networks").exec("delete from offline where account=? and id in ("+strings.Join(marks, ",")+")", values...)
+}
+
+// xmpp_offline_release gives up the kept messages a client that has ended was
+// being given, which stay kept for the next.
+func xmpp_offline_release(a *xmpp_account, r *xmpp_resource) {
+	key := a.user.UID + " " + a.id
+	xmpp_offline_taken_lock.Lock()
+	defer xmpp_offline_taken_lock.Unlock()
+	for id, holder := range xmpp_offline_taken[key] {
+		if holder == r {
+			delete(xmpp_offline_taken[key], id)
+		}
+	}
+	if len(xmpp_offline_taken[key]) == 0 {
+		delete(xmpp_offline_taken, key)
 	}
 }
 
@@ -602,35 +752,45 @@ var (
 	xmpp_queues_lock sync.Mutex
 )
 
-// xmpp_tell hands events of an account to the apps declaring linked/receive,
-// in order: an invitation named as its room names itself, and one from a
-// friend marked as one.
+// xmpp_tell hands events of an account to the chat service's app by
+// linked/receive, in order: an invitation named as its room last named
+// itself, and one from a friend marked as one. The rooms not yet asked their
+// names are asked once the events are delivered, off the queue, and the app
+// told of a name when it comes (invitations_rename).
 func xmpp_tell(a *xmpp_account, events []map[string]any) {
 	if len(events) == 0 {
 		return
 	}
 	user, account := a.user, a.id
 	xmpp_queue(user, func() {
-		invitations_name(events, func(room jid.JID) string {
-			if name, found, err := xmpp_room_name(a, room); err == nil && found {
+		rooms := invitations_name(account, events)
+		invitations_mark(events, func() map[string]string { return xmpp_friends(a) })
+		omemo_withdrawals(user, account, events)
+		linked_inbound(user, account, "xmpp", events)
+		// The hosted question gives up with the lookup's context, freeing its
+		// place among the few asked at once.
+		invitations_rename(account, rooms, func(ctx context.Context, room jid.JID) string {
+			if name, found, err := xmpp_room_name(ctx, a, room); err == nil && found {
 				return name
 			}
 			return ""
-		})
-		invitations_mark(events, func() map[string]string { return xmpp_friends(a) })
-		linked_inbound(user, account, "xmpp", events)
+		}, func(named []map[string]any) { xmpp_tell(a, named) })
 	})
 }
 
+// How long a user's queue may be empty before its teller ends; a variable so
+// tests can end it sooner.
+var xmpp_teller_idle = time.Minute
+
 // xmpp_teller does the work on a user's queue, ending once it has been empty
-// for a minute.
+// for a while.
 func xmpp_teller(uid string, queue chan xmpp_batch) {
 	for {
 		select {
 		case b := <-queue:
 			b.work()
 			xmpp_running.Done()
-		case <-time.After(time.Minute):
+		case <-time.After(xmpp_teller_idle):
 			xmpp_queues_lock.Lock()
 			if len(queue) == 0 {
 				delete(xmpp_queues, uid)
@@ -656,8 +816,9 @@ var (
 )
 
 // xmpp_accepted reports whether someone may write to an account: someone on
-// its roster, or whom an app declaring linked/accept takes - under chat's
-// rule, someone the user knows, or anyone where their policy is anyone.
+// its roster, or whom the chat service's app takes through linked/accept -
+// under chat's rule, someone the user knows, or anyone where their policy is
+// anyone.
 func xmpp_accepted(a *xmpp_account, sender jid.JID) bool {
 	sender = sender.Bare()
 	if item := xmpp_roster_item(a, sender.String()); item != nil && (item.subscription != "none" || item.ask) {
@@ -671,15 +832,12 @@ func xmpp_accepted(a *xmpp_account, sender jid.JID) bool {
 		return cached.accepted
 	}
 	accepted := false
-	for _, app := range apps_for_function(a.user, "linked/accept") {
+	if app := app_for_function(a.user, "linked/accept"); app != nil {
 		result, err := activitypub_call(a.user, app, "linked/accept", Map{"account": a.id, "network": "xmpp", "person": "xmpp:" + sender.String()})
 		if err != nil {
 			info("Linked accept from %s: %v", app.id, err)
-			continue
-		}
-		if yes, _ := result.(bool); yes {
-			accepted = true
-			break
+		} else {
+			accepted, _ = result.(bool)
 		}
 	}
 	xmpp_acceptances_lock.Lock()
@@ -703,6 +861,51 @@ func xmpp_accepted_prune() {
 	for key, entry := range xmpp_acceptances {
 		if time.Now().After(entry.until) {
 			delete(xmpp_acceptances, key)
+		}
+	}
+}
+
+// xmpp_domain_under reports whether a domain is another or one under it.
+func xmpp_domain_under(domain string, base string) bool {
+	domain, base = strings.ToLower(domain), strings.ToLower(base)
+	return base != "" && (domain == base || strings.HasSuffix(domain, "."+base))
+}
+
+// How long an address an account wrote to may answer it with an error.
+var xmpp_written_age = time.Hour
+
+// When each account's clients and Mochi's own sessions last wrote to each
+// address and each domain, by account and address.
+var (
+	xmpp_written      = map[string]time.Time{}
+	xmpp_written_lock sync.Mutex
+)
+
+// xmpp_wrote keeps that an account wrote to an address, and so to its
+// domain, whose errors it takes for a while.
+func xmpp_wrote(a *xmpp_account, to jid.JID) {
+	xmpp_written_lock.Lock()
+	defer xmpp_written_lock.Unlock()
+	xmpp_written[a.id+" "+to.Bare().String()] = time.Now()
+	xmpp_written[a.id+" "+to.Domainpart()] = time.Now()
+}
+
+// xmpp_answering reports whether an address may answer the account with an
+// error: one it wrote to lately, or the domain of one.
+func xmpp_answering(a *xmpp_account, from jid.JID) bool {
+	xmpp_written_lock.Lock()
+	defer xmpp_written_lock.Unlock()
+	at, found := xmpp_written[a.id+" "+from.Bare().String()]
+	return found && time.Since(at) < xmpp_written_age
+}
+
+// xmpp_written_prune forgets the addresses written to too long ago.
+func xmpp_written_prune() {
+	xmpp_written_lock.Lock()
+	defer xmpp_written_lock.Unlock()
+	for key, at := range xmpp_written {
+		if time.Since(at) >= xmpp_written_age {
+			delete(xmpp_written, key)
 		}
 	}
 }
@@ -900,12 +1103,19 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 		case "", "unavailable":
 			if !xmpp_blocked(a.user, to) {
 				// Where the client sent presence of its own is told it is gone
-				// when it goes: a room it joined, above all.
+				// when it goes: a room it joined, above all. A room it asks to
+				// join is one once the room takes it in; one it leaves is not.
+				joining := kind == "" && to.Resourcepart() != "" && conference_joining(s)
 				r.lock.Lock()
 				if kind == "" && len(r.directed) < xmpp_directed_maximum {
 					r.directed[to.String()] = true
 				} else if kind == "unavailable" {
 					delete(r.directed, to.String())
+					delete(r.joining, to.Bare().String())
+					delete(r.rooms, to.Bare().String())
+				}
+				if joining && !r.rooms[to.Bare().String()] && len(r.joining) < xmpp_directed_maximum {
+					r.joining[to.Bare().String()] = true
 				}
 				r.lock.Unlock()
 				xmpp_route(s, r.full, to)
@@ -941,7 +1151,7 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 		for address := range r.directed {
 			directed = append(directed, address)
 		}
-		r.directed = map[string]bool{}
+		r.directed, r.joining, r.rooms = map[string]bool{}, map[string]bool{}, map[string]bool{}
 		r.lock.Unlock()
 		if available {
 			xmpp_broadcast(a, r.full, s.inner, "unavailable")
@@ -996,40 +1206,66 @@ func xmpp_broadcast(a *xmpp_account, from jid.JID, inner string, kind string) {
 // xmpp_arrived gives a client that has just come online what it should know:
 // the presence of its contacts, asked for; that of the account's other
 // clients and Mochi's own; the subscription requests waiting; and the
-// messages kept for it.
+// messages kept for it. It is given them off its stream's goroutine, which
+// reads its acknowledgements meanwhile, and no faster than it takes them.
 func xmpp_arrived(a *xmpp_account, r *xmpp_resource) {
-	xmpp_probes(a)
-	for _, other := range xmpp_resources_of(a.address.String()) {
-		if other == r {
-			continue
+	xmpp_running.Add(1)
+	go func() {
+		defer xmpp_running.Done()
+		if !xmpp_probes(a, r) {
+			return
 		}
-		other.lock.Lock()
-		available, inner := other.available, other.presence
-		other.lock.Unlock()
-		if available {
-			r.send(xmpp_make("presence", inner, "from", other.full.String(), "to", r.full.String()).text(xmpp_ns_client))
+		for _, other := range xmpp_resources_of(a.address.String()) {
+			if other == r {
+				continue
+			}
+			other.lock.Lock()
+			available, inner := other.available, other.presence
+			other.lock.Unlock()
+			if available {
+				if !r.room() {
+					return
+				}
+				r.send(xmpp_make("presence", inner, "from", other.full.String(), "to", r.full.String()).text(xmpp_ns_client))
+			}
 		}
-	}
-	if inner, shown := xmpp_mochi_presence(a); shown {
-		r.send(xmpp_make("presence", inner, "from", a.mochi().String(), "to", r.full.String()).text(xmpp_ns_client))
-	}
-	rows, _ := db_user_brief(a.user, "networks").rows("select address from roster where account=? and pending=1", a.id)
-	for _, row := range rows {
-		r.send(xmpp_make("presence", "", "type", "subscribe", "from", row_string(row, "address"), "to", a.address.String()).text(xmpp_ns_client))
-	}
-	xmpp_offline_send(a, r)
+		if inner, shown := xmpp_mochi_presence(a); shown {
+			r.send(xmpp_make("presence", inner, "from", a.mochi().String(), "to", r.full.String()).text(xmpp_ns_client))
+		}
+		last := int64(0)
+		for {
+			rows, _ := db_user_brief(a.user, "networks").rows("select rowid, address from roster where account=? and pending=1 and rowid>? order by rowid limit ?", a.id, last, xmpp_backlog_maximum)
+			if len(rows) == 0 {
+				break
+			}
+			for _, row := range rows {
+				last = row_int(row, "rowid")
+				if !r.room() {
+					return
+				}
+				r.send(xmpp_make("presence", "", "type", "subscribe", "from", row_string(row, "address"), "to", a.address.String()).text(xmpp_ns_client))
+			}
+		}
+		xmpp_offline_send(a, r)
+	}()
 }
 
-// xmpp_probes asks the account's contacts whose presence it may see for it.
-func xmpp_probes(a *xmpp_account) {
+// xmpp_probes asks the account's contacts whose presence it may see for it,
+// where a client has come online no faster than it takes their answers, and
+// reports false where the client ends meanwhile.
+func xmpp_probes(a *xmpp_account, r *xmpp_resource) bool {
 	for _, item := range xmpp_roster(a) {
 		if item.subscription != "to" && item.subscription != "both" {
 			continue
 		}
 		if to, err := jid.Parse(item.address); err == nil && !xmpp_blocked(a.user, to) {
+			if r != nil && !r.room() {
+				return false
+			}
 			xmpp_route(xmpp_make("presence", "", "type", "probe"), a.address, to)
 		}
 	}
+	return true
 }
 
 // xmpp_presence_in takes presence for an account: a contact's, which its
@@ -1044,6 +1280,7 @@ func xmpp_presence_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID,
 	case "", "unavailable":
 		if to.Resourcepart() != "" {
 			if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil {
+				r.rooms_heard(s, from)
 				r.send(s.text(xmpp_ns_client))
 			}
 			return
@@ -1072,15 +1309,22 @@ func xmpp_presence_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID,
 		}
 	case "error":
 		// An address that refused a client's presence, a room refusing a
-		// join above all, did not take it.
+		// join above all, did not take it; the client is told. One for the
+		// account's address answers what the server sent from it - its probes
+		// and its requests, to its contacts - and is taken only from one.
 		if to.Resourcepart() != "" {
 			if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil {
 				r.lock.Lock()
 				delete(r.directed, from.String())
 				r.lock.Unlock()
+				r.rooms_heard(s, from)
+				r.send(s.text(xmpp_ns_client))
 			}
+			return
 		}
-		xmpp_resources_deliver(a, to, s.text(xmpp_ns_client), true)
+		if item := xmpp_roster_item(a, from.Bare().String()); own || (item != nil && (item.subscription != "none" || item.ask)) {
+			xmpp_resources_deliver(a, to, s.text(xmpp_ns_client), true)
+		}
 	}
 }
 
@@ -1167,13 +1411,8 @@ var (
 // account, and whether they show any: the user's status in Mochi over their
 // sessions other than XMPP clients, while they are in Mochi and share it.
 func xmpp_mochi_presence(a *xmpp_account) (string, bool) {
-	hidden := false
-	if row := account_hosted_get(a.user, a.id); row != nil {
-		data, _ := row["data"].(map[string]any)
-		hidden, _ = data["hidden"].(bool)
-	}
-	status, message := presence_without(a.user.UID, "xmpp")
-	if hidden || status == "offline" {
+	status, message, shown := xmpp_mochi_shown(a)
+	if !shown {
 		return "", false
 	}
 	inner := ""
@@ -1191,6 +1430,24 @@ func xmpp_mochi_presence(a *xmpp_account) (string, bool) {
 		inner += `<x xmlns="vcard-temp:x:update"><photo>` + photo + `</photo></x>`
 	}
 	return inner, true
+}
+
+// xmpp_mochi_shown is the status Mochi's own sessions show on an account and
+// its text, and whether they show one at all: not while the account is
+// hidden or the user is offline in Mochi. An account that shows none sends no
+// presence, so it advertises no notifications and other servers tell it of
+// no change to what their people publish.
+func xmpp_mochi_shown(a *xmpp_account) (string, string, bool) {
+	hidden := false
+	if row := account_hosted_get(a.user, a.id); row != nil {
+		data, _ := row["data"].(map[string]any)
+		hidden, _ = data["hidden"].(bool)
+	}
+	status, message := presence_without(a.user.UID, "xmpp")
+	if hidden || status == "offline" {
+		return "", "", false
+	}
+	return status, message, true
 }
 
 // xmpp_mochi_update shows each of a user's hosted XMPP accounts' contacts the
@@ -1224,7 +1481,7 @@ func xmpp_mochi_update(uid string) {
 		case shown:
 			xmpp_broadcast(a, a.mochi(), inner, "")
 			if !strings.HasPrefix(last, "shown") {
-				xmpp_probes(a)
+				xmpp_probes(a, nil)
 			}
 		case known:
 			xmpp_broadcast(a, a.mochi(), "", "unavailable")
@@ -1241,8 +1498,14 @@ func xmpp_mochi_update(uid string) {
 // server's answered here, any other sent on.
 func xmpp_client_iq(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to jid.JID) {
 	kind := s.get("type")
+	own := to.Bare().Equal(a.address) && to.Resourcepart() == ""
+	if !own && kind == "set" {
+		if space, name := s.child(); space == xmpp_ns_archive && name == "query" {
+			r.lookup(s.get("id"), to)
+		}
+	}
 	switch {
-	case to.Bare().Equal(a.address) && to.Resourcepart() == "":
+	case own:
 		if kind == "result" || kind == "error" {
 			return
 		}
@@ -1292,7 +1555,7 @@ func xmpp_iq_own(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) *xmpp_stanza
 	case space == xmpp_ns_push:
 		return xmpp_push_iq(a, s, name)
 	case (space == xmpp_ns_pubsub || space == xmpp_ns_pubsub_owner) && name == "pubsub":
-		return xmpp_pep_iq(a, s, true)
+		return xmpp_pep_iq(a, s)
 	case space == xmpp_ns_info && name == "query" && kind == "get":
 		return xmpp_account_info(s, true)
 	}
@@ -1305,6 +1568,9 @@ func xmpp_iq_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID) {
 	kind := s.get("type")
 	if resource := to.Resourcepart(); resource != "" {
 		if r := xmpp_resource_get(a.address.String(), resource); r != nil {
+			if kind == "result" || kind == "error" {
+				r.answered(s.get("id"), from)
+			}
 			r.send(s.text(xmpp_ns_client))
 			return
 		}
@@ -1498,12 +1764,11 @@ func xmpp_markable_set(a *xmpp_account, conversation string, id string) {
 	xmpp_markable_lock.Unlock()
 }
 
-// An xmpp_target is where a conversation of a hosted account goes: the person,
-// or a room Mochi's own sessions are in, with the nick they go by there.
+// An xmpp_destination is where a conversation of a hosted account goes: the
+// person, or a room Mochi's own sessions are in.
 type xmpp_destination struct {
 	to   jid.JID
 	room bool
-	nick string
 }
 
 // xmpp_hosted_target is where a conversation of a hosted account goes,
@@ -1513,8 +1778,8 @@ func xmpp_hosted_target(a *xmpp_account, conversation string) (*xmpp_destination
 	if err != nil || to.Localpart() == "" {
 		return nil, fmt.Errorf("invalid conversation")
 	}
-	if j := xmpp_joined_of(a, to.Bare().String()); j != nil && to.Resourcepart() == "" {
-		return &xmpp_destination{to: to.Bare(), room: true, nick: j.nick}, nil
+	if xmpp_joined_of(a, to.Bare().String()) != nil && to.Resourcepart() == "" {
+		return &xmpp_destination{to: to.Bare(), room: true}, nil
 	}
 	if to.Resourcepart() == "" || xmpp_joined_of(a, to.Bare().String()) == nil {
 		to = to.Bare()
@@ -1538,6 +1803,7 @@ func (t *xmpp_destination) kind() string {
 // account's clients that take copies with the id the account's archive gives
 // it, where it is one the archive keeps.
 func xmpp_hosted_route(a *xmpp_account, t *xmpp_destination, s *xmpp_stanza) string {
+	xmpp_wrote(a, t.to)
 	if t.room {
 		xmpp_room_sent(a, s.get("id"))
 		xmpp_route(s, a.mochi(), t.to)
@@ -1561,20 +1827,21 @@ func xmpp_hosted_route(a *xmpp_account, t *xmpp_destination, s *xmpp_stanza) str
 
 // xmpp_hosted_send sends a message from Mochi's own sessions on an account:
 // its text or a file by its address, a reply to another, or a correction of
-// an earlier one. It answers the id the account's archive gave it, and the
-// encrypted elements it went with where it was encrypted, which the archive
-// gives the account's clients.
-func xmpp_hosted_send(a *xmpp_account, conversation string, id string, body string, file string, reply string, correct string) (string, string, error) {
+// an earlier one, in the clear where the conversation was encrypted and can
+// no longer be only where the user chose so. It answers the id the
+// account's archive gave it, and the encrypted elements it went with where
+// it was encrypted, which the archive gives the account's clients.
+func xmpp_hosted_send(a *xmpp_account, conversation string, id string, o omemo_outgoing) (string, string, error) {
 	t, err := xmpp_hosted_target(a, conversation)
 	if err != nil {
 		return "", "", err
 	}
 	// A conversation whose people have OMEMO devices is encrypted.
-	sealed, err := omemo_seal_message(context.Background(), a.user, a.id, t.to, t.room, body, file)
+	sealed, err := omemo_seal_outgoing(context.Background(), a.user, a.id, t.to, t.room, o)
 	if err != nil {
 		return "", "", err
 	}
-	s, err := xmpp_parse(xmpp_message_text(t.to.String(), t.kind(), id, body, file, reply, correct, sealed))
+	s, err := xmpp_parse(xmpp_message_text(t.to.String(), t.kind(), id, o.body, o.file, o.reply, o.correct, sealed))
 	if err != nil {
 		return "", "", err
 	}
@@ -1621,7 +1888,8 @@ func xmpp_object_create(a *xmpp_account, object map[string]any, key string) (map
 	if id == "" {
 		id = uid()
 	}
-	archive, sealed, err := xmpp_hosted_send(a, conversation, id, text, file, reply, "")
+	clear, _ := object["unencrypted"].(bool)
+	archive, sealed, err := xmpp_hosted_send(a, conversation, id, omemo_outgoing{body: text, file: file, reply: reply, clear: clear})
 	if err != nil {
 		return nil, err
 	}

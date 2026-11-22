@@ -29,6 +29,9 @@ import (
 // offline.
 var presence_statuses = []string{"online", "away", "busy"}
 
+// presence_message_maximum is the most bytes a status text holds.
+const presence_message_maximum = 200
+
 // A presence_connection is one connected session of a user: a web socket, or a
 // client session of a chat engine.
 type presence_connection struct {
@@ -117,13 +120,15 @@ func presence_touch(uid string, connection string) {
 	}
 }
 
-// presence_set gives connections a status and a status text: one connection
-// when named, else every connection of a login session, else every connection
-// of the user. Answers how many changed.
+// presence_set gives connections a status and a status text, cut to the
+// most a status text holds: one connection when named, else every
+// connection of a login session, else every connection of the user. Answers
+// how many changed.
 func presence_set(uid string, session string, connection string, status string, message string) int {
 	if !presence_status_valid(status) {
 		return 0
 	}
+	message = text_cut(message, presence_message_maximum)
 	presence_lock.Lock()
 	defer presence_lock.Unlock()
 	changed := 0
@@ -255,8 +260,8 @@ func api_presence_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if !presence_status_valid(status) {
 		return sl_error(fn, "status must be one of %v", presence_statuses)
 	}
-	if len(message) > 200 {
-		return sl_error(fn, "the status text is over 200 characters")
+	if len(message) > presence_message_maximum {
+		return sl_error(fn, "the status text is over %d bytes", presence_message_maximum)
 	}
 	session, _ := t.Local("session").(string)
 	return sl.MakeInt(presence_set(user.UID, session, "", status, message)), nil

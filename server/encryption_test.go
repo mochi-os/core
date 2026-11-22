@@ -286,6 +286,43 @@ func TestEncryptionUpgradeTwo(t *testing.T) {
 	}
 }
 
+// TestEncryptionUpgradeThree: encryption.db's third step keeps each OMEMO
+// identity with the user's word on it, keyed by its key, so a device's new
+// key is a second identity beside the first; binds what a device read to
+// the message it came as, letting go what was read before, bound to none;
+// and, cut short after putting the identities aside, is finished when tried
+// again.
+func TestEncryptionUpgradeThree(t *testing.T) {
+	test_bare_directory(t)
+	db := db_open("db/encryption-steps.db")
+	for _, step := range []func(*DB) error{encryption_upgrade_1, encryption_upgrade_2} {
+		if err := step(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.exec("insert into identities (account, person, device, key, trust, created) values ('x1', 'bob@example.com', 7, 'a2V5', 'verified', 1)")
+	db.exec("insert into opened (account, digest, body, created) values ('x1', 'd1', 'Secret', 1)")
+	// Cut short once the identities were put aside.
+	db.exec("alter table identities rename to former")
+	for range 2 {
+		if err := encryption_upgrade_3(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if row, _ := db.row("select trust from identities where account='x1' and person='bob@example.com' and device=7 and key='a2V5'"); row_string(row, "trust") != "verified" {
+		t.Errorf("THE POINT: the identity kept with the user's word on it: %v", row)
+	}
+	if err := db.exec_e("insert into identities (account, person, device, key, trust, created) values ('x1', 'bob@example.com', 7, 'b3RoZXI=', '', 2)"); err != nil {
+		t.Errorf("THE POINT: a device's new key a second identity beside the first: %v", err)
+	}
+	if versioning_has(db, "former") || !versioning_column(db, "opened", "message") {
+		t.Error("THE POINT: the identities put aside gone, and what was read bound to its message")
+	}
+	if n := db.integer("select count(*) from opened"); n != 0 {
+		t.Errorf("THE POINT: what was read bound to no message let go: %d left", n)
+	}
+}
+
 // TestEncryptionHostedKeptEncrypted: a hosted room found encrypted is kept
 // so, and its messages go encrypted, after its encryption state is replaced
 // by one naming no algorithm, which read afresh is an error, not a room

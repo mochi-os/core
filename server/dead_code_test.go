@@ -45,6 +45,8 @@ var removed = []struct {
 		"a second copy of file_exists, named to collide with the database exists methods."},
 	{".", "func (a *Action) sl_template(",
 		"#523: a.template had no caller and could not work: it executed the unnamed root of template.New(\"\").ParseFiles, which html/template refuses as empty."},
+	{".", "IconSymbolic",
+		"an app.json field (icon_symbolic) parsed and carried across reloads that no core code, manifest or client read, and the one path-like field manifest_validate did not check."},
 	{".", "syscall.Umask(",
 		"a process-wide umask change after goroutines have started masks whatever they create at that moment; the admin socket bind relied on the peer-credential gate all along."},
 }

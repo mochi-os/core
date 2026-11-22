@@ -96,6 +96,83 @@ func TestDownloadRefusesAnotherOffset(t *testing.T) {
 	}
 }
 
+// download_counted is a body of zeros that counts what is read of it, up to
+// length bytes, standing in for one that never ends.
+type download_counted struct {
+	read   int64
+	length int64
+}
+
+func (c *download_counted) Read(p []byte) (int, error) {
+	if c.read >= c.length {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > c.length-c.read {
+		n = c.length - c.read
+	}
+	clear(p[:n])
+	c.read += n
+	return int(n), nil
+}
+
+// A body longer than the size the answer names is not read past it: the copy
+// stops one byte over, the partial goes and nothing is installed.
+func TestDownloadReadsNoMoreThanTheNamedSize(t *testing.T) {
+	zip := filepath.Join(t.TempDir(), "app_x_1.0.zip")
+	body := &download_counted{length: 1 << 20}
+	if app_download_receive(zip, 0, map[string]any{"status": "200", "size": uint64(16)}, body) {
+		t.Fatal("a body longer than the named size was taken")
+	}
+	if body.read > 17 {
+		t.Errorf("THE POINT: %d bytes were read of a body the answer said was 16", body.read)
+	}
+	if app_download_offset(zip+".partial") != 0 {
+		t.Error("the partial of an overlong body was kept")
+	}
+}
+
+// An answer naming no size is bounded by app_download_maximum, counting what
+// the partial already holds.
+func TestDownloadIsBoundedWithoutANamedSize(t *testing.T) {
+	saved := app_download_maximum
+	app_download_maximum = 64
+	t.Cleanup(func() { app_download_maximum = saved })
+
+	zip := filepath.Join(t.TempDir(), "app_x_1.0.zip")
+	body := &download_counted{length: 1 << 20}
+	if app_download_receive(zip, 0, map[string]any{"status": "200"}, body) {
+		t.Error("THE POINT: a body past the largest release was taken")
+	}
+	if body.read > 65 {
+		t.Errorf("THE POINT: %d bytes were read of a body with no size named, past the bound of 64", body.read)
+	}
+	if app_download_offset(zip+".partial") != 0 || download_exists(zip) {
+		t.Error("an overlong body left a partial or a release")
+	}
+
+	// A resumed download counts what its partial holds.
+	if err := os.WriteFile(zip+".partial", make([]byte, 40), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if app_download_receive(zip, 40, map[string]any{"status": "200", "offset": uint64(40)}, &download_counted{length: 30}) {
+		t.Error("THE POINT: a resumed body carrying the partial past the bound was taken")
+	}
+	if app_download_offset(zip+".partial") != 0 {
+		t.Error("the partial carried past the bound was kept")
+	}
+
+	// Within the bound a release is taken.
+	if !app_download_receive(zip, 0, map[string]any{"status": "200"}, &download_counted{length: 64}) {
+		t.Error("a release of exactly the bound was refused")
+	}
+}
+
+func download_exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 // A body shorter than the size the publisher named is kept to resume from,
 // not installed: a publisher whose send fails ends the stream cleanly. One
 // longer than it is thrown away.

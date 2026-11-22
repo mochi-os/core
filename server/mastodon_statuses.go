@@ -1274,7 +1274,7 @@ func mastodon_status_create(c *gin.Context, s *mastodon_session) {
 // mastodon_direct calls a direct message function of the app that keeps the
 // conversations, as the account.
 func mastodon_direct(s *mastodon_session, function string, args Map) (any, error) {
-	a := mastodon_app(s.user, "direct/"+function)
+	a := app_for_function(s.user, "direct/"+function)
 	if a == nil {
 		return nil, fmt.Errorf("No app here keeps conversations")
 	}

@@ -1,0 +1,264 @@
+// Mochi server: mochi.service.call tests
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the
+// Mochi Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	sl "go.starlark.net/starlark"
+)
+
+// service_test_source is the providing app: functions that answer who called
+// them, write to the app's database, and name a permission in the language the
+// call carries.
+const service_test_source = `
+def database_create():
+    mochi.db.execute("create table marks (id integer primary key autoincrement)")
+
+def function_caller(context):
+    return context.get("app", "")
+
+def function_mark(context):
+    mochi.db.execute("insert into marks default values")
+    return True
+
+def function_name(context):
+    return mochi.permission.name("friends/read")
+
+def function_revoke(context):
+    return mochi.token.delete("mochi-absent")
+`
+
+// service_test_apps registers a providing app with one function of each kind
+// and a calling app that declares nothing, as the only installed apps.
+func service_test_apps(t *testing.T) (provider *App, caller *App) {
+	t.Helper()
+	test_data_directory(t)
+	if starlark_semaphore == nil {
+		starlark_semaphore = make(chan struct{}, 32)
+	}
+	original := starlark_default_timeout
+	starlark_default_timeout = 30 * time.Second
+	t.Cleanup(func() { starlark_default_timeout = original })
+
+	star := filepath.Join(t.TempDir(), "provider.star")
+	if err := os.WriteFile(star, []byte(service_test_source), 0o600); err != nil {
+		t.Fatalf("writing the providing app: %v", err)
+	}
+	av := &AppVersion{Version: "1.0", Execute: []string{star}, Services: []string{"provider"}, Functions: map[string]AppFunction{
+		"closed": {Function: "function_caller"},
+		"open":   {Function: "function_caller", Open: true},
+		"gated":  {Function: "function_caller", Permission: "friends/read"},
+		"mark":   {Function: "function_mark", Open: true},
+		"name":   {Function: "function_name", Open: true},
+		"revoke": {Function: "function_revoke", Open: true},
+	}}
+	av.Architecture.Engine = "starlark"
+	av.Architecture.Version = 4
+	av.Database.File = "provider.db"
+	av.Database.Schema = 1
+	av.Database.Create.Function = "database_create"
+	provider = &App{id: "provider", internal: av}
+	av.app = provider
+	caller = create_external_app("caller")
+
+	saved := apps
+	apps = map[string]*App{"provider": provider}
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps = saved
+		resolution_invalidate()
+		db_purge_prefix("users")
+	})
+	return provider, caller
+}
+
+// service_test_call runs mochi.service.call("provider", function) on a thread.
+func service_test_call(thread *sl.Thread, function string) (sl.Value, error) {
+	return api_service_call(thread, sl.NewBuiltin("mochi.service.call", nil), sl.Tuple{sl.String("provider"), sl.String(function)}, nil)
+}
+
+// TestServiceCallUndeclaredFunctionAnswersNoOtherApp: a function whose
+// manifest entry declares neither a permission nor open is refused to every
+// other app, and still answers its own app and core's engines.
+func TestServiceCallUndeclaredFunctionAnswersNoOtherApp(t *testing.T) {
+	provider, caller := service_test_apps(t)
+	user := create_permission_test_user(t, "u1")
+
+	if _, err := service_test_call(create_test_thread(user, caller), "closed"); err == nil || !strings.Contains(err.Error(), "not open to other apps") {
+		t.Errorf("THE POINT: another app called a function that declares neither permission nor open: %v", err)
+	}
+
+	got, err := service_test_call(create_test_thread(user, caller), "open")
+	if err != nil || got != sl.String("caller") {
+		t.Errorf("an open function answered another app %v, %v; want its id", got, err)
+	}
+
+	got, err = service_test_call(create_test_thread(user, provider), "closed")
+	if err != nil || got != sl.String("provider") {
+		t.Errorf("the providing app's call to its own function answered %v, %v", got, err)
+	}
+
+	answer, err := app_call_as_server(user, provider, "closed", nil)
+	if err != nil || answer != "" {
+		t.Errorf("core's call answered %v, %v; want the empty app id", answer, err)
+	}
+}
+
+// TestServiceCallGatedFunction: a function declaring a permission answers
+// another app once that app holds it.
+func TestServiceCallGatedFunction(t *testing.T) {
+	_, caller := service_test_apps(t)
+	user := create_permission_test_user(t, "u1")
+
+	if _, err := service_test_call(create_test_thread(user, caller), "gated"); err == nil || !strings.Contains(err.Error(), `permission "friends/read" required`) {
+		t.Errorf("a gated function answered an app without its permission: %v", err)
+	}
+	permission_grant(user, caller.id, "friends/read")
+	if got, err := service_test_call(create_test_thread(user, caller), "gated"); err != nil || got != sl.String("caller") {
+		t.Errorf("a gated function refused an app holding its permission: %v, %v", got, err)
+	}
+}
+
+// TestServiceCallNeedsACallingApp: a thread with no app, which only module
+// loading has, is refused even an open function: there is no app the call
+// could be made as.
+func TestServiceCallNeedsACallingApp(t *testing.T) {
+	service_test_apps(t)
+	user := create_permission_test_user(t, "u1")
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", user)
+
+	if _, err := service_test_call(thread, "open"); err == nil || !strings.Contains(err.Error(), "no calling app") {
+		t.Errorf("a call from no app was answered: %v", err)
+	}
+}
+
+// TestServiceCallKeepsTheCallersStorage: a signed-in visitor's site action on
+// a hosted domain works on the route owner's storage, and so does the service
+// function it calls; without the storage carried across, the function would
+// write the visitor's database.
+func TestServiceCallKeepsTheCallersStorage(t *testing.T) {
+	provider, caller := service_test_apps(t)
+	visitor := create_permission_test_user(t, "visitor")
+	owner := create_permission_test_user(t, "owner")
+
+	thread := create_test_thread(visitor, caller)
+	thread.SetLocal("owner", owner)
+	thread.SetLocal("action", &Action{domain: &DomainInfo{route: &DomainRouteInfo{context: "site"}}, definition: &AppAction{Site: true}})
+	if storage, err := principal_storage(thread); err != nil || storage != owner {
+		t.Fatalf("CONTROL: the calling action's storage is %v, %v; want the owner", storage, err)
+	}
+
+	if _, err := service_test_call(thread, "mark"); err != nil {
+		t.Fatalf("the call failed: %v", err)
+	}
+	if !service_test_database(owner, provider) {
+		t.Error("THE POINT: the function did not write the owner's database, which its caller works on")
+	}
+	if service_test_database(visitor, provider) {
+		t.Error("the function wrote the visitor's database")
+	}
+}
+
+// TestServiceCallRefusesWithoutTheCallersStorage: where the calling action has
+// no account to work on, the function is not run on the caller's own instead.
+func TestServiceCallRefusesWithoutTheCallersStorage(t *testing.T) {
+	provider, caller := service_test_apps(t)
+	visitor := create_permission_test_user(t, "visitor")
+
+	thread := create_test_thread(visitor, caller)
+	thread.SetLocal("owner", (*User)(nil))
+	thread.SetLocal("action", &Action{domain: &DomainInfo{route: &DomainRouteInfo{context: "site"}}, definition: &AppAction{Site: true}})
+
+	if _, err := service_test_call(thread, "mark"); err == nil {
+		t.Error("a site action with no owner had its service call run")
+	}
+	if service_test_database(visitor, provider) {
+		t.Error("the function wrote the visitor's database")
+	}
+}
+
+// TestServiceCallCarriesTheLanguage: an anonymous caller's request language
+// reaches the function, so a name it resolves is in that language.
+func TestServiceCallCarriesTheLanguage(t *testing.T) {
+	load_core_labels()
+	_, caller := service_test_apps(t)
+	owner := create_permission_test_user(t, "owner")
+
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("app", caller)
+	thread.SetLocal("owner", owner)
+	thread.SetLocal("language", "de")
+	want := resolve_core_label("de", "permissions.friends.read", nil)
+	if want == resolve_core_label("en", "permissions.friends.read", nil) {
+		t.Fatal("CONTROL: the German name is the English one, so the language is not observable")
+	}
+
+	got, err := service_test_call(thread, "name")
+	if err != nil || got != sl.String(want) {
+		t.Errorf("THE POINT: the function named the permission %v, %v; want %q in the caller's language", got, err, want)
+	}
+}
+
+// TestServiceCallKeepsTheCarriedLimit: an action reached with a credential
+// carried in a URL may not revoke tokens, and calling a service function that
+// does so must not lift that limit.
+func TestServiceCallKeepsTheCarriedLimit(t *testing.T) {
+	_, caller := service_test_apps(t)
+	user := create_permission_test_user(t, "u1")
+
+	got, err := service_test_call(create_test_thread(user, caller), "revoke")
+	if err != nil || got != sl.False {
+		t.Fatalf("CONTROL: an uncarried caller's revoke of an absent token answered %v, %v; want False", got, err)
+	}
+
+	thread := create_test_thread(user, caller)
+	thread.SetLocal("carried", true)
+	if _, err := service_test_call(thread, "revoke"); err == nil || !strings.Contains(err.Error(), "carried in a URL") {
+		t.Errorf("THE POINT: a carried caller's service function revoked a token: %v", err)
+	}
+}
+
+// TestManifestFunctionOpenDecodes: the manifest field an app writes is "open".
+func TestManifestFunctionOpenDecodes(t *testing.T) {
+	var f AppFunction
+	if err := json.Unmarshal([]byte(`{"function": "function_send", "open": true}`), &f); err != nil || !f.Open {
+		t.Errorf(`"open": true decoded as %+v, %v`, f, err)
+	}
+}
+
+// TestManifestFunctionOpenAndGated: a function cannot be both open to every
+// app and gated on a permission; the manifest is refused rather than one of
+// the two silently winning.
+func TestManifestFunctionOpenAndGated(t *testing.T) {
+	av := &AppVersion{Version: "1.0", Label: "test", Functions: map[string]AppFunction{
+		"both": {Function: "function_both", Permission: "friends/read", Open: true},
+	}}
+	av.Architecture.Engine = "starlark"
+	av.Architecture.Version = 4
+	if err := manifest_validate(av); err == nil || !strings.Contains(err.Error(), "both open and gated") {
+		t.Errorf("manifest_validate accepted a function both open and gated: %v", err)
+	}
+	av.Functions["both"] = AppFunction{Function: "function_both", Open: true}
+	if err := manifest_validate(av); err != nil {
+		t.Errorf("manifest_validate refused an open function: %v", err)
+	}
+}
+
+// service_test_database reports whether the providing app's database exists
+// under a user: the trace a call leaves in the account it ran against.
+func service_test_database(u *User, app *App) bool {
+	path, _ := db_app_locate(u, app, app.internal)
+	_, err := os.Stat(filepath.Join(data_dir, path))
+	return err == nil
+}

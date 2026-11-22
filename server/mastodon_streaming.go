@@ -47,7 +47,7 @@ func mastodon_resolve_rows(s *mastodon_session, rows []map[string]any) []map[str
 	out := make([]map[string]any, len(rows))
 	// A message to one of the account's conversations is a mention, as
 	// Mastodon shows a direct message.
-	if chat := mastodon_app(s.user, "direct/message"); chat != nil {
+	if chat := app_for_function(s.user, "direct/message"); chat != nil {
 		for i, row := range rows {
 			event := strings.TrimPrefix(row_string(row, "event"), chat.id+":")
 			if row_string(row, "app") != chat.id || row_string(row, "topic") != "message" || !strings.HasPrefix(event, "message:") {
@@ -59,7 +59,7 @@ func mastodon_resolve_rows(s *mastodon_session, rows []map[string]any) []map[str
 			}
 		}
 	}
-	feeds := mastodon_app(s.user, "mastodon/notifications")
+	feeds := app_for_function(s.user, "mastodon/notifications")
 	if feeds == nil {
 		return out
 	}

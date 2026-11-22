@@ -1043,3 +1043,30 @@ func TestMarkdownOutput(t *testing.T) {
 		}
 	}
 }
+
+// TestTextCut: text is cut to at most the bytes given, a character the cut
+// would split left out whole, never part of one or a replacement for it.
+func TestTextCut(t *testing.T) {
+	tests := []struct {
+		name    string
+		text    string
+		maximum int
+		want    string
+	}{
+		{"short", "hello", 10, "hello"},
+		{"exact", "hello", 5, "hello"},
+		{"ascii", "hello", 3, "hel"},
+		{"through a two-byte character", "aé", 2, "a"},
+		{"through a CJK character", "ab写", 4, "ab"},
+		{"after a CJK character", "写真", 3, "写"},
+		{"through an emoji", "a🎉", 4, "a"},
+		{"through an emoji at its last byte", "🎉🎉", 7, "🎉"},
+		{"nothing", "写", 0, ""},
+	}
+	for _, test := range tests {
+		got := text_cut(test.text, test.maximum)
+		if got != test.want || len(got) > test.maximum || !utf8.ValidString(got) {
+			t.Errorf("THE POINT: %s: text_cut(%q, %d) = %q, want %q", test.name, test.text, test.maximum, got, test.want)
+		}
+	}
+}

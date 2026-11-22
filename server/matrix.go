@@ -623,7 +623,10 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 		if redacts == "" {
 			return nil
 		}
-		return map[string]any{"kind": "delete", "conversation": room, "from": e.Sender, "id": redacts, "own": own}
+		// The room's rules allowed its sender the redaction before it came
+		// here, so it withdraws another's message as a room's moderation
+		// does.
+		return map[string]any{"kind": "delete", "conversation": room, "from": e.Sender, "id": redacts, "own": own, "moderated": true}
 	case "m.reaction":
 		relates, _ := e.Content["m.relates_to"].(map[string]any)
 		relation, _ := relates["rel_type"].(string)

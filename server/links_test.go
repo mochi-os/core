@@ -6,6 +6,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
@@ -446,6 +447,38 @@ func TestXMPPSubscriptionKeptUntilAnswered(t *testing.T) {
 	}
 }
 
+// TestXMPPChangesOutliveTheirDomain: changes to subscriptions queued while
+// their account's domain was served go out after the account, the last on the
+// domain, has gone: sent from the domain, checked by the other server with
+// this one, and answered; once they have gone, the domain is not answered for.
+func TestXMPPChangesOutliveTheirDomain(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "far.test")
+	remote.answering(true)
+	saved := xmpp_confirm_timeout
+	xmpp_confirm_timeout = 3 * time.Second
+	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	actor_register(env.alice, "x9", "xmpp", "away.test", "dora")
+	dora := &xmpp_account{user: env.alice, id: "x9", address: mustjid("dora@away.test")}
+	carol := mustjid("carol@far.test")
+	xmpp_subscription_send(dora, "unsubscribe", carol)
+	xmpp_subscription_send(dora, "unsubscribed", carol)
+	networks_database().exec("update actors set deleted=? where id='x9'", now())
+	if xmpp_served("away.test") {
+		t.Fatal("the domain is served with its last account gone")
+	}
+	delivery_host("xmpp:far.test")
+	if len(remote.heard(`type="unsubscribe"`, `from="dora@away.test"`)) != 1 || len(remote.heard(`type="unsubscribed"`, `from="dora@away.test"`)) != 1 {
+		t.Errorf("THE POINT: changes queued while the domain was served did not go out: %v", remote.received)
+	}
+	if rows := subscription_rows(t, "carol@far.test"); len(rows) != 0 {
+		t.Errorf("THE POINT: changes the other server answered for are still kept: %v", rows)
+	}
+	if xmpp_sending("away.test") {
+		t.Error("THE POINT: the domain still answered for once its changes went")
+	}
+}
+
 // TestXMPPSubscriptionNotTakenFromAFailedLink: the error this server makes for
 // a link it cannot open is no answer from the other server.
 func TestXMPPSubscriptionNotTakenFromAFailedLink(t *testing.T) {
@@ -693,4 +726,330 @@ func TestXMPPSwitchedOffEndsStreams(t *testing.T) {
 	desk.send(`<presence xmlns="jabber:client"><status>Still here</status></presence>`)
 	desk.expect(t, "THE POINT: the client's stream is shut down once XMPP is off", "system-shutdown")
 	wait(t, "THE POINT: the client's resource to end", func() bool { return xmpp_resource_get("alice@example.com", "desk") == nil })
+}
+
+// desk is alice's client on the resource desk, online, written stanza by
+// stanza.
+func (env *xmpp_env) desk(t *testing.T) *xmpp_raw_client {
+	t.Helper()
+	c := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Desk"), "desk")
+	c.send(`<presence xmlns="jabber:client"/>`)
+	xmpp_online(t, "alice@example.com", "desk")
+	return c
+}
+
+// linked is the remote's own link to this server, authenticated.
+func (f *xmpp_remote) linked(t *testing.T) *xmpp_conn {
+	t.Helper()
+	x, answer := f.link(t, false)
+	if answer != "valid" {
+		t.Fatalf("the remote's link was refused: %s", answer)
+	}
+	return x
+}
+
+// xmpp_ended_with reads what the other side sends next, answering the
+// condition where it is a stream error.
+func xmpp_ended_with(t *testing.T, x *xmpp_conn) string {
+	t.Helper()
+	s, err := x.next()
+	if err != nil {
+		return "read: " + err.Error()
+	}
+	if s.space != xmpp_ns_stream || s.name != "error" {
+		return "not a stream error: " + s.text(s.space)
+	}
+	return s.inner
+}
+
+// TestXMPPServerStanzasChecked: a stanza from another server reaches the
+// client from and to the addresses the link was checked for, written once and
+// in normal form; one writing an attribute twice, or carrying a comment, ends
+// the link and reaches no one; and one larger than a client may send is
+// answered with an error.
+func TestXMPPServerStanzasChecked(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.alice, "carol@remote.test")
+	remote := env.remote(t, "remote.test")
+	a := env.desk(t)
+	x := remote.linked(t)
+	x.write(`<message xmlns="jabber:server" from="Carol@REMOTE.test/phone" to="Alice@Example.com/desk" type="chat" id="n1"><body>Spelt</body></message>`)
+	got := a.expect(t, "the message", "Spelt")
+	if !strings.Contains(got, `from="carol@remote.test/phone"`) || !strings.Contains(got, `to="alice@example.com/desk"`) {
+		t.Errorf("THE POINT: the addresses as the sender spelt them: %s", got)
+	}
+
+	x.write(`<message xmlns="jabber:server" from="carol@remote.test/phone" to="alice@example.com" type="chat" id="n2"><body>` + strings.Repeat("a", xmpp_stanza_client) + `</body></message>`)
+	wait(t, "THE POINT: the stanza too large for a client refused", func() bool { return len(remote.heard(`id="n2"`, "policy-violation")) == 1 })
+	a.silent(t, "THE POINT: a stanza too large for a client reached alice", `id="n2"`)
+
+	x.write(`<message xmlns="jabber:server" from="mallory@remote.test" from="carol@remote.test" to="alice@example.com" type="chat"><body>Twice</body></message>`)
+	if condition := xmpp_ended_with(t, x); !strings.Contains(condition, "not-well-formed") {
+		t.Errorf("THE POINT: an attribute written twice: %s", condition)
+	}
+	a.silent(t, "THE POINT: a stanza writing its sender twice reached alice", "Twice")
+	y := remote.linked(t)
+	y.write(`<message xmlns="jabber:server" from="carol@remote.test/phone" to="alice@example.com" type="chat"><body>Noted</body><!-- c --></message>`)
+	if condition := xmpp_ended_with(t, y); !strings.Contains(condition, "restricted-xml") {
+		t.Errorf("THE POINT: a comment: %s", condition)
+	}
+	a.silent(t, "THE POINT: a stanza carrying a comment reached alice", "Noted")
+}
+
+// TestXMPPDialbackBounded: a link's claim to a domain is checked only for a
+// domain of another server, by its name; a check that is not answered so
+// leaves no link behind, and one that is keeps its link. A stream claiming
+// more domains than it may, checking more often than it may, or sending more
+// than a client's stanza before a domain is authenticated, is ended.
+func TestXMPPDialbackBounded(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	saved_claims, saved_limit := xmpp_claims_maximum, rate_limit_dialback.limit
+	xmpp_claims_maximum = 2
+	t.Cleanup(func() { xmpp_claims_maximum, rate_limit_dialback.limit = saved_claims, saved_limit })
+	kept := func(remote string) bool {
+		xmpp_peers_lock.Lock()
+		defer xmpp_peers_lock.Unlock()
+		return xmpp_peers[xmpp_peer_key("example.com", remote)] != nil
+	}
+	var dialed []string
+	var dialing sync.Mutex
+	inner := xmpp_server_dial
+	xmpp_server_dial = func(ctx context.Context, domain string) (net.Conn, error) {
+		dialing.Lock()
+		dialed = append(dialed, domain)
+		dialing.Unlock()
+		return inner(ctx, domain)
+	}
+	t.Cleanup(func() { xmpp_server_dial = inner })
+	x, err := remote.secured("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { x.conn.Close() })
+	claim := func(from string) string {
+		t.Helper()
+		x.write(`<db:result from="` + from + `" to="example.com">` + remote.key("example.com", x.id) + `</db:result>`)
+		s, err := x.next()
+		if err != nil {
+			return "read: " + err.Error()
+		}
+		if s.name == "error" {
+			return s.inner
+		}
+		return s.get("type")
+	}
+	for _, from := range []string{"carol@remote.test", "remote.test/phone", "example.com", "rooms.example.com", strings.Repeat("a", 64) + ".test"} {
+		if answer := claim(from); answer != "invalid" {
+			t.Errorf("a claim to %s: %s", from, answer)
+		}
+	}
+	dialing.Lock()
+	if len(dialed) != 0 {
+		t.Errorf("THE POINT: claims to what is not another server's domain were checked: %v", dialed)
+	}
+	dialing.Unlock()
+	if answer := claim("nowhere.test"); answer != "invalid" {
+		t.Errorf("a claim to a domain that does not answer: %s", answer)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if kept("nowhere.test") {
+		t.Error("THE POINT: a check no server answered left its link")
+	}
+	if answer := claim("remote.test"); answer != "valid" {
+		t.Fatalf("the remote's claim: %s", answer)
+	}
+	if !kept("remote.test") {
+		t.Error("THE POINT: a check answered left no link")
+	}
+	if answer := claim("third.test"); !strings.Contains(answer, "policy-violation") {
+		t.Errorf("THE POINT: a third domain claimed: %s", answer)
+	}
+
+	rate_limit_dialback.limit = 1
+	y, err := remote.secured("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { y.conn.Close() })
+	y.write(`<db:result from="nowhere.test" to="example.com">k</db:result>`)
+	if condition := xmpp_ended_with(t, y); !strings.Contains(condition, "policy-violation") {
+		t.Errorf("THE POINT: checks past the address's limit: %s", condition)
+	}
+
+	z, err := remote.secured("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { z.conn.Close() })
+	z.write(`<db:verify from="remote.test" to="example.com" id="v1">` + strings.Repeat("0", xmpp_stanza_client) + `</db:verify>`)
+	if condition := xmpp_ended_with(t, z); !strings.Contains(condition, "policy-violation") {
+		t.Errorf("THE POINT: more than a client's stanza before a domain is authenticated: %s", condition)
+	}
+}
+
+// TestXMPPUnprovenLinkHeld: a link no domain is authenticated on is closed
+// once its time to claim one and have it checked has passed.
+func TestXMPPUnprovenLinkHeld(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	saved := xmpp_negotiate_timeout
+	xmpp_negotiate_timeout = time.Second
+	t.Cleanup(func() { xmpp_negotiate_timeout = saved })
+	x, err := remote.secured("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { x.conn.Close() })
+	started := time.Now()
+	if _, err := x.next(); err == nil || time.Since(started) > 4*time.Second {
+		t.Errorf("THE POINT: a link with no domain authenticated was held %v: %v", time.Since(started), err)
+	}
+}
+
+// TestXMPPInvitationsMediated: a room's invitation passes the acceptance
+// rule as its inviter's only where the room is on the inviter's domain or one
+// under it; through a room elsewhere it is the room's own, asked of as the
+// room and handed to the apps as from it, never as from a friend.
+func TestXMPPInvitationsMediated(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.friends["u-alice"] = []any{map[string]any{"name": "Friend", "addresses": []any{"xmpp:friend@trusted.test"}}}
+	// The rooms, which do not answer when asked their names.
+	saved := xmpp_query_timeout
+	xmpp_query_timeout = 200 * time.Millisecond
+	t.Cleanup(func() { xmpp_query_timeout = saved })
+	a := env.desk(t)
+	invite := func(x *xmpp_conn, room string, reason string) {
+		x.write(`<message xmlns="jabber:server" from="` + room + `" to="alice@example.com" id="` + reason + `"><x xmlns="http://jabber.org/protocol/muc#user"><invite from="friend@trusted.test"><reason>` + reason + `</reason></invite></x></message>`)
+	}
+	evil := env.remote(t, "evil.test").linked(t)
+	invite(evil, "room@evil.test", "Elsewhere")
+	a.silent(t, "THE POINT: an invitation through a room elsewhere passed as the friend's", "Elsewhere")
+
+	trusted := env.remote(t, "conference.trusted.test").linked(t)
+	invite(trusted, "room@conference.trusted.test", "Under")
+	a.expect(t, "THE POINT: an invitation through a room under the inviter's domain", "Under")
+	env.log.find(t, "invite", func(e map[string]any) bool {
+		return e["conversation"] == "xmpp:room@conference.trusted.test" && e["from"] == "xmpp:friend@trusted.test" && e["friend"] == true
+	})
+
+	fake.allow(env.alice, "room@evil.test")
+	invite(evil, "room@evil.test", "Taken")
+	a.expect(t, "an invitation the rule takes from the room", "Taken")
+	event := env.log.find(t, "invite", func(e map[string]any) bool { return e["conversation"] == "xmpp:room@evil.test" })
+	if event["from"] != "xmpp:room@evil.test" || event["friend"] == true {
+		t.Errorf("THE POINT: an invitation through a room elsewhere handed over as %v", event)
+	}
+}
+
+// TestXMPPPresenceErrorsNamed: an error presence for the account's address
+// reaches its clients only from a contact it has asked or sees, and one for
+// a client's address reaches that client.
+func TestXMPPPresenceErrorsNamed(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	remote := env.remote(t, "remote.test")
+	a := env.desk(t)
+	x := remote.linked(t)
+	refusal := func(to string, id string) {
+		x.write(`<presence xmlns="jabber:server" from="carol@remote.test" to="` + to + `" type="error" id="` + id + `"><error type="cancel"><item-not-found xmlns="` + xmpp_ns_stanzas + `"/></error></presence>`)
+	}
+	refusal("alice@example.com", "p1")
+	a.silent(t, "THE POINT: a stranger's error presence reached the account's client", `id="p1"`)
+	refusal("alice@example.com/desk", "p2")
+	a.expect(t, "THE POINT: the error presence for the client", `id="p2"`)
+	alice := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	xmpp_roster_save(alice, &xmpp_item{address: "carol@remote.test", subscription: "none", ask: true, listed: true})
+	refusal("alice@example.com", "p3")
+	a.expect(t, "THE POINT: the error answering the account's request", `id="p3"`)
+}
+
+// TestXMPPRoomsJoined: a client is in a room once it asked to join it and the
+// room told it its own presence, and out once the room tells it it is gone;
+// presence sent to a person's address makes no room of them. A room's message
+// reaches a client only while it is in the room, without an id it claims the
+// account's archive gave it.
+func TestXMPPRoomsJoined(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	rooms := env.remote(t, "rooms.remote.test")
+	x := rooms.linked(t)
+	a := env.desk(t)
+	room := "lounge@rooms.remote.test"
+	joined := func() bool {
+		r := xmpp_resource_get("alice@example.com", "desk")
+		return r != nil && r.joined(mustjid(room))
+	}
+	groupchat := func(id string) {
+		x.write(`<message xmlns="jabber:server" from="` + room + `/Bob" to="alice@example.com/desk" type="groupchat" id="` + id + `"><body>Said ` + id + `</body><stanza-id xmlns="urn:xmpp:sid:0" by="alice@example.com" id="forged"/><stanza-id xmlns="urn:xmpp:sid:0" by="` + room + `" id="real"/></message>`)
+	}
+	groupchat("g1")
+	a.silent(t, "THE POINT: a room's message for a client not in it", "Said g1")
+
+	a.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"/>`)
+	wait(t, "the presence at the room", func() bool { return len(rooms.heard(`to="`+room+`/Bob"`)) == 1 })
+	if joined() {
+		t.Error("THE POINT: presence to an address made a room of it")
+	}
+	x.write(`<message xmlns="jabber:server" from="` + room + `/Bob" to="alice@example.com/desk" type="chat" id="c1"><body>Private</body></message>`)
+	a.silent(t, "THE POINT: a stranger's message past the rule, as from a room", "Private")
+
+	a.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	wait(t, "the join at the room", func() bool { return len(rooms.heard(`to="`+room+`/Alice"`)) == 1 })
+	if joined() {
+		t.Error("THE POINT: a room joined before it took the client in")
+	}
+	self := func(kind string) {
+		x.write(`<presence xmlns="jabber:server" from="` + room + `/Alice" to="alice@example.com/desk"` + kind + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="none" role="participant"/><status code="110"/></x></presence>`)
+	}
+	self("")
+	wait(t, "THE POINT: in the room once it took the client in", joined)
+	groupchat("g2")
+	said := a.expect(t, "THE POINT: the room's message for a client in it", "Said g2")
+	if strings.Contains(said, `id="forged"`) || !strings.Contains(said, `id="real"`) {
+		t.Errorf("THE POINT: the ids the room's message carried: %s", said)
+	}
+	self(` type="unavailable"`)
+	wait(t, "THE POINT: out of the room once it said so", func() bool { return !joined() })
+	groupchat("g3")
+	a.silent(t, "a room's message after the client left", "Said g3")
+}
+
+// TestXMPPForgedStanzaIds: an id a message claims the account's archive gave
+// it is taken out of a message the archive does not keep, a correction.
+func TestXMPPForgedStanzaIds(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t).allow(env.alice, "carol@remote.test")
+	remote := env.remote(t, "remote.test")
+	a := env.desk(t)
+	x := remote.linked(t)
+	x.write(`<message xmlns="jabber:server" from="carol@remote.test/phone" to="alice@example.com" type="chat" id="c1"><body>Fixed</body><replace xmlns="urn:xmpp:message-correct:0" id="m0"/><stanza-id xmlns="urn:xmpp:sid:0" by="alice@example.com" id="forged"/></message>`)
+	if got := a.expect(t, "the correction", "Fixed"); strings.Contains(got, "forged") {
+		t.Errorf("THE POINT: the id claimed of the account's archive: %s", got)
+	}
+}
+
+// TestXMPPArchiveAnswersAsked: an archive's answer reaches a client only
+// while it is querying that archive.
+func TestXMPPArchiveAnswersAsked(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	remote := env.remote(t, "remote.test")
+	a := env.desk(t)
+	x := remote.linked(t)
+	result := func(id string) {
+		x.write(`<message xmlns="jabber:server" from="carol@remote.test" to="alice@example.com/desk" id="` + id + `"><result xmlns="urn:xmpp:mam:2" queryid="q1" id="` + id + `"><forwarded xmlns="urn:xmpp:forward:0"><message xmlns="jabber:client" from="carol@remote.test" to="alice@example.com"><body>Archived ` + id + `</body></message></forwarded></result></message>`)
+	}
+	result("r1")
+	a.silent(t, "THE POINT: an archive's answer to no query", "Archived r1")
+	a.send(`<iq xmlns="jabber:client" type="set" id="q1" to="carol@remote.test"><query xmlns="urn:xmpp:mam:2" queryid="q1"/></iq>`)
+	wait(t, "the query at the remote", func() bool { return len(remote.heard(`id="q1"`)) == 1 })
+	result("r2")
+	a.expect(t, "THE POINT: the answer of the archive queried", "Archived r2")
+	x.write(`<iq xmlns="jabber:server" type="result" id="q1" from="carol@remote.test" to="alice@example.com/desk"><fin xmlns="urn:xmpp:mam:2" complete="true"/></iq>`)
+	a.expect(t, "the query's end", "<fin")
+	result("r3")
+	a.silent(t, "THE POINT: an archive's answer after its query ended", "Archived r3")
 }

@@ -7,8 +7,11 @@ package main
 
 import (
 	"crypto/ecdsa"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"hash"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -611,9 +614,17 @@ func TestPasswords(t *testing.T) {
 	if len(forms) != 1 {
 		t.Fatalf("%d SCRAM forms, want 1", len(forms))
 	}
-	salt, iterations, key := forms[0].salt, forms[0].iterations, forms[0].salted
-	if want := sasl.SCRAMSaltPassword(sha256.New, []byte(laptop), salt, iterations); iterations != password_scram_iterations || string(key) != string(want) || len(salt) == 0 {
-		t.Error("the SCRAM form is not the salted password")
+	salt, iterations := forms[0].salt, forms[0].iterations
+	salted := sasl.SCRAMSaltPassword(sha256.New, []byte(laptop), salt, iterations)
+	client := sha256.Sum256(xmpp_hmac(sha256.New, salted, "Client Key"))
+	if iterations != password_scram_iterations || len(salt) == 0 || string(forms[0].stored) != string(client[:]) || string(forms[0].server) != string(xmpp_hmac(sha256.New, salted, "Server Key")) {
+		t.Error("THE POINT: the SCRAM form is not the stored key and server key of the salted password")
+	}
+	row, _ := db_open("db/users.db").row("select scram from tokens where hash=?", token_hash(laptop))
+	for _, hasher := range []func() hash.Hash{sha1.New, sha256.New} {
+		if kept := base64.StdEncoding.EncodeToString(sasl.SCRAMSaltPassword(hasher, []byte(laptop), salt, iterations)); strings.Contains(row_string(row, "scram"), kept) {
+			t.Error("THE POINT: the salted password, from which a client's proof is made, is kept")
+		}
 	}
 	if forms[0].token != token_hash(laptop) {
 		t.Error("the SCRAM form does not name its token")

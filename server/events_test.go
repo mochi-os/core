@@ -254,3 +254,71 @@ func TestRouteTakesTheDispatchersResolution(t *testing.T) {
 		t.Errorf("control: an unresolvable target was answered %q, want %q", reason, fail_unknown_user)
 	}
 }
+
+// target_app registers a published app declaring services and events.
+func target_app(id string, services []string, events ...string) *App {
+	av := &AppVersion{Version: "1.0", Services: services, Events: map[string]AppEvent{}}
+	for _, event := range events {
+		av.Events[event] = AppEvent{Function: "event_handler"}
+	}
+	a := &App{id: id, versions: map[string]*AppVersion{"1.0": av}, latest: av}
+	av.app = a
+	apps_lock.Lock()
+	apps[id] = a
+	apps_lock.Unlock()
+	resolution_invalidate()
+	return a
+}
+
+// An app's entity is also where other services' requests about the app are
+// sent: a publisher request for an app that declares an `information` event
+// of its own, as Forums, Wikis, CRM, People, Projects and Recommendations do,
+// went to the app instead of the publisher. The service named decides; the
+// app the entity names takes an event only for a service it provides, or one
+// no app here provides.
+func TestEventTargetFollowsTheServiceNamed(t *testing.T) {
+	create_test_routing_env(t)
+	forums := target_app("1ForumsAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXXXXX", []string{"forums"}, "information", "post/create")
+	publisher := target_app("1PublisherAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXX", []string{"publisher"}, "information", "version", "get")
+
+	if a := event_target(nil, forums.id, "publisher", "information"); a != publisher {
+		t.Errorf("THE POINT: a publisher request addressed to the forums app went to %v, want the publisher", a)
+	}
+	if a, reason := event_admit(nil, forums.id, "publisher", "information", "sender"); a != publisher || reason != "" {
+		t.Errorf("THE POINT: the publisher request was admitted for %v (%q), want the publisher", a, reason)
+	}
+	if a := event_target(nil, forums.id, "forums", "information"); a != forums {
+		t.Errorf("THE POINT: the forums app's own service addressed to it went to %v", a)
+	}
+
+	// Its own service reaches it even where another app is bound to the
+	// service; an entity that is no app goes to the binding.
+	other := target_app("1OtherForumsAppEntityIdentifierXXXXXXXXXXXXXXXXXXX", []string{"forums"}, "information")
+	apps_service_set("forums", other.id)
+	if a := event_target(nil, forums.id, "forums", "information"); a != forums {
+		t.Errorf("the forums app's own service, bound elsewhere, went to %v", a)
+	}
+	if a := event_target(nil, "1SomeForumEntityIdentifierXXXXXXXXXXXXXXXXXXXXXXXX", "forums", "information"); a != other {
+		t.Errorf("a forum's event went to %v, want the bound app", a)
+	}
+
+	// No app provides the service named: the app the entity names takes it.
+	if a := event_target(nil, forums.id, "unprovided", "information"); a != forums {
+		t.Errorf("an event for a service nobody provides went to %v, want the app addressed", a)
+	}
+	// An event the addressed app does not handle goes by the service.
+	if a := event_target(nil, forums.id, "publisher", "version"); a != publisher {
+		t.Errorf("a version request went to %v, want the publisher", a)
+	}
+}
+
+// A core service is core's, whatever an app's entity declares.
+func TestEventTargetKeepsCoreServicesWithCore(t *testing.T) {
+	create_test_routing_env(t)
+	test_service(t, "coreservice", "information", func(*Event) {})
+	app := target_app("1ShadowAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXXXXXX", []string{"coreservice"}, "information")
+
+	if a := event_target(nil, app.id, "coreservice", "information"); a == nil || a.id != "coreservice" {
+		t.Errorf("THE POINT: a core service's event addressed to an app went to %v", a)
+	}
+}

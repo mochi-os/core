@@ -158,6 +158,44 @@ func TestPresenceAPI(t *testing.T) {
 	}
 }
 
+// TestPresenceStatusTextBounded: a status text is held to the most it may
+// be, cut on a character, from whichever way it is set: presence_set, which
+// the Matrix client interface sets it through, and an XMPP client's status;
+// mochi.presence.set refuses a longer one, saying the bound as it counts it.
+func TestPresenceStatusTextBounded(t *testing.T) {
+	long := strings.Repeat("a", presence_message_maximum-2) + "写写"
+	alice := create_presence_test_env(t)
+	presence_connect(alice.UID, "c1", "", "matrix", "")
+	presence_set(alice.UID, "", "c1", "away", long)
+	_, _, connections := presence_user(alice.UID)
+	if message := connections[0].Message; message != strings.Repeat("a", presence_message_maximum-2) {
+		t.Errorf("THE POINT: a status text set kept as %d bytes, want it cut to %d on a character", len(message), presence_message_maximum-2)
+	}
+	app := create_external_app("app1")
+	permission_grant(alice, app.id, "user/sessions/write")
+	if _, err := api_presence_set(create_test_thread(alice, app), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("away")}, linked_kwargs("message", long)); err == nil || !strings.Contains(err.Error(), "200 bytes") {
+		t.Errorf("THE POINT: an over-long status text refused as %v", err)
+	}
+}
+
+// TestXMPPStatusTextBounded: an XMPP client's status text is held to the most
+// a status text may be.
+func TestXMPPStatusTextBounded(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	long := strings.Repeat("a", presence_message_maximum-2) + strings.Repeat("写", 1000)
+	phone := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	phone.send(`<presence xmlns="jabber:client"><show>away</show><status>` + long + `</status></presence>`)
+	wait(t, "THE POINT: the client's status text held to its bound", func() bool {
+		_, _, connections := presence_user(env.alice.UID)
+		for _, c := range connections {
+			if c.Kind == "xmpp" && c.Status == "away" {
+				return c.Message == strings.Repeat("a", presence_message_maximum-2)
+			}
+		}
+		return false
+	})
+}
+
 // TestWebsocketPresence: a web socket opening makes the user present under the
 // login session the browser presented, and closing it ends the presence.
 func TestWebsocketPresence(t *testing.T) {

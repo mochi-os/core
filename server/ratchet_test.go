@@ -218,6 +218,54 @@ func TestOmemoSession(t *testing.T) {
 	}
 }
 
+// TestOmemoSkippedBounded: a chain keeps the keys of at most omemo_skip
+// messages still to come, the oldest going first, however often its sender
+// skips ahead: a message whose key went is refused, one whose key stayed is
+// read.
+func TestOmemoSkippedBounded(t *testing.T) {
+	alice, bob := omemo_test_new(), omemo_test_new()
+	a, err := omemo_begin(omemo_current, alice.identity, bob.bundle(omemo_current))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _, _ := a.encrypt(alice.identity.Public, []byte("one"), 5)
+	b, _ := bob.accept(t, omemo_current, first)
+	answer, _, _ := b.encrypt(bob.identity.Public, []byte("two"), 6)
+	if _, err := a.decrypt(alice.identity.Public, answer); err != nil {
+		t.Fatal(err)
+	}
+	// Each round skips omemo_skip messages, the most one message may.
+	var oldest, newest []byte
+	for round := range 3 {
+		for i := range omemo_skip {
+			m, _, _ := a.encrypt(alice.identity.Public, []byte("skipped"), 5)
+			if round == 0 && i == 0 {
+				oldest = m
+			}
+			if round == 2 && i == omemo_skip-1 {
+				newest = m
+			}
+		}
+		last, _, _ := a.encrypt(alice.identity.Public, []byte("ahead"), 5)
+		if _, err := b.decrypt(bob.identity.Public, last); err != nil {
+			t.Fatalf("round %d: the message after the skipped ones not read: %v", round, err)
+		}
+	}
+	kept := 0
+	for _, chain := range b.Receiving {
+		kept += len(chain.Skipped)
+	}
+	if kept > omemo_skip {
+		t.Errorf("THE POINT: %d keys kept of messages still to come, at most %d", kept, omemo_skip)
+	}
+	if _, err := b.decrypt(bob.identity.Public, oldest); err == nil {
+		t.Error("THE POINT: the oldest skipped message read after its key went")
+	}
+	if plain, err := b.decrypt(bob.identity.Public, newest); err != nil || string(plain) != "skipped" {
+		t.Errorf("THE POINT: the latest skipped message read: %q %v", plain, err)
+	}
+}
+
 // A bundle whose signed pre-key its identity did not sign begins no session.
 func TestOmemoBundleSignature(t *testing.T) {
 	for _, version := range []string{omemo_legacy, omemo_current} {

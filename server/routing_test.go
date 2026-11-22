@@ -61,8 +61,9 @@ func (env *xmpp_env) apps(t *testing.T) *xmpp_apps {
 	}
 	apps_lock.Lock()
 	saved_apps := apps
-	apps = map[string]*App{"fake": {id: "fake", internal: &AppVersion{Functions: functions}}}
+	apps = map[string]*App{"fake": {id: "fake", internal: &AppVersion{Services: []string{"chat", "people", "friends", "contacts"}, Functions: functions}}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		xmpp_queues_drain()
 		activitypub_call = saved_call
@@ -565,5 +566,120 @@ func TestXMPPReactions(t *testing.T) {
 			}
 		}
 		return false
+	})
+}
+
+// TestXMPPSubscriptionRequestsBounded: a request from someone the account has
+// nothing with waits for the user whatever chat's rule takes, but is refused
+// past what their domain may ask in a minute and past the requests the
+// account keeps; one kept and not answered goes after its time, people told.
+func TestXMPPSubscriptionRequestsBounded(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	a, b := env.pair(t)
+	bob := &xmpp_account{user: env.bob, id: "x2", address: mustjid("bob@example.com")}
+	a.send(t, `<presence xmlns="jabber:client" to="bob@example.com" type="subscribe"/>`)
+	b.expect(t, "THE POINT: a stranger's request at bob's client, though his chat does not take her", `type="subscribe"`, `from="alice@example.com"`)
+	if item := xmpp_row(bob, "alice@example.com"); item == nil || !item.pending {
+		t.Errorf("THE POINT: a stranger's request not kept: %+v", item)
+	}
+	wait(t, "THE POINT: bob's people told of the request", func() bool {
+		return len(fake.called("xmpp/roster", "user", "u-bob", "address", "alice@example.com", "event", "invite")) == 1
+	})
+	a.silent(t, "alice told her request is refused", `type="unsubscribed"`)
+
+	saved := xmpp_pending_maximum
+	xmpp_pending_maximum = 4
+	t.Cleanup(func() { xmpp_pending_maximum = saved })
+	request := func(n int) *xmpp_item {
+		address := "s" + itoa(n) + "@remote.test"
+		xmpp_subscription_in(bob, "subscribe", mustjid(address), xmpp_make("presence", "", "type", "subscribe"))
+		return xmpp_row(bob, address)
+	}
+	for n := 1; n <= 3; n++ {
+		if item := request(n); item == nil || !item.pending {
+			t.Fatalf("THE POINT: request %d from a stranger: %+v", n, item)
+		}
+	}
+	if item := request(4); item != nil {
+		t.Errorf("THE POINT: a request past what the account keeps: %+v", item)
+	}
+	xmpp_pending_maximum = 100
+	if item := request(5); item == nil {
+		t.Error("the fifth request in the minute was refused")
+	}
+	if item := request(6); item != nil {
+		t.Errorf("THE POINT: a sixth request from one domain in a minute: %+v", item)
+	}
+
+	db := db_user(env.bob, "networks")
+	db.exec("insert into roster (account, address, subscription, pending, listed, created, updated) values ('x2', 'old@remote.test', 'none', 1, 0, 1, 1), ('x2', 'listed@remote.test', 'none', 1, 1, 1, 1)")
+	db.close()
+	xmpp_pending_expire(bob)
+	if item := xmpp_row(bob, "old@remote.test"); item != nil {
+		t.Errorf("THE POINT: a request past its time kept: %+v", item)
+	}
+	if item := xmpp_row(bob, "listed@remote.test"); item == nil {
+		t.Error("a contact on the roster went with its old request")
+	}
+	wait(t, "THE POINT: people told the request went", func() bool {
+		return len(fake.called("xmpp/roster", "user", "u-bob", "address", "old@remote.test", "pending", false)) == 1
+	})
+}
+
+// TestXMPPErrorsAnswerWhatWasSent: an error message reaches the account's
+// clients from an address one of them or Mochi's own sessions wrote to, and
+// not from anyone else the acceptance rule does not take.
+func TestXMPPErrorsAnswerWhatWasSent(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	a, b := env.pair(t)
+	refusal := func(id string) {
+		b.send(t, `<message xmlns="jabber:client" to="alice@example.com" type="error" id="`+id+`"><body>Bounced `+id+`</body><error type="cancel"><item-not-found xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>`)
+	}
+	refusal("e1")
+	a.silent(t, "THE POINT: an error from someone alice never wrote to", "Bounced e1")
+	a.send(t, `<message xmlns="jabber:client" to="bob@example.com" type="chat" id="m1"><body>Hello</body></message>`)
+	time.Sleep(200 * time.Millisecond)
+	refusal("e2")
+	a.expect(t, "THE POINT: the error from the address alice's client wrote to", "Bounced e2")
+
+	xmpp_written_lock.Lock()
+	xmpp_written = map[string]time.Time{}
+	xmpp_written_lock.Unlock()
+	xmpp_call(t, env.alice, api_account_object_create, sl.Tuple{sl.String("x1"), xmpp_object("conversation", "xmpp:bob@example.com", "content", "From Mochi")})
+	refusal("e3")
+	a.expect(t, "THE POINT: the error from the address Mochi's own session wrote to", "Bounced e3")
+}
+
+// TestXMPPQueueNotStranded: work put on a user's queue as its teller ends is
+// done all the same.
+func TestXMPPQueueNotStranded(t *testing.T) {
+	saved := xmpp_teller_idle
+	xmpp_teller_idle = time.Microsecond
+	t.Cleanup(func() { xmpp_teller_idle = saved })
+	var lock sync.Mutex
+	done := 0
+	var group sync.WaitGroup
+	for user := range 40 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			u := &User{UID: "u-queue-" + itoa(user)}
+			for range 500 {
+				xmpp_queue(u, func() {
+					lock.Lock()
+					done++
+					lock.Unlock()
+				})
+				time.Sleep(time.Duration(user%3) * time.Microsecond)
+			}
+		}()
+	}
+	group.Wait()
+	wait(t, "THE POINT: every piece of work done", func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return done == 40*500
 	})
 }

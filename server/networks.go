@@ -28,6 +28,7 @@ import (
 
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
+	"mellium.im/xmpp/jid"
 )
 
 // network_names are the networks, in the order the settings and the Networks
@@ -309,8 +310,9 @@ func accounts_hosted(user *User, network string) []map[string]any {
 }
 
 // friends_hosted is the user's friends' accounts on a network hosted on this
-// server, by address in lower case with the friend's name. People's friends
-// list, which core also builds the XMPP roster from, names the friends.
+// server, by address in lower case with the friend's name. The friends
+// service's app (People), whose friends list core also builds the XMPP roster
+// from, names the friends.
 func friends_hosted(user *User, network string) map[string]string {
 	out := map[string]string{}
 	if user == nil {
@@ -320,25 +322,27 @@ func friends_hosted(user *User, network string) map[string]string {
 	if identity == nil {
 		return out
 	}
-	for _, app := range apps_for_function(user, "xmpp/friends") {
-		result, err := activitypub_call(user, app, "xmpp/friends", Map{"identity": identity.ID})
-		if err != nil {
-			info("Friends of %s: %s: %v", user.UID, app.id, err)
+	app := app_for_function(user, "xmpp/friends")
+	if app == nil {
+		return out
+	}
+	result, err := activitypub_call(user, app, "xmpp/friends", Map{"identity": identity.ID})
+	if err != nil {
+		info("Friends of %s: %s: %v", user.UID, app.id, err)
+		return out
+	}
+	list, _ := result.([]any)
+	for _, entry := range list {
+		friend, _ := entry.(map[string]any)
+		person, _ := friend["person"].(string)
+		name, _ := friend["name"].(string)
+		local := user_by_identity(person)
+		if person == "" || local == nil || local.UID == user.UID {
 			continue
 		}
-		list, _ := result.([]any)
-		for _, entry := range list {
-			friend, _ := entry.(map[string]any)
-			person, _ := friend["person"].(string)
-			name, _ := friend["name"].(string)
-			local := user_by_identity(person)
-			if person == "" || local == nil || local.UID == user.UID {
-				continue
-			}
-			for _, row := range accounts_hosted(local, network) {
-				if address := strings.ToLower(row_string(row, "identifier")); address != "" {
-					out[address] = name
-				}
+		for _, row := range accounts_hosted(local, network) {
+			if address := strings.ToLower(row_string(row, "identifier")); address != "" {
+				out[address] = name
 			}
 		}
 	}
@@ -398,10 +402,12 @@ func accounts_hosted_remove(user *User, domain string, name string) {
 // account_hosted_gone tells a hosted account's network it is gone, which
 // cannot be taken back: the fediverse by a Delete of the actor to its
 // followers' servers, Bluesky by tombstoning its identity, Matrix by its
-// leaving every room it is in; what Matrix kept of it here goes with it
-// (clients_forget). Its minted passwords and the sign-ins of the apps signed
-// in to it end, and the XMPP clients its passwords signed in are closed
-// (tokens.go).
+// leaving every room it is in, XMPP by its contacts' being told and its
+// leaving its rooms; what Matrix kept of it here goes with it
+// (clients_forget), and what XMPP kept (xmpp_account_gone). Its minted
+// passwords and the sign-ins of the apps signed in to it end, and the XMPP
+// clients its passwords signed in are closed (tokens.go). Removing the
+// account, releasing its handle and deleting its user each come here.
 func account_hosted_gone(user *User, row map[string]any) {
 	id := row_string(row, "id")
 	token_delete_account(user, id)
@@ -419,7 +425,53 @@ func account_hosted_gone(user *User, row map[string]any) {
 			cancel()
 		}
 		clients_forget(user, id, address)
+	case "xmpp":
+		xmpp_account_gone(user, row)
 	}
+}
+
+// xmpp_account_gone takes what a hosted XMPP account held with it as it
+// goes, since its address is its handle, which someone else may take next:
+// the changes to subscriptions still waiting to go are dropped, and each
+// contact is told the subscriptions between them are over; Mochi's own
+// sessions leave the rooms they are in; each room on another server it is
+// known to be in is asked to drop its affiliation, and it is no longer of
+// any room here (conferences_gone); the files its clients uploaded go; its
+// rows in the user's networks.db go; and its actor is marked gone.
+func xmpp_account_gone(user *User, row map[string]any) {
+	a := xmpp_hosted_of(user, row)
+	if a == nil {
+		return
+	}
+	elsewhere := xmpp_rooms_elsewhere(a)
+	networks_database().exec("delete from deliveries where network='xmpp' and account=?", a.id)
+	for _, item := range xmpp_roster(a) {
+		contact, err := jid.Parse(item.address)
+		if err != nil || contact.Localpart() == "" {
+			continue
+		}
+		if item.subscription == "to" || item.subscription == "both" || item.ask {
+			xmpp_subscription_send(a, "unsubscribe", contact)
+		}
+		if item.subscription == "from" || item.subscription == "both" || item.pending {
+			xmpp_subscription_send(a, "unsubscribed", contact)
+			xmpp_presence_withdraw(a, contact)
+		}
+	}
+	xmpp_rooms_gone(a)
+	for _, room := range elsewhere {
+		xmpp_room_unregister(a, room)
+	}
+	conferences_gone(a.address.String())
+	xmpp_uploads_gone(user, a.id)
+	db := db_user(user, "networks")
+	defer db.close()
+	db.exec("delete from roster where account=?", a.id)
+	db.exec("delete from offline where account=?", a.id)
+	db.exec("delete from pushes where account=?", a.id)
+	db.exec("delete from nodes where account=?", a.id)
+	db.exec("delete from items where account=?", a.id)
+	actor_remove(user, a.id)
 }
 
 // account_hosted_get returns a user's hosted account by its id, or nil.

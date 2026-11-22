@@ -426,9 +426,10 @@ func create_mastodon_test_env(t *testing.T) (*User, *mastodon_feeds) {
 		direct["direct/"+name] = AppFunction{Function: "function_direct_" + name}
 	}
 	apps_lock.Lock()
-	apps["feeds1"] = &App{id: "feeds1", internal: &AppVersion{Functions: functions}}
-	apps["chat1"] = &App{id: "chat1", internal: &AppVersion{Functions: direct}}
+	apps["feeds1"] = &App{id: "feeds1", internal: &AppVersion{Services: []string{"feeds"}, Functions: functions}}
+	apps["chat1"] = &App{id: "chat1", internal: &AppVersion{Services: []string{"chat"}, Functions: direct}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		delete(apps, "feeds1")

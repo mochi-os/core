@@ -340,8 +340,8 @@ func TestUpdateVersionsOrderedForInstallAndStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("api_server_update_info: %v", err)
 	}
-	if info := sl_decode_map(value); info["available"] != true {
-		t.Errorf("THE POINT: 2.1.1 is not reported available to a server running 2.1: %v", info)
+	if information := sl_decode_map(value); information["available"] != true {
+		t.Errorf("THE POINT: 2.1.1 is not reported available to a server running 2.1: %v", information)
 	}
 
 	if err := update_install_start("2.1"); err == nil || !strings.Contains(err.Error(), "not newer") {

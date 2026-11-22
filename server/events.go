@@ -142,19 +142,28 @@ func (e *Event) get(field string, def string) string {
 	return def
 }
 
-// event_target picks the app an event goes to: the app whose entity it is
-// addressed to, when that app handles the event, else the app the user or the
-// system binds its service to. Shared by Event.route and event_admit, so the app
-// a frame is admitted for and keyed on is the app it runs in.
+// event_target picks the app an event goes to: the app the user or the system
+// binds the service the sender named to. An event addressed to an app's own
+// entity goes to that app instead only when it handles the event and provides
+// that service, or no app here provides it: the service says what is asked
+// for, and an app's entity is also where other services' requests about the
+// app are sent - its publisher's, which an app declaring an event of the same
+// name, such as `information`, otherwise answered in the publisher's place. A
+// core service is always core's. Shared by Event.route and event_admit, so the
+// app a frame is admitted for and keyed on is the app it runs in.
 func event_target(user *User, to, service, event string) *App {
-	if a := app_by_id(to); a != nil {
+	if core := internal_service_app(service); core != nil {
+		return core
+	}
+	handler := app_for_service(user, service)
+	if a := app_by_id(to); a != nil && a != handler {
 		if av := a.active(user); av != nil {
-			if _, ok := av.event(event); ok {
+			if _, ok := av.event(event); ok && (handler == nil || av.provides(service)) {
 				return a
 			}
 		}
 	}
-	return app_for_service(user, service)
+	return handler
 }
 
 // event_broadcast reports whether event is one of the broadcast events core

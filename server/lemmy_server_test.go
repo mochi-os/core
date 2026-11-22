@@ -218,8 +218,9 @@ func create_lemmy_test_env(t *testing.T) (*User, *lemmy_forums, *mastodon_feeds,
 		functions["lemmy/"+name] = AppFunction{Function: "function_lemmy_" + strings.ReplaceAll(name, "/", "_")}
 	}
 	apps_lock.Lock()
-	apps["forums1"] = &App{id: "forums1", internal: &AppVersion{Functions: functions}}
+	apps["forums1"] = &App{id: "forums1", internal: &AppVersion{Services: []string{"forums"}, Functions: functions}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	saved := lemmy_caller
 	lemmy_caller = func(s *lemmy_session, a *App, function string, args Map) (any, error) {
 		if strings.HasPrefix(function, "direct/") {

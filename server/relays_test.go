@@ -123,3 +123,29 @@ func TestXMPPRelays(t *testing.T) {
 		t.Error("THE POINT: the room outlived the relay")
 	}
 }
+
+// TestXMPPRelayPeopleByAddress: a group relayed for people one of whose
+// addresses ends another's is made with each of them, invited and a member;
+// the same person given twice is invited once.
+func TestXMPPRelayPeopleByAddress(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	made, err := relay_create(env.alice, "chat-1", "Friends", []string{"ann@example.org", "n@example.org", "li@x.org", "ali@x.org", "xmpp:ann@example.org"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, person := range made["people"].([]any) {
+		found = append(found, person.(map[string]any)["id"].(string))
+	}
+	if want := []string{"xmpp:ann@example.org", "xmpp:n@example.org", "xmpp:li@x.org", "xmpp:ali@x.org"}; strings.Join(found, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: the people the relay was made with: %v, want %v", found, want)
+	}
+	c := conference_of(strings.TrimPrefix(made["room"].(string), "xmpp:"))
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	for _, person := range []string{"ann@example.org", "n@example.org", "li@x.org", "ali@x.org"} {
+		if affiliation := c.affiliation(person); affiliation != "member" {
+			t.Errorf("THE POINT: %s is %s of the relayed room, not a member", person, affiliation)
+		}
+	}
+}

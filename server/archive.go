@@ -60,18 +60,9 @@ type xmpp_child struct {
 	end   int
 }
 
-// children lists the elements directly inside the stanza, read in the
-// namespaces the stanza declares.
+// children lists the elements directly inside the stanza.
 func (s *xmpp_stanza) children() []xmpp_child {
-	var head strings.Builder
-	head.WriteString(`<w xmlns="` + xmpp_ns_client + `"`)
-	for _, a := range s.attrs {
-		if a.Name.Space == "xmlns" {
-			head.WriteString(` xmlns:` + a.Name.Local + `="` + xmpp_escape(a.Value) + `"`)
-		}
-	}
-	head.WriteString(">")
-	prefix := head.String()
+	prefix := `<w xmlns="` + xmpp_ns_client + `">`
 	d := xml.NewDecoder(strings.NewReader(prefix + s.inner + "</w>"))
 	var out []xmpp_child
 	depth := 0
@@ -122,10 +113,16 @@ func (s *xmpp_stanza) strip(picked func(c *xmpp_child) bool) {
 // xmpp_stanza_id gives a message its id in an archive (XEP-0359), taking out
 // any id it claims the archive gave it already, which only the archive may.
 func xmpp_stanza_id(s *xmpp_stanza, by string, id string) {
+	xmpp_stanza_id_strip(s, by)
+	s.inner += `<stanza-id xmlns="` + xmpp_ns_sid + `" id="` + xmpp_escape(id) + `" by="` + xmpp_escape(by) + `"/>`
+}
+
+// xmpp_stanza_id_strip takes out of a message any id it claims an archive
+// gave it.
+func xmpp_stanza_id_strip(s *xmpp_stanza, by string) {
 	s.strip(func(c *xmpp_child) bool {
 		return c.space == xmpp_ns_sid && c.name == "stanza-id" && strings.EqualFold(c.attribute("by"), by)
 	})
-	s.inner += `<stanza-id xmlns="` + xmpp_ns_sid + `" id="` + xmpp_escape(id) + `" by="` + xmpp_escape(by) + `"/>`
 }
 
 // xmpp_payload is an encrypted message's content as it came: the elements it
@@ -155,6 +152,72 @@ func xmpp_archive_result(s *xmpp_stanza) bool {
 		}
 	}
 	return false
+}
+
+// How long a client's query of another's archive is taken to last at most,
+// and the most it may have at once.
+const (
+	xmpp_lookup_timeout = 10 * time.Minute
+	xmpp_lookup_maximum = 32
+)
+
+// An xmpp_lookup is a client's query of an archive other than its account's:
+// the address asked, and until when its answers are taken.
+type xmpp_lookup struct {
+	address string
+	until   time.Time
+}
+
+// lookup keeps that the client asked an archive, by the request's id: its
+// answers are taken until the request is answered. The oldest goes past the
+// most a client may have.
+func (r *xmpp_resource) lookup(id string, address jid.JID) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	for key, l := range r.lookups {
+		if time.Now().After(l.until) {
+			delete(r.lookups, key)
+		}
+	}
+	if len(r.lookups) >= xmpp_lookup_maximum {
+		oldest := ""
+		for key, l := range r.lookups {
+			if oldest == "" || l.until.Before(r.lookups[oldest].until) {
+				oldest = key
+			}
+		}
+		delete(r.lookups, oldest)
+	}
+	r.lookups[id] = xmpp_lookup{address: address.Bare().String(), until: time.Now().Add(xmpp_lookup_timeout)}
+}
+
+// answered ends a query the archive asked has answered.
+func (r *xmpp_resource) answered(id string, from jid.JID) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if l, found := r.lookups[id]; found && l.address == from.Bare().String() {
+		delete(r.lookups, id)
+	}
+}
+
+// looking reports whether the client is querying an address's archive.
+func (r *xmpp_resource) looking(from jid.JID) bool {
+	address := from.Bare().String()
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	for _, l := range r.lookups {
+		if l.address == address && time.Now().Before(l.until) {
+			return true
+		}
+	}
+	return false
+}
+
+// xmpp_archive_answer_for reports whether a message is the answer of an
+// archive the client a full address names is querying.
+func xmpp_archive_answer_for(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID) bool {
+	r := xmpp_resource_get(a.address.String(), to.Resourcepart())
+	return r != nil && r.looking(from) && xmpp_archive_result(s)
 }
 
 // xmpp_archivable reports whether a message is one the archive keeps: one of
@@ -390,20 +453,21 @@ func xmpp_when(condition bool, value string) string {
 	return ""
 }
 
-// xmpp_archive_ask asks the apps declaring linked/archive for a page of the
-// account's conversations; the first to answer is the archive.
+// xmpp_archive_ask asks the chat service's app, through its linked/archive,
+// for a page of the account's conversations: it keeps them, so it is the
+// archive.
 var xmpp_archive_ask = func(a *xmpp_account, arguments Map) map[string]any {
-	for _, app := range apps_for_function(a.user, "linked/archive") {
-		result, err := activitypub_call(a.user, app, "linked/archive", arguments)
-		if err != nil {
-			info("Linked archive from %s: %v", app.id, err)
-			continue
-		}
-		if answer, ok := result.(map[string]any); ok {
-			return answer
-		}
+	app := app_for_function(a.user, "linked/archive")
+	if app == nil {
+		return nil
 	}
-	return nil
+	result, err := activitypub_call(a.user, app, "linked/archive", arguments)
+	if err != nil {
+		info("Linked archive from %s: %v", app.id, err)
+		return nil
+	}
+	answer, _ := result.(map[string]any)
+	return answer
 }
 
 // xmpp_archive_items is a message chat keeps as the items the archive gives:
@@ -427,8 +491,11 @@ func xmpp_archive_items(a *xmpp_account, message map[string]any) []xmpp_entry {
 	reply, _ := message["reply"].(string)
 	payload, _ := message["payload"].(string)
 	if payload != "" {
-		if _, err := xmpp_parse("<x>" + payload + "</x>"); err != nil {
+		// Given as read: well-formed, each element naming its namespace.
+		if parsed, err := xmpp_parse("<x>" + payload + "</x>"); err != nil {
 			payload = ""
+		} else {
+			payload = parsed.inner
 		}
 	}
 	files, _ := message["files"].([]any)

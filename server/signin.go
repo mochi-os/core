@@ -37,6 +37,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -1419,16 +1420,28 @@ func password_mint(user *User, app string, account string, network string, name 
 
 // password_store keeps a password for an account as password_mint keeps the
 // ones it makes; a registration in development gives its own (clients.go).
+// Its SCRAM form is the server's (RFC 5802 3): for each hash, the stored key
+// a client's proof is checked against and the server key the server signs
+// with, from which no client's proof can be made.
 func password_store(user *User, app string, account string, network string, name string, password string) {
 	// One salt for all of an account's passwords: a SCRAM exchange names
 	// the salt before the client proves which password it holds, so the
 	// server can try each only where they share it.
 	salt := password_salt(user, account)
+	keys := func(hasher func() hash.Hash) map[string]any {
+		salted := sasl.SCRAMSaltPassword(hasher, []byte(password), salt, password_scram_iterations)
+		stored := hasher()
+		stored.Write(xmpp_hmac(hasher, salted, "Client Key"))
+		return map[string]any{
+			"stored": base64.StdEncoding.EncodeToString(stored.Sum(nil)),
+			"server": base64.StdEncoding.EncodeToString(xmpp_hmac(hasher, salted, "Server Key")),
+		}
+	}
 	scram := map[string]any{
 		"salt":       base64.StdEncoding.EncodeToString(salt),
 		"iterations": password_scram_iterations,
-		"sha1":       base64.StdEncoding.EncodeToString(sasl.SCRAMSaltPassword(sha1.New, []byte(password), salt, password_scram_iterations)),
-		"sha256":     base64.StdEncoding.EncodeToString(sasl.SCRAMSaltPassword(sha256.New, []byte(password), salt, password_scram_iterations)),
+		"sha1":       keys(sha1.New),
+		"sha256":     keys(sha256.New),
 	}
 	db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires, kind, account, network, scram) values (?, ?, ?, ?, '[]', '', '', ?, 0, ?, ?, ?, ?)",
 		token_hash(password), user.UID, app, name, now(), token_password, account, network, json_encode(scram))
@@ -1562,11 +1575,13 @@ func password_salt(user *User, account string) []byte {
 }
 
 // A password_salted is one minted password's SCRAM form for one hash: its
-// salt, iterations and salted password, and the token it is the form of.
+// salt and iterations, its stored key and server key, and the token it is
+// the form of.
 type password_salted struct {
 	salt       []byte
 	iterations int
-	salted     []byte
+	stored     []byte
+	server     []byte
 	token      string
 }
 
@@ -1579,27 +1594,32 @@ func password_scram(network string, address string, algorithm string) []password
 		return nil
 	}
 	rows, _ := db_open("db/users.db").rows("select hash, scram from tokens where user=? and kind=? and account=? order by created", user.UID, token_password, row["id"])
+	type keys struct {
+		Stored string `json:"stored"`
+		Server string `json:"server"`
+	}
 	var out []password_salted
 	for _, r := range rows {
 		var scram struct {
 			Salt       string `json:"salt"`
 			Iterations int    `json:"iterations"`
-			SHA1       string `json:"sha1"`
-			SHA256     string `json:"sha256"`
+			SHA1       keys   `json:"sha1"`
+			SHA256     keys   `json:"sha256"`
 		}
 		if json.Unmarshal([]byte(row_string(r, "scram")), &scram) != nil {
 			continue
 		}
 		salt, _ := base64.StdEncoding.DecodeString(scram.Salt)
-		text := scram.SHA256
+		form := scram.SHA256
 		if algorithm == "sha1" {
-			text = scram.SHA1
+			form = scram.SHA1
 		}
-		salted, _ := base64.StdEncoding.DecodeString(text)
-		if len(salt) == 0 || len(salted) == 0 || scram.Iterations <= 0 {
+		stored, _ := base64.StdEncoding.DecodeString(form.Stored)
+		server, _ := base64.StdEncoding.DecodeString(form.Server)
+		if len(salt) == 0 || len(stored) == 0 || len(server) == 0 || scram.Iterations <= 0 {
 			continue
 		}
-		out = append(out, password_salted{salt: salt, iterations: scram.Iterations, salted: salted, token: row_string(r, "hash")})
+		out = append(out, password_salted{salt: salt, iterations: scram.Iterations, stored: stored, server: server, token: row_string(r, "hash")})
 	}
 	return out
 }

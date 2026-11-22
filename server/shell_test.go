@@ -1032,9 +1032,9 @@ func TestShellTokenFollowsTheDomainRoute(t *testing.T) {
 // there could ask the shell for the user's tokens.
 func TestShellNotServedWhereTheDomainRedirects(t *testing.T) {
 	session := shell_routed(t)
-	original := apps_bootstrap_ready
-	apps_bootstrap_ready = true
-	t.Cleanup(func() { apps_bootstrap_ready = original })
+	original := apps_bootstrap_ready.Load()
+	apps_bootstrap_ready.Store(true)
+	t.Cleanup(func() { apps_bootstrap_ready.Store(original) })
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(domains_middleware())

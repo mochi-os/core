@@ -128,6 +128,22 @@ func xmpp_served(domain string) bool {
 	return found
 }
 
+// xmpp_sending reports whether this server sends from a domain over its links,
+// and answers the other servers' checks of what it sends: one it answers for,
+// or one whose accounts have gone with changes to their subscriptions queued
+// while it was served, until they have gone out.
+func xmpp_sending(domain string) bool {
+	if xmpp_local(domain) {
+		return true
+	}
+	domain = strings.ToLower(domain)
+	if domain == "" || !network_enabled("xmpp") {
+		return false
+	}
+	found, _ := networks_database().exists("select 1 from actors where network='xmpp' and domain=? and exists (select 1 from deliveries where network='xmpp' and account=actors.id)", domain)
+	return found
+}
+
 // xmpp_dialback_key is the key the originating domain gives the receiving one
 // on a stream, which only this server can make again (XEP-0185).
 func xmpp_dialback_key(receiving string, originating string, id string) string {
@@ -174,7 +190,8 @@ var xmpp_server_dial = func(ctx context.Context, domain string) (net.Conn, error
 
 // An xmpp_peer is a link from one of this server's domains to another
 // server's: its stream once open, whether the other server has accepted it,
-// the stanzas waiting for it, and the dialback checks asked on it.
+// the stanzas waiting for it, the dialback checks asked on it, and whether it
+// has been shut, as a link opened for a check alone is once it is done.
 type xmpp_peer struct {
 	local    string
 	remote   string
@@ -182,11 +199,11 @@ type xmpp_peer struct {
 	conn     *xmpp_conn
 	ready    bool
 	running  bool
+	shut     bool
 	waiting  []string
 	checks   map[string]chan bool
 	failures int
 	retry    time.Time
-	used     time.Time
 	wake     chan struct{}
 }
 
@@ -199,14 +216,25 @@ var (
 // which a test waits for before its databases go.
 var xmpp_running sync.WaitGroup
 
+// xmpp_peer_key is the key the link between two domains is kept under.
+func xmpp_peer_key(local string, remote string) string {
+	return strings.ToLower(local) + " " + strings.ToLower(remote)
+}
+
+// xmpp_peer_new is a link from a domain of this server's to another's, not
+// yet kept or opened.
+func xmpp_peer_new(local string, remote string) *xmpp_peer {
+	return &xmpp_peer{local: strings.ToLower(local), remote: strings.ToLower(remote), checks: map[string]chan bool{}, wake: make(chan struct{}, 1)}
+}
+
 // xmpp_peer_of is the link from a domain of this server's to another's.
 func xmpp_peer_of(local string, remote string) *xmpp_peer {
-	key := strings.ToLower(local) + " " + strings.ToLower(remote)
+	key := xmpp_peer_key(local, remote)
 	xmpp_peers_lock.Lock()
 	defer xmpp_peers_lock.Unlock()
 	l := xmpp_peers[key]
 	if l == nil {
-		l = &xmpp_peer{local: strings.ToLower(local), remote: strings.ToLower(remote), checks: map[string]chan bool{}, wake: make(chan struct{}, 1)}
+		l = xmpp_peer_new(local, remote)
 		xmpp_peers[key] = l
 	}
 	return l
@@ -315,7 +343,9 @@ func delivery_xmpp(db *DB, d *delivery) delivery_outcome {
 		delivery_defer(db, d.ID, now()+3600)
 		return delivery_deferred
 	}
-	if !xmpp_served(from.Domainpart()) || host_allowed(nil, "xmpp", to.Domainpart()) != nil {
+	// A change queued while its domain was served goes out though the
+	// account, and with it the domain, has gone since.
+	if !xmpp_sending(from.Domainpart()) || host_allowed(nil, "xmpp", to.Domainpart()) != nil {
 		debug("Delivery to %s dropped: %s is not served here, or is blocked", d.Address, from.Domainpart())
 		db.exec("delete from deliveries where id=?", d.ID)
 		return delivery_dropped
@@ -458,10 +488,13 @@ func (l *xmpp_peer) serve() error {
 		return err
 	}
 	// The stream is open: dialback checks may go on it from now, while it
-	// authenticates itself.
+	// authenticates itself. A link shut meanwhile goes no further.
 	l.lock.Lock()
+	if l.shut {
+		l.lock.Unlock()
+		return nil
+	}
 	l.conn = x
-	l.used = time.Now()
 	l.lock.Unlock()
 	x.write(`<db:result from="` + xmpp_escape(l.local) + `" to="` + xmpp_escape(l.remote) + `">` + xmpp_dialback_key(l.remote, l.local, x.id) + `</db:result>`)
 	failed := make(chan error, 1)
@@ -483,6 +516,7 @@ func (l *xmpp_peer) serve() error {
 			}
 			s, err := x.next()
 			if err != nil {
+				xmpp_refuse(x, err)
 				failed <- err
 				return
 			}
@@ -522,9 +556,9 @@ func (l *xmpp_peer) serve() error {
 		select {
 		case err := <-failed:
 			l.lock.Lock()
-			ready := l.ready
+			ready, shut := l.ready, l.shut
 			l.lock.Unlock()
-			if ready && errors.Is(err, io.EOF) {
+			if shut || (ready && errors.Is(err, io.EOF)) {
 				return nil
 			}
 			return err
@@ -552,7 +586,6 @@ func (l *xmpp_peer) serve() error {
 			}
 			waiting := l.waiting
 			l.waiting = nil
-			l.used = time.Now()
 			l.lock.Unlock()
 			for _, text := range waiting {
 				if err := x.write(text); err != nil {
@@ -596,9 +629,50 @@ func (l *xmpp_peer) begin(x *xmpp_conn) (string, error) {
 
 // xmpp_dialback_check asks the server a domain is on, over this server's link
 // to it, whether a key given on a stream is one it made, and answers whether
-// it is. The link opens for the asking where it is not open.
+// it is. The link opens for the asking where it is not open. Where no link to
+// the domain is kept, one is opened for the check alone, and kept only once
+// the other server has answered that the key is its own: a stream claiming
+// domains that do not answer so leaves nothing behind.
 func xmpp_dialback_check(local string, remote string, id string, key string) bool {
-	l := xmpp_peer_of(local, remote)
+	name := xmpp_peer_key(local, remote)
+	xmpp_peers_lock.Lock()
+	l := xmpp_peers[name]
+	xmpp_peers_lock.Unlock()
+	if l != nil {
+		return l.check(id, key)
+	}
+	l = xmpp_peer_new(local, remote)
+	valid := l.check(id, key)
+	kept := false
+	if valid {
+		xmpp_peers_lock.Lock()
+		if xmpp_peers[name] == nil {
+			xmpp_peers[name] = l
+			kept = true
+		}
+		xmpp_peers_lock.Unlock()
+	}
+	if !kept {
+		l.close()
+	}
+	return valid
+}
+
+// close shuts a link no one is to use: its stream, or the one it would open.
+func (l *xmpp_peer) close() {
+	l.lock.Lock()
+	l.shut = true
+	conn := l.conn
+	l.lock.Unlock()
+	if conn != nil {
+		conn.conn.Close()
+	}
+}
+
+// check asks over the link whether a key given on a stream is one the other
+// server made.
+func (l *xmpp_peer) check(id string, key string) bool {
+	local, remote := l.local, l.remote
 	l.lock.Lock()
 	if !l.running {
 		if time.Now().Before(l.retry) {
@@ -638,17 +712,53 @@ func xmpp_dialback_check(local string, remote string, id string, key string) boo
 
 // === Links in ===
 
+// The most domains a link in may claim, and the checks of them one address may
+// ask for in a minute.
+var (
+	xmpp_claims_maximum = 10
+	rate_limit_dialback = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 30, window: 60}
+)
+
+// An xmpp_claim is a link's claim to send from a domain: the domain of this
+// server's it sends to, the domain, and the key it gave on its stream.
+type xmpp_claim struct {
+	local  string
+	remote string
+	key    string
+}
+
+// xmpp_domain_named reports whether a name has the shape of a domain: at most
+// 253 bytes, each of its labels at least one and at most 63.
+func xmpp_domain_named(name string) bool {
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+	}
+	return true
+}
+
 // xmpp_server_serve takes a link another server opens: TLS, then dialback,
 // then the stanzas it carries, each from a domain the link was authenticated
-// for.
-func xmpp_server_serve(conn net.Conn) {
+// for. Until a domain is authenticated the stream holds its place among those
+// not yet signed in, may send no more than a client's stanza at once, and has
+// the negotiation's time to claim one and the check's to have it checked.
+// The domains it claims are checked one at a time, each a domain of another
+// server, and a stream claiming too many or checking too often is ended.
+func xmpp_server_serve(conn net.Conn, admission *xmpp_admission) {
 	defer conn.Close()
+	defer admission.release()
+	address, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	conn.SetDeadline(time.Now().Add(xmpp_negotiate_timeout))
-	x := xmpp_conn_new(conn, xmpp_stanza_server)
+	x := xmpp_conn_new(conn, xmpp_stanza_client)
 	secure := false
 	local := ""
 	var lock sync.Mutex
 	authenticated := map[string]bool{}
+	claimed := map[string]bool{}
 	for {
 		attrs, err := x.header()
 		if err != nil {
@@ -664,7 +774,7 @@ func xmpp_server_serve(conn net.Conn) {
 			x.fail("invalid-namespace")
 			return
 		}
-		if to != local || !xmpp_local(local) {
+		if to != local || !xmpp_sending(local) {
 			x.fail("host-unknown")
 			return
 		}
@@ -685,11 +795,39 @@ func xmpp_server_serve(conn net.Conn) {
 		x.write(`<stream:features><dialback xmlns="` + xmpp_ns_dialback_feature + `"><errors/></dialback></stream:features>`)
 		break
 	}
+	// The checks wait on other links, so the stream is read meanwhile; they
+	// are made in turn, one at a time.
+	checks := make(chan xmpp_claim, xmpp_claims_maximum)
+	defer close(checks)
+	go func(id string) {
+		for c := range checks {
+			valid := xmpp_dialback_check(c.local, c.remote, id, c.key)
+			answer := "invalid"
+			if valid {
+				answer = "valid"
+				lock.Lock()
+				authenticated[c.local+" "+c.remote] = true
+				lock.Unlock()
+				admission.release()
+			}
+			x.write(`<db:result from="` + xmpp_escape(c.local) + `" to="` + xmpp_escape(c.remote) + `" type="` + answer + `"/>`)
+		}
+	}(x.id)
+	limit := time.Now().Add(2 * xmpp_negotiate_timeout)
 	for {
-		x.conn.SetReadDeadline(time.Now().Add(xmpp_link_idle + xmpp_link_grace))
+		lock.Lock()
+		proven := len(authenticated) > 0
+		lock.Unlock()
+		if proven {
+			x.maximum = xmpp_stanza_server
+			x.conn.SetReadDeadline(time.Now().Add(xmpp_link_idle + xmpp_link_grace))
+		} else {
+			x.conn.SetReadDeadline(limit)
+		}
 		x.conn.SetWriteDeadline(time.Time{})
 		s, err := x.next()
 		if err != nil {
+			xmpp_refuse(x, err)
 			return
 		}
 		// A link open when the owner switches XMPP off carries nothing more.
@@ -699,30 +837,31 @@ func xmpp_server_serve(conn net.Conn) {
 		}
 		switch {
 		case s.space == xmpp_ns_dialback && s.name == "result":
-			from, to := strings.ToLower(s.get("from")), strings.ToLower(s.get("to"))
-			key := strings.TrimSpace(s.inner)
-			if !xmpp_local(to) || from == "" || host_allowed(nil, "xmpp", from) != nil {
-				x.write(`<db:result from="` + xmpp_escape(to) + `" to="` + xmpp_escape(from) + `" type="invalid"/>`)
+			to := strings.ToLower(s.get("to"))
+			from := ""
+			if domain, err := jid.Parse(s.get("from")); err == nil && domain.Localpart() == "" && domain.Resourcepart() == "" {
+				from = strings.ToLower(domain.Domainpart())
+			}
+			if from == "" || !xmpp_domain_named(from) || xmpp_local(from) || !xmpp_sending(to) || host_allowed(nil, "xmpp", from) != nil {
+				x.write(`<db:result from="` + xmpp_escape(to) + `" to="` + xmpp_escape(s.get("from")) + `" type="invalid"/>`)
 				continue
 			}
-			// The check waits on another link, so the stream is read meanwhile.
-			go func(id string) {
-				valid := xmpp_dialback_check(to, from, id, key)
-				if valid {
-					lock.Lock()
-					authenticated[to+" "+from] = true
-					lock.Unlock()
-				}
-				answer := "invalid"
-				if valid {
-					answer = "valid"
-				}
-				x.write(`<db:result from="` + xmpp_escape(to) + `" to="` + xmpp_escape(from) + `" type="` + answer + `"/>`)
-			}(x.id)
+			many := !claimed[to+" "+from] && len(claimed) >= xmpp_claims_maximum
+			claimed[to+" "+from] = true
+			if many || !rate_limit_dialback.allow(address) {
+				x.fail("policy-violation")
+				return
+			}
+			select {
+			case checks <- xmpp_claim{local: to, remote: from, key: strings.TrimSpace(s.inner)}:
+			default:
+				x.fail("policy-violation")
+				return
+			}
 		case s.space == xmpp_ns_dialback && s.name == "verify":
 			from, to := strings.ToLower(s.get("from")), strings.ToLower(s.get("to"))
 			answer := "invalid"
-			if xmpp_local(to) && hmac.Equal([]byte(strings.TrimSpace(s.inner)), []byte(xmpp_dialback_key(from, to, s.get("id")))) {
+			if xmpp_sending(to) && hmac.Equal([]byte(strings.TrimSpace(s.inner)), []byte(xmpp_dialback_key(from, to, s.get("id")))) {
 				answer = "valid"
 			}
 			x.write(`<db:verify from="` + xmpp_escape(to) + `" to="` + xmpp_escape(from) + `" id="` + xmpp_escape(s.get("id")) + `" type="` + answer + `"/>`)
@@ -759,8 +898,10 @@ func xmpp_server_serve(conn net.Conn) {
 // === Upkeep ===
 
 // xmpp_links_manager keeps the engine's tables in bounds: messages kept for
-// clients that have not come back for thirty days go, as do the acceptance
-// rule's answers, pushes no answer came for, and upload slots never used.
+// clients that have not come back for thirty days go, as do subscription
+// requests the user has not answered in as long, the acceptance rule's
+// answers, the addresses written to, pushes no answer came for, upload slots
+// never used, and what the rate limits keep.
 func xmpp_links_manager() {
 	for range time.Tick(time.Hour) {
 		if !network_enabled("xmpp") {
@@ -768,10 +909,15 @@ func xmpp_links_manager() {
 		}
 		for _, a := range xmpp_hosted() {
 			db_user_brief(a.user, "networks").exec("delete from offline where account=? and created<?", a.id, now()-30*86400)
+			xmpp_pending_expire(a)
 		}
 		xmpp_accepted_prune()
+		xmpp_written_prune()
 		xmpp_push_prune()
 		xmpp_uploads_prune()
+		rate_limit_dialback.cleanup()
+		rate_limit_subscription_account.cleanup()
+		rate_limit_subscription_domain.cleanup()
 		xmpp_peers_lock.Lock()
 		keys := make([]string, 0, len(xmpp_peers))
 		for key := range xmpp_peers {

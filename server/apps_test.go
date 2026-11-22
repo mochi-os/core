@@ -7,10 +7,12 @@
 package main
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2661,7 +2663,7 @@ func TestCleanupKeepsThePublishersVersions(t *testing.T) {
 	}}
 	a.latest = a.versions["2.6"]
 	apps["test-app"] = a
-	app_published_record("test-app", map[string]string{"production": "2.4", "development": "2.6"}, "2.4")
+	app_published_record("test-app", map[string]string{"production": "2.4", "development": "2.6"}, "production", "2.4")
 
 	if removed := apps_cleanup_unused_versions(0); removed != 1 {
 		t.Errorf("removed = %d, want 1 (2.5)", removed)
@@ -2849,5 +2851,211 @@ func TestDevelopmentKeepsAFailedFileNamed(t *testing.T) {
 	av.starlark()
 	if failed := av.starlark().failed; len(failed) != 1 || failed[0] != "app.star" {
 		t.Errorf("the kept interpreter names %v as failed, want [app.star]", failed)
+	}
+}
+
+// The setup page shows until Login, Menu and Home are each loaded where a
+// visit reaches them: the login path, the menu and the root.
+func TestBootstrapWaitsForLoginMenuAndHome(t *testing.T) {
+	create_test_routing_env(t)
+	db_open("db/settings.db").exec("create table if not exists settings (name text primary key, value text not null)")
+	served := func(id, path string) {
+		av := &AppVersion{Version: "1.0", Paths: []string{path}}
+		a := &App{id: id, development: true, versions: map[string]*AppVersion{"1.0": av}, latest: av}
+		av.app = a
+		apps_lock.Lock()
+		apps[id] = a
+		apps_lock.Unlock()
+		resolution_invalidate()
+	}
+
+	if apps_bootstrapped() {
+		t.Error("THE POINT: the bootstrap is ready with nothing loaded")
+	}
+	served("login", "login")
+	served("menu", "menu")
+	if apps_bootstrapped() {
+		t.Error("THE POINT: the bootstrap is ready before Home is loaded")
+	}
+	served("home", "")
+	if !apps_bootstrapped() {
+		t.Error("the bootstrap is not ready with Login, Menu and Home loaded")
+	}
+
+	// Registered with no version loaded is not loaded, though a binding names
+	// it.
+	apps_path_set("", "home")
+	apps_lock.Lock()
+	apps["home"].versions = map[string]*AppVersion{}
+	apps["home"].latest = nil
+	apps_lock.Unlock()
+	resolution_invalidate()
+	if apps_bootstrapped() {
+		t.Error("THE POINT: the bootstrap is ready with Home registered and no version of it loaded")
+	}
+}
+
+// An app registered with no loadable version is answered as an unknown one.
+func TestAppGetWithoutAVersion(t *testing.T) {
+	versionless_app(t, "1VersionlessAppEntityIdentifierXXXXXXXXXXXXXXXXXXX", "")
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("app", &App{id: "apps", internal: &AppVersion{Version: "1.0"}})
+	var value sl.Value
+	var err error
+	func() {
+		defer func() {
+			if failure := recover(); failure != nil {
+				t.Fatalf("THE POINT: mochi.app.get panicked on an app with no version: %v", failure)
+			}
+		}()
+		value, err = api_app_get(thread, sl.NewBuiltin("mochi.app.get", api_app_get), sl.Tuple{sl.String("1VersionlessAppEntityIdentifierXXXXXXXXXXXXXXXXXXX")}, nil)
+	}()
+	if err != nil || value != sl.None {
+		t.Errorf("mochi.app.get answered %v %v, want None", value, err)
+	}
+}
+
+// The get of each binding registry shares its list's rule: apps/read, for any
+// user, as the Apps app shows every user the bindings.
+func TestBindingGetsNeedNoAdministrator(t *testing.T) {
+	create_test_routing_env(t)
+	apps_class_set("klass", "class-app")
+	apps_service_set("svc", "service-app")
+	apps_path_set("place", "path-app")
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", &User{UID: "u1", Username: "user1@example.com", Role: "user"})
+	thread.SetLocal("app", &App{id: "apps", internal: &AppVersion{Version: "1.0"}})
+	for _, c := range []struct {
+		name string
+		fn   func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error)
+		key  string
+		want string
+	}{
+		{"mochi.app.class.get", api_app_class_get, "klass", "class-app"},
+		{"mochi.app.service.get", api_app_service_get, "svc", "service-app"},
+		{"mochi.app.path.get", api_app_path_get, "place", "path-app"},
+	} {
+		value, err := c.fn(thread, sl.NewBuiltin(c.name, c.fn), sl.Tuple{sl.String(c.key)}, nil)
+		if err != nil || value != sl.String(c.want) {
+			t.Errorf("THE POINT: %s for a user who is no administrator answered %v %v, want %q", c.name, value, err, c.want)
+		}
+	}
+}
+
+// Removing a binding is audited as setting one is: the fallback takes over,
+// which changes routing as much.
+func TestBindingRemovalsAreAudited(t *testing.T) {
+	for _, c := range []struct{ function, kind string }{
+		{"func api_app_class_delete(", `"class", class, ""`},
+		{"func api_app_service_delete(", `"service", service, ""`},
+		{"func api_app_path_delete(", `"path", path, ""`},
+	} {
+		body := function_body(t, "apps.go", c.function)
+		if !strings.Contains(body, "audit_default_routing_changed(user.Username, "+c.kind+")") {
+			t.Errorf("THE POINT: %s removes a binding without auditing it", c.function)
+		}
+	}
+}
+
+// Installed versions are listed lowest first by number, so 0.10 follows 0.9.
+func TestVersionListIsNumeric(t *testing.T) {
+	create_test_routing_env(t)
+	const id = "1ListedAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXXXXX"
+	for _, v := range []string{"2.10", "0.10", "2.9", "0.9"} {
+		if err := os.MkdirAll(filepath.Join(data_dir, "apps", id, v), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	development := &App{id: "listed", versions: map[string]*AppVersion{"1.10": {Version: "1.10"}, "1.9": {Version: "1.9"}, "1.2": {Version: "1.2"}}}
+	apps["listed"] = development
+
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", &User{UID: "u1", Username: "user1@example.com"})
+	thread.SetLocal("app", &App{id: "apps", internal: &AppVersion{Version: "1.0"}})
+	fn := sl.NewBuiltin("mochi.app.version.list", api_app_version_list)
+	for app, want := range map[string][]string{id: {"0.9", "0.10", "2.9", "2.10"}, "listed": {"1.2", "1.9", "1.10"}} {
+		value, err := api_app_version_list(thread, fn, sl.Tuple{sl.String(app)}, nil)
+		if err != nil {
+			t.Fatalf("mochi.app.version.list: %v", err)
+		}
+		var got []string
+		for _, v := range sl_decode(value).([]any) {
+			got = append(got, v.(string))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("THE POINT: the versions of %s are listed %v, want %v", app, got, want)
+		}
+	}
+}
+
+// Many installs of one new app at once register one App between them.
+func TestAppExternalRegistersOnce(t *testing.T) {
+	create_test_routing_env(t)
+	for round := range 200 {
+		id := "racing-" + strconv.Itoa(round)
+		start := make(chan struct{})
+		found := make(chan *App, 16)
+		for range 16 {
+			go func() {
+				<-start
+				found <- app_external(id)
+			}()
+		}
+		close(start)
+		first := <-found
+		for range 15 {
+			if a := <-found; a != first {
+				t.Fatalf("THE POINT: two installs of %s at once registered different apps", id)
+			}
+		}
+	}
+}
+
+// A file that is not a readable app archive is the caller's bad input:
+// mochi.app.package.get answers None for it, which the Apps app refuses with
+// a 400, rather than raising.
+func TestPackageGetAnswersNoneForAnUnreadableArchive(t *testing.T) {
+	thread, user, caller, _ := package_install_setup(t)
+	write := func(name string, files map[string]string, raw string) {
+		path := api_file_path(user, caller, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if files == nil {
+			if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := zip.NewWriter(f)
+		for entry, content := range files {
+			writer, _ := w.Create(entry)
+			writer.Write([]byte(content))
+		}
+		w.Close()
+		f.Close()
+	}
+	write("text.zip", nil, "not an archive")
+	write("empty.zip", map[string]string{"readme.txt": "nothing"}, "")
+	write("broken.zip", map[string]string{"app.json": `{"version": `}, "")
+	write("good.zip", map[string]string{"app.json": `{"version": "1.0", "label": "good", "paths": ["good"]}`}, "")
+
+	fn := sl.NewBuiltin("mochi.app.package.get", api_app_package_get)
+	for _, name := range []string{"text.zip", "empty.zip", "broken.zip", "missing.zip"} {
+		value, err := api_app_package_get(thread, fn, sl.Tuple{sl.String(name)}, nil)
+		if err != nil || value != sl.None {
+			t.Errorf("THE POINT: %s answered %v %v, want None", name, value, err)
+		}
+	}
+	value, err := api_app_package_get(thread, fn, sl.Tuple{sl.String("good.zip")}, nil)
+	if result, _ := sl_decode(value).(map[string]any); err != nil || result["version"] != "1.0" {
+		t.Errorf("a readable archive answered %v %v", value, err)
+	}
+	if _, err := api_app_package_get(thread, fn, sl.Tuple{}, nil); err == nil {
+		t.Error("a call with no file did not raise")
 	}
 }

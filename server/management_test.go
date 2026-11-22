@@ -6,6 +6,7 @@
 package main
 
 import (
+	"io"
 	"regexp"
 	"strings"
 	"testing"
@@ -287,4 +288,187 @@ func TestXMPPPush(t *testing.T) {
 		found, _ := db_user_brief(env.alice, "networks").exists("select 1 from pushes where account='x1'")
 		return !found
 	})
+}
+
+// xmpp_resource_bound is a resource of alice's bound with no stream, as one
+// waiting to be resumed: nothing written to it drains.
+func xmpp_resource_bound(user *User, name string) *xmpp_resource {
+	address := mustjid("alice@example.com")
+	full, _ := address.WithResource(name)
+	r := xmpp_resource_new(user, "x1", address, full)
+	xmpp_resources_lock.Lock()
+	if xmpp_resources[address.String()] == nil {
+		xmpp_resources[address.String()] = map[string]*xmpp_resource{}
+	}
+	xmpp_resources[address.String()][name] = r
+	xmpp_resources_lock.Unlock()
+	return r
+}
+
+// An xmpp_held_writes is a client's stream whose writes wait to be let go,
+// each then answering an error or not.
+type xmpp_held_writes struct {
+	started chan struct{}
+	release chan struct{}
+	broken  bool
+}
+
+func (s *xmpp_held_writes) header() (map[string]string, error)        { return nil, io.EOF }
+func (s *xmpp_held_writes) open(string, string, string, string) error { return nil }
+func (s *xmpp_held_writes) next() (*xmpp_stanza, error)               { return nil, io.EOF }
+func (s *xmpp_held_writes) fail(string)                               {}
+func (s *xmpp_held_writes) close()                                    {}
+func (s *xmpp_held_writes) abort()                                    {}
+func (s *xmpp_held_writes) restart()                                  {}
+func (s *xmpp_held_writes) deadline(time.Time)                        {}
+func (s *xmpp_held_writes) write(string) error {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-s.release
+	if s.broken {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+// TestXMPPWritingWhenEnded: the messages a resource's writer had taken to
+// write when the resource ended, and did not write - or wrote and had no
+// acknowledgement for, where the client manages its stream - are kept for the
+// account's next client, as what waited for the resource is.
+func TestXMPPWritingWhenEnded(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	kept := func(text string) bool {
+		found, _ := db_user_brief(env.alice, "networks").exists("select 1 from offline where account='x1' and stanza like ?", "%"+text+"%")
+		return found
+	}
+	for _, c := range []struct {
+		name    string
+		managed bool
+		broken  bool
+	}{{"not written", false, true}, {"written and not acknowledged", true, false}} {
+		r := xmpp_resource_bound(env.alice, "slow")
+		stream := &xmpp_held_writes{started: make(chan struct{}, 1), release: make(chan struct{}), broken: c.broken}
+		r.lock.Lock()
+		r.stream, r.managed = stream, c.managed
+		r.lock.Unlock()
+		done := make(chan struct{})
+		go func() { r.writer(stream, make(chan struct{})); close(done) }()
+		for i := range 2 {
+			r.send(`<message xmlns="jabber:client" from="bob@example.com/phone" to="alice@example.com" type="chat"><body>` + c.name + ` ` + itoa(i) + `</body></message>`)
+		}
+		select {
+		case <-stream.started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: the writer did not take what was queued", c.name)
+		}
+		r.end("")
+		close(stream.release)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: the writer did not stop", c.name)
+		}
+		for i := range 2 {
+			if !kept(c.name + " " + itoa(i)) {
+				t.Errorf("THE POINT: %s: message %d the writer held when the resource ended was not kept", c.name, i)
+			}
+		}
+	}
+}
+
+// TestXMPPQueueBytes: a resource is ended once what waits for it - queued,
+// unacknowledged and the presence an inactive client is spared - comes to
+// more bytes than any client may let wait, however few stanzas it is.
+func TestXMPPQueueBytes(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	large := func(from string) string {
+		return `<presence xmlns="jabber:client" from="` + from + `" to="alice@example.com/away"><status>` + strings.Repeat("a", 1<<20) + `</status></presence>`
+	}
+	ended := func(r *xmpp_resource) (bool, string) {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return r.ended, r.condition
+	}
+	away := xmpp_resource_bound(env.alice, "away")
+	for i := range 3 {
+		away.send(large("carol@remote.test/" + itoa(i)))
+	}
+	if done, _ := ended(away); done {
+		t.Fatal("a resource ended with three megabytes waiting")
+	}
+	away.send(large("carol@remote.test/3"))
+	if done, condition := ended(away); !done || condition != "policy-violation" {
+		t.Errorf("THE POINT: four megabytes and more waiting for a client: ended %v, %q", done, condition)
+	}
+
+	idle := xmpp_resource_bound(env.alice, "idle")
+	idle.state("inactive")
+	for i := range 5 {
+		idle.send(large("contact" + itoa(i) + "@remote.test/phone"))
+	}
+	if done, condition := ended(idle); !done || condition != "policy-violation" {
+		t.Errorf("THE POINT: five megabytes of presence spared an inactive client: ended %v, %q", done, condition)
+	}
+}
+
+// TestXMPPArrivalPaced: a client coming online with more kept for it than may
+// wait for any client is given it no faster than it acknowledges it, on a
+// goroutine of its own so its acknowledgements are read meanwhile, and is not
+// ended for falling behind; each kept message stays kept until the client
+// acknowledges it.
+func TestXMPPArrivalPaced(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	db := db_user(env.bob, "networks")
+	for i := range 1200 {
+		db.exec("insert into offline (account, stanza, created) values ('x2', ?, ?)", `<message xmlns="jabber:client" from="carol@remote.test" to="bob@example.com" type="chat" id="k`+itoa(i)+`"><body>Kept `+itoa(i)+`</body></message>`, now())
+	}
+	db.close()
+	kept := func() int64 {
+		row, _ := db_user_brief(env.bob, "networks").row("select count(*) as count from offline where account='x2'")
+		return row_int(row, "count")
+	}
+	c := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	c.send(`<enable xmlns="urn:xmpp:sm:3"/>`)
+	c.expect(t, "stream management enabled", "<enabled")
+	c.send(`<presence xmlns="jabber:client"/>`)
+	given := func() int { return len(c.heard("<message", "Kept ")) }
+	// The stanzas written since stream management was enabled.
+	stanzas := func() int {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		counting, n := false, 0
+		for _, text := range c.received {
+			if strings.HasPrefix(text, "<enabled") {
+				counting = true
+			} else if counting && (strings.HasPrefix(text, "<message") || strings.HasPrefix(text, "<presence") || strings.HasPrefix(text, "<iq")) {
+				n++
+			}
+		}
+		return n
+	}
+	wait(t, "the first of what was kept", func() bool { return given() > 0 })
+	time.Sleep(500 * time.Millisecond)
+	if n := given(); n > xmpp_backlog_maximum+10 {
+		t.Errorf("THE POINT: %d given before any was acknowledged", n)
+	}
+	if n := kept(); n != 1200 {
+		t.Errorf("THE POINT: %d kept once given and before they were acknowledged", n)
+	}
+	if xmpp_resource_get("bob@example.com", "phone") == nil {
+		t.Fatal("THE POINT: the client was ended for what was kept for it")
+	}
+	for deadline := time.Now().Add(20 * time.Second); given() < 1200 && time.Now().Before(deadline); {
+		c.send(`<a xmlns="urn:xmpp:sm:3" h="` + itoa(stanzas()) + `"/>`)
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := given(); n != 1200 {
+		t.Fatalf("THE POINT: %d of 1200 given as they were acknowledged", n)
+	}
+	c.send(`<a xmlns="urn:xmpp:sm:3" h="` + itoa(stanzas()) + `"/>`)
+	wait(t, "THE POINT: what was kept gone once acknowledged", func() bool { return kept() == 0 })
+	if xmpp_resource_get("bob@example.com", "phone") == nil {
+		t.Error("THE POINT: the client ended")
+	}
 }

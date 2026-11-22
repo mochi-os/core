@@ -219,9 +219,9 @@ func audit_app_installed(app string, version string) {
 	audit_write("OPS", fmt.Sprintf("app_installed app=%s version=%s", app, version))
 }
 
-// audit_app_removed logs app removal
-func audit_app_removed(app string) {
-	audit_write("OPS", fmt.Sprintf("app_removed app=%s", app))
+// audit_app_removed logs an administrator removing an app
+func audit_app_removed(admin string, app string) {
+	audit_write("OPS", fmt.Sprintf("app_removed admin=%s app=%s", admin, app))
 }
 
 // audit_app_upgraded logs app upgrades

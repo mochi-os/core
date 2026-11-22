@@ -15,7 +15,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	sl "go.starlark.net/starlark"
 	"mellium.im/xmpp/jid"
 )
 
@@ -236,9 +238,10 @@ func TestXMPPRoomFanoutFindsEachAccountOnce(t *testing.T) {
 // TestXMPPRoomPeople: a room for members only puts out those who are not,
 // and refuses them until made members; a moderator puts someone out, who may
 // come back, and an owner bans them, who may not; members of a room for
-// members see who its members are; an invitation through the room makes the
-// invited a member; an owner ends the room, everyone in it told; a room that
-// does not persist goes once empty.
+// members see who its members are where the room shows addresses to all, and
+// not where it shows them to moderators alone; an invitation through the
+// room makes the invited a member; an owner ends the room, everyone in it
+// told; a room that does not persist goes once empty.
 func TestXMPPRoomPeople(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	env.apps(t)
@@ -262,6 +265,9 @@ func TestXMPPRoomPeople(t *testing.T) {
 	xmpp_affiliate(t, alice, room, "m1", `<item affiliation="member" jid="bob@example.com"/>`)
 	join(bob, "Bob")
 	bob.expect(t, "a member in", `from="`+room+`/Bob"`, `code="110"`, `affiliation="member"`)
+	bob.send(`<iq xmlns="jabber:client" type="get" id="l0" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#admin"><item affiliation="member"/></query></iq>`)
+	bob.expect(t, "THE POINT: a member of a room that shows addresses to moderators alone does not see the members", `id="l0"`, "forbidden")
+	xmpp_configure(t, alice, room, "c3", "muc#roomconfig_whois", "anyone")
 	bob.send(`<iq xmlns="jabber:client" type="get" id="l1" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#admin"><item affiliation="member"/></query></iq>`)
 	bob.expect(t, "THE POINT: a member sees the members", `id="l1"`, `jid="bob@example.com"`)
 	bob.send(`<iq xmlns="jabber:client" type="get" id="l2" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#admin"><item affiliation="outcast"/></query></iq>`)
@@ -522,4 +528,332 @@ func TestXMPPRoomsCertified(t *testing.T) {
 			t.Errorf("%s certified under %s", host, d.Domain)
 		}
 	}
+}
+
+// conference_test_room is a room held in memory alone, for its methods to be
+// called directly: its people by nick, each with their address, affiliation,
+// role and sessions.
+func conference_test_room(people ...[]string) *conference {
+	c := &conference{address: "test@rooms.example.com", affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, kept: map[string]conference_seat{}}
+	c.config = conference_config{whois: "anyone", history: conference_history}
+	for _, p := range people {
+		nick, bare, affiliation, role := p[0], p[1], p[2], p[3]
+		if affiliation != "none" {
+			c.affiliations[bare] = affiliation
+		}
+		o := &conference_occupant{nick: nick, bare: bare, sessions: map[string]string{}, role: role}
+		for _, session := range p[4:] {
+			o.sessions[session] = ""
+			o.latest = session
+		}
+		c.occupants[nick] = o
+	}
+	return c
+}
+
+// conference_test_stanza parses a stanza a test writes.
+func conference_test_stanza(t *testing.T, text string) *xmpp_stanza {
+	t.Helper()
+	s, err := xmpp_parse(text)
+	if err != nil {
+		t.Fatalf("%s: %v", text, err)
+	}
+	return s
+}
+
+// TestXMPPRoomAnswerToAsker: a request from one occupant to another goes to
+// the other under an id of the room's, and the answer comes back to the
+// session that asked, under the id it asked with, however many sessions the
+// asker has in the room; an answer to nothing the room passed on, or from a
+// session other than the one asked, goes nowhere.
+func TestXMPPRoomAnswerToAsker(t *testing.T) {
+	c := conference_test_room(
+		[]string{"Alice", "alice@example.com", "owner", "moderator", "alice@example.com/phone", "alice@example.com/tablet"},
+		[]string{"Bob", "bob@example.com", "none", "participant", "bob@example.com/desk"},
+	)
+	room := c.address
+	var out conference_outbox
+	unasked := conference_test_stanza(t, `<iq xmlns="jabber:client" type="result" id="made-up" from="bob@example.com/desk" to="`+room+`/Alice"/>`)
+	c.iq_in(unasked, mustjid("bob@example.com/desk"), mustjid(room+"/Alice"), &out)
+	if len(out.stanzas) != 0 {
+		t.Errorf("THE POINT: an answer to nothing the room passed on went %+v", out.stanzas)
+	}
+	out = conference_outbox{}
+	ping := conference_test_stanza(t, `<iq xmlns="jabber:client" type="get" id="p1" from="bob@example.com/desk" to="`+room+`/Alice"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	c.iq_in(ping, mustjid("bob@example.com/desk"), mustjid(room+"/Alice"), &out)
+	pinged, asked := out.stanzas[0].s.get("id"), out.stanzas[0].to.String()
+	other := "alice@example.com/phone"
+	if asked == other {
+		other = "alice@example.com/tablet"
+	}
+	out = conference_outbox{}
+	forged := conference_test_stanza(t, `<iq xmlns="jabber:client" type="result" id="`+pinged+`" from="`+other+`" to="`+room+`/Bob"/>`)
+	c.iq_in(forged, mustjid(other), mustjid(room+"/Bob"), &out)
+	if len(out.stanzas) != 0 {
+		t.Errorf("THE POINT: an answer from a session not asked went %+v", out.stanzas)
+	}
+
+	for range 20 {
+		for _, asker := range []string{"alice@example.com/phone", "alice@example.com/tablet"} {
+			out = conference_outbox{}
+			request := conference_test_stanza(t, `<iq xmlns="jabber:client" type="get" id="v-`+asker+`" from="`+asker+`" to="`+room+`/Bob"><query xmlns="jabber:iq:version"/></iq>`)
+			c.iq_in(request, mustjid(asker), mustjid(room+"/Bob"), &out)
+			if len(out.stanzas) != 1 || out.stanzas[0].to.String() != "bob@example.com/desk" || out.stanzas[0].from.String() != room+"/Alice" {
+				t.Fatalf("the request passed on: %+v", out.stanzas)
+			}
+			passed := out.stanzas[0].s.get("id")
+			out = conference_outbox{}
+			answer := conference_test_stanza(t, `<iq xmlns="jabber:client" type="result" id="`+passed+`" from="bob@example.com/desk" to="`+room+`/Alice"><query xmlns="jabber:iq:version"><name>Client</name></query></iq>`)
+			c.iq_in(answer, mustjid("bob@example.com/desk"), mustjid(room+"/Alice"), &out)
+			if len(out.stanzas) != 1 || out.stanzas[0].to.String() != asker || out.stanzas[0].s.get("id") != "v-"+asker || out.stanzas[0].from.String() != room+"/Bob" {
+				t.Fatalf("THE POINT: the answer to %s went %+v", asker, out.stanzas)
+			}
+		}
+	}
+}
+
+// TestXMPPRoomDeclines: a decline is passed on to the one who invited the
+// decliner through the room, its reason cut short; and, in a room for
+// members, from a member to someone in the room or of it. From anyone else,
+// or to anyone else, it goes nowhere.
+func TestXMPPRoomDeclines(t *testing.T) {
+	c := conference_test_room([]string{"Alice", "alice@example.com", "owner", "moderator", "alice@example.com/phone"})
+	room := mustjid(c.address)
+	decline := func(from string, to string, reason string) []conference_send {
+		var out conference_outbox
+		s := conference_test_stanza(t, `<message xmlns="jabber:client" from="`+from+`" to="`+c.address+`"><x xmlns="http://jabber.org/protocol/muc#user"><decline to="`+to+`"><reason>`+reason+`</reason></decline></x></message>`)
+		c.message_in(s, mustjid(from), room, &out)
+		return out.stanzas
+	}
+	if sent := decline("mallory@remote.test/x", "victim@elsewhere.test", "Spam"); len(sent) != 0 {
+		t.Errorf("THE POINT: a decline from no one the room invited, to a stranger, went %+v", sent)
+	}
+	if sent := decline("mallory@remote.test/x", "alice@example.com", "Spam"); len(sent) != 0 {
+		t.Errorf("THE POINT: a decline from no one the room invited went %+v", sent)
+	}
+	var out conference_outbox
+	c.invite_send("alice@example.com", mustjid("carol@remote.test"), "", &out)
+	long := strings.Repeat("a", conference_reason-1) + "写"
+	sent := decline("carol@remote.test/laptop", "alice@example.com", long)
+	if len(sent) != 1 || sent[0].to.String() != "alice@example.com" || !strings.Contains(sent[0].s.inner, `<decline from="carol@remote.test">`) {
+		t.Fatalf("THE POINT: the decline of an invitation the room sent: %+v", sent)
+	}
+	if reason := regexp.MustCompile(`<reason>([^<]*)</reason>`).FindStringSubmatch(sent[0].s.inner)[1]; reason != strings.Repeat("a", conference_reason-1) {
+		t.Errorf("THE POINT: the reason passed on is %d bytes, want it cut to %d on a character", len(reason), conference_reason-1)
+	}
+	if sent := decline("carol@remote.test/laptop", "victim@elsewhere.test", "Spam"); len(sent) != 0 {
+		t.Errorf("THE POINT: the invited declining to someone other than their inviter went %+v", sent)
+	}
+
+	c.config.members = true
+	c.affiliations["dave@remote.test"] = "member"
+	if sent := decline("dave@remote.test/x", "alice@example.com", "No"); len(sent) != 1 {
+		t.Errorf("THE POINT: a member's decline to someone in the room went %+v", sent)
+	}
+	if sent := decline("dave@remote.test/x", "victim@elsewhere.test", "No"); len(sent) != 0 {
+		t.Errorf("THE POINT: a member's decline to a stranger went %+v", sent)
+	}
+	if sent := decline("mallory@remote.test/x", "alice@example.com", "No"); len(sent) != 0 {
+		t.Errorf("THE POINT: a decline from someone not a member of a room for members went %+v", sent)
+	}
+}
+
+// TestXMPPRoomRoles: a moderator puts out someone of no higher affiliation
+// than theirs and takes voice from someone of lower; only an admin or owner
+// makes or unmakes a moderator, or acts on someone of higher affiliation; no
+// one acts on an admin or owner.
+func TestXMPPRoomRoles(t *testing.T) {
+	c := conference_test_room(
+		[]string{"Owner", "owner@example.com", "owner", "moderator", "owner@example.com/a"},
+		[]string{"Admin", "admin@example.com", "admin", "moderator", "admin@example.com/a"},
+		[]string{"Plain", "plain@example.com", "none", "moderator", "plain@example.com/a"},
+		[]string{"Member", "member@example.com", "member", "moderator", "member@example.com/a"},
+		[]string{"Peer", "peer@example.com", "member", "moderator", "peer@example.com/a"},
+		[]string{"Fellow", "fellow@example.com", "member", "participant", "fellow@example.com/a"},
+		[]string{"Guest", "guest@example.com", "none", "participant", "guest@example.com/a"},
+	)
+	for _, test := range []struct {
+		actor   string
+		target  string
+		role    string
+		allowed bool
+	}{
+		{"Plain", "Fellow", "none", false},
+		{"Plain", "Fellow", "visitor", false},
+		{"Plain", "Member", "none", false},
+		{"Plain", "Guest", "none", true},
+		{"Plain", "Guest", "visitor", false},
+		{"Member", "Guest", "visitor", true},
+		{"Member", "Peer", "none", true},
+		{"Member", "Peer", "participant", false},
+		{"Member", "Fellow", "moderator", false},
+		{"Admin", "Member", "none", true},
+		{"Admin", "Member", "participant", true},
+		{"Admin", "Fellow", "moderator", true},
+		{"Admin", "Owner", "none", false},
+		{"Owner", "Admin", "visitor", false},
+	} {
+		actor, target := c.occupants[test.actor], c.occupants[test.target]
+		saved := target.role
+		var out conference_outbox
+		s := conference_test_stanza(t, `<iq xmlns="jabber:client" type="set" id="r1"><query xmlns="http://jabber.org/protocol/muc#admin"><item nick="`+test.target+`" role="`+test.role+`"/></query></iq>`)
+		from := mustjid(actor.latest)
+		reply := c.admin_iq(s, from, actor, "set", &out)
+		if allowed := reply.get("type") == "result"; allowed != test.allowed {
+			t.Errorf("THE POINT: %s (%s) giving %s (%s) the role %s: allowed %v, want %v", test.actor, c.affiliation(actor.bare), test.target, c.affiliation(target.bare), test.role, allowed, test.allowed)
+		}
+		target.role = saved
+		c.occupants[test.target] = target
+	}
+}
+
+// TestXMPPRoomLogPruned: a relayed room's Mochi members' messages are kept
+// to the most the room keeps, as its XMPP people's are.
+func TestXMPPRoomLogPruned(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	saved := conference_kept
+	conference_kept = 3
+	t.Cleanup(func() { conference_kept = saved })
+	made, err := relay_create(env.alice, "chat-1", "Friends", []string{"bob@example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := strings.TrimPrefix(made["room"].(string), "xmpp:")
+	for i := range 5 {
+		if _, err := relay_send(env.alice, made["room"].(string), env.alice.Identity.ID, map[string]any{"content": "Message " + strconv.Itoa(i)}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := networks_database().integer("select count(*) from chatlog where room=?", room); n != 3 {
+		t.Errorf("THE POINT: the room keeps %d of its Mochi members' messages, want the 3 it keeps", n)
+	}
+}
+
+// TestXMPPRoomOpenedWhole: a room an account here makes by joining it, or
+// one made for a conversation, is held from before it is among the rooms
+// anyone finds until it is kept with its owner; one found meanwhile is
+// waited for, and found with its owner.
+func TestXMPPRoomOpenedWhole(t *testing.T) {
+	create_xmpp_server_env(t)
+	saved := conference_entered
+	t.Cleanup(func() { conference_entered = saved })
+	held := map[string]bool{}
+	conference_entered = func(c *conference) {
+		if c.lock.TryLock() {
+			c.lock.Unlock()
+			return
+		}
+		held[c.address] = true
+	}
+	by := mustjid("alice@example.com/phone")
+	conference_open("joined@rooms.example.com", by)
+	conference_make("made@rooms.example.com", "Made", by)
+	for _, address := range []string{"joined@rooms.example.com", "made@rooms.example.com"} {
+		if !held[address] {
+			t.Errorf("THE POINT: %s was among the rooms before it was set up, with nothing holding it", address)
+		}
+	}
+
+	conference_entered = saved
+	for i := range 20 {
+		address := "found" + strconv.Itoa(i) + "@rooms.example.com"
+		seen := make(chan string, 1)
+		go func() {
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+				if c := conference_of(address); c != nil {
+					c.lock.Lock()
+					seen <- c.affiliation("alice@example.com")
+					c.lock.Unlock()
+					return
+				}
+			}
+			seen <- "never found"
+		}()
+		if conference_open(address, by) == nil {
+			t.Fatal("the room was not made")
+		}
+		if affiliation := <-seen; affiliation != "owner" {
+			t.Fatalf("THE POINT: the room was found with its maker's affiliation %q, before it was set up", affiliation)
+		}
+	}
+}
+
+// TestXMPPRoomDelayStripped: a time an occupant claims for their message is
+// taken out, from what the room sends and what it keeps; the room's history
+// carries its own.
+func TestXMPPRoomDelayStripped(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	bob := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	room := "stamped@rooms.example.com"
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	alice.expect(t, "the room made", `code="201"`)
+	xmpp_configure(t, alice, room, "c1", "muc#roomconfig_persistentroom", "1")
+	alice.send(`<message xmlns="jabber:client" to="` + room + `" type="groupchat" id="g1"><body>From the future</body><delay xmlns="urn:xmpp:delay" stamp="2099-01-01T00:00:00Z"/><x xmlns="jabber:x:delay" stamp="20990101T00:00:00"/></message>`)
+	echo := alice.expect(t, "the room's copy", "From the future")
+	if strings.Contains(echo, `stamp="2099`) {
+		t.Errorf("THE POINT: the room passed on the time the sender claimed: %s", echo)
+	}
+	row, _ := networks_database().row("select stanza from chatlog where room=?", room)
+	if strings.Contains(row_string(row, "stanza"), `stamp="2099`) {
+		t.Errorf("THE POINT: the room kept the time the sender claimed: %s", row_string(row, "stanza"))
+	}
+	bob.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	history := bob.expect(t, "the history", "From the future", "urn:xmpp:delay")
+	if strings.Contains(history, `stamp="2099`) || !strings.Contains(history, `from="`+room+`"`) {
+		t.Errorf("THE POINT: the history carries a time other than the room's: %s", history)
+	}
+}
+
+// TestXMPPRoomTextCutWhole: a room's subject, name and description, a
+// relayed room's name, and a contact's name are cut to their bounds on a
+// character, never through one.
+func TestXMPPRoomTextCutWhole(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	whole := func(what string, text string, maximum int) {
+		t.Helper()
+		if len(text) > maximum || !utf8.ValidString(text) || strings.ContainsRune(text, utf8.RuneError) {
+			t.Errorf("THE POINT: %s cut to %d bytes, through a character: %q", what, len(text), text[max(len(text)-6, 0):])
+		}
+	}
+	over := func(maximum int) string { return strings.Repeat("a", maximum-2) + "写" }
+	room := "cut@rooms.example.com"
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	alice.expect(t, "the room made", `code="201"`)
+	xmpp_configure(t, alice, room, "c1", "muc#roomconfig_roomname", over(200), "muc#roomconfig_roomdesc", over(1000))
+	alice.send(`<message xmlns="jabber:client" to="` + room + `" type="groupchat" id="s1"><subject>` + over(1000) + `</subject></message>`)
+	alice.expect(t, "the subject", "<subject>aaa")
+	c := conference_of(room)
+	c.lock.Lock()
+	name, description, subject := c.config.name, c.config.description, c.config.subject
+	c.lock.Unlock()
+	whole("the room's name", name, 200)
+	whole("the room's description", description, 1000)
+	whole("the room's subject", subject, 1000)
+
+	made, err := relay_create(env.alice, "chat-1", "Friends", []string{"bob@example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := relay_rename(env.alice, made["room"].(string), over(200)); err != nil {
+		t.Fatal(err)
+	}
+	relayed := conference_of(strings.TrimPrefix(made["room"].(string), "xmpp:"))
+	relayed.lock.Lock()
+	whole("the relayed room's name", relayed.config.name, 200)
+	relayed.lock.Unlock()
+
+	a := xmpp_account_of(mustjid("alice@example.com"))
+	alice.send(`<iq xmlns="jabber:client" type="set" id="r1"><query xmlns="jabber:iq:roster"><item jid="carol@remote.test" name="` + over(200) + `"/></query></iq>`)
+	alice.expect(t, "the contact kept", `id="r1"`, `type="result"`)
+	whole("a contact's name from a client", xmpp_rows(a)["carol@remote.test"].name, 200)
+	app := create_external_app("people1")
+	permission_grant(env.alice, app.id, "roster/write")
+	if _, err := api_account_roster_add(create_test_thread(env.alice, app), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x1"), sl.String("xmpp:dave@remote.test"), sl.String(over(200))}, nil); err != nil {
+		t.Fatal(err)
+	}
+	whole("a contact's name from people", xmpp_rows(a)["dave@remote.test"].name, 200)
 }

@@ -848,24 +848,26 @@ func activitypub_authorize(c *gin.Context) {
 	c.Redirect(http.StatusFound, "/feeds/find?link="+url.QueryEscape(uri))
 }
 
-// activitypub_profile asks the app that describes people (people, through
-// activitypub/profile) for what the actor document shows beyond the account:
-// the summary as HTML, the avatar and banner addresses and the links. Empty
-// when no app answers.
+// activitypub_profile asks the app that describes people (the people service's,
+// through activitypub/profile) for what the actor document shows beyond the
+// account: the summary as HTML, the avatar and banner addresses and the links.
+// Empty when no app answers.
 func activitypub_profile(user *User, account string) map[string]any {
 	person := ""
 	if identity := user.identity(); identity != nil {
 		person = identity.ID
 	}
-	for _, a := range apps_for_function(user, "activitypub/profile") {
-		result, err := activitypub_call(user, a, "activitypub/profile", Map{"account": account, "person": person})
-		if err != nil {
-			debug("ActivityPub profile from %s: %v", a.id, err)
-			continue
-		}
-		if profile, ok := result.(map[string]any); ok {
-			return profile
-		}
+	a := app_for_function(user, "activitypub/profile")
+	if a == nil {
+		return map[string]any{}
+	}
+	result, err := activitypub_call(user, a, "activitypub/profile", Map{"account": account, "person": person})
+	if err != nil {
+		debug("ActivityPub profile from %s: %v", a.id, err)
+		return map[string]any{}
+	}
+	if profile, ok := result.(map[string]any); ok {
+		return profile
 	}
 	return map[string]any{}
 }
@@ -1919,8 +1921,8 @@ func activitypub_report_text(user *User, a *actor, actor_id string, objects []st
 // === The inbound queue ===
 //
 // What the inbox takes beyond follows is queued per account and handed to the
-// apps declaring activitypub/receive in batches, one account at a time in
-// turn, so one account's flood never starves another's.
+// apps of the user's feeds, forums and chat services in batches, one account
+// at a time in turn, so one account's flood never starves another's.
 
 var inbound_wake_ch = make(chan struct{}, 1)
 
@@ -1975,6 +1977,10 @@ func inbound_process() int {
 		}
 		user := user_by_uid(user_id)
 		if user != nil && !user_quiet(user) && len(activities) > 0 {
+			// An account's activities are posts, community traffic and
+			// direct messages, so the feeds, forums and chat services' apps
+			// each hear them all and keep what is their own; an app bound to
+			// two of them hears them once.
 			for _, a := range apps_for_function(user, "activitypub/receive") {
 				if _, err := activitypub_call(user, a, "activitypub/receive", Map{"account": account, "activities": activities}); err != nil {
 					info("ActivityPub receive in %s for account %s: %v", a.id, account, err)

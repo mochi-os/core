@@ -715,9 +715,8 @@ func xrpc_mirror(s *xrpc_session, action string, collection string, rkey string,
 	if collection == "app.bsky.feed.post" && action != "delete" {
 		media = xrpc_record_media(s, record)
 	}
-	// One app keeps the posts, as for a Mastodon app: a development copy of
-	// it beside the installed one would mirror each record twice.
-	a := mastodon_app(s.user, "atproto/written")
+	// One app keeps the posts, as for a Mastodon app: the feeds service's.
+	a := app_for_function(s.user, "atproto/written")
 	if a == nil {
 		return
 	}

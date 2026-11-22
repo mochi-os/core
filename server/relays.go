@@ -25,6 +25,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -86,7 +87,7 @@ func relay_create(user *User, chat string, name string, people []string, members
 		if err != nil {
 			return nil, err
 		}
-		if !strings.Contains(fmt.Sprint(invited), person.String()) {
+		if !slices.ContainsFunc(invited, person.Equal) {
 			invited = append(invited, person)
 			found = append(found, map[string]any{"id": "xmpp:" + person.String(), "name": person.Localpart()})
 		}
@@ -186,7 +187,7 @@ func relay_rename(user *User, room string, name string) error {
 	}
 	out := &conference_outbox{}
 	c.lock.Lock()
-	c.config.name = conference_cut(name, 200)
+	c.config.name = text_cut(name, 200)
 	c.save()
 	for _, o := range c.occupants {
 		for session := range o.sessions {

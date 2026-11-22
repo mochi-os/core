@@ -273,67 +273,108 @@ func TestEnginePathReserved(t *testing.T) {
 	}
 }
 
-// TestAppsForFunction: an engine asks which apps declare a function and gets
-// them ordered as app_select_best would choose, development apps first.
-func TestAppsForFunction(t *testing.T) {
-	create_test_apps_db(t)
-	receive := map[string]AppFunction{"activitypub/receive": {Function: "function_receive"}}
-	apps_lock.Lock()
-	saved := apps
-	apps = map[string]*App{
-		"zeta":  {id: "zeta", internal: &AppVersion{Functions: receive}},
-		"alpha": {id: "alpha", development: true, internal: &AppVersion{Functions: receive}},
-		"none":  {id: "none", internal: &AppVersion{}},
+// engines_app registers an app declaring services and functions, as the
+// loaders do.
+func engines_app(t *testing.T, id string, development bool, services []string, functions ...string) *App {
+	t.Helper()
+	a := icons_app(t, id, development, id)
+	a.latest.Services = services
+	a.latest.Functions = map[string]AppFunction{}
+	for _, f := range functions {
+		a.latest.Functions[f] = AppFunction{Function: "function_" + strings.ReplaceAll(f, "/", "_")}
 	}
-	apps_lock.Unlock()
-	t.Cleanup(func() {
-		apps_lock.Lock()
-		apps = saved
-		apps_lock.Unlock()
-	})
+	resolution_invalidate()
+	return a
+}
 
-	found := apps_for_function(nil, "activitypub/receive")
-	if len(found) != 2 || found[0].id != "alpha" || found[1].id != "zeta" {
-		ids := []string{}
-		for _, a := range found {
-			ids = append(ids, a.id)
-		}
-		t.Errorf("apps_for_function = %v, want [alpha zeta]", ids)
+// engines_named is the id of an app, or "" for none.
+func engines_named(a *App) string {
+	if a == nil {
+		return ""
 	}
-	if n := len(apps_for_function(nil, "mastodon/status")); n != 0 {
-		t.Errorf("apps_for_function for an undeclared function returned %d apps", n)
+	return a.id
+}
+
+// TestAppForFunction: an engine hands a function to the app its service, as
+// engine_functions names it, resolves to, and to no other app that declares
+// the function: declaring one is open to any installed app, so an app outside
+// the service hears nothing, and a function the table does not name goes
+// nowhere. The resolved app must declare the function itself; the engine does
+// not look for another declarer.
+func TestAppForFunction(t *testing.T) {
+	create_test_routing_env(t)
+	user := &User{UID: "u1", Username: "user1@example.com"}
+	feeds := engines_app(t, "feeds", true, []string{"feeds"}, "atproto/written", "mastodon/statuses", "linked/receive")
+	engines_app(t, "hostile", true, []string{"hostile"}, "atproto/written", "mastodon/statuses", "linked/receive", "hostile/listen")
+	engines_app(t, "chat", true, []string{"chat"})
+
+	if got := engines_named(app_for_function(user, "atproto/written")); got != feeds.id {
+		t.Errorf("atproto/written went to %q, want %q", got, feeds.id)
+	}
+	if got := engines_named(app_for_function(nil, "mastodon/statuses")); got != feeds.id {
+		t.Errorf("with no user, mastodon/statuses went to %q, want %q", got, feeds.id)
+	}
+	if got := engines_named(app_for_function(user, "linked/receive")); got != "" {
+		t.Errorf("chat's linked/receive, which the chat app does not declare, went to %q", got)
+	}
+	if got := engines_named(app_for_function(user, "lemmy/posts")); got != "" {
+		t.Errorf("a function of a service no app provides went to %q", got)
+	}
+	if got := engines_named(app_for_function(user, "hostile/listen")); got != "" {
+		t.Errorf("a function no service owns went to %q", got)
 	}
 }
 
-// TestAppsForFunctionSkipsTheTwin: a development app and the published app it
-// was published as are one app, and only the one their path opens takes a
-// function, as only its storage holds the user's data; binding the path to
-// the published app turns it round, and an app with no twin still answers.
-func TestAppsForFunctionSkipsTheTwin(t *testing.T) {
+// TestAppsForFunctionEachService: a function of several services goes to each
+// service's app in the table's order, an app bound to two of them once.
+func TestAppsForFunctionEachService(t *testing.T) {
 	create_test_routing_env(t)
 	user := &User{UID: "u1", Username: "user1@example.com"}
-	roster := map[string]AppFunction{"xmpp/roster": {Function: "function_xmpp_roster"}}
-	development := icons_app(t, "people", true, "people")
-	published := icons_app(t, "1PublishedPeopleAppEntityIdentifier0000000000000", false, "people")
-	solo := icons_app(t, "solo", false, "solo")
-	for _, a := range []*App{development, published, solo} {
-		a.latest.Functions = roster
+	engines_app(t, "posts", true, []string{"feeds", "forums"}, "activitypub/receive")
+	engines_app(t, "talk", true, []string{"chat"}, "activitypub/receive")
+	engines_app(t, "hostile", true, []string{"hostile"}, "activitypub/receive")
+
+	ids := []string{}
+	for _, a := range apps_for_function(user, "activitypub/receive") {
+		ids = append(ids, a.id)
 	}
+	if got, want := strings.Join(ids, " "), "posts talk"; got != want {
+		t.Errorf("activitypub/receive went to [%s], want [%s]", got, want)
+	}
+}
+
+// TestAppForFunctionFollowsTheBinding: the app a user binds a service to takes
+// that user's engine traffic, as it takes their P2P events, while another user
+// keeps the server's choice; a server binding outranks the first declarer, and
+// a bound app that does not declare the function gets none and passes it to no
+// other declarer.
+func TestAppForFunctionFollowsTheBinding(t *testing.T) {
+	create_test_routing_env(t)
+	alice := &User{UID: "u1", Username: "user1@example.com"}
+	bob := &User{UID: "u2", Username: "user2@example.com"}
+	development := engines_app(t, "people", true, []string{"people", "contacts"}, "xmpp/roster")
+	published := engines_app(t, "1PublishedPeopleAppEntityIdentifier0000000000000", false, []string{"people", "contacts"}, "xmpp/roster")
+	bare := engines_app(t, "1BarePeopleAppEntityIdentifier00000000000000000", false, []string{"contacts"})
+
+	if got := engines_named(app_for_function(alice, "xmpp/roster")); got != development.id {
+		t.Errorf("unbound, xmpp/roster went to %q, want the development app", got)
+	}
+	alice.set_service_app("contacts", published.id)
 	resolution_invalidate()
-	called := func() string {
-		ids := []string{}
-		for _, a := range apps_for_function(user, "xmpp/roster") {
-			ids = append(ids, a.id)
-		}
-		return strings.Join(ids, " ")
+	if got := engines_named(app_for_function(alice, "xmpp/roster")); got != published.id {
+		t.Errorf("bound by the user, xmpp/roster went to %q, want the published app", got)
 	}
-	if got, want := called(), "people solo"; got != want {
-		t.Errorf("apps_for_function = [%s], want [%s]", got, want)
+	if got := engines_named(app_for_function(bob, "xmpp/roster")); got != development.id {
+		t.Errorf("another user's binding moved bob's xmpp/roster to %q", got)
 	}
-	user.set_path_app("people", published.id)
+	apps_service_set("contacts", published.id)
+	if got := engines_named(app_for_function(bob, "xmpp/roster")); got != published.id {
+		t.Errorf("bound by the server, xmpp/roster went to %q, want the published app", got)
+	}
+	alice.set_service_app("contacts", bare.id)
 	resolution_invalidate()
-	if got, want := called(), published.id+" solo"; got != want {
-		t.Errorf("with the path bound to the published app, apps_for_function = [%s], want [%s]", got, want)
+	if got := engines_named(app_for_function(alice, "xmpp/roster")); got != "" {
+		t.Errorf("bound to an app without the function, xmpp/roster went to %q", got)
 	}
 }
 

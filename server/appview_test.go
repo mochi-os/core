@@ -510,8 +510,9 @@ func TestAtprotoGenerator(t *testing.T) {
 	t.Cleanup(func() { activitypub_call = saved_call })
 	apps_lock.Lock()
 	saved_apps := apps
-	apps = map[string]*App{"feeds": {id: "feeds", internal: &AppVersion{Functions: map[string]AppFunction{"atproto/skeleton": {}}}}}
+	apps = map[string]*App{"feeds": {id: "feeds", internal: &AppVersion{Services: []string{"feeds"}, Functions: map[string]AppFunction{"atproto/skeleton": {}}}}}
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		apps = saved_apps

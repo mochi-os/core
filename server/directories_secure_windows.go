@@ -16,13 +16,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Protected DACL, full control for SYSTEM and the Administrators group only,
-// inherited by every file and directory beneath. PAI stops the permissive
-// %ProgramData% ACE (BUILTIN\Users: read + create) from flowing back in.
-const data_directory_descriptor = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-
-// directories_secure locks the data directory down to SYSTEM and
-// Administrators.
+// directories_secure locks the data directory down to SYSTEM, Administrators
+// and the account the server runs as (directories_descriptor).
 //
 // The installer cannot do this: the MSI is built with wixl, which rejects both
 // <Permission> and the WiX-only <PermissionEx>. Doing it here also repairs
@@ -33,7 +28,11 @@ func directories_secure(dir string) error {
 	if dir == "" {
 		return nil
 	}
-	descriptor, err := windows.SecurityDescriptorFromString(data_directory_descriptor)
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("read this server's account: %w", err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString(directories_descriptor(user.User.Sid.String()))
 	if err != nil {
 		return fmt.Errorf("parse data directory security descriptor: %w", err)
 	}

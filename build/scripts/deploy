@@ -18,10 +18,27 @@ version="$1"
 shift
 flags="$*"
 
+# Seconds the service must stay up after the install. The unit restarts on
+# failure a second after a crash, so a binary that dies a few seconds into
+# startup still reads active straight after apt returns.
+settle=15
+
+# Run on the host, with unit and settle set: the unit's restart count, the
+# time it last became active and its state, read now and again after the
+# settle time, must agree, and it must be running. Plain sh, single-quoted so
+# none of it expands here.
+steady='show() { systemctl show -p NRestarts -p ActiveEnterTimestamp -p SubState "$unit"; }
+before=$(show) || exit 1
+sleep "$settle"
+after=$(show) || exit 1
+printf "%s\n" "$after"
+[ "$before" = "$after" ] && printf "%s\n" "$after" | grep -qx SubState=running'
+
 # verify <host>: the installed version is the one just released and the
-# service is running. apt installs the exact version above, so a suite that
+# service stays up. apt installs the exact version above, so a suite that
 # does not hold it fails the install; this catches what is left, such as a
-# package that installed but whose service did not come back.
+# package that installed but whose service did not come back, or came back
+# and keeps failing.
 verify() {
 	local host="$1" installed
 	installed=$(ssh "root@$host" "dpkg-query -W -f='\${Version}' mochi-server")
@@ -30,7 +47,10 @@ verify() {
 		echo "deploy: $host has mochi-server $installed installed, not the released $version" >&2
 		exit 1
 	fi
-	ssh "root@$host" "systemctl is-active mochi-server"
+	if ! ssh "root@$host" "unit=mochi-server settle=$settle; $steady"; then
+		echo "deploy: mochi-server on $host did not stay running for $settle seconds after the install" >&2
+		exit 1
+	fi
 }
 
 deploy() {

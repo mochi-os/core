@@ -554,6 +554,7 @@ docker-clean:
 # start.
 release:
 	@$(MAKE) --no-print-directory release-check
+	@$(MAKE) --no-print-directory release-publish-check
 	@: > $(timing)
 	@$(MAKE) --no-print-directory release-tree
 	@trap '$(MAKE) release-clean' EXIT; \
@@ -605,9 +606,61 @@ release-check:
 # shared-state races. A development build packages .deb only.
 release-build: $(release_build)
 
-# Publish on the release track: the apt suites first, then, for a production
-# release, every other platform, then the signatures and the upload.
-release-publish: release-publish-apt $(if $(filter production both,$(track)),release-publish-platforms) release-publish-sign release-publish-rsync
+# Publish on the release track: the shared trees checked against the server,
+# the apt suites, then, for a production release, every other platform, then
+# the signatures and the upload.
+release-publish: release-publish-check release-publish-apt $(if $(filter production both,$(track)),release-publish-platforms) release-publish-sign release-publish-rsync
+
+# The package server's tree. A variable so the tests can point the check below
+# at a local directory.
+remote = root@yuzu.mochi-os.org:/srv/packages
+
+# The trees the upload carries that this release does not write all of: the
+# apt pool and the rpm packages, which a world release also writes into, beside
+# core's installers, and world's manifest. A development release uploads the apt
+# tree alone and writes only its own suite there, so the whole tree is compared
+# but for that suite and the manifest; a production release that is not also
+# published to the development suite uploads that suite without writing it.
+# android/ is not among them: the Android release publishes it, and the upload
+# leaves it out.
+shared = $(if $(publish),apt,apt/pool/main rpm/Packages windows macos world$(if $(filter production,$(track)), apt/pool/development apt/dists/development))
+
+# The upload sends the tree whole and prunes with --delete-after, the apt
+# reindex scans all of apt/pool/main and the rpm reindex re-signs every rpm in
+# rpm/Packages, so whatever else the shared trees hold goes out with core's
+# packages. Before either runs, every file there that this release does not
+# write must match the server: a world release, or a core release on another
+# track, that stopped after writing its packages and index here would otherwise
+# be published by this one, signed, and a tree missing world's files would
+# prune them from the server. The dry run lists what an
+# upload with --delete would change there, directories aside, judging files by
+# their content: a server tree that lost its times is not a changed one. A
+# refusal listing only files the server lacks is worded apart, since bringing
+# this tree back to an emptied server's copy would empty it too. `release`
+# runs it before the build as well, so a refusal comes before the docker image
+# is pushed. world's Makefile has the same check with the roles reversed.
+release-publish-check:
+	@refused=; drift=; for tree in $(shared); do \
+	    case $$tree in \
+	    apt) set -- --exclude=/pool/development/ --exclude=/dists/development/ --exclude=/versions.json --exclude=/versions.json.sig;; \
+	    apt/pool/main) set -- --exclude='mochi-server_*.deb';; \
+	    rpm/Packages) set -- --exclude='mochi-server-*.rpm';; \
+	    windows) set -- --exclude='mochi-server-*.msi' --exclude=mochi-server.msi --exclude=versions.json --exclude=versions.json.sig;; \
+	    macos) set -- --exclude='mochi-server-*.pkg' --exclude=versions.json --exclude=versions.json.sig;; \
+	    *) set --;; \
+	    esac; \
+	    listing=$$(rsync -n -ii -rl -c --delete "$$@" ../packages/$$tree/ $(remote)/$$tree/) || { echo ">>> could not compare ../packages/$$tree/ with $(remote)/$$tree/" >&2; exit 1; }; \
+	    changed=$$(printf '%s\n' "$$listing" | grep -E '^(\*deleting|.[^d])' | grep -vE '^\.[fL] {9} '); \
+	    if [ -n "$$changed" ]; then \
+	        echo ">>> refusing to publish: files in ../packages/$$tree/ that this release does not write differ from $(remote)/$$tree/:" >&2; \
+	        printf '%s\n' "$$changed" | sed 's/^/>>>     /' >&2; \
+	        refused=1; \
+	        if printf '%s\n' "$$listing" | grep -qE '^(\*deleting|.[fL][^+])'; then drift=1; \
+	        else echo ">>>     the server holds none of the files compared here: bringing this tree back to its copy would empty this one" >&2; fi; \
+	    fi; \
+	done; \
+	[ -z "$$refused" ] || [ -n "$$drift" ] || { echo ">>> finish the release they belong to, or, if the server's tree was lost, restore it from this one, then release core" >&2; exit 1; }; \
+	[ -z "$$refused" ] || { echo ">>> finish the release they belong to, or bring this tree back to the server's copy, then release core" >&2; exit 1; }
 
 release-publish-apt:
 	# Not tagged here. This runs before the version bump is committed, so the
@@ -666,8 +719,9 @@ release-publish-sign:
 	# detached ed25519 signature against a pinned public key before trusting the
 	# manifest. Done after every manifest is written and before the rsync, so
 	# none is ever published unsigned; the script checks each signature against
-	# that pinned key before it replaces the old one.
-	./build/scripts/sign-manifest local/update-signing.key $(foreach platform,apt rpm windows macos docker android,../packages/$(platform)/versions.json)
+	# that pinned key before it replaces the old one. The Android manifest is not
+	# core's: the Android release signs it through this script.
+	./build/scripts/sign-manifest local/update-signing.key $(foreach platform,apt rpm windows macos docker,../packages/$(platform)/versions.json)
 
 # Publish to yuzu by name, not the packages.mochi-os.org alias, so the target
 # is deterministic. rsync creates the stable-name symlinks in its generator
@@ -681,13 +735,17 @@ release-publish-sign:
 # InRelease and Release ahead of main/, so pass two sends the Packages files
 # alone and the signed index that hashes them goes up last. A development
 # publish uploads the apt tree alone, the only part it changed.
+# release-publish-check has already refused a shared tree whose files other
+# than core's differ from the server's. android/ is the Android release's to
+# publish and prune, so no pass carries it, and an excluded directory is safe
+# from --delete-after.
 index = $(if $(publish),/dists/,/apt/dists/)
 release-publish-rsync:
 	@t0=$$(date +%s); \
-	rsync -av --exclude=/windows/mochi-server.msi --exclude=/android/mochi.apk --exclude=$(index) \
-	    ../packages/$(publish) root@yuzu.mochi-os.org:/srv/packages/$(publish) || exit 1; \
-	rsync -av --exclude=InRelease --exclude=Release ../packages/apt/dists/ root@yuzu.mochi-os.org:/srv/packages/apt/dists/ || exit 1; \
-	rsync -av --delete-after ../packages/$(publish) root@yuzu.mochi-os.org:/srv/packages/$(publish) || exit 1; \
+	rsync -av --exclude=/windows/mochi-server.msi --exclude=/android/ --exclude=$(index) \
+	    ../packages/$(publish) $(remote)/$(publish) || exit 1; \
+	rsync -av --exclude=InRelease --exclude=Release ../packages/apt/dists/ $(remote)/apt/dists/ || exit 1; \
+	rsync -av --delete-after --exclude=/android/ ../packages/$(publish) $(remote)/$(publish) || exit 1; \
 	echo ">>> rsync local->yuzu: $$(($$(date +%s)-t0))s" | tee -a $(timing)
 
 # Install the published version on yuzu (verified). Separate from `release`

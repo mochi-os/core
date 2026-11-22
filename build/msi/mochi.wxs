@@ -14,6 +14,19 @@
                  Comments="Distributed app platform" />
 
         <MajorUpgrade DowngradeErrorMessage="A newer version of Mochi Server is already installed." />
+        <!-- The old product is removed once this one is installed, not before.
+             Removed first, it takes every file its components own that no
+             other product holds yet, and before 2.1 mochi.conf was not
+             Permanent, so the operator's edited file went at each upgrade.
+             Installed first, this product holds the same components (the same
+             GUIDs), and the old one's removal leaves them, mochi.conf and the
+             service included. wixl drops MajorUpgrade's Schedule attribute, so
+             the action is placed here. The executables carry a version
+             (DefaultVersion below), so the new ones replace the old whatever
+             their dates. -->
+        <InstallExecuteSequence>
+            <RemoveExistingProducts After="InstallExecute" />
+        </InstallExecuteSequence>
         <MediaTemplate EmbedCab="yes" />
 
         <UIRef Id="WixUI_Minimal" />
@@ -50,6 +63,7 @@
             <Component Id="MainExecutable" Guid="A1B2C3D4-E5F6-7890-ABCD-EF1234567890" Win64="yes">
                 <File Id="MochiServerExe"
                       Name="mochi-server.exe"
+                      DefaultVersion="$(var.FileVersion)"
                       Source="$(var.SourceDir)/mochi-server.exe"
                       KeyPath="yes" />
                 <Environment Id="AddMochiToPath"
@@ -86,6 +100,7 @@
             <Component Id="MochictlExecutable" Guid="F6A7B8C9-D0E1-2345-F012-678901234567" Win64="yes">
                 <File Id="MochictlExe"
                       Name="mochictl.exe"
+                      DefaultVersion="$(var.FileVersion)"
                       Source="$(var.SourceDir)/mochictl.exe"
                       KeyPath="yes" />
             </Component>
@@ -110,14 +125,15 @@
                 <CreateFolder />
                 <RegistryValue Root="HKLM" Key="Software\Mochi" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
             </Component>
-            <!-- The operator edits this file, and a major upgrade removes the old
-                 product before installing the new one, unattended self-updates
-                 included. Permanent keeps that removal from deleting mochi.conf;
-                 the install then finds it, and Windows Installer never
-                 replaces an unversioned file modified since it was created, so
-                 an edited file survives and an untouched one takes the new
-                 default. An uninstall leaves it behind, as configuration should
-                 be. NeverOverwrite would be dropped by wixl without a word. -->
+            <!-- The operator edits this file. An upgrade, unattended self-updates
+                 included, installs over it, and Windows Installer never replaces
+                 an unversioned file modified since it was created, so an edited
+                 file survives and an untouched one takes the new default; the
+                 old product's removal then leaves it, as this product holds the
+                 component (RemoveExistingProducts above). Permanent keeps a
+                 removal from deleting it too, so an uninstall leaves it behind,
+                 as configuration should be. NeverOverwrite would be dropped by
+                 wixl without a word. -->
             <Component Id="ConfigFile" Guid="B2C3D4E5-F6A7-8901-BCDE-F23456789012" Win64="yes" Permanent="yes">
                 <File Id="MochiConf"
                       Name="mochi.conf"

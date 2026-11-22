@@ -383,12 +383,14 @@ $(bin)/mochi-server.exe: $(go_sources_server) | $(bin)
 mochi-server.exe: $(bin)/mochi-server.exe
 
 # Windows MSI installer (requires wixl from msitools package on Linux, or WiX on Windows)
+# FileVersion is the release version in the four parts Windows Installer
+# compares an executable's by: build/msi/mochi.wxs states it for each one.
 msi: $(bin)/mochi-server.exe $(bin)/mochictl.exe
 	mkdir $(build_windows)
 	cp $(bin)/mochi-server.exe $(build_windows)/
 	cp $(bin)/mochictl.exe $(build_windows)/
 	cp build/msi/mochi.conf $(build_windows)/
-	wixl -v --ext ui -a x64 -D Version=$(version) -D SourceDir=$(build_windows) -o $(msi) build/msi/mochi.wxs
+	wixl -v --ext ui -a x64 -D Version=$(version) -D FileVersion=$(shell printf '%s.0.0.0' '$(version)' | cut -d. -f1-4) -D SourceDir=$(build_windows) -o $(msi) build/msi/mochi.wxs
 	rm -rf $(build_windows)
 	ls -l $(msi)
 

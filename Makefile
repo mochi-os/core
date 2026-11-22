@@ -620,8 +620,9 @@ remote = root@yuzu.mochi-os.org:/srv/packages
 # The trees the upload carries that this release does not write all of: the
 # apt pool and the rpm packages, which a world release also writes into, beside
 # core's installers, and world's manifest. A development release uploads the apt
-# tree alone and writes only its own suite there, so the whole tree is compared
-# but for that suite and the manifest; a production release that is not also
+# tree alone and writes only its own suite there, with the manifest, the client
+# files and the key every release rewrites, so the whole tree is compared but
+# for those; a production release that is not also
 # published to the development suite uploads that suite without writing it.
 # android/ is not among them: the Android release publishes it, and the upload
 # leaves it out.
@@ -640,11 +641,15 @@ shared = $(if $(publish),apt,apt/pool/main rpm/Packages windows macos world$(if 
 # refusal listing only files the server lacks is worded apart, since bringing
 # this tree back to an emptied server's copy would empty it too. `release`
 # runs it before the build as well, so a refusal comes before the docker image
-# is pushed. world's Makefile has the same check with the roles reversed.
-release-publish-check:
+# is pushed. world's Makefile has the same check with the roles reversed. A
+# production upload prunes the whole tree but android/, so the top level is
+# compared too: an entry only the server holds, another product's tree, would
+# go.
+release-publish-check: $(if $(publish),,release-publish-top)
 	@refused=; drift=; for tree in $(shared); do \
 	    case $$tree in \
-	    apt) set -- --exclude=/pool/development/ --exclude=/dists/development/ --exclude=/versions.json --exclude=/versions.json.sig;; \
+	    apt) set -- --exclude=/pool/development/ --exclude=/dists/development/ --exclude=/versions.json --exclude=/versions.json.sig \
+	        --exclude=/mochi.list --exclude=/mochi.sources --exclude=/mochi.gpg;; \
 	    apt/pool/main) set -- --exclude='mochi-server_*.deb';; \
 	    rpm/Packages) set -- --exclude='mochi-server-*.rpm';; \
 	    windows) set -- --exclude='mochi-server-*.msi' --exclude=mochi-server.msi --exclude=versions.json --exclude=versions.json.sig;; \
@@ -663,6 +668,18 @@ release-publish-check:
 	done; \
 	[ -z "$$refused" ] || [ -n "$$drift" ] || { echo ">>> finish the release they belong to, or, if the server's tree was lost, restore it from this one, then release core" >&2; exit 1; }; \
 	[ -z "$$refused" ] || { echo ">>> finish the release they belong to, or bring this tree back to the server's copy, then release core" >&2; exit 1; }
+
+# The top level of a production upload's tree, which it prunes but for
+# android/: an entry only the server holds there is another product's, and
+# would be deleted. release-publish-check runs it for the tracks that upload
+# the whole tree.
+release-publish-top:
+	@listing=$$(rsync -n -ii -d --delete --exclude=/android/ ../packages/ $(remote)/) || { echo ">>> could not compare ../packages/ with $(remote)/" >&2; exit 1; }; \
+	only=$$(printf '%s\n' "$$listing" | grep '^\*deleting'); \
+	[ -z "$$only" ] || { \
+	    echo ">>> refusing to publish: $(remote)/ holds entries ../packages/ does not, which the upload would delete:" >&2; \
+	    printf '%s\n' "$$only" | sed 's/^/>>>     /' >&2; \
+	    echo ">>> bring them into ../packages/ or exclude them from the upload, then release core" >&2; exit 1; }
 
 release-publish-apt:
 	# Not tagged here. This runs before the version bump is committed, so the

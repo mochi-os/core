@@ -126,9 +126,12 @@
                 <RegistryValue Root="HKLM" Key="Software\Mochi" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
             </Component>
             <!-- The operator edits this file. An upgrade, unattended self-updates
-                 included, installs over it, and Windows Installer never replaces
-                 an unversioned file modified since it was created, so an edited
-                 file survives and an untouched one takes the new default; the
+                 included, installs over it, and Windows Installer judges an
+                 unversioned file that differs from the new one by its dates: one
+                 modified since it was created is kept, so an edited file
+                 survives. One whose dates show no change takes the new default,
+                 but anything that touched them, a restore or a copy, makes it
+                 count as edited and keeps the old one. The
                  old product's removal then leaves it, as this product holds the
                  component (RemoveExistingProducts above). Permanent keeps a
                  removal from deleting it too, so an uninstall leaves it behind,

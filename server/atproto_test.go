@@ -625,6 +625,70 @@ func TestAtprotoBudget(t *testing.T) {
 	}
 }
 
+// TestAtprotoSubscribeAfterQuiet: a relay resuming from the last event it was
+// sent, after every event has aged out of the stream, is not told its cursor
+// is ahead of it, and is sent the next event; a cursor past the last event
+// given still is.
+func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	given := stream_last()
+	// Quiet past stream_age: the clean-up takes every event.
+	age := stream_age
+	stream_age = -60
+	stream_cleanup()
+	stream_age = age
+	if row, _ := networks_database().row("select count(*) as n from firehose"); row_int(row, "n") != 0 {
+		t.Fatalf("the stream still holds %d events", row_int(row, "n"))
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		atproto_route(c)
+	}))
+	defer server.Close()
+	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/xrpc/com.atproto.sync.subscribeRepos"
+	read := func(conn *websocket.Conn) *events.XRPCStreamEvent {
+		t.Helper()
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var event events.XRPCStreamEvent
+		if err := event.Deserialize(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		return &event
+	}
+
+	resumed, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(given, 10), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resumed.Close(websocket.StatusNormalClosure, "")
+	r := repository_get(alice, "b1")
+	if _, _, err := repository_write(ctx, r, "app.bsky.feed.post", "back", map[string]any{"$type": "app.bsky.feed.post", "text": "Back", "createdAt": "2026-11-22T00:00:00Z"}, false); err != nil {
+		t.Fatal(err)
+	}
+	// THE POINT: the next event, not FutureCursor.
+	if event := read(resumed); event.RepoCommit == nil || event.RepoCommit.Seq <= given {
+		t.Fatalf("resumed frame = %+v", event)
+	}
+
+	ahead, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(stream_last()+1000, 10), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ahead.Close(websocket.StatusNormalClosure, "")
+	if event := read(ahead); event.Error == nil || event.Error.Error != "FutureCursor" {
+		t.Fatalf("ahead frame = %+v", event)
+	}
+}
+
 // TestAtprotoSubscribe: a subscription from a cursor replays the frames after
 // it and then each new one as it happens; a cursor ahead of the stream is
 // answered with an error frame.

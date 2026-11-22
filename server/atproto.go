@@ -957,8 +957,7 @@ func stream_append(did string, kind string, body map[string]any) int64 {
 	// again, which a relay holding a cursor past them would never read; the
 	// relay then finds each repository's commits no longer follow on from
 	// the one it holds, and reads the repository afresh.
-	last, _ := db.row("select max(coalesce((select max(sequence) from firehose), 0), coalesce((select seq from sqlite_sequence where name='firehose'), 0)) as last")
-	sequence := max(row_int(last, "last")+1, stream_clock())
+	sequence := max(stream_last()+1, stream_clock())
 	body["seq"] = sequence
 	if _, set := body["time"]; !set {
 		body["time"] = time.Now().UTC().Format(time.RFC3339Nano)
@@ -982,9 +981,13 @@ func stream_append(did string, kind string, body map[string]any) int64 {
 // milliseconds. A variable so tests set the time.
 var stream_clock = func() int64 { return time.Now().UnixMilli() }
 
-// stream_last is the sequence of the last event, zero before any.
+// stream_last is the sequence of the last event given, zero before any. The
+// table keeps it once every event has aged out of the stream, as on a server
+// quiet for longer than stream_age: read from the events left, it fell to zero
+// there, and a relay resuming from the last event it was sent was told its
+// cursor was ahead of the stream, and gave the server up as idle.
 func stream_last() int64 {
-	row, _ := networks_database().row("select coalesce(max(sequence), 0) as last from firehose")
+	row, _ := networks_database().row("select max(coalesce((select max(sequence) from firehose), 0), coalesce((select seq from sqlite_sequence where name='firehose'), 0)) as last")
 	return row_int(row, "last")
 }
 

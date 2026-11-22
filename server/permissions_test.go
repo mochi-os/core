@@ -682,29 +682,30 @@ func TestPermissionAccountRequire(t *testing.T) {
 }
 
 // TestPermissionAccountDefaults: feeds, forums and chat hold account:* by
-// default, and calendars, wikis, market and publisher since they publish
-// through accounts too (phase 30), each with accounts/read to list the
-// accounts it may publish to; through setup and through the lazy seed while a
-// user is pending; an app without the default holds nothing.
+// default, and calendars, wikis, market and publisher, which shared through the
+// user's accounts until #301, hold neither it nor, but for calendars' CalDAV,
+// accounts/read; through setup and through the lazy seed while a user is
+// pending; an app without the default holds nothing.
 func TestPermissionAccountDefaults(t *testing.T) {
 	setup_test_data_dir(t)
 	defer cleanup_test_data_dir(t)
 
-	for _, name := range []string{"Feeds", "Forums", "Chat", "Calendars", "Wikis", "Market", "Publisher"} {
-		held, listed := false, false
+	for _, name := range []string{"Feeds", "Forums", "Chat"} {
+		held := false
 		for _, p := range apps_default_get(name) {
 			if p.Permission == "account" && p.Object == "*" {
 				held = true
-			}
-			if p.Permission == "accounts/read" {
-				listed = true
 			}
 		}
 		if !held {
 			t.Errorf("%s has no default account:* grant", name)
 		}
-		if !listed {
-			t.Errorf("%s cannot list the accounts it publishes to", name)
+	}
+	for _, name := range []string{"Calendars", "Wikis", "Market", "Publisher"} {
+		for _, p := range apps_default_get(name) {
+			if p.Permission == "account" || (p.Permission == "accounts/read" && name != "Calendars") {
+				t.Errorf("%s still holds %s:%s by default", name, p.Permission, p.Object)
+			}
 		}
 	}
 
@@ -725,6 +726,47 @@ func TestPermissionAccountDefaults(t *testing.T) {
 	}
 	if permission_granted(pending, "Notifications", "account:f1") {
 		t.Error("notifications holds account:f1 through the lazy seed")
+	}
+}
+
+// TestUserStep4RevokesSharingGrants: user step 4 takes back the account:*
+// grant calendars, wikis, market and publisher held by default to share
+// through the user's accounts, under an app's id or a development app's name,
+// and accounts/read from all of them but calendars, which lists its CalDAV
+// accounts by it; feeds keeps both, and the apps keep their other grants.
+func TestUserStep4RevokesSharingGrants(t *testing.T) {
+	test_bare_directory(t)
+	db := db_open("db/steps-revoke.db")
+	for _, step := range db_user_steps["user"][:3] {
+		if err := step(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calendars, wikis, feeds := "129RSyiQd49veEysf7x3EjB94yGfUU14TvyB2Cw1tSaH81pFYGm", "12QcwPkeTpYmxjaYXtA56ff5jMzJYjMZCmV5RpQR1GosFPRXDtf", "12254aHfG39LqrizhydT6iYRCTAZqph1EtAkVTR7DcgXZKWqRrj"
+	for _, row := range [][3]string{
+		{calendars, "account", "*"}, {calendars, "accounts/read", ""},
+		{wikis, "account", "*"}, {wikis, "accounts/read", ""}, {wikis, "entity/read", ""},
+		{"market", "account", "*"}, {"publisher", "accounts/read", ""},
+		{feeds, "account", "*"}, {feeds, "accounts/read", ""},
+	} {
+		db.exec("insert into permissions (app, permission, object, granted) values (?, ?, ?, 1)", row[0], row[1], row[2])
+	}
+	if err := user_upgrade_4(db); err != nil {
+		t.Fatal(err)
+	}
+	held := func(app, permission, object string) bool {
+		found, _ := db.exists("select 1 from permissions where app=? and permission=? and object=?", app, permission, object)
+		return found
+	}
+	for _, gone := range [][3]string{{calendars, "account", "*"}, {wikis, "account", "*"}, {wikis, "accounts/read", ""}, {"market", "account", "*"}, {"publisher", "accounts/read", ""}} {
+		if held(gone[0], gone[1], gone[2]) {
+			t.Errorf("THE POINT: %s still holds %s:%s", gone[0], gone[1], gone[2])
+		}
+	}
+	for _, kept := range [][3]string{{calendars, "accounts/read", ""}, {wikis, "entity/read", ""}, {feeds, "account", "*"}, {feeds, "accounts/read", ""}} {
+		if !held(kept[0], kept[1], kept[2]) {
+			t.Errorf("%s lost %s:%s, which the step leaves", kept[0], kept[1], kept[2])
+		}
 	}
 }
 

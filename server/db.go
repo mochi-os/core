@@ -549,7 +549,7 @@ func db_count(db *DB) {
 // db_user_steps are the versioned steps of each per-user database, by name. A
 // name with none is a file core keeps no tables in.
 var db_user_steps = map[string][]func(*DB) error{
-	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3},
+	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4},
 	"notifications": {notifications_upgrade_1},
 	"networks":      networks_steps,
 }
@@ -687,6 +687,25 @@ func user_upgrade_3(db *DB) error {
 		}
 	}
 	return nil
+}
+
+// user_upgrade_4 takes back the grants core gave Calendars, Wikis, Market and
+// Publisher by default from October 2026 so they could post through the user's
+// accounts on other networks, which none of them does any more (#301): the
+// grant to act through every account, and for Wikis, Market and Publisher the
+// grant to list them. A grant is held under the app's id, or under its name
+// for a development app.
+func user_upgrade_4(db *DB) error {
+	found, err := db.exists("select 1 from sqlite_master where type='table' and name='permissions'")
+	if err != nil || !found {
+		return err
+	}
+	all := []any{"129RSyiQd49veEysf7x3EjB94yGfUU14TvyB2Cw1tSaH81pFYGm", "calendars", "12QcwPkeTpYmxjaYXtA56ff5jMzJYjMZCmV5RpQR1GosFPRXDtf", "wikis", "12Erusc4s59DJjqmDZXwPQ15ny4RKrRKFJg2DfAmi2unDGaghgq", "market", "12nG95Lzt5SbKcmAqweB3vEWcz6oXUd7i9vf3nCXfBxuyqG9wJ3", "publisher"}
+	listing := all[2:]
+	if err := db.exec_e("delete from permissions where permission='account' and object='*' and app in (?, ?, ?, ?, ?, ?, ?, ?)", all...); err != nil {
+		return err
+	}
+	return db.exec_e("delete from permissions where permission='accounts/read' and object='' and app in (?, ?, ?, ?, ?, ?)", listing...)
 }
 
 // networks_upgrade_1 lays a user's own networks.db: what is theirs on the

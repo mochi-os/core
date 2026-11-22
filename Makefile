@@ -641,11 +641,10 @@ shared = $(if $(publish),apt,apt/pool/main rpm/Packages windows macos world$(if 
 # refusal listing only files the server lacks is worded apart, since bringing
 # this tree back to an emptied server's copy would empty it too. `release`
 # runs it before the build as well, so a refusal comes before the docker image
-# is pushed. world's Makefile has the same check with the roles reversed. A
-# production upload prunes the whole tree but android/, so the top level is
-# compared too: an entry only the server holds, another product's tree, would
-# go.
-release-publish-check: $(if $(publish),,release-publish-top)
+# is pushed. world's Makefile has the same check with the roles reversed. What
+# the upload would delete outside these trees is judged just before it, by
+# release-publish-prune.
+release-publish-check:
 	@refused=; drift=; for tree in $(shared); do \
 	    case $$tree in \
 	    apt) set -- --exclude=/pool/development/ --exclude=/dists/development/ --exclude=/versions.json --exclude=/versions.json.sig \
@@ -668,18 +667,6 @@ release-publish-check: $(if $(publish),,release-publish-top)
 	done; \
 	[ -z "$$refused" ] || [ -n "$$drift" ] || { echo ">>> finish the release they belong to, or, if the server's tree was lost, restore it from this one, then release core" >&2; exit 1; }; \
 	[ -z "$$refused" ] || { echo ">>> finish the release they belong to, or bring this tree back to the server's copy, then release core" >&2; exit 1; }
-
-# The top level of a production upload's tree, which it prunes but for
-# android/: an entry only the server holds there is another product's, and
-# would be deleted. release-publish-check runs it for the tracks that upload
-# the whole tree.
-release-publish-top:
-	@listing=$$(rsync -n -ii -d --delete --exclude=/android/ ../packages/ $(remote)/) || { echo ">>> could not compare ../packages/ with $(remote)/" >&2; exit 1; }; \
-	only=$$(printf '%s\n' "$$listing" | grep '^\*deleting'); \
-	[ -z "$$only" ] || { \
-	    echo ">>> refusing to publish: $(remote)/ holds entries ../packages/ does not, which the upload would delete:" >&2; \
-	    printf '%s\n' "$$only" | sed 's/^/>>>     /' >&2; \
-	    echo ">>> bring them into ../packages/ or exclude them from the upload, then release core" >&2; exit 1; }
 
 release-publish-apt:
 	# Not tagged here. This runs before the version bump is committed, so the
@@ -760,12 +747,31 @@ release-publish-sign:
 # from --delete-after.
 index = $(if $(publish),/dists/,/apt/dists/)
 release-publish-rsync:
+	@$(MAKE) --no-print-directory release-publish-prune
 	@t0=$$(date +%s); \
 	rsync -av --exclude=/windows/mochi-server.msi --exclude=/android/ --exclude=$(index) \
 	    ../packages/$(publish) $(remote)/$(publish) || exit 1; \
 	rsync -av --exclude=InRelease --exclude=Release ../packages/apt/dists/ $(remote)/apt/dists/ || exit 1; \
 	rsync -av --delete-after --exclude=/android/ ../packages/$(publish) $(remote)/$(publish) || exit 1; \
 	echo ">>> rsync local->yuzu: $$(($$(date +%s)-t0))s" | tee -a $(timing)
+
+# What the upload's last pass would delete from the server, judged first thing
+# in release-publish-rsync, when every step has written its files and the tree
+# is the one it sends; the passes before it only add files. The release means
+# to delete only its own superseded packages and installers and the rpm
+# metadata createrepo writes under new names. Anything else there, at any
+# depth, is another product's or another release's, and refuses the upload:
+# a link here over a directory there counts, since the last pass replaces it.
+# android/ is the Android release's, and no pass carries it.
+release-publish-prune:
+	@listing=$$(rsync -n -ii -rl --delete --exclude=/android/ --exclude='mochi-server_*.deb' --exclude='mochi-server-*.rpm' \
+	    --exclude='mochi-server-*.msi' --exclude='mochi-server-*.pkg' --exclude=/rpm/repodata/ \
+	    ../packages/$(publish) $(remote)/$(publish)) || { echo ">>> could not compare ../packages/$(publish) with $(remote)/$(publish)" >&2; exit 1; }; \
+	deleted=$$(printf '%s\n' "$$listing" | grep '^\*deleting'); \
+	[ -z "$$deleted" ] || { \
+	    echo ">>> refusing to publish: the upload would delete from $(remote)/$(publish) what this release did not replace:" >&2; \
+	    printf '%s\n' "$$deleted" | sed 's/^/>>>     /' >&2; \
+	    echo ">>> bring them into ../packages/$(publish), or remove them from the server if they are meant to go, then publish again" >&2; exit 1; }
 
 # Install the published version on yuzu (verified). Separate from `release`
 # (which only publishes packages) so deploying stays an explicit step. The

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 )
 
 const windows_service_name = "mochi-server"
@@ -106,4 +107,23 @@ func windows_service_redirect_logs() {
 	// writer, and with SetFlags(0) the service log then had no times at all.
 	os.Stdout = f
 	os.Stderr = f
+}
+
+// windows_service_event writes message, a failure that stops the service
+// before windows_service_redirect_logs has given it a log file, to the Windows
+// Application event log, where the service's operator can read it. No-op when
+// running interactively, where the console shows it. The mochi-server source
+// is not registered, so Event Viewer puts a note that it has no description
+// ahead of the message.
+func windows_service_event(message string) {
+	is_service, err := svc.IsWindowsService()
+	if err != nil || !is_service {
+		return
+	}
+	events, err := eventlog.Open(windows_service_name)
+	if err != nil {
+		return
+	}
+	defer events.Close()
+	events.Error(1, message)
 }

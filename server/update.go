@@ -250,7 +250,7 @@ func update_manager() {
 // is cleared too, so an "Installing…" indicator cannot outlive a crash.
 func update_install_clear_on_match() {
 	notified := setting_get("update_notified", "")
-	if notified != "" && version_compare(notified, build_version) <= 0 {
+	if notified != "" && !version_greater(notified, build_version) {
 		setting_set("update_notified", "")
 	}
 	pending := setting_get("update_pending", "")
@@ -276,14 +276,21 @@ func update_check() {
 	}
 
 	setting_set("update_checked", strconv.FormatInt(time.Now().Unix(), 10))
+	update_offer(latest)
+}
 
-	if version_compare(latest, build_version) <= 0 {
+// update_offer tells the administrators about a release newer than the running
+// build, once per release. Releases are ordered by every part, a missing part
+// counting as zero: production releases are two-part and development builds
+// three-part, so 2.1.1 follows 2.1 rather than matching it.
+func update_offer(latest string) {
+	if !version_greater(latest, build_version) {
 		debug("Server update: running %s, latest %s, nothing to do", build_version, latest)
 		return
 	}
 
 	notified := setting_get("update_notified", "")
-	if notified != "" && version_compare(latest, notified) <= 0 {
+	if notified != "" && !version_greater(latest, notified) {
 		debug("Server update: already notified about %s (running %s)", notified, build_version)
 		return
 	}
@@ -358,11 +365,11 @@ func update_install_start(version string) error {
 	if !valid(version, "version") {
 		return fmt.Errorf("invalid version %q", version)
 	}
+	if !version_greater(version, build_version) {
+		return fmt.Errorf("requested version %q is not newer than %q", version, build_version)
+	}
 	if runtime.GOOS != "windows" || build_platform != "windows" {
 		return fmt.Errorf("self-install not supported on %s", build_platform)
-	}
-	if version_compare(version, build_version) <= 0 {
-		return fmt.Errorf("requested version %q is not newer than %q", version, build_version)
 	}
 	if !update_install_lock.TryLock() {
 		return fmt.Errorf("install already in progress")
@@ -436,8 +443,14 @@ func update_install_run(version string) error {
 // immediately before the spawn, and what msiexec reads a few seconds later is
 // what was verified.
 func update_install_launch(path, msi_log string, release update_release) error {
-	if err := directories_secure(filepath.Dir(path)); err != nil {
+	protected, err := directories_secure(filepath.Dir(path))
+	if err != nil {
 		return fmt.Errorf("secure %s: %v", filepath.Dir(path), err)
+	}
+	// Any account could replace the file before msiexec, running as SYSTEM,
+	// reads it.
+	if !protected {
+		return fmt.Errorf("secure %s: its volume keeps no access control lists, so the installer cannot be protected until msiexec reads it", filepath.Dir(path))
 	}
 	if err := update_install_verify(path, release); err != nil {
 		return fmt.Errorf("verify %s: %v", path, err)

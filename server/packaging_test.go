@@ -482,6 +482,31 @@ func TestPkgPreservesTheInstalledConfiguration(t *testing.T) {
 	}
 }
 
+// TestMsiLeavesTheConfigurationToTheServer. Windows Installer replaced an
+// installed mochi.conf it judged unedited by its dates, which a copied or
+// restored file passes for. The MSI now installs only mochi.conf.default, and
+// the server makes mochi.conf from it (ini_create). The component every
+// released installer put mochi.conf in, none Permanent, keeps its GUID in this
+// product with a registry value and no file, or the old product's removal
+// would delete the operator's mochi.conf.
+func TestMsiLeavesTheConfigurationToTheServer(t *testing.T) {
+	source := packaging_read(t, "build", "msi", "mochi.wxs")
+	if regexp.MustCompile(`Name="mochi\.conf"`).MatchString(source) {
+		t.Errorf("the MSI still installs mochi.conf")
+	}
+	shipped := regexp.MustCompile(`<Component Id="ConfigDefault" Guid="[0-9A-F-]+" Win64="yes">\s*<File Id="MochiConfDefault"\s+Name="mochi\.conf\.default"\s+Source="\$\(var\.SourceDir\)/mochi\.conf"\s+KeyPath="yes" />\s*</Component>`)
+	if !shipped.MatchString(source) || !strings.Contains(source, `<ComponentRef Id="ConfigDefault" />`) {
+		t.Errorf("the MSI does not ship mochi.conf.default in a component of its own")
+	}
+	held := regexp.MustCompile(`<Component Id="ConfigFile" Guid="B2C3D4E5-F6A7-8901-BCDE-F23456789012" Win64="yes">\s*<RegistryValue [^>]*KeyPath="yes" />\s*</Component>`)
+	if !held.MatchString(source) || !strings.Contains(source, `<ComponentRef Id="ConfigFile" />`) {
+		t.Errorf("the MSI no longer holds the released configuration component's GUID without a file, so an upgrade deletes mochi.conf or installs it")
+	}
+	if !strings.Contains(packaging_read(t, "Makefile"), "\tcp build/msi/mochi.conf $(build_windows)/\n") {
+		t.Errorf("the msi recipe does not stage the default under the name the .wxs reads")
+	}
+}
+
 // TestDeployScriptNamesNoRetiredHost. The header still described a retired
 // server as a standing backup.
 func TestDeployScriptNamesNoRetiredHost(t *testing.T) {

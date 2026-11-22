@@ -37,6 +37,9 @@ output, so the effective configuration is safe to copy into bug reports.
 :   Data directory. Defaults to */var/lib/mochi*. Holds peer identity,
     the ACME account key and issued TLS certificates, SQLite databases,
     attachments, and installed app code. Treat as essential for backups.
+    On Windows it defaults to *%ProgramData%\Mochi\data*, and the server
+    refuses one that is a junction or link: name the directory it leads to
+    here instead.
 
 **ensure** = **true** | **false**
 :   When **true**, the server starts as root, creates and chowns the
@@ -345,6 +348,21 @@ Local-relay config (host postfix on loopback with snake-oil cert):
 */etc/mochi/mochi.conf*
 :   Default location read by **mochi-server**(8) and **mochictl**(1)
     when neither has been pointed elsewhere with **-f**.
+
+*%ProgramData%\Mochi\mochi.conf*
+:   Default location on Windows. The installer ships
+    *%ProgramData%\Mochi\mochi.conf.default*, which every upgrade may
+    replace, and never installs *mochi.conf* itself: **mochi-server**(8)
+    creates it from the default when no file is there, and no upgrade or
+    removal changes it after that. Any local account may create either file
+    while it is missing, so at each start the server refuses to start if
+    *mochi.conf*, or the default when it is about to copy it, is a junction
+    or link, is not a regular file, has other names (hard links), or is
+    owned by an account other than
+    SYSTEM, the Administrators group, the account the server runs as and the
+    account the Mochi service runs as, naming the file and its owner. Remove
+    the file, or change its owner, and start the server again. A
+    configuration named with **-f** elsewhere is not checked.
 
 # SEE ALSO
 

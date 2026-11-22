@@ -1,5 +1,6 @@
 // Mochi server: the Windows data directory inherits %ProgramData%'s permissive
-// ACL, so its private keys would otherwise be readable by every local account.
+// ACL, so its private keys would otherwise be readable by every local account,
+// and any local account may create mochi.conf beside it while there is none.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -16,65 +17,58 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/svc"
 )
 
-// directories_secure locks the data directory down to SYSTEM, Administrators
-// and the account the server runs as (directories_descriptor), and refuses it
-// when it or an entry directly in it has an owner other than those, or an entry
-// in it is a reparse point (directories_check). The data directory itself may
-// be a junction to another drive, which directories_resolve follows when its
-// own owner is one of those. The check runs before the lock, so the lock
-// never follows a planted link, and again after it, so nothing planted in
-// between survives. Only the top level is checked: once the directory is
-// locked, no other account can add an entry anywhere in it.
+// directories_secure locks the data directory down to SYSTEM, Administrators,
+// the account the server runs as and the account the installed Mochi service
+// runs as (directories_descriptor), and refuses it when it is a reparse point,
+// or it or an entry directly in it has an owner other than those, or an entry
+// in it is a reparse point (directories_check). The check runs before the
+// lock, so the lock never follows a planted link, and again after it, so
+// nothing planted in between survives. Only the top level is checked: once the
+// directory is locked, no other account can add an entry anywhere in it.
 //
-// Only the Windows service does this. The DACL names the account the process
-// runs as, so an administrator running mochi-server interactively would rebuild
-// it without the account of a service not run as LocalSystem, which could then
-// not reach its own data; an interactive run leaves the directory as it is.
+// Every run locks, as the service, under another service wrapper or from a
+// console. Naming the service's account as well as its own keeps a run as an
+// administrator from locking out a service that runs as another account.
+//
+// It reports false, locking nothing, when the directory is on a volume that
+// keeps no access control lists, such as FAT or exFAT: there nothing can be
+// protected.
 //
 // The installer cannot do this: the MSI is built with wixl, which rejects both
 // <Permission> and the WiX-only <PermissionEx>. Doing it here also repairs
 // installations that predate the fix, which an installer change never would.
 // This is the Windows counterpart of the UMask=0077 / chmod go-rwx the Linux
 // packaging applies to the same tree.
-func directories_secure(dir string) error {
+func directories_secure(dir string) (bool, error) {
 	if dir == "" {
-		return nil
+		return true, nil
 	}
-	service, err := svc.IsWindowsService()
+	accounts, err := directories_accounts()
 	if err != nil {
-		return fmt.Errorf("determine whether this server is the Windows service: %w", err)
+		return false, err
 	}
-	if !service {
-		return nil
-	}
-	token, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return fmt.Errorf("read this server's account: %w", err)
-	}
-	user := token.User.Sid.String()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create %s: %w", dir, err)
+		return false, fmt.Errorf("create %s: %w", dir, err)
 	}
-	dir, err = directories_resolve(dir, user)
+	persistent, err := directories_check(dir, accounts)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := directories_check(dir, user); err != nil {
-		return err
+	if !persistent {
+		return false, nil
 	}
-	descriptor, err := windows.SecurityDescriptorFromString(directories_descriptor(user))
+	descriptor, err := windows.SecurityDescriptorFromString(directories_descriptor(accounts...))
 	if err != nil {
-		return fmt.Errorf("parse data directory security descriptor: %w", err)
+		return false, fmt.Errorf("parse data directory security descriptor: %w", err)
 	}
 	dacl, _, err := descriptor.DACL()
 	if err != nil {
-		return fmt.Errorf("read data directory DACL: %w", err)
+		return false, fmt.Errorf("read data directory DACL: %w", err)
 	}
 	err = windows.SetNamedSecurityInfo(
 		dir,
@@ -83,87 +77,204 @@ func directories_secure(dir string) error {
 		nil, nil, dacl, nil,
 	)
 	if err != nil {
-		return fmt.Errorf("set data directory DACL on %s: %w", dir, err)
+		return false, fmt.Errorf("set data directory DACL on %s: %w", dir, err)
 	}
-	return directories_check(dir, user)
+	_, err = directories_check(dir, accounts)
+	return err == nil, err
 }
 
-// directories_resolve is dir, or, when dir is itself a reparse point, the
-// directory it leads to: an operator may keep the data on another drive with a
-// junction. The link's own owner must be one directories_trusted accepts, as an
-// entry's must, since its owner can point it anywhere at will. Everything after
-// works on the target, so the server keeps the directory it checked even if
-// the link is changed while it runs.
-func directories_resolve(dir, user string) (string, error) {
-	information, err := os.Lstat(dir)
+// directories_hint is err, why directories_secure could not secure the data
+// directory, saying how to run the server when Windows denied it access.
+func directories_hint(err error) error {
+	return directories_denial(err, windows.ERROR_ACCESS_DENIED)
+}
+
+// directories_accounts is the SIDs of the account the server runs as and of
+// the account the installed Mochi service runs as, when that can be read: the
+// accounts directories_descriptor names and directories_trusted accepts.
+func directories_accounts() ([]string, error) {
+	token, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w", dir, err)
+		return nil, fmt.Errorf("read this server's account: %w", err)
 	}
-	attributes, ok := information.Sys().(*syscall.Win32FileAttributeData)
-	if !ok {
-		return "", fmt.Errorf("read the attributes of %s", dir)
+	accounts := []string{token.User.Sid.String()}
+	if service := directories_service(); service != "" {
+		accounts = append(accounts, service)
 	}
-	if attributes.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-		return dir, nil
-	}
-	link, err := directories_open(dir, windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	return accounts, nil
+}
+
+// ini_check refuses path, mochi.conf at the installer's path or the default it
+// is made from, when ini_refusal does, reading it as itself through one handle
+// (directories_read). A missing file is fs.ErrNotExist rather than nothing to
+// refuse, so nothing is read from a path another account may fill between this
+// check and the read.
+func ini_check(path string) error {
+	accounts, err := directories_accounts()
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer windows.CloseHandle(link)
-	security, err := windows.GetSecurityInfo(link, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	object, err := directories_read(path)
 	if err != nil {
-		return "", fmt.Errorf("read the owner of %s: %w", dir, err)
-	}
-	identity, _, err := security.Owner()
-	if err != nil {
-		return "", fmt.Errorf("read the owner of %s: %w", dir, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
 	owner := ""
-	if identity != nil {
-		owner = identity.String()
+	if object.owner != nil {
+		owner = object.owner.String()
 	}
-	if err := directories_entry(dir, false, owner, directories_account(identity, user), user); err != nil {
-		return "", err
-	}
-	target, err := directories_open(dir, 0)
-	if err != nil {
-		return "", err
-	}
-	defer windows.CloseHandle(target)
-	buffer := make([]uint16, windows.MAX_LONG_PATH)
-	// Flags 0: the normalised name, on the volume's drive letter.
-	length, err := windows.GetFinalPathNameByHandle(target, &buffer[0], uint32(len(buffer)), 0)
-	if err != nil {
-		return "", fmt.Errorf("follow %s to its target: %w", dir, err)
-	}
-	if int(length) >= len(buffer) {
-		return "", fmt.Errorf("follow %s to its target: the path is too long", dir)
-	}
-	return windows.UTF16ToString(buffer[:length]), nil
+	return ini_refusal(path, object.attributes, object.links, owner, directories_account(object.owner, accounts), accounts)
 }
 
-// directories_open opens path, a directory or a link to one, for reading its
-// security; flags are added to the backup semantics a directory needs.
-func directories_open(path string, flags uint32) (windows.Handle, error) {
+// directories_service is the SID of the account the installed Mochi service is
+// set to run as, or empty when the service is not installed or its account
+// cannot be read or resolved; the DACL then names only the running account.
+func directories_service() string {
+	manager, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseServiceHandle(manager)
+	name, err := windows.UTF16PtrFromString(windows_service_name)
+	if err != nil {
+		return ""
+	}
+	service, err := windows.OpenService(manager, name, windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseServiceHandle(service)
+	var config *windows.QUERY_SERVICE_CONFIG
+	for size := uint32(1024); ; {
+		buffer := make([]byte, size)
+		config = (*windows.QUERY_SERVICE_CONFIG)(unsafe.Pointer(&buffer[0]))
+		err = windows.QueryServiceConfig(service, config, size, &size)
+		if err == nil {
+			break
+		}
+		if err != windows.ERROR_INSUFFICIENT_BUFFER || size <= uint32(len(buffer)) {
+			return ""
+		}
+	}
+	computer, _ := windows.ComputerName()
+	sid, account := directories_service_account(windows.UTF16PtrToString(config.ServiceStartName), computer)
+	if sid != "" {
+		return sid
+	}
+	identity, _, _, err := windows.LookupSID("", account)
+	if err != nil {
+		return ""
+	}
+	return identity.String()
+}
+
+// directories_check refuses dir when it or an entry directly in it is one
+// directories_entry refuses. accounts are the SIDs directories_descriptor
+// names. It reports false, refusing nothing, when dir is on a volume that keeps
+// no access control lists: there no object has an owner, and nothing can be
+// locked. dir is the data directory itself, or, for the self-update, its tmp
+// directory, an entry in it.
+func directories_check(dir string, accounts []string) (bool, error) {
+	object, err := directories_read(dir)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", dir, err)
+	}
+	if !object.reparse && !object.persistent {
+		return false, nil
+	}
+	if err := directories_refuse(dir, dir == data_dir, object, accounts); err != nil {
+		return true, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return true, fmt.Errorf("list %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		object, err := directories_read(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // removed since it was listed: nothing to refuse
+		}
+		if err != nil {
+			return true, fmt.Errorf("read %s: %w", path, err)
+		}
+		if err := directories_refuse(path, false, object, accounts); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// directories_refuse applies directories_entry to path and what
+// directories_read read of it.
+func directories_refuse(path string, root bool, object directories_object, accounts []string) error {
+	owner := ""
+	if object.owner != nil {
+		owner = object.owner.String()
+	}
+	return directories_entry(path, root, object.reparse, owner, directories_account(object.owner, accounts), accounts)
+}
+
+// directories_object is what directories_read reads of one path.
+type directories_object struct {
+	attributes uint32       // its file attributes
+	links      uint32       // its number of names, hard links included
+	reparse    bool         // a junction or link, read as itself
+	persistent bool         // on a volume that keeps access control lists
+	owner      *windows.SID // nil when it has none, or is a reparse point, or its volume keeps no owners
+}
+
+// directories_read reads path itself, never what a reparse point there leads
+// to, through one handle: its attributes, its volume's flags and its owner. Read
+// by name, the owner would be the link's target's, and a link put in place
+// between reading the attributes and the owner would pass as the directory it
+// replaced. Go reports a junction as irregular rather than as a symbolic link,
+// so the attribute is read directly. A missing path is fs.ErrNotExist.
+func directories_read(path string) (directories_object, error) {
+	var object directories_object
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", path, err)
+		return object, err
 	}
-	handle, err := windows.CreateFile(name, windows.READ_CONTROL,
+	// FILE_READ_ATTRIBUTES for GetFileInformationByHandle; READ_CONTROL for the
+	// owner. Neither is subject to sharing, so an open database does not stop it.
+	handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|flags, 0)
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return 0, fmt.Errorf("open %s: %w", path, err)
+		return object, err
 	}
-	return handle, nil
+	defer windows.CloseHandle(handle)
+	var information windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &information); err != nil {
+		return object, fmt.Errorf("read its attributes: %w", err)
+	}
+	object.attributes = information.FileAttributes
+	object.links = information.NumberOfLinks
+	object.reparse = information.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	var flags uint32
+	if err := windows.GetVolumeInformationByHandle(handle, nil, 0, nil, nil, &flags, nil, 0); err != nil {
+		return object, fmt.Errorf("read its volume: %w", err)
+	}
+	object.persistent = flags&windows.FILE_PERSISTENT_ACLS != 0
+	if object.reparse || !object.persistent {
+		return object, nil
+	}
+	security, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return object, fmt.Errorf("read its owner: %w", err)
+	}
+	object.owner, _, err = security.Owner()
+	if err != nil {
+		return object, fmt.Errorf("read its owner: %w", err)
+	}
+	return object, nil
 }
 
 // directories_account is the name of identity for a refusal, empty when it is
 // trusted, has no name, or cannot be resolved. Resolving a domain account can
 // ask a domain controller, so a trusted owner is not looked up.
-func directories_account(identity *windows.SID, user string) string {
-	if identity == nil || directories_trusted(identity.String(), user) {
+func directories_account(identity *windows.SID, accounts []string) string {
+	if identity == nil || directories_trusted(identity.String(), accounts) {
 		return ""
 	}
 	name, domain, _, err := identity.LookupAccount("")
@@ -174,69 +285,4 @@ func directories_account(identity *windows.SID, user string) string {
 		return domain + `\` + name
 	}
 	return name
-}
-
-// directories_check refuses dir when it or an entry directly in it is one
-// directories_entry refuses. user is the SID of the account the server runs as.
-func directories_check(dir, user string) error {
-	if err := directories_inspect(dir, user); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("list %s: %w", dir, err)
-	}
-	for _, entry := range entries {
-		if err := directories_inspect(filepath.Join(dir, entry.Name()), user); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// directories_inspect reads whether path is a reparse point and, when it is
-// not, its owner, and applies directories_entry. Go reports a junction as
-// irregular rather than as a symbolic link, so the attribute is read directly.
-// A path removed since it was listed has nothing to refuse.
-func directories_inspect(path, user string) error {
-	information, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-	attributes, ok := information.Sys().(*syscall.Win32FileAttributeData)
-	if !ok {
-		return fmt.Errorf("read the attributes of %s", path)
-	}
-	reparse := attributes.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0
-	owner, account := "", ""
-	if !reparse {
-		identity, err := directories_owner(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read the owner of %s: %w", path, err)
-		}
-		if identity != nil {
-			owner = identity.String()
-		}
-		account = directories_account(identity, user)
-	}
-	return directories_entry(path, reparse, owner, account, user)
-}
-
-// directories_owner is the SID of path's owner, nil when path has no owner.
-func directories_owner(path string) (*windows.SID, error) {
-	security, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	if err != nil || security == nil {
-		return nil, err
-	}
-	identity, _, err := security.Owner()
-	if err != nil {
-		return nil, err
-	}
-	return identity, nil
 }

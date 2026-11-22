@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	sl "go.starlark.net/starlark"
 )
 
 // TestUpdateInstallDownloadVerifies: the artifact goes straight to msiexec as
@@ -248,6 +250,24 @@ func TestUpdateInstallLaunchRefusesATamperedArtifact(t *testing.T) {
 	}
 }
 
+// TestUpdateInstallLaunchRefusesAnUnprotectedDirectory. On a volume that keeps
+// no access control lists the lock does nothing, and any account could replace
+// the installer msiexec runs as SYSTEM, so the launch stops there. Pinned at
+// source level: only Windows reports such a volume.
+func TestUpdateInstallLaunchRefusesAnUnprotectedDirectory(t *testing.T) {
+	source, err := os.ReadFile("update.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(source), "func update_install_launch(")
+	secure := strings.Index(body, "protected, err := directories_secure(filepath.Dir(path))")
+	refuse := strings.Index(body, "if !protected {\n\t\treturn fmt.Errorf(")
+	spawn := strings.Index(body, "update_install_spawn(")
+	if secure < 0 || refuse < secure || spawn < refuse {
+		t.Errorf("update_install_launch spawns msiexec from a directory it could not protect: secure@%d refuse@%d spawn@%d", secure, refuse, spawn)
+	}
+}
+
 // The track a server follows is [update] track, which the MOCHI_UPDATE_TRACK
 // environment variable overrides like every setting. Unset means production,
 // and a name that is not a track falls back to production rather than
@@ -268,5 +288,76 @@ func TestUpdateTrackFromConfig(t *testing.T) {
 	t.Setenv("MOCHI_UPDATE_TRACK", "")
 	if got := update_track(); got != "production" {
 		t.Errorf("empty track gave %q, want production", got)
+	}
+}
+
+// update_versions_test runs a server at a given build version with settings
+// and no administrators to notify.
+func update_versions_test(t *testing.T, version string) {
+	t.Helper()
+	test_data_directory(t)
+	db_open("db/settings.db").exec("create table if not exists settings (name text primary key, value text not null)")
+	setup_users_test_schema()
+	saved := build_version
+	build_version = version
+	t.Cleanup(func() { build_version = saved })
+}
+
+// TestUpdateOfferOrdersEveryPart: production releases are two-part and
+// development builds three-part, so a server running 2.1 on the development
+// track is told about 2.1.1, and one told about 2.2 is told about 2.2.1.
+func TestUpdateOfferOrdersEveryPart(t *testing.T) {
+	update_versions_test(t, "2.1")
+
+	update_offer("2.1")
+	if got := setting_get("update_notified", ""); got != "" {
+		t.Errorf("the running release was offered: %q", got)
+	}
+	update_offer("2.1.1")
+	if got := setting_get("update_notified", ""); got != "2.1.1" {
+		t.Errorf("THE POINT: a server running 2.1 was not told about 2.1.1 (notified %q)", got)
+	}
+	update_offer("2.2")
+	update_offer("2.2.1")
+	if got := setting_get("update_notified", ""); got != "2.2.1" {
+		t.Errorf("THE POINT: a server told about 2.2 was not told about 2.2.1 (notified %q)", got)
+	}
+	update_offer("2.2")
+	if got := setting_get("update_notified", ""); got != "2.2.1" {
+		t.Errorf("an older release replaced the one notified: %q", got)
+	}
+}
+
+// TestUpdateVersionsOrderedForInstallAndStatus: the status API reports 2.1.1
+// as available to a server running 2.1, the install refuses only a version
+// that is not newer, and the startup clean-up keeps a notification of a
+// release still ahead of the build.
+func TestUpdateVersionsOrderedForInstallAndStatus(t *testing.T) {
+	update_versions_test(t, "2.1")
+	setting_set("update_notified", "2.1.1")
+
+	value, err := api_server_update_info(&sl.Thread{Name: "test"}, sl.NewBuiltin("test", nil), nil, nil)
+	if err != nil {
+		t.Fatalf("api_server_update_info: %v", err)
+	}
+	if info := sl_decode_map(value); info["available"] != true {
+		t.Errorf("THE POINT: 2.1.1 is not reported available to a server running 2.1: %v", info)
+	}
+
+	if err := update_install_start("2.1"); err == nil || !strings.Contains(err.Error(), "not newer") {
+		t.Errorf("installing the running version was not refused as not newer: %v", err)
+	}
+	if err := update_install_start("2.1.1"); err == nil || strings.Contains(err.Error(), "not newer") {
+		t.Errorf("THE POINT: 2.1.1 was refused as not newer than 2.1, or installed off Windows: %v", err)
+	}
+
+	update_install_clear_on_match()
+	if got := setting_get("update_notified", ""); got != "2.1.1" {
+		t.Errorf("THE POINT: startup cleared the notification of 2.1.1 on a server running 2.1 (now %q)", got)
+	}
+	setting_set("update_notified", "2.1")
+	update_install_clear_on_match()
+	if got := setting_get("update_notified", ""); got != "" {
+		t.Errorf("startup kept the notification of the release now running: %q", got)
 	}
 }

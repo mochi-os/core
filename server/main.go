@@ -78,6 +78,15 @@ func server_arguments(arguments []string, default_config string, output io.Write
 	return config, err
 }
 
+// main_failure logs a failure that stops the server before
+// windows_service_redirect_logs has given a Windows service a log file, and
+// writes it to the Windows event log too, the only place such a service's
+// operator can read it.
+func main_failure(format string, values ...any) {
+	warn(format, values...)
+	windows_service_event(fmt.Sprintf(format, values...))
+}
+
 // main_serve runs the full server lifecycle and returns the exit code. The
 // optional ready callback fires once the server is serving; the Windows service
 // handler uses it to reach Running. Pass nil in interactive mode.
@@ -91,6 +100,7 @@ func main_serve(ready func()) int {
 	if err != nil {
 		// server_arguments has already written the error and the usage. Exit 2 is the
 		// conventional flag-parse status.
+		windows_service_event(err.Error())
 		return 2
 	}
 	config_file = config
@@ -103,9 +113,24 @@ func main_serve(ready func()) int {
 		info("Mochi %s starting", build_version)
 	}
 
+	// The Windows installer ships only mochi.conf.default, which an upgrade may
+	// replace at will, and the server makes the live file from it when there is
+	// none. Any local account may create either file while it is missing, so
+	// each is checked before it is read. Only at the installer's path: a file
+	// named with -f is the operator's to provide.
+	if runtime.GOOS == "windows" && config_file == default_config {
+		if err := ini_create(config_file, ini_check); err != nil {
+			main_failure("Unable to create configuration file %s: %v", config_file, err)
+			return 1
+		}
+		if err := ini_check(config_file); err != nil {
+			main_failure("Unable to read configuration file: %v", err)
+			return 1
+		}
+	}
 	err = ini_load(config_file)
 	if err != nil {
-		warn("Unable to read configuration file: %v", err)
+		main_failure("Unable to read configuration file: %v", err)
 		return 1
 	}
 
@@ -114,13 +139,25 @@ func main_serve(ready func()) int {
 	url_configure()
 	limits_configure()
 	if err := directories_ensure(); err != nil {
-		warn("directories.ensure failed: %v", err)
+		main_failure("directories.ensure failed: %v", err)
 		return 1
 	}
-	if err := directories_secure(data_dir); err != nil {
-		warn("Unable to secure the data directory: %v", err)
+	protected, err := directories_secure(data_dir)
+	if err != nil {
+		main_failure("Unable to secure the data directory: %v", directories_hint(err))
 		return 1
 	}
+
+	// Redirect stdout/stderr to a file when running as a Windows service -
+	// the SCM doesn't expose a console, so log.Print would otherwise vanish.
+	// No-op on other platforms and in interactive mode. The file is in the data
+	// directory, so not before directories_secure has checked and locked it: a
+	// link planted there would carry the log's writes wherever it points.
+	windows_service_redirect_logs()
+	if !protected {
+		warn("The data directory %s is on a volume without access control lists, such as FAT or exFAT, so its data cannot be protected from other accounts on this computer; move it to an NTFS volume", data_dir)
+	}
+
 	if err := run_dir_create(); err != nil {
 		warn("Unable to create runtime state directory %s: %v", run_dir(), err)
 	}
@@ -152,11 +189,6 @@ func main_serve(ready func()) int {
 		}
 		return 1
 	}
-
-	// Redirect stdout/stderr to a file when running as a Windows service —
-	// the SCM doesn't expose a console, so log.Print would otherwise vanish.
-	// No-op on other platforms and in interactive mode.
-	windows_service_redirect_logs()
 
 	// Load [email] before audit_init so any warn() emitted during early
 	// startup (e.g. audit_init failing on a host with no syslog) can reach

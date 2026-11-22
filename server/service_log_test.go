@@ -38,3 +38,20 @@ func TestWindowsServiceLogKeepsTheTimestampWriter(t *testing.T) {
 		t.Errorf("the service redirect no longer reassigns os.Stdout")
 	}
 }
+
+// TestWindowsServiceEventReachesTheEventLog. Before the redirect a service's
+// log goes nowhere, so a failure that stops it there is written to the
+// Application event log under the service's name, and only by the service.
+func TestWindowsServiceEventReachesTheEventLog(t *testing.T) {
+	data, err := os.ReadFile("service_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(data), "func windows_service_event(")
+	service := strings.Index(body, "svc.IsWindowsService()")
+	open := strings.Index(body, "eventlog.Open(windows_service_name)")
+	write := strings.Index(body, "events.Error(1, message)")
+	if service < 0 || open < service || write < open {
+		t.Errorf("windows_service_event does not write the service's failure to the event log: service@%d open@%d write@%d", service, open, write)
+	}
+}

@@ -119,11 +119,13 @@ docs.
 The HTTP endpoint */_/health* returns a JSON liveness summary:
 
     {"status":"ok","version":"0.4.50","uptime":1234,
-     "database":"ok","network":"ok"}
+     "database":"ok","network":"ok","apps":"ready"}
 
 200 if all subsystems are healthy, 503 with detail otherwise. No auth.
 Suitable for Docker `HEALTHCHECK`, Kubernetes liveness probes, and
-external uptime monitors.
+external uptime monitors. *apps* is readiness, not liveness: it reads
+`starting` until the system apps have loaded (pages show "Setting up"
+until then) and `ready` after, and does not change the status or code.
 
 # DISTRIBUTION
 

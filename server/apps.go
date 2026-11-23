@@ -871,9 +871,10 @@ var (
 	})
 
 	api_app_asset = sls.FromStringDict(sl.String("mochi.app.asset"), sl.StringDict{
-		"exists": sl.NewBuiltin("mochi.app.asset.exists", api_app_asset_exists),
-		"list":   sl.NewBuiltin("mochi.app.asset.list", api_app_asset_list),
-		"read":   sl.NewBuiltin("mochi.app.asset.read", api_app_asset_read),
+		"contains": sl.NewBuiltin("mochi.app.asset.contains", api_app_asset_contains),
+		"exists":   sl.NewBuiltin("mochi.app.asset.exists", api_app_asset_exists),
+		"list":     sl.NewBuiltin("mochi.app.asset.list", api_app_asset_list),
+		"read":     sl.NewBuiltin("mochi.app.asset.read", api_app_asset_read),
 	})
 
 	api_app = sls.FromStringDict(sl.String("mochi.app"), sl.StringDict{
@@ -5105,4 +5106,122 @@ func api_app_asset_read(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		return sl_error(fn, "unable to read file: %v", err)
 	}
 	return sl.Bytes(data), nil
+}
+
+// mochi.app.asset.contains(path, line) -> bool: Whether a file in the app's directory holds line as a whole line. The file's lines must be sorted bytewise; it is searched in place, never read whole
+func api_app_asset_contains(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 2 {
+		return sl_error(fn, "syntax: <path: string>, <line: string>")
+	}
+
+	path, ok := sl.AsString(args[0])
+	if !ok || !valid(path, "filepath") {
+		return sl_error(fn, "invalid path")
+	}
+	line, ok := sl.AsString(args[1])
+	if !ok {
+		return sl_error(fn, "line must be a string")
+	}
+
+	app := principal_app(t)
+	if app == nil {
+		return sl_error(fn, "no app")
+	}
+
+	user := principal_caller(t)
+	root, err := app_asset_root(app, user)
+	if err != nil {
+		return sl_error(fn, "no active app version")
+	}
+	defer root.Close()
+
+	f, err := root.Open(path)
+	if err != nil {
+		return sl_error(fn, "file not found")
+	}
+	defer f.Close()
+
+	information, err := f.Stat()
+	if err != nil || information.IsDir() {
+		return sl_error(fn, "file not found")
+	}
+
+	found, err := asset_sorted_contains(f, information.Size(), line)
+	if err != nil {
+		return sl_error(fn, "unable to read file: %v", err)
+	}
+	return sl.Bool(found), nil
+}
+
+// asset_sorted_contains reports whether the file, whose lines are sorted
+// bytewise, holds target as a whole line. It is a binary search over byte
+// offsets: each probe reads from a midpoint to the next line start and that
+// line alone. Lines end in "\n", the last one optionally; a "\r" before the
+// "\n" is not part of the line.
+func asset_sorted_contains(file io.ReaderAt, size int64, target string) (bool, error) {
+	if strings.ContainsAny(target, "\r\n") {
+		return false, nil
+	}
+	want := []byte(target)
+
+	// The target's line, if present, starts at an offset in [low, high).
+	// Every line starts before the end of the file: a final "\n" ends the
+	// last line rather than starting an empty one.
+	low, high := int64(0), size
+	for low < high {
+		middle := low + (high-low)/2
+
+		// The first line starting at or after middle.
+		start := middle
+		if middle > 0 {
+			_, newline, err := asset_line(file, middle-1, size)
+			if err != nil {
+				return false, err
+			}
+			start = newline + 1
+		}
+		if start >= high {
+			high = middle
+			continue
+		}
+
+		text, newline, err := asset_line(file, start, size)
+		if err != nil {
+			return false, err
+		}
+		switch bytes.Compare(bytes.TrimSuffix(text, []byte("\r")), want) {
+		case 0:
+			return true, nil
+		case -1:
+			low = newline + 1
+		default:
+			// Nothing starts between middle and this line's start.
+			high = middle
+		}
+	}
+	return false, nil
+}
+
+// asset_line reads from offset to the next "\n": the bytes before it, and the
+// newline's offset, or size when the file ends first.
+func asset_line(file io.ReaderAt, offset, size int64) ([]byte, int64, error) {
+	var line []byte
+	chunk := make([]byte, 256)
+	for position := offset; position < size; {
+		length := min(int64(len(chunk)), size-position)
+		n, err := file.ReadAt(chunk[:length], position)
+		if index := bytes.IndexByte(chunk[:n], '\n'); index >= 0 {
+			return append(line, chunk[:index]...), position + int64(index), nil
+		}
+		line = append(line, chunk[:n]...)
+		position += int64(n)
+		if err != nil && err != io.EOF {
+			return nil, 0, err
+		}
+		if n == 0 {
+			// The file is shorter than its size said: it ends here.
+			return line, position, nil
+		}
+	}
+	return line, size, nil
 }

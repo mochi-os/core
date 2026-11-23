@@ -51,6 +51,17 @@ func health_status() (gin.H, int) {
 		status = "degraded"
 	}
 
+	// Readiness, reported beside liveness rather than in it: until the system
+	// apps a first visit needs are loaded, every app route answers with the
+	// "Setting up" page, so a tool driving the server after a restart waits
+	// for "ready". It leaves status and the code alone, because a first
+	// install spends minutes fetching its apps and a liveness probe must not
+	// restart it for that.
+	apps_status := "ready"
+	if !apps_bootstrap_ready.Load() {
+		apps_status = "starting"
+	}
+
 	uptime := int(time.Since(server_started_at).Seconds())
 
 	return gin.H{
@@ -59,6 +70,7 @@ func health_status() (gin.H, int) {
 		"uptime":   uptime,
 		"database": database_status,
 		"network":  network_status,
+		"apps":     apps_status,
 	}, overall
 }
 

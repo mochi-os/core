@@ -227,7 +227,7 @@ func cmd_health(args []string) error {
 	if resp.StatusCode/100 != 2 {
 		return http_error(resp.StatusCode, body)
 	}
-	return render(body, "status", "version", "uptime", "database", "network")
+	return render(body, "status", "version", "uptime", "database", "network", "apps")
 }
 
 // cmd_version queries the server for its build, then renders alongside the

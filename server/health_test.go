@@ -125,6 +125,33 @@ func TestHealthScrubsTheDatabaseError(t *testing.T) {
 	}
 }
 
+// TestHealthReportsWhetherTheAppsAreReady: until bootstrap has loaded the
+// system apps, every app route serves the "Setting up" page, so a tool that
+// waits for a restarted server needs the apps' readiness, not only liveness.
+// Readiness must leave status and the code alone: a first install fetches its
+// apps for minutes, and a liveness probe would restart it for that.
+func TestHealthReportsWhetherTheAppsAreReady(t *testing.T) {
+	reset_state(t)
+	saved := apps_bootstrap_ready.Load()
+	t.Cleanup(func() { apps_bootstrap_ready.Store(saved) })
+
+	apps_bootstrap_ready.Store(false)
+	starting, code_starting := health_status()
+	if starting["apps"] != "starting" {
+		t.Errorf("apps before bootstrap: got %v, want starting", starting["apps"])
+	}
+
+	apps_bootstrap_ready.Store(true)
+	ready, code_ready := health_status()
+	if ready["apps"] != "ready" {
+		t.Errorf("apps after bootstrap: got %v, want ready", ready["apps"])
+	}
+
+	if starting["status"] != ready["status"] || code_starting != code_ready {
+		t.Errorf("readiness moved liveness: status %v/%v, code %d/%d", starting["status"], ready["status"], code_starting, code_ready)
+	}
+}
+
 // TestHealthKeepsItsDocumentedFields. The body is a published contract: the man
 // page prints it field for field, mochictl mirrors the field set, and the
 // inter-instance tests read version from it. Narrowing it breaks all three.
@@ -132,7 +159,7 @@ func TestHealthKeepsItsDocumentedFields(t *testing.T) {
 	reset_state(t)
 
 	body, _ := health_status()
-	for _, field := range []string{"status", "version", "uptime", "database", "network"} {
+	for _, field := range []string{"status", "version", "uptime", "database", "network", "apps"} {
 		if _, ok := body[field]; !ok {
 			t.Errorf("the health body has no %q; mochi.7 documents it, mochictl renders it, and the field set is mirrored on both routes", field)
 		}

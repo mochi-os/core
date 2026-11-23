@@ -92,8 +92,9 @@ Global flags can appear before or after the subcommand name; both
 :   Server build version, schema version, and **mochictl** build version.
 
 **health**
-:   Liveness probe: status, uptime, database, network. Exit code 0 if all
-    subsystems are healthy, 1 otherwise. Used by Docker `HEALTHCHECK` and
+:   Liveness probe: status, uptime, database, network, and whether the
+    system apps have loaded (apps). Exit code 0 if all subsystems are
+    healthy, 1 otherwise; apps does not affect it. Used by Docker `HEALTHCHECK` and
     Kubernetes liveness probes.
 
 **identity**

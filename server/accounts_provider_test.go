@@ -94,19 +94,86 @@ func TestAccountLinkMakesTheAccount(t *testing.T) {
 	}
 
 	// Unlinked with no grant: the row goes.
-	account_oauth_unlinked(user, "github")
+	account_oauth_unlinked(user, "github", []string{"sub-1"})
 	if exists, _ := db.exists("select 1 from accounts where type='github'"); exists {
 		t.Error("account survived the unlink with no grant on it")
 	}
 	// Unlinked with a grant: the row stays, and the sign-in is no longer granted.
 	db.exec("insert into accounts (id, type, label, identifier, data, created) values ('g1', 'github', '', 'sub-2', ?, 1)", json_encode(map[string]any{"refresh": "r", "scopes": []string{"repo"}}))
-	account_oauth_unlinked(user, "github")
+	account_oauth_unlinked(user, "github", []string{"sub-2"})
 	row, _ = db.row("select id, type, identifier, data from accounts where id='g1'")
 	if row == nil {
 		t.Fatal("account with a grant did not survive the unlink")
 	}
 	if granted := account_granted(user, row); len(granted) != 0 {
 		t.Errorf("granted after unlink = %v, want none", granted)
+	}
+}
+
+// TestUnlinkingANetworkSignInLeavesItsAccounts: linking a Mastodon or Bluesky
+// account also makes it a way to sign in, and unlinking that sign-in removes
+// only the sign-in. The network's accounts stay - the one it signed in with,
+// the user's others, and a Bluesky account hosted here - while another
+// provider's identity takes its own account row and no other. The identity
+// list names the account each network sign-in signs in with.
+func TestUnlinkingANetworkSignInLeavesItsAccounts(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, role) values ('u-net', 'net@example.com', 'user')")
+	user := &User{UID: "u-net", Username: "net@example.com"}
+	for i, identity := range [][2]string{{"mastodon", "https://mastodon.example/@alice"}, {"bluesky", "did:plc:alice"}, {"github", "gh-1"}} {
+		users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-net', ?, ?, 'net@example.com', 1, 'Alice', ?)", identity[0], identity[1], i+1)
+	}
+	db := db_user(user, "user")
+	for _, account := range []struct{ id, kind, identifier, data string }{
+		{"m1", "mastodon", "@alice@mastodon.example", `{"id":"https://mastodon.example/@alice","server":"https://mastodon.example"}`},
+		{"m2", "mastodon", "@bob@other.example", `{"id":"https://other.example/@bob","server":"https://other.example"}`},
+		{"b1", "bluesky", "alice.bsky.social", `{"id":"did:plc:alice","server":"bsky.social"}`},
+		{"b2", "bluesky", "alice.example.com", `{"hosted":true,"handle":"alice","domain":"example.com"}`},
+		{"g1", "github", "gh-1", `{}`},
+		{"g2", "github", "gh-2", `{}`},
+	} {
+		db.exec("insert into accounts (id, type, label, identifier, data, created) values (?, ?, '', ?, ?, 1)", account.id, account.kind, account.identifier, account.data)
+	}
+
+	listed := map[string]string{}
+	thread := create_test_thread(user, create_internal_app("settings"))
+	v, err := api_user_oauth_list(thread, sl.NewBuiltin("mochi.user.oauth.list", api_user_oauth_list), nil, nil)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	list, _ := v.(sl.Indexable)
+	for i := 0; list != nil && i < list.Len(); i++ {
+		row, _ := list.Index(i).(*sl.Dict)
+		provider, _, _ := row.Get(sl.String("provider"))
+		account, _, _ := row.Get(sl.String("account"))
+		name, _ := sl.AsString(provider)
+		listed[name], _ = sl.AsString(account)
+	}
+	if listed["mastodon"] != "@alice@mastodon.example" || listed["bluesky"] != "alice.bsky.social" || listed["github"] != "" {
+		t.Errorf("listed accounts = %v, want mastodon @alice@mastodon.example, bluesky alice.bsky.social, github none", listed)
+	}
+
+	for _, provider := range []string{"github", "mastodon", "bluesky"} {
+		thread := create_test_thread(user, create_internal_app("settings"))
+		if _, err := api_user_oauth_unlink(thread, sl.NewBuiltin("unlink", api_user_oauth_unlink), sl.Tuple{sl.String(provider)}, nil); err != nil {
+			t.Fatalf("unlink %s: %v", provider, err)
+		}
+	}
+	if linked, _ := users.exists("select 1 from oauth where user='u-net'"); linked {
+		t.Error("a sign-in survived its unlink")
+	}
+	for _, id := range []string{"m1", "m2", "b1", "b2"} {
+		if kept, _ := db.exists("select 1 from accounts where id=?", id); !kept {
+			t.Errorf("THE POINT: unlinking a network's sign-in removed its account %s", id)
+		}
+	}
+	if kept, _ := db.exists("select 1 from accounts where id='g1'"); kept {
+		t.Error("the unlinked GitHub identity's own account row survived")
+	}
+	if kept, _ := db.exists("select 1 from accounts where id='g2'"); !kept {
+		t.Error("unlinking one GitHub identity removed another's account row")
 	}
 }
 

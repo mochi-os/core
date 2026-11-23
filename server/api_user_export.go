@@ -9,7 +9,9 @@
 // plaintext, keys.age holds the entity private keys under the passphrase, so
 // the calling action must gate on step-up re-authentication. manifest.json
 // carries a per-file sha256 signed with the primary entity key, which restore
-// verifies.
+// verifies. A sizeable account takes longer than an action may run, so
+// mochi.user.export.start builds the same bundle in the background and
+// mochi.user.export.status reports on it.
 
 package main
 
@@ -27,7 +29,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"filippo.io/age"
 	sl "go.starlark.net/starlark"
@@ -157,16 +161,69 @@ type export_manifest struct {
 	Signature   string                 `json:"signature,omitempty"`
 }
 
+// user_export_module is mochi.user.export: called, it builds the bundle before
+// it returns, as it always has; .start builds it in the background and .status
+// says how that build stands.
+type user_export_module struct{}
+
+func (m *user_export_module) String() string        { return "mochi.user.export" }
+func (m *user_export_module) Type() string          { return "module" }
+func (m *user_export_module) Freeze()               {}
+func (m *user_export_module) Truth() sl.Bool        { return sl.True }
+func (m *user_export_module) Hash() (uint32, error) { return 0, fmt.Errorf("unhashable type: module") }
+func (m *user_export_module) AttrNames() []string   { return []string{"start", "status"} }
+func (m *user_export_module) Name() string          { return "mochi.user.export" }
+
+func (m *user_export_module) Attr(name string) (sl.Value, error) {
+	switch name {
+	case "start":
+		return sl.NewBuiltin("mochi.user.export.start", api_user_export_start), nil
+	case "status":
+		return sl.NewBuiltin("mochi.user.export.status", api_user_export_status), nil
+	}
+	return nil, nil
+}
+
+// Passed through so an error still names "mochi.user.export()", as it did when
+// export was a plain builtin.
+var user_export_builtin = sl.NewBuiltin("mochi.user.export", api_user_export)
+
+func (m *user_export_module) CallInternal(thread *sl.Thread, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	return api_user_export(thread, user_export_builtin, args, kwargs)
+}
+
+// export_caller is who an export is for and where it was asked from: the
+// domain the user reached the web interface through is recorded as the source
+// server, and the client IP is the audit trail for a key-bearing operation.
+type export_caller struct {
+	user *User
+	app  string
+	host string
+	ip   string
+}
+
+func export_caller_get(t *sl.Thread, fn *sl.Builtin) (*export_caller, error) {
+	if err := require_permission(t, fn, "user/export"); err != nil {
+		return nil, err
+	}
+	user := principal_caller(t)
+	app := principal_app(t)
+	if user == nil || app == nil {
+		return nil, fmt.Errorf("no user")
+	}
+	caller := &export_caller{user: user, app: app.id}
+	if action, ok := t.Local("action").(*Action); ok && action.web != nil {
+		caller.host = action.web.Request.Host
+		caller.ip = rate_limit_client_ip(action.web)
+	}
+	return caller, nil
+}
+
 // api_user_export is mochi.user.export(passphrase).
 func api_user_export(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/export"); err != nil {
+	caller, err := export_caller_get(t, fn)
+	if err != nil {
 		return sl_error(fn, "%v", err)
-	}
-
-	user := principal_caller(t)
-	app, _ := t.Local("app").(*App)
-	if user == nil || app == nil {
-		return sl_error(fn, "no user")
 	}
 
 	var passphrase string
@@ -177,22 +234,289 @@ func api_user_export(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "passphrase required")
 	}
 
-	// The domain the user reached the web interface through is recorded as the
-	// source server; the client IP is the audit trail for a key-bearing operation.
-	host, ip := "", ""
-	if action, ok := t.Local("action").(*Action); ok && action.web != nil {
-		host = action.web.Request.Host
-		ip = rate_limit_client_ip(action.web)
+	// A build already under way has the user's staging directory, so this one
+	// is refused rather than queued behind it past the action's time limit.
+	job, claimed := export_claim(caller.user.UID, caller.app, "")
+	if !claimed {
+		return sl_error(fn, "an export is already being built")
 	}
-
-	path, err := user_export(user.UID, app.id, passphrase, host)
+	path, err := export_direct(job, caller, passphrase)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
-	audit_export(user.Username, ip)
+	audit_export(caller.user.Username, caller.ip)
 
 	return sl.String(path), nil
+}
+
+// export_wait_maximum bounds how long mochi.user.export.start waits for the
+// build, well inside the action's own time limit.
+const export_wait_maximum = 60
+
+// export_error_maximum bounds the reason carried in the schedule row, which
+// has a payload cap of its own.
+const export_error_maximum = 1024
+
+// An export_job is one user's export while it is built, and its failure until
+// the next export starts. A built bundle is not held here: it is the file in
+// the calling app's files, which outlasts a restart and goes once the download
+// consumes it.
+type export_job struct {
+	app   string
+	event string
+	state string // "building" or "failed"
+	error string
+	done  chan struct{}
+	// waiting counts the start calls waiting on the build. One still waiting
+	// when it ends answers the outcome itself, so the event is not queued.
+	waiting int
+}
+
+var (
+	export_jobs      = map[string]*export_job{}
+	export_jobs_lock sync.Mutex
+)
+
+// export_build is the build an export runs; a test puts a controllable one in
+// its place.
+var export_build = user_export
+
+// export_claim takes the user's export for a new build. It answers the build
+// already running, and false, when there is one: one build at a time per user,
+// whether it was started in the background or called directly.
+func export_claim(uid, app, event string) (*export_job, bool) {
+	export_jobs_lock.Lock()
+	defer export_jobs_lock.Unlock()
+	if job := export_jobs[uid]; job != nil && job.state == "building" {
+		return job, false
+	}
+	job := &export_job{app: app, event: event, state: "building", done: make(chan struct{})}
+	export_jobs[uid] = job
+	return job, true
+}
+
+// export_direct runs a build its caller waits for. The caller gets the outcome
+// itself, so nothing is held once it ends, a panic included, or every later
+// export would be refused.
+func export_direct(job *export_job, caller *export_caller, passphrase string) (string, error) {
+	defer func() {
+		export_jobs_lock.Lock()
+		defer export_jobs_lock.Unlock()
+		if export_jobs[caller.user.UID] == job {
+			delete(export_jobs, caller.user.UID)
+		}
+		close(job.done)
+	}()
+	return export_build(caller.user.UID, caller.app, passphrase, caller.host)
+}
+
+// export_run builds a background export. A panic is the build failing, not the
+// server: it runs outside every recover the Starlark call has.
+func export_run(job *export_job, caller *export_caller, passphrase string) {
+	path, err := "", error(nil)
+	defer func() {
+		if r := recover(); r != nil {
+			warn("export: the build for user %s panicked: %v", caller.user.UID, r)
+			path, err = "", fmt.Errorf("the export stopped unexpectedly: %v", r)
+		}
+		export_finish(job, caller, path, err)
+	}()
+	path, err = export_build(caller.user.UID, caller.app, passphrase, caller.host)
+}
+
+// export_finish records how a background build ended, and queues the calling
+// app's handler when it named one and no caller is still waiting to answer the
+// outcome: a small export answered ready at once needs no notice after it. The
+// decision, the queueing and the job's end are one step under the lock, so a
+// waiter that gives up just then still finds the outcome, or the notice queued.
+func export_finish(job *export_job, caller *export_caller, path string, err error) {
+	uid := caller.user.UID
+	state, file, reason := "ready", "", ""
+	if err != nil {
+		state = "failed"
+		reason = path_scrub(err.Error())
+		if reason == "" {
+			reason = "the export failed"
+		}
+	} else {
+		file = filepath.Base(filepath.FromSlash(path))
+		export_supersede(uid, caller.app, file)
+		audit_export(caller.user.Username, caller.ip)
+	}
+
+	export_jobs_lock.Lock()
+	defer export_jobs_lock.Unlock()
+	if job.event != "" && job.waiting == 0 {
+		export_queue(uid, caller.app, job.event, map[string]any{"state": state, "file": file, "error": export_truncate(reason)})
+	}
+	if state == "failed" {
+		job.state = "failed"
+		job.error = reason
+	} else if export_jobs[uid] == job {
+		delete(export_jobs, uid)
+	}
+	close(job.done)
+}
+
+// export_queue queues the app's handler, due now, with how the build ended.
+// It runs after the build's own recover, where a panic would end the server.
+func export_queue(uid, app, event string, outcome map[string]any) {
+	defer func() {
+		if r := recover(); r != nil {
+			warn("export: the notice for user %s was not queued: %v", uid, r)
+		}
+	}()
+	data, err := schedule_data_encode(outcome)
+	if err == nil {
+		_, err = schedule_create(uid, app, now(), event, data, 0)
+	}
+	if err != nil {
+		warn("export: the notice for user %s was not queued: %v", uid, err)
+	}
+}
+
+// export_truncate cuts a reason to export_error_maximum bytes on a rune
+// boundary.
+func export_truncate(reason string) string {
+	if len(reason) <= export_error_maximum {
+		return reason
+	}
+	cut := export_error_maximum
+	for cut > 0 && !utf8.RuneStart(reason[cut]) {
+		cut--
+	}
+	return reason[:cut]
+}
+
+// export_directory is where an app's built bundles are.
+func export_directory(uid, app string) string {
+	return filepath.Join(data_dir, "users", uid, app, "files", "mochi-export")
+}
+
+// export_bundle_named reports whether a file name is a built bundle's.
+func export_bundle_named(name string) bool {
+	return strings.HasPrefix(name, "mochi-export-") && strings.HasSuffix(name, ".zip")
+}
+
+// export_bundle is the newest built bundle in the app's files, or "".
+func export_bundle(uid, app string) string {
+	entries, err := os.ReadDir(export_directory(uid, app))
+	if err != nil {
+		return ""
+	}
+	newest, at := "", int64(0)
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !export_bundle_named(e.Name()) {
+			continue
+		}
+		stat, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if modified := stat.ModTime().UnixNano(); newest == "" || modified > at || (modified == at && e.Name() > newest) {
+			newest, at = e.Name(), modified
+		}
+	}
+	return newest
+}
+
+// export_supersede removes the bundles a new one replaces, so the status names
+// the one just built and no older one surfaces once it is downloaded.
+func export_supersede(uid, app, keep string) {
+	directory := export_directory(uid, app)
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Name() != keep && e.Type().IsRegular() && export_bundle_named(e.Name()) {
+			_ = os.Remove(filepath.Join(directory, e.Name()))
+		}
+	}
+}
+
+// export_status is how the user's export stands for the calling app.
+func export_status(uid, app string) map[string]any {
+	export_jobs_lock.Lock()
+	job := export_jobs[uid]
+	state, reason := "", ""
+	if job != nil && (job.state == "building" || job.app == app) {
+		state, reason = job.state, job.error
+	}
+	export_jobs_lock.Unlock()
+
+	switch state {
+	case "building":
+		return map[string]any{"state": "building", "file": "", "error": ""}
+	case "failed":
+		return map[string]any{"state": "failed", "file": "", "error": reason}
+	}
+	if file := export_bundle(uid, app); file != "" {
+		return map[string]any{"state": "ready", "file": file, "error": ""}
+	}
+	return map[string]any{"state": "none", "file": "", "error": ""}
+}
+
+// mochi.user.export.start(passphrase, event="", wait=0) -> dict: Start building
+// the calling user's bundle in the background, or join the build already
+// running, and answer its status after waiting up to wait seconds for it
+func api_user_export_start(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	caller, err := export_caller_get(t, fn)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	var passphrase, event string
+	wait := 0
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "passphrase", &passphrase, "event?", &event, "wait?", &wait); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	if passphrase == "" {
+		return sl_error(fn, "passphrase required")
+	}
+	wait = max(0, min(wait, export_wait_maximum))
+
+	job, claimed := export_claim(caller.user.UID, caller.app, event)
+	// Counted before the build starts, so one that ends at once is still seen
+	// to have a caller waiting for it.
+	if wait > 0 {
+		export_jobs_lock.Lock()
+		job.waiting++
+		export_jobs_lock.Unlock()
+	}
+	if claimed {
+		go export_run(job, caller, passphrase)
+	}
+
+	if wait > 0 {
+		timer := time.NewTimer(time.Duration(wait) * time.Second)
+		select {
+		case <-job.done:
+		case <-timer.C:
+		case <-starlark_context(t).Done():
+		}
+		timer.Stop()
+		export_jobs_lock.Lock()
+		job.waiting--
+		export_jobs_lock.Unlock()
+	}
+
+	return sl_encode(export_status(caller.user.UID, caller.app)), nil
+}
+
+// mochi.user.export.status() -> dict: How the calling user's export stands:
+// state "building", "ready" (file names the bundle), "failed" (error says why)
+// or "none"
+func api_user_export_status(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	caller, err := export_caller_get(t, fn)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	return sl_encode(export_status(caller.user.UID, caller.app)), nil
 }
 
 // user_export builds the bundle under users/<uid>/export/, then zips it into
@@ -342,7 +666,16 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(zip_path), 0o700); err != nil {
 		return "", fmt.Errorf("create download directory: %w", err)
 	}
-	if err := export_zip(tree, bundle, zip_path, stamp); err != nil {
+	// Written under another name and renamed when whole: the status reports
+	// any bundle in this directory as ready, so a half-written one left by a
+	// restart must never carry the bundle's name.
+	partial := zip_path + ".partial"
+	if err := export_zip(tree, bundle, partial, stamp); err != nil {
+		_ = os.Remove(partial)
+		return "", fmt.Errorf("zip bundle: %w", err)
+	}
+	if err := os.Rename(partial, zip_path); err != nil {
+		_ = os.Remove(partial)
 		return "", fmt.Errorf("zip bundle: %w", err)
 	}
 	return relative, nil

@@ -503,7 +503,8 @@ func methods_join(set map[string]bool) string {
 
 // user_method_available reports whether the user holds the credential a
 // method needs to be usable: a registered passkey, a verified TOTP secret,
-// or a linked OAuth identity. Email and recovery need no stored credential.
+// or a linked OAuth identity this server can still verify. Email and
+// recovery need no stored credential.
 func user_method_available(user *User, method string) bool {
 	db := db_open("db/users.db")
 	switch method {
@@ -516,8 +517,16 @@ func user_method_available(user *User, method string) bool {
 		row, _ := db.row("select verified from totp where user=?", user.UID)
 		return row != nil && row["verified"].(int64) == 1
 	case "oauth":
-		ok, _ := db.exists("select 1 from oauth where user=?", user.UID)
-		return ok
+		// An identity whose provider is no longer offered - its client
+		// removed, networks switched off, Bluesky without a public address -
+		// can neither sign in nor re-verify a step-up, so it does not count.
+		rows, _ := db.rows("select provider from oauth where user=?", user.UID)
+		for _, row := range rows {
+			if oauth_verifiable(row_string(row, "provider")) {
+				return true
+			}
+		}
+		return false
 	}
 	return false
 }

@@ -1416,7 +1416,7 @@ func oauth_get_json(ctx context.Context, url, token string, github bool, out any
 // Starlark API
 // ============================================================================
 
-// mochi.user.oauth.list() -> list: Identities linked to the current user, each with its provider, email, name, when it was linked (created), when it last served as a step-up factor (used), and whether a step-up can use it now (verify)
+// mochi.user.oauth.list() -> list: Identities linked to the current user, each with its provider, email, name, when it was linked (created), when it last served as a step-up factor (used), whether a step-up can use it now (verify), and for a network's sign-in the address of the linked account it signs in with (account, empty otherwise)
 func api_user_oauth_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1427,7 +1427,7 @@ func api_user_oauth_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "no user")
 	}
 	db := db_open("db/users.db")
-	rows, err := db.rows("select id, provider, email, name, created from oauth where user=? order by created asc", user.UID)
+	rows, err := db.rows("select id, provider, subject, email, name, created from oauth where user=? order by created asc", user.UID)
 	if err != nil {
 		return sl_error(fn, "database error")
 	}
@@ -1437,9 +1437,28 @@ func api_user_oauth_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		id, _ := r["id"].(int64)
 		r["used"] = lasts[id]
 		r["verify"] = oauth_verifiable(row_string(r, "provider"))
+		r["account"] = oauth_network_account(user, row_string(r, "provider"), row_string(r, "subject"))
 		delete(r, "id")
+		delete(r, "subject")
 	}
 	return sl_encode(rows), nil
+}
+
+// oauth_network_account answers the address of the linked network account a
+// network's sign-in signs in with, or "" for another provider's identity or
+// one whose account is no longer linked. Unlinking such a sign-in leaves the
+// account, so the settings page names it.
+func oauth_network_account(user *User, provider string, subject string) string {
+	p, ok := oauth_providers()[provider]
+	if !ok || p.network == "" || subject == "" {
+		return ""
+	}
+	for _, row := range accounts_network(user, p.network) {
+		if account_data(row)["id"] == subject {
+			return row_string(row, "identifier")
+		}
+	}
+	return ""
 }
 
 // oauth_verifiable reports whether verify.begin takes a provider: one this
@@ -1708,14 +1727,16 @@ func api_user_oauth_unlink(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		}
 	}
 
-	row, _ := db.row("select id from oauth where user=? and provider=?", user.UID, provider)
+	rows, _ := db.rows("select id, subject from oauth where user=? and provider=?", user.UID, provider)
 	db.exec("delete from oauth where user=? and provider=?", user.UID, provider)
-	if row != nil {
+	subjects := []string{}
+	for _, row := range rows {
 		if oauth_id, ok := row["id"].(int64); ok {
 			db_open("db/sessions.db").exec("delete from verifications where oauth=?", oauth_id)
 		}
+		subjects = append(subjects, row_string(row, "subject"))
 	}
-	account_oauth_unlinked(user, provider)
+	account_oauth_unlinked(user, provider, subjects)
 	audit_authentication_changed(user.Username, "oauth_unlinked_"+provider)
 	return sl.True, nil
 }

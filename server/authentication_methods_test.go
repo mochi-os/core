@@ -14,6 +14,61 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// TestOauthAvailableNeedsAVerifiableIdentity: an OAuth identity counts toward
+// the factor, and lets the user require it, only while this server can still
+// verify it. A step-up offers nothing for any other, so requiring OAuth on one
+// left the account with a required factor no step-up could satisfy.
+func TestOauthAvailableNeedsAVerifiableIdentity(t *testing.T) {
+	create_test_users_db(t)
+	users := db_open("db/users.db")
+	users.exec("create table oauth (id integer primary key, user text not null, provider text not null, subject text not null, email text not null default '', verified integer not null default 0, name text not null default '', created integer not null, unique(provider, subject))")
+	settings := db_open("db/settings.db")
+	settings.exec("create table settings (name text primary key, value text not null)")
+	users.exec("insert into users (uid, username, methods) values ('u1', 'a@example.com', 'email')")
+	saved := networks_development
+	t.Cleanup(func() { networks_development = saved })
+	networks_development = false
+
+	load := func() *User {
+		var u User
+		if !users.scan(&u, "select uid, username, role, methods, disabled, status from users where uid='u1'") {
+			t.Fatal("reload failed")
+		}
+		return &u
+	}
+
+	// A Google identity on a server with no Google client configured.
+	users.exec("insert into oauth (user, provider, subject, created) values ('u1', 'google', 's1', 1)")
+	if user_method_available(load(), "oauth") {
+		t.Error("an identity whose provider is not offered counted as available")
+	}
+	if code := user_methods_configure(load(), "oauth", "required"); code != "credential" {
+		t.Errorf("require oauth on an unverifiable identity = %q, want credential", code)
+	}
+
+	// The same identity once the provider is offered.
+	setting_set("oauth_google_client_id", "id")
+	setting_set("oauth_google_client_secret", "secret")
+	if !user_method_available(load(), "oauth") {
+		t.Error("an identity whose provider is offered did not count")
+	}
+	if code := user_methods_configure(load(), "oauth", "required"); code != "" {
+		t.Errorf("require oauth on a verifiable identity = %q, want ok", code)
+	}
+
+	// A network identity alone counts only while networks are offered.
+	users.exec("update users set methods='email' where uid='u1'")
+	users.exec("delete from oauth")
+	users.exec("insert into oauth (user, provider, subject, created) values ('u1', 'mastodon', 's2', 1)")
+	if user_method_available(load(), "oauth") {
+		t.Error("a Mastodon identity counted while networks are off")
+	}
+	networks_development = true
+	if !user_method_available(load(), "oauth") {
+		t.Error("a Mastodon identity did not count while networks are on")
+	}
+}
+
 func TestUserMethodsConfigure(t *testing.T) {
 	create_test_users_db(t)
 

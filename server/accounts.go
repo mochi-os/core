@@ -600,14 +600,22 @@ func account_oauth_linked(user_id string, provider string, p *oauth_profile) {
 		uid(), provider, label, p.Subject, now(), now())
 }
 
-// account_oauth_unlinked drops the account an unlinked identity was, unless
-// a grant still lives on it: the calendar access stays until it is revoked
-// on the connected accounts page.
-func account_oauth_unlinked(user *User, provider string) {
+// account_oauth_unlinked drops the accounts the unlinked identities were, the
+// rows account_oauth_linked keyed by each identity's subject, unless a grant
+// still lives on one: the calendar access stays until it is revoked on the
+// connected accounts page. A network account is keyed by its address, never
+// its subject, so unlinking the sign-in it gave leaves the account linked.
+func account_oauth_unlinked(user *User, provider string, subjects []string) {
 	db := db_user(user, "user")
 	defer db.close()
-	rows, _ := db.rows("select id, data from accounts where type=?", provider)
-	for _, row := range rows {
+	for _, subject := range subjects {
+		if subject == "" {
+			continue
+		}
+		row, _ := db.row("select id, data from accounts where type=? and identifier=?", provider, subject)
+		if row == nil {
+			continue
+		}
 		var data struct {
 			Refresh string `json:"refresh"`
 		}

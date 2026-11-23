@@ -1295,14 +1295,24 @@ func app_download_echo(value any) (int64, bool) {
 // Without one, the publisher the installed versions record is asked first
 // (app_publisher_ask). The installed version records the publisher, so a later
 // check or upgrade knows where to ask.
+// apps_contained reports whether path lies strictly below root, judged on the
+// cleaned paths in the platform's own separator: a "/" appended to a cleaned
+// root never matches on Windows, where Clean writes "\".
+func apps_contained(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
+}
+
 func app_download_version(id, version string, peer ...string) bool {
 	debug("App %q downloading version %q", id, version)
 
 	zip := fmt.Sprintf("%s/tmp/app_%s_%s.zip", cache_dir, id, version)
 	// Defence in depth: version is validated by valid(..., "version"), but
 	// this path is built with Sprintf, so confirm it stays under cache_dir/tmp.
-	tmp_root := filepath.Clean(fmt.Sprintf("%s/tmp", cache_dir))
-	if !strings.HasPrefix(filepath.Clean(zip), tmp_root+"/") {
+	if !apps_contained(fmt.Sprintf("%s/tmp", cache_dir), zip) {
 		return false
 	}
 	// One download of a version at a time: two would write one partial. One
@@ -1974,8 +1984,7 @@ func app_install(id string, version string, file string, check_only bool, peer .
 	// Defence in depth: av.Version is validated by valid(..., "version"),
 	// but these paths are built with Sprintf and no os.Root, so confirm the
 	// resolved path stays under data_dir/apps before any RemoveAll/Rename.
-	apps_root := filepath.Clean(fmt.Sprintf("%s/apps", data_dir))
-	if !strings.HasPrefix(filepath.Clean(av.base), apps_root+"/") {
+	if !apps_contained(fmt.Sprintf("%s/apps", data_dir), av.base) {
 		_ = os.RemoveAll(tmp)
 		return nil, fmt.Errorf("refusing to install %q outside apps directory", av.Version)
 	}

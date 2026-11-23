@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"core/common/ini"
 
@@ -23,42 +25,100 @@ import (
 // path + ".default", when there is no file at path. The Windows installer ships
 // only the default: Windows Installer replaces an unversioned file it judges
 // unedited by its dates, which a copied or restored mochi.conf can pass for, so
-// the live file must be one no installer holds. O_EXCL leaves any file at path
-// as it is, however late it appeared. check, ini_check, is applied to the
-// default before it is read, since any local account may create it before the
-// installer writes it. With no default there is nothing to create, and
-// checking path then reports the missing file.
-func ini_create(path string, check func(string) error) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if errors.Is(err, fs.ErrExist) {
+// the live file must be one no installer holds.
+//
+// folder, ini_folder, is applied first, before anything in path's directory
+// is opened by name. check, ini_check, is applied to the default before it is
+// read, since any local account may create it before the installer writes it.
+// With no default there is nothing to create, and checking path then reports
+// the missing file.
+//
+// The configuration appears whole or not at all: the default's bytes are
+// written and synced to path + ".temporary", created exclusively, which is
+// then linked to path, which never replaces a file there, however late it
+// appeared, and removed. A crash leaves at most that file, which the next
+// start removes, never a partial configuration that would load as one the
+// operator never wrote.
+func ini_create(path string, folder, check func(string) error) error {
+	if err := folder(path); err != nil {
+		return err
+	}
+	// Removed whether or not the configuration was made: left beside it, it
+	// would be its second name. Any local account may make one there that
+	// cannot be removed, such as a directory with something in it, which stops
+	// nothing once the configuration exists.
+	temporary := path + ".temporary"
+	stray := os.Remove(temporary)
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if stray != nil && !errors.Is(stray, fs.ErrNotExist) {
+		return stray
+	}
+	err := check(path + ".default")
+	var source []byte
+	if err == nil {
+		source, err = os.ReadFile(path + ".default")
+	}
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	var source []byte
-	err = check(path + ".default")
-	if err == nil {
-		source, err = os.ReadFile(path + ".default")
+	if err := ini_write(temporary, source); err != nil {
+		os.Remove(temporary)
+		return err
 	}
+	err = os.Link(temporary, path)
+	removed := os.Remove(temporary)
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Left in place, the temporary file would be a second name of the
+	// configuration, which ini_check refuses.
+	return removed
+}
+
+// ini_write writes source to path, a file it creates, and syncs it to disk.
+func ini_write(path string, source []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(source)
 	if err == nil {
-		_, err = file.Write(source)
+		err = file.Sync()
 	}
 	if closed := file.Close(); err == nil {
 		err = closed
 	}
-	if err != nil {
-		// A partial file would load as a configuration the operator never wrote.
-		os.Remove(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	return nil
+	return err
 }
 
-// The Windows file attributes ini_refusal reads, as
+// ini_installed reports whether path names installer, the configuration the
+// Windows installer's service is started with, however it is spelled. Windows
+// names files without regard to case, so the cleaned absolute paths are
+// compared that way; and otherwise by the file path names (ini_same), which
+// catches a short (8.3) name.
+func ini_installed(path, installer string) bool {
+	if installer == "" {
+		return false
+	}
+	first, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	second, err := filepath.Abs(installer)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(first, second) || ini_same(path, second)
+}
+
+// The Windows file attributes ini_refusal and the directory checks read, as
 // GetFileInformationByHandle reports them.
 const (
 	ini_directory = 0x00000010 // FILE_ATTRIBUTE_DIRECTORY
@@ -67,26 +127,33 @@ const (
 )
 
 // ini_refusal is the refusal for path, mochi.conf at the installer's path or
-// the default it is made from, or nil when the server may read it. attributes
-// are its Windows file attributes and links its number of names; owner is its
-// owner's SID and account that account's name, empty when the SID does not
-// resolve. Any local account may create either file while it is missing, so a
-// reparse point, which carries the read wherever it points, anything but a
-// regular file, and an owner directories_trusted does not accept are refused.
-// So is a file with more than one name: a hard link takes the owner of the
-// file it names, which may be one a trusted account owns and the account that
-// made the link may write to.
-func ini_refusal(path string, attributes, links uint32, owner, account string, accounts []string) error {
-	if attributes&ini_reparse != 0 {
+// the default it is made from, read as object, or nil when the server may
+// read it. parent is the directory path is in, and above what was read of it.
+// Any local account may create either file while it is missing, so a reparse
+// point, which carries the read wherever it points, anything but a regular
+// file, and an owner directories_trusted does not accept are refused. So is a
+// file with more than one name: a hard link takes the owner of the file it
+// names, which may be one a trusted account owns and the account that made the
+// link may write to. And so is one that an account directories_trustee does
+// not accept may write to, append to, delete, or change the DACL or owner of,
+// whether its DACL was given or inherited, or may delete from parent.
+func ini_refusal(path string, object directories_object, parent string, above directories_object, accounts []string) error {
+	if object.reparse() {
 		return fmt.Errorf("%s is a reparse point (a junction or link); remove it", path)
 	}
-	if attributes&(ini_directory|ini_device) != 0 {
+	if object.attributes&(ini_directory|ini_device) != 0 {
 		return fmt.Errorf("%s is not a regular file; remove it", path)
 	}
-	if links > 1 {
+	if object.links > 1 {
 		return fmt.Errorf("%s has other names (hard links); remove it and create it again", path)
 	}
-	return directories_owner(path, owner, account, accounts)
+	if err := directories_owner(path, object.owner, object.account, accounts); err != nil {
+		return err
+	}
+	if err := directories_rights(path, object, directories_write|directories_append|directories_delete|directories_permissions|directories_ownership, accounts); err != nil {
+		return err
+	}
+	return directories_rights(parent, above, directories_children, accounts)
 }
 
 // ini_parse reads an ini source with inline comments disabled, so a ";" or "#"

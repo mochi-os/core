@@ -1,6 +1,7 @@
 // Mochi server: the Windows configuration file is made from the installer's
-// default only when there is none, so no upgrade replaces the operator's, and
-// neither file is read when another account may have planted it.
+// default only when there is none, whole or not at all, so no upgrade replaces
+// the operator's and no crash leaves part of one, and neither file is read
+// when another account may have planted it or may change it.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -27,18 +28,30 @@ func ini_trusting(path string) error {
 	return err
 }
 
+// ini_open is ini_folder for a directory it accepts.
+func ini_open(_ string) error { return nil }
+
+// ini_absent fails t when path exists.
+func ini_absent(t *testing.T, path, what string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("%s: %s was left behind (%v)", what, filepath.Base(path), err)
+	}
+}
+
 func TestIniCreateCopiesTheDefaultWhenThereIsNoConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mochi.conf")
 	if err := os.WriteFile(path+".default", []byte("[web]\nport = 80\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ini_create(path, ini_trusting); err != nil {
+	if err := ini_create(path, ini_open, ini_trusting); err != nil {
 		t.Fatalf("first start: %v", err)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != "[web]\nport = 80\n" {
 		t.Errorf("first start: configuration is %q (%v), want the default", got, err)
 	}
+	ini_absent(t, path+".temporary", "first start")
 }
 
 // A configuration copied in or restored keeps its old dates, so Windows
@@ -62,7 +75,7 @@ func TestIniCreateKeepsAnExistingConfiguration(t *testing.T) {
 		checked = append(checked, path)
 		return errors.New("refused")
 	}
-	if err := ini_create(path, check); err != nil {
+	if err := ini_create(path, ini_open, check); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -78,12 +91,11 @@ func TestIniCreateKeepsAnExistingConfiguration(t *testing.T) {
 // load as a configuration nobody wrote: checking the path reports it missing.
 func TestIniCreateLeavesNothingWithoutADefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mochi.conf")
-	if err := ini_create(path, ini_trusting); err != nil {
+	if err := ini_create(path, ini_open, ini_trusting); err != nil {
 		t.Fatalf("no default: %v", err)
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		t.Errorf("no default: a configuration file was left behind (%v)", err)
-	}
+	ini_absent(t, path, "no default")
+	ini_absent(t, path+".temporary", "no default")
 }
 
 // Any local account may create mochi.conf.default before the installer writes
@@ -101,21 +113,20 @@ func TestIniCreateChecksTheDefaultBeforeCopyingIt(t *testing.T) {
 		checked = append(checked, name)
 		return refusal
 	}
-	if err := ini_create(path, check); !errors.Is(err, refusal) {
+	if err := ini_create(path, ini_open, check); !errors.Is(err, refusal) {
 		t.Errorf("a refused default: err = %v, want the refusal", err)
 	}
 	if len(checked) != 1 || checked[0] != path+".default" {
 		t.Errorf("checked %q, want the default once", checked)
 	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
-		t.Errorf("a refused default left a configuration behind (%v)", err)
-	}
+	ini_absent(t, path, "a refused default")
+	ini_absent(t, path+".temporary", "a refused default")
 
 	// The check runs before the read: what it saw is what is copied.
 	check = func(name string) error {
 		return os.WriteFile(name, []byte("checked"), 0o644)
 	}
-	if err := ini_create(path, check); err != nil {
+	if err := ini_create(path, ini_open, check); err != nil {
 		t.Fatalf("an accepted default: %v", err)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "checked" {
@@ -133,30 +144,247 @@ func TestIniCreateReadsNoDefaultTheCheckFoundMissing(t *testing.T) {
 	check := func(name string) error {
 		return fmt.Errorf("read %s: %w", name, fs.ErrNotExist)
 	}
-	if err := ini_create(path, check); err != nil {
+	if err := ini_create(path, ini_open, check); err != nil {
 		t.Fatalf("a missing default: %v", err)
 	}
 	if got, err := os.ReadFile(path); !os.IsNotExist(err) {
 		t.Errorf("a default the check found missing was copied: %q (%v)", got, err)
 	}
+	ini_absent(t, path+".temporary", "a missing default")
+}
+
+// The way to the configuration's directory is judged before anything in it
+// is opened by name: a refusal stops the server with nothing created, read,
+// checked or removed there.
+func TestIniCreateWalksToTheDirectoryFirst(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mochi.conf")
+	if err := os.WriteFile(path+".default", []byte("default"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".temporary", []byte("stray"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refusal := errors.New(`C:\ProgramData lets S-1-5-32-545 delete what is in it (FILE_DELETE_CHILD)`)
+	walked := []string{}
+	folder := func(name string) error {
+		walked = append(walked, name)
+		return refusal
+	}
+	checked := 0
+	check := func(name string) error {
+		checked++
+		return ini_trusting(name)
+	}
+	if err := ini_create(path, folder, check); !errors.Is(err, refusal) {
+		t.Errorf("a refused directory: err = %v, want the refusal", err)
+	}
+	if len(walked) != 1 || walked[0] != path {
+		t.Errorf("walked %q, want the configuration's path once", walked)
+	}
+	if checked != 0 {
+		t.Errorf("a refused directory: the default was checked %d times", checked)
+	}
+	ini_absent(t, path, "a refused directory")
+	if got, err := os.ReadFile(path + ".temporary"); err != nil || string(got) != "stray" {
+		t.Errorf("a refused directory: the file there was touched: %q (%v)", got, err)
+	}
+}
+
+// A start interrupted before the link leaves the temporary file, and one
+// interrupted after it leaves it as a second name of the configuration, which
+// ini_check would refuse; the next start removes it by its exact name either
+// way, and nothing else.
+func TestIniCreateRemovesAStrayTemporaryFile(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "mochi.conf")
+	if err := os.WriteFile(path+".default", []byte("default"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".temporary", []byte("[web]\nport"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".temporary.old", []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ini_create(path, ini_open, ini_trusting); err != nil {
+		t.Fatalf("after an interrupted start: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "default" {
+		t.Errorf("after an interrupted start: configuration is %q (%v), want the default", got, err)
+	}
+	ini_absent(t, path+".temporary", "after an interrupted start")
+	if _, err := os.Lstat(path + ".temporary.old"); err != nil {
+		t.Errorf("a file of another name was removed: %v", err)
+	}
+
+	// Interrupted after the link: the configuration is whole, and kept.
+	if err := os.Link(path, path+".temporary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".default", []byte("newer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ini_create(path, ini_open, ini_trusting); err != nil {
+		t.Fatalf("after a start interrupted after the link: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "default" {
+		t.Errorf("after a start interrupted after the link: configuration is %q (%v), want the one made", got, err)
+	}
+	ini_absent(t, path+".temporary", "after a start interrupted after the link")
+}
+
+// Any local account may make an entry under the temporary name that cannot be
+// removed: beside a configuration it stops nothing, and without one nothing
+// is created past it.
+func TestIniCreateStopsOnlyWithoutAConfigurationForAStrayItCannotRemove(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mochi.conf")
+	if err := os.WriteFile(path+".default", []byte("default"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path+".temporary", "planted"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ini_create(path, ini_open, ini_trusting); err == nil {
+		t.Errorf("no configuration and a stray that cannot be removed: no error")
+	}
+	ini_absent(t, path, "a stray that cannot be removed")
+	if err := os.WriteFile(path, []byte("operator"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ini_create(path, ini_open, ini_trusting); err != nil {
+		t.Errorf("a configuration and a stray that cannot be removed: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "operator" {
+		t.Errorf("a configuration and a stray that cannot be removed: configuration is %q (%v), want the operator's", got, err)
+	}
+}
+
+// Pinned at source level: a crash cannot be staged here. The copy is on disk
+// before it is linked into place, so a crash after the link leaves the whole
+// configuration, never a name for data not yet written.
+func TestIniCreateSyncsTheCopyBeforeLinkingIt(t *testing.T) {
+	source, err := os.ReadFile("ini.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(source), "func ini_write(")
+	if !strings.Contains(body, "os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)") || !strings.Contains(body, "err = file.Sync()") {
+		t.Errorf("ini_write does not create its file exclusively and sync it:\n%s", body)
+	}
+	body = static_function_source(t, string(source), "func ini_create(")
+	write := strings.Index(body, "if err := ini_write(temporary, source); err != nil {")
+	link := strings.Index(body, "err = os.Link(temporary, path)")
+	if write < 0 || link < write || strings.Contains(body, "os.Rename(") {
+		t.Errorf("ini_create does not link the synced copy into place without replacing a file there: write@%d link@%d", write, link)
+	}
+}
+
+// A configuration that appears while the default is copied, the operator's or
+// another account's, is never replaced: it is kept, for ini_check to judge,
+// and the copy is removed.
+func TestIniCreateKeepsAConfigurationMadeMeanwhile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mochi.conf")
+	if err := os.WriteFile(path+".default", []byte("default"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check := func(name string) error {
+		if err := os.WriteFile(path, []byte("meanwhile"), 0o644); err != nil {
+			return err
+		}
+		return ini_trusting(name)
+	}
+	if err := ini_create(path, ini_open, check); err != nil {
+		t.Fatalf("a configuration made meanwhile: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "meanwhile" {
+		t.Errorf("a configuration made meanwhile is %q (%v), want it kept", got, err)
+	}
+	ini_absent(t, path+".temporary", "a configuration made meanwhile")
+}
+
+// The installer's path is recognised however the operator spells it with -f:
+// Windows names files without regard to case, and a path may take another
+// route to the same file, as an 8.3 short name does.
+func TestIniInstalledRecognisesTheInstallersPath(t *testing.T) {
+	directory := t.TempDir()
+	installer := filepath.Join(directory, "Mochi", "mochi.conf")
+	if err := os.MkdirAll(filepath.Dir(installer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(directory, "other.conf")
+	if err := os.WriteFile(other, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	short := filepath.Join(directory, "MOCHI~1")
+	// Relative to a directory on the same volume: a temporary directory on
+	// another drive than the checkout has no relative path to it.
+	t.Chdir(filepath.Join(directory, "Mochi"))
+	relative := filepath.Join("..", "Mochi", "mochi.conf")
+	separator := string(filepath.Separator)
+	for _, c := range []struct {
+		name      string
+		path      string
+		installed bool
+	}{
+		{"the installer's path", installer, true},
+		{"another case", strings.ToUpper(installer), true},
+		{"a path to clean", strings.Join([]string{directory, "Mochi", ".", "..", "Mochi", "", "mochi.conf"}, separator), true},
+		{"a relative path", relative, true},
+		{"another file", other, false},
+		{"another route before the file exists", filepath.Join(short, "mochi.conf"), false},
+	} {
+		if got := ini_installed(c.path, installer); got != c.installed {
+			t.Errorf("%s: %q installed = %v, want %v", c.name, c.path, got, c.installed)
+		}
+	}
+	if err := os.WriteFile(installer, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ini_installed(other, installer) {
+		t.Errorf("another existing file is taken for the installer's")
+	}
+	if ini_installed(installer, "") {
+		t.Errorf("a platform with no installer's path recognises one")
+	}
+	// Windows lets only a privileged account make a symbolic link.
+	if err := os.Symlink(filepath.Dir(installer), short); err != nil {
+		t.Skipf("another route to the file cannot be made here: %v", err)
+	}
+	if !ini_installed(filepath.Join(short, "mochi.conf"), installer) {
+		t.Errorf("another route to the installer's file is not recognised")
+	}
 }
 
 // Any local account may create mochi.conf, or the default, while it is
-// missing, so the server reads neither unless SYSTEM, the Administrators
-// group, its own account or the Mochi service's account owns it, and it is a
-// regular file with one name rather than a link to one or anything else. A
-// hard link has the owner of the file it names, which a trusted account may
-// own and the account that made the link may write to.
+// missing, so the server reads neither unless SYSTEM, TrustedInstaller, the
+// Administrators group or a member of it, its own account or the Mochi
+// service's account owns it, and it is a regular file with one name rather
+// than a link to one or anything else. A hard link has the owner of the file
+// it names, which a trusted account may own and the account that made the
+// link may write to. Nor is one read that another account may write to,
+// append to, delete or re-permission, by an entry given or inherited, or
+// delete from the directory it is in: Everyone:F inherited from a planted
+// directory DACL is refused.
 func TestIniRefusal(t *testing.T) {
 	user := "S-1-5-21-1004336348-1177238915-682003330-1001"
 	service := "S-1-5-80-1913148863-3492339771-4165695881-2087618961-4109116736"
 	other := "S-1-5-21-1004336348-1177238915-682003330-1002"
 	accounts := []string{user, service}
 	path := `C:\ProgramData\Mochi\mochi.conf`
+	folder := `C:\ProgramData\Mochi`
 	const (
 		normal   = 0x00000080 // FILE_ATTRIBUTE_NORMAL
 		archive  = 0x00000020 // FILE_ATTRIBUTE_ARCHIVE
 		ordinary = 0x00000001 | 0x00000002 | archive | 0x00002000
+	)
+	reading := []directories_rule{
+		directories_allowing(directories_test_system, directories_test_full, 0x10),
+		directories_allowing(directories_test_builtin, directories_test_full, 0x10),
+		directories_allowing(directories_test_users, directories_test_execute, 0x10),
+	}
+	above := directories_fixture(ini_directory, directories_test_system,
+		directories_allowing(directories_test_users, directories_test_create, 0x12),
+		directories_allowing(directories_test_users, directories_test_execute, 0x13),
 	)
 	for _, c := range []struct {
 		name       string
@@ -164,25 +392,37 @@ func TestIniRefusal(t *testing.T) {
 		links      uint32
 		owner      string
 		account    string
+		rules      []directories_rule
+		above      directories_object
 		want       []string // what the refusal says; nil when accepted
 	}{
-		{"SYSTEM's", archive, 1, "S-1-5-18", "", nil},
-		{"Administrators'", normal, 1, "S-1-5-32-544", "", nil},
-		{"the server's own, read-only and hidden", ordinary, 1, user, "", nil},
-		{"the service's", archive, 1, service, "", nil},
-		{"another account's", archive, 1, other, `HOST\mallory`, []string{path + ` is owned by HOST\mallory (` + other + `), not by SYSTEM, the Administrators group, this server's account or the Mochi service's account; remove it or change its owner`}},
-		{"an unresolved owner's", archive, 1, other, "", []string{path + " is owned by " + other + ","}},
-		{"the Users group's", archive, 1, "S-1-5-32-545", "", []string{"owned by S-1-5-32-545,"}},
-		{"no one's", archive, 1, "", "", []string{"owned by no account"}},
-		{"a link SYSTEM owns", archive | ini_reparse, 1, "S-1-5-18", "", []string{path + " is a reparse point (a junction or link); remove it"}},
-		{"a junction", ini_directory | ini_reparse, 1, "", "", []string{path + " is a reparse point"}},
-		{"a directory SYSTEM owns", ini_directory, 1, "S-1-5-18", "", []string{path + " is not a regular file; remove it"}},
-		{"a device", ini_device, 1, "S-1-5-18", "", []string{path + " is not a regular file"}},
-		{"a hard link to SYSTEM's file", archive, 2, "S-1-5-18", "", []string{path + " has other names (hard links); remove it and create it again"}},
-		{"one of many names of the server's file", archive, 5, user, "", []string{path + " has other names (hard links)"}},
-		{"a hard link to another account's file", archive, 2, other, `HOST\mallory`, []string{path + " has other names (hard links)"}},
+		{"SYSTEM's", archive, 1, "S-1-5-18", "", reading, above, nil},
+		{"Administrators'", normal, 1, "S-1-5-32-544", "", reading, above, nil},
+		{"TrustedInstaller's", normal, 1, directories_test_installer, "", reading, above, nil},
+		{"the server's own, read-only and hidden", ordinary, 1, user, "", reading, above, nil},
+		{"the service's", archive, 1, service, "", nil, above, nil},
+		{"another account's", archive, 1, other, `HOST\mallory`, reading, above, []string{path + ` is owned by HOST\mallory (` + other + `), not by SYSTEM, TrustedInstaller, the Administrators group or a member of it, this server's account or the Mochi service's account; remove it or make the Administrators group its owner`}},
+		{"an unresolved owner's", archive, 1, other, "", reading, above, []string{path + " is owned by " + other + ","}},
+		{"the Users group's", archive, 1, "S-1-5-32-545", "", reading, above, []string{"owned by S-1-5-32-545,"}},
+		{"no one's", archive, 1, "", "", reading, above, []string{"owned by no account"}},
+		{"a link SYSTEM owns", archive | ini_reparse, 1, "S-1-5-18", "", reading, above, []string{path + " is a reparse point (a junction or link); remove it"}},
+		{"a junction", ini_directory | ini_reparse, 1, "", "", nil, above, []string{path + " is a reparse point"}},
+		{"a directory SYSTEM owns", ini_directory, 1, "S-1-5-18", "", reading, above, []string{path + " is not a regular file; remove it"}},
+		{"a device", ini_device, 1, "S-1-5-18", "", reading, above, []string{path + " is not a regular file"}},
+		{"a hard link to SYSTEM's file", archive, 2, "S-1-5-18", "", reading, above, []string{path + " has other names (hard links); remove it and create it again"}},
+		{"one of many names of the server's file", archive, 5, user, "", reading, above, []string{path + " has other names (hard links)"}},
+		{"a hard link to another account's file", archive, 2, other, `HOST\mallory`, reading, above, []string{path + " has other names (hard links)"}},
+		{"Everyone:F inherited", archive, 1, "S-1-5-18", "", append(reading[:3:3], directories_allowing(directories_test_everyone, directories_test_full, 0x10)), above, []string{path + " lets S-1-1-0 write to it (FILE_WRITE_DATA), append to it (FILE_APPEND_DATA), delete it (DELETE), change its permissions (WRITE_DAC), take ownership of it (WRITE_OWNER); remove that entry from its permissions or take those rights from it"}},
+		{"Users writing by GENERIC_WRITE", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x40000000, 0)}, above, []string{"lets S-1-5-32-545 write to it (FILE_WRITE_DATA), append to it (FILE_APPEND_DATA);"}},
+		{"Users appending", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x4, 0x10)}, above, []string{"lets S-1-5-32-545 append to it"}},
+		{"Users deleting", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x00010000, 0)}, above, []string{"lets S-1-5-32-545 delete it (DELETE)"}},
+		{"Users re-permissioning", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x00040000, 0)}, above, []string{"change its permissions (WRITE_DAC)"}},
+		{"Users taking it", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x00080000, 0)}, above, []string{"take ownership of it (WRITE_OWNER)"}},
+		{"a directory Users may delete it from", archive, 1, "S-1-5-18", "", reading, directories_fixture(ini_directory, directories_test_system, directories_allowing(directories_test_users, 0x40, 0x12)), []string{folder + " lets S-1-5-32-545 delete what is in it (FILE_DELETE_CHILD)"}},
 	} {
-		err := ini_refusal(path, c.attributes, c.links, c.owner, c.account, accounts)
+		object := directories_fixture(c.attributes, c.owner, c.rules...)
+		object.links, object.account = c.links, c.account
+		err := ini_refusal(path, object, folder, c.above, accounts)
 		if c.want == nil {
 			if err != nil {
 				t.Errorf("%s: refused: %v", c.name, err)
@@ -197,6 +437,38 @@ func TestIniRefusal(t *testing.T) {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: the refusal %q does not say %q", c.name, err, want)
 			}
+		}
+	}
+	unlisted := directories_fixture(archive, "S-1-5-18")
+	unlisted.null = true
+	if err := ini_refusal(path, unlisted, folder, above, accounts); err == nil || !strings.Contains(err.Error(), path+" has no access control list") {
+		t.Errorf("a NULL DACL: err = %v, want a refusal", err)
+	}
+}
+
+// TestIniSameOpensForItsNameAlone is pinned at source level: on Windows the
+// -f path is matched to the installer's by the final name of what it opens,
+// before the walk to it, so it is opened with no access, as identification
+// only, and never stat'd by name.
+func TestIniSameOpensForItsNameAlone(t *testing.T) {
+	source, err := os.ReadFile("ini_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := static_function_source(t, string(source), "func ini_same(")
+	for _, wanted := range []string{
+		"windows.CreateFile(name, 0,",
+		"windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION",
+		"windows.GetFinalPathNameByHandle(",
+		"strings.EqualFold(windows.UTF16ToString(buffer[:length]), expected)",
+	} {
+		if !strings.Contains(body, wanted) {
+			t.Errorf("ini_same does not hold %q:\n%s", wanted, body)
+		}
+	}
+	for _, refused := range []string{"os.Stat(", "os.Lstat(", "os.Open("} {
+		if strings.Contains(body, refused) {
+			t.Errorf("ini_same opens by name with %s", refused)
 		}
 	}
 }

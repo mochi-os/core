@@ -557,6 +557,7 @@ docker-clean:
 release:
 	@$(MAKE) --no-print-directory release-check
 	@$(MAKE) --no-print-directory release-publish-check
+	@$(MAKE) --no-print-directory release-publish-prune early=1
 	@: > $(timing)
 	@$(MAKE) --no-print-directory release-tree
 	@trap '$(MAKE) release-clean' EXIT; \
@@ -758,14 +759,25 @@ release-publish-rsync:
 # What the upload's last pass would delete from the server, judged first thing
 # in release-publish-rsync, when every step has written its files and the tree
 # is the one it sends; the passes before it only add files. The release means
-# to delete only its own superseded packages and installers and the rpm
+# to delete only what it replaced (replaced, below): its own superseded
+# packages in the pools it writes and its superseded installer, and the rpm
 # metadata createrepo writes under new names. Anything else there, at any
 # depth, is another product's or another release's, and refuses the upload:
 # a link here over a directory there counts, since the last pass replaces it.
-# android/ is the Android release's, and no pass carries it.
+# android/ is the Android release's, and no pass carries it. `release` runs it
+# before the build as well, with early=1, so a refusal comes before the docker
+# image is pushed and the tree rewritten; the tree then may not yet hold what
+# the release writes (written, below), which the upload would not delete.
+replaced = $(if $(publish),/pool/development/mochi-server_*.deb,/apt/pool/main/mochi-server_*.deb \
+    $(if $(filter both,$(track)),/apt/pool/development/mochi-server_*.deb) /rpm/Packages/mochi-server-*.rpm \
+    /windows/mochi-server-*.msi /rpm/repodata/)
+written = $(if $(publish),/dists/development/ /versions.json /versions.json.sig /mochi.list /mochi.sources /mochi.gpg,/mochi.asc \
+    /docker/ $(foreach platform,apt rpm windows macos,/$(platform)/versions.json /$(platform)/versions.json.sig) \
+    /apt/dists/stable/ $(if $(filter both,$(track)),/apt/dists/development/) \
+    /apt/mochi.list /apt/mochi.sources /apt/mochi.gpg /rpm/mochi.repo /windows/mochi-server.msi \
+    /macos/mochi-server-amd64.pkg /macos/mochi-server-arm64.pkg)
 release-publish-prune:
-	@listing=$$(rsync -n -ii -rl --delete --exclude=/android/ --exclude='mochi-server_*.deb' --exclude='mochi-server-*.rpm' \
-	    --exclude='mochi-server-*.msi' --exclude='mochi-server-*.pkg' --exclude=/rpm/repodata/ \
+	@listing=$$(rsync -n -ii -rl --delete --exclude=/android/ $(foreach pattern,$(replaced) $(if $(early),$(written)),--exclude='$(pattern)') \
 	    ../packages/$(publish) $(remote)/$(publish)) || { echo ">>> could not compare ../packages/$(publish) with $(remote)/$(publish)" >&2; exit 1; }; \
 	deleted=$$(printf '%s\n' "$$listing" | grep '^\*deleting'); \
 	[ -z "$$deleted" ] || { \

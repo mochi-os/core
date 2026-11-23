@@ -116,10 +116,11 @@ func main_serve(ready func()) int {
 	// The Windows installer ships only mochi.conf.default, which an upgrade may
 	// replace at will, and the server makes the live file from it when there is
 	// none. Any local account may create either file while it is missing, so
-	// each is checked before it is read. Only at the installer's path: a file
-	// named with -f is the operator's to provide.
-	if runtime.GOOS == "windows" && config_file == default_config {
-		if err := ini_create(config_file, ini_check); err != nil {
+	// the way to their directory is checked before anything in it is opened,
+	// and each file before it is read. Only at the installer's path, however
+	// spelled: a file named with -f is otherwise the operator's to provide.
+	if runtime.GOOS == "windows" && ini_installed(config_file, default_config) {
+		if err := ini_create(config_file, ini_folder, ini_check); err != nil {
 			main_failure("Unable to create configuration file %s: %v", config_file, err)
 			return 1
 		}
@@ -147,6 +148,14 @@ func main_serve(ready func()) int {
 		main_failure("Unable to secure the data directory: %v", directories_hint(err))
 		return 1
 	}
+	// The cache holds what apps fetch and what uploads spool to, which a link
+	// planted there would carry wherever it points, so it is secured as the data
+	// directory is, before anything writes there.
+	cached, err := directories_secure(cache_dir)
+	if err != nil {
+		main_failure("Unable to secure the cache directory: %v", directories_hint(err))
+		return 1
+	}
 
 	// Redirect stdout/stderr to a file when running as a Windows service -
 	// the SCM doesn't expose a console, so log.Print would otherwise vanish.
@@ -156,6 +165,9 @@ func main_serve(ready func()) int {
 	windows_service_redirect_logs()
 	if !protected {
 		warn("The data directory %s is on a volume without access control lists, such as FAT or exFAT, so its data cannot be protected from other accounts on this computer; move it to an NTFS volume", data_dir)
+	}
+	if !cached {
+		warn("The cache directory %s is on a volume without access control lists, such as FAT or exFAT, so its data cannot be protected from other accounts on this computer; move it to an NTFS volume", cache_dir)
 	}
 
 	if err := run_dir_create(); err != nil {

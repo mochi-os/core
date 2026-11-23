@@ -3059,3 +3059,28 @@ func TestPackageGetAnswersNoneForAnUnreadableArchive(t *testing.T) {
 		t.Error("a call with no file did not raise")
 	}
 }
+
+// TestAppsContained pins the check the download and install paths make before
+// writing or removing anything: strictly below the root, in the platform's
+// own separator (apps_windows_test.go holds the Windows spellings).
+func TestAppsContained(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cache", "tmp")
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{filepath.Join(root, "app_x_1.0.zip"), true},
+		{root + "/app_x_1.0.zip", true},
+		{filepath.Join(root, "nested", "app.zip"), true},
+		{root, false},
+		{root + "/", false},
+		{filepath.Join(root, "..", "app.zip"), false},
+		{filepath.Join(root, "..", "tmpx", "app.zip"), false},
+		{root + "x/app.zip", false},
+		{"relative/app.zip", false},
+	} {
+		if got := apps_contained(root, c.path); got != c.want {
+			t.Errorf("apps_contained(%q, %q) = %v, want %v", root, c.path, got, c.want)
+		}
+	}
+}

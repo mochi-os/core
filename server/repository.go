@@ -666,7 +666,7 @@ func repository_blob_store(user *User, account string, data []byte, kind string)
 	}
 	id := repository_cid(cid_raw, data).String()
 	path := repository_blob_path(user, id)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := storage_make(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
 	if _, err := os.Stat(path); err != nil {

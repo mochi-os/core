@@ -9,10 +9,22 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// test_account inserts a users row for uid, as signup does, so its storage
+// can be opened and made (user_absent). A data directory with no users table
+// needs none: there are no accounts to judge by.
+func test_account(uid string) {
+	if !file_exists(filepath.Join(data_dir, "db", "users.db")) {
+		return
+	}
+	// Not keyed on uid in every fixture's users table, so looked for first.
+	_ = db_open("db/users.db").exec_e("insert into users (uid, username) select ?, ? where not exists (select 1 from users where uid=?)", uid, uid+"@example.com", uid)
+}
 
 // 50-character pseudo-entity-id used in tests where valid("entity") needs
 // to pass (49-51 word chars). The first character varies so different
@@ -108,9 +120,10 @@ func test_bare_directory(t testing.TB) string {
 	t.Helper()
 	previous := data_dir
 	data_dir = t.TempDir()
-	// Storage figures are kept by uid, and tests reuse uids in each fresh
-	// directory.
+	// Storage figures and the accounts found present are kept by uid, and
+	// tests reuse uids in each fresh directory.
 	storage_figures.Clear()
+	users_present.Clear()
 	// A presence change goes out after the request that made it, and must
 	// not outlive the databases it reads.
 	directory := data_dir

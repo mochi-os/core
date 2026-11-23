@@ -1139,7 +1139,7 @@ func api_account_download(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	}
 
 	base := api_file_base(storage, app)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		return failed(0, "the app's files could not be opened")
 	}
 	root, err := os.OpenRoot(base)

@@ -990,7 +990,7 @@ func (s *Stream) sl_read_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 
 	// Ensure base directory exists and open root for traversal protection
 	base := api_file_base(user, app)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		s.close_read()
 		return sl_error(fn, "unable to create files directory: %v", err)
 	}

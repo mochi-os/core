@@ -219,7 +219,7 @@ func variant_render(path string, variant string, destinations ...string) (string
 		return variant_own(path, b, t, destinations)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(thumb), 0755); err != nil {
+	if err := storage_make(filepath.Dir(thumb), 0755); err != nil {
 		warn("Unable to create %s variant directory %q: %v", variant, filepath.Dir(thumb), err)
 		return "", err
 	}
@@ -299,7 +299,7 @@ func variant_render(path string, variant string, destinations ...string) (string
 // source, so the variant is made again.
 func variant_own(source string, data []byte, i image.Image, destinations []string) (string, error) {
 	thumb := destinations[0]
-	if err := os.MkdirAll(filepath.Dir(thumb), 0755); err != nil {
+	if err := storage_make(filepath.Dir(thumb), 0755); err != nil {
 		warn("Unable to create variant directory %q: %v", filepath.Dir(thumb), err)
 		return "", err
 	}

@@ -1219,3 +1219,17 @@ func TestQueueDrainEntityWaitsOutAFailedRead(t *testing.T) {
 		t.Errorf("THE POINT: a failed queue.db read was taken as drained after %v", elapsed)
 	}
 }
+
+// TestADrainWithNoTimeLeftStillLooks: the entities a purge drains share one
+// wait, so a later one can come to it with none left. One with nothing queued
+// is drained all the same, not reported as timed out.
+func TestADrainWithNoTimeLeftStillLooks(t *testing.T) {
+	setup_replication_test(t)
+	queue_test_table()
+	capture := log_captured(t)
+
+	queue_drain_entities([]string{"entity-quiet", "entity-silent"}, 0)
+	if text := strings.Join(capture.lines, "\n"); strings.Contains(text, "Queue drain timeout") {
+		t.Errorf("THE POINT: an entity with nothing queued was reported as timed out: %v", capture.lines)
+	}
+}

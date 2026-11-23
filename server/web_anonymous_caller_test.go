@@ -144,6 +144,7 @@ func TestActingGatesResolveAgainstStorage(t *testing.T) {
 	create_test_routing_env(t)
 
 	owner := &User{UID: "u-owner", Username: "owner@example.com"}
+	test_account(owner.UID)
 	app := create_external_app("public-app")
 	apps[app.id] = app
 	t.Cleanup(func() { delete(apps, app.id) })
@@ -218,6 +219,7 @@ func TestURLGateResolvesAgainstStorage(t *testing.T) {
 	create_test_routing_env(t)
 
 	owner := &User{UID: "u-owner", Username: "owner@example.com"}
+	test_account(owner.UID)
 	app := create_external_app("public-app")
 	apps[app.id] = app
 	t.Cleanup(func() { delete(apps, app.id) })
@@ -258,6 +260,7 @@ func TestURLIdempotencyCacheResolvesAgainstStorage(t *testing.T) {
 	create_test_routing_env(t)
 
 	owner := &User{UID: "u-owner", Username: "owner@example.com"}
+	test_account(owner.UID)
 	app := create_external_app("public-app")
 	apps[app.id] = app
 	t.Cleanup(func() { delete(apps, app.id) })

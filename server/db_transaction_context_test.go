@@ -1,8 +1,10 @@
-// Mochi server: a timed-out call must not leave a write lock held.
+// Mochi server: a timed-out call must not leave a write lock held, and a
+// transaction takes the write lock as it begins.
 //
 // thread.Cancel is only observed between interpreter steps, so a statement
 // already inside SQLite runs to completion - the transaction must carry the
-// call's context.
+// call's context. A deferred transaction that read before another connection
+// committed cannot then write.
 //
 // Copyright © 2026 Mochisoft OU
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -49,7 +51,7 @@ func transaction_context_env(t *testing.T) (*sqlx.DB, *sl.Thread, context.Cancel
 // transaction_handle opens a transaction the way api_db_transaction does.
 func transaction_handle(t *testing.T, db *sqlx.DB, thread *sl.Thread) *TransactionHandle {
 	t.Helper()
-	tx, err := db.BeginTxx(starlark_context(thread), nil)
+	tx, err := db.BeginTxx(starlark_context(thread), db_transaction_options)
 	if err != nil {
 		t.Fatalf("beginning a transaction: %v", err)
 	}
@@ -186,5 +188,104 @@ func TestNoTransactionCallDropsTheContext(t *testing.T) {
 		if !strings.Contains(source, wanted) {
 			t.Errorf("db.go no longer contains %s", wanted)
 		}
+	}
+}
+
+// transaction_counter runs one read-then-write transaction through the
+// production builtin: it reads the counter, calls read, writes the value it
+// read plus one, and commits. It answers the value it read.
+func transaction_counter(db *DB, read func()) (int64, error) {
+	thread := &sl.Thread{Name: "counter"}
+	thread.SetLocal("database", db)
+	defer transaction_close(thread)
+	value, err := api_db_transaction(thread, sl.NewBuiltin("mochi.db.transaction", api_db_transaction), nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	h := value.(*TransactionHandle)
+	row, err := h.sl_row(thread, sl.NewBuiltin("transaction.row", h.sl_row), sl.Tuple{sl.String("select n from counter")}, nil)
+	if err != nil {
+		return 0, err
+	}
+	fields, _ := sl_decode(row).(map[string]any)
+	n, _ := fields["n"].(int64)
+	read()
+	if _, err := h.sl_execute(thread, sl.NewBuiltin("transaction.execute", h.sl_execute), sl.Tuple{sl.String("update counter set n=?"), sl.MakeInt64(n + 1)}, nil); err != nil {
+		return n, err
+	}
+	if _, err := h.sl_commit(thread, sl.NewBuiltin("transaction.commit", h.sl_commit), nil, nil); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// TestReadThenWriteTransactionsBothCommit is the defect: two transactions on
+// one app database that each read a counter and then write it. Begun deferred,
+// the second read before the first committed and could not then write -
+// "database is locked", which the busy timeout does not cover. Begun
+// immediate, the second waits for the first and reads what it wrote.
+func TestReadThenWriteTransactionsBothCommit(t *testing.T) {
+	db := create_test_db(t)
+	db.exec("create table counter (n integer not null)")
+	db.exec("insert into counter (n) values (0)")
+
+	type outcome struct {
+		read int64
+		err  error
+	}
+	first_read := make(chan struct{})
+	second_read := make(chan struct{})
+	first_done := make(chan struct{})
+	first := make(chan outcome, 1)
+	second := make(chan outcome, 1)
+
+	go func() {
+		n, err := transaction_counter(db, func() {
+			close(first_read)
+			// Held until the second has read as well, which only a deferred
+			// begin lets it do: an immediate one is waiting for this
+			// transaction's lock.
+			select {
+			case <-second_read:
+			case <-time.After(2 * time.Second):
+			}
+		})
+		close(first_done)
+		first <- outcome{n, err}
+	}()
+	go func() {
+		<-first_read
+		n, err := transaction_counter(db, func() {
+			close(second_read)
+			<-first_done
+		})
+		second <- outcome{n, err}
+	}()
+
+	wait := func(results chan outcome, name string) outcome {
+		select {
+		case result := <-results:
+			return result
+		case <-time.After(30 * time.Second):
+			t.Fatalf("the %s transaction did not finish", name)
+		}
+		return outcome{}
+	}
+	one := wait(first, "first")
+	two := wait(second, "second")
+
+	// Begun deferred, either can be the one refused: the first when anything
+	// committed after its read, the second otherwise.
+	if one.err != nil {
+		t.Errorf("THE POINT: the first transaction failed: %v", one.err)
+	}
+	if two.err != nil {
+		t.Errorf("THE POINT: the second transaction failed: %v", two.err)
+	}
+	if two.read != 1 {
+		t.Errorf("the second transaction read %d; it ran beside the first instead of after it, want 1", two.read)
+	}
+	if total := db.integer("select n from counter"); total != 2 {
+		t.Errorf("the counter is %d after both transactions, want 2", total)
 	}
 }

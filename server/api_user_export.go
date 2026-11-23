@@ -542,7 +542,7 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 	bundle := fmt.Sprintf("mochi-export-%s-%s-%s", stamp.Format("20060102-150405"), primary.Fingerprint, export_suffix())
 	staging := filepath.Join(root, "export", "staging")
 	tree := filepath.Join(staging, bundle)
-	if err := os.MkdirAll(tree, 0o700); err != nil {
+	if err := storage_make(tree, 0o700); err != nil {
 		return "", fmt.Errorf("create staging: %w", err)
 	}
 	// Remove only this export's own tree (its name carries a random
@@ -663,7 +663,7 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 
 	relative := filepath.ToSlash(filepath.Join("mochi-export", bundle+".zip"))
 	zip_path := filepath.Join(root, app, "files", filepath.FromSlash(relative))
-	if err := os.MkdirAll(filepath.Dir(zip_path), 0o700); err != nil {
+	if err := storage_make(filepath.Dir(zip_path), 0o700); err != nil {
 		return "", fmt.Errorf("create download directory: %w", err)
 	}
 	// Written under another name and renamed when whole: the status reports
@@ -698,7 +698,7 @@ func export_copy_subtree(src, dst string) error {
 			if filepath.Base(filepath.Dir(path)) == "files" && (d.Name() == "thumbnails" || d.Name() == "mochi-export") {
 				return filepath.SkipDir
 			}
-			return os.MkdirAll(target, 0o700)
+			return storage_make(target, 0o700)
 		}
 		name := d.Name()
 		// SQLite write-ahead-log / shared-memory sidecars and the operator
@@ -709,7 +709,7 @@ func export_copy_subtree(src, dst string) error {
 			return nil
 		}
 		if strings.HasSuffix(name, ".db") {
-			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			if err := storage_make(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}
 			_, err := snapshot_copy_db(path, target)
@@ -720,7 +720,7 @@ func export_copy_subtree(src, dst string) error {
 }
 
 func export_copy_file(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	if err := storage_make(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
 	in, err := os.Open(src)

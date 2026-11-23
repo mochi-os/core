@@ -592,7 +592,7 @@ func git_init(owner *User, app *App, entity string) error {
 	path := git_repo_path(owner, app, entity)
 
 	// Create parent directory if needed
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := storage_make(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 
@@ -8076,7 +8076,7 @@ func git_quarantine(repo_path string) (string, error) {
 		}
 	}
 	path := filepath.Join(repo_path, "incoming-"+uid())
-	if err := os.MkdirAll(filepath.Join(path, "objects"), 0755); err != nil {
+	if err := storage_make(filepath.Join(path, "objects"), 0755); err != nil {
 		return "", fmt.Errorf("unable to create a staging directory: %v", err)
 	}
 	return path, nil
@@ -8354,7 +8354,7 @@ func git_keep(staging, repo_path string, index *idxfile.MemoryIndex) error {
 	if _, err := os.Stat(name + ".pack"); err == nil {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+	if err := storage_make(filepath.Dir(name), 0755); err != nil {
 		return err
 	}
 	// An index without its pack is left by a push of the same pack that
@@ -8579,7 +8579,7 @@ func git_promote(staging, repo_path string) error {
 			return err
 		}
 		target := filepath.Join(repo_path, "objects", entry.Name())
-		if err := os.MkdirAll(target, 0755); err != nil {
+		if err := storage_make(target, 0755); err != nil {
 			return err
 		}
 		for _, file := range files {

@@ -923,22 +923,36 @@ func delivered_drop(q *QueueEntry) bool {
 // to leave the queue. Teardown deletes the signing key, after which unsent rows
 // can never be claimed; on timeout the farewell is lost and receivers
 // self-heal. A read that fails says nothing about the rows, so it is waited
-// out like rows still queued, never taken as drained.
+// out like rows still queued, never taken as drained. The queue is looked at
+// once however little of the wait is left, so an entity with nothing queued is
+// never reported as timed out.
 func queue_drain_entity(entity string, wait time.Duration) {
 	if entity == "" {
 		return
 	}
 	db := db_open("db/queue.db")
 	deadline := time.Now().Add(wait)
-	for time.Now().Before(deadline) {
+	for {
 		exists, err := db.exists("select 1 from queue where from_entity=? limit 1", entity)
 		if err == nil && !exists {
 			return
+		}
+		if !time.Now().Before(deadline) {
+			break
 		}
 		queue_wake()
 		time.Sleep(50 * time.Millisecond)
 	}
 	info("Queue drain timeout: farewell messages from entity %q still queued at teardown", entity)
+}
+
+// queue_drain_entities is queue_drain_entity for each of several entities,
+// within one wait for them all.
+func queue_drain_entities(entities []string, wait time.Duration) {
+	deadline := time.Now().Add(wait)
+	for _, entity := range entities {
+		queue_drain_entity(entity, time.Until(deadline))
+	}
 }
 
 // queue_entry reads one row: nil with no error when there is no such row, and

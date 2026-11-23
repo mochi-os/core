@@ -15,6 +15,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"time"
 
@@ -598,8 +599,13 @@ func api_account_sync(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 }
 
 // account_sync_signal sends a signal now, or, inside the window of the last
-// one, once when the window closes.
+// one, once when the window closes. None is set for a uid with no account,
+// and the one at a window's close is not sent if the account went meanwhile
+// (account_sync_forget).
 func account_sync_signal(user *User, kind string) {
+	if user_absent(user.UID) {
+		return
+	}
 	key := user.UID + ":" + kind
 	account_sync_lock.Lock()
 	defer account_sync_lock.Unlock()
@@ -618,12 +624,44 @@ func account_sync_signal(user *User, kind string) {
 		return
 	}
 	state.timer = time.AfterFunc(wait, func() {
+		// Asked before the lock, as it may read users.db.
+		absent := user_absent(user.UID)
 		account_sync_lock.Lock()
+		// Forgotten while this waited for the lock: the user was purged.
+		if account_sync_states[key] != state {
+			account_sync_lock.Unlock()
+			return
+		}
+		// Set beside a purge, after its forget: the account went meanwhile.
+		if absent {
+			delete(account_sync_states, key)
+			account_sync_lock.Unlock()
+			return
+		}
 		state.timer = nil
 		state.last = time.Now()
 		account_sync_lock.Unlock()
 		account_sync_deliver(user, kind)
 	})
+}
+
+// account_sync_forget cancels a user's pending sync signals and forgets their
+// windows, for a purge. The signal at a window's close holds the user it was
+// set for, and sent for a purged one, opening their user.db: nine purged test
+// users' directories were made again ten seconds after a sync signal.
+func account_sync_forget(uid string) {
+	prefix := uid + ":"
+	account_sync_lock.Lock()
+	defer account_sync_lock.Unlock()
+	for key, state := range account_sync_states {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if state.timer != nil {
+			state.timer.Stop()
+		}
+		delete(account_sync_states, key)
+	}
 }
 
 // account_sync_send pushes {"sync": kind} to each of the user's verified FCM

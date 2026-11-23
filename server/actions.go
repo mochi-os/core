@@ -848,7 +848,7 @@ func (a *Action) sl_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	// validated but a symlink is not in the string, and MkdirAll+Create both
 	// follow one. Create the base first - OpenRoot will not.
 	base := api_file_base(user, app)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		return sl_error(fn, "unable to create files directory: %v", err)
 	}
 	root, err := os.OpenRoot(base)

@@ -112,7 +112,7 @@ func cache_base(t *sl.Thread) (string, error) {
 		return "", fmt.Errorf("no app")
 	}
 	base := filepath.Join(cache_dir, "apps", user.UID, app.id)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		return "", fmt.Errorf("unable to create cache directory: %v", err)
 	}
 	return base, nil
@@ -478,7 +478,7 @@ var cache_append_refused = errors.New("append could not run")
 // and the copy uses a small buffer so every accepted chunk is on its way to
 // disk before the next is read.
 func cache_append_file(path string, reader io.Reader, offset int64, limit int64, destination string, restart bool, started func()) (int64, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := storage_make(filepath.Dir(path), 0755); err != nil {
 		return 0, fmt.Errorf("%w: %v", cache_append_refused, err)
 	}
 	// The bytes this append adds or removes are admitted once its hold is let
@@ -570,7 +570,7 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 	}
 	switch {
 	case finished:
-		if err := os.MkdirAll(filepath.Dir(destination), 0755); err != nil {
+		if err := storage_make(filepath.Dir(destination), 0755); err != nil {
 			return unfinished(err)
 		}
 		if err := os.Rename(path, destination); err != nil {
@@ -621,7 +621,7 @@ func api_cache_rename(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if information, err := os.Stat(destination); err == nil {
 		previous = information.Size()
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0755); err != nil {
+	if err := storage_make(filepath.Dir(destination), 0755); err != nil {
 		return sl_error(fn, "unable to rename cache entry: %v", err)
 	}
 	if err := os.Rename(source, destination); err != nil {
@@ -636,7 +636,7 @@ func api_cache_rename(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 // cache_write_file writes reader to path atomically: a temporary in the same
 // directory, renamed into place on success, removed on failure.
 func cache_write_file(path string, reader io.Reader) (int64, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := storage_make(filepath.Dir(path), 0755); err != nil {
 		return 0, err
 	}
 	var previous int64
@@ -848,7 +848,7 @@ func api_cache_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		return sl_error(fn, "storage limit exceeded")
 	}
 
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		return sl_error(fn, "unable to create files directory: %v", err)
 	}
 
@@ -939,7 +939,7 @@ func cache_tee_start(t *sl.Thread, name string) (*cache_tee, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+	if err := storage_make(filepath.Dir(target), 0755); err != nil {
 		return nil, err
 	}
 	temporary := fmt.Sprintf("%s.%s.partial", target, uid())

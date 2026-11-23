@@ -301,6 +301,52 @@ func storage_forget(uid string) {
 	storage_figures.Delete(uid)
 }
 
+// storage_hold takes uid's storage lock and answers its release. A purge holds
+// it from forgetting the user's account (users_present) until their storage is
+// gone; each making of a database or a directory in it holds it from checking
+// user_absent until the thing is made, so what it makes is either there for
+// the purge to remove or never made. "" holds nothing.
+func storage_hold(uid string) func() {
+	if uid == "" {
+		return func() {}
+	}
+	l := lock("storage " + uid)
+	l.Lock()
+	return l.Unlock
+}
+
+// storage_make is os.MkdirAll for a directory in a user's storage or cache:
+// their files, a repository, a thumbnail, an export of their data. One for a
+// uid with no account is refused with error_user_absent (storage_hold), so
+// work that held the user before their purge does not make their storage
+// again. A directory that is no user's is made as os.MkdirAll makes it.
+func storage_make(directory string, mode os.FileMode) error {
+	owner := storage_holder(directory)
+	release := storage_hold(owner)
+	defer release()
+	if user_absent(owner) {
+		return error_user_absent
+	}
+	return os.MkdirAll(directory, mode)
+}
+
+// storage_holder answers the uid whose storage (storage_owner) or cache holds
+// path, or "" for a path in neither.
+func storage_holder(path string) string {
+	if uid := storage_owner(path); uid != "" {
+		return uid
+	}
+	if cache_dir == "" {
+		return ""
+	}
+	relative, err := filepath.Rel(filepath.Join(cache_dir, "apps"), path)
+	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	uid, _, _ := strings.Cut(filepath.ToSlash(relative), "/")
+	return uid
+}
+
 // storage_owner answers the uid whose storage holds path, or "" for a path
 // outside every user's.
 func storage_owner(path string) string {
@@ -1064,7 +1110,7 @@ func api_file_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 
 	// Ensure base directory exists before opening root
 	base := api_file_base(user, app)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		return sl_error(fn, "unable to create files directory: %v", err)
 	}
 
@@ -1247,7 +1293,7 @@ func api_archive_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 
 	base := api_file_base(user, app)
-	if err := os.MkdirAll(base, 0755); err != nil {
+	if err := storage_make(base, 0755); err != nil {
 		return sl_error(fn, "unable to create files directory: %v", err)
 	}
 	root, err := os.OpenRoot(base)

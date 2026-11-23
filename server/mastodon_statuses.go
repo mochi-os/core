@@ -1490,7 +1490,7 @@ func mastodon_media_upload(c *gin.Context, s *mastodon_session) {
 	}
 	id := uid()
 	path := mastodon_upload_path(s.user, id)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := storage_make(filepath.Dir(path), 0o700); err != nil {
 		mastodon_error(c, http.StatusInternalServerError, "The file could not be kept")
 		return
 	}

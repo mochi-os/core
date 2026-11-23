@@ -7,12 +7,18 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	sl "go.starlark.net/starlark"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/jmoiron/sqlx"
+	sqlitedrv "github.com/ncruces/go-sqlite3/driver"
 )
 
 // Helper to create test environment with users database
@@ -427,6 +433,8 @@ func TestUserIsFreshContentTables(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.table, func(t *testing.T) {
 			create_test_users_db(t)
+			// Restore inserts the row before it asks.
+			test_account("u-fresh-content")
 
 			udb := db_user(&User{UID: "u-fresh-content"}, "user")
 			udb.exec(c.ins)
@@ -498,11 +506,12 @@ func TestUserSearchOffsetAndCount(t *testing.T) {
 	create_test_users_db(t)
 
 	db := db_open("db/users.db")
-	// Five matches for "target", plus one that must not match.
+	// Five matches for "target", plus one that must not match: the
+	// administrator searching.
 	for _, name := range []string{"target-e", "target-a", "target-c", "target-b", "target-d"} {
 		db.exec("insert into users (uid, username) values (?, ?)", "u-"+name, name+"@example.com")
 	}
-	db.exec("insert into users (uid, username) values (?, ?)", "u-other", "someone@example.com")
+	db.exec("insert into users (uid, username) values (?, ?)", "u-admin", "someone@example.com")
 
 	user := create_test_admin(t, "u-admin")
 	app := create_external_app("test-app")
@@ -601,6 +610,7 @@ func TestUserSearchSort(t *testing.T) {
 	for _, name := range []string{"target-b", "target-a", "target-c"} {
 		db.exec("insert into users (uid, username) values (?, ?)", "u-"+name, name+"@example.com")
 	}
+	test_account("u-admin")
 
 	user := create_test_admin(t, "u-admin")
 	app := create_external_app("test-app")
@@ -907,5 +917,554 @@ func TestUsersOrphansNamesDirectoriesWithoutARow(t *testing.T) {
 	}
 	if _, err := os.Stat(orphan); err != nil {
 		t.Error("the sweep deleted the orphan; it must only report")
+	}
+}
+
+// removed_source is an app whose event handler and scheduled event write to
+// its database, the scheduled one again after a while.
+const removed_source = `
+def database_create():
+    mochi.db.execute("create table notes (body text not null)")
+
+def event_poke(e):
+    mochi.db.execute("insert into notes (body) values ('poked')")
+
+def scheduled_poke(e):
+    mochi.db.execute("insert into notes (body) values ('scheduled')")
+    for i in range(20000000):
+        pass
+    mochi.db.execute("insert into notes (body) values ('late')")
+`
+
+// removed_test_env is a user with an identity, who can be purged through the
+// whole of core's schema, and a Starlark app with a database.
+func removed_test_env(t *testing.T, uid string) (*App, *User) {
+	t.Helper()
+	setup_replication_test(t)
+	db_create()
+	setup_directory_test_schema()
+	if starlark_semaphore == nil {
+		starlark_semaphore = make(chan struct{}, 32)
+		starlark_default_timeout = 90 * time.Second
+	}
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username) values (?, ?)", uid, uid+"@example.com")
+	person := test_entity_id('p')
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'person', 'Person')", person, fingerprint(person), uid)
+
+	star := filepath.Join(t.TempDir(), "app.star")
+	if err := os.WriteFile(star, []byte(removed_source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := "removedtest"
+	a := app_external(id)
+	av := &AppVersion{Version: "1.0", Execute: []string{star}}
+	av.Architecture.Engine = "starlark"
+	av.Database.File = "removed.db"
+	av.Database.Schema = 1
+	av.Database.Create.Function = "database_create"
+	av.Events = map[string]AppEvent{"poke": {Function: "event_poke"}}
+	av.app = a
+	apps_lock.Lock()
+	a.versions = map[string]*AppVersion{"1.0": av}
+	a.latest = av
+	a.internal = nil
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, id)
+		apps_lock.Unlock()
+		resolution_invalidate()
+		db_purge_prefix("users")
+	})
+	return a, &User{UID: uid, Username: uid + "@example.com", Role: "user", Status: "active"}
+}
+
+// removed_thread is a call's thread as run_handler and web_action leave it:
+// its app and its user, resolved before anything below runs.
+func removed_thread(a *App, u *User) *sl.Thread {
+	thread := &sl.Thread{Name: "removed"}
+	thread.SetLocal("app", a)
+	thread.SetLocal("user", u)
+	thread.SetLocal("owner", u)
+	return thread
+}
+
+// removed_insert writes a note through mochi.db.execute.
+func removed_insert(thread *sl.Thread) error {
+	_, err := api_db_query(thread, sl.NewBuiltin("mochi.db.execute", api_db_query), sl.Tuple{sl.String("insert into notes (body) values ('late')")}, nil)
+	return err
+}
+
+// removed_absent fails the test when the user's directory exists.
+func removed_absent(t *testing.T, uid, why string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(data_dir, "users", uid)); !os.IsNotExist(err) {
+		t.Errorf("%s: users/%s is on disk (%v)", why, uid, err)
+	}
+}
+
+// removed_purge removes the user and checks the purge left nothing.
+func removed_purge(t *testing.T, uid string) {
+	t.Helper()
+	if _, err := user_purge_local(uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(data_dir, "users", uid)); !os.IsNotExist(err) {
+		t.Fatalf("CONTROL: the purge left the user's directory: %v", err)
+	}
+}
+
+// TestARemovedUsersCallLaysNoStorage is the defect: a call that resolved its
+// user before the purge - an event handler already running, a request, a
+// scheduled run - opened the app's database after it, and laid the user's
+// directory again with an empty database in it (two test users' projects
+// databases, a second after their purge).
+func TestARemovedUsersCallLaysNoStorage(t *testing.T) {
+	a, u := removed_test_env(t, "u-called")
+	thread := removed_thread(a, u)
+	if err := removed_insert(thread); err != nil {
+		t.Fatalf("CONTROL: the call failed while the user existed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(data_dir, "users", u.UID, a.id, "db", "removed.db")); err != nil {
+		t.Fatalf("CONTROL: the call laid no database while the user existed: %v", err)
+	}
+	removed_purge(t, u.UID)
+	capture := log_captured(t)
+
+	err := removed_insert(thread)
+	if err == nil {
+		t.Error("the removed user's call wrote to a database")
+	} else if !strings.Contains(err.Error(), "no such user") {
+		t.Errorf("the call failed, but for another reason: %v", err)
+	}
+	removed_absent(t, u.UID, "THE POINT: the call laid the removed user's storage again")
+	// Answered as no database, not by running its create function on a
+	// connection of its own, which would lay the file wherever its directory
+	// survived the purge.
+	if text := strings.Join(capture.lines, "\n"); strings.Contains(text, "database create error") {
+		t.Errorf("the app's create function ran for the removed user: %v", capture.lines)
+	}
+}
+
+// TestACachedHandleOfARemovedUserIsNotHandedOut: a handle an opener cached
+// after the purge evicted the user's is not handed out after it.
+func TestACachedHandleOfARemovedUserIsNotHandedOut(t *testing.T) {
+	purge_test_env(t, "u-cached-handle")
+	if _, err := user_purge_local("u-cached-handle"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(data_dir, "users", "u-cached-handle", "user.db")
+	pool, err := sqlitedrv.Open(path, db_setup_conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := &DB{key: path, path: path, internal: sqlx.NewDb(pool, "sqlite3"), starlark: sqlx.NewDb(pool, "sqlite3")}
+	databases_lock.Lock()
+	databases[path] = stale
+	databases_lock.Unlock()
+	t.Cleanup(func() {
+		databases_lock.Lock()
+		if databases[path] == stale {
+			delete(databases, path)
+		}
+		databases_lock.Unlock()
+		pool.Close()
+	})
+
+	db := db_user(&User{UID: "u-cached-handle"}, "user")
+	if db == stale || db == nil || !db.absent {
+		t.Error("THE POINT: the handle cached after the purge was handed out for the removed user")
+	}
+}
+
+// TestARemovedUsersDatabaseFileIsNotMade: an opener that found the user
+// present before the purge and reaches the making of the file after it makes
+// nothing.
+func TestARemovedUsersDatabaseFileIsNotMade(t *testing.T) {
+	purge_test_env(t, "u-made")
+	if _, err := user_purge_local("u-made"); err != nil {
+		t.Fatal(err)
+	}
+	made, err := db_file_make("u-made", filepath.Join(data_dir, "users", "u-made", "notes", "db", "notes.db"))
+	if made || !errors.Is(err, error_user_absent) {
+		t.Errorf("making the removed user's database answered (%v, %v), want error_user_absent", made, err)
+	}
+	removed_absent(t, "u-made", "THE POINT: the removed user's database file was made")
+}
+
+// TestADiscardedRemovedHandleLeavesTheRefusalOpen: every removed user's
+// handle shares one refusing pool, which discarding one must not close.
+func TestADiscardedRemovedHandleLeavesTheRefusalOpen(t *testing.T) {
+	purge_test_env(t, "u-discarded")
+	if _, err := user_purge_local("u-discarded"); err != nil {
+		t.Fatal(err)
+	}
+	u := &User{UID: "u-discarded"}
+	first, _, reused := db_open_work("users/u-discarded/user.db")
+	if first == nil || !first.absent {
+		t.Fatal("CONTROL: the removed user's database opened as an ordinary one")
+	}
+	db_discard(first, reused)
+	if _, err := db_user(u, "user").rows("select 1"); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: after one removed handle was discarded another answered %v, not error_user_absent", err)
+	}
+}
+
+// TestARemovedUsersDatabaseIsNotMade: core's own per-user databases, which
+// app_user_setup, a push and a sync signal open for a user they hold, answer
+// a removed user with a handle that reads nothing and writes nowhere, rather
+// than nil, which their callers do not expect.
+func TestARemovedUsersDatabaseIsNotMade(t *testing.T) {
+	a, u := removed_test_env(t, "u-opened")
+	if db := db_user(u, "user"); db == nil || db.absent {
+		t.Fatal("CONTROL: the user's database did not open while they existed")
+	}
+	removed_purge(t, u.UID)
+	capture := log_captured(t)
+
+	db := db_user(u, "user")
+	if db == nil {
+		t.Fatal("the removed user's database answered nil, which its callers dereference")
+	}
+	defer db.close()
+	if !db.absent {
+		t.Error("THE POINT: the removed user's database opened as an ordinary one")
+	}
+	if _, err := db.rows("select 1"); err == nil {
+		t.Error("a read of the removed user's database answered")
+	}
+	db.exec("insert into preferences (name, value) values ('a', 'b')")
+	db.exec_bg("removed", "insert into preferences (name, value) values ('a', 'b')")
+	// app.db's callers take nil for no database; a handle that refuses their
+	// writes would panic the ones that must() them.
+	if system := db_app_system(u, a); system != nil {
+		t.Error("the removed user's app.db answered a handle, not nil")
+	}
+	removed_absent(t, u.UID, "THE POINT: opening the removed user's database laid their storage again")
+	// Nothing about a database that is not there is worth a mail.
+	text := strings.Join(capture.lines, "\n")
+	for _, warning := range []string{"Background DB write failed", "upgrade to version"} {
+		if strings.Contains(text, warning) {
+			t.Errorf("the removed user's database was reported as failing (%q): %v", warning, capture.lines)
+		}
+	}
+}
+
+// TestARemovedUsersEventIsRefused: a frame a worker resolved for the user
+// before the purge is answered as one for an unknown user, as it would have
+// been had it arrived after.
+func TestARemovedUsersEventIsRefused(t *testing.T) {
+	a, u := removed_test_env(t, "u-routed")
+	poke := func() error {
+		e := &Event{id: event_id(), from: test_entity_id('s'), service: a.id, event: "poke", content: map[string]any{}, user: u}
+		return e.route()
+	}
+	if err := poke(); err != nil {
+		t.Fatalf("CONTROL: the event was refused while the user existed: %v", err)
+	}
+	removed_purge(t, u.UID)
+
+	err := poke()
+	var refusal *event_refusal
+	if !errors.As(err, &refusal) || refusal.reason != fail_unknown_user {
+		t.Errorf("THE POINT: the removed user's event was answered %v, not as one for an unknown user", err)
+	}
+	removed_absent(t, u.UID, "routing the removed user's event laid their storage again")
+}
+
+// TestARemovedUsersFilesAreNotMade: a file written for the user after the
+// purge makes no directory. An administrator, whose storage is never walked:
+// a walk of a directory that is gone fails first.
+func TestARemovedUsersFilesAreNotMade(t *testing.T) {
+	a, u := removed_test_env(t, "u-filed")
+	u.Role = "administrator"
+	thread := removed_thread(a, u)
+	write := func() error {
+		_, err := api_file_write(thread, sl.NewBuiltin("mochi.file.write", api_file_write), sl.Tuple{sl.String("note.txt"), sl.String("x")}, nil)
+		return err
+	}
+	if err := write(); err != nil {
+		t.Fatalf("CONTROL: the write failed while the user existed: %v", err)
+	}
+	removed_purge(t, u.UID)
+
+	if err := write(); err == nil {
+		t.Error("a file was written for the removed user")
+	}
+	removed_absent(t, u.UID, "THE POINT: the write made the removed user's files directory again")
+}
+
+// TestAPurgeWaitsForStorageBeingMade: storage a maker found the user present
+// for and is still making when the purge runs is made before the purge
+// removes the user's storage, and goes with it.
+func TestAPurgeWaitsForStorageBeingMade(t *testing.T) {
+	directory := purge_test_env(t, "u-racing")
+	// The database the purge itself opens is there already, so the purge does
+	// not wait for the lock to make it.
+	db_user_brief(&User{UID: "u-racing"}, "user")
+	release := storage_hold("u-racing")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		user_purge_local("u-racing")
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+	}
+	// The maker, having checked before the purge, makes its directory.
+	if err := os.MkdirAll(filepath.Join(directory, "late", "db"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the purge did not finish")
+	}
+	if _, err := os.Stat(directory); !os.IsNotExist(err) {
+		t.Errorf("THE POINT: what a maker made as the purge ran outlived it: %v", err)
+	}
+}
+
+// TestARemovedUsersHandlerFailureIsNotAFault: a handler the removed user's
+// storage refused is reported at info, not mailed to the administrator.
+func TestARemovedUsersHandlerFailureIsNotAFault(t *testing.T) {
+	a, u := removed_test_env(t, "u-handled")
+	removed_purge(t, u.UID)
+	capture := log_captured(t)
+
+	e := &Event{id: event_id(), from: test_entity_id('s'), service: a.id, event: "poke", content: map[string]any{}, user: u, app: a}
+	av := a.latest
+	if err := e.run_handler(a, av, av.Events["poke"]); err == nil {
+		t.Fatal("CONTROL: the handler wrote for the removed user")
+	}
+	text := strings.Join(capture.lines, "\n")
+	if !strings.Contains(text, "stopped: user \"u-handled\" has no account") {
+		t.Errorf("THE POINT: the refused handler was not reported as stopped for a removed user: %v", capture.lines)
+	}
+	if strings.Contains(text, "() for \"poke\" failed") {
+		t.Errorf("the refused handler was warned about, which mails the administrator: %v", capture.lines)
+	}
+}
+
+// TestARemovedUsersScheduledFailureIsNotAFault: a scheduled event whose user
+// is removed while it runs is reported at info, not mailed.
+func TestARemovedUsersScheduledFailureIsNotAFault(t *testing.T) {
+	a, u := removed_test_env(t, "u-scheduled")
+	capture := log_captured(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		schedule_run_event(&ScheduledEvent{User: u.UID, App: a.id, Event: "scheduled_poke"})
+	}()
+	file := filepath.Join(data_dir, "users", u.UID, a.id, "db", "removed.db")
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		if _, err := os.Stat(file); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the scheduled event never wrote")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	removed_purge(t, u.UID)
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the scheduled event did not finish")
+	}
+
+	text := strings.Join(capture.lines, "\n")
+	stopped := strings.Contains(text, "scheduled_poke() stopped: user \"u-scheduled\" has no account")
+	failed := strings.Contains(text, "scheduled_poke() failed")
+	if !stopped && !failed {
+		t.Fatalf("CONTROL: the scheduled event finished before the purge, so its last write was never refused: %v", capture.lines)
+	}
+	if !stopped || failed {
+		t.Errorf("THE POINT: a scheduled event refused for its removed user was warned about, which mails the administrator: %v", capture.lines)
+	}
+	removed_absent(t, u.UID, "the scheduled event laid the removed user's storage again")
+}
+
+// TestAPurgeRemovesTheUsersCache: what the cache holds for the user goes
+// with them, and another user's stays.
+func TestAPurgeRemovesTheUsersCache(t *testing.T) {
+	purge_test_env(t, "u-cached")
+	saved := cache_dir
+	cache_dir = t.TempDir()
+	t.Cleanup(func() { cache_dir = saved })
+	mine := filepath.Join(cache_dir, "apps", "u-cached", "files")
+	theirs := filepath.Join(cache_dir, "apps", "u-other", "files")
+	for _, directory := range []string{mine, theirs} {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(directory, "archive.zip"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := user_purge_local("u-cached"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cache_dir, "apps", "u-cached")); !os.IsNotExist(err) {
+		t.Errorf("THE POINT: the purged user's cache is still on disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(theirs, "archive.zip")); err != nil {
+		t.Errorf("another user's cache went with the purge: %v", err)
+	}
+}
+
+// TestAPurgeDrainsEveryEntity: the purge waits for what each of the user's
+// entities queued, not only the one whose id sorts first - a project's or a
+// feed's farewell to its subscribers is signed by that entity.
+func TestAPurgeDrainsEveryEntity(t *testing.T) {
+	_, u := removed_test_env(t, "u-drained")
+	users := db_open("db/users.db")
+	first := "1" + strings.Repeat("a", 49)
+	last := "1" + strings.Repeat("z", 49)
+	for _, id := range []string{first, last} {
+		users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'project', 'Project')", id, fingerprint(id), u.UID)
+	}
+	queue := db_open("db/queue.db")
+	queue.exec("insert into queue (id, target, from_entity, to_entity, service, event, next_retry, created) values ('farewell', 'peer', ?, 'subscriber', 'projects', 'deleted', 0, 0)", last)
+
+	// The sender delivering it, a moment after the purge begins.
+	var delivered atomic.Bool
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		time.Sleep(300 * time.Millisecond)
+		if queue.integer("select count(*) from queue where id='farewell'") == 1 {
+			queue.exec("delete from queue where id='farewell'")
+			delivered.Store(true)
+		}
+	}()
+	if _, err := user_purge_local(u.UID); err != nil {
+		t.Fatal(err)
+	}
+	<-sent
+	if !delivered.Load() {
+		t.Error("THE POINT: the purge deleted a farewell another of the user's entities had queued, without waiting for it to be sent")
+	}
+}
+
+// TestAUidThatComesBackIsNotRemoved: a removed uid given to an account again
+// opens and makes its storage as any account's.
+func TestAUidThatComesBackIsNotRemoved(t *testing.T) {
+	purge_test_env(t, "u-back")
+	if _, err := user_purge_local("u-back"); err != nil {
+		t.Fatal(err)
+	}
+	if !user_absent("u-back") {
+		t.Fatal("CONTROL: the purged user is not taken as removed")
+	}
+	db_open("db/users.db").exec("insert into users (uid, username) values (?, ?)", "u-back", "back@example.com")
+	if user_absent("u-back") {
+		t.Error("THE POINT: an account holding the uid again is taken as removed")
+	}
+	db := db_user(&User{UID: "u-back"}, "user")
+	defer db.close()
+	if db == nil || db.absent {
+		t.Error("the returned account's database did not open")
+	}
+	if _, err := os.Stat(filepath.Join(data_dir, "users", "u-back", "user.db")); err != nil {
+		t.Errorf("the returned account's database was not made: %v", err)
+	}
+}
+
+// TestAUidWithNoAccountGetsNoStorage: storage is made only for a uid the users
+// table holds, so the refusal outlasts the process that purged the account -
+// nothing about the purge is remembered - and covers a uid no account ever
+// held.
+func TestAUidWithNoAccountGetsNoStorage(t *testing.T) {
+	purge_test_env(t, "u-restarted")
+	if _, err := user_purge_local("u-restarted"); err != nil {
+		t.Fatal(err)
+	}
+	// What a restart leaves: nothing cached about any account.
+	users_present.Clear()
+	for _, uid := range []string{"u-restarted", "u-never"} {
+		db := db_user(&User{UID: uid}, "user")
+		if db == nil || !db.absent {
+			t.Errorf("THE POINT: %s, which no account holds, opened a database", uid)
+		}
+		db.close()
+		if err := storage_make(filepath.Join(data_dir, "users", uid, "files"), 0o755); !errors.Is(err, error_user_absent) {
+			t.Errorf("%s's files directory answered %v, want error_user_absent", uid, err)
+		}
+		removed_absent(t, uid, "THE POINT: storage was made for a uid with no account")
+	}
+}
+
+// TestAPurgeCancelsTheUsersSyncSignal is the writer of nine orphaned user.db
+// files: the signal a window's close sends was still set for a user purged
+// within the window, and its send opened their user.db ten seconds after
+// their purge.
+func TestAPurgeCancelsTheUsersSyncSignal(t *testing.T) {
+	_, u := removed_test_env(t, "u-synced")
+	sent := account_sync_record(t, 300*time.Millisecond)
+	account_sync_signal(u, "contacts")
+	account_sync_signal(u, "contacts")
+	time.Sleep(50 * time.Millisecond)
+	if got := sent(); len(got) != 1 {
+		t.Fatalf("CONTROL: the burst's first signal was not sent at once: %v", got)
+	}
+	removed_purge(t, u.UID)
+
+	account_sync_lock.Lock()
+	_, pending := account_sync_states[u.UID+":contacts"]
+	account_sync_lock.Unlock()
+	if pending {
+		t.Error("THE POINT: the purged user's signal is still set to be sent at the window's close")
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := sent(); len(got) != 1 {
+		t.Errorf("a signal was sent for the purged user: %v", got)
+	}
+}
+
+// TestASyncSignalSetBesideAPurgeIsNotSent: a signal set after the purge forgot
+// the user's signals, by work still holding them, finds no account when its
+// window closes, and is dropped.
+func TestASyncSignalSetBesideAPurgeIsNotSent(t *testing.T) {
+	_, u := removed_test_env(t, "u-beside")
+	sent := account_sync_record(t, 300*time.Millisecond)
+	account_sync_signal(u, "calendars")
+	account_sync_signal(u, "calendars")
+	// The account goes without a purge's forget: the signal was set after it.
+	db_open("db/users.db").exec("delete from users where uid=?", u.UID)
+	user_forget(u.UID)
+	time.Sleep(500 * time.Millisecond)
+	if got := sent(); len(got) != 1 {
+		t.Errorf("THE POINT: the window's closing signal was sent for a user with no account: %v", got)
+	}
+	account_sync_lock.Lock()
+	_, kept := account_sync_states[u.UID+":calendars"]
+	account_sync_lock.Unlock()
+	if kept {
+		t.Error("the dropped signal's window was kept for a user with no account")
+	}
+}
+
+// TestASyncSignalForAUidWithNoAccountIsNotSet: work still holding a purged
+// user asks for a signal; none is sent or set.
+func TestASyncSignalForAUidWithNoAccountIsNotSet(t *testing.T) {
+	_, u := removed_test_env(t, "u-after")
+	sent := account_sync_record(t, 300*time.Millisecond)
+	removed_purge(t, u.UID)
+	account_sync_signal(u, "contacts")
+	time.Sleep(50 * time.Millisecond)
+	if got := sent(); len(got) != 0 {
+		t.Errorf("THE POINT: a signal was sent for a user with no account: %v", got)
+	}
+	account_sync_lock.Lock()
+	_, kept := account_sync_states[u.UID+":contacts"]
+	account_sync_lock.Unlock()
+	if kept {
+		t.Error("a window was kept for a user with no account")
 	}
 }

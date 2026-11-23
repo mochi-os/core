@@ -10,11 +10,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1358,18 +1360,23 @@ func user_purge_local(id string) (string, error) {
 	linked_stop_user(id)
 	encryption_drop_user(id)
 
-	// Drain any queued outbound P2P messages signed by one of the user's
-	// identity entities before the entity rows (and their signing keys) are
-	// deleted below — otherwise the queue sender loses the race and silently
-	// drops them at claim time.
-	if row, err := db.row("select id from entities where user=? order by id limit 1", id); err == nil && row != nil {
-		if signer, _ := row["id"].(string); signer != "" {
-			queue_drain_entity(signer, 2*time.Second)
-		}
-	}
-
 	var entities []Entity
 	db.scans(&entities, "select * from entities where user=?", id)
+
+	// Drain the outbound P2P messages each of the user's entities sent before
+	// the entity rows (and their signing keys) are deleted below — otherwise
+	// the queue sender loses the race and silently drops them at claim time —
+	// their broadcasts' fan-outs first, as deleting one entity does. Every
+	// entity: a feed's or a project's farewell to its subscribers is signed by
+	// that entity, not by the user's identity.
+	deadline := time.Now().Add(2 * time.Second)
+	signers := make([]string, 0, len(entities))
+	for _, e := range entities {
+		broadcast_fanouts_wait(e.ID, deadline)
+		signers = append(signers, e.ID)
+	}
+	queue_drain_entities(signers, time.Until(deadline))
+
 	for _, e := range entities {
 		e.delete() // tombstone network-wide
 	}
@@ -1418,6 +1425,16 @@ func user_purge_local(id string) (string, error) {
 	db.scan(&target, "select username from users where uid=?", id)
 
 	db.exec("delete from users where uid=?", id)
+
+	// Forgotten as an account under the user's storage lock, held until their
+	// storage is gone, so work still holding the user - an event a worker
+	// resolved before this, a handler or a timer running on - neither makes it
+	// again nor has what it made left behind (storage_hold, user_absent).
+	release := storage_hold(id)
+	defer release()
+	user_forget(id)
+	// After the row: a signal asked for from here on finds no account.
+	account_sync_forget(id)
 	db_purge_prefix(fmt.Sprintf("users/%s", id))
 	storage_forget(id)
 	// The one step that leaves the process: a failure here keeps the account's
@@ -1425,8 +1442,86 @@ func user_purge_local(id string) (string, error) {
 	if err := os.RemoveAll(fmt.Sprintf("%s/users/%s", data_dir, id)); err != nil {
 		warn("User purge %s: directory not removed: %v", id, err)
 	}
+	// Their cache goes too: archives built for them to download, files fetched
+	// on their behalf (cache_base).
+	if cache_dir != "" {
+		if err := os.RemoveAll(filepath.Join(cache_dir, "apps", id)); err != nil {
+			warn("User purge %s: cache not removed: %v", id, err)
+		}
+	}
 
 	return target.Username, nil
+}
+
+// error_user_absent refuses the storage of a uid with no account
+// (user_absent).
+var error_user_absent = errors.New("no such user")
+
+// users_present caches the uids found to hold a users row, so the check is a
+// map read once a user's storage has been opened. Only a purge removes a users
+// row, and it forgets the uid (user_forget); an absent uid is never cached, so
+// one that comes to an account - signup and restore insert the row before
+// anything opens the storage - needs no invalidation. users_purged counts the
+// purges, under users_present_lock, so a row read before a purge is not cached
+// after it.
+var (
+	users_present      sync.Map
+	users_present_lock sync.Mutex
+	users_purged       uint64
+)
+
+// user_absent reports whether uid names no account: there is no users row for
+// it. A user's storage is opened and made only while there is. Work that
+// resolved a user before their purge - an event a worker had queued, a handler
+// or request still running, a timer - outlives the purge, and its next open of
+// the user's storage laid their directory again, empty, with no row to say
+// whose it is (two test users' projects databases a second after their purge;
+// nine user.db files from a sync signal's timer ten seconds after). Asking the
+// users table rather than remembering purges holds across a restart. A
+// users.db that will not answer is taken as no refusal: it is not evidence
+// that the account is gone, and refusing would stop every account at once.
+// "" is no user's storage.
+func user_absent(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	if _, found := users_present.Load(uid); found {
+		return false
+	}
+	users_present_lock.Lock()
+	purged := users_purged
+	users_present_lock.Unlock()
+	// Not made by asking: a data directory with no users.db holds no accounts
+	// to judge by.
+	if !file_exists(filepath.Join(data_dir, "db", "users.db")) {
+		return false
+	}
+	users := db_open("db/users.db")
+	if users == nil {
+		return false
+	}
+	held, err := users.exists("select 1 from users where uid=?", uid)
+	if err != nil {
+		return false
+	}
+	if !held {
+		return true
+	}
+	users_present_lock.Lock()
+	if users_purged == purged {
+		users_present.Store(uid, true)
+	}
+	users_present_lock.Unlock()
+	return false
+}
+
+// user_forget drops uid from users_present, for a purge that has deleted its
+// row.
+func user_forget(uid string) {
+	users_present_lock.Lock()
+	users_purged++
+	users_present.Delete(uid)
+	users_present_lock.Unlock()
 }
 
 // users_orphans names user directories with no users row. A purge whose

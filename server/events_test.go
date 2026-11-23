@@ -233,8 +233,10 @@ func TestRouteTakesTheDispatchersResolution(t *testing.T) {
 	setup_users_test_schema()
 	ran := make(chan *Event, 1)
 	test_service(t, "resolvedapp", "arrive", func(e *Event) { ran <- e })
-	// Resolved by the dispatcher; users.db does not know it.
+	// Resolved by the dispatcher; users.db holds the account but not the
+	// target entity.
 	user := &User{UID: "resolved-user"}
+	test_account(user.UID)
 	target := test_entity_id('q')
 	e := &Event{id: event_id(), to: target, user: user, service: "resolvedapp", event: "arrive"}
 	if err := e.route(); err != nil {

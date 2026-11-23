@@ -12,6 +12,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -63,6 +64,10 @@ type DB struct {
 	starlark *sqlx.DB
 	user     *User
 	app      *App
+	// absent marks a handle on the storage of a uid with no account
+	// (db_absent), whose pools refuse every connection and whose writes go
+	// nowhere. Set when the handle is made, never changed.
+	absent bool
 	// versioned is set once this process has brought a file that keeps its own
 	// version to its last step (db_upgrade_file): a per-user database,
 	// encryption.db, an app's app.db. Gated on this rather than db_open_work's
@@ -162,8 +167,20 @@ func db_setup_conn(c *sqlite3.Conn) error {
 	// auto_vacuum must be set before journal_mode=WAL and before any table exists,
 	// or it silently stays NONE. Fresh databases are then incremental from birth;
 	// existing ones convert lazily in DB.vacuum. See claude/plans/vacuum.md.
-	if err := c.Exec("PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+	//
+	// Only on a database with no pages yet. On one already laid the pragma
+	// rewrites the header in a write transaction of its own, so every new
+	// connection committed a write: it waited for the write lock behind every
+	// writer, and a deferred transaction on another connection that had read
+	// before it could no longer write ("database is locked").
+	empty, err := db_setup_empty(c)
+	if err != nil {
 		return err
+	}
+	if empty {
+		if err := c.Exec("PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+			return err
+		}
 	}
 	if err := c.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		return err
@@ -172,6 +189,20 @@ func db_setup_conn(c *sqlite3.Conn) error {
 		return err
 	}
 	return c.Exec(fmt.Sprintf("PRAGMA max_page_count = %d", db_page_count_maximum))
+}
+
+// db_setup_empty reports whether a connection's database has no pages yet: a
+// file just made, which nothing has laid a table in.
+func db_setup_empty(c *sqlite3.Conn) (bool, error) {
+	statement, _, err := c.Prepare("PRAGMA page_count")
+	if err != nil {
+		return false, err
+	}
+	defer statement.Close()
+	if !statement.Step() {
+		return false, statement.Err()
+	}
+	return statement.ColumnInt64(0) == 0, nil
 }
 
 // db_setup_conn_starlark wraps db_setup_conn and additionally installs
@@ -825,7 +856,8 @@ func notifications_upgrade_1(db *DB) error {
 // passing cause (no file descriptor free, a lock held) must not leave the file
 // behind for the life of the process.
 func db_upgrade_file(db *DB, path string, steps []func(*DB) error) {
-	if db == nil || db.versioned.Load() {
+	// An absent user's handle has no file to bring up to date (db_absent).
+	if db == nil || db.absent || db.versioned.Load() {
 		return
 	}
 	l := lock(path)
@@ -887,7 +919,9 @@ func db_upgrade_step(db *DB, step func(*DB) error, version int) (err error) {
 // already cached when opened is left open, as is a counted one another opener
 // has found since: released, so db_manager closes it once its holders let go.
 func db_discard(db *DB, reused bool) {
-	if db == nil {
+	// An absent user's handle is not cached, and its pools are shared by every
+	// such handle (db_absent).
+	if db == nil || db.absent {
 		return
 	}
 	databases_lock.Lock()
@@ -915,7 +949,8 @@ func db_discard(db *DB, reused bool) {
 // per-user DB.
 const db_page_count_maximum = 6_553_600
 
-// db_app opens a database file for an app, creating, upgrading, or downgrading it as necessary.
+// db_app opens a database file for an app, creating, upgrading, or downgrading it as necessary,
+// or answers nil, as for a uid with no account (user_absent).
 // App databases are stored in users/{user_id}/{app_id}/db/{file.db}.
 // Schema version is tracked using SQLite's user_version pragma.
 func db_app(u *User, app *App) *DB {
@@ -942,7 +977,9 @@ func db_app(u *User, app *App) *DB {
 
 	path, key := db_app_locate(u, app, av)
 	db, _, reused := db_open_work(path, key)
-	if db == nil {
+	// An absent user's is answered as no database: its create function would
+	// lay the file again on a connection of its own (starlark_db).
+	if db == nil || db.absent {
 		return nil
 	}
 	db_bind(db, u, app)
@@ -1084,7 +1121,7 @@ func db_app_locate(u *User, app *App, av *AppVersion) (string, string) {
 
 // db_app_system opens the system database (app.db) for an app, brought to its
 // current version (db_system_steps). Always available even if the app has no
-// declared database file.
+// declared database file; nil for a uid with no account (user_absent).
 func db_app_system(u *User, app *App) *DB {
 	if u == nil || app == nil {
 		return nil
@@ -1092,7 +1129,7 @@ func db_app_system(u *User, app *App) *DB {
 
 	path := fmt.Sprintf("users/%s/%s/app.db", u.UID, app.id)
 	db, _, _ := db_open_work(path)
-	if db == nil {
+	if db == nil || db.absent {
 		return nil
 	}
 	db_bind(db, u, app)
@@ -1676,6 +1713,14 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 		key = keys[0]
 	}
 
+	// A database in the storage of a uid with no account is never opened or
+	// made (user_absent). Before the cache: a handle an opener made while a
+	// purge ran is not handed out after it.
+	owner := storage_user(file)
+	if user_absent(owner) {
+		return db_absent(key, path), false, false
+	}
+
 	databases_lock.Lock()
 	db, found := databases[key]
 	if found {
@@ -1693,14 +1738,13 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 	created := false
 	if !file_exists(path) {
 		//debug("Database creating %q", path)
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			warn("Database unable to create directory for %q: %v", path, err)
-			return db, false, false
+		made, err := db_file_make(owner, path)
+		if errors.Is(err, error_user_absent) {
+			return db_absent(key, path), false, false
 		}
-		made, err := db_file_create(path)
 		if err != nil {
 			warn("Database unable to create %q: %v", path, err)
-			return db, false, false
+			return nil, false, false
 		}
 		created = made
 	}
@@ -1743,6 +1787,64 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 
 	return db, created, false
 }
+
+// db_file_make makes a new database's directory and file, answering whether
+// this call made the file. One in a user's storage is made under their
+// storage lock, and refused with error_user_absent when the uid has no account
+// (storage_hold).
+func db_file_make(owner, path string) (bool, error) {
+	release := storage_hold(owner)
+	defer release()
+	if user_absent(owner) {
+		return false, error_user_absent
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return false, err
+	}
+	return db_file_create(path)
+}
+
+// storage_user answers the uid whose storage holds a database named relative
+// to the data directory, or "" for a server-wide one.
+func storage_user(file string) string {
+	rest, found := strings.CutPrefix(filepath.ToSlash(file), "users/")
+	if !found {
+		return ""
+	}
+	uid, _, nested := strings.Cut(rest, "/")
+	if !nested {
+		return ""
+	}
+	return uid
+}
+
+// db_absent is the handle on a database of a uid with no account
+// (user_absent): it is not cached, its pools refuse every connection, so every
+// read fails with error_user_absent, and exec drops its write rather than
+// panicking on it, as the account it was for is not there. Work that resolved
+// a user before their purge, or that names a uid no account holds, meets this
+// rather than laying a directory for nobody.
+func db_absent(key, path string) *DB {
+	return &DB{key: key, path: path, internal: db_refusal, starlark: db_refusal, absent: true}
+}
+
+// db_refusal is the pool behind every db_absent handle, one for the process
+// and never closed.
+var db_refusal = sqlx.NewDb(sql.OpenDB(refusal_connector{}), "sqlite3")
+
+// refusal_connector refuses every connection with error_user_absent.
+type refusal_connector struct{}
+
+func (refusal_connector) Connect(context.Context) (driver.Conn, error) {
+	return nil, error_user_absent
+}
+
+func (refusal_connector) Driver() driver.Driver { return refusal_driver{} }
+
+// refusal_driver is refusal_connector's driver, refusing as it does.
+type refusal_driver struct{}
+
+func (refusal_driver) Open(string) (driver.Conn, error) { return nil, error_user_absent }
 
 // db_file_create makes the file for a new database, answering whether this
 // call made it. Openers racing to a new database can each find it missing: a
@@ -2172,6 +2274,11 @@ func sql_is_schema(query string) bool {
 // must use exec_bg instead so one corrupt user DB can't crash the multi-user
 // process.
 func (db *DB) exec(query string, values ...any) {
+	// An absent user's handle has nowhere to write, and the account the write
+	// was for is not there (db_absent).
+	if db != nil && db.absent {
+		return
+	}
 	must(db.exec_e(query, values...))
 }
 
@@ -2252,7 +2359,7 @@ func (db *DB) exec_context(ctx context.Context, query string, values ...any) err
 // every one of the callers left discards the result. A retryable failure is
 // reported in the warning and nowhere else.
 func (db *DB) exec_bg(context, query string, values ...any) {
-	if db == nil || db_quarantined(db.path) {
+	if db == nil || db.absent || db_quarantined(db.path) {
 		return
 	}
 	if err := db.exec_e(query, values...); err != nil {
@@ -2520,6 +2627,9 @@ func db_for_thread(t *sl.Thread) (*DB, error) {
 
 	db := db_app(db_user, app)
 	if db == nil {
+		if user_absent(db_user.UID) {
+			return nil, error_user_absent
+		}
 		return nil, fmt.Errorf("app has no database configured")
 	}
 	return db, nil
@@ -2734,6 +2844,18 @@ func db_starlark_sql_blocked(query string) string {
 	return ""
 }
 
+// db_transaction_options begins mochi.db.transaction() immediate: the driver
+// begins a serializable transaction as BEGIN IMMEDIATE, which takes the write
+// lock at once and waits its turn for it on the busy timeout. A deferred one
+// takes the lock at its first write, and one that read before then fails at
+// that write with "database is locked" if another connection committed in
+// between - SQLite cannot move its read snapshot forward, so the busy timeout
+// does not apply. Up to the Starlark call limit run at once, so an app's read
+// then write met that whenever two calls touched the same database together.
+// Only this transaction changes: the Starlark pool's other statements and the
+// internal pool begin as they did.
+var db_transaction_options = &sql.TxOptions{Isolation: sql.LevelSerializable}
+
 // TransactionHandle is the value mochi.db.transaction() returns: execute/exists/row/
 // rows routed through the SQL transaction, plus commit and rollback. Forgetting
 // commit is safe - starlark.go's cleanup hook rolls back any uncommitted
@@ -2926,9 +3048,11 @@ func (h *TransactionHandle) sl_rollback(t *sl.Thread, fn *sl.Builtin, args sl.Tu
 }
 
 // mochi.db.transaction() -> transaction: Start a SQL transaction on the calling app's
-// per-user database. Call .commit() to persist or .rollback() to discard; a
-// thread that tears down without commit rolls back. Nested transactions error -
-// SQLite has no real nesting.
+// per-user database. It takes the database's write lock as it begins, waiting
+// for any other writer to finish, so what it reads stays current until it
+// commits. Call .commit() to persist or .rollback() to discard; a thread that
+// tears down without commit rolls back. Nested transactions error - SQLite has
+// no real nesting.
 func api_db_transaction(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 0 {
 		return sl_error(fn, "syntax: mochi.db.transaction()")
@@ -2956,8 +3080,8 @@ func api_db_transaction(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// Opened under the call's context. thread.Cancel is only seen between
 	// interpreter steps, so a statement already inside SQLite runs on holding the
 	// write lock; with a context, database/sql rolls the transaction back when the
-	// call is cancelled.
-	tx, err := db.starlark.BeginTxx(starlark_context(t), nil)
+	// call is cancelled. Begun immediate (db_transaction_options).
+	tx, err := db.starlark.BeginTxx(starlark_context(t), db_transaction_options)
 	if err != nil {
 		return sl_error(fn, "begin failed: %v", err)
 	}

@@ -233,6 +233,13 @@ func (e *Event) route() error {
 		}
 		e.user = user
 	}
+	// A worker or stream that resolved the target before its owner was
+	// removed: answered as an unknown user, as it would have been had it
+	// arrived after (user_absent).
+	if e.user != nil && user_absent(e.user.UID) {
+		debug("Event dropping to absent user %q", e.user.UID)
+		return event_refuse(fail_unknown_user, "absent user %q", e.user.UID)
+	}
 
 	a := event_target(e.user, e.to, e.service, e.event)
 	if a == nil {
@@ -485,6 +492,10 @@ func (e *Event) run_handler(a *App, av *AppVersion, ae AppEvent) (handler_error 
 				// The requester went away mid-transfer - a browser navigating off a page
 				// abandons every image in flight. Ordinary, so info: warn() mails.
 				info("Event handler %s:%s() for %q abandoned by the requester: %v", a.id, ae.Function, e.event, handler_error)
+			} else if e.user != nil && user_absent(e.user.UID) {
+				// The account was removed while the handler ran, and its storage
+				// refused the handler from then on: expected, so info.
+				info("Event handler %s:%s() for %q stopped: user %q has no account: %v", a.id, ae.Function, e.event, e.user.UID, handler_error)
 			} else {
 				warn("Event handler %s:%s() for %q failed: %v", a.id, ae.Function, e.event, handler_error)
 			}

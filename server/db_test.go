@@ -714,17 +714,18 @@ func TestStarlarkAuthoriserPolicy(t *testing.T) {
 }
 
 // TestStarlarkPoolTransaction exercises the Starlark pool's transaction
-// path — the same path api_db_transaction uses via db.starlark.Beginx().
-// Confirms that tx INSERT/UPDATE/SELECT all work and that the authoriser
-// doesn't break SAVEPOINT / RELEASE inside a transaction.
+// path — the same path api_db_transaction uses via db.starlark.BeginTxx with
+// db_transaction_options. Confirms that tx INSERT/UPDATE/SELECT all work and
+// that the authoriser doesn't break BEGIN IMMEDIATE, or SAVEPOINT / RELEASE
+// inside a transaction.
 func TestStarlarkPoolTransaction(t *testing.T) {
 	db := create_test_db(t)
 
 	db.exec("CREATE TABLE tx (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
 
-	tx, err := db.starlark.Beginx()
+	tx, err := db.starlark.BeginTxx(context.Background(), db_transaction_options)
 	if err != nil {
-		t.Fatalf("Beginx: %v", err)
+		t.Fatalf("BeginTxx: %v", err)
 	}
 
 	if _, err := tx.Exec("INSERT INTO tx (name) VALUES (?)", "a"); err != nil {
@@ -1216,9 +1217,9 @@ func TestStarlarkPoolConcurrent(t *testing.T) {
 				conn.Close()
 				selects.Add(1)
 			case 2: // full transaction via the same path api_db_transaction takes
-				tx, err := db.starlark.Beginx()
+				tx, err := db.starlark.BeginTxx(ctx, db_transaction_options)
 				if err != nil {
-					error_channel <- fmt.Errorf("g%d i%d Beginx: %w", id, i, err)
+					error_channel <- fmt.Errorf("g%d i%d BeginTxx: %w", id, i, err)
 					return
 				}
 				if _, err := tx.Exec("INSERT INTO conc (who, n) VALUES (?, ?)", fmt.Sprintf("g%d-tx", id), i); err != nil {

@@ -537,7 +537,13 @@ func schedule_run_event(se *ScheduledEvent) {
 	// is reported rather than propagated — but it is reported, because the
 	// alternative is a scheduled task that silently never does its work.
 	if _, err := s.call(se.Event, sl.Tuple{sew}); err != nil {
-		warn("Scheduled event %s:%s() failed: %v", app.id, se.Event, err)
+		if user != nil && user_absent(user.UID) {
+			// The account was removed while the event ran, and its storage
+			// refused it from then on: expected, so info.
+			info("Scheduled event %s:%s() stopped: user %q has no account: %v", app.id, se.Event, user.UID, err)
+		} else {
+			warn("Scheduled event %s:%s() failed: %v", app.id, se.Event, err)
+		}
 	}
 }
 

@@ -65,6 +65,9 @@ func entities_private_setup(t *testing.T) (private string, public string, owner 
 	db.exec("insert into entities (id, user, class, name, privacy) values (?, 'owner', 'feed', 'Open feed', 'public')", public)
 	db.exec("insert into entities (id, user, class, name, privacy) values (?, 'owner', 'person', 'Owner', 'public')", owner)
 	db.exec("insert into entities (id, user, class, name, privacy) values (?, 'other', 'person', 'Other', 'public')", other)
+	for _, uid := range []string{"owner", "other", "caller"} {
+		test_account(uid)
+	}
 	return
 }
 

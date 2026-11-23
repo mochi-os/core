@@ -43,6 +43,7 @@ func TestAccountsMigrate(t *testing.T) {
 // account_set must update both account kinds, and row_remove must delete.
 func TestAccountSet(t *testing.T) {
 	create_test_users_db(t)
+	test_account("u-acct")
 	db := db_user(&User{UID: "u-acct"}, "user")
 	db.exec("insert into accounts (id, type, label, created) values ('e1', 'email', 'old', 100)")
 	db.exec("insert into accounts (id, type, label, created) values ('b1', 'browser', 'dev', 100)")

@@ -6,7 +6,12 @@
 
 package main
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	sqlitedrv "github.com/ncruces/go-sqlite3/driver"
+)
 
 // TestDBAutoVacuumDefault: every new database is INCREMENTAL. The pragma must
 // run before journal_mode=WAL, or the mode silently stays NONE.
@@ -16,6 +21,45 @@ func TestDBAutoVacuumDefault(t *testing.T) {
 	db.exec("create table t (x)")
 	if av := db.integer("pragma auto_vacuum"); av != 2 {
 		t.Fatalf("auto_vacuum = %d, want 2 (INCREMENTAL) - check pragma order in db_setup_conn", av)
+	}
+}
+
+// TestANewConnectionCommitsNothing: setting auto_vacuum on a database already
+// laid rewrites its header, so every new connection committed a write - it
+// waited behind every writer for the lock, and a deferred transaction that
+// had read before it could no longer write.
+func TestANewConnectionCommitsNothing(t *testing.T) {
+	db := create_test_db(t)
+	db.exec("create table t (x)")
+
+	ctx := context.Background()
+	held, err := db.internal.Connx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	version := func() int64 {
+		var value int64
+		if err := held.QueryRowContext(ctx, "pragma data_version").Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	before := version()
+
+	other, err := sqlitedrv.Open(db.path, db_setup_conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := other.Ping(); err != nil {
+		t.Fatalf("opening a connection: %v", err)
+	}
+	if after := version(); after != before {
+		t.Errorf("THE POINT: opening a connection committed a write: data_version %d, then %d", before, after)
+	}
+	if av := db.integer("pragma auto_vacuum"); av != 2 {
+		t.Errorf("auto_vacuum = %d after another connection opened, want 2 (INCREMENTAL)", av)
 	}
 }
 

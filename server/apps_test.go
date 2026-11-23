@@ -603,6 +603,7 @@ func TestCleanupKeepsUserPreferences(t *testing.T) {
 func create_test_starlark_thread() *sl.Thread {
 	thread := &sl.Thread{Name: "test"}
 	admin := &User{UID: "u1", Username: "admin@example.com", Role: "administrator"}
+	test_account(admin.UID)
 	thread.SetLocal("user", admin)
 
 	// The app registry APIs are behind apps/read and apps/write, so the thread
@@ -1632,12 +1633,14 @@ func TestCrossUserVersionSelection(t *testing.T) {
 
 	// User 1 follows beta track
 	user1 := &User{UID: "u1", Username: "user1@test.com"}
+	test_account(user1.UID)
 	os.MkdirAll(data_dir+"/users/1", 0755)
 	db_user(user1, "user")
 	user1.set_app_version("test-app", "", "beta")
 
 	// User 2 follows latest track
 	user2 := &User{UID: "u2", Username: "user2@test.com"}
+	test_account(user2.UID)
 	os.MkdirAll(data_dir+"/users/2", 0755)
 	db_user(user2, "user")
 	user2.set_app_version("test-app", "", "latest")

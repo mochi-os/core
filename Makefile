@@ -771,9 +771,14 @@ release-publish-rsync:
 replaced = $(if $(publish),/pool/development/mochi-server_*.deb,/apt/pool/main/mochi-server_*.deb \
     $(if $(filter both,$(track)),/apt/pool/development/mochi-server_*.deb) /rpm/Packages/mochi-server-*.rpm \
     /windows/mochi-server-*.msi /rpm/repodata/)
-written = $(if $(publish),/dists/development/ /versions.json /versions.json.sig /mochi.list /mochi.sources /mochi.gpg,/mochi.asc \
-    /docker/ $(foreach platform,apt rpm windows macos,/$(platform)/versions.json /$(platform)/versions.json.sig) \
-    /apt/dists/stable/ $(if $(filter both,$(track)),/apt/dists/development/) \
+# Each names a file, never a directory: a directory excluded whole would let
+# a stray file the server holds in it pass the early run, and be refused only
+# by the late one, after the image is pushed. indexed is what an apt suite's
+# reindex (release-publish-suite) writes under its dists/<suite>/.
+indexed = Release.base Release InRelease $(foreach architecture,amd64 arm64 armhf,main/binary-$(architecture)/Packages main/binary-$(architecture)/Packages.gz)
+written = $(if $(publish),$(addprefix /dists/development/,$(indexed)) /versions.json /versions.json.sig /mochi.list /mochi.sources /mochi.gpg,/mochi.asc \
+    /docker/versions.json /docker/versions.json.sig $(foreach platform,apt rpm windows macos,/$(platform)/versions.json /$(platform)/versions.json.sig) \
+    $(addprefix /apt/dists/stable/,$(indexed)) $(if $(filter both,$(track)),$(addprefix /apt/dists/development/,$(indexed))) \
     /apt/mochi.list /apt/mochi.sources /apt/mochi.gpg /rpm/mochi.repo /windows/mochi-server.msi \
     /macos/mochi-server-amd64.pkg /macos/mochi-server-arm64.pkg)
 release-publish-prune:

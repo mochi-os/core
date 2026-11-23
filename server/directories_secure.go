@@ -16,22 +16,24 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf16"
 )
 
 // directories_descriptor is the protected DACL the Windows data and cache
 // directories carry: full control, inherited by every file and directory
-// beneath, for SYSTEM, the Administrators group and accounts, the SIDs of the
-// account the server runs as and of the account the installed Mochi service
-// runs as. PAI stops the permissive %ProgramData% entry (BUILTIN\Users: read
-// and create) from flowing back in. OW, OWNER RIGHTS, gives an object's owner
-// only READ_CONTROL: without it the owner keeps implicit READ_CONTROL and
-// WRITE_DAC through the protected DACL, so an account that created the
-// directory or an entry in it before the lock could grant itself the rest. The
-// accounts are named because a server run as any account but LocalSystem
-// would otherwise lock itself out of its own data, since a non-elevated
-// administrator's Administrators SID is deny-only, and because an
-// administrator's run would otherwise lock out a service that runs as another
-// account. Each account is named once, and LocalSystem not at all: it is SY.
+// beneath, for SYSTEM, the Administrators group and accounts, the SIDs
+// directories_naming gives: the account the server runs as, when neither of
+// those entries covers it, and the account the installed Mochi service runs
+// as. PAI stops the permissive %ProgramData% entry (BUILTIN\Users: read and
+// create) from flowing back in. OW, OWNER RIGHTS, gives an object's owner only
+// READ_CONTROL: without it the owner keeps implicit READ_CONTROL and WRITE_DAC
+// through the protected DACL, so an account that created the directory or an
+// entry in it before the lock could grant itself the rest. The accounts are
+// named because a server run as an account that is neither LocalSystem nor an
+// elevated administrator would otherwise lock itself out of its own data, and
+// because an administrator's run would otherwise lock out a service that runs
+// as another account. Each account is named once, and LocalSystem not at all:
+// it is SY.
 func directories_descriptor(accounts ...string) string {
 	descriptor := "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"
 	var named []string
@@ -43,6 +45,72 @@ func directories_descriptor(accounts ...string) string {
 		descriptor += "(A;OICI;FA;;;" + account + ")"
 	}
 	return descriptor
+}
+
+// directories_unfinished is the DACL a first lock sets while it replaces what
+// is beneath the directory (directories_secure): directories_descriptor's, and
+// one entry more, SYSTEM's own full control of the directory alone, which no
+// lock otherwise lays down. A start that finds it knows the replacement did
+// not finish, and does it all again; the lock's own DACL is set only once it
+// has.
+func directories_unfinished(accounts ...string) string {
+	return directories_descriptor(accounts...) + "(A;;FA;;;SY)"
+}
+
+// directories_first reports whether locking a directory read as object is a
+// first lock, which replaces everything beneath it with new objects: its DACL
+// grants an account outside accounts something (directories_exposed), or
+// holds the entry directories_unfinished adds, left by a first lock that did
+// not finish, whichever accounts that start named.
+func directories_first(object directories_object, accounts []string) bool {
+	if directories_exposed(object, accounts) {
+		return true
+	}
+	for _, rule := range object.rules {
+		if rule.kind == 0 && rule.flags == 0 && rule.mask == 0x001F01FF && rule.identity == "S-1-5-18" {
+			return true
+		}
+	}
+	return false
+}
+
+// directories_membership is one group a token holds, and its attributes.
+type directories_membership struct {
+	identity   string
+	attributes uint32
+}
+
+// The attributes of a token's group directories_naming reads.
+const (
+	directories_enabled = 0x00000004 // SE_GROUP_ENABLED
+	directories_denying = 0x00000010 // SE_GROUP_USE_FOR_DENY_ONLY
+)
+
+// directories_naming is the accounts a lock names and a check trusts besides
+// the well-known ones: user, the SID of the account the server runs as, holding
+// groups, unless it is SYSTEM or groups hold the Administrators group enabled,
+// for use and not only to deny, which an elevated administrator's do, since the
+// DACL's SY or BA entry gives it full control already; and service, the SID of
+// the account the installed Mochi service runs as, when there is one, which
+// keeps a service run as another account from being locked out of its own
+// data. An administrator named by its own SID would hold DELETE, WRITE_DAC and
+// WRITE_OWNER there, which the service's next start, trusting only the
+// well-known owners and its own accounts, refuses.
+func directories_naming(user string, groups []directories_membership, service string) []string {
+	var accounts []string
+	named := user != "" && user != "S-1-5-18"
+	for _, group := range groups {
+		if group.identity == "S-1-5-32-544" && group.attributes&directories_enabled != 0 && group.attributes&directories_denying == 0 {
+			named = false
+		}
+	}
+	if named {
+		accounts = append(accounts, user)
+	}
+	if service != "" {
+		accounts = append(accounts, service)
+	}
+	return accounts
 }
 
 // directories_service_account reads the account a Windows service is set to
@@ -91,9 +159,15 @@ func directories_key(dir string) string {
 // directories_trusted reports whether owner, a SID string, may own the data or
 // cache directory, an entry in it, a directory on the way to it, or
 // mochi.conf: SYSTEM, TrustedInstaller, the Administrators group, or one of
-// accounts, the accounts directories_descriptor names and, on Windows, each
-// user found to be in the Administrators group. An object with no owner is
-// not trusted.
+// accounts, the accounts directories_descriptor names. An object with no owner
+// is not trusted.
+//
+// A user in the Administrators group is not trusted as an owner: under User
+// Account Control that user's processes that are not elevated carry the same
+// user SID, so a program the user merely ran could own and repoint what the
+// server reads, and asking whether a domain account is in the group can need
+// a domain controller at every start. The refusal names the command that makes
+// the group the owner instead (directories_owner).
 func directories_trusted(owner string, accounts []string) bool {
 	switch owner {
 	case "":
@@ -106,16 +180,37 @@ func directories_trusted(owner string, accounts []string) bool {
 
 // directories_trustee reports whether a DACL entry for identity, a SID string,
 // may grant what it grants: an account directories_trusted accepts, or OWNER
-// RIGHTS, which limits the owner, who is judged on its own, and CREATOR OWNER
-// and CREATOR GROUP, which stand in for whoever creates an entry beneath and
-// grant nothing on the object itself. An entry whose SID cannot be read is not
-// trusted.
+// RIGHTS, which limits the owner, who is judged on its own, and CREATOR OWNER,
+// which stands in for whoever creates an entry beneath and grants nothing on
+// the object itself. CREATOR GROUP is not trusted: what it grants passes to
+// the primary group of whoever creates an entry beneath, which can be a group
+// of other accounts. An entry whose SID cannot be read is not trusted.
 func directories_trustee(identity string, accounts []string) bool {
 	switch identity {
-	case "S-1-3-0", "S-1-3-1", "S-1-3-4":
+	case "S-1-3-0", "S-1-3-4":
 		return true
 	}
 	return directories_trusted(identity, accounts)
+}
+
+// directories_exposed reports whether object's DACL grants an account
+// directories_trustee does not accept any access at all, by an entry given or
+// inherited, one that applies only beneath included, or is NULL. Such an
+// account may hold a handle to the directory, or to anything beneath it, that
+// a lock cannot take back, since Windows checks access only when a handle is
+// opened: locking it is a first lock, which replaces everything beneath with
+// new objects (directories_secure). Any other lock only changes which trusted
+// accounts the DACL names.
+func directories_exposed(object directories_object, accounts []string) bool {
+	if object.null {
+		return true
+	}
+	for _, rule := range object.rules {
+		if directories_allows(rule.kind) && directories_specific(rule.mask) != 0 && !directories_trustee(rule.identity, accounts) {
+			return true
+		}
+	}
+	return false
 }
 
 // The access rights the checks test, as Windows defines them for files and
@@ -329,6 +424,31 @@ func directories_explicit(path string, object directories_object, accounts []str
 	return nil
 }
 
+// directories_readable is FILE_READ_DATA, the right to read a file's contents,
+// which directories_secret judges a private key by.
+const directories_readable = 0x00000001
+
+// directories_secret is the refusal for path, a private key the server reads,
+// read as object, when an account directories_trustee does not accept may
+// read it, by an entry given or inherited, such as %ProgramData%'s for Users,
+// or when it has no DACL, or a NULL one, or is on a volume that keeps no
+// access control lists, which lets every account read it; nil when none may.
+// A deny entry never grants, an inherit-only one applies only to what is made
+// beneath, and generic rights count as the file rights Windows maps them to.
+func directories_secret(path string, object directories_object, accounts []string) error {
+	remedy := "; keep it in the data directory, or remove the other accounts' read access"
+	if !object.persistent || object.null {
+		return fmt.Errorf("%s holds a private key and every account may read it%s", path, remedy)
+	}
+	for _, rule := range object.rules {
+		if !directories_allows(rule.kind) || rule.flags&directories_descendants != 0 || directories_specific(rule.mask)&directories_readable == 0 || directories_trustee(rule.identity, accounts) {
+			continue
+		}
+		return fmt.Errorf("%s holds a private key and lets %s read it%s", path, directories_holder(rule.identity, rule.name), remedy)
+	}
+	return nil
+}
+
 // directories_locked reports whether object's DACL is already target, the
 // entries directories_descriptor lays down, protected: the lock then changes
 // nothing, and the tree below it is not walked again.
@@ -357,7 +477,9 @@ func directories_remedy(key, setting, otherwise string) string {
 // may delete it from parent, can put a junction in its place and lead the
 // server's reads and writes wherever it likes. The root's own DACL is not
 // judged, as a root cannot be moved, but it is the parent of the first
-// directory below it.
+// directory below it. Only the root of a volume or a share is judged as a
+// root: a substituted or mapped drive's root is walked to from the root it is
+// really on (directories_beneath).
 func directories_component(path, key string, object directories_object, parent string, above directories_object, accounts []string) error {
 	if object.reparse() {
 		return fmt.Errorf("%s is a reparse point (a junction or link); %s", path, directories_remedy(key, "the directory it leads to instead of using a link", "replace it with the directory it leads to"))
@@ -400,7 +522,8 @@ func directories_entry(path string, object directories_object, accounts []string
 
 // directories_owner is the refusal for path when owner, its SID, is not one
 // directories_trusted accepts, naming account, the owner's name, empty when the
-// SID does not resolve; nil when it is.
+// SID does not resolve, and the command that makes the Administrators group
+// its owner; nil when it is.
 func directories_owner(path, owner, account string, accounts []string) error {
 	if directories_trusted(owner, accounts) {
 		return nil
@@ -412,7 +535,7 @@ func directories_owner(path, owner, account string, accounts []string) error {
 	if account != "" {
 		name = account + " (" + owner + ")"
 	}
-	return fmt.Errorf("%s is owned by %s, not by SYSTEM, TrustedInstaller, the Administrators group or a member of it, this server's account or the Mochi service's account; remove it or make the Administrators group its owner", path, name)
+	return fmt.Errorf(`%s is owned by %s, not by SYSTEM, TrustedInstaller, the Administrators group, this server's account or the Mochi service's account; remove it, or make the Administrators group its owner from an elevated command prompt with: icacls "%s" /setowner *S-1-5-32-544`, path, name, path)
 }
 
 // directories_volume splits path, an absolute Windows path as filepath.Abs
@@ -484,6 +607,101 @@ func directories_long(path string) (string, error) {
 		return "", err
 	}
 	return long + strings.Join(names, `\`), nil
+}
+
+// directories_beneath is the path to walk in place of names below long, the
+// \\?\ form of a root as directories_volume gives it, when final, the name
+// Windows gives what that root opens, is not that root: a substituted drive
+// (SUBST) opens a directory on another volume, and a mapped drive a share, so
+// every directory above the one asked for is then judged from the root of the
+// volume or share it is really on, never passed over as a root. It is empty
+// when final is long itself.
+func directories_beneath(long, final string, names []string) string {
+	if strings.EqualFold(strings.TrimSuffix(final, `\`), strings.TrimSuffix(long, `\`)) {
+		return ""
+	}
+	return strings.Join(append([]string{strings.TrimSuffix(final, `\`)}, names...), `\`)
+}
+
+// directories_single is the refusal of name as one component of a path,
+// opened, made or renamed to relative to the handle of the directory it is in:
+// anything but a name, such as . or .., or one holding a separator, would
+// reach somewhere else.
+func directories_single(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `\/`) {
+		return fmt.Errorf("%q is not the name of an entry in a directory", name)
+	}
+	return nil
+}
+
+// directories_listed is one entry as a directory's listing gives it.
+type directories_listed struct {
+	name       string
+	attributes uint32
+}
+
+// directories_listing reads data, FILE_FULL_DIR_INFO entries as
+// GetFileInformationByHandleEx fills a buffer with them, into the entries it
+// names, leaving out . and ..; false when the entries run past data or one is
+// malformed.
+func directories_listing(data []byte) ([]directories_listed, bool) {
+	listed := []directories_listed{}
+	for offset := 0; ; {
+		// NextEntryOffset at 0, FileAttributes at 56, FileNameLength at 60, and
+		// the name from 68.
+		if offset < 0 || offset+68 > len(data) {
+			return nil, false
+		}
+		entry := data[offset:]
+		next := int(binary.LittleEndian.Uint32(entry[0:4]))
+		attributes := binary.LittleEndian.Uint32(entry[56:60])
+		length := int(binary.LittleEndian.Uint32(entry[60:64]))
+		if length%2 != 0 || length > len(entry)-68 || (next != 0 && next < 68+length) {
+			return nil, false
+		}
+		units := make([]uint16, length/2)
+		for index := range units {
+			units[index] = binary.LittleEndian.Uint16(entry[68+2*index:])
+		}
+		if name := string(utf16.Decode(units)); name != "." && name != ".." {
+			listed = append(listed, directories_listed{name: name, attributes: attributes})
+		}
+		if next == 0 {
+			return listed, true
+		}
+		offset += next
+	}
+}
+
+// directories_marker is the empty file the server keeps directly in each
+// directory it locks, so the directory is never empty: Windows makes only an
+// empty directory a junction, so an account that held a handle to it from
+// before the lock, with the right to write to it, cannot make it one. The
+// server never removes it.
+const directories_marker = ".keep"
+
+// directories_suffix marks an entry directly in a locked directory that a
+// first lock has put aside to replace (directories_secure): no name the server
+// gives an entry there ends in it.
+const directories_suffix = "~replaced"
+
+// directories_settable is attributes, a file's Windows attributes, reduced to
+// those a copy of it can be given: read-only, hidden, system, archive,
+// temporary, offline and not content indexed, or FILE_ATTRIBUTE_NORMAL when it
+// has none of them, which clears what a new file starts with.
+func directories_settable(attributes uint32) uint32 {
+	const settable = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000020 | 0x00000100 | 0x00001000 | 0x00002000
+	if attributes&settable == 0 {
+		return 0x00000080 // FILE_ATTRIBUTE_NORMAL
+	}
+	return attributes & settable
+}
+
+// directories_occupied is the refusal for path, which a first lock could not
+// put aside, copy or delete because Windows refused it, err: another process
+// holds it open, or it is being deleted.
+func directories_occupied(path string, err error) error {
+	return fmt.Errorf("%s cannot be replaced, since another process holds it open (%v); restart the computer, then start Mochi", path, err)
 }
 
 // directories_denial is err, why the data or cache directory could not be

@@ -122,6 +122,8 @@ func audit_admin_escalation(admin string, target string, action string) {
 }
 
 // audit_signature_failed logs signature verification failures
+//
+//lint:ignore U1000 audit vocabulary: the call exists so a future caller reaches for the right event name rather than inventing one
 func audit_signature_failed(from string, reason string) {
 	audit_write("AUTH", fmt.Sprintf("signature_failed from=%s reason=%s", from, reason))
 }
@@ -208,6 +210,8 @@ func audit_server_stop() {
 }
 
 // audit_schema_migrated logs server schema migrations
+//
+//lint:ignore U1000 audit vocabulary: see audit_signature_failed
 func audit_schema_migrated(from_version int, to_version int) {
 	audit_write("DAEMON", fmt.Sprintf("schema_migrated from=%d to=%d", from_version, to_version))
 }

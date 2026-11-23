@@ -9,14 +9,71 @@
 package main
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"database/sql"
+	"errors"
+	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	_ "github.com/ncruces/go-sqlite3/driver"
 )
+
+// The marker a locked Windows data directory keeps is the server's own, made
+// again at every start, so a backup leaves it out; a file of that name deeper
+// in the tree is data like any other.
+func TestBackupLeavesOutTheMarker(t *testing.T) {
+	tmp := test_bare_directory(t)
+	for name, content := range map[string]string{
+		directories_marker: "",
+		"static.txt":       "static",
+		filepath.Join("users", "u1", directories_marker): "nested",
+	} {
+		path := filepath.Join(tmp, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(run_dir(), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	admin_backup(context)
+	archive, err := gzip.NewReader(recorder.Body)
+	if err != nil {
+		t.Fatalf("the backup is not gzip (%d): %v", recorder.Code, err)
+	}
+	reader := tar.NewReader(archive)
+	var names []string
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, filepath.ToSlash(header.Name))
+	}
+	if slices.Contains(names, directories_marker) {
+		t.Errorf("the backup carries the data directory's marker: %q", names)
+	}
+	for _, want := range []string{"static.txt", "users/u1/" + directories_marker} {
+		if !slices.Contains(names, want) {
+			t.Errorf("the backup leaves out %s: %q", want, names)
+		}
+	}
+}
 
 // make_test_db creates a sqlite db at path with one table and three rows.
 func make_test_db(t *testing.T, path string) {

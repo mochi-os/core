@@ -35,18 +35,19 @@ import (
 //
 // The configuration appears whole or not at all: the default's bytes are
 // written and synced to path + ".temporary", created exclusively, which is
-// then linked to path, which never replaces a file there, however late it
-// appeared, and removed. A crash leaves at most that file, which the next
-// start removes, never a partial configuration that would load as one the
-// operator never wrote.
+// then put at path without replacing a file there, however late it appeared
+// (ini_place): moved on Windows, linked and removed elsewhere. A crash leaves
+// at most that file, which the next start removes, never a partial
+// configuration that would load as one the operator never wrote.
 func ini_create(path string, folder, check func(string) error) error {
 	if err := folder(path); err != nil {
 		return err
 	}
-	// Removed whether or not the configuration was made: left beside it, it
-	// would be its second name. Any local account may make one there that
-	// cannot be removed, such as a directory with something in it, which stops
-	// nothing once the configuration exists.
+	// Removed whether or not the configuration was made: a crash between the
+	// link and the removal leaves it as the configuration's second name. Any
+	// local account may make one there that cannot be removed, such as a
+	// directory with something in it, which stops nothing once the
+	// configuration exists.
 	temporary := path + ".temporary"
 	stray := os.Remove(temporary)
 	if _, err := os.Lstat(path); err == nil {
@@ -72,13 +73,17 @@ func ini_create(path string, folder, check func(string) error) error {
 		os.Remove(temporary)
 		return err
 	}
-	err = os.Link(temporary, path)
+	err = ini_place(temporary, path)
+	if err == nil {
+		return nil
+	}
+	// A configuration that appeared meanwhile is kept, for ini_check to judge.
+	// Left in place, the temporary file could be a second name of the
+	// configuration, which ini_check refuses.
 	removed := os.Remove(temporary)
-	if err != nil && !errors.Is(err, fs.ErrExist) {
+	if !errors.Is(err, fs.ErrExist) {
 		return err
 	}
-	// Left in place, the temporary file would be a second name of the
-	// configuration, which ini_check refuses.
 	return removed
 }
 

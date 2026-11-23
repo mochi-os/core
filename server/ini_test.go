@@ -16,6 +16,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -260,8 +261,10 @@ func TestIniCreateStopsOnlyWithoutAConfigurationForAStrayItCannotRemove(t *testi
 }
 
 // Pinned at source level: a crash cannot be staged here. The copy is on disk
-// before it is linked into place, so a crash after the link leaves the whole
-// configuration, never a name for data not yet written.
+// before it is put in place, so a crash after that leaves the whole
+// configuration, never a name for data not yet written; and it is put in
+// place without replacing a file there: moved on Windows, written through,
+// and linked then removed elsewhere.
 func TestIniCreateSyncsTheCopyBeforeLinkingIt(t *testing.T) {
 	source, err := os.ReadFile("ini.go")
 	if err != nil {
@@ -273,9 +276,22 @@ func TestIniCreateSyncsTheCopyBeforeLinkingIt(t *testing.T) {
 	}
 	body = static_function_source(t, string(source), "func ini_create(")
 	write := strings.Index(body, "if err := ini_write(temporary, source); err != nil {")
-	link := strings.Index(body, "err = os.Link(temporary, path)")
-	if write < 0 || link < write || strings.Contains(body, "os.Rename(") {
-		t.Errorf("ini_create does not link the synced copy into place without replacing a file there: write@%d link@%d", write, link)
+	place := strings.Index(body, "err = ini_place(temporary, path)")
+	if write < 0 || place < write || strings.Contains(body, "os.Rename(") || strings.Contains(body, "os.Link(") {
+		t.Errorf("ini_create does not put the synced copy in place without replacing a file there: write@%d place@%d", write, place)
+	}
+	source, err = os.ReadFile("ini_windows.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = static_function_source(t, string(source), "func ini_place(")
+	if !strings.Contains(body, "windows.MoveFileEx(from, to, windows.MOVEFILE_WRITE_THROUGH)") || strings.Contains(body, "REPLACE_EXISTING") || strings.Contains(body, "os.Link(") {
+		t.Errorf("ini_place on Windows does not move the copy into place, written through, without replacing a file there:\n%s", body)
+	}
+	body = static_function_source(t, directories_test_other(t), "func ini_place(")
+	link := strings.Index(body, "if err := os.Link(temporary, path); err != nil {")
+	if link < 0 || strings.Index(body, "return os.Remove(temporary)") < link {
+		t.Errorf("ini_place off Windows does not link the copy into place, then remove the temporary name:\n%s", body)
 	}
 }
 
@@ -304,9 +320,15 @@ func TestIniCreateKeepsAConfigurationMadeMeanwhile(t *testing.T) {
 
 // The installer's path is recognised however the operator spells it with -f:
 // Windows names files without regard to case, and a path may take another
-// route to the same file, as an 8.3 short name does.
+// route to the same file, as an 8.3 short name does; on Windows, through the
+// final name of the file's directory before the file exists.
 func TestIniInstalledRecognisesTheInstallersPath(t *testing.T) {
-	directory := t.TempDir()
+	// Named as the system names it finally: a short (8.3) name in the
+	// temporary directory's path, as some Windows accounts' is, spelled out.
+	directory, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	installer := filepath.Join(directory, "Mochi", "mochi.conf")
 	if err := os.MkdirAll(filepath.Dir(installer), 0o755); err != nil {
 		t.Fatal(err)
@@ -331,11 +353,26 @@ func TestIniInstalledRecognisesTheInstallersPath(t *testing.T) {
 		{"a path to clean", strings.Join([]string{directory, "Mochi", ".", "..", "Mochi", "", "mochi.conf"}, separator), true},
 		{"a relative path", relative, true},
 		{"another file", other, false},
-		{"another route before the file exists", filepath.Join(short, "mochi.conf"), false},
+		{"a route that does not exist", filepath.Join(short, "mochi.conf"), false},
 	} {
 		if got := ini_installed(c.path, installer); got != c.installed {
 			t.Errorf("%s: %q installed = %v, want %v", c.name, c.path, got, c.installed)
 		}
+	}
+	// A junction on Windows, which any account may make, and a symbolic link
+	// elsewhere.
+	if err := directories_test_route(filepath.Dir(installer), short); err != nil {
+		t.Skipf("another route to the file cannot be made here: %v", err)
+	}
+	if information, err := os.Stat(short); err != nil || !information.IsDir() {
+		t.Skipf("another route to the file cannot be followed here: %v", err)
+	}
+	route := filepath.Join(short, "mochi.conf")
+	if runtime.GOOS == "windows" && !ini_installed(route, installer) {
+		t.Errorf("another route to the installer's path is not recognised before the file exists")
+	}
+	if ini_installed(filepath.Join(short, "other.conf"), installer) {
+		t.Errorf("another file's name through another route is taken for the installer's")
 	}
 	if err := os.WriteFile(installer, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -346,19 +383,15 @@ func TestIniInstalledRecognisesTheInstallersPath(t *testing.T) {
 	if ini_installed(installer, "") {
 		t.Errorf("a platform with no installer's path recognises one")
 	}
-	// Windows lets only a privileged account make a symbolic link.
-	if err := os.Symlink(filepath.Dir(installer), short); err != nil {
-		t.Skipf("another route to the file cannot be made here: %v", err)
-	}
-	if !ini_installed(filepath.Join(short, "mochi.conf"), installer) {
+	if !ini_installed(route, installer) {
 		t.Errorf("another route to the installer's file is not recognised")
 	}
 }
 
 // Any local account may create mochi.conf, or the default, while it is
 // missing, so the server reads neither unless SYSTEM, TrustedInstaller, the
-// Administrators group or a member of it, its own account or the Mochi
-// service's account owns it, and it is a regular file with one name rather
+// Administrators group, its own account or the Mochi service's account owns
+// it, and it is a regular file with one name rather
 // than a link to one or anything else. A hard link has the owner of the file
 // it names, which a trusted account may own and the account that made the
 // link may write to. Nor is one read that another account may write to,
@@ -401,7 +434,7 @@ func TestIniRefusal(t *testing.T) {
 		{"TrustedInstaller's", normal, 1, directories_test_installer, "", reading, above, nil},
 		{"the server's own, read-only and hidden", ordinary, 1, user, "", reading, above, nil},
 		{"the service's", archive, 1, service, "", nil, above, nil},
-		{"another account's", archive, 1, other, `HOST\mallory`, reading, above, []string{path + ` is owned by HOST\mallory (` + other + `), not by SYSTEM, TrustedInstaller, the Administrators group or a member of it, this server's account or the Mochi service's account; remove it or make the Administrators group its owner`}},
+		{"another account's", archive, 1, other, `HOST\mallory`, reading, above, []string{path + ` is owned by HOST\mallory (` + other + `), not by SYSTEM, TrustedInstaller, the Administrators group, this server's account or the Mochi service's account; remove it, or make the Administrators group its owner from an elevated command prompt with: icacls "` + path + `" /setowner *S-1-5-32-544`}},
 		{"an unresolved owner's", archive, 1, other, "", reading, above, []string{path + " is owned by " + other + ","}},
 		{"the Users group's", archive, 1, "S-1-5-32-545", "", reading, above, []string{"owned by S-1-5-32-545,"}},
 		{"no one's", archive, 1, "", "", reading, above, []string{"owned by no account"}},
@@ -455,19 +488,28 @@ func TestIniSameOpensForItsNameAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := static_function_source(t, string(source), "func ini_same(")
+	body := static_function_source(t, string(source), "func ini_final(")
 	for _, wanted := range []string{
 		"windows.CreateFile(name, 0,",
 		"windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION",
 		"windows.GetFinalPathNameByHandle(",
-		"strings.EqualFold(windows.UTF16ToString(buffer[:length]), expected)",
 	} {
 		if !strings.Contains(body, wanted) {
-			t.Errorf("ini_same does not hold %q:\n%s", wanted, body)
+			t.Errorf("ini_final does not hold %q:\n%s", wanted, body)
 		}
 	}
+	// The file's final name when it is there; its directory's, with the
+	// file's own name, only when it is missing.
+	same := static_function_source(t, string(source), "func ini_same(")
+	file := strings.Index(same, "final, err := ini_final(path)\n\tif err == nil {\n\t\treturn strings.EqualFold(final, expected)\n\t}")
+	missing := strings.Index(same, "if !errors.Is(err, fs.ErrNotExist) {\n\t\treturn false\n\t}")
+	folder := strings.Index(same, "folder, err := ini_final(filepath.Dir(path))")
+	joined := strings.Index(same, "return strings.EqualFold(strings.TrimSuffix(folder, `\\`)+`\\`+filepath.Base(path), expected)")
+	if file < 0 || missing < file || folder < missing || joined < folder {
+		t.Errorf("ini_same does not compare the file's final name, or its directory's while it is missing: file@%d missing@%d folder@%d joined@%d\n%s", file, missing, folder, joined, same)
+	}
 	for _, refused := range []string{"os.Stat(", "os.Lstat(", "os.Open("} {
-		if strings.Contains(body, refused) {
+		if strings.Contains(body+same, refused) {
 			t.Errorf("ini_same opens by name with %s", refused)
 		}
 	}

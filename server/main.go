@@ -45,6 +45,9 @@ var (
 )
 
 func main() {
+	// Before anything is opened, the service's run included: on Windows, a
+	// junction an account other than an administrator made is not followed.
+	directories_guard()
 	server_started_at = time.Now()
 	if windows_service_run() {
 		// Ran as a Windows service via the SCM. service_windows.go drove

@@ -258,6 +258,10 @@ func admin_backup(c *gin.Context) {
 		}
 		name := d.Name()
 		switch {
+		case p == filepath.Join(data_dir, directories_marker):
+			// The marker a locked Windows data directory keeps (directories_marker)
+			// is the server's own, made again at every start: not data.
+			return nil
 		case strings.HasSuffix(name, ".backup") || strings.HasSuffix(name, ".snap"):
 			// .db.backup (or legacy .db.snap) -> .db inside the archive,
 			// so a restore lands the snapshot at the canonical path.

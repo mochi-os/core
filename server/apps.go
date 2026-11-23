@@ -1289,12 +1289,6 @@ func app_download_echo(value any) (int64, bool) {
 	return 0, false
 }
 
-// Download and install a specific version of an app, without activating it. An
-// optional peer (libp2p id or entity id) names where to ask for an app the
-// directory does not list; the stream handshake still proves the host holds id.
-// Without one, the publisher the installed versions record is asked first
-// (app_publisher_ask). The installed version records the publisher, so a later
-// check or upgrade knows where to ask.
 // apps_contained reports whether path lies strictly below root, judged on the
 // cleaned paths in the platform's own separator: a "/" appended to a cleaned
 // root never matches on Windows, where Clean writes "\".
@@ -1306,6 +1300,12 @@ func apps_contained(root, path string) bool {
 	return relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative)
 }
 
+// Download and install a specific version of an app, without activating it. An
+// optional peer (libp2p id or entity id) names where to ask for an app the
+// directory does not list; the stream handshake still proves the host holds id.
+// Without one, the publisher the installed versions record is asked first
+// (app_publisher_ask). The installed version records the publisher, so a later
+// check or upgrade knows where to ask.
 func app_download_version(id, version string, peer ...string) bool {
 	debug("App %q downloading version %q", id, version)
 

@@ -11,6 +11,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -360,15 +361,28 @@ func certificate_app_answers(host string) bool {
 	return claimed
 }
 
-// domains_load_certs loads manual certificates from domains.conf if configured
+// domains_load_certs loads manual certificates from domains.conf if configured.
+// On Windows domains.conf, and each certificate and key it names, is judged as
+// mochi.conf is before it is read (ini_check): an account that could replace
+// one, or the way to it, could have the server present its certificate with
+// its key. A key is refused too when another account may read it
+// (ini_secret); a certificate is public. A file holding both is judged as the
+// key it is.
 func domains_load_certs() error {
 	path := ini_string("files", "domains", "")
 	if path == "" {
 		return nil
 	}
 
-	if _, err := os.Stat(path); os.IsNotExist(err) {
+	err := ini_check(path)
+	if err == nil {
+		_, err = os.Stat(path)
+	}
+	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("domains.conf not found: %s", path)
+	}
+	if err != nil {
+		return err
 	}
 
 	cfg, err := ini_parse(path)
@@ -389,6 +403,12 @@ func domains_load_certs() error {
 
 		if cert_path == "" || key_path == "" {
 			return fmt.Errorf("domain %s: certificate and key required", name)
+		}
+		if err := ini_check(cert_path); err != nil {
+			return fmt.Errorf("domain %s: %v", name, err)
+		}
+		if err := ini_secret(key_path); err != nil {
+			return fmt.Errorf("domain %s: %v", name, err)
 		}
 
 		cert, err := tls.LoadX509KeyPair(cert_path, key_path)

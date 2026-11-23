@@ -39,7 +39,8 @@ output, so the effective configuration is safe to copy into bug reports.
     attachments, and installed app code. Treat as essential for backups.
     On Windows it defaults to *%ProgramData%\Mochi\data*, and the server
     refuses one that is a junction or link: name the directory it leads to
-    here instead.
+    here instead. The server keeps an empty file, *.keep*, in it on Windows,
+    and in the cache directory; leave it there.
 
 **ensure** = **true** | **false**
 :   When **true**, the server starts as root, creates and chowns the
@@ -192,7 +193,14 @@ the sending host, or the mail will be filed as spam.
     domain naming its **certificate** and **key** files. A domain listed
     there is answered with that certificate rather than one from the
     certificate authority, by the web server and the XMPP listeners.
-    Defaults to empty.
+    Defaults to empty. On Windows the server refuses this file, and each
+    certificate and key it names, as it refuses *mochi.conf* (see FILES). It
+    also refuses a key that any account but SYSTEM, the Administrators group,
+    the account the server runs as and the account the Mochi service runs as
+    may read, and one on a volume that keeps no access control lists. Every
+    local account may read what is in *%ProgramData%\Mochi* itself, so keep
+    the keys in the data directory, or in a directory only SYSTEM and the
+    Administrators group may read.
 
 ## [starlark]
 
@@ -359,10 +367,13 @@ Local-relay config (host postfix on loopback with snake-oil cert):
     *mochi.conf*, or the default when it is about to copy it, is a junction
     or link, is not a regular file, has other names (hard links), or is
     owned by an account other than
-    SYSTEM, the Administrators group, the account the server runs as and the
-    account the Mochi service runs as, naming the file and its owner. Remove
-    the file, or change its owner, and start the server again. A
-    configuration named with **-f** elsewhere is not checked.
+    SYSTEM, TrustedInstaller, the Administrators group, the account the
+    server runs as and the account the Mochi service runs as, naming the file
+    and its owner. A user in the Administrators group is not trusted as an
+    owner. Remove the file, or make the Administrators group its owner from
+    an elevated command prompt with **icacls** "*path*" **/setowner
+    \*S-1-5-32-544**, and start the server again. A configuration named with
+    **-f** elsewhere is not checked.
 
 # SEE ALSO
 

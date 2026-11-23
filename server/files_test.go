@@ -837,9 +837,21 @@ func TestCacheCleanup(t *testing.T) {
 		t.Fatalf("file_write failed: %v", err)
 	}
 
+	// The marker a locked Windows cache directory keeps, however old, and
+	// a file of its name deeper in the tree, which is not it.
+	marker := filepath.Join(cache_dir, directories_marker)
+	nested := filepath.Join(cache_dir, "apps", directories_marker)
+	for _, path := range []string{marker, nested} {
+		if err := file_write(path, nil); err != nil {
+			t.Fatalf("file_write failed: %v", err)
+		}
+	}
+
 	// Set old file to 8 days ago (older than cache_age_maximum of 7 days)
 	old_time := time.Now().Add(-8 * 24 * time.Hour)
-	os.Chtimes(old_file, old_time, old_time)
+	for _, path := range []string{old_file, marker, nested} {
+		os.Chtimes(path, old_time, old_time)
+	}
 
 	// Run cleanup
 	cache_cleanup()
@@ -852,6 +864,13 @@ func TestCacheCleanup(t *testing.T) {
 	// New file should still exist
 	if !file_exists(new_file) {
 		t.Error("cache_cleanup should not have removed new file")
+	}
+
+	if !file_exists(marker) {
+		t.Error("cache_cleanup removed the cache directory's marker")
+	}
+	if file_exists(nested) {
+		t.Error("cache_cleanup kept an old file named as the marker below the cache directory's top")
 	}
 }
 

@@ -1225,11 +1225,14 @@ func cache_manager() {
 }
 
 // Remove cache files older than cache_age_maximum, then enforce the byte budget
-// over the apps namespace (cache_evict).
+// over the apps namespace (cache_evict). The marker that keeps a locked
+// Windows cache directory from ever being empty (directories_marker) is left
+// however old it is.
 func cache_cleanup() {
 	cutoff := time.Now().Add(-cache_age_maximum)
+	marker := filepath.Join(cache_dir, directories_marker)
 	filepath.Walk(cache_dir, func(path string, information os.FileInfo, err error) error {
-		if err != nil || information.IsDir() {
+		if err != nil || information.IsDir() || path == marker {
 			return nil
 		}
 		if information.ModTime().Before(cutoff) {

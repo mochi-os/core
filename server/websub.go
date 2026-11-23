@@ -17,19 +17,23 @@
 // net.
 //
 // As a hub, core takes subscriptions at /websub to the feeds an app has
-// named as topics, checks each subscriber's intent at its callback, and on
-// each change the app announces sends the feed's current document to every
-// subscriber, signed with the subscriber's secret where it gave one.
+// named as topics, up to websub_topic_maximum a topic and websub_host_maximum
+// of them at one host, checks each subscriber's intent at its callback, and on
+// each change the app announces queues the feed's current document, kept
+// once, for every subscriber, which a few workers send, signed with the
+// subscriber's secret where it gave one.
 
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -61,8 +65,23 @@ var websub_gather = 10 * time.Second
 // websub_retries are the waits before a delivery is tried again.
 var websub_retries = []time.Duration{30 * time.Second, 5 * time.Minute}
 
-// websub_push_maximum is the most of a push read to check its signature.
-const websub_push_maximum = 10 << 20
+// websub_poll is how often the hub's queue is looked at unprompted, for the
+// deliveries waiting to be tried again; websub_workers is how many deliveries
+// are made at once, one to a host at a time.
+var websub_poll = 30 * time.Second
+var websub_workers = 4
+
+// websub_topic_maximum is the most subscribers a topic takes, and
+// websub_host_maximum the most of them whose callbacks are at one host.
+// Variables so tests can lower them.
+var websub_topic_maximum = 1000
+var websub_host_maximum = 100
+
+// websub_push_maximum is the most of a push read to check its signature: the
+// most any body of a feed's type may be (web_body_limit), so a body sent as
+// another type to pass that limit is held to it too. A longer push fails its
+// signature and is ignored, as an unsigned one is.
+const websub_push_maximum = web_body_maximum
 
 // websub_url_maximum is the longest topic, hub or callback taken.
 const websub_url_maximum = 2000
@@ -75,12 +94,22 @@ var websub_caller = app_call_as_server
 
 // websub_tables makes the engine's tables in networks.db: this server's
 // subscriptions at other hubs, by the callback's private id; the topics the
-// apps publish here; and those subscribed to them.
+// apps publish here; those subscribed to them, with their callbacks' hosts;
+// and the hub's queue, each document a publish sends (an edition) kept once,
+// and for each subscriber the edition waiting to be sent to them. A change
+// here is also a new db_upgrade_N step.
 func websub_tables(db *DB) {
 	db.exec("create table if not exists websub (id text not null primary key, user text not null, app text not null, source text not null, topic text not null, hub text not null, secret text not null, state text not null, expires integer not null default 0, attempts integer not null default 0, asked integer not null default 0, created integer not null, unique (user, app, source))")
 	db.exec("create table if not exists topics (topic text not null primary key, user text not null, app text not null, key text not null, created integer not null)")
 	db.exec("create index if not exists topics_key on topics(user, app, key)")
-	db.exec("create table if not exists subscribers (topic text not null, callback text not null, secret text not null default '', expires integer not null, created integer not null, primary key (topic, callback))")
+	db.exec("create table if not exists subscribers (topic text not null, callback text not null, secret text not null default '', expires integer not null, created integer not null, host text not null default '', primary key (topic, callback))")
+	db.exec("create index if not exists subscribers_host on subscribers(topic, host)")
+	db.exec("create table if not exists editions (id text not null primary key, topic text not null, type text not null, content text not null, created integer not null)")
+	db.exec("create index if not exists editions_topic on editions(topic)")
+	db.exec("create table if not exists dispatches (topic text not null, callback text not null, host text not null, edition text not null, attempts integer not null default 0, next integer not null, created integer not null, primary key (topic, callback))")
+	db.exec("create index if not exists dispatches_next on dispatches(next)")
+	db.exec("create index if not exists dispatches_host on dispatches(host, next)")
+	db.exec("create index if not exists dispatches_edition on dispatches(edition)")
 }
 
 // websub_engine is the engine answering hubs and subscribers.
@@ -154,7 +183,7 @@ func websub_send(user *User, method string, target string, kind string, body []b
 	defer cancel()
 	var reader io.Reader
 	if body != nil {
-		reader = strings.NewReader(string(body))
+		reader = bytes.NewReader(body)
 	}
 	r, err := http.NewRequestWithContext(ctx, method, target, reader)
 	if err != nil {
@@ -278,20 +307,25 @@ func websub_signed(header string, secret string, body []byte) bool {
 // websub_push takes a hub's push to a subscription's callback. A push to a
 // subscription that is gone answers gone, which tells the hub to stop; one
 // that is not active, or not signed with its secret, is acknowledged and
-// ignored, as the protocol asks; a signed one prompts a poll.
+// ignored, as the protocol asks; a signed one prompts a poll. The body is
+// read, to check its signature, only for an active subscription.
 func websub_push(c *gin.Context, id string) {
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, websub_push_maximum))
-	if err != nil {
-		c.AbortWithStatus(http.StatusBadRequest)
-		return
-	}
 	row, _ := networks_database().row("select * from websub where id=?", id)
 	if row == nil {
 		c.AbortWithStatus(http.StatusGone)
 		return
 	}
+	if row_string(row, "state") != "active" {
+		c.AbortWithStatus(http.StatusAccepted)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, websub_push_maximum))
+	if err != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
 	c.AbortWithStatus(http.StatusAccepted)
-	if row_string(row, "state") != "active" || !websub_signed(c.GetHeader("X-Hub-Signature"), row_string(row, "secret"), body) {
+	if !websub_signed(c.GetHeader("X-Hub-Signature"), row_string(row, "secret"), body) {
 		return
 	}
 	websub_prompt(id, row_string(row, "user"), row_string(row, "app"), row_string(row, "source"))
@@ -344,9 +378,32 @@ func websub_prompt(id string, uid string, app string, source string) {
 
 // === Hub ===
 
+// websub_room is the condition on which a topic takes a subscriber: it holds
+// the callback already, or it holds fewer than websub_topic_maximum
+// subscribers and fewer than websub_host_maximum at the callback's host. Its
+// values are websub_room_values'.
+const websub_room = "(exists (select 1 from subscribers where topic=? and callback=?) or ((select count(*) from subscribers where topic=? and expires>?)<? and (select count(*) from subscribers where topic=? and host=? and expires>?)<?))"
+
+// websub_room_values are the values of websub_room for a callback at a host.
+func websub_room_values(topic string, callback string, host string) []any {
+	t := now()
+	return []any{topic, callback, topic, t, websub_topic_maximum, topic, host, t, websub_host_maximum}
+}
+
+// websub_host is a callback's host, in lower case, as subscribers are counted
+// by.
+func websub_host(callback string) string {
+	u, err := url.Parse(callback)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
 // websub_intake takes a request to subscribe to, or unsubscribe from, a topic
 // published here: refused at once where the topic is none the app still
-// publishes, accepted otherwise and checked with the subscriber afterwards.
+// publishes, or a new subscription would pass the topic's or the host's
+// maximum; accepted otherwise and checked with the subscriber afterwards.
 func websub_intake(c *gin.Context) {
 	if !rate_limit_websub.allow(c.ClientIP()) {
 		c.AbortWithStatus(http.StatusTooManyRequests)
@@ -364,7 +421,8 @@ func websub_intake(c *gin.Context) {
 	if lease < websub_lease_minimum {
 		lease = websub_lease_minimum
 	}
-	row, _ := networks_database().row("select * from topics where topic=?", topic)
+	db := networks_database()
+	row, _ := db.row("select * from topics where topic=?", topic)
 	if row == nil {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
@@ -375,6 +433,10 @@ func websub_intake(c *gin.Context) {
 		return
 	}
 	if mode == "subscribe" {
+		if room, _ := db.exists("select 1 where "+websub_room, websub_room_values(topic, callback, websub_host(callback))...); !room {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		published, err := websub_caller(user, a, "websub/topic", Map{"key": row_string(row, "key"), "topic": topic})
 		if err != nil || published != true {
 			c.AbortWithStatus(http.StatusNotFound)
@@ -387,7 +449,9 @@ func websub_intake(c *gin.Context) {
 
 // websub_intent checks with a subscriber that it asked for what the hub was
 // asked, by the challenge it must echo, and only then keeps or ends its
-// subscription.
+// subscription. A new one is kept only while the topic has room for it
+// (websub_room), which the insert itself asks, so subscriptions checked at
+// once cannot pass the maximum together.
 func websub_intent(user *User, mode string, topic string, callback string, secret string, lease int64) {
 	challenge := random_alphanumeric(32)
 	u, err := url.Parse(callback)
@@ -412,7 +476,12 @@ func websub_intent(user *User, mode string, topic string, callback string, secre
 		db.exec("delete from subscribers where topic=? and callback=?", topic, callback)
 		return
 	}
-	db.exec("insert into subscribers (topic, callback, secret, expires, created) values (?, ?, ?, ?, ?) on conflict(topic, callback) do update set secret=excluded.secret, expires=excluded.expires", topic, callback, secret, now()+lease, now())
+	host := websub_host(callback)
+	values := append([]any{topic, callback, host, secret, now() + lease, now()}, websub_room_values(topic, callback, host)...)
+	db.exec("insert into subscribers (topic, callback, host, secret, expires, created) select ?, ?, ?, ?, ?, ? where "+websub_room+" on conflict(topic, callback) do update set host=excluded.host, secret=excluded.secret, expires=excluded.expires", values...)
+	if held, _ := db.exists("select 1 from subscribers where topic=? and callback=?", topic, callback); !held {
+		debug("WebSub subscriber %s not kept: %s holds as many subscribers as it takes", callback, topic)
+	}
 }
 
 var websub_waiting = map[string]bool{}
@@ -436,16 +505,16 @@ func websub_announce(topic string) {
 	})
 }
 
-// websub_distribute asks the app for a topic's document and sends it to each
-// subscriber whose lease runs.
+// websub_distribute asks the app for a topic's document, keeps it once as an
+// edition, and queues it for each subscriber whose lease runs in place of an
+// edition still waiting for them, so each is sent the feed as it now is.
 func websub_distribute(topic string) {
 	db := networks_database()
 	row, _ := db.row("select * from topics where topic=?", topic)
 	if row == nil {
 		return
 	}
-	subscribers, _ := db.rows("select callback, secret from subscribers where topic=? and expires>?", topic, now())
-	if len(subscribers) == 0 {
+	if held, _ := db.exists("select 1 from subscribers where topic=? and expires>?", topic, now()); !held {
 		return
 	}
 	user, a := user_by_uid(row_string(row, "user")), app_by_id(row_string(row, "app"))
@@ -465,53 +534,175 @@ func websub_distribute(topic string) {
 	if kind == "" {
 		kind = "application/rss+xml"
 	}
-	links := "<" + server_public_url() + "/websub>; rel=\"hub\", <" + topic + ">; rel=\"self\""
-	for _, s := range subscribers {
-		go websub_deliver(user, topic, row_string(s, "callback"), row_string(s, "secret"), []byte(content), kind, links)
+	edition, t := uid(), now()
+	db.exec("insert into editions (id, topic, type, content, created) values (?, ?, ?, ?, ?)", edition, topic, kind, content, t)
+	db.exec("insert into dispatches (topic, callback, host, edition, next, created) select topic, callback, host, ?, ?, ? from subscribers where topic=? and expires>? on conflict(topic, callback) do update set host=excluded.host, edition=excluded.edition, attempts=0, next=excluded.next, created=excluded.created", edition, t, t, topic, t)
+	db.exec("delete from editions where topic=? and id!=? and not exists (select 1 from dispatches where edition=editions.id)", topic, edition)
+	websub_wake()
+}
+
+var websub_wakeup = make(chan struct{}, 1)
+
+// websub_wake has the hub's queue looked at now rather than at the next poll.
+func websub_wake() {
+	select {
+	case websub_wakeup <- struct{}{}:
+	default:
 	}
 }
 
-// websub_deliver sends a topic's document to one subscriber, signed with its
-// secret, trying again after each of websub_retries. A subscriber that
-// answers gone is dropped, and one that refuses it otherwise is not asked
-// again.
-func websub_deliver(user *User, topic string, callback string, secret string, body []byte, kind string, links string) {
-	headers := map[string]string{"Link": links}
-	if secret != "" {
+// A websub_dispatch is a delivery the hub's queue holds, as claimed: the
+// subscriber, the edition to send them, the attempts made, and the time the
+// claim set, which no later publish of the topic leaves in place.
+type websub_dispatch struct {
+	topic    string
+	callback string
+	host     string
+	edition  string
+	attempts int
+	claimed  int64
+}
+
+// websub_claim_time is how long a claimed delivery waits before it may be
+// claimed again, should the server stop while sending it.
+const websub_claim_time = 600
+
+var websub_working sync.Mutex
+
+// websub_work sends the hub's due deliveries, websub_workers at once and one
+// to a host at a time, until none is left that may be sent now, and answers
+// once all are made.
+func websub_work() {
+	if !networks_development {
+		return
+	}
+	websub_working.Lock()
+	defer websub_working.Unlock()
+	var lock sync.Mutex
+	busy := map[string]bool{}
+	var wait sync.WaitGroup
+	for range websub_workers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			for {
+				lock.Lock()
+				d := websub_claim(busy)
+				if d != nil {
+					busy[d.host] = true
+				}
+				lock.Unlock()
+				if d == nil {
+					return
+				}
+				websub_deliver(d)
+				lock.Lock()
+				delete(busy, d.host)
+				lock.Unlock()
+			}
+		}()
+	}
+	wait.Wait()
+}
+
+// websub_claim takes the earliest due delivery to a host not being sent to,
+// moving it on by websub_claim_time, or answers nil when there is none.
+func websub_claim(busy map[string]bool) *websub_dispatch {
+	db := networks_database()
+	t := now()
+	hosts, _ := db.rows("select host from dispatches where next<=? group by host order by min(next) limit ?", t, len(busy)+1)
+	for _, h := range hosts {
+		host := row_string(h, "host")
+		if busy[host] {
+			continue
+		}
+		claimed := t + websub_claim_time
+		row, _ := db.row("update dispatches set next=? where rowid=(select rowid from dispatches where host=? and next<=? order by next limit 1) returning topic, callback, edition, attempts", claimed, host, t)
+		if row == nil {
+			continue
+		}
+		return &websub_dispatch{topic: row_string(row, "topic"), callback: row_string(row, "callback"), host: host, edition: row_string(row, "edition"), attempts: int(row_int(row, "attempts")), claimed: claimed}
+	}
+	return nil
+}
+
+// websub_deliver sends a subscriber the edition queued for them, signed with
+// their secret, and settles the delivery: done when sent, or refused with a
+// client error; the subscriber dropped too when they answer gone; tried again
+// after each of websub_retries on any other failure, or later without an
+// attempt counted when the host's budget is spent. A delivery a later publish
+// queued again meanwhile is left for the newer edition. An edition no
+// delivery waits for any more is let go.
+func websub_deliver(d *websub_dispatch) {
+	db := networks_database()
+	match := []any{d.topic, d.callback, d.claimed}
+	done := func() {
+		db.exec("delete from dispatches where topic=? and callback=? and next=?", match...)
+	}
+	defer db.exec("delete from editions where id=? and not exists (select 1 from dispatches where edition=?)", d.edition, d.edition)
+	subscriber, _ := db.row("select secret from subscribers where topic=? and callback=? and expires>?", d.topic, d.callback, now())
+	topic, _ := db.row("select user from topics where topic=?", d.topic)
+	edition, _ := db.row("select type, content from editions where id=?", d.edition)
+	var user *User
+	if topic != nil {
+		user = user_by_uid(row_string(topic, "user"))
+	}
+	if subscriber == nil || user == nil || edition == nil {
+		done()
+		return
+	}
+	body := []byte(row_string(edition, "content"))
+	headers := map[string]string{"Link": "<" + server_public_url() + "/websub>; rel=\"hub\", <" + d.topic + ">; rel=\"self\""}
+	if secret := row_string(subscriber, "secret"); secret != "" {
 		mac := hmac.New(sha256.New, []byte(secret))
 		mac.Write(body)
 		headers["X-Hub-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	for attempt := 0; ; attempt++ {
-		status, _, err := websub_send(user, http.MethodPost, callback, kind, body, headers)
-		switch {
-		case err == nil && status >= 200 && status < 300:
-			return
-		case status == http.StatusGone:
-			networks_database().exec("delete from subscribers where topic=? and callback=?", topic, callback)
-			return
-		case err == nil && status >= 400 && status < 500 && status != http.StatusTooManyRequests:
-			return
-		}
-		if attempt >= len(websub_retries) {
-			debug("WebSub delivery of %s to %s abandoned: %d %v", topic, callback, status, err)
-			return
-		}
-		time.Sleep(websub_retries[attempt])
+	status, _, err := websub_send(user, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
+	var limited *RateLimitError
+	var refusal *host_refusal
+	switch {
+	case err == nil && status >= 200 && status < 300:
+		done()
+	case err == nil && status == http.StatusGone:
+		db.exec("delete from subscribers where topic=? and callback=?", d.topic, d.callback)
+		done()
+	case err == nil && status >= 400 && status < 500 && status != http.StatusTooManyRequests:
+		done()
+	case errors.As(err, &limited):
+		db.exec("update dispatches set next=? where topic=? and callback=? and next=?", append([]any{now() + int64(limited.Retry) + 1}, match...)...)
+	case errors.As(err, &refusal):
+		done()
+	case d.attempts >= len(websub_retries):
+		debug("WebSub delivery of %s to %s abandoned: %d %v", d.topic, d.callback, status, err)
+		done()
+	default:
+		db.exec("update dispatches set attempts=?, next=? where topic=? and callback=? and next=?", append([]any{d.attempts + 1, now() + int64(websub_retries[d.attempts]/time.Second)}, match...)...)
 	}
 }
 
 // === Upkeep ===
 
-// websub_manager renews the subscriptions here before their leases end, asks
-// again of hubs that never checked, and lets go of what has lapsed.
+// websub_manager sends the hub's deliveries as they are queued and every
+// websub_poll, and hourly renews the subscriptions here before their leases
+// end, asks again of hubs that never checked, and lets go of what has
+// lapsed.
 func websub_manager() {
-	for range time.Tick(time.Hour) {
-		websub_tend()
+	poll := time.NewTicker(websub_poll)
+	tend := time.NewTicker(time.Hour)
+	for {
+		select {
+		case <-tend.C:
+			websub_tend()
+		case <-poll.C:
+		case <-websub_wakeup:
+		}
+		websub_work()
 	}
 }
 
-// websub_tend is one round of websub_manager.
+// websub_tend is the hourly round of websub_manager. A delivery queued a day
+// ago is given up, as is an edition no delivery has waited for since an hour.
 func websub_tend() {
 	if !networks_development {
 		return
@@ -519,6 +710,8 @@ func websub_tend() {
 	db := networks_database()
 	t := now()
 	db.exec("delete from subscribers where expires<?", t)
+	db.exec("delete from dispatches where created<?", t-24*3600)
+	db.exec("delete from editions where created<? and not exists (select 1 from dispatches where edition=editions.id)", t-3600)
 	db.exec("delete from websub where state='leaving' and asked<?", t-24*3600)
 	db.exec("update websub set state='failed' where state='pending' and attempts>=5")
 	renewing, _ := db.rows("select id from websub where (state='active' and expires<?) or (state='pending' and asked<?)", t+24*3600, t-3600)

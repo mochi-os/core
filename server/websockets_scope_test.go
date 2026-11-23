@@ -105,11 +105,11 @@ func TestWebsocketWriteReachesItsOwnConnections(t *testing.T) {
 	}
 }
 
-// TestWebsocketCoreSendReachesEveryConnection: core's own sends pass an empty
-// app and are not scoped. accounts.go's unifiedpush send predates any app
-// binding, and its clients may authenticate with a cookie and so carry no app
-// at all — scoping that would silently stop delivering.
-func TestWebsocketCoreSendReachesEveryConnection(t *testing.T) {
+// TestWebsocketUnscopedSendReachesOnlyUnscopedConnections: a send with no app
+// reaches the connections that carry none, which a page signed in by its
+// cookie opens, and never an app's: any app's page can open a connection on
+// any key, so an unscoped send reaching it handed that app whatever was sent.
+func TestWebsocketUnscopedSendReachesOnlyUnscopedConnections(t *testing.T) {
 	websocket_registry_reset(t)
 	defer websocket_registry_reset(t)
 
@@ -117,8 +117,9 @@ func TestWebsocketCoreSendReachesEveryConnection(t *testing.T) {
 	websocket_register_scoped(user, "app-one", key, "one")
 	websocket_register_scoped(user, "", key, "cookie-authenticated")
 
-	if selected := websocket_selected(user, "", key); len(selected) != 2 {
-		t.Errorf("a core send selected %d of 2 connections: %v", len(selected), selected)
+	selected := websocket_selected(user, "", key)
+	if len(selected) != 1 || selected[0] != "cookie-authenticated" {
+		t.Errorf("THE POINT: an unscoped send selected %v, want only the connection carrying no app", selected)
 	}
 }
 

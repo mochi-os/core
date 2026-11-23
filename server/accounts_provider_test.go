@@ -510,8 +510,8 @@ func TestOauthMobileGrantCompletesInTheApp(t *testing.T) {
 	sessions := db_open("db/sessions.db")
 	link_session := login_create("u-link", "", "")
 	other_session := login_create("u-other", "", "")
-	link_token := auth_create_app_token("u-link", link_session, "calendars")
-	other_token := auth_create_app_token("u-other", other_session, "calendars")
+	link_token := auth_create_app_token("u-link", session_hash(link_session), "calendars")
+	other_token := auth_create_app_token("u-other", session_hash(other_session), "calendars")
 	verifier, challenge := oauth_pkce()
 	profile := &oauth_profile{Subject: "sub-m", Email: "link@example.com", Name: "Link"}
 

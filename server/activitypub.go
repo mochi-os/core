@@ -24,10 +24,12 @@
 // followers, and is routed to every account here that follows them.
 //
 // Every inbound request is checked before anything else sees it: the HTTP
-// signature against the actor's key, fetched from the actor's own server and
-// cached; the actor's host against the owner's and the user's domain blocks,
-// and the actor against the people the user has blocked or muted
-// (moderation.go); the activity's id against those already seen. Engine
+// signature against the actor's key, fetched from the actor's own server,
+// listed by the actor's own document, and cached; the actor's host against
+// the owner's and the user's domain blocks, and the actor against the people
+// the user has blocked or muted (moderation.go); the activity's id against
+// the actor's host and those already seen. An object not addressed to the
+// public is served only to a signed request from someone it is for. Engine
 // routes take no session cookie and no app token: nothing here acts as the
 // signed-in user.
 
@@ -44,7 +46,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,6 +223,27 @@ func actors_rebuild() {
 			db.exec("delete from actors where id=?", id)
 		}
 	}
+	// The index of follows is made again from each live user's rows; a
+	// suspended or restoring user's stay as they were, and those of a user
+	// no longer here go.
+	indexed := map[string]bool{}
+	for _, h := range handles_all() {
+		if indexed[h.User] || kept[h.User] {
+			continue
+		}
+		indexed[h.User] = true
+		if user := user_by_uid(h.User); user == nil {
+			follows_user_gone(h.User)
+		} else if !user_pending(user) {
+			follows_index(user, "", "")
+		}
+	}
+	following, _ := db.rows("select distinct user from follows")
+	for _, row := range following {
+		if uid := row_string(row, "user"); !indexed[uid] && !kept[uid] {
+			follows_user_gone(uid)
+		}
+	}
 }
 
 // actor_account resolves a live fediverse actor to its user and account row,
@@ -259,6 +282,7 @@ func activitypub_cleanup() {
 	for _, row := range users {
 		if user := user_by_uid(row_string(row, "user")); user != nil {
 			db_user_brief(user, "networks").exec("delete from seen where created<?", now()-received_age)
+			mastodon_snapshots_prune(user)
 		}
 	}
 	db.exec("delete from copies where created<?", now()-copy_age)
@@ -281,8 +305,6 @@ func activitypub_route(c *gin.Context) bool {
 	switch {
 	case path == "/.well-known/webfinger" && method == "GET":
 		activitypub_webfinger(c)
-	case path == "/.well-known/host-meta" && method == "GET":
-		activitypub_host_meta(c)
 	case path == "/.well-known/nodeinfo" && method == "GET":
 		c.JSON(http.StatusOK, map[string]any{"links": []map[string]any{{"rel": activitypub_nodeinfo, "href": activitypub_base(c) + "/nodeinfo/2.1"}}})
 	case path == "/nodeinfo/2.1" && method == "GET":
@@ -495,11 +517,6 @@ func activitypub_server_webfinger(c *gin.Context, domain string) {
 	c.Header("Content-Type", activitypub_jrd+"; charset=utf-8")
 	c.Status(http.StatusOK)
 	c.Writer.Write([]byte(json_encode(jrd)))
-}
-
-// activitypub_host_meta answers host-meta: where WebFinger is.
-func activitypub_host_meta(c *gin.Context) {
-	host_meta_document(c, true)
 }
 
 // host_meta_engine answers host-meta (RFC 6415) for whichever network needs
@@ -814,7 +831,7 @@ func activitypub_create(c *gin.Context, user *User, a *actor, row map[string]any
 	db := db_user(user, "user")
 	defer db.close()
 	object_row, _ := db.row("select id, app, type, addressing, created, updated, deleted from objects where id=? and account=?", id, a.ID)
-	if object_row == nil || row_int(object_row, "deleted") != 0 || object_activity(object_row) != nil || row_string(object_row, "type") == "Announce" {
+	if object_row == nil || row_int(object_row, "deleted") != 0 || object_activity(object_row) != nil || row_string(object_row, "type") == "Announce" || !activitypub_visible(c, db, a, object_row) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return
 	}
@@ -1028,7 +1045,8 @@ func activitypub_announce(actor_id string, object_row map[string]any) map[string
 
 // activitypub_object answers /~<id>/<object>: the object from its app, a
 // boost as its Announce, a tombstone where it was deleted, a redirect to its
-// page for a browser.
+// page for a browser; not found for one the request may not see
+// (activitypub_visible).
 func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any, id string) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1040,6 +1058,10 @@ func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any
 	remote := account_url(a.Domain, a.ID) + "/" + id
 	if row_int(object_row, "deleted") != 0 {
 		activitypub_json(c, http.StatusGone, map[string]any{"@context": activitystreams, "id": remote, "type": "Tombstone", "formerType": row_string(object_row, "type"), "deleted": time.Unix(row_int(object_row, "deleted"), 0).UTC().Format(time.RFC3339)})
+		return
+	}
+	if !activitypub_visible(c, db, a, object_row) {
+		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return
 	}
 	if activity := object_activity(object_row); activity != nil {
@@ -1067,6 +1089,73 @@ func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any
 	}
 	object["@context"] = activitypub_context
 	activitypub_json(c, http.StatusOK, object)
+}
+
+// activitypub_visible says whether an object of the account, by the
+// addressing it was published with, may be given to a request: one addressed
+// to the public to anyone, as the outbox lists it; any other only to the
+// actor who signed the request (activitypub_requester), where it names them,
+// or names the account's followers and they follow it.
+func activitypub_visible(c *gin.Context, db *DB, a *actor, object_row map[string]any) bool {
+	to, cc := object_stored_addressing(object_row)
+	addresses := append(append([]string{}, to...), cc...)
+	if activitypub_public(addresses) {
+		return true
+	}
+	requester := activitypub_requester(c)
+	if requester == "" {
+		return false
+	}
+	if slices.Contains(addresses, requester) {
+		return true
+	}
+	if slices.Contains(addresses, account_url(a.Domain, a.ID)+"/followers") {
+		follower, _ := db.exists("select 1 from followers where account=? and actor=?", a.ID, requester)
+		return follower
+	}
+	return false
+}
+
+// activitypub_requester is the actor who signed a GET, as Mastodon signs one
+// for a post that is not public, held to the rules the inbox holds an
+// activity's actor to: the signature verifies against the key its keyId
+// names, and the key is the actor's both ways (activitypub_key_owner), the
+// actor on the key's host. Empty for a request unsigned or not so signed.
+// What is fetched to tell is charged as a stranger's doing.
+func activitypub_requester(c *gin.Context) string {
+	if c.GetHeader("Signature") == "" && len(c.Request.Header.Values("Signature-Input")) == 0 {
+		return ""
+	}
+	ctx := network_provoking(c.Request.Context())
+	if domain_ours(activitypub_host(c)) {
+		ctx = activitypub_server_signing(ctx, activitypub_host(c))
+	}
+	verified := map[string]string{}
+	fetch := func(ctx context.Context, key_id string, fresh bool) (string, error) {
+		public, err := signature_key_fetch(ctx, key_id, fresh)
+		if err == nil {
+			verified[key_id] = public
+		}
+		return public, err
+	}
+	key_id, err := signature_verify(ctx, c.Request, nil, fetch)
+	if err != nil {
+		debug("ActivityPub request for %s not signed as anyone: %v", c.Request.URL.Path, err)
+		return ""
+	}
+	public := verified[key_id]
+	owner, claimed, err := signature_key_owner(ctx, key_id, public)
+	requester := owner
+	if requester == "" {
+		requester = claimed
+	}
+	if err != nil || requester == "" || activitypub_host_of(requester) != activitypub_host_of(key_id) || server_blocked(requester) {
+		return ""
+	}
+	if owned, _ := activitypub_key_owner(ctx, key_id, public, requester); !owned {
+		return ""
+	}
+	return requester
 }
 
 // activitypub_featured answers the account's pinned posts, which servers ask
@@ -1128,23 +1217,29 @@ func activitypub_outbox(c *gin.Context, user *User, a *actor, row map[string]any
 		activitypub_json(c, http.StatusOK, map[string]any{"@context": activitystreams, "id": outbox, "type": "OrderedCollection", "totalItems": row_int(n, "n"), "first": outbox + "?page=true"})
 		return
 	}
-	before := int64(0)
-	if s := c.Query("before"); s != "" {
-		before, _ = strconv.ParseInt(s, 10, 64)
-	}
+	// A page goes on from the last of the one before by its time and id, as
+	// many objects can share a second: before=<created>.<id>, or the time
+	// alone, which pages from the start of that second.
+	cursor := c.Query("before")
+	text, after, _ := strings.Cut(cursor, ".")
+	before, _ := strconv.ParseInt(text, 10, 64)
 	query := "select id, app, type, addressing, created, updated, deleted from objects where account=? and deleted=0 and addressing like ?"
 	args := []any{a.ID, public}
-	if before > 0 {
+	switch {
+	case before > 0 && after != "":
+		query += " and (created<? or (created=? and id<?))"
+		args = append(args, before, before, after)
+	case before > 0:
 		query += " and created<?"
 		args = append(args, before)
 	}
-	query += " order by created desc limit ?"
+	query += " order by created desc, id desc limit ?"
 	args = append(args, activitypub_page)
 	rows, _ := db.rows(query, args...)
 	items := []map[string]any{}
-	last := int64(0)
+	last, final := int64(0), ""
 	for _, object_row := range rows {
-		last = row_int(object_row, "created")
+		last, final = row_int(object_row, "created"), row_string(object_row, "id")
 		if activity := object_activity(object_row); activity != nil {
 			// An activity the account sent whole (mochi.account.activity),
 			// kept as it went out.
@@ -1172,10 +1267,10 @@ func activitypub_outbox(c *gin.Context, user *User, a *actor, row map[string]any
 	}
 	page := map[string]any{"@context": activitypub_context, "id": outbox + "?page=true", "type": "OrderedCollectionPage", "partOf": outbox, "orderedItems": items}
 	if before > 0 {
-		page["id"] = outbox + "?page=true&before=" + strconv.FormatInt(before, 10)
+		page["id"] = outbox + "?page=true&before=" + url.QueryEscape(cursor)
 	}
 	if len(rows) == activitypub_page && last > 0 {
-		page["next"] = outbox + "?page=true&before=" + strconv.FormatInt(last, 10)
+		page["next"] = outbox + "?page=true&before=" + strconv.FormatInt(last, 10) + "." + url.QueryEscape(final)
 	}
 	activitypub_json(c, http.StatusOK, page)
 }
@@ -1223,21 +1318,31 @@ func activitypub_host_of(id string) string {
 // whether that account saw it before. An activity reaches the server once per
 // inbox it is sent to - an account's own, and the shared inbox of each domain
 // the server's accounts are on - so it is a duplicate only for an account it
-// was already given to. The ids are the user's, kept in their networks.db.
-func activitypub_received(user *User, id string, account string) bool {
+// was already given to. An id is its actor's to give, so it is kept with the
+// actor (activitypub_seen): one actor's activity never stands for another's
+// sent under the same id. The ids are the user's, kept in their networks.db.
+func activitypub_received(user *User, remote string, id string, account string) bool {
 	db := db_user(user, "networks")
 	defer db.close()
-	if seen, _ := db.exists("select 1 from seen where id=? and account=?", id, account); seen {
+	key := activitypub_seen(remote, id)
+	if seen, _ := db.exists("select 1 from seen where id=? and account=?", key, account); seen {
 		return true
 	}
-	db.exec("insert or ignore into seen (id, account, created) values (?, ?, ?)", id, account, now())
+	db.exec("insert or ignore into seen (id, account, created) values (?, ?, ?)", key, account, now())
 	return false
+}
+
+// activitypub_seen is how an activity is kept in the seen table: its actor and
+// its id, apart by a space, which neither holds.
+func activitypub_seen(remote string, id string) string {
+	return remote + " " + id
 }
 
 // activitypub_inbox takes one activity for an account, or for the shared
 // inbox (user and a nil), and answers 202 for whatever it takes and drops.
 // Order: the body and its shape, the actor's host against the blocks, the
-// signature, the duplicate check, then the dispatch.
+// signature and the key's owner, the activity's id against the actor's host,
+// the user's blocks and mutes, the duplicate check, then the dispatch.
 func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, activitypub_body_maximum+1))
 	if err != nil || len(body) > activitypub_body_maximum {
@@ -1280,22 +1385,26 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	}
 
 	// The accounts the activity is for: the one whose inbox it is, or for the
-	// shared inbox those it addresses or follows. The first of them with a user
-	// here signs the fetches the checks below make, since the sender's server
-	// may give its documents to signed requests only; with none, the server's
-	// own account on the domain signs them. An activity for nobody here is
-	// checked all the same, so the answer says nothing of who follows whom.
-	targets := []*actor{}
+	// shared inbox those it addresses and, where it is for the actor's
+	// followers, those following the actor. The first of them with a user here
+	// signs the fetches the checks below make, since the sender's server may
+	// give its documents to signed requests only; with none, the server's own
+	// account on the domain signs them. An activity for nobody here is checked
+	// all the same, so the answer says nothing of who follows whom. Whatever
+	// the inbox fetches, anyone may have asked for: it is charged to a budget
+	// of its own for the host (network_provoking).
+	base := network_provoking(c.Request.Context())
+	targets, followers := []*actor{}, []*actor{}
 	if a != nil {
 		targets = append(targets, a)
 	} else {
-		targets = activitypub_targets(remote, activity)
+		targets, followers = activitypub_targets(remote, activity)
 	}
-	ctx := c.Request.Context()
+	ctx := base
 	signer := false
-	for _, target := range targets {
+	for _, target := range append(append([]*actor{}, targets...), followers...) {
 		if target_user, _ := actor_account(target.ID); target_user != nil {
-			if signing := activitypub_signing(ctx, target_user, target.ID); resolve_signed_by(signing) != nil {
+			if signing := activitypub_signing(base, target_user, target.ID); resolve_signed_by(signing) != nil {
 				ctx, signer = signing, true
 				break
 			}
@@ -1307,31 +1416,38 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 
 	// A key on another host than the actor's is refused before it is fetched,
 	// or anyone could have this server fetch any address, signed as the
-	// account following the actor named.
+	// account following the actor named. The key each keyId gave is kept for
+	// the owner's check: the last one given is the one that verified.
+	verified := map[string]string{}
 	fetch := func(ctx context.Context, key_id string, fresh bool) (string, error) {
 		if activitypub_host_of(key_id) != host {
 			return "", fmt.Errorf("key %s is not on %s: %w", key_id, host, activitypub_key_elsewhere)
 		}
-		return signature_key_fetch(ctx, key_id, fresh)
+		public, err := signature_key_fetch(ctx, key_id, fresh)
+		if err == nil {
+			verified[key_id] = public
+		}
+		return public, err
 	}
-	key_id, err := signature_verify(ctx, c.Request, body, fetch)
-	if err != nil && kind == "Delete" && activitypub_actor_of(activity["object"]) == remote {
-		// Someone deleted takes their key with them, so their Delete cannot
-		// be checked. Their server answering that they are gone, asked by
-		// the server's own account so the answer is the same for everyone,
-		// is proof enough to forget them, though not to hand the apps what
-		// they sent. Unchecked, it is taken and dropped either way, as one
-		// for an actor nobody here knows is, so the answer says nothing of
-		// who follows whom.
+	// Someone deleted takes their key with them, so their Delete cannot be
+	// checked: neither the signature, nor the key's owner where the key was
+	// kept and their document is gone. Their server answering that they are
+	// gone, asked by the server's own account so the answer is the same for
+	// everyone, is proof enough to forget them, though not to hand the apps
+	// what they sent. Unchecked, it is taken and dropped either way, as one
+	// for an actor nobody here knows is, so the answer says nothing of who
+	// follows whom.
+	departed := kind == "Delete" && activitypub_actor_of(activity["object"]) == remote
+	unchecked := func(err error) {
 		if activitypub_deferred(c, err) {
 			return
 		}
-		asking := c.Request.Context()
+		asking := base
 		if domain_ours(activitypub_host(c)) {
 			asking = activitypub_server_signing(asking, activitypub_host(c))
 		}
 		if activitypub_gone(asking, remote) {
-			for _, target := range targets {
+			for _, target := range append(targets, followers...) {
 				if target_user, _ := actor_account(target.ID); target_user != nil {
 					activitypub_forget(target_user, target.ID, remote)
 				}
@@ -1341,6 +1457,10 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 			debug("ActivityPub inbox dropped the Delete of %s, not checked: %v", remote, err)
 		}
 		c.AbortWithStatus(http.StatusAccepted)
+	}
+	key_id, err := signature_verify(ctx, c.Request, body, fetch)
+	if err != nil && departed {
+		unchecked(err)
 		return
 	}
 	if err != nil && kind == "Delete" && errors.Is(err, activitypub_key_elsewhere) {
@@ -1365,15 +1485,23 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 		}
 		return
 	}
-	// The key must belong to the actor: the same host at least, and the actor
-	// document the key came from must name this actor as its owner. An owner
-	// that could not be read for now is put off, as a key that could not be.
+	// The key must belong to the actor: the same host at least, and the
+	// actor's own document must list the key that verified
+	// (activitypub_key_owner). An owner that could not be read for now is put
+	// off, as a key that could not be.
 	owned := false
 	if activitypub_host_of(key_id) == host {
-		owned, err = activitypub_key_owner(ctx, key_id, remote)
-		if err != nil && activitypub_deferred(c, err) {
-			return
+		owned, err = activitypub_key_owner(ctx, key_id, verified[key_id], remote)
+	}
+	if !owned && departed {
+		if err == nil {
+			err = fmt.Errorf("key %s is not %s's", key_id, remote)
 		}
+		unchecked(err)
+		return
+	}
+	if err != nil && activitypub_deferred(c, err) {
+		return
 	}
 	if !owned {
 		debug("ActivityPub inbox refused %s: key %s is not %s's", kind, key_id, remote)
@@ -1381,13 +1509,30 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 		return
 	}
 
+	// An activity's id is its actor's server's to give: one on another host
+	// is taken and dropped, before it is kept as seen, so nobody marks as
+	// seen an id another server will use.
+	if id != "" && activitypub_host_of(id) != host {
+		debug("ActivityPub inbox dropped %s from %s: its id %s is on another host", kind, remote, id)
+		c.AbortWithStatus(http.StatusAccepted)
+		return
+	}
+
+	// The actor's followers here are given what is for them.
+	if len(followers) > 0 {
+		addressed, err := activitypub_for_followers(ctx, remote, kind, activity)
+		if err != nil && activitypub_deferred(c, err) {
+			return
+		}
+		if addressed {
+			targets = append(targets, followers...)
+		}
+	}
+
 	var later error
 	for _, target := range targets {
 		target_user, _ := actor_account(target.ID)
 		if target_user == nil {
-			continue
-		}
-		if id != "" && activitypub_received(target_user, id, target.ID) {
 			continue
 		}
 		if err := host_allowed(target_user, "fediverse", host); err != nil {
@@ -1399,10 +1544,13 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 			debug("ActivityPub inbox dropped %s from %s: blocked or muted by %s", kind, remote, target_user.UID)
 			continue
 		}
-		if err := activitypub_dispatch(activitypub_signing(c.Request.Context(), target_user, target.ID), target_user, target, remote, kind, activity, body); err != nil {
+		if id != "" && activitypub_received(target_user, remote, id, target.ID) {
+			continue
+		}
+		if err := activitypub_dispatch(activitypub_signing(base, target_user, target.ID), target_user, target, remote, kind, activity, body); err != nil {
 			// Not taken for this account for now: forgotten as seen, so
 			// the activity sent again is.
-			db_user_brief(target_user, "networks").exec("delete from seen where id=? and account=?", id, target.ID)
+			db_user_brief(target_user, "networks").exec("delete from seen where id=? and account=?", activitypub_seen(remote, id), target.ID)
 			later = err
 		}
 	}
@@ -1470,59 +1618,70 @@ func activitypub_known(user *User, a *actor, remote string) bool {
 		followed, _ := db.exists("select 1 from following where account=? and actor=?", a.ID, remote)
 		return follower || followed
 	}
-	rows, _ := networks_database().rows("select distinct user from actors where deleted=0")
+	rows, _ := networks_database().rows("select distinct user from follows where actor=?", remote)
 	quiet := activitypub_quiet()
 	for _, row := range rows {
 		uid := row_string(row, "user")
-		if quiet[uid] {
-			continue
-		}
-		if activitypub_user_knows(uid, remote) && activitypub_user_live(uid) != nil {
+		if !quiet[uid] && activitypub_user_live(uid) != nil {
 			return true
 		}
 	}
 	return false
 }
 
-// activitypub_user_knows says whether a remote actor follows, or is followed
-// by, any of a user's accounts.
-func activitypub_user_knows(uid string, remote string) bool {
-	db := activitypub_user_database(uid)
-	if db == nil {
-		return false
+// The server's networks.db keeps an index of who follows whom across users,
+// follows: a row for each following and followers row of each user's
+// user.db, by the remote actor it names, so an activity at the shared inbox
+// finds the accounts it concerns by one indexed read rather than a read of
+// every user's database. The user's rows are the record; follows_index brings
+// the index into line with them after each change, actors_rebuild at each
+// start, and a user's rows go with the user.
+
+// follows_tables lays the index for a new install; db_upgrade_40 lays the same.
+func follows_tables(db *DB) {
+	db.exec("create table if not exists follows (actor text not null, account text not null, user text not null, direction text not null, primary key (actor, account, direction))")
+	db.exec("create index if not exists follows_user on follows(user, account)")
+}
+
+// follows_index brings the index into line with a user's following and
+// followers rows: those of one account and actor, of every account for an
+// actor (account empty), of one account (actor empty), or all of them (both
+// empty).
+func follows_index(user *User, account string, actor string) {
+	if user == nil {
+		return
 	}
+	where, args := "1=1", []any{}
+	if account != "" {
+		where += " and account=?"
+		args = append(args, account)
+	}
+	if actor != "" {
+		where += " and actor=?"
+		args = append(args, actor)
+	}
+	held := lock("follows " + user.UID)
+	held.Lock()
+	defer held.Unlock()
+	db := db_user(user, "user")
 	defer db.close()
-	follower, _ := db.exists("select 1 from followers where actor=?", remote)
-	followed, _ := db.exists("select 1 from following where actor=?", remote)
-	return follower || followed
+	index := networks_database()
+	index.exec("delete from follows where user=? and "+where, append([]any{user.UID}, args...)...)
+	for _, direction := range []string{"following", "followers"} {
+		rows, _ := db.rows("select account, actor from "+direction+" where "+where, args...)
+		for _, row := range rows {
+			index.exec("insert or ignore into follows (actor, account, user, direction) values (?, ?, ?, ?)", row_string(row, "actor"), row_string(row, "account"), user.UID, direction)
+		}
+	}
 }
 
-// activitypub_user_database opens a user's database for the loops across
-// users, without loading the user, as most users have nothing to do with a
-// given remote actor: nil for a user with no database, which is not made.
-// The handle is brought to its current version but not bound to the user;
-// whoever goes on to act for the user opens it with db_user. The caller
-// closes it, as for db_user, before going on to the next user.
-func activitypub_user_database(uid string) *DB {
-	path := fmt.Sprintf("users/%s/user.db", uid)
-	if uid == "" || !file_exists(filepath.Join(data_dir, path)) {
-		return nil
-	}
-	db := db_open(path) // handle-ok: returned to the caller, which closes it
-	if db == nil {
-		return nil
-	}
-	db_count(db)
-	db_upgrade_file(db, path, db_user_steps["user"])
-	return db
+// follows_user_gone drops a user's rows from the index, with the user.
+func follows_user_gone(uid string) {
+	networks_database().exec("delete from follows where user=?", uid)
 }
 
-// activitypub_quiet is the quiet users (user_quiet), which the loops across
-// users pass over before opening their databases rather than after: a closing
-// user's database is not opened, nor brought to its current version, for an
-// actor whose answer would leave them out anyway. A restoring user cannot meet
-// these loops before their files are in place, as their accounts on other
-// networks are registered only after the swap.
+// activitypub_quiet is the quiet users (user_quiet), whom the lookups across
+// users pass over before loading them.
 func activitypub_quiet() map[string]bool {
 	quiet := map[string]bool{}
 	marks := strings.TrimSuffix(strings.Repeat("?, ", len(user_quiet_statuses)), ", ")
@@ -1547,30 +1706,118 @@ func activitypub_user_live(uid string) *User {
 	return u
 }
 
-// activitypub_key_owner checks that the actor document a key came from is the
-// actor's: the key's URL without its fragment is the actor id, as Mastodon and
-// Lemmy publish keys, or the document at the key's URL names the actor as the
-// key's owner, as GoToSocial does. The error is why the owner could not be
-// read, for the caller to tell a failure that may pass from a refusal.
-func activitypub_key_owner(ctx context.Context, key_id string, remote string) (bool, error) {
-	address, _, _ := strings.Cut(key_id, "#")
-	if address == remote {
-		return true, nil
-	}
-	owner, err := signature_key_owner(ctx, key_id)
+// activitypub_key_owner checks that a key that verified a signature, public,
+// is the actor's, both ways: the document the key was read from names the
+// actor as its owner, and the actor's own document, served at its id, lists
+// the key by its keyId. Where the key was read from that document itself, as
+// Mastodon and Lemmy publish keys under the actor's id, it is confirmed as it
+// is read; a key with a document of its own, as GoToSocial publishes one, is
+// confirmed by fetching the actor's. Only an owner so confirmed is kept with
+// the key. The error is why the owner could not be read, for the caller to
+// tell a failure that may pass from a refusal.
+func activitypub_key_owner(ctx context.Context, key_id string, public string, remote string) (bool, error) {
+	owner, claimed, err := signature_key_owner(ctx, key_id, public)
 	if err != nil {
 		return false, err
 	}
-	return owner == remote, nil
+	if owner != "" {
+		return owner == remote, nil
+	}
+	if claimed != remote {
+		return false, nil
+	}
+	listed, err := signature_key_listed(ctx, remote, key_id, public)
+	if err != nil || !listed {
+		return false, err
+	}
+	signature_key_confirm(key_id, public, remote)
+	return true, nil
+}
+
+// activitypub_objects reads the ids an activity's object names: one object or
+// a list of them, each an id or an object with one.
+func activitypub_objects(v any) []string {
+	var ids []string
+	for _, item := range object_list_any(v) {
+		if id := activitypub_actor_of(item); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// activitypub_public says whether addresses name the public collection, in
+// any of the forms ActivityStreams allows.
+func activitypub_public(addresses []string) bool {
+	for _, address := range addresses {
+		if address == activitystreams_public || address == "as:Public" || address == "Public" {
+			return true
+		}
+	}
+	return false
+}
+
+// activitypub_addresses lists whom an activity and the object it carries are
+// addressed to: to, cc and audience of each.
+func activitypub_addresses(activity map[string]any) []string {
+	var addresses []string
+	for _, key := range []string{"to", "cc", "audience"} {
+		addresses = append(addresses, object_strings(activity[key])...)
+	}
+	if object, ok := activity["object"].(map[string]any); ok {
+		for _, key := range []string{"to", "cc", "audience"} {
+			addresses = append(addresses, object_strings(object[key])...)
+		}
+	}
+	return addresses
+}
+
+// activitypub_for_followers says whether a shared-inbox activity is for its
+// actor's followers: addressed to the public or to the actor's followers
+// collection, the one its document names or, before that is read, the
+// /followers under its id; or of a kind that is for them by nature, carrying
+// no addressing of its own - a Delete, a Move, an Update of the actor. An
+// activity addressed only to people is for them alone. The actor's document
+// is read only where an address on its host could be its collection. The
+// error is why it could not be read.
+func activitypub_for_followers(ctx context.Context, remote string, kind string, activity map[string]any) (bool, error) {
+	switch kind {
+	case "Delete", "Move":
+		return true, nil
+	case "Update":
+		if activitypub_actor_of(activity["object"]) == remote {
+			return true, nil
+		}
+	}
+	addresses := activitypub_addresses(activity)
+	if activitypub_public(addresses) || slices.Contains(addresses, remote+"/followers") {
+		return true, nil
+	}
+	host := activitypub_host_of(remote)
+	unknown := false
+	for _, address := range addresses {
+		if address != remote && activitypub_host_of(address) == host {
+			unknown = true
+		}
+	}
+	if !unknown {
+		return false, nil
+	}
+	r, err := author_resolve(ctx, remote)
+	if err != nil {
+		return false, err
+	}
+	return r.Followers != "" && slices.Contains(addresses, r.Followers), nil
 }
 
 // activitypub_targets finds the accounts a shared-inbox activity is for: those
-// named by its object (a Follow), to, cc or audience, directly or as their
-// followers collection, and those following its actor, to whom a post
-// addressed to the actor's followers is delivered this way. A Delete names
-// only the public, so it is also for the accounts holding a copy of its
-// object, or for an actor deleting themselves, those they follow.
-func activitypub_targets(remote string, activity map[string]any) []*actor {
+// named by its object (a Follow, or the people and posts a Flag names), to, cc
+// or audience, directly or as their followers collection; and, apart, those
+// following its actor, to whom a post addressed to the actor's followers is
+// delivered this way (activitypub_for_followers). A Delete names only the
+// public, so it is also for the accounts holding a copy of its object, or for
+// an actor deleting themselves, those they follow.
+func activitypub_targets(remote string, activity map[string]any) ([]*actor, []*actor) {
 	seen := map[string]bool{}
 	var targets []*actor
 	add := func(a *actor) {
@@ -1578,9 +1825,6 @@ func activitypub_targets(remote string, activity map[string]any) []*actor {
 			seen[a.ID] = true
 			targets = append(targets, a)
 		}
-	}
-	for _, a := range activitypub_followers_of(remote) {
-		add(a)
 	}
 	if kind, _ := activity["type"].(string); kind == "Delete" {
 		object := activitypub_actor_of(activity["object"])
@@ -1612,7 +1856,9 @@ func activitypub_targets(remote string, activity map[string]any) []*actor {
 			targets = append(targets, a)
 		}
 	}
-	consider(activitypub_actor_of(activity["object"]))
+	for _, object := range activitypub_objects(activity["object"]) {
+		consider(object)
+	}
 	for _, key := range []string{"to", "cc", "audience"} {
 		for _, address := range object_strings(activity[key]) {
 			consider(address)
@@ -1630,55 +1876,55 @@ func activitypub_targets(remote string, activity map[string]any) []*actor {
 		// followers.
 		consider(activitypub_actor_of(object["inReplyTo"]))
 	}
-	return targets
+	taken := map[string]bool{}
+	for _, a := range targets {
+		taken[a.ID] = true
+	}
+	var followers []*actor
+	for _, a := range activitypub_followers_of(remote) {
+		if !taken[a.ID] {
+			taken[a.ID] = true
+			followers = append(followers, a)
+		}
+	}
+	return targets, followers
 }
 
 // activitypub_followers_of lists the live accounts here that follow a remote
 // actor, across users.
 func activitypub_followers_of(remote string) []*actor {
-	return activitypub_related(remote, "select account from following where actor=?")
+	return activitypub_related(remote, "following")
 }
 
 // activitypub_followed_by lists the live accounts here that a remote actor
 // follows, across users.
 func activitypub_followed_by(remote string) []*actor {
-	return activitypub_related(remote, "select account from followers where actor=?")
+	return activitypub_related(remote, "followers")
 }
 
-// activitypub_related lists the live accounts across users that a query of
-// each user's database names for a remote actor.
-func activitypub_related(remote string, query string) []*actor {
+// activitypub_related lists the live fediverse accounts across users whose
+// rows in one direction name a remote actor, from the index (follows).
+func activitypub_related(remote string, direction string) []*actor {
 	var found []*actor
-	rows, _ := networks_database().rows("select distinct user from actors where deleted=0 and network='fediverse'")
+	rows, _ := networks_database().rows("select account, user from follows where actor=? and direction=?", remote, direction)
 	quiet := activitypub_quiet()
+	live := map[string]bool{}
 	for _, row := range rows {
 		uid := row_string(row, "user")
 		if quiet[uid] {
 			continue
 		}
-		accounts := activitypub_user_rows(uid, query, remote)
-		if len(accounts) == 0 || activitypub_user_live(uid) == nil {
+		if _, known := live[uid]; !known {
+			live[uid] = activitypub_user_live(uid) != nil
+		}
+		if !live[uid] {
 			continue
 		}
-		for _, account := range accounts {
-			if a := actor_get(row_string(account, "account")); a != nil && a.Deleted == 0 && a.Network == "fediverse" {
-				found = append(found, a)
-			}
+		if a := actor_get(row_string(row, "account")); a != nil && a.Deleted == 0 && a.Network == "fediverse" && a.User == uid {
+			found = append(found, a)
 		}
 	}
 	return found
-}
-
-// activitypub_user_rows is a query of a user's database for a remote actor:
-// none for a user with no database.
-func activitypub_user_rows(uid string, query string, remote string) []map[string]any {
-	db := activitypub_user_database(uid)
-	if db == nil {
-		return nil
-	}
-	defer db.close()
-	rows, _ := db.rows(query, remote)
-	return rows
 }
 
 // activitypub_dispatch acts on one verified activity for one account: a
@@ -1710,6 +1956,7 @@ func activitypub_dispatch(ctx context.Context, user *User, a *actor, remote stri
 			return nil
 		}
 		db.exec("insert into followers (account, actor, inbox, shared, created) values (?, ?, ?, ?, ?) on conflict(account, actor) do update set inbox=excluded.inbox, shared=excluded.shared", a.ID, remote, r.Inbox, r.Shared, now())
+		follows_index(user, a.ID, remote)
 		mastodon_keep(user, a, r)
 		follow := map[string]any{"id": activity["id"], "type": "Follow", "actor": remote, "object": actor_id}
 		accept := map[string]any{
@@ -1730,6 +1977,7 @@ func activitypub_dispatch(ctx context.Context, user *User, a *actor, remote stri
 		}
 		if object["type"] == "Follow" && activitypub_actor_of(object["actor"]) == remote && activitypub_actor_of(object["object"]) == actor_id {
 			db.exec("delete from followers where account=? and actor=?", a.ID, remote)
+			follows_index(user, a.ID, remote)
 			mastodon_forget(user, remote)
 			return nil
 		}
@@ -1745,6 +1993,7 @@ func activitypub_dispatch(ctx context.Context, user *User, a *actor, remote stri
 		object, _ := activity["object"].(map[string]any)
 		if object != nil && object["type"] == "Follow" && activitypub_actor_of(object["actor"]) == actor_id {
 			db.exec("delete from following where account=? and actor=?", a.ID, remote)
+			follows_index(user, a.ID, remote)
 			return nil
 		}
 		inbound_add(user, a.ID, remote, kind, body)
@@ -1770,6 +2019,18 @@ func activitypub_dispatch(ctx context.Context, user *User, a *actor, remote stri
 			return nil
 		}
 		if activitypub_community_flagged(activity) {
+			return nil
+		}
+		// A report is about the account only where it names the account or
+		// one of its objects.
+		named := false
+		for _, object := range activitypub_objects(activity["object"]) {
+			if object == actor_id || strings.HasPrefix(object, actor_id+"/") {
+				named = true
+				break
+			}
+		}
+		if !named {
 			return nil
 		}
 		activitypub_report(ctx, user, a, actor_id, remote, activity)
@@ -1804,6 +2065,7 @@ func activitypub_forget(user *User, account string, remote string) {
 	defer db.close()
 	db.exec("delete from followers where account=? and actor=?", account, remote)
 	db.exec("delete from following where account=? and actor=?", account, remote)
+	follows_index(user, account, remote)
 	networks_database().exec("delete from copies where account=? and actor=?", account, remote)
 	mastodon_forget(user, remote)
 }
@@ -2048,9 +2310,10 @@ func activitypub_update_send(user *User, account string) int {
 }
 
 // activitypub_account_remove is the fediverse side of removing a hosted
-// account: a Delete of the actor goes to every follower's server, signed with
-// the key the tombstone keeps, and the id answers gone from now on. The
-// account's own rows go with the account.
+// account: a Delete of the actor goes to every follower's server and to each
+// person it follows, whose server then drops the follow, signed with the key
+// the tombstone keeps, and the id answers gone from now on. The account's own
+// rows go with the account.
 func activitypub_account_remove(user *User, id string) {
 	a := actor_get(id)
 	if a == nil || a.Network != "fediverse" || a.Deleted != 0 {
@@ -2072,6 +2335,13 @@ func activitypub_account_remove(user *User, id string) {
 			inboxes = append(inboxes, inbox)
 		}
 	}
+	followed, _ := db.rows("select inbox from following where account=?", a.ID)
+	for _, row := range followed {
+		if inbox := row_string(row, "inbox"); inbox != "" && !seen[inbox] {
+			seen[inbox] = true
+			inboxes = append(inboxes, inbox)
+		}
+	}
 	actor_remove(user, id)
 	if len(inboxes) > 0 {
 		activity := map[string]any{
@@ -2086,8 +2356,10 @@ func activitypub_account_remove(user *User, id string) {
 	}
 	db.exec("delete from followers where account=?", a.ID)
 	db.exec("delete from following where account=?", a.ID)
+	follows_index(user, a.ID, "")
 	db.exec("delete from objects where account=?", a.ID)
 	media_remove(user, a.ID)
+	lemmy_pictrs_account_gone(user, a.ID)
 	networks_database().exec("delete from inbound where account=?", a.ID)
 	networks_database().exec("delete from copies where account=?", a.ID)
 }

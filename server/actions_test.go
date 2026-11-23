@@ -156,6 +156,7 @@ func write_file_environment(t *testing.T, url string, hosted bool) (string, func
 			// declaration that grants the exemption.
 			a.domain = &DomainInfo{route: &DomainRouteInfo{owner: user}}
 			a.definition = &AppAction{Site: true}
+			c.Set("domain_route", &route{Path: "/"})
 		}
 
 		thread := &sl.Thread{Name: "test"}
@@ -279,7 +280,8 @@ func TestWriteFileDirectoryServesIndex(t *testing.T) {
 		t.Fatalf("writing file: %v", err)
 	}
 
-	w := serve("site")
+	// The path as a route hands it on for /files/site/: its trailing slash kept.
+	w := serve("site/")
 
 	if w.Code != 200 {
 		t.Errorf("status = %d, want 200", w.Code)

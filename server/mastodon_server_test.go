@@ -437,6 +437,7 @@ func create_mastodon_test_env(t *testing.T) (*User, *mastodon_feeds) {
 		apps_lock.Unlock()
 		mastodon_streams_lock.Lock()
 		mastodon_streams = map[string]map[*mastodon_stream]bool{}
+		mastodon_streams_token = map[string]map[*mastodon_stream]bool{}
 		mastodon_streams_lock.Unlock()
 	})
 	return alice, fake

@@ -179,7 +179,8 @@ var (
 	}
 
 	// AI calls, keyed on the account whose provider key is spent: 60 per hour.
-	// URL request rate limiter: 100 requests per minute per app
+	// URL request rate limiter: 100 requests per minute per app, unless the
+	// app's app.json declares its own budget (url_budget)
 	rate_limit_url = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   100,
@@ -401,6 +402,12 @@ func rate_limit_refuse(limiter *rate_limiter, key, what string) error {
 
 // Check if request is allowed; returns true if allowed, false if rate limited
 func (r *rate_limiter) allow(key string) bool {
+	return r.admit(key, r.limit)
+}
+
+// admit is allow against a limit the caller names for this key rather than
+// the limiter's own, for a budget a key declares for itself (url_budget).
+func (r *rate_limiter) admit(key string, limit int) bool {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
@@ -420,12 +427,43 @@ func (r *rate_limiter) allow(key string) bool {
 	}
 
 	// Within window, check limit
-	if entry.count >= r.limit {
+	if entry.count >= limit {
 		return false
 	}
 
 	entry.count++
 	return true
+}
+
+// url_budget_maximum bounds the budget an app may declare: an installed app is
+// trusted with its own users, not with this server's outbound capacity.
+const url_budget_maximum = 1000
+
+// url_budget is how many outbound mochi.url requests an app version may make
+// a minute: what its app.json declares under limits.url, at most
+// url_budget_maximum, or core's default when it declares none. One app serving
+// every buyer and seller of a marketplace calls a payment API per checkout,
+// and the default meant one busy minute refused the next customer's.
+func url_budget(av *AppVersion) int {
+	if av == nil || av.Limits.URL <= 0 {
+		return rate_limit_url.limit
+	}
+	if av.Limits.URL > url_budget_maximum {
+		return url_budget_maximum
+	}
+	return av.Limits.URL
+}
+
+// url_admit charges one outbound mochi.url request to the calling app, against
+// the budget of the version the call runs under. A call with no app context is
+// core's own and is not charged.
+func url_admit(t *sl.Thread) bool {
+	app := principal_app(t)
+	if app == nil {
+		return true
+	}
+	user, _ := principal_storage(t)
+	return rate_limit_url.admit(app.id, url_budget(app.active(user)))
 }
 
 // refund gives back one request allow counted against key in its current
@@ -501,6 +539,61 @@ func rate_limit_api_middleware(c *gin.Context) {
 		return
 	}
 
+	c.Next()
+}
+
+// rate_limit_flight_maximum is how many requests one address may have in
+// flight at once. The request budget counts requests as they start and says
+// nothing of how long each is held: a body sent a byte at a time keeps what
+// has arrived of it in memory, and an address that starts its budget's worth
+// and stalls each holds all of them for as long as it likes.
+const rate_limit_flight_maximum = 256
+
+// rate_limit_flight counts each address's requests in flight.
+var rate_limit_flight = struct {
+	lock  sync.Mutex
+	count map[string]int
+}{count: map[string]int{}}
+
+// rate_limit_flight_take counts one more request in flight for an address, or
+// reports false, counting nothing, when it already has its maximum.
+func rate_limit_flight_take(address string, maximum int) bool {
+	rate_limit_flight.lock.Lock()
+	defer rate_limit_flight.lock.Unlock()
+	if rate_limit_flight.count[address] >= maximum {
+		return false
+	}
+	rate_limit_flight.count[address]++
+	return true
+}
+
+// rate_limit_flight_release counts one request of an address's as finished.
+func rate_limit_flight_release(address string) {
+	rate_limit_flight.lock.Lock()
+	defer rate_limit_flight.lock.Unlock()
+	rate_limit_flight.count[address]--
+	if rate_limit_flight.count[address] <= 0 {
+		delete(rate_limit_flight.count, address)
+	}
+}
+
+// rate_limit_flight_middleware refuses a request from an address that already
+// has rate_limit_flight_maximum in flight, and counts each other one until its
+// handler returns. A websocket is not counted: it is held for the life of the
+// connection by design, and each user may hold only websockets_maximum.
+func rate_limit_flight_middleware(c *gin.Context) {
+	if c.GetHeader("Upgrade") != "" {
+		c.Next()
+		return
+	}
+	address := rate_limit_client_ip(c)
+	if !rate_limit_flight_take(address, rate_limit_flight_maximum) {
+		audit_rate_limit(address, "flight")
+		respond_error(c, http.StatusTooManyRequests, "rate_limit_exceeded_please_try_again_later", "errors.rate_limit_exceeded", nil)
+		c.Abort()
+		return
+	}
+	defer rate_limit_flight_release(address)
 	c.Next()
 }
 
@@ -732,6 +825,7 @@ func ratelimit_manager() {
 		rate_limit_api.cleanup()
 		rate_limit_static.cleanup()
 		rate_limit_host.cleanup()
+		rate_limit_provoked.cleanup()
 		account_login.cleanup()
 		account_shared.cleanup()
 		rate_limit_login.cleanup()

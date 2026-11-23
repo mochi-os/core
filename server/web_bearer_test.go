@@ -57,7 +57,7 @@ func web_bearer_env(t *testing.T) (*App, *User, string) {
 
 	n := now()
 	sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'bearer-test-secret-0123456789', ?, ?, '127.0.0.1', 'test')",
-		"bearer-user", "bearer-session", n+86400, n)
+		"bearer-user", session_hash("bearer-session"), n+86400, n)
 
 	version := &AppVersion{
 		Actions: map[string]AppAction{
@@ -159,8 +159,8 @@ func TestBearerGateRejectsCookieAlone(t *testing.T) {
 func TestBearerGateHoldsAnAssetTokenToReads(t *testing.T) {
 	app, _, session := web_bearer_env(t)
 
-	asset := auth_create_asset_token("bearer-user", session, app.id)
-	ordinary := auth_create_app_token("bearer-user", session, app.id)
+	asset := auth_create_asset_token("bearer-user", session_hash(session), app.id)
+	ordinary := auth_create_app_token("bearer-user", session_hash(session), app.id)
 	if asset == "" || ordinary == "" {
 		t.Fatal("could not mint the tokens")
 	}
@@ -300,9 +300,9 @@ func web_bearer_target(t *testing.T, app *App, session string, authorization str
 // no cookie, as a sandboxed app frame's do.
 func TestBearerGateSetsAsideAnotherAppsToken(t *testing.T) {
 	app, session := web_bearer_caller(t)
-	own := auth_create_app_token("bearer-user", session, app.id)
-	other := auth_create_app_token("bearer-user", session, "otherapp")
-	asset := auth_create_asset_token("bearer-user", session, "otherapp")
+	own := auth_create_app_token("bearer-user", session_hash(session), app.id)
+	other := auth_create_app_token("bearer-user", session_hash(session), "otherapp")
+	asset := auth_create_asset_token("bearer-user", session_hash(session), "otherapp")
 	if own == "" || other == "" || asset == "" {
 		t.Fatal("could not mint the tokens")
 	}
@@ -393,18 +393,18 @@ func web_bearer_two_users(t *testing.T) (*App, string, map[string]string, map[st
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists accesses (hash text primary key not null, user text not null, used integer not null default 0)")
 	n := now()
-	sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('other-user', 'other-session', 'other-test-secret-0123456789', ?, ?, '127.0.0.1', 'test')", n+86400, n)
+	sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('other-user', ?, 'other-test-secret-0123456789', ?, ?, '127.0.0.1', 'test')", session_hash("other-session"), n+86400, n)
 
 	victim := map[string]string{
-		"asset": auth_create_asset_token("bearer-user", session, app.id),
-		"app":   auth_create_app_token("bearer-user", session, app.id),
+		"asset": auth_create_asset_token("bearer-user", session_hash(session), app.id),
+		"app":   auth_create_app_token("bearer-user", session_hash(session), app.id),
 		// An app token for another app, as an image link copied before asset
 		// tokens carried one.
-		"elsewhere": auth_create_app_token("bearer-user", session, "otherapp"),
+		"elsewhere": auth_create_app_token("bearer-user", session_hash(session), "otherapp"),
 		"api":       token_create("bearer-user", app.id, "api", nil, 0, "", ""),
 	}
 	caller := map[string]string{
-		"app": auth_create_app_token("other-user", "other-session", app.id),
+		"app": auth_create_app_token("other-user", session_hash("other-session"), app.id),
 		"api": token_create("other-user", app.id, "api", nil, 0, "", ""),
 	}
 	for _, tokens := range []map[string]string{victim, caller} {
@@ -485,7 +485,7 @@ func TestBearerGateSessionBelongsToTheUser(t *testing.T) {
 	// Two connections of the victim, each from its own login session.
 	presence_lock.Lock()
 	presence_connections["bearer-user"] = map[string]*presence_connection{
-		"here":      {ID: "here", Session: session, Status: "online"},
+		"here":      {ID: "here", Session: session_hash(session), Status: "online"},
 		"elsewhere": {ID: "elsewhere", Session: "bearer-elsewhere", Status: "online"},
 	}
 	presence_lock.Unlock()

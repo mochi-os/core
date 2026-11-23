@@ -22,6 +22,7 @@ import (
 	"os"
 	"regexp"
 	rd "runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,10 +106,81 @@ func web_listen(addr string, maximum int) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	return web_bound(listener, maximum, web_connections_share(maximum)), nil
+}
+
+// web_connections_share is how many of the maximum connections one address may
+// hold at once: a thirty-second, and never fewer than 64 while the ceiling
+// allows that many. A browser opens a handful, and an office behind one address
+// a few hundred; one address with idle keep-alives in every slot would
+// otherwise leave the rest of the world waiting in the backlog.
+func web_connections_share(maximum int) int {
+	return min(maximum, max(64, maximum/32))
+}
+
+// web_bound bounds a listener to maximum connections at once, share of them
+// from any one address. Zero or below for maximum leaves it unbounded. A
+// connection from an address that already holds its share is closed as it is
+// accepted, holding no slot.
+func web_bound(listener net.Listener, maximum int, share int) net.Listener {
 	if maximum <= 0 {
-		return listener, nil
+		return listener
 	}
-	return netutil.LimitListener(listener, maximum), nil
+	return netutil.LimitListener(&web_shared{Listener: listener, share: share, held: map[string]int{}}, maximum)
+}
+
+// web_shared counts the connections each address holds on a listener.
+type web_shared struct {
+	net.Listener
+	share int
+	lock  sync.Mutex
+	held  map[string]int
+}
+
+// Accept returns the next connection from an address under its share, closing
+// any from an address at it.
+func (l *web_shared) Accept() (net.Conn, error) {
+	for {
+		connection, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		address := connection.RemoteAddr().String()
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			address = host
+		}
+		l.lock.Lock()
+		if l.held[address] >= l.share {
+			l.lock.Unlock()
+			connection.Close()
+			continue
+		}
+		l.held[address]++
+		l.lock.Unlock()
+		return &web_counted{Conn: connection, listener: l, address: address}, nil
+	}
+}
+
+// web_counted is a connection counted against its address's share until it
+// closes.
+type web_counted struct {
+	net.Conn
+	listener *web_shared
+	address  string
+	once     sync.Once
+}
+
+func (c *web_counted) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		c.listener.lock.Lock()
+		c.listener.held[c.address]--
+		if c.listener.held[c.address] <= 0 {
+			delete(c.listener.held, c.address)
+		}
+		c.listener.lock.Unlock()
+	})
+	return err
 }
 
 // web_connections_maximum is the configured ceiling, zero or below meaning
@@ -118,40 +190,110 @@ func web_connections_maximum() int {
 	return ini_int("web", "connections", web_connections_default)
 }
 
-// web_serve_tls serves HTTPS on :443 and ACME/redirect on :80. Not autotls: it
-// overwrites the tls.Config's GetCertificate with the bare autocert manager's,
-// discarding domains_get_certificate and every manually installed certificate.
-// Domain, verification and TLS checks stay with the manager's HostPolicy.
-func web_serve_tls(handler http.Handler) error {
-	tls_config := web_tls_config()
+// The kinds of socket web_start serves: the application in plain HTTP, the
+// application in HTTPS, and port 80 beside HTTPS, which answers ACME HTTP-01
+// challenges and redirects everything else to HTTPS.
+const (
+	web_plain    = "plain"
+	web_secure   = "secure"
+	web_redirect = "redirect"
+)
 
-	errors := make(chan error, 2)
+// web_endpoint is one socket web_start serves: its address and its kind.
+type web_endpoint struct {
+	address string
+	kind    string
+}
 
-	// HTTP-01 challenges and the plain-HTTP redirect, as autotls served them.
-	go func() {
-		s := web_server(":80", domains_acme_manager.HTTPHandler(http.HandlerFunc(web_redirect_https)))
-		listener, err := web_listen(":80", web_connections_maximum())
-		if err != nil {
-			errors <- err
-			return
+// web_endpoints is the sockets the configured listen address and ports call
+// for. HTTPS is served on 443 alone, and only where a domain is registered to
+// hold a certificate: ACME validates a domain on 443 and 80 and nowhere else.
+// While it is served, port 80 is the challenge and redirect listener, whether
+// or not it is listed, and is never also a plain listener: one serving the
+// application there would carry sessions in clear text. Every address is built
+// from listen, so a server limited to one interface is limited on each socket.
+func web_endpoints(listen string, ports []int, domains bool) []web_endpoint {
+	secure := domains && slices.Contains(ports, 443)
+	endpoints := []web_endpoint{}
+	seen := map[int]bool{}
+	for _, port := range ports {
+		if seen[port] {
+			continue
 		}
-		errors <- s.Serve(listener)
-	}()
-
-	go func() {
-		s := web_server(":443", handler)
-		s.TLSConfig = tls_config
-		listener, err := web_listen(":443", web_connections_maximum())
-		if err != nil {
-			errors <- err
-			return
+		seen[port] = true
+		switch {
+		case port == 443 && !domains:
+		case port == 443:
+			endpoints = append(endpoints, web_endpoint{address: net.JoinHostPort(listen, "443"), kind: web_secure})
+		case port == 80 && secure:
+		default:
+			endpoints = append(endpoints, web_endpoint{address: net.JoinHostPort(listen, strconv.Itoa(port)), kind: web_plain})
 		}
-		// The bound counts connections from accept, so one stalled in the TLS
-		// handshake occupies a slot exactly as a completed one does.
-		errors <- s.ServeTLS(listener, "", "")
-	}()
+	}
+	if secure {
+		endpoints = append(endpoints, web_endpoint{address: net.JoinHostPort(listen, "80"), kind: web_redirect})
+	}
+	return endpoints
+}
 
-	return <-errors
+// web_socket is an endpoint opened: the listener and the server that answers
+// on it.
+type web_socket struct {
+	endpoint web_endpoint
+	server   *http.Server
+	listener net.Listener
+}
+
+// web_open binds each endpoint and builds the server that answers on it,
+// without serving: handler answers the plain and secure sockets. An address
+// that cannot be bound is logged and left out, and the others are opened.
+func web_open(endpoints []web_endpoint, handler http.Handler) []web_socket {
+	sockets := []web_socket{}
+	for _, endpoint := range endpoints {
+		served := handler
+		if endpoint.kind == web_redirect {
+			// HTTP-01 challenges and the plain-HTTP redirect, as autotls
+			// served them.
+			served = domains_acme_manager.HTTPHandler(http.HandlerFunc(web_redirect_https))
+		}
+		server := web_server(endpoint.address, served)
+		if endpoint.kind == web_secure {
+			// Not autotls: it overwrites the tls.Config's GetCertificate with
+			// the bare autocert manager's, discarding domains_get_certificate
+			// and every manually installed certificate. Domain, verification
+			// and TLS checks stay with the manager's HostPolicy.
+			server.TLSConfig = web_tls_config()
+		}
+		listener, err := web_listen(endpoint.address, web_connections_maximum())
+		if err != nil {
+			warn("Unable to listen on %s: %v", endpoint.address, err)
+			continue
+		}
+		sockets = append(sockets, web_socket{endpoint: endpoint, server: server, listener: listener})
+	}
+	return sockets
+}
+
+// web_serve serves every socket, each in a goroutine of its own, and returns
+// the first error any of them ends with; nil at once when there are none.
+func web_serve(sockets []web_socket) error {
+	if len(sockets) == 0 {
+		return nil
+	}
+	ended := make(chan error, len(sockets))
+	for _, socket := range sockets {
+		go func() {
+			if socket.endpoint.kind == web_secure {
+				// The bound counts connections from accept, so one stalled in
+				// the TLS handshake occupies a slot exactly as a completed one
+				// does.
+				ended <- socket.server.ServeTLS(socket.listener, "", "")
+			} else {
+				ended <- socket.server.Serve(socket.listener)
+			}
+		}()
+	}
+	return <-ended
 }
 
 // web_tls_config builds the TLS configuration the HTTPS listener serves with.
@@ -476,6 +618,8 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 			}
 		}
 	}
+	// Core's own refusals below answer in this user's language (respond_error).
+	c.Set("mochi_user", user)
 
 	// Get the app version for this user (user preference or default)
 	av := a.active(user)
@@ -557,6 +701,7 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 	// whoever the request now runs as, before the account gates, the owner and
 	// the git routes below read the user.
 	if !same_user(user, bound) {
+		c.Set("mochi_user", user)
 		av = a.active(user)
 		if av == nil {
 			return false
@@ -749,11 +894,13 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 	// Check app-level requirements. Skipped for static files in shell mode, and
 	// for an action the app declared public: require.role and require.function
 	// both answer "is this app for this user", which a route serving anonymous
-	// callers by design has already said it does not ask.
+	// callers by design has already said it does not ask. A public asset route
+	// is public so a page's embedded bytes reach it with the URL's token, not
+	// for anyone at all, so a caller who is signed in is asked all the same.
 	//
 	// app_visible runs the app's own require.function; it is cached per user,
 	// so a burst of requests costs one call.
-	if !shell_static && !aa.Public && (!av.user_allowed(user) || !app_visible(av, user)) {
+	if !shell_static && (!aa.Public || (aa.Asset && user != nil)) && (!av.user_allowed(user) || !app_visible(av, user)) {
 		debug("403 access denied: app=%s action=%s user=%v", a.id, name, user != nil)
 		respond_error(c, http.StatusForbidden, "access_denied", "errors.access_denied", nil)
 		return true
@@ -774,12 +921,16 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		// The routing above resolved the entity by id or fingerprint, except
 		// when the URL carries git's customary ".git" suffix: that segment
 		// resolves to nothing, so the request arrives here with no entity and
-		// the caller's own owner. Resolve it now, owner included.
+		// the caller's own owner. Resolve it now, owner included: a repository
+		// whose owner is suspended is not found, as on every other route.
 		if e == nil {
 			if e = entity_by_any(strings.TrimSuffix(repo, ".git")); e != nil {
-				if o := user_owning_entity(e.ID); o != nil {
-					owner = o
+				o := user_owning_entity(e.ID)
+				if o == nil {
+					respond_error(c, http.StatusNotFound, "entity_not_found", "errors.entity_not_found", nil)
+					return true
 				}
+				owner = o
 			}
 		}
 		return git_http_handler(c, a, owner, user, e, aa.parameters["path"])
@@ -901,43 +1052,48 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		definition: aa,
 	}
 
-	for k, v := range aa.parameters {
-		action.inputs[k] = v
-	}
-
-	// Add entity to inputs when present (for entity-aware routing)
-	if e != nil && e.Class != "" {
-		action.inputs[e.Class] = e.ID
-	}
-
 	// Capture the raw body so a.body can return it for signature verification
 	// (Stripe webhooks), then restore Request.Body - io.ReadAll leaves it at EOF
-	// and breaks multipart and form parsing downstream.
+	// and breaks multipart and form parsing downstream. A body that could not be
+	// read whole - past its ceiling, past its deadline, or cut off - is refused
+	// rather than run as though it had been sent empty.
 	content_type := c.Request.Header.Get("Content-Type")
 	if c.Request.Body != nil && (strings.HasPrefix(content_type, "application/json") || strings.HasPrefix(content_type, "text/")) {
 		raw, err := io.ReadAll(c.Request.Body)
-		if err == nil {
-			action.body = string(raw)
-			c.Request.Body.Close()
-			c.Request.Body = io.NopCloser(bytes.NewReader(raw))
-			if strings.HasPrefix(content_type, "application/json") {
-				var data map[string]any
-				if jerr := json.Unmarshal(raw, &data); jerr == nil {
-					for key, value := range data {
-						action.inputs[key] = any_to_string(value)
-					}
+		if err != nil {
+			var exceeded *http.MaxBytesError
+			if errors.As(err, &exceeded) {
+				respond_error(c, http.StatusRequestEntityTooLarge, "body_too_large", "errors.body_too_large", nil)
+			} else {
+				respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+			}
+			return true
+		}
+		action.body = string(raw)
+		c.Request.Body.Close()
+		c.Request.Body = io.NopCloser(bytes.NewReader(raw))
+		if strings.HasPrefix(content_type, "application/json") {
+			var data map[string]any
+			if jerr := json.Unmarshal(raw, &data); jerr == nil {
+				for key, value := range data {
+					action.inputs[key] = any_to_string(value)
 				}
 			}
 		}
 	}
 
-	// A body key named after the routed entity's class would repoint the app at a
-	// different entity: a.input(class) would then disagree with a.entity, a.owner
-	// and the owner.db opened for the URL. An app that authorises on the route and
-	// queries on the input (or the reverse) is operating on two entities under one
-	// set of checks. Restore the route's value for EVERY caller - this was gated
-	// on an entity-bound token, but cookie and JWT callers merge a body too, and
-	// query and form values are already written before the route value.
+	// What the route matched is what the action reads: its parameters, then the
+	// routed entity, are written over any body key of the same name, for every
+	// caller. A body key could otherwise repoint a parameter core has already
+	// judged - an entity-bound token is checked against the identifier in the URL
+	// - or the routed entity itself, so that a.input(class) disagreed with
+	// a.entity, a.owner and the owner.db opened for the URL, and an app that
+	// authorises on the route and queries on the input operated on two entities
+	// under one set of checks. Query and form values are read only where inputs
+	// hold no value.
+	for k, v := range aa.parameters {
+		action.inputs[k] = v
+	}
 	if e != nil && e.Class != "" {
 		action.inputs[e.Class] = e.ID
 	}
@@ -975,7 +1131,7 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 				_ = c.Request.MultipartForm.RemoveAll()
 			}
 		}()
-		if err := c.Request.ParseMultipartForm(32 << 20); err != nil {
+		if err := c.Request.ParseMultipartForm(web_multipart_memory); err != nil {
 			// Only the size failure is answered here. Every other parse error
 			// is still left for the handler's own a.file()/form call to
 			// surface, preserving existing behaviour.
@@ -990,15 +1146,6 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 
 	// Check which engine the app uses, and run it
 	switch av.Architecture.Engine {
-	case "": // Internal app
-		if aa.internal_function == nil {
-			respond_error(c, http.StatusInternalServerError, "action_has_no_function", "errors.action_has_no_function", nil)
-			return true
-		}
-
-		aa.internal_function(&action)
-		c.JSON(http.StatusOK, nil)
-
 	case "starlark":
 		if aa.Function == "" {
 			respond_error(c, http.StatusInternalServerError, "action_has_no_function", "errors.action_has_no_function", nil)
@@ -1076,14 +1223,32 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 	return true
 }
 
-// Get user for session cookie and refresh it to extend expiry
+// web_auth answers the account the request's session cookie signs in. The
+// cookie is looked up once per request, and every later call reads the answer
+// kept on the context. The cookie is set only at sign-in: a session's expiry
+// is fixed then, and the cookie's lifetime matches it.
 func web_auth(c *gin.Context) *User {
-	session := web_cookie_get(c, "session", "")
-	user := user_by_login(session)
-	if user != nil {
-		// Refresh cookie to reset browser expiry limits
-		web_cookie_set(c, "session", session)
+	if held, found := c.Get("mochi_login"); found {
+		user, _ := held.(*User)
+		return user
 	}
+	user := user_by_login(web_cookie_get(c, "session", ""))
+	c.Set("mochi_login", user)
+	return user
+}
+
+// web_user is the account a request is known to run as, looked up no
+// further: the one web_action settled on, else the session cookie's once
+// web_auth has read it, else nil.
+func web_user(c *gin.Context) *User {
+	if c == nil {
+		return nil
+	}
+	held, found := c.Get("mochi_user")
+	if !found {
+		held, _ = c.Get("mochi_login")
+	}
+	user, _ := held.(*User)
 	return user
 }
 
@@ -1224,6 +1389,14 @@ func web_cookie_unset(c *gin.Context, name string) {
 // Security headers middleware
 func web_security_headers(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
+	// A browser that has reached the server over TLS keeps to TLS for a year,
+	// so a plain http:// link or typed address no longer reaches port 80, where
+	// anyone on the path can answer in place of the redirect. Only for this
+	// host: the names under it, hosted handles and users' domains, are not all
+	// this server's to promise for.
+	if c.Request.TLS != nil {
+		c.Header("Strict-Transport-Security", "max-age=31536000")
+	}
 	// Apps must be frameable by the shell (SAMEORIGIN).
 	// The shell page itself sets DENY in web_serve_shell().
 	c.Header("X-Frame-Options", "SAMEORIGIN")
@@ -1315,17 +1488,30 @@ func web_static_refund(c *gin.Context) {
 // keeps moving at any speed is never cut. A var so a test can shorten it.
 var web_body_idle = 2 * time.Minute
 
+// web_body_deadline is how long a body that is read whole into memory, one of
+// at most web_body_maximum, may take to arrive in all. A megabyte has no reason
+// to take minutes, and one that trickles a byte at a time under the idle bound
+// would hold what has arrived of it for as long as the client likes. Uploads
+// and pushed packs keep the idle bound alone. A var so a test can shorten it.
+var web_body_deadline = 30 * time.Second
+
 // web_idle_body moves the connection's read deadline web_body_idle on before
 // each read of a request body, and clears it when the body ends, so a client
 // that stops sending part way no longer holds its goroutine, descriptor and
-// part buffer for as long as it keeps the connection open.
+// part buffer for as long as it keeps the connection open. A deadline, when
+// set, is a moment no read may go past however recently the last one was.
 type web_idle_body struct {
 	body       io.ReadCloser
 	controller *http.ResponseController
+	deadline   time.Time
 }
 
 func (b *web_idle_body) Read(p []byte) (int, error) {
-	_ = b.controller.SetReadDeadline(time.Now().Add(web_body_idle))
+	deadline := time.Now().Add(web_body_idle)
+	if !b.deadline.IsZero() && b.deadline.Before(deadline) {
+		deadline = b.deadline
+	}
+	_ = b.controller.SetReadDeadline(deadline)
 	n, err := b.body.Read(p)
 	if err == io.EOF {
 		_ = b.controller.SetReadDeadline(time.Time{})
@@ -1347,6 +1533,13 @@ const web_body_maximum = 1 << 20 // 1MB
 // covers a form with several hundred of them.
 const web_multipart_framing = 64 << 10 // 64KB
 
+// web_multipart_memory is how much of a multipart body's file parts a parse
+// keeps in memory before it writes them to a temporary file. A part of any real
+// size goes to that file, which the in-flight budget and the storage quota
+// bound, so a request waiting on its upload holds a megabyte at most, not the
+// part. A part is read back from the file as from memory.
+const web_multipart_memory = 1 << 20 // 1MB
+
 // Request body size limit middleware (skip multipart/form-data for file uploads
 // and git pack data for push operations). A vCard or iCalendar body gets the
 // DAV ceiling: a card carries its photo inline. The XML bodies of PROPFIND and
@@ -1356,8 +1549,10 @@ func web_body_limit(c *gin.Context) {
 	// Every body that has content gets the idle bound, a pushed pack and an
 	// upload included. A websocket's upgrade carries none, so no deadline is
 	// set that would outlive the request on the websocket.
+	var idle *web_idle_body
 	if c.Request.ContentLength != 0 || len(c.Request.TransferEncoding) > 0 {
-		c.Request.Body = &web_idle_body{body: c.Request.Body, controller: http.NewResponseController(c.Writer)}
+		idle = &web_idle_body{body: c.Request.Body, controller: http.NewResponseController(c.Writer)}
+		c.Request.Body = idle
 	}
 	ct := c.GetHeader("Content-Type")
 	switch {
@@ -1368,6 +1563,8 @@ func web_body_limit(c *gin.Context) {
 		maximum := int64(web_body_maximum)
 		if m := engine_body_maximum(c.Request.URL.Path); m > 0 {
 			maximum = m
+		} else if idle != nil {
+			idle.deadline = time.Now().Add(web_body_deadline)
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maximum)
 	}
@@ -1552,11 +1749,12 @@ func web_read_refused(c *gin.Context, aa *AppAction, git bool) bool {
 	if web_serves_file(c, aa) || aa.Files != "" {
 		return false
 	}
-	return aa.Function != "" || aa.internal_function != nil
+	return aa.Function != ""
 }
 
 // same_user reports whether two users are the same account, nil being nobody.
-// web_auth answers a fresh value each call, so the pointers cannot say.
+// A token and the cookie each resolve a value of their own, so the pointers
+// cannot say.
 func same_user(a *User, b *User) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -2355,10 +2553,12 @@ func web_logout(c *gin.Context) {
 
 // Handle app paths
 // web_login_detour is the /login page an account that may load nothing else is
-// sent to instead of the shell, or "": a closing account to its reactivation
-// page, one mid-restore to the waiting page. Every app action refuses such an
-// account, the shell's own script and the menu's bundle included, so a shell
-// page served to it would be blank.
+// sent to instead of any page, or "": a closing account to its reactivation
+// page, one mid-restore to the waiting page, and one with no identity yet to
+// the page that names it. Every app action refuses the first two, the shell's
+// own script and the menu's bundle included, so a shell page served to them
+// would be blank. The shell is never served to the last, and a page served
+// without it would run top-level, beside the session cookie.
 func web_login_detour(u *User) string {
 	switch {
 	case u == nil:
@@ -2367,8 +2567,26 @@ func web_login_detour(u *User) string {
 		return app_login_route("closing")
 	case user_pending(u):
 		return app_login_route("restore")
+	case u.Identity == nil:
+		return app_login_route("identity")
 	}
 	return ""
+}
+
+// web_navigation reports whether a request asks for a page to show, as a
+// browser's navigation does: a GET for HTML, outside core's own routes and the
+// login app, on a host whose route serves a page of ours.
+func web_navigation(c *gin.Context) bool {
+	accept := c.GetHeader("Accept")
+	if c.Request.Method != http.MethodGet || !strings.Contains(accept, "text/html") || strings.Contains(accept, "application/json") {
+		return false
+	}
+	path := c.Request.URL.Path
+	if strings.HasPrefix(path, "/_/") || app_login_owns(strings.Trim(path, "/")) {
+		return false
+	}
+	method, _ := c.Get("domain_method")
+	return method != "redirect"
 }
 
 // web_action_answer is web_action where a route has nowhere else to go: a path
@@ -2393,29 +2611,19 @@ func web_path(c *gin.Context) {
 		return
 	}
 
-	// An account that may load only /login is redirected before the shell
-	// renders, or the shell loads and its gated fetches bounce it in a loop or
-	// leave it blank.
-	if web_should_serve_shell(c) {
-		raw := strings.Trim(c.Request.URL.Path, "/")
-		if !app_login_owns(raw) {
-			if route := web_login_detour(web_auth(c)); route != "" {
-				c.Redirect(http.StatusFound, route)
-				return
-			}
+	// An account that may load only /login is redirected before any page
+	// renders: the shell's gated fetches would bounce it in a loop or leave it
+	// blank, and an app's page served without the shell runs unsandboxed.
+	if web_navigation(c) {
+		if route := web_login_detour(web_auth(c)); route != "" {
+			c.Redirect(http.StatusFound, route)
+			return
 		}
 	}
 
 	// Shell intercept: serve shell page for top-level document navigations
 	if web_should_serve_shell(c) {
-		// Determine the app ID from the path for the shell
-		raw := strings.Trim(c.Request.URL.Path, "/")
-		app_name := ""
-		if raw != "" {
-			segments := strings.Split(raw, "/")
-			app_name = segments[0]
-		}
-		web_serve_shell(c, app_name)
+		web_serve_shell(c)
 		return
 	}
 
@@ -2469,8 +2677,14 @@ func web_path(c *gin.Context) {
 				respond_error(c, http.StatusNotFound, "entity_not_found", "errors.entity_not_found", nil)
 				return
 			}
-			// Use entity owner's preferences for class routing
+			// Use entity owner's preferences for class routing. An owner
+			// user_owning_entity does not answer for, a suspended one, has no
+			// entity here to serve.
 			owner := user_owning_entity(e.ID)
+			if owner == nil {
+				respond_error(c, http.StatusNotFound, "entity_not_found", "errors.entity_not_found", nil)
+				return
+			}
 			a := class_app_for(owner, e.Class)
 			if a == nil {
 				respond_error(c, http.StatusNotFound, "no_app_for_entity", "errors.no_app_for_entity", nil)
@@ -2544,8 +2758,13 @@ func web_path(c *gin.Context) {
 			second = segments[1]
 		}
 
-		// Route on /<app>/<entity>[/<action...>]
+		// Route on /<app>/<entity>[/<action...>]. An entity whose owner is
+		// suspended is not found, not taken for a remote one by the class route.
 		e := entity_by_any(second)
+		if e != nil && !user_active(e.User) {
+			respond_error(c, http.StatusNotFound, "entity_not_found", "errors.entity_not_found", nil)
+			return
+		}
 		if e != nil {
 			// Construct action with entity fingerprint prefix, same as direct entity routing
 			action := e.Fingerprint
@@ -2570,8 +2789,13 @@ func web_path(c *gin.Context) {
 	// Check for entity matching first segment
 	e := entity_by_any(first)
 	if e != nil {
-		// Use entity owner's preferences for class routing
+		// Use entity owner's preferences for class routing, where there is an
+		// owner to serve it: a suspended one's entities are not found.
 		owner := user_owning_entity(e.ID)
+		if owner == nil {
+			respond_error(c, http.StatusNotFound, "entity_not_found", "errors.entity_not_found", nil)
+			return
+		}
 		a := class_app_for(owner, e.Class)
 		if a == nil {
 			respond_error(c, http.StatusNotFound, "no_app_for_entity_class", "errors.no_app_for_class", nil)
@@ -2681,6 +2905,9 @@ func web_start() {
 	engines_start()
 	gin.DefaultWriter = log.Writer()
 	r := gin.New()
+	// A handler that parses a multipart body through gin keeps no more of it in
+	// memory than web_action does.
+	r.MaxMultipartMemory = web_multipart_memory
 	// Mochi terminates TLS itself and trusts no proxy. Gin's default trusts every
 	// source, letting any caller set their apparent address through
 	// X-Forwarded-For. If proxy support is added, this becomes a configured list
@@ -2715,6 +2942,7 @@ func web_start() {
 	r.Use(web_resource_guard)
 	r.Use(web_body_limit)
 	r.Use(rate_limit_api_middleware)
+	r.Use(rate_limit_flight_middleware)
 	if web_compress != "none" {
 		r.Use(web_compress_middleware)
 	}
@@ -2759,52 +2987,30 @@ func web_start() {
 	// All other paths are handled by web_path()
 	r.NoRoute(web_path)
 
-	// Check if HTTPS should be enabled (port 443 with domains configured)
-	domains := domain_list()
-	https := false
-	for _, port := range ports {
-		if port == 443 && len(domains) > 0 {
-			https = true
-			break
-		}
+	// HTTPS is served on 443 when a domain is registered to hold a certificate.
+	domains := len(domain_list()) > 0
+	if slices.Contains(ports, 443) && !domains {
+		warn("Port 443 configured but no domains in database, skipping HTTPS")
+	}
+	if domains && slices.Contains(ports, 443) && slices.Contains(ports, 80) {
+		info("Web port 80 answers ACME challenges and redirects to HTTPS while HTTPS is served, so it is not also a plain listener")
 	}
 
-	// Start listeners for each port
-	for i, port := range ports {
-		last := i == len(ports)-1
-
-		if port == 443 {
-			if len(domains) == 0 {
-				warn("Port 443 configured but no domains in database, skipping HTTPS")
-				continue
-			}
+	sockets := web_open(web_endpoints(listen, ports, domains), r)
+	for _, socket := range sockets {
+		switch socket.endpoint.kind {
+		case web_secure:
 			web_https = true
-			info("Web listening on %s:443 (HTTPS)", listen)
-			if last {
-				must(web_serve_tls(r))
-			} else {
-				go must(web_serve_tls(r))
-			}
-		} else {
-			addr := fmt.Sprintf("%s:%d", listen, port)
-			if https {
-				info("Web listening on %s (HTTP, ACME challenges)", addr)
-			} else {
-				info("Web listening on %s (HTTP)", addr)
-			}
-			s := web_server(addr, r)
-			listener, err := web_listen(addr, web_connections_maximum())
-			if err != nil {
-				warn("Unable to listen on %s: %v", addr, err)
-				continue
-			}
-			if last {
-				must(s.Serve(listener))
-			} else {
-				go must(s.Serve(listener))
-			}
+			info("Web listening on %s (HTTPS)", socket.endpoint.address)
+		case web_redirect:
+			info("Web listening on %s (HTTP, ACME challenges and redirect to HTTPS)", socket.endpoint.address)
+		default:
+			info("Web listening on %s (HTTP)", socket.endpoint.address)
 		}
 	}
+	// Each socket serves in a goroutine of its own, so every one starts; the
+	// first to fail stops the server, as the last listener's failure did.
+	must(web_serve(sockets))
 }
 
 // web_samesite_middleware refuses the cross-site credential-issuing POST.
@@ -2849,12 +3055,13 @@ func web_samesite_middleware(c *gin.Context) {
 	c.Next()
 }
 
-// web_session returns the session this request belongs to: the browser cookie,
-// or - for an app-token caller, which has no cookie - the session that signed
-// the bearer token. Empty for an anonymous request.
+// web_session returns the session this request belongs to, as sessions.code
+// stores it: the browser cookie's, or - for an app-token caller, which has no
+// cookie - the session that signed the bearer token. Empty for an anonymous
+// request.
 func web_session(c *gin.Context) string {
 	if session := web_cookie_get(c, "session", ""); session != "" {
-		return session
+		return session_hash(session)
 	}
 	header := c.GetHeader("Authorization")
 	if !strings.HasPrefix(header, "Bearer ") {
@@ -2879,23 +3086,26 @@ func web_session_held(c *gin.Context, user *User) string {
 		return ""
 	}
 	if session := web_cookie_get(c, "session", ""); session != "" && session_user(session) == user.UID {
-		return session
+		return session_hash(session)
 	}
 	header := c.GetHeader("Authorization")
 	if !strings.HasPrefix(header, "Bearer ") {
 		return ""
 	}
 	token := strings.TrimPrefix(header, "Bearer ")
-	if claims, err := jwt_verify_claims(token); err != nil || claims.User != user.UID {
+	// An asset token is not credited with its session either: it reads a
+	// link's worth of bytes, and a step-up bound to the session is not that.
+	if claims, err := jwt_verify_claims(token); err != nil || claims.User != user.UID || claims.Purpose != "" {
 		return ""
 	}
 	return jwt_session(token)
 }
 
-// session_user answers the account a live login session belongs to, or empty.
-func session_user(code string) string {
+// session_user answers the account the live session a cookie names belongs
+// to, or empty.
+func session_user(cookie string) string {
 	var s Session
-	if code == "" || !db_open("db/sessions.db").scan(&s, "select * from sessions where code=? and expires>=?", code, now()) {
+	if cookie == "" || !db_open("db/sessions.db").scan(&s, "select * from sessions where code=? and expires>=?", session_hash(cookie), now()) {
 		return ""
 	}
 	return s.User

@@ -365,7 +365,7 @@ func mastodon_notifications_of(c *gin.Context, s *mastodon_session, w mastodon_w
 				maximum = row_int(row, "number")
 			}
 			n := mastodon_alert(c, s, row)
-			if who, _ := n["account"].(map[string]any); n == nil || (w.person != "" && mastodon_string(who, "id") != w.person) {
+			if who, _ := n["account"].(map[string]any); n == nil || (w.person != "" && mastodon_string(who, "id") != w.person) || mastodon_alert_hidden(n) {
 				continue
 			}
 			out = append(out, n)
@@ -383,6 +383,13 @@ func mastodon_notifications_of(c *gin.Context, s *mastodon_session, w mastodon_w
 	return out, 0
 }
 
+// mastodon_alert_hidden says whether a filter hides a notification's status
+// among the notifications.
+func mastodon_alert_hidden(n map[string]any) bool {
+	status, _ := n["status"].(map[string]any)
+	return status != nil && mastodon_hidden(status, "notifications")
+}
+
 // mastodon_notification_rows are the notifications app's rows; a test
 // stands its own in.
 var mastodon_notification_rows = func(s *mastodon_session) []map[string]any {
@@ -395,6 +402,29 @@ var mastodon_notification_rows = func(s *mastodon_session) []map[string]any {
 		return nil
 	}
 	return mastodon_list(result)
+}
+
+// mastodon_notification_row is one of the notifications app's rows by its
+// id, or nil: asked of the app's get, or, where an app older than get has
+// none, found among its rows (mastodon_notification_rows).
+func mastodon_notification_row(s *mastodon_session, id string) map[string]any {
+	if a := app_for_service(s.user, "notifications"); a != nil {
+		if av := a.active(s.user); av != nil {
+			if _, declared := av.Functions["get"]; declared {
+				result, err := app_call_as_server(s.user, a, "get", Map{"id": id})
+				if err != nil {
+					return nil
+				}
+				return mastodon_map(result)
+			}
+		}
+	}
+	for _, row := range mastodon_notification_rows(s) {
+		if row_string(row, "id") == id {
+			return row
+		}
+	}
+	return nil
 }
 
 // mastodon_notifications_page answers a page of notifications, of the kinds
@@ -551,13 +581,20 @@ func mastodon_filtered(s *mastodon_session, text string) []any {
 	return out
 }
 
-// mastodon_hidden says whether a filter hides a status outright.
-func mastodon_hidden(status map[string]any) bool {
+// mastodon_hidden says whether a filter hides a status outright where it is
+// shown: a filter that hides, among whose contexts - home, notifications,
+// public, thread, account - that place is. A place no filter names, as the
+// favourites, the bookmarks and the conversations are, hides nothing; the
+// status carries what it matched either way, for clients to warn by.
+func mastodon_hidden(status map[string]any, context string) bool {
+	if context == "" {
+		return false
+	}
 	results, _ := status["filtered"].([]any)
 	for _, raw := range results {
 		result, _ := raw.(map[string]any)
 		filter, _ := result["filter"].(map[string]any)
-		if filter["filter_action"] == "hide" {
+		if filter["filter_action"] == "hide" && slices.Contains(object_strings(filter["context"]), context) {
 			return true
 		}
 	}
@@ -1267,7 +1304,7 @@ func mastodon_push(s *mastodon_session, notification map[string]any) {
 	for _, row := range rows {
 		alerts := map[string]bool{}
 		json.Unmarshal([]byte(row_string(row, "alerts")), &alerts)
-		if !alerts[kind] || row_string(row, "policy") == "none" {
+		if !alerts[kind] || !mastodon_policy_allows(s, row_string(row, "policy"), mastodon_string(account, "uri")) {
 			continue
 		}
 		hash := row_string(row, "token")
@@ -1306,39 +1343,103 @@ func mastodon_push(s *mastodon_session, notification map[string]any) {
 	}
 }
 
+// mastodon_policy_allows says whether a push subscription's policy lets a
+// notification from someone through: followed, only from those the account
+// follows; follower, only from those following it; none, from no one; all,
+// from everyone. Only someone on the fediverse, known by their actor's id,
+// is in the account's follows: a notification from someone in Mochi - a
+// person, a feed, a source - has no follow rows to be judged by, and is let
+// through.
+func mastodon_policy_allows(s *mastodon_session, policy string, person string) bool {
+	switch policy {
+	case "none":
+		return false
+	case "followed", "follower":
+		if !strings.HasPrefix(person, "https://") {
+			return true
+		}
+		db := db_user(s.user, "user")
+		defer db.close()
+		if policy == "followed" {
+			found, _ := db.exists("select 1 from following where account=? and actor=? and accepted>0", s.account, person)
+			return found
+		}
+		found, _ := db.exists("select 1 from followers where account=? and actor=?", s.account, person)
+		return found
+	}
+	return true
+}
+
 // === Streaming ===
 
 // A mastodon_stream is one client's streaming connection: the account, the
-// streams it follows, and its queue of events.
+// streams it follows, its queue of events, its token as the client sent it,
+// read again on each heartbeat, and ended, closed when its token is deleted.
 type mastodon_stream struct {
 	session *mastodon_session
 	lock    sync.Mutex
 	streams map[string]bool
 	events  chan []byte
+	bearer  string
+	ended   chan struct{}
+	ending  sync.Once
 }
 
+// end ends the connection.
+func (st *mastodon_stream) end() {
+	st.ending.Do(func() { close(st.ended) })
+}
+
+// mastodon_streams are the connections by user, and mastodon_streams_token
+// by their token's hash.
 var mastodon_streams = map[string]map[*mastodon_stream]bool{}
+var mastodon_streams_token = map[string]map[*mastodon_stream]bool{}
 var mastodon_streams_lock sync.Mutex
 
-// mastodon_stream_add and mastodon_stream_remove keep the registry of
-// connections by user.
+// mastodon_stream_add and mastodon_stream_remove keep the registries of
+// connections.
 func mastodon_stream_add(st *mastodon_stream) {
 	mastodon_streams_lock.Lock()
 	defer mastodon_streams_lock.Unlock()
-	uid := st.session.user.UID
+	uid, hash := st.session.user.UID, st.session.token.Hash
 	if mastodon_streams[uid] == nil {
 		mastodon_streams[uid] = map[*mastodon_stream]bool{}
 	}
 	mastodon_streams[uid][st] = true
+	if mastodon_streams_token[hash] == nil {
+		mastodon_streams_token[hash] = map[*mastodon_stream]bool{}
+	}
+	mastodon_streams_token[hash][st] = true
 }
 
 func mastodon_stream_remove(st *mastodon_stream) {
 	mastodon_streams_lock.Lock()
 	defer mastodon_streams_lock.Unlock()
-	uid := st.session.user.UID
+	uid, hash := st.session.user.UID, st.session.token.Hash
 	delete(mastodon_streams[uid], st)
 	if len(mastodon_streams[uid]) == 0 {
 		delete(mastodon_streams, uid)
+	}
+	delete(mastodon_streams_token[hash], st)
+	if len(mastodon_streams_token[hash]) == 0 {
+		delete(mastodon_streams_token, hash)
+	}
+}
+
+// mastodon_token_ended ends what a deleted token of a user's held: its
+// streaming connections, and its push subscription.
+func mastodon_token_ended(uid string, hash string) {
+	mastodon_streams_lock.Lock()
+	var ending []*mastodon_stream
+	for st := range mastodon_streams_token[hash] {
+		ending = append(ending, st)
+	}
+	mastodon_streams_lock.Unlock()
+	for _, st := range ending {
+		st.end()
+	}
+	if user := user_by_uid(uid); user != nil {
+		db_user_brief(user, "networks").exec("delete from subscriptions where token=?", hash)
 	}
 }
 
@@ -1353,18 +1454,82 @@ func mastodon_streams_of(uid string) []*mastodon_stream {
 	return out
 }
 
-// mastodon_stream_name is a stream as a connection names it, with its tag or
-// list.
-func mastodon_stream_name(stream string, tag string, list string) string {
+// mastodon_stream_maximum is how many streams one connection may follow.
+const mastodon_stream_maximum = 32
+
+// mastodon_heartbeat is how often a connection is kept alive and its token
+// read again. A variable so tests can shorten it.
+var mastodon_heartbeat = 30 * time.Second
+
+// mastodon_tag_maximum is the longest tag a hashtag stream may name.
+const mastodon_tag_maximum = 100
+
+// A mastodon_refusal is why a connection may not follow a stream, as
+// Mastodon's streaming server answers it.
+type mastodon_refusal struct {
+	status  int
+	message string
+}
+
+// mastodon_stream_name is a stream a connection asks for, by its name, tag
+// and list number, as events are sent to it: a hashtag's by its tag in
+// lowercase, a list's by its feed. Or why the session may not follow it: a
+// stream the interface does not know, a hashtag with no tag or a longer one
+// than a tag can be, a list the account has not, or a stream its token's
+// scopes do not read - the notifications read:notifications, the rest
+// read:statuses, as their routes need.
+func mastodon_stream_name(s *mastodon_session, stream string, tag string, list string) (string, *mastodon_refusal) {
+	name, scope := "", "read:statuses"
 	switch stream {
-	case "hashtag", "hashtag:local":
-		return "hashtag:" + strings.ToLower(tag)
-	case "list":
-		return "list:" + list
+	case "user", "public", "direct":
+		name = stream
+	case "user:notification":
+		name, scope = stream, "read:notifications"
 	case "public:local", "public:remote", "public:media", "public:local:media", "public:remote:media":
-		return "public"
+		name = "public"
+	case "hashtag", "hashtag:local":
+		tag = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(tag), "#"))
+		if tag == "" {
+			return "", &mastodon_refusal{http.StatusBadRequest, "No tag for stream provided"}
+		}
+		if utf8.RuneCountInString(tag) > mastodon_tag_maximum || strings.ContainsAny(tag, " \t\r\n#") {
+			return "", &mastodon_refusal{http.StatusBadRequest, "The tag is invalid"}
+		}
+		name = "hashtag:" + tag
+	case "list":
+		feed := mastodon_key(s.user, "list", list)
+		if feed == "" {
+			return "", &mastodon_refusal{http.StatusNotFound, "List not found"}
+		}
+		name = "list:" + feed
+	default:
+		return "", &mastodon_refusal{http.StatusBadRequest, "Unknown stream type"}
 	}
-	return stream
+	if !mastodon_scoped(s.token, scope) {
+		return "", &mastodon_refusal{http.StatusForbidden, "This action is outside the authorized scopes"}
+	}
+	return name, nil
+}
+
+// follow adds a stream to those the connection follows: false where it
+// follows as many as it may.
+func (st *mastodon_stream) follow(name string) bool {
+	st.lock.Lock()
+	defer st.lock.Unlock()
+	if !st.streams[name] && len(st.streams) >= mastodon_stream_maximum {
+		return false
+	}
+	st.streams[name] = true
+	return true
+}
+
+// refuse tells the connection's client why a stream may not be followed.
+func (st *mastodon_stream) refuse(refused *mastodon_refusal) {
+	message, _ := json.Marshal(map[string]any{"error": refused.message, "status": refused.status})
+	select {
+	case st.events <- message:
+	default:
+	}
 }
 
 // send queues an event for streams of the connection's that want it.
@@ -1391,21 +1556,34 @@ func (st *mastodon_stream) send(streams []string, event string, payload string) 
 // client subscribes and unsubscribes to streams by message, or a stream of
 // server-sent events for one stream named by the path.
 func mastodon_streaming(c *gin.Context, parts []string) {
-	s := mastodon_authenticate(c, "read:statuses")
+	s := mastodon_authenticate(c, "")
 	if s == nil {
 		return
 	}
-	st := &mastodon_stream{session: s, streams: map[string]bool{}, events: make(chan []byte, 64)}
-	if name := strings.Join(parts, ":"); name != "" {
-		st.streams[mastodon_stream_name(name, c.Query("tag"), c.Query("list"))] = true
-	} else if stream := c.Query("stream"); stream != "" {
-		st.streams[mastodon_stream_name(stream, c.Query("tag"), mastodon_key(s.user, "list", c.Query("list")))] = true
+	if !mastodon_scoped(s.token, "read:statuses") && !mastodon_scoped(s.token, "read:notifications") {
+		mastodon_error(c, http.StatusForbidden, "This action is outside the authorized scopes")
+		return
 	}
-	if st.streams["user"] {
-		st.streams["user:notification"] = true
+	st := &mastodon_stream{session: s, streams: map[string]bool{}, events: make(chan []byte, 64), bearer: mastodon_bearer(c), ended: make(chan struct{})}
+	stream := strings.Join(parts, ":")
+	if stream == "" {
+		stream = c.Query("stream")
+	}
+	if stream != "" {
+		name, refused := mastodon_stream_name(s, stream, c.Query("tag"), c.Query("list"))
+		if refused != nil {
+			mastodon_error(c, refused.status, refused.message)
+			return
+		}
+		st.follow(name)
 	}
 	mastodon_stream_add(st)
 	defer mastodon_stream_remove(st)
+	// A token deleted since is told by st.ended; one past its expiry, or
+	// gone however it went, is found on the heartbeat.
+	valid := func() bool {
+		return token_lookup(st.bearer) != nil
+	}
 	if strings.EqualFold(c.GetHeader("Upgrade"), "websocket") {
 		accept := &websocket.AcceptOptions{InsecureSkipVerify: true}
 		if protocol := c.GetHeader("Sec-WebSocket-Protocol"); protocol != "" {
@@ -1437,25 +1615,30 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 				if json.Unmarshal(data, &message) != nil {
 					continue
 				}
-				name := mastodon_stream_name(message.Stream, message.Tag, mastodon_key(s.user, "list", message.List))
-				st.lock.Lock()
+				name, refused := mastodon_stream_name(s, message.Stream, message.Tag, message.List)
 				switch message.Type {
 				case "subscribe":
-					st.streams[name] = true
-					if name == "user" {
-						st.streams["user:notification"] = true
+					if refused != nil {
+						st.refuse(refused)
+					} else if !st.follow(name) {
+						st.refuse(&mastodon_refusal{http.StatusBadRequest, "Too many streams"})
 					}
 				case "unsubscribe":
-					delete(st.streams, name)
+					if refused == nil {
+						st.lock.Lock()
+						delete(st.streams, name)
+						st.lock.Unlock()
+					}
 				}
-				st.lock.Unlock()
 			}
 		}()
-		heartbeat := time.NewTicker(30 * time.Second)
+		heartbeat := time.NewTicker(mastodon_heartbeat)
 		defer heartbeat.Stop()
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-st.ended:
 				return
 			case message := <-st.events:
 				write, done := context.WithTimeout(ctx, websocket_write_timeout)
@@ -1465,6 +1648,9 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 					return
 				}
 			case <-heartbeat.C:
+				if !valid() {
+					return
+				}
 				ping, done := context.WithTimeout(ctx, websocket_write_timeout)
 				err := ws.Ping(ping)
 				done()
@@ -1479,12 +1665,14 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 	c.Header("Cache-Control", "no-cache")
 	c.Status(http.StatusOK)
 	c.Writer.Flush()
-	heartbeat := time.NewTicker(30 * time.Second)
+	heartbeat := time.NewTicker(mastodon_heartbeat)
 	defer heartbeat.Stop()
 	ctx := c.Request.Context()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-st.ended:
 			return
 		case message := <-st.events:
 			var event struct {
@@ -1495,6 +1683,9 @@ func mastodon_streaming(c *gin.Context, parts []string) {
 			fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event.Event, event.Payload)
 			c.Writer.Flush()
 		case <-heartbeat.C:
+			if !valid() {
+				return
+			}
 			fmt.Fprint(c.Writer, ":thump\n\n")
 			c.Writer.Flush()
 		}
@@ -1565,21 +1756,20 @@ func mastodon_heard_direct(streams []*mastodon_stream, id string) {
 }
 
 // mastodon_heard_notification tells each of the user's accounts' clients of
-// a new notification: by streaming and by push.
+// a new notification: by streaming, to those whose tokens read
+// notifications, and by push; neither where a filter hides it among the
+// notifications. The notification is read once, for every account.
 func mastodon_heard_notification(user *User, id string) {
+	var row map[string]any
 	for _, account := range accounts_hosted(user, "fediverse") {
 		s := mastodon_session_for(user, account)
 		if s == nil {
 			continue
 		}
-		var row map[string]any
-		for _, r := range mastodon_notification_rows(s) {
-			if row_string(r, "id") == id {
-				row = r
-			}
-		}
 		if row == nil {
-			return
+			if row = mastodon_notification_row(s, id); row == nil {
+				return
+			}
 		}
 		answer := mastodon_resolve_rows(s, []map[string]any{row})[0]
 		if answer == nil {
@@ -1591,12 +1781,12 @@ func mastodon_heard_notification(user *User, id string) {
 		}
 		kept, _ := db_user_brief(user, "networks").row("select * from alerts where account=? and row=? and event=?", s.account, row_string(row, "id"), row_string(row, "event"))
 		n := mastodon_alert(nil, s, kept)
-		if kept == nil || n == nil {
+		if kept == nil || n == nil || mastodon_alert_hidden(n) {
 			continue
 		}
 		payload, _ := json.Marshal(n)
 		for _, st := range mastodon_streams_of(user.UID) {
-			if st.session.account == s.account {
+			if st.session.account == s.account && mastodon_scoped(st.session.token, "read:notifications") {
 				st.send([]string{"user", "user:notification"}, "notification", string(payload))
 			}
 		}
@@ -1605,7 +1795,9 @@ func mastodon_heard_notification(user *User, id string) {
 }
 
 // mastodon_heard_post tells streaming connections of a post made, changed or
-// deleted in a feed the user follows.
+// deleted in a feed the user follows: on the streams of the home timeline
+// and the lists unless a filter hides it at home, and on the public and
+// hashtag streams unless one hides it in public.
 func mastodon_heard_post(streams []*mastodon_stream, kind string, id string) {
 	for _, st := range streams {
 		s := st.session
@@ -1632,10 +1824,16 @@ func mastodon_heard_post(streams []*mastodon_stream, kind string, id string) {
 		}
 		status := statuses[0].(map[string]any)
 		payload, _ := json.Marshal(status)
-		names := []string{"user", "public", "list:" + mastodon_string(posts[0], "feed")}
-		for _, tag := range status["tags"].([]any) {
-			if t, ok := tag.(map[string]any); ok {
-				names = append(names, "hashtag:"+mastodon_string(t, "name"))
+		var names []string
+		if !mastodon_hidden(status, "home") {
+			names = append(names, "user", "list:"+mastodon_string(posts[0], "feed"))
+		}
+		if !mastodon_hidden(status, "public") {
+			names = append(names, "public")
+			for _, tag := range status["tags"].([]any) {
+				if t, ok := tag.(map[string]any); ok {
+					names = append(names, "hashtag:"+mastodon_string(t, "name"))
+				}
 			}
 		}
 		event := "update"

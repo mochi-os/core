@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	// The zone database travels with the binary: a calendar object names its
@@ -54,7 +55,7 @@ func main() {
 		// main_serve() to completion already.
 		return
 	}
-	code := main_serve(nil)
+	code := main_serve(nil, nil)
 	if code != 0 {
 		os.Exit(code)
 	}
@@ -84,16 +85,26 @@ func server_arguments(arguments []string, default_config string, output io.Write
 // main_failure logs a failure that stops the server before
 // windows_service_redirect_logs has given a Windows service a log file, and
 // writes it to the Windows event log too, the only place such a service's
-// operator can read it.
+// operator can read it. Before the data directory is secured the warning is
+// not e-mailed (data_secured), so a failure there opens nothing in it.
 func main_failure(format string, values ...any) {
 	warn(format, values...)
 	windows_service_event(fmt.Sprintf(format, values...))
 }
 
+// data_secured is set once directories_secure has passed the data directory.
+// Until then nothing may open anything in it by name: on Windows any local
+// account may have planted an entry there that the lock refuses or replaces.
+// The settings, which live there, read as their defaults until it is set, and
+// warn e-mails no one, since the mail names the host from the settings.
+var data_secured atomic.Bool
+
 // main_serve runs the full server lifecycle and returns the exit code. The
-// optional ready callback fires once the server is serving; the Windows service
-// handler uses it to reach Running. Pass nil in interactive mode.
-func main_serve(ready func()) int {
+// optional ready callback fires once the server is serving, and the optional
+// pending one every few seconds while the data and cache directories are
+// locked; the Windows service handler uses them to reach Running and to report
+// its progress while it starts. Pass nil for both in interactive mode.
+func main_serve(ready, pending func()) int {
 	// Platform-aware default paths, shared with mochictl
 	default_config := paths.Config()
 	default_cache := paths.Cache()
@@ -146,15 +157,16 @@ func main_serve(ready func()) int {
 		main_failure("directories.ensure failed: %v", err)
 		return 1
 	}
-	protected, err := directories_secure(data_dir)
+	protected, err := directories_secure(data_dir, directories_replace, pending)
 	if err != nil {
 		main_failure("Unable to secure the data directory: %v", directories_hint(err))
 		return 1
 	}
+	data_secured.Store(true)
 	// The cache holds what apps fetch and what uploads spool to, which a link
 	// planted there would carry wherever it points, so it is secured as the data
-	// directory is, before anything writes there.
-	cached, err := directories_secure(cache_dir)
+	// directory is, before anything writes there. A first lock clears it.
+	cached, err := directories_secure(cache_dir, directories_clear, pending)
 	if err != nil {
 		main_failure("Unable to secure the cache directory: %v", directories_hint(err))
 		return 1

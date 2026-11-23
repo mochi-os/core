@@ -1296,3 +1296,219 @@ func TestDavCollectionsAnswerTheirChangeTag(t *testing.T) {
 		}
 	}
 }
+
+// dav_test_put stores a calendar object by a raw PUT, as a client sends it,
+// and answers the status.
+func dav_test_put(t *testing.T, server *httptest.Server, name string, text string) int {
+	t.Helper()
+	r := dav_raw(t, server, "PUT", "/people/caldav/fp1/calendars/main/"+name+".ics", text, map[string]string{"Content-Type": "text/calendar"})
+	io.Copy(io.Discard, r.Body)
+	return r.StatusCode
+}
+
+// dav_test_query sends a calendar-query whose VEVENT filter carries the
+// given time-range attributes, and answers the status and the names of the
+// objects listed.
+func dav_test_query(t *testing.T, server *httptest.Server, attributes string) (int, []string) {
+	t.Helper()
+	body := `<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/></D:prop>` +
+		`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range ` + attributes + `/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`
+	r := dav_raw(t, server, "REPORT", "/people/caldav/fp1/calendars/main/", body, map[string]string{"Content-Type": "application/xml", "Depth": "1"})
+	answer, _ := io.ReadAll(r.Body)
+	var names []string
+	for _, part := range strings.Split(string(answer), "/people/caldav/fp1/calendars/main/")[1:] {
+		if name, _, found := strings.Cut(part, ".ics<"); found {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return r.StatusCode, names
+}
+
+// A time-range with a start and no end runs to the end of time, as a client
+// syncing from some days ago asks (RFC 4791 9.9): it lists a weekly event
+// whose later occurrences fall after the start, and the app is handed the
+// start alone. Each end alone is a range.
+func TestDavCalendarQueryOpenRange(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_test_server(t, "caldav", fake)
+	// Weekly on Tuesdays from 8 September, four times: 8, 15, 22 and 29.
+	if status := dav_test_put(t, server, "weekly", dav_test_event); status != http.StatusCreated {
+		t.Fatalf("put: %d", status)
+	}
+	for _, c := range []struct {
+		name       string
+		attributes string
+		want       []string
+	}{
+		{"THE POINT: start only, from the third week", `start="20260921T000000Z"`, []string{"weekly"}},
+		{"start only, after the last occurrence", `start="20261001T000000Z"`, nil},
+		{"end only, before the first", `end="20260907T000000Z"`, nil},
+		{"end only, after the first", `end="20260909T000000Z"`, []string{"weekly"}},
+	} {
+		fake.calls, fake.arguments = nil, nil
+		status, names := dav_test_query(t, server, c.attributes)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+		if c.attributes == `start="20260921T000000Z"` {
+			for i, function := range fake.calls {
+				args := fake.arguments[i]
+				if _, found := args["finish"]; function == "dav/objects" && (found || args["start"] != time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC).Unix()) {
+					t.Errorf("the app was asked for %v, want the start alone", args)
+				}
+			}
+		}
+	}
+}
+
+// One event whose EXDATE holds a comma list, as the web client writes it when
+// a second occurrence is deleted, is read whole: the weeks it removes are not
+// listed, the others are, and the rest of the calendar still answers.
+func TestDavCalendarQueryReadsAnExceptionList(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_test_server(t, "caldav", fake)
+	listed := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:ex1\r\nDTSTAMP:20260901T000000Z\r\n" +
+		"DTSTART;TZID=Europe/London:20260907T090000\r\nDTEND;TZID=Europe/London:20260907T100000\r\nSUMMARY:Excepted\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\n" +
+		"EXDATE;TZID=Europe/London:20260914T090000,20260921T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	for name, text := range map[string]string{"listed": listed, "weekly": dav_test_event} {
+		if status := dav_test_put(t, server, name, text); status != http.StatusCreated {
+			t.Fatalf("put %s: %d", name, status)
+		}
+	}
+	for _, c := range []struct {
+		name       string
+		attributes string
+		want       []string
+	}{
+		{"THE POINT: the second week, which the list removes", `start="20260914T000000Z" end="20260921T000000Z"`, []string{"weekly"}},
+		{"the third week, which the list removes", `start="20260921T000000Z" end="20260922T000000Z"`, nil},
+		{"the first week, which it keeps", `start="20260907T000000Z" end="20260908T000000Z"`, []string{"listed"}},
+		{"the fourth week, which it keeps", `start="20260928T000000Z" end="20260929T000000Z"`, []string{"listed"}},
+	} {
+		status, names := dav_test_query(t, server, c.attributes)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+	}
+}
+
+// A series with an override for this and future occurrences is listed where
+// the override moved each of them, and not for the slots they left.
+func TestDavCalendarQueryFollowsARangeOverride(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_test_server(t, "caldav", fake)
+	if status := dav_test_put(t, server, "ranged", ical_test_ranged); status != http.StatusCreated {
+		t.Fatalf("put: %d", status)
+	}
+	for _, c := range []struct {
+		name       string
+		attributes string
+		want       []string
+	}{
+		{"THE POINT: a slot the future override took", `start="20260928T090000Z" end="20260928T100000Z"`, nil},
+		{"where the future override moved it", `start="20260928T103000Z" end="20260928T120000Z"`, []string{"ranged"}},
+		{"where a later future override moved one earlier", `start="20261019T073000Z" end="20261019T083000Z"`, []string{"ranged"}},
+	} {
+		status, names := dav_test_query(t, server, c.attributes)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+	}
+}
+
+// A series with an occurrence moved by an override is listed for the
+// override's time and the series' others, and not for the slot the override
+// replaced, which none of its instances fills.
+func TestDavCalendarQueryLeavesOutAReplacedOccurrence(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_test_server(t, "caldav", fake)
+	moved := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:mv1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nSUMMARY:Series\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:mv1\r\nDTSTAMP:20260901T000000Z\r\nRECURRENCE-ID:20260914T090000Z\r\nDTSTART:20260915T090000Z\r\nDTEND:20260915T100000Z\r\nSUMMARY:Series (moved)\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+	if status := dav_test_put(t, server, "moved", moved); status != http.StatusCreated {
+		t.Fatalf("put: %d", status)
+	}
+	for _, c := range []struct {
+		name       string
+		attributes string
+		want       []string
+	}{
+		{"THE POINT: the replaced slot", `start="20260914T000000Z" end="20260915T000000Z"`, nil},
+		{"the override's own time", `start="20260915T000000Z" end="20260916T000000Z"`, []string{"moved"}},
+		{"an occurrence left in place", `start="20260921T000000Z" end="20260922T000000Z"`, []string{"moved"}},
+	} {
+		status, names := dav_test_query(t, server, c.attributes)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+	}
+}
+
+// The objects of one query spend one budget: an object whose walk would take
+// more than the query has left is left out, and what it walked is spent.
+func TestDavCalendarQuerySpendsOneBudget(t *testing.T) {
+	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:o1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:19700105T090000Z\r\nDTEND:19700105T100000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	co := &caldav.CalendarObject{Path: "old.ics", Data: cal}
+	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
+		Name:  ical.CompEvent,
+		Start: time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC),
+		End:   time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC),
+	}}}}
+	budget := ical_budget_query
+	if !dav_query_matches(query, co, &budget) {
+		t.Fatal("a weekly event from 1970 did not match a week it falls in")
+	}
+	spent := ical_budget_query - budget
+	if spent <= 0 {
+		t.Fatalf("the walk spent %d steps", spent)
+	}
+	budget = spent / 2
+	if dav_query_matches(query, co, &budget) || budget != 0 {
+		t.Errorf("THE POINT: with half the steps it needs left the object matched, or left %d", budget)
+	}
+}
+
+// An object the app holds that cannot be read, or holds nothing, is left out
+// of a query's answer, never the reason it fails.
+func TestDavCalendarQueryLeavesOutAnUnreadableObject(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_test_server(t, "caldav", fake)
+	if status := dav_test_put(t, server, "weekly", dav_test_event); status != http.StatusCreated {
+		t.Fatalf("put: %d", status)
+	}
+	fake.objects["main"]["broken"] = map[string]any{"name": "broken", "etag": "e", "updated": int64(1),
+		"ics": "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:b1\r\nDTSTART:20260915T090000Z\r\nATTENDEE;CN=Jo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"}
+	fake.objects["main"]["empty"] = map[string]any{"name": "empty", "etag": "e", "updated": int64(1), "ics": ""}
+	status, names := dav_test_query(t, server, `start="20260914T000000Z" end="20260921T000000Z"`)
+	if status != http.StatusMultiStatus || strings.Join(names, " ") != "weekly" {
+		t.Fatalf("query: %d %v, want weekly alone", status, names)
+	}
+}
+
+// A body that does not parse is the client's error: a line that ends inside
+// its parameters, a quoted value followed by text, and components nested past
+// the bound each answer 400, where the decoder's panic answered 500.
+func TestDavPutRefusesAnUnreadableBody(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_test_server(t, "caldav", fake)
+	event := func(line string) string {
+		return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:p1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260901T090000Z\r\n" + line + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	}
+	deep := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + strings.Repeat("BEGIN:X-A\r\n", 100) + strings.Repeat("END:X-A\r\n", 100) + "END:VCALENDAR\r\n"
+	for name, text := range map[string]string{"unterminated": event("ATTENDEE;CN=Jo"), "quoted": event(`X;A="b"c:d`), "deep": deep} {
+		if status := dav_test_put(t, server, name, text); status != http.StatusBadRequest {
+			t.Errorf("%s: %d, want 400", name, status)
+		}
+		if fake.objects["main"][name] != nil {
+			t.Errorf("%s: stored", name)
+		}
+	}
+	if status := dav_test_put(t, server, "fine", event("SUMMARY:Fine")); status != http.StatusCreated {
+		t.Errorf("a readable body: %d", status)
+	}
+}

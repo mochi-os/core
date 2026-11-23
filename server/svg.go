@@ -7,8 +7,12 @@
 package main
 
 import (
+	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/gin-gonic/gin"
 )
 
 var (
@@ -36,8 +40,12 @@ const svg_content_policy = "default-src 'none'; style-src 'unsafe-inline'; img-s
 // this server's origin. SVG is excluded deliberately - it is an executable
 // document format, and callers that want to serve one must go through the
 // sanitize-and-CSP path rather than handing the bytes straight to the browser.
+// So is every other XML type, whatever its top-level type: a browser opens a
+// type ending in +xml that it has no viewer for as an XML document, which runs
+// script in the XHTML namespace.
 func content_type_inline(content_type string) bool {
-	if content_type == "image/svg+xml" {
+	content_type = content_type_base(content_type)
+	if strings.HasSuffix(content_type, "+xml") {
 		return false
 	}
 	if strings.HasPrefix(content_type, "image/") ||
@@ -46,6 +54,34 @@ func content_type_inline(content_type string) bool {
 		return true
 	}
 	return content_type == "application/pdf"
+}
+
+// content_policy is the Content-Security-Policy sent with user-supplied bytes
+// served from this server's origin: a sandbox that allows nothing, so a file
+// that does become a document has an opaque origin and runs no script. The one
+// fetch it allows is media from this server's origin: a video or audio file
+// opened by its URL is shown in a document whose player loads that URL again.
+const content_policy = "sandbox; default-src 'none'; media-src 'self'"
+
+// content_headers sets what every response carrying user-supplied bytes from
+// this server's origin needs, whoever stored them and whatever type they
+// named: no sniffing, content_policy, and a download for any type
+// content_type_inline refuses. A protocol that names a stricter inline list
+// passes it as inline, and a type the list leaves out downloads too; no list
+// can admit a type content_type_inline refuses. name, when given, is the file
+// name the disposition suggests.
+func content_headers(c *gin.Context, kind string, name string, inline []string) {
+	base := content_type_base(kind)
+	disposition := "attachment"
+	if content_type_inline(base) && (inline == nil || slices.Contains(inline, base)) {
+		disposition = "inline"
+	}
+	if name != "" {
+		disposition += "; filename*=utf-8''" + url.PathEscape(name)
+	}
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Security-Policy", content_policy)
+	c.Header("Content-Disposition", disposition)
 }
 
 // content_type_base strips parameters and casing from a content type, so

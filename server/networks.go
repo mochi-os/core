@@ -520,6 +520,35 @@ func account_actor(user *User, id string) string {
 // so tests can lower it.
 var rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
 
+// rate_limit_provoked bounds, apart, the requests to one remote host that
+// anyone can make this server send (network_provoking): 20 a minute, so a
+// stranger asking without end never spends the budget the server's own
+// deliveries and its users' lookups draw on. A variable so tests can lower
+// it.
+var rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 20, window: 60}
+
+type network_provoked_key struct{}
+
+// network_provoking returns a context whose requests a stranger caused: an
+// unauthenticated request to this server, as an inbox POST naming a key to
+// fetch, or a lookup by a public action with no user signed in. Such requests
+// draw on rate_limit_provoked.
+func network_provoking(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, network_provoked_key{}, true)
+}
+
+// network_provoked says whether a context's requests are a stranger's doing.
+func network_provoked(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	provoked, _ := ctx.Value(network_provoked_key{}).(bool)
+	return provoked
+}
+
 // network_timeout bounds one request to another server.
 const network_timeout = 30 * time.Second
 
@@ -586,6 +615,8 @@ func networks_create(db *DB) {
 	report_tables(db)
 	// The image store's uploads (lemmy_server.go).
 	lemmy_tables(db)
+	// Who follows whom across users, for the shared inbox (activitypub.go).
+	follows_tables(db)
 }
 
 var networks_keys_lock sync.Mutex
@@ -695,17 +726,22 @@ func network_request(ctx context.Context, user *User, network string, r *http.Re
 
 // network_send is network_request with the limiter's key given: a linked
 // account's requests count against a budget of their own on its server, which
-// is how that server limits them, rather than the host's. A context with a
-// deadline bounds the request instead of network_timeout.
+// is how that server limits them, rather than the host's; and requests a
+// stranger caused (network_provoked) against a smaller one of their own. A
+// context with a deadline bounds the request instead of network_timeout.
 func network_send(ctx context.Context, user *User, network string, key string, r *http.Request, redirects int) (*http.Response, error) {
 	if err := network_target(user, network, r.URL); err != nil {
 		return nil, err
 	}
 	host := strings.ToLower(r.URL.Hostname())
+	limiter, what := rate_limit_host, "requests per minute to "+host
+	if network_provoked(ctx) {
+		limiter, key, what = rate_limit_provoked, key+"|provoked", "requests per minute others caused to "+host
+	}
 	// The limiter spares other servers; a verified domain of this server's
 	// own is none, and a community and its members here talk through it.
-	if !domain_served(host) && !rate_limit_host.allow(key) {
-		return nil, rate_limit_refuse(rate_limit_host, key, "requests per minute to "+host)
+	if !domain_served(host) && !limiter.allow(key) {
+		return nil, rate_limit_refuse(limiter, key, what)
 	}
 	if r.Header.Get("User-Agent") == "" {
 		r.Header.Set("User-Agent", "Mochi/"+build_version)

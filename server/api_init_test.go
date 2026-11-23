@@ -19,8 +19,11 @@ import (
 
 // TestMain gives the test binary the same API surface main_serve builds.
 // Without it every test that evaluates Starlark would see an empty globals
-// table, because nothing else populates it now that the init() is gone.
+// table, because nothing else populates it now that the init() is gone. Each
+// test's data directory is its own, so the settings are open to them as they
+// are to a server once its data directory is secured.
 func TestMain(m *testing.M) {
+	data_secured.Store(true)
 	api_init()
 	events_init()
 	directory_init()

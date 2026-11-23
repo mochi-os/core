@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
@@ -35,43 +36,116 @@ import (
 // as another account. Each account is named once, and LocalSystem not at all:
 // it is SY.
 func directories_descriptor(accounts ...string) string {
-	descriptor := "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"
+	return "D:PAI" + directories_entries(accounts)
+}
+
+// directories_entries is the entries directories_descriptor lays down, in
+// SDDL.
+func directories_entries(accounts []string) string {
+	entries := "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)"
 	var named []string
 	for _, account := range accounts {
 		if account == "" || account == "S-1-5-18" || slices.Contains(named, account) {
 			continue
 		}
 		named = append(named, account)
-		descriptor += "(A;OICI;FA;;;" + account + ")"
+		entries += "(A;OICI;FA;;;" + account + ")"
 	}
-	return descriptor
+	return entries
 }
 
-// directories_unfinished is the DACL a first lock sets while it replaces what
-// is beneath the directory (directories_secure): directories_descriptor's, and
-// one entry more, SYSTEM's own full control of the directory alone, which no
-// lock otherwise lays down. A start that finds it knows the replacement did
-// not finish, and does it all again; the lock's own DACL is set only once it
-// has.
+// directories_null is the NULL SID, a group no token holds.
+const directories_null = "S-1-0-0"
+
+// directories_unfinished is the DACL every lock that changes a directory's
+// DACL sets while it works (directories_secure): directories_descriptor's,
+// with one entry ahead of them, a deny of everything to the NULL SID on the
+// directory alone. No token holds that SID, so the entry denies nothing; and
+// no lock names it, so no other entry can be merged into it. A start that
+// finds it (directories_marked) knows the lock did not finish, whichever
+// accounts the interrupted start named, and does all its work again. The lock's
+// own DACL is set only once that work is done. The deny entry comes first, as
+// Windows orders a DACL.
 func directories_unfinished(accounts ...string) string {
-	return directories_descriptor(accounts...) + "(A;;FA;;;SY)"
+	return "D:PAI(D;;FA;;;" + directories_null + ")" + directories_entries(accounts)
 }
 
-// directories_first reports whether locking a directory read as object is a
-// first lock, which replaces everything beneath it with new objects: its DACL
-// grants an account outside accounts something (directories_exposed), or
-// holds the entry directories_unfinished adds, left by a first lock that did
-// not finish, whichever accounts that start named.
-func directories_first(object directories_object, accounts []string) bool {
-	if directories_exposed(object, accounts) {
-		return true
-	}
+// directories_marked reports whether object's DACL holds the entry
+// directories_unfinished adds: a deny entry for the NULL SID.
+func directories_marked(object directories_object) bool {
 	for _, rule := range object.rules {
-		if rule.kind == 0 && rule.flags == 0 && rule.mask == 0x001F01FF && rule.identity == "S-1-5-18" {
+		if !directories_allows(rule.kind) && rule.identity == directories_null {
 			return true
 		}
 	}
 	return false
+}
+
+// directories_first reports whether locking a directory read as object is a
+// first lock, which replaces or clears everything beneath it
+// (directories_secure): its DACL is not protected, so it still takes entries
+// from its parent's, as a directory never locked does, or it is NULL, or it
+// carries the mark of a lock that did not finish (directories_marked). Any
+// other DACL is a re-lock, which only changes the accounts it names: only an
+// administrator or SYSTEM can add an entry to a directory once it is locked,
+// so an entry found there, such as one Explorer adds for an administrator's
+// own account, is that administrator's doing, and the lock removes it.
+func directories_first(object directories_object) bool {
+	return !object.protected || object.null || directories_marked(object)
+}
+
+// directories_contents is what a first lock does with what is already beneath
+// the directory it locks.
+type directories_contents int
+
+const (
+	// directories_replace gives every entry a new object, made under the lock
+	// (directories_secure): the data directory, which holds what the server
+	// cannot fetch again.
+	directories_replace directories_contents = iota
+	// directories_clear deletes every entry but directories_marker: the cache,
+	// whose contents the server fetches or makes again.
+	directories_clear
+	// directories_within leaves every entry as it is: a directory in the data
+	// directory, which this start has locked already, so nothing in it
+	// predates a lock. The self-update's directory is one: the installer
+	// about to run is in it, and so is what the running server writes there
+	// and holds open, which a replacement would stop at.
+	directories_within
+)
+
+// directories_interval is how often a lock still at work reports that it is
+// (directories_pending). var so tests can lower it.
+var directories_interval = 3 * time.Second
+
+// directories_pending calls report every directories_interval until the
+// function it returns is called, which waits for a report in progress to
+// finish; with no report it does nothing. A Windows service still starting
+// reports its progress to the service manager this way while a lock works
+// through a large tree, which no single call it makes can show.
+func directories_pending(report func()) func() {
+	if report == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(directories_interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				report()
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
+	}
 }
 
 // directories_membership is one group a token holds, and its attributes.
@@ -156,11 +230,13 @@ func directories_key(dir string) string {
 	return ""
 }
 
-// directories_trusted reports whether owner, a SID string, may own the data or
-// cache directory, an entry in it, a directory on the way to it, or
-// mochi.conf: SYSTEM, TrustedInstaller, the Administrators group, or one of
-// accounts, the accounts directories_descriptor names. An object with no owner
-// is not trusted.
+// directories_trusted reports whether owner, a SID string, is SYSTEM,
+// TrustedInstaller, the Administrators group, or one of accounts. As the
+// owners a check accepts (directories_owner), accounts are those
+// directories_descriptor names and the owner this server's process gives what
+// it makes; as the accounts a DACL entry may grant to (directories_trustee),
+// those directories_descriptor names alone. An object with no owner is not
+// trusted.
 //
 // A user in the Administrators group is not trusted as an owner: under User
 // Account Control that user's processes that are not elevated carry the same
@@ -193,26 +269,6 @@ func directories_trustee(identity string, accounts []string) bool {
 	return directories_trusted(identity, accounts)
 }
 
-// directories_exposed reports whether object's DACL grants an account
-// directories_trustee does not accept any access at all, by an entry given or
-// inherited, one that applies only beneath included, or is NULL. Such an
-// account may hold a handle to the directory, or to anything beneath it, that
-// a lock cannot take back, since Windows checks access only when a handle is
-// opened: locking it is a first lock, which replaces everything beneath with
-// new objects (directories_secure). Any other lock only changes which trusted
-// accounts the DACL names.
-func directories_exposed(object directories_object, accounts []string) bool {
-	if object.null {
-		return true
-	}
-	for _, rule := range object.rules {
-		if directories_allows(rule.kind) && directories_specific(rule.mask) != 0 && !directories_trustee(rule.identity, accounts) {
-			return true
-		}
-	}
-	return false
-}
-
 // The access rights the checks test, as Windows defines them for files and
 // directories.
 const (
@@ -243,6 +299,7 @@ type directories_rule struct {
 // handle that does not follow a link there (directories_read on Windows).
 type directories_object struct {
 	attributes uint32             // its Windows file attributes
+	tag        uint32             // its reparse tag, when it is a reparse point
 	links      uint32             // its number of names, hard links included
 	persistent bool               // on a volume that keeps access control lists
 	owner      string             // its owner's SID; empty when it has none, is a reparse point or its volume keeps no owners
@@ -252,9 +309,35 @@ type directories_object struct {
 	rules      []directories_rule // its DACL's entries, in order; none read for a reparse point or a volume without access control lists
 }
 
-// reparse reports whether object is a reparse point: a junction or link.
+// reparse reports whether object is a reparse point of any kind: link tells a
+// junction or link from the rest.
 func (object directories_object) reparse() bool {
 	return object.attributes&ini_reparse != 0
+}
+
+// link reports whether object is a reparse point whose tag Windows marks as a
+// name surrogate: one that stands for another name, as a junction, a volume
+// mounted in a folder and a symbolic link do. Any other reparse point keeps
+// data of its own the server would not see, such as a deduplicated, compressed
+// or cloud file.
+func (object directories_object) link() bool {
+	return object.reparse() && object.tag&directories_surrogate != 0
+}
+
+// The reparse tags the checks read, as winnt.h defines them.
+const (
+	directories_surrogate = 0x20000000 // the name surrogate bit, IsReparseTagNameSurrogate
+	directories_mount     = 0xA0000003 // IO_REPARSE_TAG_MOUNT_POINT: a junction, or a volume mounted in a folder
+)
+
+// directories_unfollowed is the refusal for path, a reparse point the server
+// does not follow (link) whose tag is tag, within a directory the server
+// keeps. Such a reparse point holds data of its own, so the remedy keeps it:
+// a copy is a new file holding the contents alone. fsutil's removal of the
+// reparse point is not offered here: for a deduplicated or compressed file it
+// leaves the file without its contents.
+func directories_unfollowed(path string, tag uint32) error {
+	return fmt.Errorf("%s is a reparse point (tag 0x%08x) that the server does not follow; replace it with a copy of its contents: copy it elsewhere, delete it, and copy the copy back", path, tag)
 }
 
 // directory reports whether object is a directory.
@@ -388,6 +471,17 @@ func directories_rights(path string, object directories_object, wanted uint32, a
 	if object.null {
 		return directories_unlisted(path)
 	}
+	if rule, held, found := directories_holding(object, wanted, accounts); found {
+		return fmt.Errorf("%s lets %s %s; remove that entry from its permissions or take those rights from it", path, directories_holder(rule.identity, rule.name), directories_describe(held))
+	}
+	return nil
+}
+
+// directories_holding is the first entry of object's DACL that lets an
+// account directories_trustee does not accept hold any of wanted, as
+// directories_rights judges them, and which of wanted it holds; false when
+// there is none.
+func directories_holding(object directories_object, wanted uint32, accounts []string) (directories_rule, uint32, bool) {
 	for _, rule := range object.rules {
 		if !directories_allows(rule.kind) || rule.flags&directories_descendants != 0 {
 			continue
@@ -396,9 +490,28 @@ func directories_rights(path string, object directories_object, wanted uint32, a
 		if held == 0 || directories_trustee(rule.identity, accounts) {
 			continue
 		}
-		return fmt.Errorf("%s lets %s %s; remove that entry from its permissions or take those rights from it", path, directories_holder(rule.identity, rule.name), directories_describe(held))
+		return rule, held, true
 	}
-	return nil
+	return directories_rule{}, 0, false
+}
+
+// directories_writable is the refusal for path, a file below a directory being
+// locked, read as object, when its DACL lets an account directories_trustee
+// does not accept write to it, append to it, delete it or change its DACL or
+// owner, by an entry given or inherited, or nil. A lock replaces an inherited
+// entry only where its parent passes it on, so a file moved in beneath a
+// directory whose DACL is protected keeps the entries it brought, marked
+// inherited, from wherever it was. A copy of the file takes the directory's
+// entries instead, and so does one whose own are reset.
+func directories_writable(path string, object directories_object, accounts []string) error {
+	if object.null {
+		return directories_unlisted(path)
+	}
+	rule, held, found := directories_holding(object, directories_write|directories_append|directories_delete|directories_permissions|directories_ownership, accounts)
+	if !found {
+		return nil
+	}
+	return fmt.Errorf(`%s lets %s %s; replace it with a copy of itself, which takes the permissions of the directory it is in, or reset its permissions from an elevated command prompt with: icacls "%s" /reset`, path, directories_holder(rule.identity, rule.name), directories_describe(held), path)
 }
 
 // directories_explicit is the refusal for path, read as object, below a
@@ -435,8 +548,10 @@ const directories_readable = 0x00000001
 // access control lists, which lets every account read it; nil when none may.
 // A deny entry never grants, an inherit-only one applies only to what is made
 // beneath, and generic rights count as the file rights Windows maps them to.
+// A file moved into the data directory keeps the entries it had, so the remedy
+// is a copy, or a move and a reset of its entries.
 func directories_secret(path string, object directories_object, accounts []string) error {
-	remedy := "; keep it in the data directory, or remove the other accounts' read access"
+	remedy := `; copy it into the data directory and delete the original, since a file moved there keeps the permissions it has now, or move it there and then reset its permissions from an elevated command prompt with: icacls "<its new path>" /reset`
 	if !object.persistent || object.null {
 		return fmt.Errorf("%s holds a private key and every account may read it%s", path, remedy)
 	}
@@ -472,25 +587,38 @@ func directories_remedy(key, setting, otherwise string) string {
 // its volume's root to one the server keeps or reads from, or that directory
 // itself, read as object, or nil. parent is the directory path is in and
 // above what was read of it, both empty for the root. key is the [directories]
-// setting the way leads to, empty for mochi.conf's directory. An account but a
-// trusted one that owns path, may delete it or change its DACL or owner, or
-// may delete it from parent, can put a junction in its place and lead the
-// server's reads and writes wherever it likes. The root's own DACL is not
-// judged, as a root cannot be moved, but it is the parent of the first
-// directory below it. Only the root of a volume or a share is judged as a
-// root: a substituted or mapped drive's root is walked to from the root it is
-// really on (directories_beneath).
-func directories_component(path, key string, object directories_object, parent string, above directories_object, accounts []string) error {
-	if object.reparse() {
-		return fmt.Errorf("%s is a reparse point (a junction or link); %s", path, directories_remedy(key, "the directory it leads to instead of using a link", "replace it with the directory it leads to"))
+// setting the way leads to, empty for mochi.conf's directory. owners and
+// accounts are the owners and the DACL entries the check accepts
+// (directories_trusted). An account but a trusted one that owns path, may
+// delete it or change its DACL or owner, or may delete it from parent, can put
+// a junction in its place and lead the server's reads and writes wherever it
+// likes. The root's own DACL is not judged, as a root cannot be moved, but it
+// is the parent of the first directory below it. Only the root of a volume or
+// a share is judged as a root: a substituted or mapped drive's root is walked
+// to from the root it is really on (directories_beneath).
+//
+// A junction or link leads somewhere the setting can name instead. A volume
+// mounted in a folder is one too, and is named by its \\?\Volume{...}\ path,
+// which the walk takes as that volume's root. Any other reparse point leads
+// nowhere, and the remedy removes it.
+func directories_component(path, key string, object directories_object, parent string, above directories_object, accounts, owners []string) error {
+	if object.link() {
+		remedy := directories_remedy(key, "the directory it leads to instead of using a link", "replace it with the directory it leads to")
+		if object.tag == directories_mount && key != "" {
+			remedy += `; a volume mounted in a folder is named by the \\?\Volume{...}\ path mountvol lists for it`
+		}
+		return fmt.Errorf("%s is a reparse point (a junction or link); %s", path, remedy)
 	}
 	if !object.directory() {
 		return fmt.Errorf("%s is not a directory; %s", path, directories_remedy(key, "a directory", "replace it with a directory"))
 	}
+	if object.reparse() {
+		return fmt.Errorf(`%s is a reparse point (tag 0x%08x) that the server does not follow; remove the reparse point from an elevated command prompt with: fsutil reparsepoint delete "%s"`, path, object.tag, path)
+	}
 	if !object.persistent {
 		return nil
 	}
-	if err := directories_owner(path, object.owner, object.account, accounts); err != nil {
+	if err := directories_owner(path, object.owner, object.account, owners); err != nil {
 		return err
 	}
 	if parent == "" {
@@ -502,6 +630,31 @@ func directories_component(path, key string, object directories_object, parent s
 	return directories_rights(parent, above, directories_children, accounts)
 }
 
+// directories_locking is the refusal for path, the directory a walk leads to
+// that is about to be locked, read as object, or nil: as directories_component
+// judges it, except that when its DACL is protected and not NULL, so a lock or
+// an administrator has set it, what that DACL lets other accounts do to path
+// itself is not refused. The lock about to be set replaces that DACL, removing
+// an entry an administrator's Explorer adds for the administrator's own
+// account; until then such an account could move path, so the walk is made
+// again once the lock is set, and must reach the object locked
+// (directories_secure). Its owner, its kind and what its parent lets other
+// accounts do are judged as anywhere on the way, and a DACL that still takes
+// entries from its parent's, a directory never locked, is judged whole.
+func directories_locking(path, key string, object directories_object, parent string, above directories_object, accounts, owners []string) error {
+	if object.protected && !object.null {
+		object.rules = nil
+	}
+	return directories_component(path, key, object, parent, above, accounts, owners)
+}
+
+// directories_moved is the refusal of path when the walk to it made again once
+// it is locked reaches another object than the one locked: an account its
+// DACL let move it moved it before the lock took that away.
+func directories_moved(path string) error {
+	return fmt.Errorf("%s is no longer the directory that was locked: another account moved it before the lock took that right away; start Mochi again", path)
+}
+
 // directories_entry is the refusal for path, read as object, an entry in a
 // directory the server keeps, or nil when the server may use it. A reparse
 // point, a junction or link, would carry the server's writes wherever it
@@ -509,23 +662,28 @@ func directories_component(path, key string, object directories_object, parent s
 // A file with other names (hard links) takes the owner of the file they name,
 // which a trusted account may own and the account that made the link may
 // write to, and carries the server's writes to it. Anything else must have an
-// owner directories_trusted accepts.
-func directories_entry(path string, object directories_object, accounts []string) error {
-	if object.reparse() {
+// owner directories_trusted accepts among owners. A reparse point of another
+// kind (link) holds data the server does not read, and is refused with a
+// remedy that keeps it (directories_unfollowed).
+func directories_entry(path string, object directories_object, owners []string) error {
+	if object.link() {
 		return fmt.Errorf("%s is a reparse point (a junction or link); remove it", path)
+	}
+	if object.reparse() {
+		return directories_unfollowed(path, object.tag)
 	}
 	if !object.directory() && object.links > 1 {
 		return fmt.Errorf("%s has other names (hard links); remove it", path)
 	}
-	return directories_owner(path, object.owner, object.account, accounts)
+	return directories_owner(path, object.owner, object.account, owners)
 }
 
 // directories_owner is the refusal for path when owner, its SID, is not one
-// directories_trusted accepts, naming account, the owner's name, empty when the
-// SID does not resolve, and the command that makes the Administrators group
-// its owner; nil when it is.
-func directories_owner(path, owner, account string, accounts []string) error {
-	if directories_trusted(owner, accounts) {
+// directories_trusted accepts among owners, naming account, the owner's name,
+// empty when the SID does not resolve, and the command that makes the
+// Administrators group its owner; nil when it is.
+func directories_owner(path, owner, account string, owners []string) error {
+	if directories_trusted(owner, owners) {
 		return nil
 	}
 	name := "no account"
@@ -623,6 +781,34 @@ func directories_beneath(long, final string, names []string) string {
 	return strings.Join(append([]string{strings.TrimSuffix(final, `\`)}, names...), `\`)
 }
 
+// directories_restart is the path the walk starts again from in place of names
+// below long, or empty (directories_beneath), given final, the name Windows
+// gives what long opens, with a drive letter where it has one, and identity,
+// its name by volume GUID, read only when long names a volume by its GUID. A
+// volume mounted in a folder alone has a drive letter's name through that
+// folder, which is a reparse point the walk refuses; opened by its GUID, it
+// is the volume's own root when identity says so, and is walked from there.
+func directories_restart(long, final, identity string, names []string) string {
+	beneath := directories_beneath(long, final, names)
+	if beneath != "" && directories_guid(long) && identity != "" && directories_beneath(long, identity, nil) == "" {
+		return ""
+	}
+	return beneath
+}
+
+// directories_guid reports whether long, a root as directories_volume gives
+// it, names a volume by its GUID.
+func directories_guid(long string) bool {
+	return strings.HasPrefix(long, `\\?\Volume{`)
+}
+
+// directories_rooted is the refusal of path, the root of a volume or a share,
+// as a directory the server keeps and locks, from the [directories] setting
+// key: the lock would take every other account's access to the whole volume.
+func directories_rooted(path, key string) error {
+	return fmt.Errorf("%s is the root of a volume or a share; %s", path, directories_remedy(key, "a directory on it", "use a directory on it"))
+}
+
 // directories_single is the refusal of name as one component of a path,
 // opened, made or renamed to relative to the handle of the directory it is in:
 // anything but a name, such as . or .., or one holding a separator, would
@@ -684,6 +870,15 @@ const directories_marker = ".keep"
 // first lock has put aside to replace (directories_secure): no name the server
 // gives an entry there ends in it.
 const directories_suffix = "~replaced"
+
+// directories_leftover is the name an entry named name had before a first lock
+// put it aside, and true, when name is that name with directories_suffix; an
+// entry named the suffix alone was not put aside, and is replaced like any
+// other.
+func directories_leftover(name string) (string, bool) {
+	original, found := strings.CutSuffix(name, directories_suffix)
+	return original, found && original != ""
+}
 
 // directories_settable is attributes, a file's Windows attributes, reduced to
 // those a copy of it can be given: read-only, hidden, system, archive,

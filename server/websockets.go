@@ -114,8 +114,8 @@ func websocket_protocol_offered(c *gin.Context) string {
 func websocket_authenticate(c *gin.Context) (u *User, app string, token_auth bool) {
 	u = web_auth(c)
 
-	// Bearer header first, then the subprotocol a browser can set, then the
-	// query parameter older clients still send.
+	// Bearer header first, then the subprotocol a browser can set. A token in
+	// the query string is not read: it lands in access logs and copied URLs.
 	token := ""
 	if header := c.GetHeader("Authorization"); strings.HasPrefix(header, "Bearer ") {
 		token = strings.TrimPrefix(header, "Bearer ")
@@ -124,9 +124,6 @@ func websocket_authenticate(c *gin.Context) (u *User, app string, token_auth boo
 		if offered := websocket_protocol_offered(c); offered != "" {
 			token = strings.TrimPrefix(offered, websocket_protocol_token)
 		}
-	}
-	if token == "" {
-		token = c.Query("token")
 	}
 	if token == "" {
 		return u, "", false
@@ -198,10 +195,10 @@ func websocket_connection(c *gin.Context) {
 	}
 	id := uid()
 	defer websocket_terminate(ws, u, key, id)
-	websocket_open(u, key, id, ws, app, web_cookie_get(c, "session", ""))
+	websocket_open(u, key, id, ws, app, session_hash(web_cookie_get(c, "session", "")))
 
 	for {
-		t, j, err := ws.Read(websocket_context)
+		t, _, err := ws.Read(websocket_context)
 		if err != nil {
 			// The deferred terminate above runs on return; calling it here as
 			// well closed and deleted the same connection twice on every
@@ -212,9 +209,10 @@ func websocket_connection(c *gin.Context) {
 			continue
 		}
 
-		// Anything the client sends is activity on the connection (presence.go).
+		// Anything the client sends is activity on the connection (presence.go),
+		// and nothing more: the frame itself is ignored, and not logged, since a
+		// client may send as many as its socket carries.
 		presence_touch(u.UID, id)
-		info("Websocket received message %q; ignoring", j)
 	}
 }
 
@@ -273,9 +271,11 @@ func websocket_writer(client *websocket_client, u *User, key string, id string) 
 	}
 }
 
-// websockets_send delivers content to a user's connections on this key. A
-// non-empty app reaches only that app's connections; core passes "" and reaches
-// every connection on the key.
+// websockets_send delivers content to a user's connections on this key that
+// carry app: an app's own connections, or for "" the connections that carry no
+// app, which a page signed in by its cookie opens. A key is not a secret, so
+// any app's page can open a connection on any key; a send never reaches another
+// app's.
 //
 // It only queues: each connection's writer does the writing, so the caller -
 // an action, an event handler, a commit hook - waits on no connection's writes,
@@ -333,13 +333,13 @@ func websocket_enqueue(targets []*websocket_client, frame []byte) {
 	}
 }
 
-// websocket_targets returns the connections a send for this app must reach: its
-// own when app is set, every connection on the key when it is empty (core).
-// Caller holds websockets_lock.
+// websocket_targets returns the connections a send for this app must reach:
+// those on the key that carry exactly app, none carrying "" when it is set and
+// none carrying an app when it is "". Caller holds websockets_lock.
 func websocket_targets(u *User, app string, key string) map[string]*websocket_client {
 	targets := map[string]*websocket_client{}
 	for id, client := range websockets[u.UID][key] {
-		if app != "" && client.app != app {
+		if client.app != app {
 			continue
 		}
 		targets[id] = client

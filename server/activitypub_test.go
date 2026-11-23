@@ -178,7 +178,16 @@ func TestActivityPubDiscovery(t *testing.T) {
 		}
 	}
 
-	w := activitypub_request(t, httptest.NewRequest("GET", "https://example.com/.well-known/host-meta", nil))
+	// host-meta is its own engine's, which names WebFinger while the
+	// fediverse is on.
+	if !network_enabled("fediverse") {
+		t.Fatal("fediverse is off in the test environment")
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "https://example.com/.well-known/host-meta", nil)
+	host_meta_route(c)
+	c.Writer.WriteHeaderNow()
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `template="https://example.com/.well-known/webfinger?resource={uri}"`) {
 		t.Errorf("host-meta: %d %s", w.Code, w.Body.String())
 	}
@@ -550,8 +559,9 @@ func TestActivityPubFollowAfterRefusedLookup(t *testing.T) {
 	if r, err := author_resolve(context.Background(), bob.id); err != nil || r.Inbox != "" {
 		t.Fatalf("an unsigned lookup of bob = %+v, %v, want him from WebFinger alone", r, err)
 	}
-	// His key is kept from before, so the signature is checked.
-	signature_keys[bob.key_id] = signature_key_entry{public: bob.public, expires: time.Now().Add(time.Hour)}
+	// His key is kept from before, read from his own document, so the
+	// signature is checked.
+	signature_keys[bob.key_id] = signature_key_entry{public: bob.public, owner: bob.id, claimed: bob.id, expires: time.Now().Add(time.Hour)}
 	db := db_user(alice, "user")
 
 	withheld = true
@@ -584,8 +594,9 @@ func TestActivityPubFollowAfterRefusedLookup(t *testing.T) {
 
 // TestActivityPubKeyDocumentOwner: carol signs with a key whose URL is not
 // her actor's, as GoToSocial publishes keys, so the inbox checks the owner the
-// key's document names. The owner is taken from the document the key was
-// read from, at no second fetch, and an owner that cannot be read for now,
+// key's document names, and that her own document lists the key. The owner is
+// taken from the document the key was read from, which is read once, and an
+// owner that cannot be read for now,
 // this server's budget of requests to her server spent, is put off for her
 // server to send again rather than refused as not hers.
 func TestActivityPubKeyDocumentOwner(t *testing.T) {
@@ -1183,8 +1194,9 @@ func TestActivityPubObjects(t *testing.T) {
 }
 
 // TestActivityPubRemoval: removing a hosted account sends Delete of the actor
-// to its followers, signed with the key the tombstone keeps, after which the
-// id answers gone and WebFinger no longer names it.
+// to its followers and to each person it follows, whose server drops the
+// follow, signed with the key the tombstone keeps, after which the id answers
+// gone and WebFinger no longer names it.
 func TestActivityPubRemoval(t *testing.T) {
 	alice, _ := create_activitypub_test_env(t)
 	box := create_inbox(t, alice)
@@ -1192,25 +1204,40 @@ func TestActivityPubRemoval(t *testing.T) {
 	db := db_user(alice, "user")
 	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
 	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/carol', ?, ?, 1)", box.server.URL+"/u/carol/inbox", box.server.URL+"/inbox")
+	// Dave is followed and does not follow back; one followed is not
+	// reached at all.
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/u/dave', ?, 'https://example.com/~f1/follows/1', 1, 1)", box.server.URL+"/u/dave/inbox")
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/u/erin', '', 'https://example.com/~f1/follows/2', 1, 1)")
 
 	activitypub_account_remove(alice, "f1")
 	keypairs_delete(db, "f1")
 	db.row_remove(reg_accounts, map[string]any{"id": "f1"})
 
 	rows := delivery_rows(t)
-	if len(rows) != 1 || rows[0]["inbox"] != box.server.URL+"/inbox" {
-		t.Fatalf("deliveries = %v, want one Delete to the shared inbox", rows)
+	inboxes := []string{}
+	for _, row := range rows {
+		inboxes = append(inboxes, row_string(row, "inbox"))
+	}
+	slices.Sort(inboxes)
+	if len(inboxes) != 2 || inboxes[0] != box.server.URL+"/inbox" || inboxes[1] != box.server.URL+"/u/dave/inbox" {
+		t.Fatalf("THE POINT: deliveries to %v, want the Delete to the followers' shared inbox and to dave, followed", inboxes)
 	}
 	_, activity := delivery_body(t)
 	if activity["type"] != "Delete" || activity["actor"] != "https://example.com/~f1" || activity["object"] != "https://example.com/~f1" {
 		t.Errorf("Delete = %v", activity)
 	}
-	delivery_process()
-	if box.count() != 1 {
-		t.Fatalf("%d requests delivered, want 1", box.count())
+	for delivery_process() > 0 {
 	}
-	if box.errors[0] != nil {
-		t.Errorf("the Delete's signature did not verify against the kept key: %v", box.errors[0])
+	if box.count() != 2 {
+		t.Fatalf("%d requests delivered, want 2", box.count())
+	}
+	for _, err := range box.errors {
+		if err != nil {
+			t.Errorf("the Delete's signature did not verify against the kept key: %v", err)
+		}
+	}
+	if found, _ := db.exists("select 1 from following where account='f1'"); found {
+		t.Error("follows kept after removal")
 	}
 	w, document := activitypub_get(t, "/~f1")
 	if w.Code != http.StatusGone || document["type"] != "Tombstone" {
@@ -1390,11 +1417,64 @@ func TestActivityPubUserDeleted(t *testing.T) {
 	}
 }
 
-// TestActivityPubAcrossUsers: the loops across users that find who here
-// follows or is followed by a remote actor answer from each user's database,
-// and load a user only once their database names the actor: a user with an
-// account but no database has no file made for them, and a quiet user whose
-// database names the actor is still left out.
+// TestFollowsIndex: the shared inbox's lookups of who here follows or is
+// followed by a remote actor answer from the index of follows, without any
+// user's database: a follow and its end reach the index as they are written,
+// actors_rebuild makes it again from the users' rows, and a user's rows go
+// with the user.
+func TestFollowsIndex(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	account_follow(alice, "f1", account_actor(alice, "f1"), &resolved{ID: bob.id, Inbox: bob.inbox})
+	if found := activitypub_followers_of(bob.id); len(found) != 1 || found[0].ID != "f1" {
+		t.Fatalf("THE POINT: a follow sent is not found: %v", found)
+	}
+	// An actor nobody here knows costs no user's database, as each activity
+	// a stranger posts to the shared inbox did.
+	path := filepath.Join(data_dir, "users", alice.UID, "user.db")
+	db_purge_prefix(filepath.Join("users", alice.UID))
+	nobody := "https://remote.example/u/nobody"
+	if len(activitypub_followers_of(nobody)) != 0 || len(activitypub_followed_by(nobody)) != 0 || activitypub_known(nil, nil, nobody) {
+		t.Error("an actor nobody here follows is found")
+	}
+	if db_cached(path) {
+		t.Error("THE POINT: the lookups for an actor nobody here knows opened alice's database")
+	}
+	if len(activitypub_followers_of(bob.id)) != 1 || !activitypub_known(nil, nil, bob.id) {
+		t.Error("the follow is not found once alice's database is shut")
+	}
+	activitypub_forget(alice, "f1", bob.id)
+	if len(activitypub_followers_of(bob.id)) != 0 || activitypub_known(nil, nil, bob.id) {
+		t.Error("THE POINT: a follow ended is still found")
+	}
+
+	// A row written behind the index is learnt at the next start.
+	db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", bob.id, bob.inbox)
+	if len(activitypub_followed_by(bob.id)) != 0 {
+		t.Fatal("CONTROL: a row written directly reached the index")
+	}
+	actors_rebuild()
+	if found := activitypub_followed_by(bob.id); len(found) != 1 || found[0].ID != "f1" {
+		t.Errorf("THE POINT: the start did not make the index again from alice's rows: %v", found)
+	}
+
+	// A user's rows go with the user, those no account's removal clears
+	// among them, as a Bluesky account's follows.
+	db_user_brief(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('b1', 'did:plc:carol', '', '', 1, 1)")
+	follows_index(alice, "b1", "did:plc:carol")
+	db_create()
+	if _, err := user_purge_local(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if found, _ := networks_database().exists("select 1 from follows where user=?", alice.UID); found {
+		t.Error("THE POINT: a purged user's follows stayed in the index")
+	}
+}
+
+// TestActivityPubAcrossUsers: the lookups across users that find who here
+// follows or is followed by a remote actor answer from the index of follows,
+// loading a user only once the index names the actor: a user with an account
+// but no database has no file made for them, and a quiet user whose rows name
+// the actor is still left out.
 func TestActivityPubAcrossUsers(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	users := db_open("db/users.db")
@@ -1409,6 +1489,8 @@ func TestActivityPubAcrossUsers(t *testing.T) {
 	carol := "https://remote.example/u/carol"
 	db_user(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, '', 1, 1)", bob.id, bob.inbox)
 	db_user(quiet, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f2', ?, ?, '', 1, 1), ('f2', ?, '', '', 1, 1)", bob.id, bob.inbox, carol)
+	follows_index(alice, "", "")
+	follows_index(quiet, "", "")
 	empty := filepath.Join(data_dir, "users/u-empty/user.db")
 	if file_exists(empty) {
 		t.Fatal("the user with no database has one before the test")
@@ -1658,5 +1740,395 @@ func TestActivityPubForwardedDeleteDeferred(t *testing.T) {
 	})
 	if w := activitypub_request(t, r); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("THE POINT: a forwarded Delete whose actor's own key could not be read for now was answered %d, not put off with 503", w.Code)
+	}
+}
+
+// activitypub_test_person makes another person at remote.example, with a key
+// of their own listed in their document, which resolve_fetch answers beside
+// what it answered before.
+func activitypub_test_person(t *testing.T, name string) *remote_person {
+	t.Helper()
+	public, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &remote_person{id: "https://remote.example/u/" + name, key_id: "https://remote.example/u/" + name + "#main-key", inbox: "https://remote.example/u/" + name + "/inbox", public: public, private: private}
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == p.id {
+			return []byte(`{"id":"` + p.id + `","type":"Person","preferredUsername":"` + name + `","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	return p
+}
+
+// activitypub_queued counts what is queued for an account's apps of a type.
+func activitypub_queued(account string, kind string) int64 {
+	n, _ := networks_database().row("select count(*) as n from inbound where account=? and type=?", account, kind)
+	return row_int(n, "n")
+}
+
+// TestActivityPubKeyBoundToItsActor: a key is an actor's only where both say
+// so - the key's document names the actor as its owner and the actor's own
+// document, served at its id, lists the key by its keyId. A key document a
+// person on the actor's host has that host serve, naming someone else there
+// as its owner, signs for nobody, and its owner is not kept; a key with a
+// document of its own, as GoToSocial publishes one, is taken once the actor's
+// document lists it, which is then kept, so the next activity costs no fetch;
+// an actor's document listing the keyId with another key, or served at the
+// actor's id naming another id, makes it nobody's.
+func TestActivityPubKeyBoundToItsActor(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	db := db_user(alice, "user")
+	mallory := activitypub_test_person(t, "mallory")
+	upload := "https://remote.example/u/mallory/media/1"
+	gts := &remote_person{id: "https://remote.example/users/carol", key_id: "https://remote.example/users/carol/main-key", inbox: "https://remote.example/users/carol/inbox", public: bob.public, private: bob.private}
+	other_public := mallory.public
+	dave := &remote_person{id: "https://remote.example/users/dave", key_id: "https://remote.example/users/dave/main-key", inbox: "https://remote.example/users/dave/inbox", public: bob.public, private: bob.private}
+	erin := &remote_person{id: "https://remote.example/u/erin", key_id: "https://remote.example/u/erin#main-key", inbox: "https://remote.example/u/erin/inbox", public: bob.public, private: bob.private}
+	documents := map[string]int{}
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		documents[address]++
+		switch address {
+		case upload:
+			return []byte(`{"id":"` + upload + `","owner":"` + bob.id + `","publicKeyPem":` + json_encode(mallory.public) + `}`), nil
+		case gts.key_id:
+			return []byte(`{"id":"` + gts.id + `","type":"Person","publicKey":{"id":"` + gts.key_id + `","owner":"` + gts.id + `","publicKeyPem":` + json_encode(gts.public) + `}}`), nil
+		case gts.id:
+			return []byte(`{"id":"` + gts.id + `","type":"Person","preferredUsername":"carol","inbox":"` + gts.inbox + `","publicKey":{"id":"` + gts.key_id + `","owner":"` + gts.id + `","publicKeyPem":` + json_encode(gts.public) + `}}`), nil
+		case dave.key_id:
+			return []byte(`{"id":"` + dave.key_id + `","owner":"` + dave.id + `","publicKeyPem":` + json_encode(dave.public) + `}`), nil
+		case dave.id:
+			return []byte(`{"id":"` + dave.id + `","type":"Person","preferredUsername":"dave","inbox":"` + dave.inbox + `","publicKey":{"id":"` + dave.key_id + `","owner":"` + dave.id + `","publicKeyPem":` + json_encode(other_public) + `}}`), nil
+		case erin.id:
+			return []byte(`{"id":"https://remote.example/u/someone","type":"Person","preferredUsername":"erin","inbox":"` + erin.inbox + `","publicKey":{"id":"` + erin.key_id + `","owner":"` + erin.id + `","publicKeyPem":` + json_encode(erin.public) + `}}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	follow := func(p *remote_person, id string) map[string]any {
+		return map[string]any{"@context": activitystreams, "id": id, "type": "Follow", "actor": p.id, "object": "https://example.com/~f1"}
+	}
+
+	// Mallory's upload on bob's host, signing as bob.
+	forged := &remote_person{id: bob.id, key_id: upload + "#key", private: mallory.private}
+	if w := signed_post(t, forged, "/~f1/inbox", follow(forged, "https://remote.example/follows/forged"), nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: a key document that names bob, which bob's own document does not list, signed for him: %d", w.Code)
+	}
+	if found, _ := db.exists("select 1 from followers where account='f1'"); found {
+		t.Error("THE POINT: the forged Follow recorded a follower")
+	}
+	signature_keys_lock.Lock()
+	entry := signature_keys[forged.key_id]
+	signature_keys_lock.Unlock()
+	if entry.owner != "" {
+		t.Errorf("THE POINT: an owner no actor's document confirmed was kept: %q", entry.owner)
+	}
+
+	// A key at its own address, its document a stub naming the actor.
+	if w := signed_post(t, gts, "/~f1/inbox", follow(gts, "https://remote.example/follows/g1"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("a key the actor's document lists: %d %s", w.Code, w.Body.String())
+	}
+	if found, _ := db.exists("select 1 from followers where account='f1' and actor=?", gts.id); !found {
+		t.Error("the Follow signed by a key the actor's document lists recorded no follower")
+	}
+	signature_keys_lock.Lock()
+	entry = signature_keys[gts.key_id]
+	signature_keys_lock.Unlock()
+	if entry.owner != gts.id {
+		t.Errorf("THE POINT: the owner confirmed was not kept: %q", entry.owner)
+	}
+	before := documents[gts.id] + documents[gts.key_id]
+	like := map[string]any{"@context": activitystreams, "id": "https://remote.example/likes/g1", "type": "Like", "actor": gts.id, "object": "https://example.com/~f1/p1"}
+	if w := signed_post(t, gts, "/~f1/inbox", like, nil); w.Code != http.StatusAccepted || documents[gts.id]+documents[gts.key_id] != before {
+		t.Errorf("the next activity: %d after %d more fetches, want none", w.Code, documents[gts.id]+documents[gts.key_id]-before)
+	}
+
+	// The actor's document lists the keyId with another key.
+	if w := signed_post(t, dave, "/~f1/inbox", follow(dave, "https://remote.example/follows/d1"), nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: a key the actor's document lists as another signed for them: %d", w.Code)
+	}
+	// The document at the actor's id names another id.
+	if w := signed_post(t, erin, "/~f1/inbox", follow(erin, "https://remote.example/follows/e1"), nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: a key from a document at the actor's id naming another id signed for them: %d", w.Code)
+	}
+	if found, _ := db.exists("select 1 from followers where account='f1' and actor in (?, ?)", dave.id, erin.id); found {
+		t.Error("a refused Follow recorded a follower")
+	}
+
+	// A follower deleted, whose key at its own address is kept unconfirmed
+	// and whose document now answers gone: their Delete of themselves is
+	// taken as their server's word that they are gone.
+	frank := &remote_person{id: "https://remote.example/users/frank", key_id: "https://remote.example/users/frank/main-key", inbox: "https://remote.example/users/frank/inbox", public: bob.public, private: bob.private}
+	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", frank.id, frank.inbox)
+	signature_keys_lock.Lock()
+	signature_keys[frank.key_id] = signature_key_entry{public: frank.public, claimed: frank.id, expires: time.Now().Add(time.Hour)}
+	signature_keys_lock.Unlock()
+	gone := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == frank.id {
+			return nil, &resolve_refusal{Status: http.StatusGone}
+		}
+		return gone(ctx, address, accept)
+	}
+	departure := map[string]any{"@context": activitystreams, "id": frank.id + "#delete", "type": "Delete", "actor": frank.id, "object": frank.id}
+	if w := signed_post(t, frank, "/~f1/inbox", departure, nil); w.Code != http.StatusAccepted {
+		t.Errorf("the Delete of a follower gone: %d", w.Code)
+	}
+	if found, _ := db.exists("select 1 from followers where account='f1' and actor=?", frank.id); found {
+		t.Error("THE POINT: a follower whose server answers they are gone was kept, their key's owner unconfirmed")
+	}
+}
+
+// TestActivityPubActivityIdOnItsActorsHost: an activity whose id is on another
+// host than its actor's is taken and dropped, and kept as seen by nobody; an
+// id is kept as seen with its actor, so another person on the same host
+// sending an activity under someone's id first does not make theirs a
+// duplicate; and an activity is kept as seen only once past the user's mutes,
+// so one dropped while its sender was muted is taken when sent again after.
+func TestActivityPubActivityIdOnItsActorsHost(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	seen := func() int64 {
+		n, _ := db_user(alice, "networks").row("select count(*) as n from seen")
+		return row_int(n, "n")
+	}
+	like := func(p *remote_person, id string) map[string]any {
+		return map[string]any{"@context": activitystreams, "id": id, "type": "Like", "actor": p.id, "object": "https://example.com/~f1/p1"}
+	}
+
+	if w := signed_post(t, bob, "/~f1/inbox", like(bob, "https://other.example/statuses/1#delete"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("an id on another host: %d %s", w.Code, w.Body.String())
+	}
+	if activitypub_queued("f1", "Like") != 0 || seen() != 0 {
+		t.Errorf("THE POINT: an activity whose id is on another host was taken: %d queued, %d seen", activitypub_queued("f1", "Like"), seen())
+	}
+
+	carol := activitypub_test_person(t, "carol")
+	taken := bob.id + "/notes/1#delete"
+	if w := signed_post(t, carol, "/~f1/inbox", like(carol, taken), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("carol's activity: %d %s", w.Code, w.Body.String())
+	}
+	remove := map[string]any{"@context": activitystreams, "id": taken, "type": "Delete", "actor": bob.id, "object": bob.id + "/notes/1"}
+	if w := signed_post(t, bob, "/~f1/inbox", remove, nil); w.Code != http.StatusAccepted {
+		t.Fatalf("bob's Delete: %d %s", w.Code, w.Body.String())
+	}
+	if activitypub_queued("f1", "Delete") != 1 {
+		t.Error("THE POINT: bob's Delete was dropped as seen, under the id another person sent first")
+	}
+
+	muted_set(context.Background(), alice, bob.id, true)
+	if w := signed_post(t, bob, "/~f1/inbox", like(bob, bob.id+"/likes/9"), nil); w.Code != http.StatusAccepted || activitypub_queued("f1", "Like") != 1 {
+		t.Fatalf("a muted person's Like: %d, %d queued", w.Code, activitypub_queued("f1", "Like"))
+	}
+	muted_set(context.Background(), alice, bob.id, false)
+	if w := signed_post(t, bob, "/~f1/inbox", like(bob, bob.id+"/likes/9"), nil); w.Code != http.StatusAccepted || activitypub_queued("f1", "Like") != 2 {
+		t.Errorf("THE POINT: an activity dropped while its sender was muted was not taken when sent again: %d queued", activitypub_queued("f1", "Like"))
+	}
+}
+
+// TestActivityPubObjectAddressed: an object or activity of the account
+// addressed to the public is served to anyone; any other only to the actor who
+// signed the request, where it names them, or names the account's followers
+// and they follow it; the Create an object went out in likewise. Anyone else,
+// a browser, and a request signed by a key its actor's document does not list
+// are answered not found.
+func TestActivityPubObjectAddressed(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	carol := activitypub_test_person(t, "carol")
+	mallory := activitypub_test_person(t, "mallory")
+	upload := "https://remote.example/u/mallory/media/1"
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == upload {
+			return []byte(`{"id":"` + upload + `","owner":"` + bob.id + `","publicKeyPem":` + json_encode(mallory.public) + `}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	db := db_user(alice, "user")
+	followers := "https://example.com/~f1/followers"
+	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", bob.id, bob.inbox)
+	insert := func(id string, kind string, addressing map[string]any) {
+		db.exec("insert into objects (id, account, app, type, addressing, created) values (?, 'f1', 'feeds', ?, ?, 1000)", id, kind, json_encode(addressing))
+	}
+	insert("p1", "Note", map[string]any{"to": []string{activitystreams_public}, "cc": []string{followers}})
+	insert("p2", "Note", map[string]any{"to": []string{followers}, "cc": []string{}})
+	insert("p3", "Note", map[string]any{"to": []string{carol.id}, "cc": []string{}})
+	insert("b1", "Block", map[string]any{"to": []string{carol.id}, "cc": []string{}, "activity": map[string]any{"id": "https://example.com/~f1/b1", "type": "Block", "actor": "https://example.com/~f1", "object": carol.id}})
+	saved_call := activitypub_call
+	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
+		id, _ := args["id"].(string)
+		return map[string]any{"type": "Note", "content": "<p>" + id + "</p>", "url": "https://example.com/feeds/abc/" + strings.TrimPrefix(id, "https://example.com/~f1/")}, nil
+	}
+	t.Cleanup(func() { activitypub_call = saved_call })
+	apps_lock.Lock()
+	saved_apps := apps
+	apps = map[string]*App{"feeds": {id: "feeds", internal: &AppVersion{}}}
+	apps_lock.Unlock()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		apps = saved_apps
+		apps_lock.Unlock()
+	})
+	get := func(p *remote_person, path string, accept string) int {
+		t.Helper()
+		r := httptest.NewRequest("GET", "https://example.com"+path, nil)
+		r.Header.Set("Accept", accept)
+		if p != nil {
+			if err := signature_sign(r, p.key_id, p.private, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return activitypub_request(t, r).Code
+	}
+	forged := &remote_person{id: bob.id, key_id: upload + "#key", private: mallory.private}
+	for _, c := range []struct {
+		who  *remote_person
+		name string
+		path string
+		want int
+	}{
+		{nil, "anyone", "/~f1/p1", http.StatusOK},
+		{nil, "anyone", "/~f1/p1/activity", http.StatusOK},
+		{nil, "anyone", "/~f1/p2", http.StatusNotFound},
+		{nil, "anyone", "/~f1/p2/activity", http.StatusNotFound},
+		{nil, "anyone", "/~f1/p3", http.StatusNotFound},
+		{nil, "anyone", "/~f1/b1", http.StatusNotFound},
+		{bob, "bob, a follower", "/~f1/p2", http.StatusOK},
+		{bob, "bob, a follower", "/~f1/p2/activity", http.StatusOK},
+		{bob, "bob, a follower", "/~f1/p3", http.StatusNotFound},
+		{bob, "bob, a follower", "/~f1/b1", http.StatusNotFound},
+		{carol, "carol, named", "/~f1/p2", http.StatusNotFound},
+		{carol, "carol, named", "/~f1/p3", http.StatusOK},
+		{carol, "carol, named", "/~f1/b1", http.StatusOK},
+		{forged, "mallory's key as bob", "/~f1/p2", http.StatusNotFound},
+	} {
+		if got := get(c.who, c.path, activitypub_type); got != c.want {
+			t.Errorf("THE POINT: %s asking for %s: %d, want %d", c.name, c.path, got, c.want)
+		}
+	}
+	if got := get(nil, "/~f1/p2", "text/html"); got != http.StatusNotFound {
+		t.Errorf("a browser asking for a post for followers: %d, want 404", got)
+	}
+}
+
+// TestActivityPubFollowersAddressed: what a followed person sends the shared
+// inbox reaches the accounts here that follow them where it is for their
+// followers - addressed to the public, to their followers collection by the
+// /followers under their id or by the one their document names, or a Delete
+// or an Update of themselves, which carry no addressing of their own - and
+// not where it is addressed only to someone else here, or to nobody.
+func TestActivityPubFollowersAddressed(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	collection := "https://remote.example/collections/bob-followers"
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == bob.id {
+			return []byte(`{"id":"` + bob.id + `","type":"Person","preferredUsername":"bob","inbox":"` + bob.inbox + `","followers":"` + collection + `","publicKey":{"id":"` + bob.key_id + `","owner":"` + bob.id + `","publicKeyPem":` + json_encode(bob.public) + `}}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	db := db_user(alice, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f2', 'fediverse', '', '@second@example.com', '{\"hosted\":true,\"handle\":\"second\",\"domain\":\"example.com\"}', 1, 1)")
+	if err := keypairs_create(alice, "f2", "fediverse"); err != nil {
+		t.Fatal(err)
+	}
+	actor_register(alice, "f2", "fediverse", "example.com", "second")
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, 'https://example.com/~f1/follows/1', 1, 1)", bob.id, bob.inbox)
+	follows_index(alice, "", "")
+	n := 0
+	send := func(kind string, object any, to ...string) {
+		t.Helper()
+		n++
+		activity := map[string]any{"@context": activitystreams, "id": fmt.Sprintf("%s/activities/%d", bob.id, n), "type": kind, "actor": bob.id, "object": object}
+		if len(to) > 0 {
+			activity["to"] = to
+		}
+		if w := signed_post(t, bob, "/~/inbox", activity, nil); w.Code != http.StatusAccepted {
+			t.Fatalf("%s to %v: %d %s", kind, to, w.Code, w.Body.String())
+		}
+	}
+	note := func() map[string]any {
+		return map[string]any{"id": fmt.Sprintf("%s/notes/%d", bob.id, n+1), "type": "Note", "attributedTo": bob.id, "content": "<p>Hello</p>"}
+	}
+	for _, c := range []struct {
+		name   string
+		send   func()
+		queued bool
+	}{
+		{"a public post", func() { send("Create", note(), activitystreams_public) }, true},
+		{"a post to the /followers under his id", func() { send("Create", note(), bob.id+"/followers") }, true},
+		{"a post to the followers collection his document names", func() { send("Create", note(), collection) }, true},
+		{"a Delete with no addressing", func() { send("Delete", bob.id+"/notes/1") }, true},
+		{"an Update of himself", func() { send("Update", map[string]any{"id": bob.id, "type": "Person"}) }, true},
+		{"a direct message to another account here", func() { send("Create", note(), "https://example.com/~f2") }, false},
+		{"a Like of a post elsewhere, addressed to nobody", func() { send("Like", "https://other.example/notes/1") }, false},
+	} {
+		before := activitypub_queued("f1", "Create") + activitypub_queued("f1", "Delete") + activitypub_queued("f1", "Update") + activitypub_queued("f1", "Like")
+		c.send()
+		after := activitypub_queued("f1", "Create") + activitypub_queued("f1", "Delete") + activitypub_queued("f1", "Update") + activitypub_queued("f1", "Like")
+		if (after > before) != c.queued {
+			t.Errorf("THE POINT: %s reached the follower: %v, want %v", c.name, after > before, c.queued)
+		}
+	}
+	if activitypub_queued("f2", "Create") != 1 {
+		t.Errorf("the direct message reached the account it was for %d times, want once", activitypub_queued("f2", "Create"))
+	}
+}
+
+// TestActivityPubFlagNamesTheAccount: a Flag is a report about an account only
+// where it names the account or one of its objects, so one reaching an
+// account's inbox about another is no report about it; and a Flag naming its
+// objects as a list, as Mastodon sends one, finds the account through the
+// shared inbox.
+func TestActivityPubFlagNamesTheAccount(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	load_core_labels()
+	report_capture(t, alice)
+	flag := func(id string, objects ...any) map[string]any {
+		return map[string]any{"@context": activitystreams, "id": bob.id + "#flags/" + id, "type": "Flag", "actor": bob.id, "object": objects, "content": "<p>Spam</p>"}
+	}
+	if w := signed_post(t, bob, "/~f1/inbox", flag("1", "https://example.com/~f2", "https://example.com/~f2/notes/1"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("flag of another: %d %s", w.Code, w.Body.String())
+	}
+	if rows := reports_rows(t); len(rows) != 0 {
+		t.Errorf("THE POINT: a Flag naming another account was filed against this one: %v", rows)
+	}
+	if w := signed_post(t, bob, "/~/inbox", flag("2", "https://example.com/~f1", "https://example.com/~f1/notes/1"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("flag at the shared inbox: %d %s", w.Code, w.Body.String())
+	}
+	if rows := reports_rows(t); len(rows) != 1 || row_string(rows[0], "person") != "https://example.com/~f1" {
+		t.Errorf("THE POINT: a Flag naming the account in a list at the shared inbox: reports = %v", rows)
+	}
+}
+
+// TestActivityPubOutboxPagesWithinASecond: more objects published in one
+// second than a page holds are all listed, the next page going on from the
+// last one by its time and id.
+func TestActivityPubOutboxPagesWithinASecond(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	db := db_user(alice, "user")
+	for i := range activitypub_page + 5 {
+		db.exec("insert into objects (id, account, app, type, addressing, created) values (?, 'f1', 'feeds', 'Announce', ?, 1000)", fmt.Sprintf("a%02d", i), json_encode(map[string]any{"to": []string{activitystreams_public}, "cc": []string{}, "object": fmt.Sprintf("https://remote.example/notes/%d", i)}))
+	}
+	listed := map[string]bool{}
+	address := "/~f1/outbox?page=true"
+	for pages := 0; address != "" && pages < 5; pages++ {
+		_, page := activitypub_get(t, address)
+		items, _ := page["orderedItems"].([]any)
+		for _, item := range items {
+			announce, _ := item.(map[string]any)
+			id, _ := announce["id"].(string)
+			listed[id] = true
+		}
+		next, _ := page["next"].(string)
+		address = strings.TrimPrefix(next, "https://example.com")
+	}
+	if len(listed) != activitypub_page+5 {
+		t.Errorf("THE POINT: %d of the %d objects published in one second were listed", len(listed), activitypub_page+5)
 	}
 }

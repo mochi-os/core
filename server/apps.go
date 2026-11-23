@@ -75,12 +75,9 @@ type AppAction struct {
 	Read      bool   `json:"read"`
 	OpenGraph string `json:"opengraph"` // Starlark function to generate Open Graph meta tags
 
-	name              string            `json:"-"`
-	internal_function func(*Action)     `json:"-"`
-	segments          int               `json:"-"`
-	literals          int               `json:"-"`
-	parameters        map[string]string `json:"-"`
-	filepath          string            `json:"-"` // For files routes: the file path suffix after the matched pattern
+	name       string            `json:"-"`
+	parameters map[string]string `json:"-"`
+	filepath   string            `json:"-"` // For files routes: the file path suffix after the matched pattern
 }
 
 type AppEvent struct {
@@ -193,6 +190,14 @@ type AppVersion struct {
 	Publisher  struct {
 		Peer string `json:"peer,omitempty"`
 	} `json:"publisher,omitempty"`
+	// Limits raises one of core's per-app budgets for an app that serves many
+	// users through one installation, such as a marketplace whose every
+	// checkout and refund calls a payment API. URL is the app's outbound
+	// mochi.url requests per minute; zero keeps core's default, and url_budget
+	// bounds what may be asked.
+	Limits struct {
+		URL int `json:"url,omitempty"`
+	} `json:"limits,omitempty"`
 
 	app              *App                   `json:"-"`
 	base             string                 `json:"-"`
@@ -204,6 +209,9 @@ type AppVersion struct {
 	// compiled from are unchanged.
 	starlark_compiled atomic.Pointer[starlark_compilation] `json:"-"`
 	app_json_mtime    time.Time                            `json:"-"`
+	// table is Actions ordered for find_action, set where the version loads
+	// and replaced whole with Actions on a reload.
+	table atomic.Pointer[action_table] `json:"-"`
 }
 
 // starlark_compilation is what one compile of a version's files gave, and the
@@ -2510,6 +2518,7 @@ func app_read(id string, base string) (*AppVersion, error) {
 	if err := execute_present(base, av.Execute); err != nil {
 		return nil, err
 	}
+	av.table.Store(av.actions_index(av.Actions))
 
 	return &av, nil
 }
@@ -2906,173 +2915,262 @@ func (av *AppVersion) provides(service string) bool {
 	return slices.Contains(av.Services, service)
 }
 
-// find_action resolves a path to one of the version's actions: an exact name,
-// a file or feature route by its prefix, a pattern by its parameters, then the
-// catch-all "" page. The - segment separates an entity or class from its
-// action, so a parameter never takes it as a value and a path holding it never
-// falls to the page.
-func (av *AppVersion) find_action(name string) *AppAction {
-	var candidates []AppAction
+// action_route is one action as find_action tries it: the action with its
+// name, and its pattern split once.
+type action_route struct {
+	action   AppAction
+	segments []string
+	// greedy is the position of the pattern's * segment, or -1.
+	greedy int
+	// special marks a files or feature route, matched by its prefix.
+	special  bool
+	literals int
+}
 
-	for action, aa := range av.Actions {
-		aa.name = action
-		segments := strings.Split(action, "/")
-		aa.segments = len(segments)
-		aa.literals = 0
-		for _, s := range segments {
-			if !strings.HasPrefix(s, ":") && !strings.HasPrefix(s, "*") {
-				aa.literals++
+// action_table is a version's actions in the order find_action tries them,
+// and its catch-all page. Built when the version loads and never changed
+// after, so a request reads it without a lock while a reload builds the next.
+type action_table struct {
+	routes []action_route
+	page   *action_route
+}
+
+// action_segment ranks a pattern segment for the order routes are tried in: a
+// literal, then a parameter, then a wildcard.
+func action_segment(segment string) int {
+	switch {
+	case strings.HasPrefix(segment, ":"):
+		return 1
+	case strings.HasPrefix(segment, "*"):
+		return 2
+	}
+	return 0
+}
+
+// action_rank compares two routes by their shape: files and feature routes
+// first, then more segments, then more literals, then segment by segment a
+// literal ahead of a parameter and a parameter ahead of a wildcard. Negative
+// when a goes first, zero for routes of the same shape.
+func action_rank(a *action_route, b *action_route) int {
+	if a.special != b.special {
+		if a.special {
+			return -1
+		}
+		return 1
+	}
+	if len(a.segments) != len(b.segments) {
+		return len(b.segments) - len(a.segments)
+	}
+	if a.literals != b.literals {
+		return b.literals - a.literals
+	}
+	for i := range a.segments {
+		if rank := action_segment(a.segments[i]) - action_segment(b.segments[i]); rank != 0 {
+			return rank
+		}
+	}
+	return 0
+}
+
+// action_order is the order routes are tried in, a total one: by shape, then
+// by name.
+func action_order(a *action_route, b *action_route) int {
+	if rank := action_rank(a, b); rank != 0 {
+		return rank
+	}
+	return strings.Compare(a.action.name, b.action.name)
+}
+
+// action_alike reports whether two routes of the same shape match exactly the
+// same paths: the same literal at every place neither has a parameter or a
+// wildcard. Only their names then order them.
+func action_alike(a *action_route, b *action_route) bool {
+	for i := range a.segments {
+		if action_segment(a.segments[i]) == 0 && a.segments[i] != b.segments[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// action_table_build orders a version's actions for find_action, and returns
+// each pair of patterns that match the same paths, which only their names then
+// order.
+func action_table_build(actions map[string]AppAction) (*action_table, [][2]string) {
+	table := &action_table{routes: make([]action_route, 0, len(actions))}
+	for name, aa := range actions {
+		aa.name = name
+		route := action_route{action: aa, segments: strings.Split(name, "/"), greedy: -1, special: aa.Files != "" || aa.Feature != ""}
+		for i, segment := range route.segments {
+			switch action_segment(segment) {
+			case 0:
+				route.literals++
+			case 2:
+				if route.greedy < 0 {
+					route.greedy = i
+				}
 			}
 		}
+		table.routes = append(table.routes, route)
+	}
+	slices.SortFunc(table.routes, func(a action_route, b action_route) int { return action_order(&a, &b) })
+	var alike [][2]string
+	for i := range table.routes {
+		if table.routes[i].action.name == "" {
+			table.page = &table.routes[i]
+		}
+		// Routes of one shape are adjacent, and only a literal can tell two
+		// of them apart.
+		for j := i + 1; j < len(table.routes) && action_rank(&table.routes[i], &table.routes[j]) == 0; j++ {
+			if action_alike(&table.routes[i], &table.routes[j]) {
+				alike = append(alike, [2]string{table.routes[i].action.name, table.routes[j].action.name})
+			}
+		}
+	}
+	return table, alike
+}
+
+// actions_index builds the version's action table from its actions, and warns
+// of patterns no path can tell apart. Called where a version loads or reloads.
+func (av *AppVersion) actions_index(actions map[string]AppAction) *action_table {
+	table, alike := action_table_build(actions)
+	for _, pair := range alike {
+		warn("App in %q has actions %q and %q, which match the same paths; %q is tried first", av.base, pair[0], pair[1], pair[0])
+	}
+	return table
+}
+
+// action_parameters fills the parameters a route's pattern names from the
+// segments of a path it matches at those positions.
+func action_parameters(parameters map[string]string, pattern []string, values []string) {
+	for i, segment := range pattern {
+		if action_segment(segment) == 1 {
+			parameters[segment[1:]] = values[i]
+		}
+	}
+}
+
+// action_matches reports whether pattern segments match a path's segments at
+// the same positions: a parameter takes any value but the - separator, and any
+// other segment matches only itself.
+func action_matches(pattern []string, values []string) bool {
+	for i, segment := range pattern {
+		if action_segment(segment) == 1 && values[i] != "-" {
+			continue
+		}
+		if segment != values[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// match reports whether the route answers a path, and if so the action with
+// the parameters and file path the path gives it. name_segments is name split.
+func (route *action_route) match(name string, name_segments []string) (*AppAction, bool) {
+	matched := func(filepath string) *AppAction {
+		aa := route.action
 		aa.parameters = map[string]string{}
-		candidates = append(candidates, aa)
+		aa.filepath = filepath
+		return &aa
 	}
 
-	// Sort candidates: files/feature routes first, then more segments first, then more literals first
-	sort.Slice(candidates, func(i, j int) bool {
-		i_special := candidates[i].Files != "" || candidates[i].Feature != ""
-		j_special := candidates[j].Files != "" || candidates[j].Feature != ""
-		if i_special != j_special {
-			return i_special
-		} else if candidates[i].segments != candidates[j].segments {
-			return candidates[i].segments > candidates[j].segments
-		} else {
-			return candidates[i].literals > candidates[j].literals
+	// Try exact match first
+	if route.action.name == name {
+		return matched(""), true
+	}
+
+	// Files/feature routes match a parent prefix, including parameterized
+	// patterns like :wiki/-/assets. Only the prefix with exactly as many segments
+	// as the pattern can match, so test that one depth.
+	if route.special && len(route.segments) <= len(name_segments) {
+		values := name_segments[:len(route.segments)]
+		match := strings.Join(values, "/")
+
+		// The file path suffix is what comes after the matched pattern
+		suffix := ""
+		if len(match) < len(name) {
+			suffix = name[len(match)+1:] // +1 to skip the /
 		}
-	})
+
+		if route.action.name == match {
+			return matched(suffix), true
+		}
+		if action_matches(route.segments, values) {
+			aa := matched(suffix)
+			action_parameters(aa.parameters, route.segments, values)
+			return aa, true
+		}
+	}
+
+	// Try dynamic match. Calculate suffix length (segments after greedy param)
+	suffix := 0
+	if route.greedy >= 0 {
+		suffix = len(route.segments) - route.greedy - 1
+		// Greedy: value must have at least (prefix + 1 + suffix) segments.
+		// A DAV route's wildcard may also match nothing, so the route
+		// answers at its own root: carddav/*path serves /carddav, which is
+		// the URL a DAV client is given. Git's route keeps needing a segment.
+		least := route.greedy + 1 + suffix
+		if dav_served(route.action.Feature) {
+			least = route.greedy + suffix
+		}
+		if len(name_segments) < least {
+			return nil, false
+		}
+	} else if len(route.segments) != len(name_segments) {
+		return nil, false
+	}
+
+	// Match prefix segments (before greedy param), then suffix segments (after
+	// greedy param) from the end
+	prefix := len(route.segments)
+	if route.greedy >= 0 {
+		prefix = route.greedy
+	}
+	if !action_matches(route.segments[:prefix], name_segments[:prefix]) {
+		return nil, false
+	}
+	tail := name_segments[len(name_segments)-suffix:]
+	if !action_matches(route.segments[len(route.segments)-suffix:], tail) {
+		return nil, false
+	}
+
+	aa := matched("")
+	action_parameters(aa.parameters, route.segments[:prefix], name_segments[:prefix])
+	action_parameters(aa.parameters, route.segments[len(route.segments)-suffix:], tail)
+	// Capture greedy parameter (everything between prefix and suffix)
+	if route.greedy >= 0 {
+		aa.parameters[route.segments[route.greedy][1:]] = strings.Join(name_segments[route.greedy:len(name_segments)-suffix], "/")
+	}
+	return aa, true
+}
+
+// find_action resolves a path to one of the version's actions: an exact name,
+// a file or feature route by its prefix, a pattern by its parameters, then the
+// catch-all "" page, trying the routes in the order the version's action table
+// holds them. The - segment separates an entity or class from its action, so a
+// parameter never takes it as a value and a path holding it never falls to the
+// page. The action answered is a copy, carrying its own parameters.
+func (av *AppVersion) find_action(name string) *AppAction {
+	table := av.table.Load()
+	if table == nil {
+		// A version app_read did not load - an internal app's, or one built
+		// in place - is ordered for this call alone.
+		apps_lock.Lock()
+		table, _ = action_table_build(av.Actions)
+		apps_lock.Unlock()
+	}
 
 	// Split the requested path once. Re-splitting per candidate and per prefix
 	// made route matching quadratic in path segments, unbounded (no ReadTimeout)
 	// and reachable before authorization from any caller.
 	name_segments := strings.Split(name, "/")
 
-	for _, aa := range candidates {
-		// Try exact match first
-		if aa.name == name {
-			//debug("App found direct action %q with function %q", name, aa.Function)
-			return &aa
+	for i := range table.routes {
+		if aa, ok := table.routes[i].match(name, name_segments); ok {
+			return aa
 		}
-
-		// Files/feature routes match a parent prefix, including parameterized
-		// patterns like :wiki/-/assets. Only the prefix with exactly as many segments
-		// as the pattern can match, so test that one depth.
-		if aa.Files != "" || aa.Feature != "" {
-			key_segments := strings.Split(aa.name, "/")
-			if len(key_segments) <= len(name_segments) {
-				value_segments := name_segments[:len(key_segments)]
-				match := strings.Join(value_segments, "/")
-
-				// The file path suffix is what comes after the matched pattern
-				suffix := ""
-				if len(match) < len(name) {
-					suffix = name[len(match)+1:] // +1 to skip the /
-				}
-
-				// Try exact match first
-				if aa.name == match {
-					aa.filepath = suffix
-					return &aa
-				}
-				// Try parameterized match
-				ok := true
-				for i := 0; i < len(key_segments); i++ {
-					ks := key_segments[i]
-					vs := value_segments[i]
-					if strings.HasPrefix(ks, ":") && vs != "-" {
-						pname := ks[1:]
-						aa.parameters[pname] = vs
-					} else if ks != vs {
-						ok = false
-						break
-					}
-				}
-				if ok {
-					aa.filepath = suffix
-					return &aa
-				}
-			}
-		}
-
-		// Try dynamic match
-		key_segments := strings.Split(aa.name, "/")
-		value_segments := name_segments
-
-		// Find greedy parameter position (starts with *), if any
-		greedy_position := -1
-		for i, ks := range key_segments {
-			if strings.HasPrefix(ks, "*") {
-				greedy_position = i
-				break
-			}
-		}
-
-		// Calculate suffix length (segments after greedy param)
-		suffix_len := 0
-		if greedy_position >= 0 {
-			suffix_len = len(key_segments) - greedy_position - 1
-		}
-
-		// Check segment count compatibility
-		if greedy_position >= 0 {
-			// Greedy: value must have at least (prefix + 1 + suffix) segments.
-			// A DAV route's wildcard may also match nothing, so the route
-			// answers at its own root: carddav/*path serves /carddav, which is
-			// the URL a DAV client is given. Git's route keeps needing a segment.
-			least := greedy_position + 1 + suffix_len
-			if dav_served(aa.Feature) {
-				least = greedy_position + suffix_len
-			}
-			if len(value_segments) < least {
-				continue
-			}
-		} else if len(key_segments) != len(value_segments) {
-			continue
-		}
-
-		ok := true
-
-		// Match prefix segments (before greedy param)
-		prefix_end := len(key_segments)
-		if greedy_position >= 0 {
-			prefix_end = greedy_position
-		}
-		for i := 0; i < prefix_end; i++ {
-			ks := key_segments[i]
-			vs := value_segments[i]
-			if strings.HasPrefix(ks, ":") && vs != "-" {
-				aa.parameters[ks[1:]] = vs
-			} else if ks != vs {
-				ok = false
-				break
-			}
-		}
-		if !ok {
-			continue
-		}
-
-		// Match suffix segments (after greedy param) from the end
-		for i := 0; i < suffix_len; i++ {
-			ks := key_segments[len(key_segments)-1-i]
-			vs := value_segments[len(value_segments)-1-i]
-			if strings.HasPrefix(ks, ":") && vs != "-" {
-				aa.parameters[ks[1:]] = vs
-			} else if ks != vs {
-				ok = false
-				break
-			}
-		}
-		if !ok {
-			continue
-		}
-
-		// Capture greedy parameter (everything between prefix and suffix)
-		if greedy_position >= 0 {
-			greedy_end := len(value_segments) - suffix_len
-			pname := key_segments[greedy_position][1:] // Remove '*'
-			aa.parameters[pname] = strings.Join(value_segments[greedy_position:greedy_end], "/")
-		}
-
-		return &aa
 	}
 
 	// Fall back to empty action name as catch-all: the app's page, for a path
@@ -3080,17 +3178,10 @@ func (av *AppVersion) find_action(name string) *AppAction {
 	// action (/<app>/<entity>/-/<action>, /<app>/-/<action>), and one no
 	// action matches is a miss, never the page, or the client reads a web page
 	// where it wanted data and cannot say why.
-	for _, segment := range name_segments {
-		if segment == "-" {
-			info("App %q version %q has no action matching %q", av.app.id, av.Version, name)
-			return nil
-		}
-	}
-	for _, aa := range candidates {
-		if aa.name == "" {
-			//debug("App found fallback action %q with function %q via catch-all", name, aa.Function)
-			return &aa
-		}
+	if table.page != nil && !slices.Contains(name_segments, "-") {
+		aa := table.page.action
+		aa.parameters = map[string]string{}
+		return &aa
 	}
 
 	info("App %q version %q has no action matching %q", av.app.id, av.Version, name)
@@ -3246,6 +3337,7 @@ func (av *AppVersion) reload() {
 
 	// Labels are listed again, and each catalogue read afresh when next asked.
 	labels := labels_list(av.base + "/labels")
+	table := av.actions_index(fresh.Actions)
 
 	// Convert relative execute paths to absolute
 	for i, file := range fresh.Execute {
@@ -3259,6 +3351,7 @@ func (av *AppVersion) reload() {
 	av.Label = fresh.Label
 	av.Icons = fresh.Icons
 	av.Actions = fresh.Actions
+	av.table.Store(table)
 	av.Events = fresh.Events
 	av.Functions = fresh.Functions
 	av.Database = fresh.Database

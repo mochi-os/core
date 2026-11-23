@@ -13,6 +13,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,7 +23,6 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	sl "go.starlark.net/starlark"
 )
 
 // read_inputs is what an action saw of its input "x": a.input's answer and
@@ -40,6 +40,7 @@ type read_inputs struct {
 func read_app(t *testing.T) (*App, map[string]int, *read_inputs) {
 	t.Helper()
 	create_web_test_env(t)
+	request_starlark()
 
 	base := t.TempDir()
 	files := map[string]string{
@@ -57,54 +58,73 @@ func read_app(t *testing.T) (*App, map[string]int, *read_inputs) {
 		}
 	}
 
-	calls := map[string]int{}
-	count := func(name string) func(*Action) {
-		return func(a *Action) { calls[name]++ }
-	}
-	seen := &read_inputs{}
-	record := func(a *Action) {
-		calls["echo"]++
-		input := &ActionInput{action: a}
-		single, err := input.CallInternal(&sl.Thread{}, sl.Tuple{sl.String("x"), sl.String("")}, nil)
-		if err != nil {
-			t.Errorf("a.input: %v", err)
-			return
-		}
-		if text, _ := sl.AsString(single); text != a.input("x") {
-			t.Errorf("a.input(\"x\") = %q but Action.input = %q; the two must agree", text, a.input("x"))
-		}
-		seen.single, _ = sl.AsString(single)
-		plural, err := a.sl_inputs(&sl.Thread{}, sl.NewBuiltin("inputs", a.sl_inputs), sl.Tuple{sl.String("x")}, nil)
-		if err != nil {
-			t.Errorf("a.inputs: %v", err)
-			return
-		}
-		list := plural.(*sl.List)
-		seen.plural = []string{}
-		for i := 0; i < list.Len(); i++ {
-			text, _ := sl.AsString(list.Index(i))
-			seen.plural = append(seen.plural, text)
-		}
+	// Each function answers its own name, and the echo what it was given of
+	// "x", so read_request can count the calls from the answers.
+	source := `def ran(name):
+    return {"ran": name}
+
+def action_write(a):
+    return ran("write")
+
+def action_read(a):
+    return ran("read")
+
+def action_asset(a):
+    return ran("asset")
+
+def action_bundle(a):
+    return ran("bundle")
+
+def action_page(a):
+    return ran("page")
+
+def action_view(a):
+    return ran("view")
+
+def action_echo(a):
+    return {"ran": "echo", "single": a.input("x", ""), "plural": a.inputs("x")}
+
+def page_opengraph(parameters):
+    return {}
+`
+	star := filepath.Join(base, "read.star")
+	if err := os.WriteFile(star, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	version := &AppVersion{base: base, Actions: map[string]AppAction{
-		"-/write":  {Function: "action_write", Public: true, internal_function: count("write")},
-		"-/read":   {Function: "action_read", Public: true, Read: true, internal_function: count("read")},
-		"-/asset":  {Function: "action_asset", Public: true, Asset: true, internal_function: count("asset")},
+	version := &AppVersion{base: base, Execute: []string{star}, Actions: map[string]AppAction{
+		"-/write":  {Function: "action_write", Public: true},
+		"-/read":   {Function: "action_read", Public: true, Read: true},
+		"-/asset":  {Function: "action_asset", Public: true, Asset: true},
 		"-/style":  {File: "style.css", Public: true},
 		"-/assets": {Files: "assets", Public: true},
-		"-/bundle": {Files: "assets", Function: "action_bundle", Public: true, internal_function: count("bundle")},
-		"-/page":   {File: "page.html", Function: "action_page", OpenGraph: "page_opengraph", Public: true, internal_function: count("page")},
-		"-/view":   {File: "page.html", Function: "action_view", OpenGraph: "page_opengraph", Public: true, Read: true, internal_function: count("view")},
-		"-/echo":   {Function: "action_echo", Public: true, Read: true, internal_function: record},
+		"-/bundle": {Files: "assets", Function: "action_bundle", Public: true},
+		"-/page":   {File: "page.html", Function: "action_page", OpenGraph: "page_opengraph", Public: true},
+		"-/view":   {File: "page.html", Function: "action_view", OpenGraph: "page_opengraph", Public: true, Read: true},
+		"-/echo":   {Function: "action_echo", Public: true, Read: true},
 	}}
+	version.Architecture.Engine = "starlark"
 	app := &App{id: "readtest", internal: version}
 	version.app = app
-	return app, calls, seen
+	record := &read_record{calls: map[string]int{}, seen: &read_inputs{}}
+	read_records[app] = record
+	t.Cleanup(func() { delete(read_records, app) })
+	return app, record.calls, record.seen
 }
 
+// read_record is what one read_app's functions were seen to do: the calls
+// each answered, and what the echo was given.
+type read_record struct {
+	calls map[string]int
+	seen  *read_inputs
+}
+
+// read_records holds each live read_app's record, for read_request to fill.
+var read_records = map[*App]*read_record{}
+
 // read_request runs one request through web_action. A body is sent with the
-// content type given.
+// content type given. An answer naming the function that gave it counts one
+// call of that function, and the echo's is recorded.
 func read_request(t *testing.T, app *App, method string, target string, accept string, content string, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -118,6 +138,21 @@ func read_request(t *testing.T, app *App, method string, target string, accept s
 	action, _, _ := strings.Cut(target, "?")
 	if !web_action(c, app, action, nil, routing_class) {
 		t.Fatalf("web_action did not handle %s %s", method, target)
+	}
+	var answer struct {
+		Ran    string   `json:"ran"`
+		Single string   `json:"single"`
+		Plural []string `json:"plural"`
+	}
+	if record := read_records[app]; record != nil && json.Unmarshal(w.Body.Bytes(), &answer) == nil && answer.Ran != "" {
+		record.calls[answer.Ran]++
+		if answer.Ran == "echo" {
+			record.seen.single = answer.Single
+			record.seen.plural = answer.Plural
+			if record.seen.plural == nil {
+				record.seen.plural = []string{}
+			}
+		}
 	}
 	return w
 }

@@ -8,8 +8,8 @@
 // top-level responses, and an app's one-shot redirector (/-/redirect), whose
 // 302 to a server-vetted off-origin URL the sandboxed iframe cannot follow.
 // Apps author their own paths and can name an action to match. The guard fixes
-// the consequence: a resource-route response arriving as an executable
-// document (HTML or SVG) gets a sandbox CSP, whatever the headers say.
+// the consequence: a resource-route response gets a sandbox CSP unless what it
+// sends cannot become a document, whatever the headers say.
 
 package main
 
@@ -32,16 +32,27 @@ func shell_resource_path(path string) bool {
 	return strings.Contains(path, "/-/attachments/") || strings.Contains(path, "/git/") || strings.HasSuffix(path, "/-/redirect")
 }
 
-// shell_resource_executable reports whether a content type creates a document
-// that can run script in the response's own origin. text/html is the payload an
-// escaped app wants; SVG carries script too, and is why content_type_inline
-// already refuses to serve it inline.
-func shell_resource_executable(content_type string) bool {
-	switch content_type_base(content_type) {
-	case "text/html", "application/xhtml+xml", "image/svg+xml":
+// shell_resource_protocol is git's own smart-protocol types, which git answers
+// on its /git/ paths and no browser renders.
+var shell_resource_protocol = map[string]bool{
+	"application/x-git-upload-pack-advertisement":  true,
+	"application/x-git-upload-pack-result":         true,
+	"application/x-git-receive-pack-advertisement": true,
+	"application/x-git-receive-pack-result":        true,
+}
+
+// shell_resource_inert reports whether a response cannot become a document
+// that runs script in the response's own origin: a download, the media
+// content_type_inline renders, opaque bytes, or git's protocol. Every other
+// type, an empty one included, can: HTML, SVG, any XML type through elements in
+// the XHTML namespace, and whatever a browser makes of a type it does not know.
+func shell_resource_inert(header http.Header) bool {
+	disposition, _, _ := strings.Cut(header.Get("Content-Disposition"), ";")
+	if strings.EqualFold(strings.TrimSpace(disposition), "attachment") {
 		return true
 	}
-	return false
+	base := content_type_base(header.Get("Content-Type"))
+	return content_type_inline(base) || base == "application/octet-stream" || shell_resource_protocol[base]
 }
 
 // web_resource_guard wraps the writer for requests on a resource-exempt path so
@@ -56,8 +67,9 @@ func web_resource_guard(c *gin.Context) {
 }
 
 // resource_writer applies the policy when the header block is actually sent -
-// WriteHeaderNow and the first Write. NOT on WriteHeader: gin only records the
-// status there, and c.Redirect sets Content-Type after c.Status(302).
+// WriteHeaderNow, Flush and the first Write. NOT on WriteHeader: gin only
+// records the status there, and c.Redirect sets Content-Type after
+// c.Status(302).
 type resource_writer struct {
 	gin.ResponseWriter
 	applied bool
@@ -70,13 +82,27 @@ func (w *resource_writer) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func (w *resource_writer) apply() {
+// apply judges the response as it will be sent. A body written with no type is
+// typed here as net/http would type it, from its first bytes, so the type
+// judged is the type the browser gets; an encoded one cannot be read that way
+// and stays untyped, so it is sandboxed. A status that carries no body is left
+// alone: there is nothing to render, and a 304's headers would join the cached
+// response's.
+func (w *resource_writer) apply(data []byte) {
 	if w.applied {
 		return
 	}
 	w.applied = true
-	if shell_resource_executable(w.Header().Get("Content-Type")) {
-		w.Header().Set("Content-Security-Policy", shell_resource_policy)
+	status := w.Status()
+	if status < http.StatusOK || status == http.StatusNoContent || status == http.StatusNotModified {
+		return
+	}
+	header := w.Header()
+	if header.Get("Content-Type") == "" && header.Get("Content-Encoding") == "" && len(data) > 0 {
+		header.Set("Content-Type", http.DetectContentType(data))
+	}
+	if !shell_resource_inert(header) {
+		header.Add("Content-Security-Policy", shell_resource_policy)
 	}
 }
 
@@ -85,16 +111,23 @@ func (w *resource_writer) WriteHeader(code int) {
 }
 
 func (w *resource_writer) WriteHeaderNow() {
-	w.apply()
+	w.apply(nil)
 	w.ResponseWriter.WriteHeaderNow()
 }
 
+func (w *resource_writer) Flush() {
+	w.apply(nil)
+	w.ResponseWriter.Flush()
+}
+
 func (w *resource_writer) Write(data []byte) (int, error) {
-	w.apply()
+	w.apply(data)
 	return w.ResponseWriter.Write(data)
 }
 
 func (w *resource_writer) WriteString(s string) (int, error) {
-	w.apply()
+	if !w.applied {
+		w.apply([]byte(s))
+	}
 	return w.ResponseWriter.WriteString(s)
 }

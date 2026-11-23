@@ -37,6 +37,7 @@ var api_entity = sls.FromStringDict(sl.String("mochi.entity"), sl.StringDict{
 	"info":        sl.NewBuiltin("mochi.entity.info", api_entity_info),
 	"name":        sl.NewBuiltin("mochi.entity.name", api_entity_name),
 	"owned":       sl.NewBuiltin("mochi.entity.owned", api_entity_owned),
+	"owns":        sl.NewBuiltin("mochi.entity.owns", api_entity_owns),
 	"sign":        sl.NewBuiltin("mochi.entity.sign", api_entity_sign),
 	"update":      sl.NewBuiltin("mochi.entity.update", api_entity_update),
 	"verify":      sl.NewBuiltin("mochi.entity.verify", api_entity_verify),
@@ -823,6 +824,39 @@ func api_entity_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 
 	return sl_encode(e), nil
+}
+
+// mochi.entity.owns(id) -> bool: Whether the AUTHENTICATED caller owns the
+// entity with that id or fingerprint; False for an anonymous caller. The
+// unambiguous form of `if mochi.entity.get(id):`, which answers a list and is
+// never None.
+//
+// Resolves the CALLER, as api_entity_get does, never principal_storage.
+func api_entity_owns(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission_acting(t, fn, "entity/read"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	if len(args) != 1 || len(kwargs) != 0 {
+		return sl_error(fn, "syntax: <id: string>")
+	}
+
+	id, ok := sl.AsString(args[0])
+	if !ok || (!valid(id, "entity") && !valid(id, "fingerprint")) {
+		return sl_error(fn, "invalid id %q", id)
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl.False, nil
+	}
+
+	db := db_open("db/users.db")
+	owns, err := db.exists("select 1 from entities where (id=? or fingerprint=?) and user=?", id, id, user.UID)
+	if err != nil {
+		return sl_error(fn, "database error: %v", err)
+	}
+	return sl.Bool(owns), nil
 }
 
 // mochi.entity.name(id) -> string or None: Get the name of any entity (local or directory)

@@ -1159,7 +1159,14 @@ func header_to_map(h http.Header) map[string]string {
 	return m
 }
 
-// mochi.url.get/post/put/patch/delete(url, options?, headers?, body?) -> dict: Make HTTP request
+// mochi.url.get/post/put/patch/delete(url, options?, headers?, body?, idempotency_key?, maximum?) -> dict:
+// Make an HTTP request, answering {status, headers, body}. status is 0 when
+// the request could not be made or answered; when that is because it was
+// redirected to a host no granted url permission covers, redirect names the
+// host, for mochi.permission.require("url:" + host). maximum caps the body
+// read, in bytes, at most 100 MB: a longer body is not read, and the answer
+// is {status: 413, headers: {}, body: "", large: True}. Without it a body is
+// read up to 100 MB and cut there.
 func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) < 1 || len(args) > 4 {
 		return sl_error(fn, "syntax: <url: string>, [options: dictionary], [headers: dictionary], [body: string|dictionary]")
@@ -1167,7 +1174,7 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	// Rate limit by app ID
 	app, _ := t.Local("app").(*App)
-	if app != nil && !rate_limit_url.allow(app.id) {
+	if !url_admit(t) {
 		return sl_encode(map[string]any{"status": 429, "headers": map[string]string{}, "body": ""}), nil
 	}
 
@@ -1203,6 +1210,9 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	// repeat a side effect at the remote API. Sent as the Idempotency-Key header;
 	// for APIs that ignore it, the response cache below suppresses the duplicate.
 	var idempotency_key string
+	// maximum: the most of the body the caller will take, in bytes.
+	limit := int64(url_response_size_maximum)
+	bounded := false
 	for _, kw := range kwargs {
 		k, _ := sl.AsString(kw[0])
 		if k == "idempotency_key" {
@@ -1214,7 +1224,20 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 				headers["Idempotency-Key"] = v
 			}
 		}
+		if k == "maximum" {
+			value, ok := kw[1].(sl.Int)
+			var size int64
+			if ok {
+				size, ok = value.Int64()
+			}
+			if !ok || size < 1 {
+				return sl_error(fn, "maximum must be a positive number of bytes")
+			}
+			limit = min(size, url_response_size_maximum)
+			bounded = true
+		}
 	}
+	large := map[string]any{"status": 413, "headers": map[string]string{}, "body": "", "large": true}
 
 	// Response cache for APIs that ignore the Idempotency-Key header: a hit
 	// returns the earlier response without issuing another request. It lives
@@ -1223,6 +1246,9 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	user, _ := principal_storage(t)
 	if idempotency_key != "" && app != nil && user != nil {
 		if cached := url_idempotency_lookup(user, app, idempotency_key); cached != nil {
+			if text, _ := cached["body"].(string); bounded && int64(len(text)) > limit {
+				return sl_encode(large), nil
+			}
 			return sl_encode(cached), nil
 		}
 	}
@@ -1230,11 +1256,25 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	parts := strings.Split(fn.Name(), ".")
 	r, err := url_request(starlark_context(t), parts[len(parts)-1], url, options, headers, body, url_domains...)
 	if err != nil {
-		return sl_encode(map[string]any{"status": 0, "headers": map[string]string{}, "body": ""}), nil
+		failed := map[string]any{"status": 0, "headers": map[string]string{}, "body": ""}
+		var refused *url_redirect_refused
+		if errors.As(err, &refused) {
+			failed["redirect"] = refused.host
+		}
+		return sl_encode(failed), nil
 	}
 	defer r.Body.Close()
 
-	data, _ := io.ReadAll(io.LimitReader(r.Body, url_response_size_maximum))
+	// A bounded caller is told the body was too large rather than handed
+	// part of it: one byte past the limit is read to know.
+	read := limit
+	if bounded {
+		read = limit + 1
+	}
+	data, _ := io.ReadAll(io.LimitReader(r.Body, read))
+	if bounded && int64(len(data)) > limit {
+		return sl_encode(large), nil
+	}
 	response := map[string]any{"status": r.StatusCode, "headers": header_to_map(r.Header), "body": string(data)}
 
 	// Cache the response for future replays with the same key. Only when
@@ -1312,7 +1352,7 @@ func api_url_preview(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 
 	app, _ := t.Local("app").(*App)
-	if app != nil && !rate_limit_url.allow(app.id) {
+	if !url_admit(t) {
 		return sl.String(""), nil
 	}
 
@@ -1365,7 +1405,7 @@ func api_url_card(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		return nil, err
 	}
 	app, _ := t.Local("app").(*App)
-	if app != nil && !rate_limit_url.allow(app.id) {
+	if !url_admit(t) {
 		return sl.None, nil
 	}
 	if rawurl == "" {

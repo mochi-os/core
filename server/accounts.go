@@ -2925,17 +2925,23 @@ func unifiedpush_send(user *User, account string, data map[string]any, fields ma
 
 	// Local fast-path. The envelope carries `account` so the on-device distributor
 	// can ack the matching push_pending row; without it rows stick until the TTL
-	// sweep.
+	// sweep. It goes only to the connections the notifications app's token opened,
+	// as the Android client opens its push channel: any app's page can open a
+	// socket on the key, and the frames carry every app's notification text. With
+	// no such connection open, the notifications app's queue keeps the push for
+	// the client's next drain.
 	if strings.HasPrefix(endpoint, "/") {
 		sub_id := endpoint
 		if i := strings.LastIndex(endpoint, "/"); i >= 0 {
 			sub_id = endpoint[i+1:]
 		}
-		websockets_send(user, "", "unifiedpush", map[string]any{
-			"sub_id":  sub_id,
-			"payload": string(payload),
-			"account": account,
-		})
+		if a := app_for_path(user, "notifications"); a != nil {
+			websockets_send(user, a.id, "unifiedpush", map[string]any{
+				"sub_id":  sub_id,
+				"payload": string(payload),
+				"account": account,
+			})
+		}
 		return true, false
 	}
 

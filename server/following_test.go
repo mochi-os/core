@@ -263,11 +263,13 @@ func TestActivityPubDeletes(t *testing.T) {
 	}
 
 	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, 'https://example.com/~f1/follows/y', 1, 1)", bob.id, bob.inbox)
+	follows_index(alice, "", "")
 	post(bob, create(bob, note+"/8/activity", note+"/8"))
 	if copies(note+"/8") != 0 {
 		t.Error("a copy was kept of a followed person's post")
 	}
 	db.exec("delete from following where account='f1'")
+	follows_index(alice, "", "")
 
 	follower := func() bool {
 		found, _ := db.exists("select 1 from followers where account='f1' and actor=?", bob.id)
@@ -275,9 +277,11 @@ func TestActivityPubDeletes(t *testing.T) {
 	}
 	follow := func() {
 		db.exec("insert or replace into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", bob.id, bob.inbox)
+		follows_index(alice, "", "")
 	}
 	follow()
 	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, 'https://example.com/~f1/follows/z', 1, 1)", bob.id, bob.inbox)
+	follows_index(alice, "", "")
 	queue.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, 1)", note+"/9", bob.id)
 	deletes = queued("Delete")
 	post(bob, remove(bob, bob.id+"#delete-1", bob.id))
@@ -351,6 +355,7 @@ func TestActivityPubFollowing(t *testing.T) {
 
 	// Following: the same post is for the account.
 	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, 'https://example.com/~f1/follows/x', 1, 1)", bob.id, bob.inbox)
+	follows_index(alice, "", "")
 	if w := signed_post(t, bob, "/~/inbox", post("https://remote.example/creates/2"), nil); w.Code != http.StatusAccepted {
 		t.Fatalf("shared inbox: %d %s", w.Code, w.Body.String())
 	}

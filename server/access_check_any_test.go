@@ -6,6 +6,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -115,6 +116,64 @@ func TestAccessCheckAnyMatchesTheLadder(t *testing.T) {
 	}
 }
 
+// A subject's own rows decide before any lower-priority subject's, its
+// wildcard-operation row included: "No access" written as one (user, "*") deny
+// must not lose to a group's, "+"'s or "*"'s allow naming the operation.
+func TestAccessDecideTriesEachSubjectsWildcardBeforeTheNextSubject(t *testing.T) {
+	cases := []struct {
+		name      string
+		rows      [][4]any // subject, resource, operation, grant
+		user      string
+		operation string
+		allow     bool
+	}{
+		{"a user star deny beats a group's specific allow", [][4]any{
+			{"@team", "repository/r", "write", 1}, {"u1", "repository/r", "*", 0},
+		}, "u1", "write", false},
+		{"a user star deny beats an authenticated specific allow", [][4]any{
+			{"+", "repository/r", "write", 1}, {"u1", "repository/r", "*", 0},
+		}, "u1", "write", false},
+		{"a user star deny beats an anyone specific allow", [][4]any{
+			{"*", "repository/r", "read", 1}, {"u1", "repository/r", "*", 0},
+		}, "u1", "read", false},
+		{"a group star deny beats an authenticated specific allow", [][4]any{
+			{"+", "repository/r", "write", 1}, {"@team", "repository/r", "*", 0},
+		}, "u1", "write", false},
+		{"a user's specific allow beats the same user's star deny", [][4]any{
+			{"u1", "repository/r", "write", 1}, {"u1", "repository/r", "*", 0},
+		}, "u1", "write", true},
+		{"a group allow applies to a member with no row", [][4]any{
+			{"@team", "repository/r", "write", 1},
+		}, "u1", "write", true},
+		{"a group allow does not apply to a non-member", [][4]any{
+			{"@team", "repository/r", "write", 1},
+		}, "u2", "write", false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db := access_test_database(t)
+			owner := &User{UID: "u-access"}
+			members := db_user(owner, "user")
+			if members == nil {
+				t.Fatal("db_user returned nil")
+			}
+			defer members.close()
+			members.exec("insert into group_members (parent, member, type, created) values ('team', 'u1', 'user', 0)")
+			for _, r := range c.rows {
+				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
+			}
+
+			if got := db.access_check(owner, c.user, "user", "repository/r", c.operation); got != c.allow {
+				t.Errorf("access_check(%s, %s) = %v, want %v", c.user, c.operation, got, c.allow)
+			}
+			if got := db.access_check_any(owner, c.user, "user", "repository/r", []string{c.operation}); got != c.allow {
+				t.Errorf("access_check_any(%s, [%s]) = %v, want %v", c.user, c.operation, got, c.allow)
+			}
+		})
+	}
+}
+
 func TestAccessCheckAnyStopsAtTheFirstMatch(t *testing.T) {
 	db := access_test_database(t)
 	// Only "design" is granted, so asking for the levels in ladder order has
@@ -144,6 +203,76 @@ func TestAccessCheckDelegatesToAny(t *testing.T) {
 	}
 }
 
+// mochi.access.revoke's grant keyword limits the removal to one kind of rule,
+// so an app can withdraw an allow without lifting a deny. Omitted, it removes
+// either kind, which the apps that revoke a subject's rules before rewriting
+// them rely on.
+func TestAccessRevokeGrantRemovesOnlyThatKind(t *testing.T) {
+	test_data_directory(t)
+	owner := &User{UID: "u-access"}
+	app := create_external_app("myapp")
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("owner", owner)
+	thread.SetLocal("app", app)
+
+	db := db_app_system(owner, app)
+	if db == nil {
+		t.Fatal("db_app_system returned nil")
+	}
+	defer db.close()
+
+	builtin := sl.NewBuiltin("mochi.access.revoke", api_access_revoke)
+	revoke := func(subject string, kwargs []sl.Tuple) error {
+		_, err := api_access_revoke(thread, builtin, sl.Tuple{sl.String(subject), sl.String("feed/f"), sl.String("view")}, kwargs)
+		return err
+	}
+	only := func(grant sl.Value) []sl.Tuple {
+		return []sl.Tuple{{sl.String("grant"), grant}}
+	}
+
+	cases := []struct {
+		name   string
+		grant  int
+		kwargs []sl.Tuple
+		remain bool
+	}{
+		{"grant=True leaves a deny", 0, only(sl.True), true},
+		{"grant=True removes an allow", 1, only(sl.True), false},
+		{"grant=False removes a deny", 0, only(sl.False), false},
+		{"grant=False leaves an allow", 1, only(sl.False), true},
+		{"omitted removes a deny", 0, nil, false},
+		{"omitted removes an allow", 1, nil, false},
+	}
+	for i, c := range cases {
+		subject := fmt.Sprintf("u%d", i)
+		db.access_upsert(subject, "feed/f", "view", c.grant, "test")
+		if err := revoke(subject, c.kwargs); err != nil {
+			t.Fatalf("%s: revoke returned %v", c.name, err)
+		}
+		remain := db.integer("select count(*) from access where subject=? and resource='feed/f' and operation='view'", subject) == 1
+		if remain != c.remain {
+			t.Errorf("%s: rule remains = %v, want %v", c.name, remain, c.remain)
+		}
+	}
+
+	// A grant that is not a bool, and any other keyword, are refused and remove
+	// nothing.
+	db.access_upsert("kept", "feed/f", "view", 0, "test")
+	for name, kwargs := range map[string][]sl.Tuple{
+		"a string grant":  only(sl.String("yes")),
+		"a None grant":    only(sl.None),
+		"an int grant":    only(sl.MakeInt(1)),
+		"another keyword": {{sl.String("allow"), sl.True}},
+	} {
+		if err := revoke("kept", kwargs); err == nil {
+			t.Errorf("%s: revoke accepted it", name)
+		}
+	}
+	if db.integer("select count(*) from access where subject='kept'") != 1 {
+		t.Error("a refused revoke removed the rule")
+	}
+}
+
 // mochi.access.check is no longer a plain builtin - it is a module so that
 // .any can hang off it - and CallInternal has to hand the builtin on, or every
 // error an app sees from it silently loses its "mochi.access.check()" prefix.
@@ -158,5 +287,95 @@ func TestAccessCheckModuleNamesItselfInErrors(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "mochi.access.check()") {
 		t.Errorf("error %q does not name the function it came from", err)
+	}
+}
+
+// TestAccessGroupsDecideTogether: a user's groups have no order among
+// themselves, so none of them may cap another. A level ceiling written for a
+// group (an allow at its level, a deny above it) refused a member another
+// group allowed whenever the capped group happened to be listed first.
+func TestAccessGroupsDecideTogether(t *testing.T) {
+	cases := []struct {
+		name      string
+		groups    []string // the user's memberships, in the order they are made
+		rows      [][4]any // subject, resource, operation, grant
+		operation string
+		allow     bool
+	}{
+		{"a capped group listed first does not cap another group's grant", []string{"low", "high"}, [][4]any{
+			{"@low", "project/p", "view", 1}, {"@low", "project/p", "write", 0},
+			{"@high", "project/p", "view", 1}, {"@high", "project/p", "write", 1},
+		}, "write", true},
+		{"a capped group listed last does not cap another group's grant", []string{"high", "low"}, [][4]any{
+			{"@low", "project/p", "view", 1}, {"@low", "project/p", "write", 0},
+			{"@high", "project/p", "view", 1}, {"@high", "project/p", "write", 1},
+		}, "write", true},
+		{"a group's star allow is that group's decision", []string{"low", "high"}, [][4]any{
+			{"@low", "project/p", "write", 0}, {"@high", "project/p", "*", 1},
+		}, "write", true},
+		{"a cap on every one of the user's groups holds against a broader authenticated grant", []string{"low", "other"}, [][4]any{
+			{"@low", "project/p", "write", 0}, {"@other", "project/p", "write", 0}, {"+", "project/p", "write", 1},
+		}, "write", false},
+		{"the user's own deny still beats every group's allow", []string{"high"}, [][4]any{
+			{"u1", "project/p", "write", 0}, {"@high", "project/p", "write", 1},
+		}, "write", false},
+		{"groups with no row for the operation leave it to the next tier", []string{"low", "high"}, [][4]any{
+			{"@low", "project/p", "view", 1}, {"+", "project/p", "write", 1},
+		}, "write", true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			db := access_test_database(t)
+			owner := &User{UID: "u-access"}
+			members := db_user(owner, "user")
+			if members == nil {
+				t.Fatal("db_user returned nil")
+			}
+			defer members.close()
+			for _, group := range c.groups {
+				members.exec("insert into group_members (parent, member, type, created) values (?, 'u1', 'user', 0)", group)
+			}
+			for _, r := range c.rows {
+				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
+			}
+			if got := db.access_check(owner, "u1", "user", "project/p", c.operation); got != c.allow {
+				t.Errorf("THE POINT: access_check(u1, %s) = %v, want %v", c.operation, got, c.allow)
+			}
+		})
+	}
+}
+
+// TestAccessReplaceIsTheSubjectsWholeRuleSet: replacing a subject's rules on a
+// resource leaves exactly the rules given, in one write, and touches no other
+// subject's or resource's.
+func TestAccessReplaceIsTheSubjectsWholeRuleSet(t *testing.T) {
+	db := access_test_database(t)
+	access_test_grant(t, db, "u1", "project/p", "view", 1)
+	access_test_grant(t, db, "u1", "project/p", "design", 1)
+	access_test_grant(t, db, "u1", "project/q", "view", 1)
+	access_test_grant(t, db, "u2", "project/p", "view", 1)
+
+	if err := db.access_replace("u1", "project/p", map[string]bool{"view": true, "write": false}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.access_list_subject("u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := map[string]int64{}
+	for _, row := range rows {
+		if row["resource"] == "project/p" {
+			held[row["operation"].(string)] = row["grant"].(int64)
+		}
+	}
+	if len(held) != 2 || held["view"] != 1 || held["write"] != 0 {
+		t.Errorf("THE POINT: u1 holds %v on project/p, want exactly view allowed and write denied", held)
+	}
+	if !db.access_check(nil, "u1", "user", "project/q", "view") {
+		t.Error("the subject's rule on another resource went")
+	}
+	if !db.access_check(nil, "u2", "user", "project/p", "view") {
+		t.Error("another subject's rule on the resource went")
 	}
 }

@@ -57,7 +57,7 @@ func TestOauthLinkBeginsAtTheSameOriginHop(t *testing.T) {
 	other_session := login_create("u-other", "", "")
 
 	proof := uid()
-	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, link_session, now()+300)
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session_hash(link_session), now()+300)
 	begun := oauth_begin_request(link_session, `{"link":true,"token":"`+proof+`","target":"/settings/user/accounts"}`)
 	if begun.Code != http.StatusOK {
 		t.Fatalf("begin link: %d", begun.Code)
@@ -147,7 +147,7 @@ func TestOauthHopOnlyForSessionBoundCeremonies(t *testing.T) {
 	// holds no session: the provider's URL, not the hop.
 	sessions.exec("delete from ceremonies")
 	proof := uid()
-	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, link_session, now()+300)
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session_hash(link_session), now()+300)
 	begun := oauth_begin_request(link_session, `{"mode":"mobile","scheme":"mochi","challenge":"`+strings.Repeat("c", 43)+`","link":true,"token":"`+proof+`"}`)
 	if begun.Code != http.StatusOK {
 		t.Fatalf("mobile link begin: %d", begun.Code)

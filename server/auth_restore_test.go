@@ -89,7 +89,11 @@ func TestUserRestoreRoundTrip(t *testing.T) {
 	zip_path := filepath.Join(data_dir, "users", src, "settings", "files", rel)
 
 	// ---- Restore into a fresh destination ----
-	stage := filepath.Join(data_dir, "users", "u-dst", "restore", "staging")
+	// Its users row comes first, as the restore handler inserts it before
+	// staging anything: storage is made only for a uid with an account.
+	dst := "u-dst"
+	db.exec("insert into users (uid, username) values (?, ?)", dst, "dst@example.com")
+	stage := filepath.Join(data_dir, "users", dst, "restore", "staging")
 	bundle, err := restore_unzip(zip_path, stage, file_maximum_storage)
 	if err != nil {
 		t.Fatalf("unzip: %v", err)
@@ -126,8 +130,6 @@ func TestUserRestoreRoundTrip(t *testing.T) {
 
 	networks_database().exec("insert into blocked (actor, created) values ('https://remote.example/u/blocked', 1)")
 
-	dst := "u-dst"
-	db.exec("insert into users (uid, username) values (?, ?)", dst, "dst@example.com")
 	if err := restore_swap(dst, bundle); err != nil {
 		t.Fatalf("swap: %v", err)
 	}

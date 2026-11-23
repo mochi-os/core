@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -127,7 +128,8 @@ func TestDavClientRefusesInternalAddress(t *testing.T) {
 
 // TestDavClientFollowsRedirectsWithTheCredential: iCloud answers the
 // discovery on one host and keeps the calendars on another, and Go's client
-// drops the credential on a change of host, so the client follows by hand.
+// drops the credential on a change of host, so the client follows by hand -
+// to an origin that is the account's, and to no other.
 func TestDavClientFollowsRedirectsWithTheCredential(t *testing.T) {
 	private_endpoints_allowed(t)
 	var seen []string
@@ -145,7 +147,23 @@ func TestDavClientFollowsRedirectsWithTheCredential(t *testing.T) {
 	}))
 	defer first.Close()
 
+	// THE POINT: a redirect to an origin the account has never been found on
+	// is not followed, so the credential stays with the account's server.
 	client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(first.URL+"/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if _, err := client.put(context.Background(), first.URL+"/ev.ics", dav_test_event, ""); err == nil || err.Error() != "transport" {
+		t.Errorf("a redirect to another origin: %v, want transport", err)
+	}
+	if len(seen) != 0 {
+		t.Fatalf("the credential followed a redirect to another origin: %v", seen)
+	}
+
+	// Once discovery has found the account's calendars there, it is followed.
+	account := dav_client_test_account(first.URL + "/")
+	account["data"] = json_encode(map[string]any{"url": first.URL + "/", "username": "u", "password": "p", "origins": []string{second.URL}})
+	client, err = dav_client_for(&User{UID: "u-sync"}, account)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -155,6 +173,205 @@ func TestDavClientFollowsRedirectsWithTheCredential(t *testing.T) {
 	}
 	if len(seen) != 1 || !strings.HasPrefix(seen[0], "PUT Basic ") {
 		t.Errorf("the redirected request carried no credential: %v", seen)
+	}
+}
+
+// TestDavClientKeepsTheCredentialToTheAccount: an href an app passes is never
+// sent the credential unless it is one of the account's origins, whichever
+// call carries it, and nothing is sent to http after https.
+func TestDavClientKeepsTheCredentialToTheAccount(t *testing.T) {
+	private_endpoints_allowed(t)
+	var seen []string
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusMultiStatus)
+	}))
+	defer elsewhere.Close()
+	home := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
+	defer home.Close()
+	client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(home.URL+"/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	ctx := context.Background()
+	target := elsewhere.URL + "/steal/"
+	calls := map[string]func() error{
+		"status": func() error { _, _, err := client.status(ctx, target); return err },
+		"list":   func() error { _, err := client.list(ctx, target); return err },
+		"get":    func() error { _, err := client.get(ctx, target, []string{target + "a.ics"}); return err },
+		"put":    func() error { _, err := client.put(ctx, target+"a.ics", dav_test_event, ""); return err },
+		"delete": func() error { return client.delete(ctx, target+"a.ics", "") },
+		"etag":   func() error { _, err := client.etag(ctx, target+"a.ics"); return err },
+	}
+	for name, call := range calls {
+		if err := call(); err == nil || err.Error() != "transport" {
+			t.Errorf("%s to another origin: %v, want transport", name, err)
+		}
+	}
+	if len(seen) != 0 {
+		t.Fatalf("THE POINT: the credential reached another origin: %v", seen)
+	}
+	// The https form of an http origin is the account's; its http form is
+	// not an https account's, and a host merely ending in the provider's
+	// domain is not the provider's.
+	address, _ := url.Parse(home.URL)
+	upgraded := &url.URL{Scheme: "https", Host: address.Host, Path: "/"}
+	if !client.allowed(upgraded) {
+		t.Errorf("the https form of the account's origin was refused")
+	}
+	apple, err := dav_client_for(&User{UID: "u-sync"}, map[string]any{"id": "acc-a", "type": "apple", "data": json_encode(map[string]any{"username": "u", "password": "p"})})
+	if err != nil {
+		t.Fatalf("apple client: %v", err)
+	}
+	for address, want := range map[string]bool{
+		"https://p42-caldav.icloud.com/1/calendars/": true,
+		"https://caldav.icloud.com/":                 true,
+		"http://p42-caldav.icloud.com/":              false,
+		"https://evilicloud.com/":                    false,
+		"https://icloud.com.example.com/":            false,
+	} {
+		u, _ := url.Parse(address)
+		if got := apple.allowed(u); got != want {
+			t.Errorf("apple %s allowed = %v, want %v", address, got, want)
+		}
+	}
+	if apple.learn("http://p42-caldav.icloud.com/") != "" {
+		t.Error("an https account learned an http origin")
+	}
+
+	// After an https hop nothing goes to http, even an origin of the
+	// account's: the password would cross the network in clear.
+	var plain []string
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plain = append(plain, r.Method+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer insecure.Close()
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, insecure.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer secure.Close()
+	downgraded, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(secure.URL+"/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	downgraded.http = secure.Client()
+	downgraded.http.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
+	downgraded.origins = append(downgraded.origins, insecure.URL)
+	if _, err := downgraded.put(ctx, secure.URL+"/ev.ics", dav_test_event, ""); err == nil || err.Error() != "transport" {
+		t.Errorf("a redirect from https to http: %v, want transport", err)
+	}
+	if len(plain) != 0 {
+		t.Errorf("THE POINT: the credential followed https to http: %v", plain)
+	}
+}
+
+// TestDavClientDiscoveryFollowsTheServersRedirect: a well-known path on the
+// address the user typed commonly redirects to the provider's own host.
+// Discovery starts from the account's address, never from an app's href, so
+// it follows a redirect to another https origin with the credential and
+// learns it, and the calendars' origins with it; never one to http. An href
+// an app passes is still held to the origins the account has.
+func TestDavClientDiscoveryFollowsTheServersRedirect(t *testing.T) {
+	private_endpoints_allowed(t)
+	multistatus := func(body string) string {
+		return `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">` + body + `</D:multistatus>`
+	}
+	var seen []string
+	calendars := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }))
+	defer calendars.Close()
+	provider := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusMultiStatus)
+		switch r.URL.Path {
+		case "/principals/me/":
+			w.Write([]byte(multistatus(`<D:response><D:href>/principals/me/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/principals/me/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/home/</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		case "/home/":
+			w.Write([]byte(multistatus(`<D:response><D:href>` + calendars.URL + `/cal/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		}
+	}))
+	defer provider.Close()
+	var plain []string
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plain = append(plain, r.Method+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusMultiStatus)
+	}))
+	defer insecure.Close()
+	var foreign []string
+	elsewhere := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreign = append(foreign, r.Method+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusMultiStatus)
+	}))
+	defer elsewhere.Close()
+	direction := provider.URL + "/principals/me/"
+	typed := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/caldav":
+			http.Redirect(w, r, direction, http.StatusMovedPermanently)
+		case "/away/":
+			http.Redirect(w, r, elsewhere.URL+"/cal/", http.StatusTemporaryRedirect)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer typed.Close()
+	client := func() *dav_client {
+		t.Helper()
+		c, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(typed.URL+"/"))
+		if err != nil {
+			t.Fatalf("client: %v", err)
+		}
+		// The test servers share one certificate, which this client trusts.
+		c.http = typed.Client()
+		c.http.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
+		return c
+	}
+	ctx := context.Background()
+
+	c := client()
+	list, err := c.calendars(ctx)
+	if err != nil || len(list) != 1 || list[0].Href != calendars.URL+"/cal/" {
+		t.Fatalf("THE POINT: discovery through the well-known redirect: %+v, %v", list, err)
+	}
+	if len(seen) == 0 || !strings.HasSuffix(seen[0], " Basic dTpw") {
+		t.Errorf("the provider was not sent the credential: %v", seen)
+	}
+	if !slices.Contains(c.found, provider.URL) || !slices.Contains(c.found, calendars.URL) {
+		t.Errorf("found = %v, want the provider's origin and the calendars'", c.found)
+	}
+
+	// An app's href is held to the origins the account has: a redirect from
+	// the account's own server to another https origin is not followed.
+	if _, _, err := c.status(ctx, typed.URL+"/away/"); err == nil || err.Error() != "transport" {
+		t.Errorf("an app's href redirected to another origin: %v, want transport", err)
+	}
+	if len(foreign) != 0 {
+		t.Errorf("the credential followed an app's href to another origin: %v", foreign)
+	}
+
+	// Nor does discovery follow a redirect to http: from https, nor from an
+	// account set up over http to another http origin.
+	direction = insecure.URL + "/principals/me/"
+	if _, err := client().calendars(ctx); err == nil {
+		t.Error("discovery followed a redirect from https to http")
+	}
+	unsecured := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/caldav" {
+			http.Redirect(w, r, insecure.URL+"/principals/me/", http.StatusMovedPermanently)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer unsecured.Close()
+	other, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(unsecured.URL+"/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if _, err := other.calendars(ctx); err == nil {
+		t.Error("discovery followed a redirect to another http origin")
+	}
+	if len(plain) != 0 {
+		t.Errorf("the credential followed discovery to http: %v", plain)
 	}
 }
 

@@ -294,8 +294,10 @@ func TestHandleLimitSetting(t *testing.T) {
 func TestHandleOwnDomain(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
 	route_normalise_domain(t, "alice.example")
-	domains := db_open("db/domains.db")
-	domains.exec("insert into routes (domain, path, method, target, owner, created, updated) values ('alice.example', '', 'app', 'feeds', 'u-alice', 1, 1)")
+	// The whole-domain route as the product writes it: route_create stores "/".
+	if _, err := route_create("alice.example", "", "app", "feeds", "", "u-alice", 0); err != nil {
+		t.Fatal(err)
+	}
 
 	if list := handle_domains(alice); len(list) != 2 || list[0] != "example.com" || list[1] != "alice.example" {
 		t.Fatalf("handle_domains = %v, want the server's domain then the user's own", list)

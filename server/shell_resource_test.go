@@ -102,7 +102,7 @@ func TestResourceGuardSandboxesARedirect(t *testing.T) {
 	})
 	router.ServeHTTP(w, httptest.NewRequest("GET", "/evil/git/payload", nil))
 
-	if content_type := w.Header().Get("Content-Type"); !shell_resource_executable(content_type) {
+	if content_type := w.Header().Get("Content-Type"); content_type_base(content_type) != "text/html" {
 		t.Fatalf("redirect Content-Type = %q; the case this test exists for is an HTML-bodied response", content_type)
 	}
 	if policy := w.Header().Get("Content-Security-Policy"); policy != shell_resource_policy {

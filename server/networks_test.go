@@ -8,7 +8,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -531,5 +534,76 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNetworkProvokedBudget: requests to a host that a stranger caused draw on
+// a smaller budget of their own, so spending it leaves the server's own
+// requests to the host theirs; the inbox's fetches and a lookup by a public
+// action with nobody signed in are such requests, and a signed-in user's
+// lookup is not.
+func TestNetworkProvokedBudget(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	saved := rate_limit_provoked
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	t.Cleanup(func() { rate_limit_provoked = saved })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(server.Close)
+	send := func(ctx context.Context) error {
+		t.Helper()
+		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL, nil)
+		response, err := network_request(ctx, nil, "", request, 0)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	provoked := network_provoking(context.Background())
+	for i := range 2 {
+		if err := send(provoked); err != nil {
+			t.Fatalf("provoked request %d: %v", i, err)
+		}
+	}
+	var limited *RateLimitError
+	if err := send(provoked); !errors.As(err, &limited) {
+		t.Errorf("THE POINT: a provoked request past its budget: %v, want refused", err)
+	}
+	if err := send(context.Background()); err != nil {
+		t.Errorf("THE POINT: the server's own request after strangers spent theirs: %v", err)
+	}
+
+	// Who caused what is fetched.
+	asked := map[string]bool{}
+	fetch := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		asked[address] = network_provoked(ctx)
+		return fetch(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = fetch })
+	if w := signed_post(t, bob, "/~f1/inbox", follow_activity(bob, "https://remote.example/follows/p1"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("follow: %d %s", w.Code, w.Body.String())
+	}
+	if provoked, found := asked[bob.id]; !found || !provoked {
+		t.Errorf("THE POINT: the inbox's fetch of the sender's key was charged as the server's own (asked %v)", asked)
+	}
+	fn := sl.NewBuiltin("test", nil)
+	visitor := create_test_thread(nil, create_external_app("app7"))
+	visitor.SetLocal("owner", alice)
+	visitor.SetLocal("context", context.Background())
+	forget := func() {
+		resolve_lock.Lock()
+		resolve_cache = map[string]resolve_entry{}
+		resolve_lock.Unlock()
+		asked = map[string]bool{}
+	}
+	forget()
+	api_account_resolve(visitor, fn, sl.Tuple{sl.String(bob.id)}, nil)
+	if provoked, found := asked[bob.id]; !found || !provoked {
+		t.Errorf("THE POINT: a lookup with nobody signed in was charged as the server's own (asked %v)", asked)
+	}
+	forget()
+	api_account_resolve(create_acting_thread(alice), fn, sl.Tuple{sl.String(bob.id)}, nil)
+	if provoked, found := asked[bob.id]; !found || provoked {
+		t.Errorf("a signed-in user's lookup was charged as a stranger's (asked %v)", asked)
 	}
 }

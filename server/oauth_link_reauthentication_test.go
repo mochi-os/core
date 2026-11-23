@@ -76,7 +76,7 @@ func TestOauthLinkRequiresReauthentication(t *testing.T) {
 
 	// A genuine proof lets the link through.
 	proof := uid()
-	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session, now()+300)
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session_hash(session), now()+300)
 	if code := begin_link(session, `{"link":true,"token":"`+proof+`"}`); code != http.StatusOK {
 		t.Errorf("link with a valid proof: status = %d, want 200", code)
 	}
@@ -99,14 +99,14 @@ func TestOauthLinkRequiresReauthentication(t *testing.T) {
 	// A proof belonging to somebody else is not usable here.
 	users.exec("insert into users (uid, username, methods) values ('u-other', 'other@example.com', 'email')")
 	other := uid()
-	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-other', ?, 'email', ?)", other, session, now()+300)
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-other', ?, 'email', ?)", other, session_hash(session), now()+300)
 	if code := begin_link(session, `{"link":true,"token":"`+other+`"}`); code != http.StatusForbidden {
 		t.Errorf("another user's proof: status = %d, want 403", code)
 	}
 
 	// An expired proof is refused.
 	stale := uid()
-	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", stale, session, now()-1)
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", stale, session_hash(session), now()-1)
 	if code := begin_link(session, `{"link":true,"token":"`+stale+`"}`); code != http.StatusForbidden {
 		t.Errorf("expired proof: status = %d, want 403", code)
 	}

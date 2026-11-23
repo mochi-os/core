@@ -163,15 +163,7 @@ func xmpp_upload_serve(c *gin.Context) {
 		}
 		defer file.Close()
 		kind := row_string(row, "type")
-		disposition := "attachment"
-		for _, inline := range xmpp_upload_inline {
-			if strings.EqualFold(strings.TrimSpace(strings.Split(kind, ";")[0]), inline) {
-				disposition = "inline"
-			}
-		}
-		c.Header("Content-Disposition", disposition+`; filename*=UTF-8''`+url.PathEscape(row_string(row, "name")))
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("Content-Security-Policy", "sandbox; default-src 'none'")
+		content_headers(c, kind, row_string(row, "name"), xmpp_upload_inline)
 		c.Header("Cache-Control", "public, max-age=31536000, immutable")
 		media_send(c, file, information, kind, "")
 	default:

@@ -15,7 +15,8 @@
 // item has a whole number, kept per user (decision 8). The Local and All
 // listings show what the user takes part in (decision 6). Registration,
 // captchas and administration answer as a closed server's do. Images are
-// kept by the server under /pictrs, as Lemmy's image store keeps them.
+// served under /pictrs, as Lemmy's image store serves them, and kept in the
+// uploading user's storage.
 
 package main
 
@@ -23,11 +24,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,7 +61,9 @@ func lemmy_engine() *engine {
 // lemmy_tables lays the image store's table in networks.db, part of
 // networks_create.
 func lemmy_tables(db *DB) {
-	db.exec("create table if not exists pictrs (file text not null primary key, user text not null, token text not null, type text not null, created integer not null)")
+	db.exec("create table if not exists pictrs (file text not null primary key, user text not null, token text not null, type text not null, created integer not null, account text not null default '')")
+	db.exec("create index if not exists pictrs_user on pictrs(user)")
+	db.exec("create index if not exists pictrs_account on pictrs(account)")
 }
 
 // === Errors ===
@@ -131,8 +136,12 @@ func lemmy_session_of(raw string) *lemmy_session {
 	if handle == "" || domain == "" {
 		return nil
 	}
-	// A sign-in in use lasts; one unused for its lifetime ends.
-	db_open("db/users.db").exec("update tokens set expires=? where hash=?", now()+lemmy_lifetime, t.Hash)
+	// A sign-in in use lasts; one unused for its lifetime ends. Its expiry
+	// is moved on a day at a time, so the credentials, kept apart from what
+	// changes with each request, are written once a day at most.
+	if expires := now() + lemmy_lifetime; expires-t.Expires > 86400 {
+		db_open("db/users.db").exec("update tokens set expires=? where hash=?", expires, t.Hash)
+	}
 	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", t.Hash, t.User, now())
 	return &lemmy_session{token: t, user: user, row: row, account: t.Account, handle: handle, domain: strings.ToLower(domain), actor: account_url(domain, t.Account)}
 }
@@ -414,7 +423,7 @@ func lemmy_dispatch(c *gin.Context, s *lemmy_session, route string) bool {
 	case "GET user/report_count":
 		lemmy_report_count(c, s, in)
 	case "PUT user/save_user_settings":
-		c.JSON(http.StatusOK, map[string]any{"success": true})
+		lemmy_settings_save(c, s, in)
 	case "PUT user/change_password", "POST user/delete_account", "POST user/totp/generate", "POST user/totp/update", "POST user/export_settings", "POST user/import_settings":
 		lemmy_error(c, http.StatusBadRequest, "not_available")
 	case "GET user":
@@ -544,6 +553,36 @@ var lemmy_caller = func(s *lemmy_session, a *App, function string, args Map) (an
 	return app_call_as_server(s.user, a, function, args)
 }
 
+// lemmy_settings_save changes what an app may change of the account: its
+// display name, and whether it is marked a bot. Its bio, avatar, banner and
+// addresses are the profile's, set in Mochi, and the account shows none of
+// them to the app: a request giving one is refused, and nothing it asks is
+// changed. The reading settings are the app's own to keep.
+func lemmy_settings_save(c *gin.Context, s *lemmy_session, in *lemmy_input) {
+	var name *string
+	if in.has("display_name") {
+		label := strings.TrimSpace(in.text("display_name"))
+		if len(label) > 100 {
+			lemmy_error(c, http.StatusBadRequest, "invalid_display_name")
+			return
+		}
+		name = &label
+	}
+	for _, field := range []string{"bio", "avatar", "banner", "matrix_user_id", "email"} {
+		if strings.TrimSpace(in.text(field)) != "" {
+			lemmy_error(c, http.StatusBadRequest, "not_available")
+			return
+		}
+	}
+	var automated *bool
+	if in.has("bot_account") {
+		bot := in.flag("bot_account")
+		automated = &bot
+	}
+	mastodon_credentials_set(s.user, s.account, name, automated)
+	c.JSON(http.StatusOK, map[string]any{"success": true})
+}
+
 // lemmy_call calls a function of the forums service's app, which keeps the
 // communities, or of the chat service's, which keeps conversations, for
 // direct/*, as the account.
@@ -618,6 +657,7 @@ func lemmy_person_of(s *lemmy_session, p map[string]any) map[string]any {
 // lemmy_self is the account as Lemmy's person.
 func lemmy_self(s *lemmy_session) map[string]any {
 	label, _ := s.row["label"].(string)
+	automated, _ := account_data(s.row)["automated"].(bool)
 	return map[string]any{
 		"id":           lemmy_number(s, "person", s.actor),
 		"name":         s.handle,
@@ -628,7 +668,7 @@ func lemmy_self(s *lemmy_session) map[string]any {
 		"actor_id":     s.actor,
 		"local":        true,
 		"deleted":      false,
-		"bot_account":  false,
+		"bot_account":  automated,
 		"instance_id":  1,
 	}
 }
@@ -1511,26 +1551,33 @@ func lemmy_read_set(s *lemmy_session, kind string) map[string]bool {
 	return out
 }
 
-// lemmy_read_mark marks replies or mentions read, or unread, by comment.
+// lemmy_read_maximum is how many marks of each kind are kept.
+const lemmy_read_maximum = 5000
+
+// lemmy_read_mark marks replies or mentions read, or unread, by comment. The
+// marks are kept in the order they were made, which is the order they go in
+// once there are lemmy_read_maximum: the oldest first, as a reply that old is
+// past the inbox's pages. One user's marks are changed by one request at a
+// time, so none is lost to another's.
 func lemmy_read_mark(s *lemmy_session, kind string, comments []string, read bool) {
-	set := lemmy_read_set(s, kind)
+	key := kind + "/" + s.account
+	marking := lock("lemmy read " + s.user.UID)
+	marking.Lock()
+	defer marking.Unlock()
+	list := mastodon_list_strings(mastodon_snapshot_get(s.user, "lemmy", key)["read"])
 	for _, id := range comments {
-		if read {
-			set[id] = true
-		} else {
-			delete(set, id)
+		at := slices.Index(list, id)
+		switch {
+		case read && at < 0:
+			list = append(list, id)
+		case !read && at >= 0:
+			list = slices.Delete(list, at, at+1)
 		}
 	}
-	var list []string
-	for id := range set {
-		list = append(list, id)
+	if len(list) > lemmy_read_maximum {
+		list = list[len(list)-lemmy_read_maximum:]
 	}
-	// The oldest marks go first once there are many; a reply that old is
-	// past the inbox's pages.
-	if len(list) > 5000 {
-		list = list[len(list)-5000:]
-	}
-	mastodon_snapshot(s.user, "lemmy", kind+"/"+s.account, map[string]any{"read": list})
+	mastodon_snapshot(s.user, "lemmy", key, map[string]any{"read": list})
 }
 
 // lemmy_inbox_items are the comments answering the user's posts and comments,
@@ -1814,9 +1861,46 @@ func lemmy_message_change(c *gin.Context, s *lemmy_session, change string, args 
 
 // === Images ===
 
-// lemmy_pictrs_directory is where the image store keeps its files.
-func lemmy_pictrs_directory() string {
-	return filepath.Join(data_dir, "pictrs")
+// An image the store takes is kept under the uploading user's storage, beside
+// their accounts' other files (media_path), held to their quota; the pictrs
+// row in the server's networks.db names its user, for a fetch that arrives
+// with none. The images go with the account that uploaded them and with the
+// user.
+
+// lemmy_pictrs_remove removes images of the store, their files' room given
+// back to the user's storage.
+func lemmy_pictrs_remove(user *User, rows []map[string]any) {
+	if len(rows) == 0 {
+		return
+	}
+	db := networks_database()
+	root, err := os.OpenRoot(filepath.Dir(media_path(user, "pictrs")))
+	if err == nil {
+		defer root.Close()
+	}
+	for _, row := range rows {
+		file := row_string(row, "file")
+		if root != nil {
+			storage_remove(root, user.UID, filepath.Base(file))
+		}
+		db.exec("delete from pictrs where file=?", file)
+	}
+}
+
+// lemmy_pictrs_user_gone drops every image a user uploaded, with the user.
+func lemmy_pictrs_user_gone(user *User) {
+	rows, _ := networks_database().rows("select file from pictrs where user=?", user.UID)
+	lemmy_pictrs_remove(user, rows)
+}
+
+// lemmy_pictrs_account_gone drops the images uploaded through an account, with
+// the account.
+func lemmy_pictrs_account_gone(user *User, account string) {
+	if account == "" {
+		return
+	}
+	rows, _ := networks_database().rows("select file from pictrs where user=? and account=?", user.UID, account)
+	lemmy_pictrs_remove(user, rows)
 }
 
 // lemmy_pictrs answers the image store: an upload from a signed-in app, an
@@ -1835,10 +1919,16 @@ func lemmy_pictrs(c *gin.Context, rest string) {
 			return
 		}
 		files := []any{}
+		var kept []map[string]any
+		// A request refused part-way keeps none of the images it brought.
+		refuse := func(status int, name string) {
+			lemmy_pictrs_remove(s.user, kept)
+			lemmy_error(c, status, name)
+		}
 		for _, headers := range form.File {
 			for _, header := range headers {
 				if header.Size > lemmy_image_maximum {
-					lemmy_error(c, http.StatusBadRequest, "image_too_large")
+					refuse(http.StatusBadRequest, "image_too_large")
 					return
 				}
 				f, err := header.Open()
@@ -1849,17 +1939,20 @@ func lemmy_pictrs(c *gin.Context, rest string) {
 				f.Close()
 				kind := http.DetectContentType(data)
 				if !strings.HasPrefix(kind, "image/") && !strings.HasPrefix(kind, "video/") {
-					lemmy_error(c, http.StatusBadRequest, "invalid_image")
+					refuse(http.StatusBadRequest, "invalid_image")
 					return
 				}
 				name := random_alphanumeric(24) + xrpc_extension(kind)
 				token := random_alphanumeric(24)
-				os.MkdirAll(lemmy_pictrs_directory(), 0o700)
-				if err := os.WriteFile(filepath.Join(lemmy_pictrs_directory(), name), data, 0o600); err != nil {
-					lemmy_error(c, http.StatusInternalServerError, "couldnt_upload_image")
+				if err := media_keep(s.user, name, data); errors.Is(err, storage_exceeded) {
+					refuse(http.StatusInsufficientStorage, "storage_exceeded")
+					return
+				} else if err != nil {
+					refuse(http.StatusInternalServerError, "couldnt_upload_image")
 					return
 				}
-				db.exec("insert into pictrs (file, user, token, type, created) values (?, ?, ?, ?, ?)", name, s.user.UID, token, kind, now())
+				db.exec("insert into pictrs (file, user, account, token, type, created) values (?, ?, ?, ?, ?, ?)", name, s.user.UID, s.account, token, kind, now())
+				kept = append(kept, map[string]any{"file": name})
 				files = append(files, map[string]any{"file": name, "delete_token": token})
 			}
 		}
@@ -1870,29 +1963,39 @@ func lemmy_pictrs(c *gin.Context, rest string) {
 		c.JSON(http.StatusCreated, map[string]any{"msg": "ok", "files": files})
 	case c.Request.Method == "GET" && strings.HasPrefix(rest, "delete/"):
 		token, name, _ := strings.Cut(strings.TrimPrefix(rest, "delete/"), "/")
-		row, _ := db.row("select file from pictrs where file=? and token=?", name, token)
+		row, _ := db.row("select file, user from pictrs where file=? and token=?", name, token)
 		if row == nil {
 			lemmy_error(c, http.StatusNotFound, "not_found")
 			return
 		}
-		os.Remove(filepath.Join(lemmy_pictrs_directory(), filepath.Base(name)))
-		db.exec("delete from pictrs where file=?", name)
+		user := user_by_uid(row_string(row, "user"))
+		if user == nil {
+			db.exec("delete from pictrs where file=?", name)
+		} else {
+			lemmy_pictrs_remove(user, []map[string]any{row})
+		}
 		c.Status(http.StatusNoContent)
 	case c.Request.Method == "GET" && rest != "" && !strings.Contains(rest, "/"):
-		row, _ := db.row("select type from pictrs where file=?", rest)
+		row, _ := db.row("select user, type from pictrs where file=?", rest)
 		if row == nil {
 			lemmy_error(c, http.StatusNotFound, "not_found")
 			return
 		}
-		data, err := os.ReadFile(filepath.Join(lemmy_pictrs_directory(), filepath.Base(rest)))
-		if err != nil {
+		user := user_by_uid(row_string(row, "user"))
+		if user == nil || user_quiet(user) {
 			lemmy_error(c, http.StatusNotFound, "not_found")
 			return
 		}
+		file, information := media_open(media_path(user, filepath.Base(rest)))
+		if file == nil {
+			lemmy_error(c, http.StatusNotFound, "not_found")
+			return
+		}
+		defer file.Close()
+		kind := row_string(row, "type")
+		content_headers(c, kind, "", nil)
 		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.Header("Content-Security-Policy", "default-src 'none'")
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Data(http.StatusOK, row_string(row, "type"), data)
+		media_send(c, file, information, kind, "")
 	default:
 		lemmy_error(c, http.StatusNotFound, "not_found")
 	}

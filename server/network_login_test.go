@@ -624,8 +624,8 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 		found, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, session)
 		return found
 	}
-	if !accrued("s-browser") || accrued("s-step") {
-		t.Errorf("the factor accrued in the completing browser's session %v, in the beginning one %v", accrued("s-browser"), accrued("s-step"))
+	if !accrued(session_hash("s-browser")) || accrued("s-step") {
+		t.Errorf("the factor accrued in the completing browser's session %v, in the beginning one %v", accrued(session_hash("s-browser")), accrued("s-step"))
 	}
 	// The step-up keeps nothing, so the token its exchange minted is revoked.
 	if revoked() != 1 {

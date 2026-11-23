@@ -575,20 +575,21 @@ func load_core_labels() {
 // respond_text answers with a translated plain-text message, for routes a
 // browser reaches by navigation rather than by fetch.
 func respond_text(c *gin.Context, status int, key string, args map[string]any) {
-	c.String(status, resolve_core_label(request_language(c, nil), key, args))
+	c.String(status, resolve_core_label(request_language(c, web_user(c)), key, args))
 	c.Abort()
 }
 
 // respond_error sends an HTTP error response with a translated `message` field
 // and a stable machine-readable `code` field. The label key resolves through
-// the user's language preference (or Accept-Language for anonymous requests),
-// with the standard fallback chain.
+// the language preference of the user the request is known to run as
+// (web_user), or Accept-Language for anonymous requests, with the standard
+// fallback chain.
 //
 //	respond_error(c, 404, "not_found", "errors.not_found", nil)
 //	respond_error(c, 400, "invalid_email", "errors.invalid_email",
 //	    map[string]any{"email": email})
 func respond_error(c *gin.Context, status int, code, key string, args map[string]any) {
-	lang := request_language(c, nil)
+	lang := request_language(c, web_user(c))
 	message := resolve_core_label(lang, key, args)
 	c.JSON(status, gin.H{"error": code, "message": message})
 	c.Abort()

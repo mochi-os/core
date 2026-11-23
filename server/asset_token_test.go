@@ -73,16 +73,16 @@ func TestAssetTokenCannotOpenASocket(t *testing.T) {
 	// handshake path resolves against.
 	app := websocket_test_credentials(t)
 	_, tagged, ok := websocket_authenticate(
-		websocket_test_handshake(t, "", "?key=notifications&token="+app, "", ""))
+		websocket_test_handshake(t, "", "?key=notifications", "", websocket_protocol_token+app))
 	if !ok || tagged != "app-entity-1" {
 		t.Fatalf("control: an app token must open the socket, got app %q ok %v", tagged, ok)
 	}
 
 	asset := auth_create_asset_token("u1", "login1", "app-entity-1")
 	_, tagged, ok = websocket_authenticate(
-		websocket_test_handshake(t, "", "?key=notifications&token="+asset, "", ""))
+		websocket_test_handshake(t, "", "?key=notifications", asset, ""))
 	if ok || tagged != "" {
-		t.Errorf("an asset token opened a socket: app %q token_auth %v", tagged, ok)
+		t.Errorf("an asset token opened a socket through the Bearer header: app %q token_auth %v", tagged, ok)
 	}
 	_, tagged, ok = websocket_authenticate(
 		websocket_test_handshake(t, "", "?key=notifications", "", websocket_protocol_token+asset))

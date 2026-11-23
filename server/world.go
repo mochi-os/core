@@ -30,11 +30,12 @@ import (
 )
 
 const (
-	world_publish_minimum = 60   // seconds between gossip publishes per world: the server-side debounce, whatever cadence the world promises
-	world_seen_expiry     = 2700 // seconds before an unrefreshed row leaves the table: three missed 15-minute floors
-	world_services_most   = 16   // services one world may announce: a bound, not a target
-	world_name_most       = 64   // runes in a display name: it renders on every server's join page
-	world_address_most    = 255  // bytes in an address: a host, host:port or URL; the url validator alone allows 10000
+	world_publish_minimum = 60       // seconds between gossip publishes per world: the server-side debounce, whatever cadence the world promises
+	world_seen_expiry     = 2700     // seconds before an unrefreshed row leaves the table: three missed 15-minute floors
+	world_services_most   = 16       // services one world may announce: a bound, not a target
+	world_name_most       = 64       // runes in a display name: it renders on every server's join page
+	world_address_most    = 255      // bytes in an address: a host, host:port or URL; the url validator alone allows 10000
+	world_services_bytes  = 16 << 10 // bytes of an announcement's services text, refused past it before parsing: sixteen services at their longest, re-encoded, fit well inside
 
 	// world_ids_most bounds distinct worlds one peer may hold rows for: the
 	// per-world debounce is keyed on the id, so a caller whose id varies writes a
@@ -149,10 +150,18 @@ func world_address_valid(address string) bool {
 
 // world_validate checks one announcement's fields, local push and gossip
 // alike — the strings render on every server's join page, so bounds are not
-// negotiable. Returns the parsed services on success.
-func world_validate(id, name, address, version, services string) ([]world_service, bool) {
+// negotiable. Returns, on success, the services as stored: the list it checked,
+// re-encoded, so unknown keys and padding in the sender's text are never kept.
+func world_validate(id, name, address, version, services string) (string, bool) {
 	list, field := world_invalid(id, name, address, version, services)
-	return list, field == ""
+	if field != "" {
+		return "", false
+	}
+	canonical, err := json.Marshal(list)
+	if err != nil {
+		return "", false
+	}
+	return string(canonical), true
 }
 
 // world_invalid is world_validate naming the field it refused, "" when it
@@ -173,7 +182,7 @@ func world_invalid(id, name, address, version, services string) ([]world_service
 		return nil, "version"
 	}
 	var list []world_service
-	if json.Unmarshal([]byte(services), &list) != nil || len(list) == 0 || len(list) > world_services_most {
+	if len(services) > world_services_bytes || json.Unmarshal([]byte(services), &list) != nil || len(list) == 0 || len(list) > world_services_most {
 		return nil, "services"
 	}
 	for _, s := range list {
@@ -346,8 +355,8 @@ func world_publish_event(e *Event) {
 	name := e.get("name", "")
 	address := e.get("address", "")
 	version := e.get("version", "")
-	services := e.get("services", "")
-	if _, ok := world_validate(id, name, address, version, services); !ok {
+	services, ok := world_validate(id, name, address, version, e.get("services", ""))
+	if !ok {
 		debug("World dropping invalid publish from %q", e.origin)
 		return
 	}

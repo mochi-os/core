@@ -143,14 +143,14 @@ func atproto_identity(did string) (*User, map[string]any, *repository) {
 	return user, account, repository_get(user, row_string(row, "account"))
 }
 
-// domain_owner is the user who runs a domain, through the route at its root,
-// or nil.
+// domain_owner is the user who runs a domain, through the route over its
+// whole (route_root), or nil.
 func domain_owner(name string) *User {
-	row, _ := db_open("db/domains.db").row("select owner from routes where domain=? and path=''", strings.ToLower(name))
-	if row == nil {
+	r := route_root(name)
+	if r == nil {
 		return nil
 	}
-	return user_by_uid(row_string(row, "owner"))
+	return user_by_uid(r.Owner)
 }
 
 // atproto_host_account finds the hosted Bluesky account whose handle is a
@@ -1444,6 +1444,7 @@ func atproto_sync_blob(c *gin.Context) {
 		atproto_error(c, http.StatusNotFound, "BlobNotFound")
 		return
 	}
+	content_headers(c, kind, "", nil)
 	c.Header("Cache-Control", "public, max-age=31536000, immutable")
 	c.Data(http.StatusOK, kind, data)
 }
@@ -1546,6 +1547,7 @@ func atproto_follow(ctx context.Context, user *User, row map[string]any, did str
 		// before is given it.
 		uri := "at://" + r.did + "/app.bsky.graph.follow/" + rkey
 		db_user_brief(user, "user").exec("insert or ignore into following (account, actor, inbox, activity, accepted, created) values (?, ?, '', ?, ?, ?)", id, did, uri, now(), now())
+		follows_index(user, id, did)
 		return uri, nil
 	}
 	rkey := repository_clock.Next().String()
@@ -1555,6 +1557,7 @@ func atproto_follow(ctx context.Context, user *User, row map[string]any, did str
 	}
 	uri := "at://" + r.did + "/app.bsky.graph.follow/" + rkey
 	db_user_brief(user, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values (?, ?, '', ?, ?, ?) on conflict(account, actor) do update set activity=excluded.activity, accepted=excluded.accepted", id, did, uri, now(), now())
+	follows_index(user, id, did)
 	return uri, nil
 }
 
@@ -1566,6 +1569,7 @@ func atproto_unfollow(ctx context.Context, user *User, row map[string]any, did s
 		return fmt.Errorf("account has no repository")
 	}
 	db_user_brief(user, "user").exec("delete from following where account=? and actor=?", id, did)
+	follows_index(user, id, did)
 	rkey := atproto_graph(user, id, "app.bsky.graph.follow", did)
 	if rkey == "" {
 		return nil

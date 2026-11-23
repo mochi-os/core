@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/jmoiron/sqlx"
 	sqlitedrv "github.com/ncruces/go-sqlite3/driver"
 )
@@ -1227,6 +1228,145 @@ func TestAPurgeWaitsForStorageBeingMade(t *testing.T) {
 	if _, err := os.Stat(directory); !os.IsNotExist(err) {
 		t.Errorf("THE POINT: what a maker made as the purge ran outlived it: %v", err)
 	}
+}
+
+// TestAMakerIsNotKeptWaitingOnThePurgesRemoval: once the user is forgotten, a
+// maker for them is refused at once rather than held behind the removal of
+// their files, which can take minutes and would hold whatever lock the maker
+// holds (apps_lock, encryption_lock) for as long.
+func TestAMakerIsNotKeptWaitingOnThePurgesRemoval(t *testing.T) {
+	directory := purge_test_env(t, "u-removing")
+	db_user_brief(&User{UID: "u-removing"}, "user")
+	answered := make(chan error, 1)
+	made := make(chan error, 1)
+	finished := make(chan struct{})
+	previous := purge_remove
+	t.Cleanup(func() { purge_remove = previous })
+	purge_remove = func(path string) error {
+		if path == directory {
+			go func() {
+				defer close(finished)
+				made <- storage_make(filepath.Join(directory, "late"), 0o755)
+			}()
+			select {
+			case err := <-made:
+				answered <- err
+			case <-time.After(2 * time.Second):
+				// Still waiting on the purge's lock; it gets it once the
+				// purge returns.
+				answered <- errors.New("waited")
+			}
+		}
+		return previous(path)
+	}
+	if _, err := user_purge_local("u-removing"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-answered:
+		if !errors.Is(err, error_user_absent) {
+			t.Errorf("THE POINT: a maker for the forgotten user was not refused at once during the removal: %v", err)
+		}
+	default:
+		t.Fatal("CONTROL: the removal of the user's directory was never reached")
+	}
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Error("the maker never finished")
+	}
+	if _, err := os.Stat(directory); !os.IsNotExist(err) {
+		t.Errorf("the user's directory outlived the purge: %v", err)
+	}
+}
+
+// TestARemovedUsersEncryptionStoreIsNotKept: a store asked for after the
+// purge is refused and not cached, since one built on the removed user's
+// refusing database would fail for as long as the process ran.
+func TestARemovedUsersEncryptionStoreIsNotKept(t *testing.T) {
+	_, u := removed_test_env(t, "u-encrypted")
+	removed_purge(t, u.UID)
+	if _, err := encryption_store(u); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: the removed user's encryption store was not refused: %v", err)
+	}
+	encryption_lock.Lock()
+	_, kept := encryption_stores[u.UID]
+	encryption_lock.Unlock()
+	if kept {
+		t.Error("THE POINT: a store on the removed user's database was cached")
+	}
+	if _, err := os.Stat(filepath.Join(data_dir, "users", u.UID)); !os.IsNotExist(err) {
+		t.Errorf("asking for the store laid the removed user's directory: %v", err)
+	}
+}
+
+// TestARemovedOwnersAccessCallsAreRefused: a call that resolved its owner
+// before the purge and reaches mochi.access after it is refused, not
+// panicked on the nil system database the removed owner's storage answers.
+// The app is an internal one so the permission check, which reads the same
+// storage, passes and the call reaches the database.
+func TestARemovedOwnersAccessCallsAreRefused(t *testing.T) {
+	a, u := removed_test_env(t, "u-accessed")
+	a.internal = &AppVersion{app: a}
+	t.Cleanup(func() { a.internal = nil })
+	removed_purge(t, u.UID)
+	thread := removed_thread(a, u)
+	calls := []struct {
+		name     string
+		function func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error)
+		args     sl.Tuple
+	}{
+		{"mochi.access.check", api_access_check, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view")}},
+		{"mochi.access.check.any", api_access_check_any, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.NewList([]sl.Value{sl.String("view")})}},
+		{"mochi.access.allow", api_access_allow, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view"), sl.String(u.UID)}},
+		{"mochi.access.revoke", api_access_revoke, sl.Tuple{sl.String("u-other"), sl.String("thing/1"), sl.String("view")}},
+		{"mochi.access.clear.resource", api_access_clear_resource, sl.Tuple{sl.String("thing/1")}},
+		{"mochi.access.clear.subject", api_access_clear_subject, sl.Tuple{sl.String("u-other")}},
+		{"mochi.access.list.resource", api_access_list_resource, sl.Tuple{sl.String("thing/1")}},
+		{"mochi.access.list.subject", api_access_list_subject, sl.Tuple{sl.String("u-other")}},
+	}
+	for _, call := range calls {
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					t.Errorf("THE POINT: %s panicked for the removed owner: %v", call.name, recovered)
+				}
+			}()
+			if _, err := call.function(thread, sl.NewBuiltin(call.name, call.function), call.args, nil); err == nil {
+				t.Errorf("%s answered for the removed owner's storage", call.name)
+			}
+		}()
+	}
+	removed_absent(t, u.UID, "the refused access calls")
+}
+
+// TestARemovedUsersRepositoryIsNotLaidAgain: a push, repack or repository
+// create still running when the user is removed is refused rather than
+// laying the repository's folders again behind the purge (git_live, git_init).
+func TestARemovedUsersRepositoryIsNotLaidAgain(t *testing.T) {
+	a, u := removed_test_env(t, "u-pushed")
+	root := git_repo_path(u, a, "repository")
+	removed_purge(t, u.UID)
+	repository := git_live{Filesystem: osfs.New(root)}
+	if _, err := repository.Create(filepath.Join("objects", "ab", "cdef")); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: a file was made in the removed user's repository: %v", err)
+	}
+	if _, err := repository.OpenFile("packed-refs", os.O_CREATE|os.O_WRONLY, 0o644); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: a file was opened for create in the removed user's repository: %v", err)
+	}
+	if _, err := repository.TempFile(filepath.Join("objects", "pack"), "pack-"); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: a temporary file was made in the removed user's repository: %v", err)
+	}
+	if err := repository.MkdirAll(filepath.Join("refs", "heads"), 0o755); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: a folder was made in the removed user's repository: %v", err)
+	}
+	if err := repository.Rename("a", filepath.Join("refs", "tags", "b")); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: a rename ran in the removed user's repository: %v", err)
+	}
+	if err := git_init(u, a, "created"); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: a repository was created for the removed user: %v", err)
+	}
+	removed_absent(t, u.UID, "the refused repository writes")
 }
 
 // TestARemovedUsersHandlerFailureIsNotAFault: a handler the removed user's

@@ -455,7 +455,7 @@ func TestIniRefusal(t *testing.T) {
 	} {
 		object := directories_fixture(c.attributes, c.owner, c.rules...)
 		object.links, object.account = c.links, c.account
-		err := ini_refusal(path, object, folder, c.above, accounts)
+		err := ini_refusal(path, object, folder, c.above, accounts, accounts)
 		if c.want == nil {
 			if err != nil {
 				t.Errorf("%s: refused: %v", c.name, err)
@@ -474,7 +474,7 @@ func TestIniRefusal(t *testing.T) {
 	}
 	unlisted := directories_fixture(archive, "S-1-5-18")
 	unlisted.null = true
-	if err := ini_refusal(path, unlisted, folder, above, accounts); err == nil || !strings.Contains(err.Error(), path+" has no access control list") {
+	if err := ini_refusal(path, unlisted, folder, above, accounts, accounts); err == nil || !strings.Contains(err.Error(), path+" has no access control list") {
 		t.Errorf("a NULL DACL: err = %v, want a refusal", err)
 	}
 }

@@ -1,0 +1,205 @@
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the
+// Mochi Application Interface Exception - see license.txt and license-exception.md.
+
+// Tests of what a.write.file sends: the type it judged, a directory named with
+// its trailing slash, and a site's pages sandboxed unless their route gives
+// them the whole host.
+
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	sl "go.starlark.net/starlark"
+)
+
+// write_file_request serves path through a.write.file for a request to url.
+// site declares the action a site's; route, when not nil, is the domain route
+// the request matched; prepare runs on the context first, as the action's own
+// code would.
+func write_file_request(t *testing.T, base string, url string, path string, site bool, route *route, prepare func(*gin.Context)) *httptest.ResponseRecorder {
+	t.Helper()
+	user := &User{UID: "testuser"}
+	app := &App{id: "files"}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", url, nil)
+	c.Request.Header.Set("Accept-Encoding", "gzip")
+	a := &Action{web: c}
+	if site {
+		a.definition = &AppAction{Site: true}
+	}
+	if route != nil {
+		a.domain = &DomainInfo{route: &DomainRouteInfo{owner: user}}
+		c.Set("domain_route", route)
+	}
+	if prepare != nil {
+		prepare(c)
+	}
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("owner", user)
+	thread.SetLocal("app", app)
+	if _, err := a.sl_write_file(thread, sl.NewBuiltin("write.file", nil), sl.Tuple{sl.String(path)}, nil); err != nil {
+		t.Fatalf("sl_write_file(%q) returned %v", path, err)
+	}
+	return w
+}
+
+// write_file_base makes the files directory write_file_request serves from.
+func write_file_base(t *testing.T) string {
+	t.Helper()
+	test_data_directory(t)
+	base := api_file_base(&User{UID: "testuser"}, &App{id: "files"})
+	if err := os.MkdirAll(base, 0755); err != nil {
+		t.Fatalf("creating files directory: %v", err)
+	}
+	return base
+}
+
+// TestWriteFileSendsTheJudgedType: the plain answer is typed from core's table,
+// not by the host's MIME database or by sniffing, so a page under a name with
+// no known type is sent as the download it was judged to be.
+func TestWriteFileSendsTheJudgedType(t *testing.T) {
+	base := write_file_base(t)
+	page := []byte("<html><script>alert(1)</script></html>")
+	for _, name := range []string{"clip.mp4", "notes", "song.opus"} {
+		if err := os.WriteFile(filepath.Join(base, name), page, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, want := range map[string]string{"clip.mp4": "video/mp4", "notes": "application/octet-stream", "song.opus": "audio/opus"} {
+		w := write_file_request(t, base, "/files/"+name, name, false, nil, nil)
+		if kind := w.Header().Get("Content-Type"); kind != want {
+			t.Errorf("%s: Content-Type = %q, want %q, the type it was judged on", name, kind, want)
+		}
+	}
+	if disposition := write_file_request(t, base, "/files/notes", "notes", false, nil, nil).Header().Get("Content-Disposition"); disposition != "attachment" {
+		t.Errorf("an untyped page's disposition = %q, want attachment", disposition)
+	}
+}
+
+// TestWriteFileJudgesTheActionsType: a type the action set is the one sent, so
+// it is the one judged; a page cannot pass as the image its name says.
+func TestWriteFileJudgesTheActionsType(t *testing.T) {
+	base := write_file_base(t)
+	if err := os.WriteFile(filepath.Join(base, "photo.png"), []byte("<html><script>alert(1)</script></html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := write_file_request(t, base, "/files/photo.png", "photo.png", false, nil, func(c *gin.Context) {
+		c.Header("Content-Type", "text/html")
+	})
+	if kind := w.Header().Get("Content-Type"); kind != "text/html" {
+		t.Fatalf("Content-Type = %q, want the action's text/html", kind)
+	}
+	if disposition := w.Header().Get("Content-Disposition"); disposition != "attachment" {
+		t.Errorf("Content-Disposition = %q, want attachment: the page was judged as the image its name says", disposition)
+	}
+}
+
+// TestWriteFilePackedSendsTheJudgedType: the gzipped copy is sent under the
+// same type as the plain answer, not the extension's registered one.
+func TestWriteFilePackedSendsTheJudgedType(t *testing.T) {
+	base := write_file_base(t)
+	script := bytes.Repeat([]byte("console.log('a long enough script to pack');\n"), 64)
+	if err := os.WriteFile(filepath.Join(base, "app.js"), script, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var packed bytes.Buffer
+	writer := gzip.NewWriter(&packed)
+	writer.Write(script)
+	writer.Close()
+	if err := os.WriteFile(filepath.Join(base, "app.js.gz"), packed.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().Add(-time.Hour)
+	os.Chtimes(filepath.Join(base, "app.js"), stamp, stamp)
+	os.Chtimes(filepath.Join(base, "app.js.gz"), stamp, stamp)
+
+	w := write_file_request(t, base, "/files/app.js", "app.js", false, nil, nil)
+	if w.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("CONTROL: the packed copy was not sent: %v", w.Header())
+	}
+	if kind := w.Header().Get("Content-Type"); kind != "text/javascript" {
+		t.Errorf("Content-Type = %q, want text/javascript, the type the plain answer is judged and sent as", kind)
+	}
+}
+
+// TestWriteFileServesADirectoryNamedWithItsSlash: a route hands on a directory
+// request's remainder with its trailing slash, which is answered from the
+// index; a file named with one is not a directory.
+func TestWriteFileServesADirectoryNamedWithItsSlash(t *testing.T) {
+	base := write_file_base(t)
+	if err := os.MkdirAll(filepath.Join(base, "site", "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "site", "docs", "index.html"), []byte("<h1>DOCS</h1>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "site", "page.html"), []byte("<h1>PAGE</h1>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	whole := &route{Path: "/"}
+
+	w := write_file_request(t, base, "/docs/", "site/docs/", true, whole, nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "DOCS") {
+		t.Errorf("a directory below the root = %d %q, want its index", w.Code, w.Body.String())
+	}
+	if w := write_file_request(t, base, "/docs", "site/docs", true, whole, nil); w.Code != 301 || w.Header().Get("Location") != "/docs/" {
+		t.Errorf("a directory without its slash = %d %q, want a redirect to /docs/", w.Code, w.Header().Get("Location"))
+	}
+	if w := write_file_request(t, base, "/page.html/", "site/page.html/", true, whole, nil); w.Code != 404 {
+		t.Errorf("a file named as a directory = %d, want 404", w.Code)
+	}
+	if w := write_file_request(t, base, "/docs//", "site/docs//", true, whole, nil); w.Code != 400 {
+		t.Errorf("a path ending in two slashes = %d, want 400", w.Code)
+	}
+}
+
+// TestWriteFileSandboxesASiteSharingItsHost: a site's page renders in an origin
+// of its own only on a route that gives it the whole host; on a narrower route
+// or none it shares the host's cookies and core's endpoints, so it runs in a
+// sandbox.
+func TestWriteFileSandboxesASiteSharingItsHost(t *testing.T) {
+	base := write_file_base(t)
+	if err := os.WriteFile(filepath.Join(base, "page.html"), []byte("<script>fetch('/_/token',{method:'POST'})</script>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The server's own domain holds its sessions, so a site routed over the
+	// whole of it is sandboxed like one sharing its host.
+	saved := server_domain_name
+	server_domain_name = "mochi.example"
+	t.Cleanup(func() { server_domain_name = saved })
+	cases := []struct {
+		name   string
+		host   string
+		route  *route
+		policy string
+	}{
+		{"the whole host", "site.example", &route{Path: "/"}, ""},
+		{"a root stored before routes were normalised", "site.example", &route{Path: ""}, ""},
+		{"the whole of the server's own domain", "mochi.example", &route{Path: "/"}, site_policy},
+		{"the server's own domain, named with a port and in capitals", "Mochi.Example:443", &route{Path: "/"}, site_policy},
+		{"a path route", "site.example", &route{Path: "/blog"}, site_policy},
+		{"no route", "site.example", nil, site_policy},
+	}
+	for _, test := range cases {
+		host := test.host
+		w := write_file_request(t, base, "/blog/page.html", "page.html", true, test.route, func(c *gin.Context) { c.Request.Host = host })
+		if w.Code != 200 || w.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("%s: served = %d %q, want the page rendered", test.name, w.Code, w.Header().Get("Content-Disposition"))
+		}
+		if policy := w.Header().Get("Content-Security-Policy"); policy != test.policy {
+			t.Errorf("%s: Content-Security-Policy = %q, want %q", test.name, policy, test.policy)
+		}
+	}
+}

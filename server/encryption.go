@@ -167,6 +167,12 @@ func encryption_store(user *User) (*dbutil.Database, error) {
 	if db == nil {
 		return nil, fmt.Errorf("the encryption database cannot be opened")
 	}
+	// A removed user's handle (db_absent) refuses every connection; a store
+	// built on it would be cached for the uid and fail for as long as the
+	// process runs, even should the uid come back.
+	if db.absent {
+		return nil, error_user_absent
+	}
 	store, err := dbutil.NewWithDB(db.internal.DB, "sqlite3")
 	if err != nil {
 		return nil, err

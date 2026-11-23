@@ -698,7 +698,7 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 	if !proved(first) {
 		t.Error("THE POINT: the linked Bluesky account's consent stored no proof")
 	}
-	if accrued, _ := sessions.exists("select 1 from reauthentication where user=? and session='s-browser' and methods like '%oauth%'", alice.UID); !accrued {
+	if accrued, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, session_hash("s-browser")); !accrued {
 		t.Error("the factor did not accrue in the browser that completed the consent")
 	}
 	if revoked() != 1 {

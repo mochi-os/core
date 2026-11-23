@@ -260,8 +260,22 @@ require (
 // lenient reading of join rules (eventcontent.go).
 replace github.com/matrix-org/gomatrixserverlib => ./third_party/gomatrixserverlib
 
-// go-webdav at the pinned commit with the collection change tag upstream does
-// not answer, marked "Changed for Mochi:" in third_party/go-webdav: an address
-// book or calendar's Tag is served as CS:getctag and as the collection's
-// DAV:getetag (internal/elements.go, carddav and caldav server.go).
+// go-webdav at the pinned commit with changes upstream does not have, marked
+// "Changed for Mochi:" in third_party/go-webdav: an address book or calendar's
+// Tag is served as CS:getctag and as the collection's DAV:getetag
+// (internal/elements.go, carddav and caldav server.go); a calendar-query's
+// time-range tests can be answered by the server (TimeRange and FilterRange,
+// caldav/match.go), which also reads a range with only an end, matches an
+// object without content to nothing, tests every property of a name rather
+// than the first, and matches is-not-defined only when nothing has the name;
+// and a backend may decode a PUT body itself (CalendarDecoder,
+// caldav/server.go).
 replace github.com/emersion/go-webdav => ./third_party/go-webdav
+
+// rrule-go at the pinned version with bounds upstream does not have, each
+// marked "Changed for Mochi:" in third_party/rrule-go: an iterator that takes
+// at most a given number of steps (Bounded, rrule.go and rruleset.go), so a
+// rule that never matches cannot walk to the year 9999 in one call; each BYxxx
+// value kept once; and a BYEASTER offset outside the year ignored rather than
+// a panic. go-ical's import of the module is replaced with it.
+replace github.com/teambition/rrule-go => ./third_party/rrule-go

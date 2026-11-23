@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
@@ -321,14 +322,21 @@ func api_account_object_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	if kind == "" {
 		return sl_error(fn, "object needs a type")
 	}
+	db := db_user(user, "user")
+	defer db.close()
+	given := maps.Clone(object)
+	if kept := object_keyed(db, account, actor, key, given); kept != nil {
+		return kept, nil
+	}
 
 	id := uid()
 	remote := actor + "/" + id
+	created := now()
 	delete(object, "@context")
 	object["id"] = remote
 	object["attributedTo"] = actor
 	if _, set := object["published"]; !set {
-		object["published"] = time.Now().UTC().Format(time.RFC3339)
+		object["published"] = time.Unix(created, 0).UTC().Format(time.RFC3339)
 	}
 	to, cc := object_addressing(object, actor)
 
@@ -336,9 +344,17 @@ func api_account_object_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	if app, _ := t.Local("app").(*App); app != nil {
 		app_id = app.id
 	}
-	db := db_user(user, "user")
-	defer db.close()
-	db.exec("insert into objects (id, account, app, type, addressing, created) values (?, ?, ?, ?, ?, ?)", id, account, app_id, kind, json_encode(map[string]any{"to": to, "cc": cc}), now())
+	// The key's index refuses a second live object holding it, so of a
+	// publish asked for twice at once the one that loses answers the other's.
+	db.exec("insert or ignore into objects (id, account, app, type, addressing, created, key) values (?, ?, ?, ?, ?, ?, ?)", id, account, app_id, kind, json_encode(map[string]any{"to": to, "cc": cc}), created, key)
+	if key != "" {
+		if made, _ := db.exists("select 1 from objects where id=?", id); !made {
+			if kept := object_keyed(db, account, actor, key, given); kept != nil {
+				return kept, nil
+			}
+			return sl_error(fn, "the object was not kept")
+		}
+	}
 
 	activity := map[string]any{
 		"@context":  activitystreams,
@@ -352,6 +368,30 @@ func api_account_object_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	}
 	object_deliver(activitypub_signing(thread_context(t), user, account), user, account, actor, activity, to, cc)
 	return object_result(remote, remote, object), nil
+}
+
+// object_keyed is what a hosted fediverse account's publish under a key
+// answers while a live object of the account holds the key: the object's id,
+// and the object given as the first publish made it under that id. Nil for no
+// key, or none held; a deleted object frees its key.
+func object_keyed(db *DB, account string, actor string, key string, given map[string]any) sl.Value {
+	if key == "" {
+		return nil
+	}
+	row, _ := db.row("select id, addressing, created from objects where account=? and key=? and deleted=0", account, key)
+	if row == nil {
+		return nil
+	}
+	remote := actor + "/" + row_string(row, "id")
+	object := maps.Clone(given)
+	delete(object, "@context")
+	object["id"] = remote
+	object["attributedTo"] = actor
+	if _, set := object["published"]; !set {
+		object["published"] = time.Unix(row_int(row, "created"), 0).UTC().Format(time.RFC3339)
+	}
+	object["to"], object["cc"] = object_stored_addressing(row)
+	return object_result(remote, remote, object)
 }
 
 // mochi.account.object.update(account, id, object) -> dict: Publish a new version of an object the account published, and return {id, url, data} as create does. The object is the whole new form, as for create; as a hosted account core keeps the id and published, sets updated, and sends Update to everyone the object addresses
@@ -574,6 +614,7 @@ func account_follow(user *User, account string, actor string, r *resolved) strin
 		activity = row["activity"].(string)
 	}
 	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values (?, ?, ?, ?, 0, ?) on conflict(account, actor) do update set inbox=excluded.inbox", account, r.ID, r.Inbox, activity, now())
+	follows_index(user, account, r.ID)
 	mastodon_keep(user, actor_get(account), r)
 	body := map[string]any{"@context": activitystreams, "id": activity, "type": "Follow", "actor": actor, "object": r.ID}
 	deliver(user, account, "fediverse", []string{r.Inbox}, []byte(json_encode(body)))
@@ -610,6 +651,7 @@ func following_move(ctx context.Context, user *User, account string, from string
 		return false
 	}
 	db.exec("delete from following where account=? and actor=?", account, from)
+	follows_index(user, account, from)
 	account_follow(user, account, account_actor(user, account), r)
 	return true
 }
@@ -776,6 +818,12 @@ func api_account_announce(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 // deleting the account's own objects go through mochi.account.object.
 var activity_kinds = map[string]bool{"Like": true, "Dislike": true, "Undo": true, "Lock": true, "Add": true, "Remove": true, "Block": true, "Flag": true, "Delete": true}
 
+// activity_kinds_named lists activity_kinds in order, as "A, B or C".
+func activity_kinds_named() string {
+	kinds := slices.Sorted(maps.Keys(activity_kinds))
+	return strings.Join(kinds[:len(kinds)-1], ", ") + " or " + kinds[len(kinds)-1]
+}
+
 // mochi.account.activity(account, activity) -> dict: Send an activity as a hosted fediverse account and return {id, url, data}: a Like or Dislike of an object, the Undo of one, a Lock, an Add or Remove against a collection, a Block, a Flag, or a moderator's Delete of another's object, in the network's form with the object named; core gives it its id under the account, its actor and its time, and the public addressing with the followers told unless the activity carries its own. The activity is answered at its id, and listed in the outbox when it is addressed to the public. Behind the account permission
 func api_account_activity(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account string
@@ -796,7 +844,7 @@ func api_account_activity(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	activity := sl_decode_map(value)
 	kind, _ := activity["type"].(string)
 	if !activity_kinds[kind] {
-		return sl_error(fn, "activity type must be one of Like, Dislike, Undo, Lock, Add, Remove, Block or Flag")
+		return sl_error(fn, "activity type must be one of %s", activity_kinds_named())
 	}
 	if activity["object"] == nil {
 		return sl_error(fn, "activity needs an object")
@@ -935,15 +983,21 @@ func api_account_unfollow(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	inbox, _ := row["inbox"].(string)
 	activity, _ := row["activity"].(string)
 	db.exec("delete from following where account=? and actor=?", account, followed)
-	body := map[string]any{
+	follows_index(user, account, followed)
+	deliver(user, account, "fediverse", []string{inbox}, []byte(json_encode(follow_undo(actor, followed, activity))))
+	return sl.None, nil
+}
+
+// follow_undo is the Undo of the Follow a hosted account sent a person, by
+// the Follow's id, which ends the follow at the person's server.
+func follow_undo(actor string, followed string, activity string) map[string]any {
+	return map[string]any{
 		"@context": activitystreams,
 		"id":       activity + "/undo",
 		"type":     "Undo",
 		"actor":    actor,
 		"object":   map[string]any{"id": activity, "type": "Follow", "actor": actor, "object": followed},
 	}
-	deliver(user, account, "fediverse", []string{inbox}, []byte(json_encode(body)))
-	return sl.None, nil
 }
 
 // mochi.account.media(account, url, event="") -> dict: Fetch a file from another server

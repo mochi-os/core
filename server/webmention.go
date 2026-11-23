@@ -565,11 +565,21 @@ func webmention_url(n *html.Node, base *url.URL) string {
 	return webmention_resolve(base, webmention_text(n))
 }
 
+// webmention_web is an address a source page gives where it is a web
+// address (websub_web), or "".
+func webmention_web(value string) string {
+	if !websub_web(value) {
+		return ""
+	}
+	return value
+}
+
 // webmention_entry reads what a reply needs from a source page's h-entry:
 // its author's name, address and photo, its text, its address and when it
 // was published, and what kind of mention it makes of the target - a reply,
 // a like, a repost, a bookmark or a mention. A page with no h-entry gives
-// its title as its text and its host as its author.
+// its title as its text and its host as its author. An address or photo that
+// is not a web address is left out, as one the page does not give.
 func webmention_entry(document *html.Node, base *url.URL, source string, target string) Map {
 	out := Map{"kind": "mention", "url": source, "content": "", "published": int64(0)}
 	author := map[string]any{"name": "", "url": "", "photo": ""}
@@ -601,17 +611,17 @@ func webmention_entry(document *html.Node, base *url.URL, source string, target 
 					author["name"] = webmention_text(a)
 				}
 				if u := webmention_classed(a, "u-url"); u != nil {
-					author["url"] = webmention_url(u, base)
+					author["url"] = webmention_web(webmention_url(u, base))
 				} else if href := webmention_attribute(a, "href"); href != "" {
-					author["url"] = webmention_resolve(base, href)
+					author["url"] = webmention_web(webmention_resolve(base, href))
 				}
 				if photo := webmention_classed(a, "u-photo"); photo != nil {
-					author["photo"] = webmention_url(photo, base)
+					author["photo"] = webmention_web(webmention_url(photo, base))
 				}
 			} else {
 				author["name"] = webmention_text(a)
 				if href := webmention_attribute(a, "href"); href != "" {
-					author["url"] = webmention_resolve(base, href)
+					author["url"] = webmention_web(webmention_resolve(base, href))
 				}
 			}
 		}
@@ -624,7 +634,9 @@ func webmention_entry(document *html.Node, base *url.URL, source string, target 
 			}
 		}
 		if u := webmention_classed(entry, "u-url"); u != nil && !webmention_inside(u, "p-author") {
-			out["url"] = webmention_url(u, base)
+			if page := webmention_web(webmention_url(u, base)); page != "" {
+				out["url"] = page
+			}
 		}
 		if p := webmention_classed(entry, "dt-published"); p != nil {
 			stamp := webmention_attribute(p, "datetime")

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -628,5 +629,168 @@ func TestResolveHandleKept(t *testing.T) {
 	resolve_handle_kept(ended, "gone.example")
 	if _, kept := resolve_handles["gone.example"]; kept {
 		t.Error("THE POINT: the failure of a request that gave up was kept for everyone")
+	}
+}
+
+// TestResolveFetchMediaType: a body is taken only when it is served as a type
+// the caller accepts, its parameters aside: an ActivityPub document as
+// activity+json or ld+json and nothing else, an uploaded image or a plain JSON
+// file being no actor or key; plain JSON accepts JSON of any kind; a static
+// well-known file is taken as whatever it is served as where the caller says
+// so.
+func TestResolveFetchMediaType(t *testing.T) {
+	create_delivery_test_env(t)
+	types := map[string]string{
+		"/activity": "application/activity+json; charset=utf-8",
+		"/ld":       `application/ld+json; profile="https://www.w3.org/ns/activitystreams"`,
+		"/upload":   "image/png",
+		"/json":     "application/json",
+		"/jrd":      "application/jrd+json",
+		"/nodeinfo": `application/json; profile="http://nodeinfo.diaspora.software/ns/schema/2.1#"`,
+		"/octet":    "application/octet-stream",
+		"/did":      "application/did+ld+json",
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if kind, found := types[r.URL.Path]; found {
+			w.Header().Set("Content-Type", kind)
+		}
+		w.Write([]byte(`{"id":"https://remote.example/u/bob"}`))
+	}))
+	t.Cleanup(server.Close)
+	activitypub := "application/activity+json, application/ld+json"
+	for _, c := range []struct {
+		path   string
+		accept string
+		taken  bool
+	}{
+		{"/activity", activitypub, true},
+		{"/ld", activitypub, true},
+		{"/upload", activitypub, false},
+		{"/json", activitypub, false},
+		{"/plain", activitypub, false},
+		{"/json", "application/json", true},
+		{"/jrd", "application/jrd+json, application/json", true},
+		{"/activity", "application/json", true},
+		{"/nodeinfo", "application/json", true},
+		{"/upload", "application/json", false},
+		{"/octet", "text/plain", false},
+		{"/octet", "text/plain, */*;q=0.1", true},
+		{"/did", "application/did+ld+json, application/json", true},
+	} {
+		_, err := resolve_fetch(context.Background(), server.URL+c.path, c.accept)
+		if (err == nil) != c.taken {
+			t.Errorf("THE POINT: %s served as %q, asked for %q: taken %v (%v), want %v", c.path, types[c.path], c.accept, err == nil, err, c.taken)
+		}
+	}
+}
+
+// TestResolveFingerTakesAnyType: a WebFinger answer served as a static file
+// under a generic type is still read.
+func TestResolveFingerTakesAnyType(t *testing.T) {
+	create_delivery_test_env(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Write([]byte(`{"subject":"acct:bob@remote.example","links":[{"rel":"self","type":"application/activity+json","href":"https://remote.example/u/bob"}]}`))
+	}))
+	t.Cleanup(server.Close)
+	_, actor, _, _, err := resolve_finger(context.Background(), server.URL, "acct:bob@remote.example")
+	if err != nil || actor != "https://remote.example/u/bob" {
+		t.Errorf("THE POINT: a WebFinger answer served as application/octet-stream = %q, %v", actor, err)
+	}
+}
+
+// TestResolveFetchRedirect: an ActivityPub document is taken only from the
+// host asked, a redirect on it aside, as the host it is judged by is that one;
+// a redirect to another host is followed for any other document, as WebFinger
+// on an account's domain sends it to the server's.
+func TestResolveFetchRedirect(t *testing.T) {
+	create_delivery_test_env(t)
+	document := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"id":"https://remote.example/u/bob","type":"Person"}`))
+	}
+	other := httptest.NewServer(http.HandlerFunc(document))
+	t.Cleanup(other.Close)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/actor", document)
+	mux.HandleFunc("/here", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/actor", http.StatusFound) })
+	mux.HandleFunc("/moved", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/actor", http.StatusFound)
+	})
+	here := httptest.NewServer(mux)
+	t.Cleanup(here.Close)
+	activitypub := "application/activity+json, application/ld+json"
+
+	if _, err := resolve_fetch(context.Background(), here.URL+"/here", activitypub); err != nil {
+		t.Errorf("a redirect on the host asked: %v", err)
+	}
+	if _, err := resolve_fetch(context.Background(), here.URL+"/moved", activitypub); err == nil {
+		t.Error("THE POINT: an ActivityPub document from another host than the one asked was taken")
+	}
+	if _, err := resolve_fetch(context.Background(), here.URL+"/moved", "application/jrd+json, application/json"); err != nil {
+		t.Errorf("a redirect to another host for a document that is not ActivityPub: %v", err)
+	}
+}
+
+// TestFediversePublicPostsByHandle: an account's public posts asked for by its
+// handle are judged by the id it resolves to: its posts are kept and its
+// boosts carry its id, and the pages of an account whose handle is on another
+// domain than its server are read, the first and those the cursor names.
+func TestFediversePublicPostsByHandle(t *testing.T) {
+	actor := "https://social.example.org/users/bob"
+	page := actor + "/outbox?page=true"
+	resolve_test_install(t, map[string]string{
+		"https://example.org/.well-known/webfinger?resource=acct%3Abob%40example.org": `{"subject":"acct:bob@example.org","links":[{"rel":"self","type":"application/activity+json","href":"` + actor + `"}]}`,
+		actor:             `{"id":"` + actor + `","type":"Person","preferredUsername":"bob","inbox":"` + actor + `/inbox","outbox":"` + actor + `/outbox"}`,
+		actor + "/outbox": `{"id":"` + actor + `/outbox","type":"OrderedCollection","first":"` + page + `"}`,
+		page: `{"type":"OrderedCollectionPage","orderedItems":[` +
+			`{"type":"Create","actor":"` + actor + `","object":{"id":"` + actor + `/notes/1","type":"Note","attributedTo":"` + actor + `","content":"<p>One</p>"}},` +
+			`{"type":"Announce","actor":"` + actor + `","object":"https://other.example/notes/9"}]}`,
+	})
+	for _, cursor := range []string{"", page} {
+		posts, err := fediverse_public_posts(context.Background(), "bob@example.org", cursor)
+		if err != nil {
+			t.Fatalf("THE POINT: posts by handle, cursor %q: %v", cursor, err)
+		}
+		if len(posts.Items) != 2 {
+			t.Fatalf("THE POINT: posts by handle, cursor %q = %v, want the post and the boost", cursor, posts.Items)
+		}
+		if note, _ := posts.Items[0].(map[string]any); note["id"] != actor+"/notes/1" {
+			t.Errorf("THE POINT: the post = %v", posts.Items[0])
+		}
+		if boost, _ := posts.Items[1].(map[string]any); boost["type"] != "Announce" || boost["actor"] != actor {
+			t.Errorf("THE POINT: the boost = %v, want its actor the account's id", posts.Items[1])
+		}
+	}
+}
+
+// TestAuthorResolveCallerGivesUp: a lookup that failed because the asking
+// request gave up, cancelled or past its deadline, is not kept as the person's
+// failure, so the next lookup of them asks again and finds them.
+func TestAuthorResolveCallerGivesUp(t *testing.T) {
+	actor := "https://remote.example/u/bob"
+	d := resolve_test_install(t, map[string]string{actor: `{"id":"` + actor + `","type":"Person","preferredUsername":"bob"}`})
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			d.fetches++
+			return nil, &url.Error{Op: "Get", URL: address, Err: err}
+		}
+		return d.fetch(ctx, address, accept)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, stop := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stop()
+	for _, ended := range []context.Context{cancelled, expired} {
+		if _, err := author_resolve(ended, actor); err == nil {
+			t.Fatal("a lookup by a request that gave up found the person")
+		}
+		before := d.fetches
+		if r, err := author_resolve(context.Background(), actor); err != nil || r.ID != actor || d.fetches != before+1 {
+			t.Errorf("THE POINT: after a request gave up, the next lookup = %+v, %v after %d fetches, want bob from one", r, err, d.fetches-before)
+		}
+		resolve_lock.Lock()
+		resolve_cache = map[string]resolve_entry{}
+		resolve_lock.Unlock()
 	}
 }

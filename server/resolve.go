@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -83,6 +84,9 @@ type resolved struct {
 	Inbox    string `json:"inbox"`  // where to deliver to the person, on the fediverse
 	Shared   string `json:"shared"` // their server's shared inbox, where it has one
 	Outbox   string `json:"outbox"` // where the person's posts are read, on the fediverse
+	// Followers is the collection a fediverse person addresses their
+	// followers by, as their document names it.
+	Followers string `json:"followers"`
 	// Template is the server's subscribe template from WebFinger, where it
 	// publishes one: the page a visitor is sent to with {uri} to follow or
 	// reply to someone from their own account.
@@ -267,8 +271,11 @@ func resolve_signed_by(ctx context.Context) resolve_signer {
 
 // resolve_fetch does the network request, under the host policy: the owner's
 // domain blocks, the limiter per host and the private-address check, signed
-// when the context carries a signer. A variable so tests substitute documents
-// without a server.
+// when the context carries a signer. A body is taken only when it is served
+// as one of the media types the caller accepts, so a file a user uploaded to
+// a server passes for no document it was not served as; and an ActivityPub
+// document only from the host asked, as the host it is judged by is that
+// one. A variable so tests substitute documents without a server.
 var resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -289,7 +296,58 @@ var resolve_fetch = func(ctx context.Context, address string, accept string) ([]
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return nil, &resolve_refusal{Status: response.StatusCode}
 	}
+	if resolve_activitypub_accepted(accept) && response.Request != nil && !strings.EqualFold(response.Request.URL.Host, request.URL.Host) {
+		return nil, fmt.Errorf("%s was answered by another host, %s", address, response.Request.URL.Host)
+	}
+	if kind := response.Header.Get("Content-Type"); !resolve_type_accepted(accept, kind) {
+		return nil, fmt.Errorf("%s was served as %q, not as %s", address, kind, accept)
+	}
 	return io.ReadAll(io.LimitReader(response.Body, resolve_document_maximum))
+}
+
+// resolve_accepted lists the media types an Accept header names, lowercase
+// and without their parameters.
+func resolve_accepted(accept string) []string {
+	var types []string
+	for _, part := range strings.Split(accept, ",") {
+		kind, _, _ := strings.Cut(part, ";")
+		if kind = strings.ToLower(strings.TrimSpace(kind)); kind != "" {
+			types = append(types, kind)
+		}
+	}
+	return types
+}
+
+// resolve_activitypub_accepted says whether a fetch asks for an ActivityPub
+// document.
+func resolve_activitypub_accepted(accept string) bool {
+	for _, kind := range resolve_accepted(accept) {
+		if kind == "application/activity+json" || kind == "application/ld+json" {
+			return true
+		}
+	}
+	return false
+}
+
+// resolve_type_accepted says whether a response's Content-Type is one an
+// Accept header names, its parameters (charset, profile) aside: exactly, by a
+// wildcard, or as JSON of any kind where plain JSON is accepted.
+func resolve_type_accepted(accept string, content string) bool {
+	kind, _, err := mime.ParseMediaType(content)
+	for _, wanted := range resolve_accepted(accept) {
+		switch {
+		case wanted == "*/*":
+			return true
+		case err != nil:
+		case wanted == kind:
+			return true
+		case strings.HasSuffix(wanted, "/*") && strings.HasPrefix(kind, strings.TrimSuffix(wanted, "*")):
+			return true
+		case wanted == "application/json" && strings.HasSuffix(kind, "+json"):
+			return true
+		}
+	}
+	return false
 }
 
 // A resolve_refusal is a document the server would not give: its status.
@@ -334,8 +392,15 @@ func resolve_signed(err error) bool {
 // few kilobytes.
 const resolve_document_maximum = 512 << 10
 
-// author_resolve looks an identifier up, from the cache or the network.
+// author_resolve looks an identifier up, from the cache or the network. A
+// lookup that failed because the asking request gave up, cancelled or past
+// its deadline, learnt nothing of the person and is not kept: the lookup runs
+// on the caller's context, so the caller bounds its cost, as a page's
+// lookups are bounded by their own timeout (mastodon_shared).
 func author_resolve(ctx context.Context, identifier string) (*resolved, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	identifier = strings.TrimSpace(identifier)
 	var stamp time.Time
 	if resolve_signed_by(ctx) != nil {
@@ -370,9 +435,10 @@ func author_resolve(ctx context.Context, identifier string) (*resolved, error) {
 	}
 	var limited *RateLimitError
 	switch {
-	case errors.As(err, &limited):
-		// Refused by our own limiter: nothing was learnt about the person,
-		// and the next lookup may go ahead.
+	case errors.As(err, &limited), err != nil && ctx.Err() != nil:
+		// Refused by our own limiter, or the asking request gave up:
+		// nothing was learnt about the person, and the next lookup may go
+		// ahead.
 	case err != nil && held != nil:
 		// Nothing better: the person stays as found, and for a minute no
 		// other signed lookup asks again.
@@ -497,7 +563,10 @@ func resolve_finger(ctx context.Context, base string, resource string) (string, 
 		} `json:"links"`
 	}
 	address := base + "/.well-known/webfinger?resource=" + url.QueryEscape(resource)
-	if err := resolve_json(ctx, address, "application/jrd+json, application/json", &document); err != nil {
+	// A WebFinger answer is often a static file served under a generic type,
+	// and is fetched from a fixed address on the account's own host, so any
+	// type is taken for it.
+	if err := resolve_json(ctx, address, "application/jrd+json, application/json, */*;q=0.1", &document); err != nil {
 		return "", "", "", "", err
 	}
 	actor, page, template := "", "", ""
@@ -602,7 +671,9 @@ func resolve_handle(ctx context.Context, handle string) (string, error) {
 			}
 		}
 	}
-	body, err := resolve_fetch(ctx, network_scheme+handle+"/.well-known/atproto-did", "text/plain")
+	// The well-known file is often a static file served as whatever its
+	// host serves a name with no extension as, and is taken so.
+	body, err := resolve_fetch(ctx, network_scheme+handle+"/.well-known/atproto-did", "text/plain, */*;q=0.1")
 	if err != nil {
 		// A name lookup that failed for a reason that may pass leaves the
 		// handle unanswered, whatever the well-known file said.
@@ -677,6 +748,7 @@ func resolve_activitypub(ctx context.Context, actor string) (*resolved, error) {
 		Icon              any    `json:"icon"`
 		Inbox             string `json:"inbox"`
 		Outbox            string `json:"outbox"`
+		Followers         string `json:"followers"`
 		Endpoints         struct {
 			SharedInbox string `json:"sharedInbox"`
 		} `json:"endpoints"`
@@ -707,7 +779,7 @@ func resolve_activitypub(ctx context.Context, actor string) (*resolved, error) {
 	if id == "" {
 		id = actor
 	}
-	r := &resolved{Network: "fediverse", Type: kind, Username: document.PreferredUsername, Host: host, Name: document.Name, URL: actor, ID: id, Inbox: document.Inbox, Shared: document.Endpoints.SharedInbox, Outbox: document.Outbox, Locked: document.ManuallyApprovesFollowers, Moved: document.MovedTo, Summary: document.Summary, Sensitive: document.Sensitive}
+	r := &resolved{Network: "fediverse", Type: kind, Username: document.PreferredUsername, Host: host, Name: document.Name, URL: actor, ID: id, Inbox: document.Inbox, Shared: document.Endpoints.SharedInbox, Outbox: document.Outbox, Followers: document.Followers, Locked: document.ManuallyApprovesFollowers, Moved: document.MovedTo, Summary: document.Summary, Sensitive: document.Sensitive}
 	for _, alias := range object_strings(document.AlsoKnownAs) {
 		if activitypub_remote_ok(alias) {
 			r.Aliases = append(r.Aliases, alias)
@@ -843,7 +915,9 @@ func resolve_matrix(ctx context.Context, address string) (*resolved, error) {
 			URL string `json:"base_url"`
 		} `json:"m.homeserver"`
 	}
-	if err := resolve_json(ctx, base+"/.well-known/matrix/client", "application/json", &known); err == nil && strings.HasPrefix(known.Homeserver.URL, "https://") {
+	// The client well-known is often a static file, served as whatever its
+	// host serves a name with no extension as, and is taken so.
+	if err := resolve_json(ctx, base+"/.well-known/matrix/client", "application/json, */*;q=0.1", &known); err == nil && strings.HasPrefix(known.Homeserver.URL, "https://") {
 		base = strings.TrimSuffix(known.Homeserver.URL, "/")
 	}
 	var profile struct {
@@ -884,11 +958,15 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "syntax: <identifier: string>")
 	}
 	user := principal_caller(t)
+	ctx := thread_context(t)
 	if user == nil {
 		// A public action a visitor reaches with no user of their own, such
 		// as a feed's follow and reply controls, looks up under the owner's
-		// policy: the owner's blocks, the host limiter, nothing of the visitor.
+		// policy: the owner's blocks, nothing of the visitor, and the budget
+		// for requests to the host that strangers cause, apart from the one
+		// the server's deliveries and its users draw on.
 		user, _ = principal_storage(t)
+		ctx = network_provoking(ctx)
 	}
 	if user == nil {
 		return sl_error(fn, "no user")
@@ -905,7 +983,6 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	// server that gives its documents to signed requests only (Mastodon's
 	// secure mode, GoToSocial) then answers with the person's name and
 	// avatar rather than refusing.
-	ctx := thread_context(t)
 	for _, row := range accounts_hosted(user, "fediverse") {
 		if id, _ := row["id"].(string); id != "" && account_actor(user, id) != "" {
 			ctx = activitypub_signing(ctx, user, id)
@@ -943,15 +1020,17 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 // boosted object's id, for the reader to fetch. The cursor is the next page's
 // address, empty at the end. The context's signer, where the caller is a
 // hosted account, reaches a server that gives its documents to signed
-// requests only.
+// requests only. The actor may be named by id or handle; its items are judged
+// against the id it resolves to.
 func fediverse_public_posts(ctx context.Context, actor string, cursor string) (*linked_page, error) {
+	r, err := author_resolve(ctx, actor)
+	if err != nil {
+		return nil, err
+	}
+	id := r.ID
 	address := cursor
 	if address == "" {
-		r, err := author_resolve(ctx, actor)
-		if err != nil {
-			return nil, err
-		}
-		if r.Outbox == "" || identifier_host(r.Outbox) != identifier_host(r.ID) {
+		if r.Outbox == "" || identifier_host(r.Outbox) != identifier_host(id) {
 			return nil, fmt.Errorf("%s names no outbox", actor)
 		}
 		var outbox struct {
@@ -964,11 +1043,11 @@ func fediverse_public_posts(ctx context.Context, actor string, cursor string) (*
 		}
 		// A collection may carry its items itself, or name its first page.
 		if len(outbox.OrderedItems) > 0 {
-			return fediverse_outbox_page(actor, outbox.OrderedItems, outbox.Next), nil
+			return fediverse_outbox_page(id, outbox.OrderedItems, outbox.Next), nil
 		}
 		if first, ok := outbox.First.(map[string]any); ok {
 			if items, ok := first["orderedItems"].([]any); ok {
-				return fediverse_outbox_page(actor, items, first["next"]), nil
+				return fediverse_outbox_page(id, items, first["next"]), nil
 			}
 		}
 		address = resolve_first_url(outbox.First)
@@ -976,8 +1055,8 @@ func fediverse_public_posts(ctx context.Context, actor string, cursor string) (*
 			return &linked_page{Items: []any{}}, nil
 		}
 	}
-	if identifier_host(address) != identifier_host(actor) {
-		return nil, fmt.Errorf("outbox page %s is not on %s", address, identifier_host(actor))
+	if identifier_host(address) != identifier_host(id) {
+		return nil, fmt.Errorf("outbox page %s is not on %s", address, identifier_host(id))
 	}
 	var page struct {
 		OrderedItems []any `json:"orderedItems"`
@@ -986,7 +1065,7 @@ func fediverse_public_posts(ctx context.Context, actor string, cursor string) (*
 	if err := resolve_json(ctx, address, "application/activity+json, application/ld+json", &page); err != nil {
 		return nil, err
 	}
-	return fediverse_outbox_page(actor, page.OrderedItems, page.Next), nil
+	return fediverse_outbox_page(id, page.OrderedItems, page.Next), nil
 }
 
 // fediverse_outbox_page shapes an outbox page's activities: the objects of

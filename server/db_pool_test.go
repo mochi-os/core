@@ -507,3 +507,29 @@ func TestStatementPreparedAcrossAFlushIsNotKept(t *testing.T) {
 		t.Error("a statement prepared before the cache was emptied was cached after it")
 	}
 }
+
+// TestAConnectionDoesNotLayAGoneDatabaseAgain: a pool opens its connections
+// lazily, and one opened after the database file was removed - by a purge
+// emptying the user's directory - used to create an empty database in its
+// place, so the directory could no longer be removed (db_source).
+func TestAConnectionDoesNotLayAGoneDatabaseAgain(t *testing.T) {
+	db := pool_test_database(t, "gone.db")
+	// Every statement takes a new connection.
+	db.internal.SetMaxIdleConns(0)
+	db.starlark.SetMaxIdleConns(0)
+	path := filepath.Join(data_dir, "gone.db")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.exists("select 1 from t"); err == nil {
+		t.Error("a statement on the removed database succeeded")
+	}
+	if _, err := db.starlark.Exec("select 1"); err == nil {
+		t.Error("a Starlark statement on the removed database succeeded")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("THE POINT: a new connection laid the removed database again: %v", err)
+	}
+}

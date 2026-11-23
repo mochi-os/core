@@ -715,13 +715,26 @@ func user_preference_delete(u *User, name string) bool {
 	return true
 }
 
+// setting_get reads a stored setting, or def when there is none. Before the
+// data directory is secured (data_secured), and when the settings database
+// cannot be opened, every setting reads as def.
 func setting_get(name string, def string) string {
 	var s Setting
-	db := db_open("db/settings.db")
-	if db.scan(&s, "select * from settings where name=?", name) {
+	db := setting_database()
+	if db != nil && db.scan(&s, "select * from settings where name=?", name) {
 		return s.Value
 	}
 	return def
+}
+
+// setting_database opens the settings database, or is nil before the data
+// directory, which holds it, is secured (data_secured): nothing opens anything
+// there by name until then.
+func setting_database() *DB {
+	if !data_secured.Load() {
+		return nil
+	}
+	return db_open("db/settings.db")
 }
 
 // setting_effective resolves a setting as the settings API and UI do: stored
@@ -736,16 +749,13 @@ func setting_effective(name string) string {
 	return setting_get(name, definition.Default)
 }
 
+// setting_set stores a setting; it stores nothing before the data directory
+// is secured, or when the settings database cannot be opened
+// (setting_database).
 func setting_set(name string, value string) {
-	db := db_open("db/settings.db")
+	db := setting_database()
+	if db == nil {
+		return
+	}
 	db.exec("replace into settings ( name, value ) values ( ?, ? )", name, value)
-}
-
-// setting_delete removes a setting row entirely, so a later setting_get returns
-// the default. setting_set(name, "") leaves an explicit empty row instead.
-//
-//lint:ignore U1000 removes a row entirely, which setting_set(name, "") deliberately does not
-func setting_delete(name string) {
-	db := db_open("db/settings.db")
-	db.exec("delete from settings where name=?", name)
 }

@@ -14,6 +14,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 32
+	schema_version = 40
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -297,7 +298,7 @@ func db_create(names ...string) {
 		// `users/<uid>/` data directory. Callers supply the uid via the Go
 		// uid() helper at INSERT time; no triggers.
 		users := db_open("db/users.db")
-		users.exec("create table if not exists users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0)")
+		users.exec("create table if not exists users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0, suspended integer not null default 0)")
 		users.exec("create unique index if not exists users_username on users (username)")
 
 		// Services the user must re-link after a server move (restore). Populated
@@ -375,6 +376,16 @@ func db_create(names ...string) {
 		// sensitive action. methods is the accrued set of factors verified.
 		sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 		sessions.exec("create index if not exists reauthentication_expires on reauthentication(expires)")
+
+		// The run of wrong guesses at each account's guessable factors, from
+		// every address together (ratelimit.go).
+		sessions.exec("create table if not exists failures (user text primary key, count integer not null default 0, updated integer not null)")
+		sessions.exec("create index if not exists failures_updated on failures(updated)")
+
+		// Why a restore failed, kept a few minutes under its upload's session so
+		// the waiting page can say after the account is gone (auth_restore.go).
+		sessions.exec("create table if not exists restores (session text primary key, reason text not null, expires integer not null)")
+		sessions.exec("create index if not exists restores_expires on restores(expires)")
 
 		// Last-login timestamps (kept here, not in users.db, so the cold reference
 		// store doesn't take a write on every login)
@@ -588,7 +599,7 @@ func db_count(db *DB) {
 // db_user_steps are the versioned steps of each per-user database, by name. A
 // name with none is a file core keeps no tables in.
 var db_user_steps = map[string][]func(*DB) error{
-	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4},
+	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5},
 	"notifications": {notifications_upgrade_1},
 	"networks":      networks_steps,
 }
@@ -745,6 +756,23 @@ func user_upgrade_4(db *DB) error {
 		return err
 	}
 	return db.exec_e("delete from permissions where permission='accounts/read' and object='' and app in (?, ?, ?, ?, ?, ?)", listing...)
+}
+
+// user_upgrade_5 keeps with each object a hosted account publishes the key
+// the app published it under, held by one live object of the account at a
+// time, so a publish asked for again answers the object it made
+// (api_account_object_create).
+func user_upgrade_5(db *DB) error {
+	found, err := db.exists("select 1 from pragma_table_info('objects') where name='key'")
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := db.exec_e("alter table objects add column key text not null default ''"); err != nil {
+			return err
+		}
+	}
+	return db.exec_e("create unique index if not exists objects_key on objects(account, key) where key!='' and deleted=0")
 }
 
 // networks_upgrade_1 lays a user's own networks.db: what is theirs on the
@@ -1750,7 +1778,7 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 	}
 
 	//debug("Database opening %q", path)
-	internal_db, err := sqlitedrv.Open(path, db_setup_conn)
+	internal_db, err := sqlitedrv.Open(db_source(path), db_setup_conn)
 	if err != nil {
 		warn("Database unable to open %q: %v", path, err)
 		return nil, false, false
@@ -1759,7 +1787,7 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 		internal_db.SetMaxOpenConns(limit)
 		internal_db.SetMaxIdleConns(limit)
 	}
-	starlark_db, err := sqlitedrv.Open(path, db_setup_conn_starlark)
+	starlark_db, err := sqlitedrv.Open(db_source(path), db_setup_conn_starlark)
 	if err != nil {
 		internal_db.Close()
 		warn("Database unable to open Starlark pool for %q: %v", path, err)
@@ -1786,6 +1814,18 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 	databases_lock.Unlock()
 
 	return db, created, false
+}
+
+// db_source is the name a pool opens path by: read-write without create, so a
+// connection opened after the file is gone fails instead of laying an empty
+// database where it was. db_open_work makes every file first (db_file_make),
+// so nothing else creates one; without this, a pool's lazy first connection
+// for a user whose purge was emptying their directory made the file again
+// and left the directory behind (user_purge_local). The characters a URI
+// reads as its own are written escaped.
+func db_source(path string) string {
+	escaped := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(path))
+	return "file:" + escaped + "?mode=rw"
 }
 
 // db_file_make makes a new database's directory and file, answering whether
@@ -2006,6 +2046,22 @@ func db_upgrade() {
 			db_upgrade_31()
 		case 32:
 			db_upgrade_32()
+		case 33:
+			db_upgrade_33()
+		case 34:
+			db_upgrade_34()
+		case 35:
+			db_upgrade_35()
+		case 36:
+			db_upgrade_36()
+		case 37:
+			db_upgrade_37()
+		case 38:
+			db_upgrade_38()
+		case 39:
+			db_upgrade_39()
+		case 40:
+			db_upgrade_40()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -2548,7 +2604,7 @@ func (db *DB) scans(out any, query string, values ...any) error {
 // "lifecycle" local, so mochi.db.* calls run on it and never re-enter db_app,
 // whose lock this call holds.
 func (av *AppVersion) starlark_db(db *DB, u *User, function string, args sl.Tuple, stamp int) error {
-	pool, err := sqlitedrv.Open(db.path, db_setup_conn_lifecycle)
+	pool, err := sqlitedrv.Open(db_source(db.path), db_setup_conn_lifecycle)
 	if err != nil {
 		return fmt.Errorf("lifecycle open: %w", err)
 	}
@@ -4173,6 +4229,197 @@ func db_upgrade_31() {
 func db_upgrade_32() {
 	apps := db_open("db/apps.db")
 	apps.exec("create table if not exists entities (app text not null primary key)")
+}
+
+// db_upgrade_33 keeps each session in sessions.db as the SHA-256 of its
+// cookie, in hex, where the cookie itself was kept; a step-up bound to a
+// session names it the same way. The cookies already handed out still sign
+// in, since each is hashed before it is looked up. A value already in that
+// form is left alone, so the step can run again: a cookie is twenty letters
+// and digits, never sixty-four hex characters. Tokens signed under a session
+// name it by the old value in their `kid` and stop verifying.
+func db_upgrade_33() {
+	sessions := db_open("db/sessions.db")
+	hashed := func(value string) bool {
+		if len(value) != 64 {
+			return false
+		}
+		_, err := hex.DecodeString(value)
+		return err == nil && strings.ToLower(value) == value
+	}
+	digest := func(value string) string {
+		sum := sha256.Sum256([]byte(value))
+		return hex.EncodeToString(sum[:])
+	}
+	for _, table := range []struct{ name, column string }{{"sessions", "code"}, {"reauthentication", "session"}} {
+		if found, _ := sessions.exists("select 1 from sqlite_master where type='table' and name=?", table.name); !found {
+			continue
+		}
+		rows, err := sessions.rows("select distinct " + table.column + " as value from " + table.name)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 33: %s read: %v", table.name, err))
+		}
+		for _, row := range rows {
+			value := row_string(row, "value")
+			if value == "" || hashed(value) {
+				continue
+			}
+			sessions.exec("update "+table.name+" set "+table.column+"=? where "+table.column+"=?", digest(value), value)
+		}
+	}
+}
+
+// db_upgrade_34 keeps an administrator's suspension of an account apart from
+// where the account is in its life: users.suspended is 1 while it is
+// suspended, and status says only active, closing or pending-restore. An
+// account suspended until now is active and suspended.
+func db_upgrade_34() {
+	users := db_open("db/users.db")
+	if found, _ := users.exists("select 1 from sqlite_master where type='table' and name='users'"); !found {
+		return
+	}
+	if found, _ := users.exists("select 1 from pragma_table_info('users') where name='suspended'"); !found {
+		users.exec("alter table users add column suspended integer not null default 0")
+	}
+	// A users table laid without a status column holds no suspension to move.
+	if found, _ := users.exists("select 1 from pragma_table_info('users') where name='status'"); found {
+		users.exec("update users set status='active', suspended=1 where status='suspended'")
+	}
+}
+
+// db_upgrade_35 keeps in sessions.db the run of wrong guesses at each
+// account's guessable factors (an authenticator code, a recovery code), from
+// every address together, and when the last was made.
+func db_upgrade_35() {
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table if not exists failures (user text primary key, count integer not null default 0, updated integer not null)")
+	sessions.exec("create index if not exists failures_updated on failures(updated)")
+}
+
+// db_upgrade_36 keeps in sessions.db, for a few minutes, why a restore
+// failed, under the session its upload was given, so the waiting page can
+// still say after the account is gone.
+func db_upgrade_36() {
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table if not exists restores (session text primary key, reason text not null, expires integer not null)")
+	sessions.exec("create index if not exists restores_expires on restores(expires)")
+}
+
+// db_upgrade_37 keeps each minted account password under no app, as sign-in
+// tokens are: a password opens no app's routes, so the app that minted it
+// says nothing about it. It changes no schema.
+func db_upgrade_37() {
+	users := db_open("db/users.db")
+	if found, _ := users.exists("select 1 from sqlite_master where type='table' and name='tokens'"); !found {
+		return
+	}
+	users.exec("update tokens set app='' where kind='password'")
+}
+
+// db_upgrade_38 keeps with each subscriber to a topic of this server's WebSub
+// hub its callback's host, which the subscribers one host may hold are
+// counted by, and lays the hub's queue: each document a publish sends, kept
+// once, and the one waiting for each subscriber, which websub_work sends.
+// websub_tables lays the same for new installs.
+func db_upgrade_38() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='subscribers'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 38: subscribers table lookup: %v", err))
+	}
+	if found {
+		if have, _ := networks.exists("select 1 from pragma_table_info('subscribers') where name='host'"); !have {
+			networks.exec("alter table subscribers add column host text not null default ''")
+		}
+		rows, err := networks.rows("select topic, callback from subscribers where host=''")
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 38: subscribers read: %v", err))
+		}
+		for _, row := range rows {
+			host := ""
+			if u, err := url.Parse(row_string(row, "callback")); err == nil {
+				host = strings.ToLower(u.Hostname())
+			}
+			networks.exec("update subscribers set host=? where topic=? and callback=?", host, row_string(row, "topic"), row_string(row, "callback"))
+		}
+		networks.exec("create index if not exists subscribers_host on subscribers(topic, host)")
+	}
+	networks.exec("create table if not exists editions (id text not null primary key, topic text not null, type text not null, content text not null, created integer not null)")
+	networks.exec("create index if not exists editions_topic on editions(topic)")
+	networks.exec("create table if not exists dispatches (topic text not null, callback text not null, host text not null, edition text not null, attempts integer not null default 0, next integer not null, created integer not null, primary key (topic, callback))")
+	networks.exec("create index if not exists dispatches_next on dispatches(next)")
+	networks.exec("create index if not exists dispatches_host on dispatches(host, next)")
+	networks.exec("create index if not exists dispatches_edition on dispatches(edition)")
+}
+
+// db_upgrade_39 keeps the Lemmy image store's files in their uploaders'
+// storage: each file moves from <data>/pictrs to the user's media directory,
+// where it counts against their quota and goes with them, and each row gains
+// the account it was uploaded through, empty for the rows from before. A row
+// whose user or file is gone is dropped, and so is a file no row names. Moving
+// a file already moved is a no-op, so the step can run again.
+func db_upgrade_39() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='pictrs'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 39: pictrs table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if have, _ := networks.exists("select 1 from pragma_table_info('pictrs') where name='account'"); !have {
+		networks.exec("alter table pictrs add column account text not null default ''")
+	}
+	networks.exec("create index if not exists pictrs_user on pictrs(user)")
+	networks.exec("create index if not exists pictrs_account on pictrs(account)")
+	source := filepath.Join(data_dir, "pictrs")
+	rows, err := networks.rows("select file, user from pictrs")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 39: pictrs read: %v", err))
+	}
+	for _, row := range rows {
+		file := filepath.Base(row_string(row, "file"))
+		uid := row_string(row, "user")
+		home := filepath.Join(data_dir, "users", uid)
+		from := filepath.Join(source, file)
+		to := filepath.Join(home, "media", file)
+		if uid == "" || file == "." || file == "/" || !file_exists(home) {
+			os.Remove(from)
+			networks.exec("delete from pictrs where file=?", row_string(row, "file"))
+			continue
+		}
+		if file_exists(to) {
+			os.Remove(from)
+			continue
+		}
+		if !file_exists(from) {
+			networks.exec("delete from pictrs where file=?", row_string(row, "file"))
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+			panic(fmt.Sprintf("Schema upgrade 39: media directory for %s: %v", uid, err))
+		}
+		if err := os.Rename(from, to); err != nil {
+			panic(fmt.Sprintf("Schema upgrade 39: moving %s: %v", file, err))
+		}
+	}
+	if entries, err := os.ReadDir(source); err == nil {
+		for _, entry := range entries {
+			os.Remove(filepath.Join(source, entry.Name()))
+		}
+		os.Remove(source)
+	}
+}
+
+// db_upgrade_40 lays the server's index of who follows whom across users
+// (follows, activitypub.go), for the shared inbox to find the accounts an
+// activity concerns without reading every user's database. It is filled from
+// the users' own rows by actors_rebuild, which runs at every start after the
+// upgrade; follows_tables lays the same for new installs.
+func db_upgrade_40() {
+	networks := db_open("db/networks.db")
+	networks.exec("create table if not exists follows (actor text not null, account text not null, user text not null, direction text not null, primary key (actor, account, direction))")
+	networks.exec("create index if not exists follows_user on follows(user, account)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

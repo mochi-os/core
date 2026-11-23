@@ -309,3 +309,84 @@ END:VCALENDAR`)
 		})
 	}
 }
+
+// Changed for Mochi: a prop-filter tests every property of its name, a time
+// range and a text match given together must both hold, and is-not-defined
+// matches only when nothing has the name, for a property or a component.
+func TestFilterTestsEveryProperty(t *testing.T) {
+	decode := func(alarm string) CalendarObject {
+		cal, err := ical.NewDecoder(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260907T090000Z\r\n" +
+			"ATTENDEE:mailto:alice@example.com\r\nATTENDEE:mailto:bob@example.com\r\n" + alarm + "END:VEVENT\r\nEND:VCALENDAR\r\n")).Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return CalendarObject{Path: "a", Data: cal}
+	}
+	plain := decode("")
+	alarmed := decode("BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n")
+	event := func(props []PropFilter, comps []CompFilter) *CalendarQuery {
+		return &CalendarQuery{CompFilter: CompFilter{Name: ical.CompCalendar, Comps: []CompFilter{{Name: ical.CompEvent, Props: props, Comps: comps}}}}
+	}
+	for _, c := range []struct {
+		name   string
+		query  *CalendarQuery
+		object CalendarObject
+		want   bool
+	}{
+		{"the second of two attendees", event([]PropFilter{{Name: "ATTENDEE", TextMatch: &TextMatch{Text: "bob"}}}, nil), plain, true},
+		{"neither of two attendees", event([]PropFilter{{Name: "ATTENDEE", TextMatch: &TextMatch{Text: "carol"}}}, nil), plain, false},
+		{"a property that is defined, asked as not", event([]PropFilter{{Name: "ATTENDEE", IsNotDefined: true}}, nil), plain, false},
+		{"a property that is not defined", event([]PropFilter{{Name: "LOCATION", IsNotDefined: true}}, nil), plain, true},
+		{"a range and a text match, the text missing", event([]PropFilter{{Name: "DTSTART", Start: toDate(t, "20260901T000000Z"), End: toDate(t, "20261001T000000Z"), TextMatch: &TextMatch{Text: "2027"}}}, nil), plain, false},
+		{"a range and a text match, both holding", event([]PropFilter{{Name: "DTSTART", Start: toDate(t, "20260901T000000Z"), End: toDate(t, "20261001T000000Z"), TextMatch: &TextMatch{Text: "2026"}}}, nil), plain, true},
+		{"an event without an alarm, asked for none", event(nil, []CompFilter{{Name: ical.CompAlarm, IsNotDefined: true}}), plain, true},
+		{"an event with an alarm, asked for none", event(nil, []CompFilter{{Name: ical.CompAlarm, IsNotDefined: true}}), alarmed, false},
+	} {
+		got, err := Filter(c.query, []CalendarObject{c.object})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if (len(got) == 1) != c.want {
+			t.Errorf("%s: matched %v, want %v", c.name, len(got) == 1, c.want)
+		}
+	}
+}
+
+// Changed for Mochi: FilterRange hands each time-range test, of a component
+// or a property, with either end open, to the server's own; and an object
+// without content matches nothing rather than panicking.
+func TestFilterRange(t *testing.T) {
+	cal, err := ical.NewDecoder(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260907T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	until := toDate(t, "20260908T000000Z")
+	var asked []string
+	ranged := func(start, end time.Time, comp *ical.Component, prop *ical.Prop) bool {
+		name := comp.Name
+		if prop != nil {
+			name += "/" + prop.Name
+		}
+		asked = append(asked, name+" "+start.Format(dateFormat)+" "+end.Format(dateFormat))
+		return true
+	}
+	query := &CalendarQuery{CompFilter: CompFilter{Name: ical.CompCalendar, Comps: []CompFilter{{
+		Name:  ical.CompEvent,
+		End:   until,
+		Props: []PropFilter{{Name: ical.PropDateTimeStamp, End: until}},
+	}}}}
+	got, err := FilterRange(query, []CalendarObject{{Path: "full", Data: cal}, {Path: "empty"}}, ranged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Path != "full" {
+		t.Errorf("matched %+v, want the object with content alone", got)
+	}
+	want := []string{"VEVENT 00010101T000000Z 20260908T000000Z", "VEVENT/DTSTAMP 00010101T000000Z 20260908T000000Z"}
+	if strings.Join(asked, ", ") != strings.Join(want, ", ") {
+		t.Errorf("asked %v, want %v", asked, want)
+	}
+	if matched, err := Match(query.CompFilter, &CalendarObject{}); matched || err != nil {
+		t.Errorf("an empty object = %v, %v", matched, err)
+	}
+}

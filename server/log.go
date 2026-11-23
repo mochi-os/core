@@ -122,8 +122,13 @@ func warn(message string, values ...any) {
 }
 
 // warn_email delivers one admin warning mail, with the rollup line when the
-// throttle suppressed occurrences since the last one.
+// throttle suppressed occurrences since the last one. Before the data
+// directory is secured (data_secured) it sends nothing: the mail reads the
+// settings, which open a database there by name.
 func warn_email(admin, out string, suppressed int) {
+	if !data_secured.Load() {
+		return
+	}
 	if suppressed > 0 {
 		out = fmt.Sprintf("%s\n\n(%d further warning(s) of this kind were suppressed since the last email.)", out, suppressed)
 	}
@@ -136,8 +141,11 @@ func warn_email(admin, out string, suppressed int) {
 
 // server_hostname returns the operator-facing name for this box for use in
 // admin notifications: the `hostname` setting if set, otherwise the OS
-// hostname. Unlike peer_names_announce it ignores hostname_publish — the admin
-// email goes only to the operator, who already knows which box it is.
+// hostname, which is all there is before the data directory, where the
+// settings live, is secured: the settings read as their defaults until then
+// (setting_database). Unlike peer_names_announce it ignores hostname_publish —
+// the admin email goes only to the operator, who already knows which box it
+// is.
 func server_hostname() string {
 	name := strings.TrimSpace(setting_effective("hostname"))
 	if name == "" {

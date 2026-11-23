@@ -38,6 +38,9 @@ func TestEntityReadersNeedAPermission(t *testing.T) {
 		{"mochi.entity.get", func() (sl.Value, error) {
 			return api_entity_get(thread, sl.NewBuiltin("mochi.entity.get", nil), sl.Tuple{sl.String("x")}, nil)
 		}},
+		{"mochi.entity.owns", func() (sl.Value, error) {
+			return api_entity_owns(thread, sl.NewBuiltin("mochi.entity.owns", nil), sl.Tuple{sl.String("x")}, nil)
+		}},
 		{"mochi.entity.info", func() (sl.Value, error) {
 			return api_entity_info(thread, sl.NewBuiltin("mochi.entity.info", nil), sl.Tuple{sl.String("x")}, nil)
 		}},

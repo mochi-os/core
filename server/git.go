@@ -591,8 +591,16 @@ func git_can_read(t *sl.Thread, owner *User, app *App, entity string) bool {
 func git_init(owner *User, app *App, entity string) error {
 	path := git_repo_path(owner, app, entity)
 
-	// Create parent directory if needed
-	if err := storage_make(filepath.Dir(path), 0755); err != nil {
+	// Made whole under the owner's storage lock, and refused once they are
+	// removed (storage_make): the repository's folders are laid by go-git's
+	// own filesystem, which git_live's guard does not see.
+	holder := storage_holder(path)
+	release := storage_hold(holder)
+	defer release()
+	if user_absent(holder) {
+		return error_user_absent
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 
@@ -7950,6 +7958,11 @@ func (l git_live) ReadDir(path string) ([]os.FileInfo, error) {
 // packed tag, and a crash before its bytes reached disk could leave it empty,
 // every packed tag gone at once. Other renames pass through.
 func (l git_live) Rename(from, to string) error {
+	release, err := l.guard()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if filepath.Base(to) != "packed-refs" {
 		return l.Filesystem.Rename(from, to)
 	}
@@ -7961,6 +7974,60 @@ func (l git_live) Rename(from, to string) error {
 		return err
 	}
 	return git_flush(filepath.Dir(filepath.Join(root, to)))
+}
+
+// git_live's create paths - a file, a temporary file, a folder, a rename,
+// each of which makes the folders it needs - run under the storage lock of the
+// user whose repository it is, and are refused once that user is removed
+// (storage_make): a push or a repack in flight across a purge would otherwise
+// lay the repository's folders again behind it.
+func (l git_live) guard() (func(), error) {
+	owner := storage_holder(l.Filesystem.Root())
+	release := storage_hold(owner)
+	if user_absent(owner) {
+		release()
+		return nil, error_user_absent
+	}
+	return release, nil
+}
+
+func (l git_live) Create(name string) (billy.File, error) {
+	release, err := l.guard()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return l.Filesystem.Create(name)
+}
+
+func (l git_live) OpenFile(name string, flag int, mode os.FileMode) (billy.File, error) {
+	if flag&os.O_CREATE == 0 {
+		return l.Filesystem.OpenFile(name, flag, mode)
+	}
+	release, err := l.guard()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return l.Filesystem.OpenFile(name, flag, mode)
+}
+
+func (l git_live) TempFile(directory, prefix string) (billy.File, error) {
+	release, err := l.guard()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return l.Filesystem.TempFile(directory, prefix)
+}
+
+func (l git_live) MkdirAll(name string, mode os.FileMode) error {
+	release, err := l.guard()
+	if err != nil {
+		return err
+	}
+	defer release()
+	return l.Filesystem.MkdirAll(name, mode)
 }
 
 // Chmod passes through, as git_durable's does: embedding hides it.

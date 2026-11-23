@@ -451,7 +451,7 @@ func (a *Action) Attr(name string) (sl.Value, error) {
 		return sl_encode(map[string]any{
 			"name":    a.token.Name,
 			"created": a.token.Created,
-			"used":    a.token.Used,
+			"used":    token_used(a.token.Hash),
 			"expires": a.token.Expires,
 		}), nil
 	case "upload":
@@ -1039,6 +1039,10 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		return nil, err
 	}
 
+	// A path ending in one slash names a directory, as a request for one does;
+	// the directory branch below answers it from its index.
+	directory := strings.HasSuffix(path, "/")
+	path = strings.TrimSuffix(path, "/")
 	if !valid(path, "filepath") {
 		a.error_label(400, "errors.invalid_file")
 		return sl.None, nil
@@ -1095,7 +1099,7 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		return sl.None, nil
 	}
 	information, err := file.Stat()
-	if err != nil {
+	if err != nil || (directory && !information.IsDir()) {
 		file.Close()
 		a.error_label(404, "errors.file_not_found")
 		return sl.None, nil
@@ -1116,7 +1120,7 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 			return sl.None, nil
 		}
 
-		path = strings.TrimSuffix(path, "/") + "/index.html"
+		path += "/index.html"
 		file, err = root.Open(path)
 		if err != nil {
 			a.error_label(404, "errors.file_not_found")
@@ -1134,10 +1138,17 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	// A files directory holds content someone else supplied, so anything outside
 	// the inline allowlist downloads and SVG is sanitized. Exempt only when the
 	// action declares "site": true - a domain route is not itself a licence to
-	// render.
+	// render, and a site renders in an origin of its own only on a route that
+	// gives it the whole host. The type judged is the type sent: the action's
+	// own, else core's table, set here so neither the host's MIME database nor
+	// sniffing picks another.
 	if a.definition == nil || !a.definition.Site {
-		content_type := file_name_type(path)
-		if content_type == "image/svg+xml" {
+		content_type := a.web.Writer.Header().Get("Content-Type")
+		if content_type == "" {
+			content_type = file_name_type(path)
+			a.web.Header("Content-Type", content_type)
+		}
+		if content_type_base(content_type) == "image/svg+xml" {
 			starlark_serving_set(t, a.web.Writer)
 			web_serve_svg(a.web, file)
 			return sl.None, nil
@@ -1145,6 +1156,8 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		if !content_type_inline(content_type) && a.web.Writer.Header().Get("Content-Disposition") == "" {
 			a.web.Header("Content-Disposition", "attachment")
 		}
+	} else if !site_whole(a.web) {
+		a.web.Header("Content-Security-Policy", site_policy)
 	}
 
 	// The bytes depend on whose directory is read, so the response must never
@@ -1164,8 +1177,9 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	if packed != nil {
 		defer packed.Close()
 		a.web.Header("Content-Encoding", "gzip")
-		// Typed as the file, as the plain answer is: from the action, else
-		// the extension's registered type, else core's table.
+		// Typed as the file. Only a site action's can be untyped here, the
+		// others' being typed above as they were judged: the extension's
+		// registered type, else core's table.
 		if a.web.Writer.Header().Get("Content-Type") == "" {
 			content_type := mime.TypeByExtension(filepath.Ext(path))
 			if content_type == "" {
@@ -1188,6 +1202,40 @@ func (a *Action) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	starlark_serving_set(t, a.web.Writer)
 	http.ServeContent(a.web.Writer, a.web.Request, path, information.ModTime(), file)
 	return sl.None, nil
+}
+
+// site_policy sandboxes a site action's pages where they share their host with
+// other paths: an opaque origin, so their script reaches neither the host's
+// cookies nor core's endpoints, while the pages still run.
+const site_policy = "sandbox allow-scripts allow-forms allow-popups"
+
+// site_whole reports whether the request reached its action through a domain
+// route that gives it the whole host, path "/", where a site's pages share
+// their origin with nothing else. A row from before routes were normalised may
+// still hold "" for the root. The server's own domain is never such a host,
+// whatever is routed over it: sign-in, its OAuth returns and every session
+// cookie a browser holds for the server are there.
+func site_whole(c *gin.Context) bool {
+	value, routed := c.Get("domain_route")
+	if !routed {
+		return false
+	}
+	r, ok := value.(*route)
+	return ok && r != nil && (r.Path == "/" || r.Path == "") && !site_signin(c.Request.Host)
+}
+
+// site_signin reports whether host, as a request names it, is the server's own
+// configured domain: the host its sign-in pages, OAuth returns and session
+// cookies belong to.
+func site_signin(host string) bool {
+	own := server_domain()
+	if own == "" {
+		return false
+	}
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	return domain_normalise(host) == domain_normalise(own)
 }
 
 // write_file_packed opens the gzipped copy of path kept beside it when the

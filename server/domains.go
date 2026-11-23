@@ -23,6 +23,7 @@ import (
 	sls "go.starlark.net/starlarkstruct"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/net/idna"
 )
 
 var (
@@ -466,26 +467,84 @@ func domains_manual_cert(host string) *tls.Certificate {
 	return nil
 }
 
-// domain_lookup finds a domain entry by host (exact or wildcard)
+// domain_lookup finds a domain entry by host (exact or wildcard). A host name
+// is compared as domain_normalise writes it, so ALICE.ORG and alice.org. both
+// reach the row for alice.org.
 func domain_lookup(host string) *domain {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	host = domain_normalise(host)
 
-	d := domain_get(host)
+	d := domain_stored(host)
 	if d != nil {
 		return d
 	}
 
 	if idx := strings.Index(host, "."); idx > 0 {
 		wildcard := "*" + host[idx:]
-		d = domain_get(wildcard)
+		d = domain_stored(wildcard)
 		if d != nil {
 			return d
 		}
 	}
 
 	return nil
+}
+
+// domain_normalise writes a host name or a "*." pattern as domains are stored
+// and compared: lowercase, without the one trailing dot a fully qualified name
+// may carry, and an internationalised name in its ASCII form, as it arrives in
+// a request. A name the ASCII conversion refuses is returned lowercased, for
+// domain_name_valid to refuse.
+func domain_normalise(name string) string {
+	name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	wildcard := strings.HasPrefix(name, "*.")
+	if wildcard {
+		name = name[2:]
+	}
+	if ascii, err := idna.Lookup.ToASCII(name); err == nil {
+		name = ascii
+	}
+	if wildcard {
+		return "*." + name
+	}
+	return name
+}
+
+// domain_name_valid reports whether a normalised name is a host name - labels
+// of letters, digits and inner hyphens, each of at most 63 characters, 253 in
+// all - or "*." and one.
+func domain_name_valid(name string) bool {
+	name = strings.TrimPrefix(name, "*.")
+	if name == "" || len(name) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// domain_stored is the row for a normalised name: stored so, or stored in
+// another case before names were normalised.
+func domain_stored(name string) *domain {
+	if d := domain_get(name); d != nil {
+		return d
+	}
+	db := db_open("db/domains.db")
+	var d domain
+	if !db.scan(&d, "select * from domains where domain=? collate nocase", name) {
+		return nil
+	}
+	return &d
 }
 
 // domain_certified is the domain a certificate for a host is asked under: the
@@ -534,9 +593,16 @@ func domain_list() []domain {
 	return domains
 }
 
-// domain_register creates a new domain entry.
+// domain_register creates a new domain entry, under the name as
+// domain_normalise writes it. Anything that is not a host name or a "*."
+// pattern is refused: a space, a port or a scheme would be stored and never
+// match a request.
 func domain_register(name string) (*domain, error) {
-	if domain_get(name) != nil {
+	name = domain_normalise(name)
+	if !domain_name_valid(name) {
+		return nil, fmt.Errorf("invalid domain name")
+	}
+	if domain_stored(name) != nil {
 		return nil, fmt.Errorf("domain already exists")
 	}
 
@@ -556,11 +622,11 @@ func domain_register(name string) (*domain, error) {
 // fresh server serves HTTPS for it on first boot. Idempotent. The domain must
 // resolve here and ports 80/443 be reachable for the certificate to provision.
 func domains_seed_config() {
-	name := strings.TrimSpace(ini_string("web", "domain", ""))
+	name := domain_normalise(ini_string("web", "domain", ""))
 	if name == "" || name == "localhost" {
 		return
 	}
-	if domain_get(name) != nil {
+	if domain_stored(name) != nil {
 		return
 	}
 	if _, err := domain_register(name); err != nil {
@@ -751,6 +817,18 @@ func route_get(domain_name, path string) *route {
 	return nil
 }
 
+// route_root is the route over the whole of a domain, or nil: stored as "/"
+// since route_normalise, or as "" in a row older than it. The domain is matched
+// as domain_lookup matches a host, so a row stored in another case is found.
+func route_root(domain_name string) *route {
+	db := db_open("db/domains.db")
+	var r route
+	if !db.scan(&r, "select * from routes where domain=? collate nocase and path in ('/', '') order by path desc", domain_normalise(domain_name)) {
+		return nil
+	}
+	return &r
+}
+
 // route_stored returns the path as it is actually stored, so an update or a
 // delete addressed in any spelling reaches the row route_get found rather than
 // matching nothing. Falls back to the canonical form when there is no such
@@ -906,14 +984,15 @@ func delegation_check(domain_name, path string, owner string) bool {
 }
 
 // domain_serving is the route that serves path on host, as requests there are
-// routed: none when its owner is no longer active. The owner names the account
-// whose data this hostname publishes. Suspension leaves the route in place and
-// purge deletes only the rows that user_purge_local reaches, so without this
-// the hostname keeps serving after its owner is gone: web.go cannot resolve
-// the owner, so every storage-backed action on the hostname answers 401 in
-// place of the owner's pages. Declining to route is the reversible answer,
-// which suspension needs it to be, and leaves core's own endpoints on the host
-// working. A route naming nobody is left alone: it never resolved an owner in
+// routed: none when its owner is no longer active (user_active: suspended, or
+// closing). The owner names the account whose data this hostname publishes.
+// Suspension and closure leave the route in place, and purge deletes only the
+// rows that user_purge_local reaches, so without this the hostname keeps
+// serving after its owner is gone: web.go cannot resolve the owner, so every
+// storage-backed action on the hostname answers 401 in place of the owner's
+// pages. Declining to route is the reversible answer, which suspension and a
+// cancelled closure need it to be, and leaves core's own endpoints on the
+// host working. A route naming nobody is left alone: it never resolved an owner in
 // the first place, so it is not the account-is-gone case this guards.
 func domain_serving(host, path string) *route_match {
 	match := domain_match(host, path)
@@ -1023,13 +1102,15 @@ func api_domain_register(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "not administrator")
 	}
 
-	_, err := domain_register(name)
+	d, err := domain_register(name)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
+	// The row under the name it was stored as, which may differ from the
+	// caller's spelling.
 	db := db_open("db/domains.db")
-	row, _ := db.row("select * from domains where domain=?", name)
+	row, _ := db.row("select * from domains where domain=?", d.Domain)
 	return sl_encode(row), nil
 }
 
@@ -1379,8 +1460,10 @@ func api_domain_route_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		return sl_error(fn, "%v", err)
 	}
 
+	// The row as stored, under the path's canonical spelling: the caller's may
+	// be "blog", "/blog/" or "".
 	db := db_open("db/domains.db")
-	row, _ := db.row("select * from routes where domain=? and path=?", domain, path)
+	row, _ := db.row("select * from routes where domain=? and path=?", domain, route_stored(domain, path))
 	return sl_encode(row), nil
 }
 
@@ -1472,8 +1555,10 @@ func api_domain_route_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		return sl_error(fn, "%v", err)
 	}
 
+	// Read back as route_update addressed it: the path as stored, whatever
+	// spelling the caller used.
 	db := db_open("db/domains.db")
-	row, _ := db.row("select * from routes where domain=? and path=?", domain, path)
+	row, _ := db.row("select * from routes where domain=? and path=?", domain, route_stored(domain, path))
 	if row == nil {
 		return sl.None, nil
 	}

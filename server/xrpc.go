@@ -734,6 +734,7 @@ func xrpc_following(s *xrpc_session, action string, uri string, record map[strin
 	}
 	db := db_user(s.user, "user")
 	defer db.close()
+	defer follows_index(s.user, s.id, did)
 	if action == "delete" {
 		db.exec("delete from following where account=? and actor=? and activity=?", s.id, did, uri)
 		return

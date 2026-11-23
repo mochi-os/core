@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"testing"
 )
@@ -51,6 +52,123 @@ func TestURLResponseSizeLimit(t *testing.T) {
 	}
 
 	t.Logf("Response size limit worked: got %d bytes (limit: %d)", len(data), url_response_size_maximum)
+}
+
+// url_test_get calls mochi.url.get as an app would and answers the dict.
+func url_test_get(t *testing.T, thread *sl.Thread, address string, kwargs ...sl.Tuple) map[string]any {
+	t.Helper()
+	fn := sl.NewBuiltin("mochi.url.get", api_url_request)
+	result, err := api_url_request(thread, fn, sl.Tuple{sl.String(address)}, kwargs)
+	if err != nil {
+		t.Fatalf("mochi.url.get(%s): %v", address, err)
+	}
+	return sl_decode(result).(map[string]any)
+}
+
+// A redirect to a host no grant covers is refused, and the answer names the
+// host, so the app can ask for it; once granted the redirect is followed.
+func TestAPIURLRequestNamesARefusedRedirect(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	allow_private_for_test(t)
+	user := create_permission_test_user(t, "u1")
+	app := create_external_app("test-app")
+	thread := create_test_thread(user, app)
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("BEGIN:VCALENDAR"))
+	}))
+	defer target.Close()
+	address, _ := url.Parse(target.URL)
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://localhost:"+address.Port()+"/feed.ics", http.StatusFound)
+	}))
+	defer start.Close()
+	permission_grant(user, app.id, "url:127.0.0.1")
+
+	out := url_test_get(t, thread, start.URL+"/feed")
+	if out["status"] != int64(0) || out["redirect"] != "localhost" {
+		t.Fatalf("THE POINT: a refused redirect = %v, want status 0 naming localhost", out)
+	}
+	permission_grant(user, app.id, "url:localhost")
+	out = url_test_get(t, thread, start.URL+"/feed")
+	if out["status"] != int64(200) || out["body"] != "BEGIN:VCALENDAR" || out["redirect"] != nil {
+		t.Fatalf("after the grant = %v, want the redirected body", out)
+	}
+	// A request that fails for another reason names no host.
+	target.Close()
+	if out := url_test_get(t, thread, target.URL+"/gone"); out["status"] != int64(0) || out["redirect"] != nil {
+		t.Errorf("a failed request = %v, want status 0 alone", out)
+	}
+}
+
+// maximum= bounds the body an app takes: one past it is not handed over in
+// part but answered as too large; one within it whole. A maximum that is no
+// positive integer is the app's error.
+func TestAPIURLRequestMaximum(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	allow_private_for_test(t)
+	user := create_permission_test_user(t, "u1")
+	app := create_external_app("test-app")
+	thread := create_test_thread(user, app)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("0123456789"))
+	}))
+	defer server.Close()
+	permission_grant(user, app.id, "url:127.0.0.1")
+
+	maximum := func(n int) sl.Tuple { return sl.Tuple{sl.String("maximum"), sl.MakeInt(n)} }
+	if out := url_test_get(t, thread, server.URL, maximum(9)); out["status"] != int64(413) || out["large"] != true || out["body"] != "" {
+		t.Errorf("THE POINT: a body one past the maximum = %v, want 413 and large", out)
+	}
+	if out := url_test_get(t, thread, server.URL, maximum(10)); out["status"] != int64(200) || out["body"] != "0123456789" || out["large"] != nil {
+		t.Errorf("a body at the maximum = %v, want it whole", out)
+	}
+	if out := url_test_get(t, thread, server.URL); out["status"] != int64(200) || out["body"] != "0123456789" {
+		t.Errorf("no maximum = %v", out)
+	}
+	fn := sl.NewBuiltin("mochi.url.get", api_url_request)
+	for _, bad := range []sl.Value{sl.MakeInt(0), sl.MakeInt(-5), sl.String("10")} {
+		if _, err := api_url_request(thread, fn, sl.Tuple{sl.String(server.URL)}, []sl.Tuple{{sl.String("maximum"), bad}}); err == nil {
+			t.Errorf("maximum=%v was accepted", bad)
+		}
+	}
+}
+
+// A replay answered from the idempotency cache is held to the maximum as a
+// fetched body is.
+func TestAPIURLRequestMaximumBoundsAReplay(t *testing.T) {
+	create_test_routing_env(t)
+	owner := &User{UID: "u-owner", Username: "owner@example.com"}
+	test_account(owner.UID)
+	app := create_external_app("public-app")
+	apps[app.id] = app
+	t.Cleanup(func() { delete(apps, app.id) })
+	db := db_user(owner, "user")
+	db.permissions_setup()
+	db.permissions_upsert(app.id, "url", "cache.invalid", 1)
+	db.close()
+	url_idempotency_store(owner, app, "replay-1", 200, map[string]string{}, []byte(`{"cached":true}`))
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("app", app)
+	thread.SetLocal("owner", owner)
+	replay := func(maximum int) map[string]any {
+		t.Helper()
+		fn := sl.NewBuiltin("mochi.url.post", api_url_request)
+		result, err := api_url_request(thread, fn, sl.Tuple{sl.String("https://cache.invalid/v1/x")},
+			[]sl.Tuple{{sl.String("idempotency_key"), sl.String("replay-1")}, {sl.String("maximum"), sl.MakeInt(maximum)}})
+		if err != nil {
+			t.Fatalf("api_url_request: %v", err)
+		}
+		return sl_decode(result).(map[string]any)
+	}
+	if out := replay(5); out["status"] != int64(413) || out["large"] != true {
+		t.Errorf("a cached body past the maximum = %v, want 413 and large", out)
+	}
+	if out := replay(100); out["status"] != int64(200) || out["body"] != `{"cached":true}` {
+		t.Errorf("a cached body within the maximum = %v", out)
+	}
 }
 
 // Mochi server: api_server_network unit tests

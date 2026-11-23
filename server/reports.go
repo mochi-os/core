@@ -365,14 +365,17 @@ func server_blocked_add(actor string) error {
 		db.exec("delete from followers where actor=?", actor)
 		db.exec("delete from following where actor=?", actor)
 		db.close()
+		follows_index(user, "", actor)
 	}
 	return nil
 }
 
 // server_blocked_apply removes every person the owner blocks from a user's
 // followers and following, for a user.db that never saw the blocks: one a
-// restore brought from another server.
+// restore brought from another server, or a user's coming back from a
+// suspension. The index of follows then learns the user's rows.
 func server_blocked_apply(user *User) {
+	defer follows_index(user, "", "")
 	rows, _ := networks_database().rows("select actor from blocked")
 	if len(rows) == 0 {
 		return

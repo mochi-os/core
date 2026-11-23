@@ -8,8 +8,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -285,6 +283,20 @@ func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	return sl.Bool(reauthentication_consume(user, reauthentication_session(t), token)), nil
 }
 
+// session_hash is the form a session's cookie is stored and named in past the
+// cookie itself: sessions.code, each token's `kid`, a step-up's binding and
+// mochi.user.session.list's identifiers. Every read of the cookie hashes it
+// first, so the stored form, which every token carries in its header, signs
+// nothing in.
+func session_hash(cookie string) string {
+	if cookie == "" {
+		return ""
+	}
+	return token_hash(cookie)
+}
+
+// login_create starts a session and returns its cookie, which only its hash
+// is kept of.
 func login_create(user string, address string, agent string) string {
 	code := random_alphanumeric(20)
 	// Create a per-login secret for signing JWTs for this login/device
@@ -292,13 +304,14 @@ func login_create(user string, address string, agent string) string {
 	expires := now() + 365*86400
 	created := now()
 	db := db_open("db/sessions.db")
-	db.exec("replace into sessions (user, code, secret, expires, created, accessed, address, agent) values (?, ?, ?, ?, ?, ?, ?, ?)", user, code, secret, expires, created, created, address, agent)
+	db.exec("replace into sessions (user, code, secret, expires, created, accessed, address, agent) values (?, ?, ?, ?, ?, ?, ?, ?)", user, session_hash(code), secret, expires, created, created, address, agent)
 
 	return code
 }
 
-func login_delete(code string) {
-	db_open("db/sessions.db").exec("delete from sessions where code=?", code)
+// login_delete ends the session a cookie names.
+func login_delete(cookie string) {
+	db_open("db/sessions.db").exec("delete from sessions where code=?", session_hash(cookie))
 }
 
 // sessions_manager periodically cleans up expired sessions and related data
@@ -342,17 +355,27 @@ func user_by_uid(uid string) *User {
 	return &u
 }
 
+// user_hidden reports whether an account of this status has its entities and
+// domains withheld from everyone else: suspended, or closing within the grace
+// period. Both are reversible - reactivation and a cancelled closure serve
+// them again - so nothing is deleted. A closing owner still signs in
+// (user_by_uid answers for them), since the sign-in is how the closure is
+// cancelled.
+func user_hidden(status string) bool {
+	return status == "suspended" || status == "closing"
+}
+
 // user_active reports whether uid names an account that may still own live
-// work: it exists and is not suspended. user_by_uid answers the same question
-// but also loads preferences and resolves the identity, which is more than a
-// per-request gate needs.
+// work: it exists and user_hidden does not withhold it. user_by_uid answers
+// for a closing account too, and loads preferences and resolves the identity,
+// which is more than a per-request gate needs.
 func user_active(uid string) bool {
 	if uid == "" {
 		return false
 	}
 	db := db_open("db/users.db")
 	row, _ := db.row("select status from users where uid=?", uid)
-	return row != nil && as_string(row["status"]) != "suspended"
+	return row != nil && !user_hidden(as_string(row["status"]))
 }
 
 // user_suspended reports whether uid names a suspended account. user_by_uid
@@ -399,19 +422,23 @@ func user_by_identity(id string) *User {
 	return &u
 }
 
-func user_by_login(login string) *User {
-	if login == "" {
+// user_by_login answers the account a session cookie signs in. It takes the
+// cookie as the browser sent it: a stored code, or a token's `kid`, hashes to
+// nothing held.
+func user_by_login(cookie string) *User {
+	if cookie == "" {
 		return nil
 	}
+	code := session_hash(cookie)
 
 	var s Session
 	sessions := db_open("db/sessions.db")
-	if !sessions.scan(&s, "select * from sessions where code=? and expires>=?", login, now()) {
+	if !sessions.scan(&s, "select * from sessions where code=? and expires>=?", code, now()) {
 		return nil
 	}
 
 	// Update last accessed time
-	sessions.exec("update sessions set accessed=? where code=?", now(), login)
+	sessions.exec("update sessions set accessed=? where code=?", now(), code)
 
 	users := db_open("db/users.db")
 	var u User
@@ -490,6 +517,13 @@ func user_create(username string) (*User, string) {
 	return nil, "invalid"
 }
 
+// user_owning_entity is the account an entity hosted here belongs to, or nil:
+// for no such entity, and for an owner user_hidden withholds (suspended or
+// closing), as user_active answers for one. Every caller serves the entity or
+// delivers to it - its pages and actions, git, OpenGraph, the shell's choice
+// of app, and inbound P2P - so such an account's entities are not found
+// anywhere until it is reactivated or its closure cancelled, when they are
+// found again.
 func user_owning_entity(id string) *User {
 	if id == "" {
 		return nil
@@ -503,6 +537,9 @@ func user_owning_entity(id string) *User {
 
 	var u User
 	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", i.User) {
+		return nil
+	}
+	if user_hidden(u.Status) {
 		return nil
 	}
 
@@ -1321,6 +1358,10 @@ func user_delete(id string) (string, error) {
 	return user_purge_local(id)
 }
 
+// purge_remove deletes a purged user's directory tree; a test replaces it to
+// act while the removal runs.
+var purge_remove = os.RemoveAll
+
 // user_purge_local removes THIS host's copy of a user: entities, sessions,
 // passkeys, totp, recovery, oauth, app DBs and the on-disk tree. Returns the
 // deleted username for audit.
@@ -1356,7 +1397,9 @@ func user_purge_local(id string) (string, error) {
 		bridges_gone(ctx, user)
 		cancel()
 		xmpp_uploads_user_gone(user)
+		lemmy_pictrs_user_gone(user)
 	}
+	follows_user_gone(id)
 	linked_stop_user(id)
 	encryption_drop_user(id)
 
@@ -1426,26 +1469,30 @@ func user_purge_local(id string) (string, error) {
 
 	db.exec("delete from users where uid=?", id)
 
-	// Forgotten as an account under the user's storage lock, held until their
-	// storage is gone, so work still holding the user - an event a worker
-	// resolved before this, a handler or a timer running on - neither makes it
-	// again nor has what it made left behind (storage_hold, user_absent).
+	// Forgotten as an account under the user's storage lock, so work still
+	// holding the user - an event a worker resolved before this, a handler or a
+	// timer running on - neither makes its storage again nor has what it made
+	// left behind: a maker already inside the lock finishes first and its work
+	// is removed below, and one that takes the lock after this finds no account
+	// (storage_hold, user_absent). The lock goes before the removal, which can
+	// take minutes, so a maker refused for the uid is not kept waiting on it,
+	// along with any lock it holds.
 	release := storage_hold(id)
-	defer release()
 	user_forget(id)
 	// After the row: a signal asked for from here on finds no account.
 	account_sync_forget(id)
+	release()
 	db_purge_prefix(fmt.Sprintf("users/%s", id))
 	storage_forget(id)
 	// The one step that leaves the process: a failure here keeps the account's
 	// databases readable on disk with no row left to say they should not be.
-	if err := os.RemoveAll(fmt.Sprintf("%s/users/%s", data_dir, id)); err != nil {
+	if err := purge_remove(fmt.Sprintf("%s/users/%s", data_dir, id)); err != nil {
 		warn("User purge %s: directory not removed: %v", id, err)
 	}
 	// Their cache goes too: archives built for them to download, files fetched
 	// on their behalf (cache_base).
 	if cache_dir != "" {
-		if err := os.RemoveAll(filepath.Join(cache_dir, "apps", id)); err != nil {
+		if err := purge_remove(filepath.Join(cache_dir, "apps", id)); err != nil {
 			warn("User purge %s: cache not removed: %v", id, err)
 		}
 	}
@@ -1736,14 +1783,13 @@ func api_user_session_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "database error")
 	}
 
-	// Hashed identifiers replace raw session codes, and the server marks the
+	// A short identifier replaces the stored code, and the server marks the
 	// caller's own row: the cookie is HttpOnly, so the browser cannot identify its
 	// own session and the UI would otherwise have to guess.
 	current, _ := t.Local("session").(string)
 	for _, row := range rows {
 		if code, ok := row["code"].(string); ok {
-			hash := sha256.Sum256([]byte(code))
-			row["id"] = hex.EncodeToString(hash[:8])
+			row["id"] = session_identifier(code)
 			row["current"] = current != "" && code == current
 			delete(row, "code")
 		}
@@ -1795,12 +1841,9 @@ func api_user_session_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		}
 		var found string
 		for _, row := range codes {
-			if code, ok := row["code"].(string); ok {
-				hash := sha256.Sum256([]byte(code))
-				if hex.EncodeToString(hash[:8]) == id {
-					found = code
-					break
-				}
+			if code, ok := row["code"].(string); ok && session_identifier(code) == id {
+				found = code
+				break
 			}
 		}
 		if found == "" {
@@ -1813,6 +1856,15 @@ func api_user_session_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	}
 
 	return sl.MakeInt(count), nil
+}
+
+// session_identifier names a stored session to apps: the first sixteen
+// characters of its code, the cookie's hash.
+func session_identifier(code string) string {
+	if len(code) > 16 {
+		return code[:16]
+	}
+	return code
 }
 
 // sessions_revoke_all deletes every session for a user. Returns the number of

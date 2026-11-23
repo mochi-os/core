@@ -470,7 +470,8 @@ func TestWebLoginDetour(t *testing.T) {
 		want string
 	}{
 		{nil, ""},
-		{&User{Status: "active"}, ""},
+		{&User{Status: "active", Identity: &Entity{}}, ""},
+		{&User{Status: "active"}, app_login_route("identity")},
 		{&User{Status: "closing"}, app_login_route("closing")},
 		{&User{Status: "pending-restore"}, app_login_route("restore")},
 	} {

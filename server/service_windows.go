@@ -26,18 +26,34 @@ const windows_service_name = "mochi-server"
 
 type mochi_service struct{}
 
+// windows_service_hint is the WaitHint, in milliseconds, a starting service
+// reports: how long a client waiting for the start may go without a higher
+// CheckPoint before it takes the start as stalled, as Microsoft's polling
+// pattern does. main_serve reports every few seconds while it locks the data
+// and cache directories (directories_pending), each report with a higher
+// CheckPoint. Windows Installer's ServiceControl with Wait set waits 30
+// seconds at most, whatever the service reports.
+const windows_service_hint = 30 * 1000
+
 // Execute is the SCM control loop. Returns when the service is fully stopped.
 func (m *mochi_service) Execute(args []string, r <-chan svc.ChangeRequest, status chan<- svc.Status) (svcSpecificEC bool, exitCode uint32) {
 	const accept = svc.AcceptStop | svc.AcceptShutdown
 
-	status <- svc.Status{State: svc.StartPending}
+	status <- svc.Status{State: svc.StartPending, WaitHint: windows_service_hint}
 
 	done := make(chan int, 1)
 	ready := func() {
 		status <- svc.Status{State: svc.Running, Accepts: accept}
 	}
+	// Called from one lock at a time, so the checkpoint needs no lock of its
+	// own.
+	checkpoint := uint32(0)
+	pending := func() {
+		checkpoint++
+		status <- svc.Status{State: svc.StartPending, CheckPoint: checkpoint, WaitHint: windows_service_hint}
+	}
 	go func() {
-		done <- main_serve(ready)
+		done <- main_serve(ready, pending)
 	}()
 
 	for {

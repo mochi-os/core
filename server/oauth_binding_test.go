@@ -184,7 +184,7 @@ func TestOauthLinkCeremonyBoundToSession(t *testing.T) {
 	begin := func() (string, *http.Cookie) {
 		t.Helper()
 		proof := uid()
-		sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, link_session, now()+300)
+		sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session_hash(link_session), now()+300)
 		w := oauth_begin_request(link_session, `{"link":true,"token":"`+proof+`"}`)
 		if w.Code != http.StatusOK {
 			t.Fatalf("begin link: status = %d, want 200", w.Code)
@@ -354,13 +354,13 @@ func oauth_mobile_link_begin(t *testing.T, session string) (string, string) {
 	t.Helper()
 	sessions := db_open("db/sessions.db")
 	proof := uid()
-	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session, now()+300)
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session_hash(session), now()+300)
 
 	verifier := random_alphanumeric(64)
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	token := auth_create_app_token("u-link", session, "settings")
+	token := auth_create_app_token("u-link", session_hash(session), "settings")
 	if token == "" {
 		t.Fatal("could not mint an app token")
 	}
@@ -414,8 +414,8 @@ func TestOauthMobileLinkCompletesInTheApp(t *testing.T) {
 
 	link_session := login_create("u-link", "", "")
 	other_session := login_create("u-other", "", "")
-	link_token := auth_create_app_token("u-link", link_session, "settings")
-	other_token := auth_create_app_token("u-other", other_session, "settings")
+	link_token := auth_create_app_token("u-link", session_hash(link_session), "settings")
+	other_token := auth_create_app_token("u-other", session_hash(other_session), "settings")
 
 	profile := &oauth_profile{Subject: "gh-subject-1", Email: "link@example.com", Verified: true, Name: "Link User"}
 
@@ -515,7 +515,7 @@ func TestOauthMobileLinkRefusesAnotherUsersIdentity(t *testing.T) {
 		"insert into oauth (user, provider, subject, email, verified, name, created) values ('u-other', 'github', 'gh-taken', '', 1, '', ?)", now())
 
 	link_session := login_create("u-link", "", "")
-	link_token := auth_create_app_token("u-link", link_session, "settings")
+	link_token := auth_create_app_token("u-link", session_hash(link_session), "settings")
 	state, verifier := oauth_mobile_link_begin(t, link_session)
 	callback, _ := oauth_callback_context(state)
 	st, link_user, ok := oauth_callback_ceremony(callback, "github", state)

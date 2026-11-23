@@ -16,7 +16,9 @@ import "os"
 func directories_guard() {}
 
 // directories_secure does nothing off Windows, and reports nothing to warn of.
-func directories_secure(_ string) (bool, error) { return true, nil }
+func directories_secure(_ string, _ directories_contents, _ func()) (bool, error) {
+	return true, nil
+}
 
 // directories_hint adds nothing off Windows.
 func directories_hint(err error) error { return err }

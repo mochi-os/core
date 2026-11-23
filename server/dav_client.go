@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,16 @@ import (
 // Every href the functions return is absolute, since a server may name its
 // collections on another host than the one the account addresses (iCloud
 // does), and a request to one of them re-sends the credential to that host.
+// The credential goes only to the account's own origins, checked on every
+// request and every redirect, so an href an app passes cannot carry it
+// elsewhere: the address the account was set up with, the provider's hosts,
+// and the https origins discovery was redirected to or found the account's
+// principal, home and calendars on, which core records in the account when
+// calendars() runs. A client asked for an href on no such origin runs
+// discovery once of its own accord before refusing it, so a calendar linked
+// before its origin was recorded heals. An https origin is never followed to
+// http. A request anywhere else answers {"error": "transport"} without being
+// made.
 var api_caldav = sls.FromStringDict(sl.String("mochi.caldav"), sl.StringDict{
 	"calendars": sl.NewBuiltin("mochi.caldav.calendars", api_caldav_calendars),
 	"delete":    sl.NewBuiltin("mochi.caldav.delete", api_caldav_delete),
@@ -68,6 +79,10 @@ const dav_client_hops = 5
 const dav_client_google_root = "https://apidata.googleusercontent.com/caldav/v2/"
 const dav_client_apple_root = "https://caldav.icloud.com/"
 
+// dav_client_apple_hosts is the domain under which iCloud serves an account's
+// principal and calendars, each on a host of its own.
+const dav_client_apple_hosts = "icloud.com"
+
 // dav_client is one account's view of a CalDAV server.
 type dav_client struct {
 	base     *url.URL
@@ -77,6 +92,25 @@ type dav_client struct {
 	// The principal as the provider documents it, for a server whose root
 	// and well-known path name none: Google's is <root><email>/user.
 	principal string
+	// origins are where the credential may go besides the base and the
+	// principal: those recorded for the account and those discovery finds.
+	origins []string
+	// domain is a provider's domain, any https host under which may be sent
+	// the credential.
+	domain string
+	// found holds the origins the last calendars() found the account's
+	// calendars on, or was redirected to, for the caller to record.
+	found []string
+	// The account the client acts for, so discovery the client runs of its
+	// own accord can record what it finds.
+	user    *User
+	account string
+	// discovering is set while calendars() runs, whose requests start from
+	// the account's own address and follow the server's direction;
+	// discovered once it has run, so a client runs it of its own accord at
+	// most once.
+	discovering bool
+	discovered  bool
 }
 
 // dav_client_error is a failure named by one of the codes above.
@@ -118,7 +152,8 @@ func dav_client_for(user *User, row map[string]any) (*dav_client, error) {
 	if raw != "" {
 		json.Unmarshal([]byte(raw), &data)
 	}
-	c := &dav_client{}
+	c := &dav_client{user: user}
+	c.account, _ = row["id"].(string)
 	address := ""
 	switch ptype {
 	case "google":
@@ -136,6 +171,7 @@ func dav_client_for(user *User, row map[string]any) (*dav_client, error) {
 		address, _ = data["url"].(string)
 		if ptype == "apple" {
 			address = dav_client_apple_root
+			c.domain = dav_client_apple_hosts
 		}
 		c.username, _ = data["username"].(string)
 		c.password, _ = data["password"].(string)
@@ -151,10 +187,105 @@ func dav_client_for(user *User, row map[string]any) (*dav_client, error) {
 		base.Path = "/"
 	}
 	c.base = base
-	// Redirects are followed by hand below, so the credential reaches the
-	// host redirected to.
+	// Only core writes the recorded origins; an app never reaches the data.
+	for _, origin := range object_strings(data["origins"]) {
+		c.learn(origin)
+	}
+	// Redirects are followed by hand below, so the credential reaches a host
+	// redirected to when it is one of the account's.
 	c.http.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
 	return c, nil
+}
+
+// dav_client_origin is the scheme and host of an absolute http or https URL,
+// "" for anything else.
+func dav_client_origin(u *url.URL) string {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + strings.ToLower(u.Host)
+}
+
+// allowed reports whether the credential may be sent to the URL: one of the
+// account's origins, or the https form of one written as http.
+func (c *dav_client) allowed(u *url.URL) bool {
+	origin := dav_client_origin(u)
+	if origin == "" {
+		return false
+	}
+	own := func(origin string) bool {
+		if origin == dav_client_origin(c.base) || slices.Contains(c.origins, origin) {
+			return true
+		}
+		if c.principal != "" {
+			if p, err := url.Parse(c.principal); err == nil && origin == dav_client_origin(p) {
+				return true
+			}
+		}
+		return false
+	}
+	if own(origin) {
+		return true
+	}
+	if u.Scheme == "https" {
+		host := strings.ToLower(u.Hostname())
+		if c.domain != "" && strings.HasSuffix(host, "."+c.domain) {
+			return true
+		}
+		return own("http://" + strings.ToLower(u.Host))
+	}
+	return false
+}
+
+// learn adds the origin of an href to those the credential may go to, an
+// href the account's own server named. An http origin is not taken for an
+// account set up over https.
+func (c *dav_client) learn(href string) string {
+	u, err := url.Parse(href)
+	if err != nil {
+		return ""
+	}
+	origin := dav_client_origin(u)
+	if origin == "" || (u.Scheme == "http" && c.base != nil && c.base.Scheme == "https") {
+		return ""
+	}
+	if !slices.Contains(c.origins, origin) {
+		c.origins = append(c.origins, origin)
+	}
+	return origin
+}
+
+// permits decides whether one hop of a request may carry the credential: one
+// of the account's origins may, unless it is http after an https hop. During
+// discovery a redirect to another https origin may too, and its origin is
+// learned. Any other target is a calendar the client may not yet know of,
+// linked before its origin was recorded: a client that has not run discovery
+// runs it once, from the account's own address and recording what it finds,
+// and asks again. A foreign href costs at most that one discovery and is
+// never sent the credential.
+func (c *dav_client) permits(ctx context.Context, u *url.URL, redirected bool, secure bool) bool {
+	if secure && u.Scheme != "https" {
+		return false
+	}
+	if c.allowed(u) {
+		return true
+	}
+	if c.discovering {
+		if !redirected || u.Scheme != "https" {
+			return false
+		}
+		if origin := c.learn(u.String()); origin != "" && !slices.Contains(c.found, origin) {
+			c.found = append(c.found, origin)
+		}
+		return true
+	}
+	if c.discovered {
+		return false
+	}
+	if _, err := c.calendars(ctx); err == nil {
+		dav_client_remember(c.user, c.account, c.found)
+	}
+	return c.allowed(u)
 }
 
 // dav_client_resolve makes an href absolute against the URL it came from.
@@ -172,14 +303,24 @@ func dav_client_same(a string, b string) bool {
 }
 
 // request issues one request, following redirects with the credential and
-// reading the answer up to limit bytes. A transport failure is reported as
-// such; any status comes back for the caller to judge.
+// reading the answer up to limit bytes. Every hop must be one of the
+// account's origins, and none after an https hop may be http; any other is
+// refused before it is made. During discovery a redirect to another https
+// origin is the server's own direction and is followed, its origin then the
+// account's. A transport failure is reported as such; any status comes back
+// for the caller to judge.
 func (c *dav_client) request(ctx context.Context, method string, target string, headers map[string]string, body string, limit int64) (int, http.Header, []byte, *url.URL, error) {
 	current, err := url.Parse(target)
-	if err != nil || (current.Scheme != "http" && current.Scheme != "https") {
+	if err != nil {
 		return 0, nil, nil, nil, dav_client_fail("transport", 0)
 	}
+	secure := false
 	for hop := 0; ; hop++ {
+		if !c.permits(ctx, current, hop > 0, secure) {
+			debug("CalDAV client: refused to send the account's credential to %s", dav_client_origin(current))
+			return 0, nil, nil, nil, dav_client_fail("transport", 0)
+		}
+		secure = secure || current.Scheme == "https"
 		r, err := http.NewRequestWithContext(ctx, method, current.String(), strings.NewReader(body))
 		if err != nil {
 			return 0, nil, nil, nil, dav_client_fail("transport", 0)
@@ -416,8 +557,25 @@ func dav_client_refused(err error) bool {
 // calendars discovers the collections the account may sync: the address's own
 // collection when it names one; else the principal it names, the one the
 // well-known path leads to, or the one the provider documents, and the home
-// set beneath the principal.
+// set beneath the principal. The origins the server names or redirects to
+// on the way may be sent the credential, and those of the calendars and the
+// redirects are left in found for the caller to record.
 func (c *dav_client) calendars(ctx context.Context) ([]dav_client_calendar, error) {
+	c.found = nil
+	c.discovering, c.discovered = true, true
+	defer func() { c.discovering = false }()
+	found := func(list []dav_client_calendar) []dav_client_calendar {
+		for _, cal := range list {
+			u, err := url.Parse(cal.Href)
+			if err != nil || dav_client_origin(u) == dav_client_origin(c.base) || (c.domain != "" && strings.HasSuffix(strings.ToLower(u.Hostname()), "."+c.domain)) {
+				continue
+			}
+			if origin := c.learn(cal.Href); origin != "" && !slices.Contains(c.found, origin) {
+				c.found = append(c.found, origin)
+			}
+		}
+		return list
+	}
 	principal := ""
 	own, from, err := c.propfind(ctx, c.base.String(), "0", dav_client_calendar_props+`<D:current-user-principal/>`)
 	if err != nil && dav_client_refused(err) {
@@ -426,10 +584,11 @@ func (c *dav_client) calendars(ctx context.Context) ([]dav_client_calendar, erro
 	if err == nil {
 		for i := range own.Responses {
 			if cal := dav_client_calendar_of(from, &own.Responses[i]); cal != nil {
-				return []dav_client_calendar{*cal}, nil
+				return found([]dav_client_calendar{*cal}), nil
 			}
 			if prop := own.Responses[i].found(); prop != nil && len(prop.Principal.Hrefs) > 0 {
 				principal = dav_client_resolve(from, prop.Principal.Hrefs[0])
+				c.learn(principal)
 			}
 		}
 	}
@@ -443,6 +602,7 @@ func (c *dav_client) calendars(ctx context.Context) ([]dav_client_calendar, erro
 			for i := range answer.Responses {
 				if prop := answer.Responses[i].found(); prop != nil && len(prop.Principal.Hrefs) > 0 {
 					principal = dav_client_resolve(at, prop.Principal.Hrefs[0])
+					c.learn(principal)
 				}
 			}
 		}
@@ -461,6 +621,7 @@ func (c *dav_client) calendars(ctx context.Context) ([]dav_client_calendar, erro
 	for i := range answer.Responses {
 		if prop := answer.Responses[i].found(); prop != nil && len(prop.Home.Hrefs) > 0 {
 			home = dav_client_resolve(at, prop.Home.Hrefs[0])
+			c.learn(home)
 		}
 	}
 	if home == "" {
@@ -476,7 +637,34 @@ func (c *dav_client) calendars(ctx context.Context) ([]dav_client_calendar, erro
 			out = append(out, *cal)
 		}
 	}
-	return out, nil
+	return found(out), nil
+}
+
+// dav_client_remember records in the account the origins its calendars were
+// found on, so a later request to one of them may carry the credential.
+func dav_client_remember(user *User, id string, origins []string) {
+	if user == nil || id == "" {
+		return
+	}
+	db := db_user(user, "user")
+	if db == nil {
+		return
+	}
+	defer db.close()
+	row, err := db.row("select data from accounts where id=?", id)
+	if err != nil || row == nil {
+		return
+	}
+	data := account_data(row)
+	if slices.Equal(object_strings(data["origins"]), origins) {
+		return
+	}
+	if len(origins) == 0 {
+		delete(data, "origins")
+	} else {
+		data["origins"] = origins
+	}
+	db.account_set(id, map[string]any{"data": json_encode(data)})
 }
 
 // status reads the collection's change tokens: the ctag, which moves on any
@@ -775,7 +963,7 @@ func caldav_context(t *sl.Thread) context.Context {
 	return context.Background()
 }
 
-// mochi.caldav.calendars(account) -> dict: The calendars the account's server offers, as {calendars: [{href, name, description, colour, readonly}]}, or {error}
+// mochi.caldav.calendars(account) -> dict: The calendars the account's server offers, as {calendars: [{href, name, description, colour, readonly}]}, or {error}. Discovery follows the server's redirects to other https origins, and the origins the calendars are on and those redirects reached are recorded in the account: the other calls answer {error: "transport"} for an href on any origin but those, the account's own address and its provider's hosts, after running this discovery once themselves when none of them covers it.
 func api_caldav_calendars(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	client, answer, err := caldav_account(t, fn, args)
 	if err != nil {
@@ -787,6 +975,9 @@ func api_caldav_calendars(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	list, err := client.calendars(caldav_context(t))
 	if err != nil {
 		return sl_encode(dav_client_result(err)), nil
+	}
+	if id, ok := account_id_arg(args[0]); ok {
+		dav_client_remember(principal_caller(t), id, client.found)
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, cal := range list {
@@ -926,6 +1117,9 @@ func caldav_test(user *User, row map[string]any, language string) AccountTestRes
 			return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.authentication_failed", nil)}
 		}
 		return account_failure(language, "accounts.test.connection_failed", "caldav", err)
+	}
+	if id, _ := row["id"].(string); id != "" {
+		dav_client_remember(user, id, client.found)
 	}
 	return AccountTestResult{Success: true, Message: resolve_core_label(language, "accounts.test.calendar_connected", map[string]any{"count": len(list)})}
 }

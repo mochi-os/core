@@ -637,14 +637,185 @@ func TestLemmyPictrs(t *testing.T) {
 	if found, _ := networks_database().exists("select 1 from pictrs where file=?", name); found {
 		t.Error("THE POINT: the deleted image's record stayed")
 	}
-	if _, err := os.Stat(filepath.Join(lemmy_pictrs_directory(), name)); !os.IsNotExist(err) {
+}
+
+// TestLemmyPictrsInUserStorage: an uploaded image is kept in the uploader's
+// storage, charged to them and refused past their quota, served from there
+// in ranges, credited back when deleted, and gone with its account and with
+// its user.
+func TestLemmyPictrsInUserStorage(t *testing.T) {
+	alice, _, _, password := create_lemmy_test_env(t)
+	jwt := lemmy_client_login(t, password)
+	png := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"), bytes.Repeat([]byte{7}, 4096)...)
+	upload := func() (*httptest.ResponseRecorder, string, string) {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		part, _ := form.CreateFormFile("images[]", "image.png")
+		part.Write(png)
+		form.Close()
+		request := httptest.NewRequest("POST", "http://example.com/pictrs/image", &body)
+		request.Header.Set("Content-Type", form.FormDataContentType())
+		request.Header.Set("Authorization", "Bearer "+jwt)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = request
+		lemmy_route(c)
+		var answer map[string]any
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		files := mastodon_items(answer["files"])
+		if len(files) != 1 {
+			return w, "", ""
+		}
+		return w, fmt.Sprint(files[0]["file"]), fmt.Sprint(files[0]["delete_token"])
+	}
+	saved := file_maximum_storage
+	t.Cleanup(func() { file_maximum_storage = saved; storage_forget(alice.UID) })
+	storage_forget(alice.UID)
+	used := func() int64 {
+		figure := storage_figure_of(alice.UID)
+		figure.lock.Lock()
+		defer figure.lock.Unlock()
+		if err := figure.current(nil, alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		return figure.used
+	}
+	before := used()
+	w, name, token := upload()
+	if w.Code != http.StatusCreated || name == "" {
+		t.Fatalf("the upload = %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(media_path(alice, name)); err != nil {
+		t.Errorf("THE POINT: the image is not in the uploader's storage: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(data_dir, "pictrs", name)); !os.IsNotExist(err) {
+		t.Error("THE POINT: the image was kept outside the uploader's storage")
+	}
+	if got := used(); got < before+int64(len(png)) {
+		t.Errorf("THE POINT: the image was not charged to the uploader: %d then %d", before, got)
+	}
+	if row, _ := networks_database().row("select account from pictrs where file=?", name); row_string(row, "account") != "f1" {
+		t.Errorf("THE POINT: the image's account = %q", row_string(row, "account"))
+	}
+
+	// A range is answered from the file, not the whole image.
+	request := httptest.NewRequest("GET", "http://example.com/pictrs/image/"+name, nil)
+	request.Header.Set("Range", "bytes=0-7")
+	ranged := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(ranged)
+	c.Request = request
+	lemmy_route(c)
+	if ranged.Code != http.StatusPartialContent || !bytes.Equal(ranged.Body.Bytes(), png[:8]) {
+		t.Errorf("THE POINT: a range of the image = %d, %d bytes", ranged.Code, ranged.Body.Len())
+	}
+
+	// Deleting it gives its room back.
+	lemmy_client_request(t, "", "GET", "/pictrs/image/delete/"+token+"/"+name, nil)
+	if _, err := os.Stat(media_path(alice, name)); !os.IsNotExist(err) {
 		t.Error("THE POINT: the deleted image's file stayed")
 	}
-	if found, _ := networks_database().exists("select 1 from pictrs where file=?", name); found {
-		t.Error("THE POINT: the deleted image's record stayed")
+	if got := used(); got != before {
+		t.Errorf("THE POINT: the deleted image's room was not given back: %d then %d", before, got)
 	}
-	if _, err := os.Stat(filepath.Join(lemmy_pictrs_directory(), name)); !os.IsNotExist(err) {
-		t.Error("THE POINT: the deleted image's file stayed")
+
+	// Past the quota an upload is refused, and nothing is kept.
+	file_maximum_storage = used() + 10
+	if w, refused, _ := upload(); w.Code != http.StatusInsufficientStorage || refused != "" {
+		t.Errorf("THE POINT: an upload past the quota = %d %s", w.Code, w.Body.String())
+	}
+	file_maximum_storage = saved
+	if count, _ := networks_database().row("select count(*) as n from pictrs where user=?", alice.UID); row_int(count, "n") != 0 {
+		t.Errorf("THE POINT: a refused upload left %d rows", row_int(count, "n"))
+	}
+
+	// A request refused part-way keeps none of the images it brought.
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, _ := form.CreateFormFile("images[]", "image.png")
+	part.Write(png)
+	part, _ = form.CreateFormFile("images[]", "page.html")
+	part.Write([]byte("<html><script>alert(1)</script></html>"))
+	form.Close()
+	request = httptest.NewRequest("POST", "http://example.com/pictrs/image", &body)
+	request.Header.Set("Content-Type", form.FormDataContentType())
+	request.Header.Set("Authorization", "Bearer "+jwt)
+	mixed := httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(mixed)
+	c.Request = request
+	lemmy_route(c)
+	if mixed.Code != http.StatusBadRequest {
+		t.Errorf("an upload with a page among its images = %d", mixed.Code)
+	}
+	if count, _ := networks_database().row("select count(*) as n from pictrs where user=?", alice.UID); row_int(count, "n") != 0 {
+		t.Errorf("THE POINT: a request refused part-way kept %d images", row_int(count, "n"))
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(media_path(alice, "x"))); len(entries) != 0 {
+		t.Errorf("THE POINT: a request refused part-way left %d files", len(entries))
+	}
+
+	// The images go with their account, and those of another account stay.
+	_, first, _ := upload()
+	_, second, _ := upload()
+	networks_database().exec("update pictrs set account='other' where file=?", second)
+	lemmy_pictrs_account_gone(alice, "f1")
+	if _, err := os.Stat(media_path(alice, first)); !os.IsNotExist(err) {
+		t.Error("THE POINT: an image stayed after its account went")
+	}
+	if _, err := os.Stat(media_path(alice, second)); err != nil {
+		t.Error("CONTROL: another account's image went with this one")
+	}
+	// And all of them with the user.
+	lemmy_pictrs_user_gone(alice)
+	if _, err := os.Stat(media_path(alice, second)); !os.IsNotExist(err) {
+		t.Error("THE POINT: an image stayed after its user went")
+	}
+	if found, _ := networks_database().exists("select 1 from pictrs where user=?", alice.UID); found {
+		t.Error("THE POINT: an image's record stayed after its user went")
+	}
+}
+
+// TestSchema39MovesPictrs: schema 39 moves each image of the store into its
+// uploader's storage, drops the rows whose user or file is gone and the files
+// no row names, and lays the table as lemmy_tables lays it for a new install.
+func TestSchema39MovesPictrs(t *testing.T) {
+	test_bare_directory(t)
+	db_upgrade_18()
+	networks := networks_database()
+	source := filepath.Join(data_dir, "pictrs")
+	os.MkdirAll(source, 0o700)
+	os.MkdirAll(filepath.Join(data_dir, "users", "u1"), 0o700)
+	for name, content := range map[string]string{"kept.png": "image", "orphan.png": "nobody", "goner.png": "gone"} {
+		os.WriteFile(filepath.Join(source, name), []byte(content), 0o600)
+	}
+	networks.exec("insert into pictrs (file, user, token, type, created) values ('kept.png', 'u1', 't', 'image/png', 1)")
+	networks.exec("insert into pictrs (file, user, token, type, created) values ('goner.png', 'u2', 't', 'image/png', 1)")
+	networks.exec("insert into pictrs (file, user, token, type, created) values ('missing.png', 'u1', 't', 'image/png', 1)")
+	db_upgrade_39()
+	if data, err := os.ReadFile(filepath.Join(data_dir, "users", "u1", "media", "kept.png")); err != nil || string(data) != "image" {
+		t.Errorf("THE POINT: an image was not moved into its user's storage: %q %v", data, err)
+	}
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Error("THE POINT: the old image directory stayed")
+	}
+	rows, _ := networks.rows("select file from pictrs order by file")
+	if len(rows) != 1 || row_string(rows[0], "file") != "kept.png" {
+		t.Errorf("THE POINT: the rows left = %v", rows)
+	}
+	db_upgrade_39()
+	if _, err := os.Stat(filepath.Join(data_dir, "users", "u1", "media", "kept.png")); err != nil {
+		t.Error("THE POINT: running the step again lost the image")
+	}
+	upgraded := versioning_schema(networks)
+
+	test_bare_directory(t)
+	fresh := networks_database()
+	lemmy_tables(fresh)
+	for _, name := range []string{"pictrs", "pictrs_user", "pictrs_account"} {
+		row, _ := fresh.row("select type, sql from sqlite_master where name=?", name)
+		line := row_string(row, "type") + " " + name + ": " + strings.Join(strings.Fields(row_string(row, "sql")), " ")
+		if row == nil || !strings.Contains(upgraded, line+"\n") {
+			t.Errorf("THE POINT: a new install's %s is not as schema 39 lays it: %s", name, line)
+		}
 	}
 }
 

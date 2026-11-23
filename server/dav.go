@@ -1282,7 +1282,7 @@ func (b *dav_backend) calendar_object(collection string, o *dav_object) (*caldav
 	var cal *ical.Calendar
 	if o.ics != "" {
 		var err error
-		cal, err = ical.NewDecoder(strings.NewReader(o.ics)).Decode()
+		cal, err = ical_decode(o.ics)
 		if err != nil {
 			info("DAV %s/%s: stored calendar object unreadable: %v", collection, o.name, err)
 			return nil, dav_error("")
@@ -1366,8 +1366,21 @@ func dav_query_range(filter *caldav.CompFilter) (start time.Time, finish time.Ti
 
 // QueryCalendarObjects asks the app for the candidates in the query's time
 // range, a superset it answers from its shadow columns, then applies the
-// query here, which is where recurrences expand.
+// query here, which is where recurrences expand. Time ranges are tested by
+// ical_query, not the library: it applies the rule RFC 4791 9.9 gives each
+// component, reads comma-separated and period dates and a range open at
+// either end, leaves out an occurrence an override replaces, and walks each
+// rule within a budget, an object's share and the query's in all.
+// An object it cannot read, or whose walk runs out, is left out of the answer
+// rather than failing the query; a client still lists and fetches it by etag.
 func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query *caldav.CalendarQuery) ([]caldav.CalendarObject, error) {
+	kind, collection, _, err := b.parse(p)
+	if err != nil {
+		return nil, err
+	}
+	if kind != dav_kind_collection {
+		return nil, dav_not_found
+	}
 	extra := Map{}
 	if start, finish := dav_query_range(&query.CompFilter); !start.IsZero() || !finish.IsZero() {
 		if !start.IsZero() {
@@ -1377,44 +1390,53 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 			extra["finish"] = finish.Unix()
 		}
 	}
-	list, err := b.calendar_objects(p, extra, true)
+	list, err := b.objects(collection, nil, extra, true)
 	if err != nil {
 		return nil, err
 	}
-	// The library expands every recurrence from its first occurrence up to
-	// the query's end and holds the result, so a secondly rule from 1970
-	// would take the server down. Objects whose expansion would outrun the
-	// budget are left out of time-range answers; a client still lists and
-	// fetches them by etag.
-	if start, finish := dav_query_range(&query.CompFilter); !start.IsZero() || !finish.IsZero() {
-		budget := ical_budget_query
-		bounded := list[:0]
-		for _, co := range list {
-			if !ical_expansion_heavy(ical_resolve(co.Data), finish, &budget) {
-				bounded = append(bounded, co)
-			}
+	budget := ical_budget_query
+	out := []caldav.CalendarObject{}
+	for i := range list {
+		if err := b.retain(list[i].size); err != nil {
+			return nil, err
 		}
-		list = bounded
-	}
-	// Matched on copies whose unknown zone names are resolved, since the
-	// library cannot read a time in a zone it cannot load and one such object
-	// would fail the whole query; answered with the objects as stored.
-	resolved := make([]caldav.CalendarObject, len(list))
-	stored := map[string]caldav.CalendarObject{}
-	for i, co := range list {
-		resolved[i] = co
-		resolved[i].Data = ical_resolve(co.Data)
-		stored[co.Path] = co
-	}
-	matched, err := caldav.Filter(query, resolved)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]caldav.CalendarObject, 0, len(matched))
-	for _, co := range matched {
-		out = append(out, stored[co.Path])
+		co, err := b.calendar_object(collection, &list[i])
+		if err != nil {
+			continue
+		}
+		if dav_query_matches(query, co, &budget) {
+			out = append(out, *co)
+		}
 	}
 	return out, nil
+}
+
+// dav_query_matches applies a calendar-query to one object, spending its
+// time-range tests from budget. They read a copy whose unknown zone names are
+// resolved, since a time in a zone that cannot be loaded cannot be read.
+func dav_query_matches(query *caldav.CalendarQuery, co *caldav.CalendarObject, budget *int) bool {
+	allowance := min(ical_budget_object, *budget)
+	given := allowance
+	resolved := *co
+	resolved.Data = ical_resolve(co.Data)
+	tests := ical_query_for(resolved.Data, &allowance)
+	ranged := func(start, end time.Time, comp *ical.Component, prop *ical.Prop) bool {
+		return tests.matches(comp, prop, start, end)
+	}
+	found, err := caldav.FilterRange(query, []caldav.CalendarObject{resolved}, ranged)
+	*budget -= given - allowance
+	return err == nil && len(found) == 1
+}
+
+// DecodeCalendar reads a PUT body for the library through ical_decode, which
+// bounds its nesting and turns the decoder's panics into errors, so a body
+// that does not parse is refused as the client's error.
+func (b *dav_backend) DecodeCalendar(r io.Reader) (*ical.Calendar, error) {
+	text, err := io.ReadAll(io.LimitReader(r, ical_text_maximum+1))
+	if err != nil {
+		return nil, err
+	}
+	return ical_decode(string(text))
 }
 
 func (b *dav_backend) PutCalendarObject(ctx context.Context, p string, cal *ical.Calendar, opts *caldav.PutCalendarObjectOptions) (*caldav.CalendarObject, error) {

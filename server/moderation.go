@@ -71,16 +71,59 @@ func actor_list(db *DB, table string) []map[string]any {
 }
 
 // blocked_add blocks a person for the user: they are forgotten as a follower
-// of every account of the user's, and as someone followed; a person on
-// Bluesky is blocked by a record of each of the user's accounts there.
+// of every account of the user's, and as someone followed, and on the
+// fediverse their server is told each follow has ended; a person on Bluesky
+// is blocked by a record of each of the user's accounts there.
 func blocked_add(user *User, actor string) {
 	db := db_user(user, "user")
 	defer db.close()
 	db.exec("insert or ignore into blocked (actor, created) values (?, ?)", actor, now())
+	blocked_unfollow(user, db, actor)
 	db.exec("delete from followers where actor=?", actor)
 	db.exec("delete from following where actor=?", actor)
+	follows_index(user, "", actor)
+	mastodon_forget(user, actor)
 	if strings.HasPrefix(actor, "did:") {
 		atproto_block(context.Background(), user, actor, true)
+	}
+}
+
+// blocked_unfollow sends a person's server the end of each follow between
+// them and the user's hosted fediverse accounts: the Undo of each Follow an
+// account sent them, and a Reject of each of theirs. Their Follow's id is not
+// kept, so the Reject names it by its actor and object, as Mastodon reads one.
+func blocked_unfollow(user *User, db *DB, remote string) {
+	actors := map[string]string{}
+	for _, row := range accounts_hosted(user, "fediverse") {
+		id, _ := row["id"].(string)
+		actors[id] = account_actor(user, id)
+	}
+	following, _ := db.rows("select account, inbox, activity from following where actor=?", remote)
+	for _, row := range following {
+		account, inbox := row_string(row, "account"), row_string(row, "inbox")
+		if actor := actors[account]; actor != "" && inbox != "" {
+			deliver(user, account, "fediverse", []string{inbox}, []byte(json_encode(follow_undo(actor, remote, row_string(row, "activity")))))
+		}
+	}
+	followers, _ := db.rows("select account, inbox, shared from followers where actor=?", remote)
+	for _, row := range followers {
+		account, inbox := row_string(row, "account"), row_string(row, "inbox")
+		if inbox == "" {
+			inbox = row_string(row, "shared")
+		}
+		actor := actors[account]
+		if actor == "" || inbox == "" {
+			continue
+		}
+		reject := map[string]any{
+			"@context": activitystreams,
+			"id":       actor + "#rejects/follows/" + uid(),
+			"type":     "Reject",
+			"actor":    actor,
+			"to":       []string{remote},
+			"object":   map[string]any{"type": "Follow", "actor": remote, "object": actor},
+		}
+		deliver(user, account, "fediverse", []string{inbox}, []byte(json_encode(reject)))
 	}
 }
 
@@ -147,7 +190,13 @@ func api_account_mute_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	muted_set(thread_context(t), user, strings.TrimSpace(target), false)
+	// Read as mute.add reads it; a form actor_target refuses is removed as
+	// given, since a mute kept through a client interface may hold one.
+	actor, ok := actor_target(target)
+	if !ok {
+		actor = strings.TrimSpace(target)
+	}
+	muted_set(thread_context(t), user, actor, false)
 	return sl.None, nil
 }
 
@@ -210,6 +259,7 @@ func api_account_follower_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 	defer db.close()
 	found, _ := db.exists("select 1 from followers where account=? and actor=?", account, actor)
 	db.exec("delete from followers where account=? and actor=?", account, actor)
+	follows_index(user, account, actor)
 	return sl.Bool(found), nil
 }
 

@@ -42,6 +42,7 @@ func create_community_test_env(t *testing.T) (*User, *remote_person, string, *sl
 	}
 	permission_grant(alice, app.id, "account:"+id)
 	db_user(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values (?, ?, ?, ?, ?)", id, bob.id, bob.inbox, "https://remote.example/inbox", now())
+	follows_index(alice, id, bob.id)
 	return alice, bob, id, thread
 }
 
@@ -253,15 +254,20 @@ func TestCommunityActivity(t *testing.T) {
 	if to := object_strings(lock["to"]); len(to) != 0 {
 		t.Errorf("an activity with its own cc gained to = %v", to)
 	}
-	w, served := activitypub_get(t, strings.TrimPrefix(remote, "https://example.com"))
-	if w.Code != http.StatusOK || served["type"] != "Lock" || served["id"] != remote {
-		t.Errorf("served activity = %d %v", w.Code, served)
+	// Addressed to the followers and a member, not the public, the activity
+	// is not served to a request that names no one (activitypub_visible).
+	if w, _ := activitypub_get(t, strings.TrimPrefix(remote, "https://example.com")); w.Code != http.StatusNotFound {
+		t.Errorf("THE POINT: the activity to followers and a member, unsigned = %d", w.Code)
 	}
 	value, err = api_account_activity(thread, fn, sl.Tuple{sl.String(id), sl_encode(map[string]any{"@context": activitystreams, "type": "Lock", "object": "https://member.example/~m1/post2"})}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	public, _ := sl_decode_map(value)["id"].(string)
+	w, served := activitypub_get(t, strings.TrimPrefix(public, "https://example.com"))
+	if w.Code != http.StatusOK || served["type"] != "Lock" || served["id"] != public {
+		t.Errorf("served public activity = %d %v", w.Code, served)
+	}
 	w, outbox := activitypub_get(t, "/~"+id+"/outbox?page=true")
 	if items, _ := outbox["orderedItems"].([]any); w.Code != http.StatusOK || len(items) != 1 || items[0].(map[string]any)["id"] != public {
 		t.Errorf("THE POINT: the outbox lists the public Lock alone, not the one to followers and a member: %v", outbox)

@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -373,11 +374,8 @@ func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 		outer["media_attachments"] = []any{}
 		outer["mentions"], outer["tags"], outer["emojis"] = []any{}, []any{}, []any{}
 		outer["poll"] = nil
-		mastodon_snapshot(s.user, "status", "boost:"+mastodon_string(post, "id"), outer)
-		mastodon_snapshot(s.user, "status", key, status)
 		return outer
 	}
-	mastodon_snapshot(s.user, "status", key, status)
 	return status
 }
 
@@ -439,7 +437,9 @@ func mastodon_comment(s *mastodon_session, comment map[string]any, post map[stri
 		status["in_reply_to_id"] = mastodon_number(s.user, "status", "post:"+mastodon_string(post, "id"), mastodon_integer(post, "created"))
 		status["in_reply_to_account_id"] = mastodon_account(s, mastodon_person_of(s, post))["id"]
 	}
-	mastodon_snapshot(s.user, "status", key, status)
+	// What a reply to the comment reads of it: who wrote it, which the app
+	// names only by the comment it answers.
+	mastodon_snapshot(s.user, "status", key, map[string]any{"account": map[string]any{"id": account["id"]}})
 	return status
 }
 
@@ -671,21 +671,27 @@ func mastodon_fetch(c *gin.Context, s *mastodon_session, id string) map[string]a
 }
 
 // mastodon_statuses are posts as statuses, those whose author the user muted
-// or blocked or the owner blocked, or that a filter hides, left out.
+// or blocked or the owner blocked left out. What a filter hides depends on
+// where they are shown, which the caller decides (mastodon_hidden).
 func mastodon_statuses(s *mastodon_session, posts []map[string]any) []any {
 	out := []any{}
 	for _, post := range posts {
-		status := mastodon_post(s, post)
-		author := status["account"].(map[string]any)
-		if key, _ := author["uri"].(string); key != s.actor && (actor_blocked(s.user, key) || actor_muted(s.user, key) || server_blocked(key)) {
-			continue
+		if status := mastodon_post(s, post); mastodon_kept(s, status, "") {
+			out = append(out, status)
 		}
-		if mastodon_hidden(status) {
-			continue
-		}
-		out = append(out, status)
 	}
 	return out
+}
+
+// mastodon_kept says whether a status is shown in a context of the
+// account's filters: not where the user muted or blocked its author or the
+// owner blocked them, nor where a filter hides it there (mastodon_hidden).
+func mastodon_kept(s *mastodon_session, status map[string]any, context string) bool {
+	author, _ := status["account"].(map[string]any)
+	if key, _ := author["uri"].(string); key != s.actor && (actor_blocked(s.user, key) || actor_muted(s.user, key) || server_blocked(key)) {
+		return false
+	}
+	return !mastodon_hidden(status, context)
 }
 
 // === Routing ===
@@ -711,14 +717,17 @@ func mastodon_statuses_dispatch(c *gin.Context, s *mastodon_session, version str
 		}
 		c.JSON(http.StatusOK, out)
 		return true
-	case "GET v1/timelines/home", "GET v1/timelines/public":
-		mastodon_timeline_page(c, s, "home", Map{})
+	case "GET v1/timelines/home":
+		mastodon_timeline_page(c, s, "home", "home", Map{})
+		return true
+	case "GET v1/timelines/public":
+		mastodon_timeline_page(c, s, "home", "public", Map{})
 		return true
 	case "GET v1/favourites":
-		mastodon_timeline_page(c, s, "favourites", Map{})
+		mastodon_timeline_page(c, s, "favourites", "", Map{})
 		return true
 	case "GET v1/bookmarks":
-		mastodon_timeline_page(c, s, "bookmarks", Map{})
+		mastodon_timeline_page(c, s, "bookmarks", "", Map{})
 		return true
 	case "POST v1/media", "POST v2/media":
 		mastodon_media_upload(c, s)
@@ -731,11 +740,11 @@ func mastodon_statuses_dispatch(c *gin.Context, s *mastodon_session, version str
 		return true
 	}
 	if taken, ok := mastodon_match(parts, "timelines", "tag", "*"); ok && method == "GET" {
-		mastodon_timeline_page(c, s, "tag", Map{"tag": strings.ToLower(taken[0])})
+		mastodon_timeline_page(c, s, "tag", "public", Map{"tag": strings.ToLower(taken[0])})
 		return true
 	}
 	if taken, ok := mastodon_match(parts, "timelines", "list", "*"); ok && method == "GET" {
-		mastodon_timeline_page(c, s, "list", Map{"feed": mastodon_key(s.user, "list", taken[0])})
+		mastodon_timeline_page(c, s, "list", "home", Map{"feed": mastodon_key(s.user, "list", taken[0])})
 		return true
 	}
 	if taken, ok := mastodon_match(parts, "media", "*"); ok && (method == "GET" || method == "PUT") {
@@ -991,9 +1000,21 @@ func mastodon_like(c *gin.Context, s *mastodon_session, remote string, author st
 
 // mastodon_thread answers what a status replies to and what replies to it:
 // a post's comments, as the feeds app holds them; a Note's, as its server
-// says.
+// says; those a filter hides in a thread left out.
 func mastodon_thread(c *gin.Context, s *mastodon_session, item *mastodon_item) {
 	ancestors, descendants := []any{}, []any{}
+	answer := func() {
+		shown := func(statuses []any) []any {
+			out := []any{}
+			for _, status := range statuses {
+				if !mastodon_hidden(mastodon_map(status), "thread") {
+					out = append(out, status)
+				}
+			}
+			return out
+		}
+		c.JSON(http.StatusOK, map[string]any{"ancestors": shown(ancestors), "descendants": shown(descendants)})
+	}
 	if item.post == nil {
 		if strings.HasPrefix(item.key, "note:") {
 			if note := mastodon_fetch(c, s, strings.TrimPrefix(item.key, "note:")); note != nil {
@@ -1008,7 +1029,7 @@ func mastodon_thread(c *gin.Context, s *mastodon_session, item *mastodon_item) {
 				}
 			}
 		}
-		c.JSON(http.StatusOK, map[string]any{"ancestors": ancestors, "descendants": descendants})
+		answer()
 		return
 	}
 	result, _ := mastodon_call(s, "mastodon/comments", Map{"post": mastodon_string(item.post, "id")})
@@ -1021,7 +1042,7 @@ func mastodon_thread(c *gin.Context, s *mastodon_session, item *mastodon_item) {
 		for _, comment := range comments {
 			descendants = append(descendants, mastodon_comment(s, comment, item.post))
 		}
-		c.JSON(http.StatusOK, map[string]any{"ancestors": ancestors, "descendants": descendants})
+		answer()
 		return
 	}
 	// A comment's ancestors are the post and the comments it answers; its
@@ -1044,15 +1065,17 @@ func mastodon_thread(c *gin.Context, s *mastodon_session, item *mastodon_item) {
 			descendants = append(descendants, mastodon_comment(s, comment, item.post))
 		}
 	}
-	c.JSON(http.StatusOK, map[string]any{"ancestors": ancestors, "descendants": descendants})
+	answer()
 }
 
 // === Timelines ===
 
 // mastodon_timeline_page answers a page of a timeline: the posts of the feeds the
 // user follows for the home timeline, a list's feed, a tag's posts, the
-// favourites or the bookmarks.
-func mastodon_timeline_page(c *gin.Context, s *mastodon_session, kind string, args Map) {
+// favourites or the bookmarks, each shown in the filters' context given. The
+// page's Link runs from the posts the app answered, whether or not they are
+// shown, so a page whose every post is left out still leads on to the next.
+func mastodon_timeline_page(c *gin.Context, s *mastodon_session, kind string, context string, args Map) {
 	in := mastodon_read(c)
 	limit := mastodon_limit(in, 20)
 	args["kind"] = kind
@@ -1086,12 +1109,19 @@ func mastodon_timeline_page(c *gin.Context, s *mastodon_session, kind string, ar
 		c.JSON(http.StatusOK, []any{})
 		return
 	}
-	statuses := mastodon_statuses(s, mastodon_list(result))
-	if len(statuses) > 0 {
-		first := statuses[0].(map[string]any)["id"].(string)
-		last := statuses[len(statuses)-1].(map[string]any)["id"].(string)
-		mastodon_link(c, first, last)
+	statuses := []any{}
+	first, last := "", ""
+	for _, post := range mastodon_list(result) {
+		status := mastodon_post(s, post)
+		if first == "" {
+			first = mastodon_string(status, "id")
+		}
+		last = mastodon_string(status, "id")
+		if mastodon_kept(s, status, context) {
+			statuses = append(statuses, status)
+		}
 	}
+	mastodon_link(c, first, last)
 	c.JSON(http.StatusOK, statuses)
 }
 
@@ -1102,10 +1132,10 @@ func mastodon_account_statuses(c *gin.Context, s *mastodon_session, number strin
 	in := mastodon_read(c)
 	if key == s.actor {
 		if in.flag("pinned") {
-			mastodon_timeline_page(c, s, "pinned", Map{})
+			mastodon_timeline_page(c, s, "pinned", "account", Map{})
 			return
 		}
-		mastodon_timeline_page(c, s, "own", Map{})
+		mastodon_timeline_page(c, s, "own", "account", Map{})
 		return
 	}
 	out := []any{}
@@ -1125,7 +1155,7 @@ func mastodon_account_statuses(c *gin.Context, s *mastodon_session, number strin
 		if !ok || mastodon_string(note, "type") == "Announce" {
 			continue
 		}
-		if status := mastodon_note(c, s, note); status != nil {
+		if status := mastodon_note(c, s, note); status != nil && !mastodon_hidden(status, "account") {
 			out = append(out, status)
 		}
 		if len(out) == limit {
@@ -1200,7 +1230,7 @@ func mastodon_status_create(c *gin.Context, s *mastodon_session) {
 	}
 	// A direct status is a message of a conversation, never a post.
 	if in.text("visibility") == "direct" {
-		mastodon_direct_create(c, s, text, in.text("in_reply_to_id"), key)
+		mastodon_direct_create(c, s, text, in.text("in_reply_to_id"), key, media, in.list("media_ids"))
 		return
 	}
 	if reply := in.text("in_reply_to_id"); reply != "" {
@@ -1353,7 +1383,6 @@ func mastodon_direct_status(c *gin.Context, s *mastodon_session, message map[str
 	if edited := mastodon_integer(message, "edited"); edited > 0 {
 		status["edited_at"] = mastodon_time(edited)
 	}
-	mastodon_snapshot(s.user, "status", key, status)
 	return status
 }
 
@@ -1412,9 +1441,13 @@ func mastodon_direct_action(c *gin.Context, s *mastodon_session, number string, 
 }
 
 // mastodon_direct_create sends a direct status: into the conversation of the
-// direct status it answers, else to the people it mentions.
-func mastodon_direct_create(c *gin.Context, s *mastodon_session, text string, reply string, idempotency string) {
+// direct status it answers, else to the people it mentions; with its files,
+// the uploads the numbers name, which go once it is sent.
+func mastodon_direct_create(c *gin.Context, s *mastodon_session, text string, reply string, idempotency string, media []any, numbers []string) {
 	args := Map{"body": text}
+	if len(media) > 0 {
+		args["media"] = media
+	}
 	if reply != "" {
 		item := mastodon_find(c, s, reply)
 		if item == nil || item.message == nil {
@@ -1442,8 +1475,16 @@ func mastodon_direct_create(c *gin.Context, s *mastodon_session, text string, re
 		if failure == "" && err != nil {
 			failure = err.Error()
 		}
+		// A chat app older than files in direct messages refuses the files
+		// by name, rather than sending the text without them.
+		if len(media) > 0 && err != nil && strings.Contains(err.Error(), `unexpected keyword argument "media"`) {
+			failure = "Validation failed: Direct messages cannot carry files on this server"
+		}
 		mastodon_error(c, http.StatusUnprocessableEntity, failure)
 		return
+	}
+	for _, number := range numbers {
+		mastodon_upload_remove(s.user, mastodon_key(s.user, "media", number))
 	}
 	full, _ := mastodon_direct(s, "message", Map{"message": mastodon_string(message, "id")})
 	if held, ok := full.(map[string]any); ok && held != nil {
@@ -1489,12 +1530,11 @@ func mastodon_media_upload(c *gin.Context, s *mastodon_session) {
 		mastodon_upload_remove(s.user, row_string(row, "key"))
 	}
 	id := uid()
-	path := mastodon_upload_path(s.user, id)
-	if err := storage_make(filepath.Dir(path), 0o700); err != nil {
-		mastodon_error(c, http.StatusInternalServerError, "The file could not be kept")
-		return
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := media_keep(s.user, id, data); err != nil {
+		if errors.Is(err, storage_exceeded) {
+			mastodon_error(c, http.StatusUnprocessableEntity, "Validation failed: The file does not fit in the account's storage")
+			return
+		}
 		mastodon_error(c, http.StatusInternalServerError, "The file could not be kept")
 		return
 	}
@@ -1504,18 +1544,34 @@ func mastodon_media_upload(c *gin.Context, s *mastodon_session) {
 	c.JSON(http.StatusOK, mastodon_upload_json(s, upload))
 }
 
-// mastodon_upload_path is where an upload waits for a status.
+// mastodon_upload_path is where an upload waits for a status: among the
+// user's media files (media_keep), which are served only by the record of an
+// account's media (media_serve), and an upload has none.
 func mastodon_upload_path(user *User, id string) string {
-	return filepath.Join(data_dir, "users", user.UID, "uploads", filepath.Base(id))
+	return media_path(user, filepath.Base(id))
 }
 
-// mastodon_upload_remove lets an upload go.
+// mastodon_upload_remove lets an upload go, and returns its bytes to the
+// user's storage. A file is removed only for an upload's record, so no other
+// file kept among the media goes by an upload's number.
 func mastodon_upload_remove(user *User, id string) {
-	if id == "" {
+	id = filepath.Base(id)
+	if id == "" || id == "." || id == string(filepath.Separator) {
 		return
 	}
-	os.Remove(mastodon_upload_path(user, id))
-	db_user_brief(user, "networks").exec("delete from snapshots where kind='upload' and key=?", id)
+	result, err := db_user_brief(user, "networks").internal.Exec("delete from snapshots where kind='upload' and key=?", id)
+	if err != nil {
+		return
+	}
+	if removed, _ := result.RowsAffected(); removed == 0 {
+		return
+	}
+	if root, err := os.OpenRoot(filepath.Dir(mastodon_upload_path(user, id))); err == nil {
+		storage_remove(root, user.UID, id)
+		root.Close()
+	}
+	// Where uploads waited before they were held to the quota.
+	os.Remove(filepath.Join(user_storage_dir(user), "uploads", id))
 }
 
 // mastodon_upload_json is an upload as clients see media.

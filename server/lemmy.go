@@ -107,6 +107,12 @@ func lemmy_profile(ctx context.Context, l *linked) (*linked_profile, error) {
 		return nil, fmt.Errorf("the account could not be read: %v", linked_failure(status, body))
 	}
 	person := site.User.View.Person
+	// The person's address is their identity here, as a Mastodon account's
+	// is (mastodon_profile): one naming a person elsewhere would link
+	// whoever that person is.
+	if !linked_owned(person.Actor, l.get("server")) {
+		return nil, fmt.Errorf("the server named an account on another server: %s", person.Actor)
+	}
 	l.set("person", strconv.FormatInt(person.ID, 10))
 	name := person.Label
 	if name == "" {

@@ -781,7 +781,14 @@ written = $(if $(publish),$(addprefix /dists/development/,$(indexed)) /versions.
     $(addprefix /apt/dists/stable/,$(indexed)) $(if $(filter both,$(track)),$(addprefix /apt/dists/development/,$(indexed))) \
     /apt/mochi.list /apt/mochi.sources /apt/mochi.gpg /rpm/mochi.repo /windows/mochi-server.msi \
     /macos/mochi-server-amd64.pkg /macos/mochi-server-arm64.pkg)
+# The directories the release's index and manifests go into, made here before
+# the comparison: rsync lists a nested directory this tree lacks as a deletion,
+# even when everything the server holds in it is excluded, so a wiped suite
+# would refuse a release that only rewrites it.
+suites = $(if $(publish),development,stable $(if $(filter both,$(track)),development))
+prepared = $(if $(publish),,docker) $(foreach suite,$(suites),$(foreach architecture,amd64 arm64 armhf,apt/dists/$(suite)/main/binary-$(architecture)))
 release-publish-prune:
+	@mkdir -p $(addprefix ../packages/,$(prepared))
 	@listing=$$(rsync -n -ii -rl --delete --exclude=/android/ $(foreach pattern,$(replaced) $(if $(early),$(written)),--exclude='$(pattern)') \
 	    ../packages/$(publish) $(remote)/$(publish)) || { echo ">>> could not compare ../packages/$(publish) with $(remote)/$(publish)" >&2; exit 1; }; \
 	deleted=$$(printf '%s\n' "$$listing" | grep '^\*deleting'); \

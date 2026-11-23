@@ -63,7 +63,8 @@ func media_keep(user *User, id string, data []byte) error {
 
 // media_store keeps a file for a hosted fediverse account and answers the
 // reference an object names it by: {id, url, data}, data being the Document
-// the object may list.
+// the object may list. A file is never kept as an ActivityPub document: served
+// from the account's host as one, it could pass for an actor or a key there.
 func media_store(user *User, row map[string]any, data []byte, kind string, name string, description string) (map[string]any, error) {
 	account, _ := row["id"].(string)
 	actor := account_actor(user, account)
@@ -73,6 +74,9 @@ func media_store(user *User, row map[string]any, data []byte, kind string, name 
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind == "" || len(kind) > 100 || !strings.Contains(kind, "/") || strings.ContainsAny(kind, " \r\n\"") {
 		return nil, fmt.Errorf("invalid type")
+	}
+	if resolve_activitypub_accepted(kind) {
+		return nil, fmt.Errorf("a file may not be kept as %s", kind)
 	}
 	id := uid()
 	if err := media_keep(user, id, data); err != nil {
@@ -117,9 +121,10 @@ func media_serve(c *gin.Context, user *User, account string, id string) {
 		return
 	}
 	defer file.Close()
-	c.Header("X-Content-Type-Options", "nosniff")
+	kind := row_string(row, "type")
+	content_headers(c, kind, "", nil)
 	c.Header("Cache-Control", "public, max-age=86400")
-	media_send(c, file, information, row_string(row, "type"), "")
+	media_send(c, file, information, kind, "")
 }
 
 // media_open opens a stored file to serve, or answers nil where there is none.

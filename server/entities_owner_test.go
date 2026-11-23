@@ -134,3 +134,72 @@ func TestEntityGetResolvesCallerNotOwner(t *testing.T) {
 		t.Errorf("principal_storage on a plain route = %v, want the visitor", plain)
 	}
 }
+
+// mochi.entity.owns answers a bool for the authenticated caller, so an app
+// never has to compare mochi.entity.get's list with None (always unequal).
+func TestEntityOwnsAnswersForTheCaller(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+
+	owner := create_permission_test_user(t, "owneruser")
+	visitor := create_permission_test_user(t, "visitoruser")
+
+	db := db_open("db/users.db")
+	db.exec("create table entities (id text primary key, private text, fingerprint text, user text not null default '', parent text default '', class text, name text, privacy text default 'public', data text default '', published integer default 0)")
+	db.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, ?, ?, ?, ?, ?)",
+		"12L4xgroenaPKg4XZxhW6i5VAsEjvVu9oWZifUmbvjRMDCe3SuC", "priv", "ownerfp01", owner.UID, "person", "Owner person")
+
+	builtin := sl.NewBuiltin("mochi.entity.owns", api_entity_owns)
+	owns := func(thread *sl.Thread, id string) sl.Value {
+		t.Helper()
+		value, err := api_entity_owns(thread, builtin, sl.Tuple{sl.String(id)}, nil)
+		if err != nil {
+			t.Fatalf("api_entity_owns(%q) returned %v", id, err)
+		}
+		if _, ok := value.(sl.Bool); !ok {
+			t.Fatalf("api_entity_owns(%q) returned %T, want a bool", id, value)
+		}
+		return value
+	}
+
+	cases := []struct {
+		name   string
+		thread *sl.Thread
+		id     string
+		want   sl.Bool
+	}{
+		{"owner by id", entity_get_thread(owner, owner, ""), "12L4xgroenaPKg4XZxhW6i5VAsEjvVu9oWZifUmbvjRMDCe3SuC", true},
+		{"owner by fingerprint", entity_get_thread(owner, owner, ""), "ownerfp01", true},
+		{"owner on a contexted domain route", entity_get_thread(owner, owner, "site"), "12L4xgroenaPKg4XZxhW6i5VAsEjvVu9oWZifUmbvjRMDCe3SuC", true},
+		{"another signed-in user", entity_get_thread(owner, visitor, ""), "12L4xgroenaPKg4XZxhW6i5VAsEjvVu9oWZifUmbvjRMDCe3SuC", false},
+		{"another signed-in user on a contexted domain route", entity_get_thread(owner, visitor, "site"), "12L4xgroenaPKg4XZxhW6i5VAsEjvVu9oWZifUmbvjRMDCe3SuC", false},
+		{"anonymous", entity_get_thread(owner, nil, ""), "12L4xgroenaPKg4XZxhW6i5VAsEjvVu9oWZifUmbvjRMDCe3SuC", false},
+		{"an entity nobody holds", entity_get_thread(owner, owner, ""), "otherfp01", false},
+	}
+	for _, c := range cases {
+		if got := owns(c.thread, c.id); got != c.want {
+			t.Errorf("%s: owns = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	if _, err := api_entity_owns(entity_get_thread(owner, owner, ""), builtin, sl.Tuple{sl.String("not an id")}, nil); err == nil {
+		t.Error("an id of neither shape must be an error")
+	}
+	if _, err := api_entity_owns(entity_get_thread(owner, owner, ""), builtin, sl.Tuple{}, nil); err == nil {
+		t.Error("a call with no id must be an error")
+	}
+
+	// Gated as mochi.entity.get is: an app without entity/read is refused.
+	ungranted := &sl.Thread{Name: "test"}
+	ungranted.SetLocal("owner", owner)
+	ungranted.SetLocal("user", owner)
+	ungranted.SetLocal("app", create_external_app("ungranted"))
+	if _, err := api_entity_owns(ungranted, builtin, sl.Tuple{sl.String("ownerfp01")}, nil); err == nil {
+		t.Error("an app without entity/read must be refused")
+	}
+
+	// The call is reachable as mochi.entity.owns.
+	if value, err := api_entity.Attr("owns"); err != nil || value == nil {
+		t.Errorf("mochi.entity has no owns attribute (%v)", err)
+	}
+}

@@ -49,6 +49,7 @@ func TestModuleLevelApiCallsDoNotPanic(t *testing.T) {
 		`mochi.access.check("", "r", "read")`,
 		`mochi.access.allow("s", "r", "o")`,
 		`mochi.access.deny("s", "r", "o")`,
+		`mochi.access.replace("s", "r", {"o": True}, "g")`,
 		`mochi.git.init("` + entity + `")`,
 		`mochi.git.delete("` + entity + `")`,
 		`mochi.git.branches("` + entity + `")`,

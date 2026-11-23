@@ -126,10 +126,15 @@ func TestImageCapsAreCoherent(t *testing.T) {
 	if image_file_bytes_maximum < 32<<20 {
 		t.Errorf("file cap %d is too low to admit a photograph at the pixel cap", image_file_bytes_maximum)
 	}
-	// And it has to stay below what the pixel cap itself permits in memory
-	// (100 Mpx x 4 bytes = 400 MB), or the file read becomes the larger of the
-	// two allocations and the pixel cap is no longer the binding constraint.
-	if image_file_bytes_maximum >= image_decode_pixels_maximum*4 {
-		t.Errorf("file cap %d exceeds the decoded allocation the pixel cap allows", image_file_bytes_maximum)
+	// And it has to stay below what the decoded cap permits in memory, or the
+	// file read becomes the larger of the two allocations and the decoded cap
+	// is no longer the binding constraint.
+	if image_file_bytes_maximum >= image_decode_bytes_maximum {
+		t.Errorf("file cap %d exceeds the decoded allocation the decoded cap allows", image_file_bytes_maximum)
+	}
+	// The decoded cap is the budget a render slot is priced at: an ordinary
+	// eight-bit image at the pixel cap fits it, a 16-bit one does not.
+	if image_decode_bytes_maximum < image_decode_pixels_maximum*4 || image_decode_bytes_maximum >= image_decode_pixels_maximum*8 {
+		t.Errorf("decoded cap %d does not admit an eight-bit image at the pixel cap and refuse a 16-bit one", image_decode_bytes_maximum)
 	}
 }

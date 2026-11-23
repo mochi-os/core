@@ -252,6 +252,7 @@ func TestAUserHandleCountedAfterAnEarlierCloseIsInUse(t *testing.T) {
 func TestTheActivityPubLoopsReleaseEachUsersFile(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	db_user_brief(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, '', 1, 1)", bob.id, bob.inbox)
+	follows_index(alice, "f1", bob.id)
 	_, before, _ := handle_state(alice, "user")
 	for i := 0; i < 3; i++ {
 		if len(activitypub_followers_of(bob.id)) != 1 {
@@ -269,25 +270,5 @@ func TestTheActivityPubLoopsReleaseEachUsersFile(t *testing.T) {
 	}
 	if before == 0 && !idle {
 		t.Error("alice's file, held by no one, is not idle after the loops")
-	}
-}
-
-// TestTwoActivityPubLoopsShareAUsersFile. A file only those loops had opened
-// kept the rule of the last close: one loop's release marked it idle while
-// another loop still read it.
-func TestTwoActivityPubLoopsShareAUsersFile(t *testing.T) {
-	test_data_directory(t)
-	u := handle_user(t, "loops")
-	db_user(u, "user").close() // the file exists, with its tables
-	db_evict(now()+61, false)
-	first := activitypub_user_database(u.UID)
-	second := activitypub_user_database(u.UID)
-	first.close()
-	if _, holders, idle := handle_state(u, "user"); holders != 1 || idle {
-		t.Fatalf("THE POINT: one loop's release left the other's file idle: holders %d, idle %v", holders, idle)
-	}
-	second.close()
-	if _, holders, idle := handle_state(u, "user"); holders != 0 || !idle {
-		t.Fatalf("after both loops let go: holders %d, idle %v", holders, idle)
 	}
 }

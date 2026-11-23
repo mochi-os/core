@@ -146,28 +146,14 @@ func web_should_serve_shell(c *gin.Context) bool {
 		return false
 	}
 
-	// User must be authenticated
-	session := web_cookie_get(c, "session", "")
-	if session == "" {
-		return false
-	}
-	user := user_by_login(session)
-	if user == nil {
-		return false
-	}
-
-	// User must have identity
-	if user.identity() == nil {
-		return false
-	}
-
-	return true
+	// User must be authenticated, and have an identity
+	user := web_auth(c)
+	return user != nil && user.Identity != nil
 }
 
 // web_serve_shell renders the shell page with the menu app and a sandboxed iframe
-func web_serve_shell(c *gin.Context, app_id string) {
-	session := web_cookie_get(c, "session", "")
-	user := user_by_login(session)
+func web_serve_shell(c *gin.Context) {
+	user := web_auth(c)
 	if user == nil {
 		// Shouldn't happen — web_should_serve_shell already checked
 		c.Redirect(http.StatusFound, "/")
@@ -326,6 +312,12 @@ func web_shell_token(c *gin.Context) {
 		respond_error(c, http.StatusUnauthorized, "authentication_required", "errors.authentication_required", nil)
 		return
 	}
+	// A session with no identity yet gets no app's token: one minted now
+	// would last its year and start working the moment the identity exists.
+	if user.Identity == nil {
+		respond_error(c, http.StatusForbidden, "identity_required", "errors.identity_required", nil)
+		return
+	}
 
 	var input struct {
 		App string `json:"app"`
@@ -356,7 +348,7 @@ func web_shell_token(c *gin.Context) {
 		return
 	}
 
-	session := web_cookie_get(c, "session", "")
+	session := session_hash(web_cookie_get(c, "session", ""))
 	token := auth_create_app_token(user.UID, session, a.id)
 	if token == "" {
 		respond_error(c, http.StatusInternalServerError, "failed_to_create_token", "errors.failed_to_create_token", nil)
@@ -430,7 +422,7 @@ func web_shell_init(c *gin.Context) {
 		return
 	}
 
-	session := web_cookie_get(c, "session", "")
+	session := session_hash(web_cookie_get(c, "session", ""))
 
 	// The device's zone gives "auto" a meaning on the server: recurrences,
 	// reminders and the ICS link then follow the device the user last used.
@@ -438,9 +430,11 @@ func web_shell_init(c *gin.Context) {
 		user_preference_set(user, "last_timezone", zone)
 	}
 
-	// Menu app token
+	// Menu app token, only for a session that has an identity: as in
+	// web_shell_token, one minted before it would last its year and start
+	// working the moment the identity exists.
 	menu_token := ""
-	if menu := shell_menu_app(user); menu != nil {
+	if menu := shell_menu_app(user); menu != nil && user.Identity != nil {
 		menu_token = auth_create_app_token(user.UID, session, menu.id)
 	}
 

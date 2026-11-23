@@ -30,11 +30,11 @@ import (
 // raising this means raising both others. TestStorageLimitsAgree pins it.
 const object_maximum = 10 * 1024 * 1024 * 1024 // 10GB
 
-// file_inline_maximum bounds what a.file() will materialise as Starlark bytes.
-// It matches ParseMultipartForm's in-memory spool threshold: below it the part
-// is already in memory, above it a.file would allocate a second copy of a body
-// the caller's storage quota alone allowed to reach 10GB. Larger uploads go
-// through a.files plus a.upload, which stream.
+// file_inline_maximum bounds what a.file() will materialise as Starlark bytes:
+// what one running action reads, under the Starlark semaphore, of a part the
+// parse holds in a temporary file once it passes web_multipart_memory. Past it
+// a.file would allocate a body the caller's storage quota alone allowed to
+// reach 10GB. Larger uploads go through a.files plus a.upload, which stream.
 const file_inline_maximum = 32 * 1024 * 1024 // 32MB
 
 // Maximum file storage per user (10GB). Equal to object_maximum, so a single
@@ -1325,7 +1325,8 @@ func api_archive_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		if err != nil {
 			return sl_error(fn, "invalid destination %q", destination)
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		// The user's cache (storage_make), refused once they are removed.
+		if err := storage_make(filepath.Dir(path), 0755); err != nil {
 			return sl_error(fn, "unable to create cache directory: %v", err)
 		}
 		if information, err := os.Stat(path); err == nil {

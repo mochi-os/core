@@ -62,6 +62,16 @@ func TestMediaStore(t *testing.T) {
 	if _, err := api_account_upload(thread, fn, sl.Tuple{sl.String("f1"), sl.Bytes("x"), sl.String("png")}, nil); err == nil || !strings.Contains(err.Error(), "invalid type") {
 		t.Errorf("a bare type: %v", err)
 	}
+	// Nothing is kept as an ActivityPub document, which served from the
+	// account's host could pass for an actor or a key there.
+	for _, kind := range []string{"application/activity+json", "Application/LD+JSON", "application/ld+json;profile=x", "application/activity+json; charset=utf-8", "image/png,application/activity+json"} {
+		if _, err := api_account_upload(thread, fn, sl.Tuple{sl.String("f1"), sl.Bytes(`{"id":"x","publicKeyPem":"y"}`), sl.String(kind)}, nil); err == nil {
+			t.Errorf("THE POINT: a file was kept as %s", kind)
+		}
+	}
+	if found, _ := db_user(alice, "user").exists("select 1 from media where id!=?", id); found {
+		t.Error("THE POINT: a file refused as a document was kept")
+	}
 
 	activitypub_account_remove(alice, "f1")
 	if _, err := os.Stat(media_path(alice, id)); err == nil {

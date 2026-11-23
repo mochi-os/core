@@ -161,44 +161,6 @@ func append_radius_variables_from_base(style_parts *[]string, base_radius string
 	)
 }
 
-//lint:ignore U1000 the radius half of the theme preset helpers, alongside the colour ones that are used
-func append_radius_preset(style_parts *[]string, preset string) {
-	switch preset {
-	case "none":
-		*style_parts = append(*style_parts,
-			"--radius: 0rem",
-			"--radius-sm: 0rem",
-			"--radius-md: 0rem",
-			"--radius-lg: 0rem",
-			"--radius-xl: 0rem",
-		)
-	case "small":
-		*style_parts = append(*style_parts,
-			"--radius: 0.375rem",
-			"--radius-sm: 0.125rem",
-			"--radius-md: 0.25rem",
-			"--radius-lg: 0.375rem",
-			"--radius-xl: 0.625rem",
-		)
-	case "medium":
-		*style_parts = append(*style_parts,
-			"--radius: 0.75rem",
-			"--radius-sm: 0.5rem",
-			"--radius-md: 0.625rem",
-			"--radius-lg: 0.75rem",
-			"--radius-xl: 1rem",
-		)
-	case "large":
-		*style_parts = append(*style_parts,
-			"--radius: 1.75rem",
-			"--radius-sm: 1.5rem",
-			"--radius-md: 1.625rem",
-			"--radius-lg: 1.75rem",
-			"--radius-xl: 2rem",
-		)
-	}
-}
-
 // font_stacks returns the (sans, mono) CSS font-family strings for a
 // user's font preference. Empty strings mean "no override" — the density
 // preset (or theme's font_sans/font_mono) keeps its value.

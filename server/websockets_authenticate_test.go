@@ -68,11 +68,11 @@ func TestWebsocketTokenTagsTheConnection(t *testing.T) {
 	users.exec("insert into entities (id, private, fingerprint, user, class, name) values ('e1', '', 'fp1', 'u1', 'person', 'One')")
 	users.exec("insert into entities (id, private, fingerprint, user, class, name) values ('e2', '', 'fp2', 'u2', 'person', 'Two')")
 	sessions := db_open("db/sessions.db")
-	sessions.exec("insert into sessions (user, code, secret, expires) values ('u1', 'login1', 'secret-one-1234567890', ?)", now()+3600)
-	sessions.exec("insert into sessions (user, code, secret, expires) values ('u2', 'login2', 'secret-two-1234567890', ?)", now()+3600)
+	sessions.exec("insert into sessions (user, code, secret, expires) values ('u1', ?, 'secret-one-1234567890', ?)", session_hash("login1"), now()+3600)
+	sessions.exec("insert into sessions (user, code, secret, expires) values ('u2', ?, 'secret-two-1234567890', ?)", session_hash("login2"), now()+3600)
 
-	own := auth_create_app_token("u1", "login1", "app-entity-1")
-	other := auth_create_app_token("u2", "login2", "app-entity-2")
+	own := auth_create_app_token("u1", session_hash("login1"), "app-entity-1")
+	other := auth_create_app_token("u2", session_hash("login2"), "app-entity-2")
 	if own == "" || other == "" {
 		t.Fatal("could not mint test tokens")
 	}
@@ -83,32 +83,42 @@ func TestWebsocketTokenTagsTheConnection(t *testing.T) {
 		t.Errorf("cookie-only: got user %v app %q token_auth %v, want u1 with no app", u, app, token_auth)
 	}
 
-	// A token alone authenticates and tags, from the header or the query.
+	// A token alone authenticates and tags.
 	u, app, token_auth = websocket_authenticate_attempt(t, "", "?key=notifications", own)
 	if u == nil || u.UID != "u1" || app != "app-entity-1" || !token_auth {
 		t.Errorf("bearer-only: got user %v app %q token_auth %v, want u1 tagged app-entity-1", u, app, token_auth)
 	}
+
+	// A token in the query string is not read: it would land in access logs
+	// and in any URL a viewer copies.
 	u, app, token_auth = websocket_authenticate_attempt(t, "", "?key=notifications&token="+own, "")
-	if u == nil || u.UID != "u1" || app != "app-entity-1" || !token_auth {
-		t.Errorf("query-token-only: got user %v app %q token_auth %v, want u1 tagged app-entity-1", u, app, token_auth)
+	if u != nil || app != "" || token_auth {
+		t.Errorf("query-token-only: got user %v app %q token_auth %v, want unauthenticated", u, app, token_auth)
+	}
+	u, app, token_auth = websocket_authenticate_attempt(t, "login1", "?key=notifications&token="+own, "")
+	if u == nil || u.UID != "u1" || app != "" || token_auth {
+		t.Errorf("cookie+query token: got user %v app %q token_auth %v, want the cookie's u1 with no app", u, app, token_auth)
 	}
 
 	// The defect: cookie plus token. The token must tag the connection even
 	// though the cookie authenticates - the browser always sends it.
-	u, app, token_auth = websocket_authenticate_attempt(t, "login1", "?key=notifications&token="+own, "")
+	u, app, token_auth = websocket_authenticate(
+		websocket_test_handshake(t, "login1", "?key=notifications", "", websocket_protocol_token+own))
 	if u == nil || u.UID != "u1" || app != "app-entity-1" || !token_auth {
 		t.Errorf("cookie+token: got user %v app %q token_auth %v, want u1 tagged app-entity-1", u, app, token_auth)
 	}
 
 	// Another user's token is not adopted over the cookie's session.
-	u, app, token_auth = websocket_authenticate_attempt(t, "login1", "?key=notifications&token="+other, "")
+	u, app, token_auth = websocket_authenticate(
+		websocket_test_handshake(t, "login1", "?key=notifications", "", websocket_protocol_token+other))
 	if u == nil || u.UID != "u1" || app != "" || token_auth {
 		t.Errorf("cookie+foreign token: got user %v app %q token_auth %v, want cookie's u1 with no app", u, app, token_auth)
 	}
 
 	// A garbage token falls back to the cookie rather than failing the
 	// handshake outright.
-	u, app, token_auth = websocket_authenticate_attempt(t, "login1", "?key=notifications&token=not-a-jwt", "")
+	u, app, token_auth = websocket_authenticate(
+		websocket_test_handshake(t, "login1", "?key=notifications", "", websocket_protocol_token+"not-a-jwt"))
 	if u == nil || u.UID != "u1" || app != "" || token_auth {
 		t.Errorf("cookie+garbage token: got user %v app %q token_auth %v, want cookie's u1 with no app", u, app, token_auth)
 	}
@@ -120,7 +130,7 @@ func TestWebsocketTokenTagsTheConnection(t *testing.T) {
 	}
 
 	// The subprotocol carries the token, so a browser need not put it in the
-	// URL, and it tags the connection exactly as the query form does.
+	// URL, and it tags the connection as a bearer header does.
 	u, app, token_auth = websocket_authenticate(
 		websocket_test_handshake(t, "", "?key=notifications", "", websocket_protocol_token+own))
 	if u == nil || u.UID != "u1" || app != "app-entity-1" || !token_auth {
@@ -134,8 +144,7 @@ func TestWebsocketTokenTagsTheConnection(t *testing.T) {
 		t.Errorf("subprotocol beside another: got user %v app %q token_auth %v, want u1 tagged app-entity-1", u, app, token_auth)
 	}
 
-	// The prefix alone is not a token: it must not be read as an empty one and
-	// then fall through to whatever the query string carries.
+	// The prefix alone is not a token: it must not be read as an empty one.
 	u, app, token_auth = websocket_authenticate(
 		websocket_test_handshake(t, "login1", "?key=notifications", "", websocket_protocol_token))
 	if u == nil || u.UID != "u1" || app != "" || token_auth {

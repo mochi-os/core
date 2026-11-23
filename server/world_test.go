@@ -48,6 +48,34 @@ func TestWorldPublishEventStores(t *testing.T) {
 	}
 }
 
+// A gossiped announcement's services are stored as the list they were checked
+// as, re-encoded, never as the sender's text: unknown keys and padding inside
+// it would otherwise let one row grow to a whole gossip message. Text past the
+// bound is refused before it is parsed.
+func TestWorldPublishEventStoresTheParsedServices(t *testing.T) {
+	setup_world_test(t)
+	padded := `[ {"service": "air", "players": 5, "unknown": "` + strings.Repeat("x", 1000) + `"} ]   `
+	world_publish_event(&Event{peer: "relay1", origin: "origin1", service: "world", event: "publish", content: map[string]any{
+		"world": world_test_id, "name": "Padded", "address": "https://world.example:4433",
+		"version": "3", "services": padded}})
+	db := db_open("db/world.db")
+	row, _ := db.row("select services from worlds where peer=? and world=?", "origin1", world_test_id)
+	if row == nil {
+		t.Fatal("announcement was not stored")
+	}
+	if row["services"] != world_test_services(5) {
+		t.Fatalf("stored services %q, want the parsed list re-encoded, %q", row["services"], world_test_services(5))
+	}
+
+	oversize := `[{"service": "air", "players": 5}]` + strings.Repeat(" ", world_services_bytes)
+	world_publish_event(&Event{peer: "relay2", origin: "origin2", service: "world", event: "publish", content: map[string]any{
+		"world": world_test_id, "name": "Oversize", "address": "https://world.example:4433",
+		"version": "3", "services": oversize}})
+	if exists, _ := db.exists("select 1 from worlds where peer=?", "origin2"); exists {
+		t.Fatal("services text past the bound was stored")
+	}
+}
+
 // A direct stream carries no authenticated originator (origin ""), and no
 // legitimate world listing arrives that way: dropped.
 func TestWorldPublishEventNeedsOrigin(t *testing.T) {

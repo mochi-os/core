@@ -147,11 +147,15 @@ func directories_test_trust(t *testing.T) *directories_trust {
 	if err != nil {
 		t.Fatal(err)
 	}
+	creator, err := directories_creator()
+	if err != nil {
+		t.Fatal(err)
+	}
 	accounts = append(accounts, directories_test_user(t))
 	if directories_test_wine() {
 		accounts = append(accounts, directories_test_everyone)
 	}
-	return directories_trusting(accounts)
+	return directories_trusting(accounts, creator)
 }
 
 // directories_test_user is the SID of the account this process runs as.
@@ -227,26 +231,40 @@ func TestDirectoriesRulesReadTheDescriptor(t *testing.T) {
 			t.Errorf("%s reads as %+v, want %+v", c.descriptor, got, c.want)
 		}
 	}
-	accounts := []string{account}
 	locked := directories_fixture(ini_directory, directories_test_system, directories_test_target(t, account)...)
 	locked.protected = true
-	if directories_exposed(locked, accounts) || directories_first(locked, accounts) {
-		t.Errorf("the lock's own DACL is taken for one that grants another account access, or an unfinished one")
+	if directories_first(locked) || directories_marked(locked) {
+		t.Errorf("the lock's own DACL is taken for a first lock, or an unfinished one")
 	}
+	// The unfinished lock reads as a deny of everything to the NULL SID, on
+	// the directory alone, ahead of the lock's own entries.
 	pending := directories_fixture(ini_directory, directories_test_system, directories_test_parse(t, directories_unfinished(account))...)
 	pending.protected = true
-	if want := append(directories_test_expected(account), directories_allowing(directories_test_system, directories_test_full, 0)); !slices.Equal(pending.rules, want) {
+	if want := append([]directories_rule{{kind: 1, mask: directories_test_full, identity: "S-1-0-0"}}, directories_test_expected(account)...); !slices.Equal(pending.rules, want) {
 		t.Errorf("the unfinished lock reads as %+v, want %+v", pending.rules, want)
 	}
-	if directories_locked(pending, directories_test_target(t, account)) || !directories_first(pending, accounts) || directories_exposed(pending, accounts) {
-		t.Errorf("the unfinished lock is taken for the lock, or not for a first lock, or for one another account can open")
+	if directories_locked(pending, directories_test_target(t, account)) || !directories_first(pending) || !directories_marked(pending) {
+		t.Errorf("the unfinished lock is taken for the lock, or not for a first lock")
 	}
-	program := directories_fixture(ini_directory, directories_test_system, directories_test_parse(t, "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;CIID;0x116;;;BU)")...)
-	if !directories_exposed(program, accounts) {
-		t.Errorf("a directory with %%ProgramData%%'s DACL is not taken for one other accounts can open")
+	// %ProgramData%'s DACL, as Windows lays it on a directory made in it:
+	// inherited, not protected.
+	parsed, err := windows.SecurityDescriptorFromString("D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;CIID;0x116;;;BU)")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !directories_exposed(directories_fixture(ini_directory, directories_test_system, directories_test_target(t, "S-1-5-21-1004336348-1177238915-682003330-1002")...), accounts) {
-		t.Errorf("a DACL naming an account no longer configured is not taken for one another account can open")
+	control, _, err := parsed.Control()
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := directories_fixture(ini_directory, directories_test_system, directories_test_parse(t, parsed.String())...)
+	program.protected = control&windows.SE_DACL_PROTECTED != 0
+	if !directories_first(program) {
+		t.Errorf("a directory with %%ProgramData%%'s DACL is not taken for a first lock")
+	}
+	former := directories_fixture(ini_directory, directories_test_system, directories_test_target(t, "S-1-5-21-1004336348-1177238915-682003330-1002")...)
+	former.protected = true
+	if directories_first(former) {
+		t.Errorf("a lock naming an account no longer configured is taken for a first lock")
 	}
 }
 
@@ -667,12 +685,12 @@ func TestDirectoriesRecoverRefusesWhatItDoesNotTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 	top := directories_test_open(t, dir)
-	if object, err := directories_read(top, "db"+directories_suffix, directories_trusting(nil)); err != nil {
+	if object, err := directories_read(top, "db"+directories_suffix, directories_trusting(nil, "")); err != nil {
 		t.Fatal(err)
 	} else if directories_trusted(object.owner, nil) {
 		t.Skipf("what this process makes is owned by %s, an owner the server trusts", object.owner)
 	}
-	err := directories_recover(top, dir, directories_trusting(nil))
+	err := directories_recover(top, dir, directories_trusting(nil, ""))
 	if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, "db"+directories_suffix)+" is owned by ") {
 		t.Fatalf("an entry put aside that this process's account owns, trusting no account: %v, want it refused", err)
 	}
@@ -714,7 +732,7 @@ func directories_test_locked(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(handle)
-	object, err := directories_examine(handle, directories_trusting(accounts))
+	object, err := directories_examine(handle, directories_trusting(accounts, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -723,11 +741,13 @@ func directories_test_locked(t *testing.T, dir string) {
 	}
 }
 
-// The first lock of a directory other accounts could open replaces what it
-// holds, makes the marker and ends with the lock's own DACL; a later start
-// finds it locked and replaces nothing; and one that finds the unfinished
-// lock a crash left replaces it all again. This needs Windows's own access
-// control lists.
+// The first lock of a directory never locked, whose DACL still takes entries
+// from its parent's, replaces what it holds, makes the marker and ends with
+// the lock's own DACL; a later start finds it locked and replaces nothing; one
+// that finds the unfinished lock a crash left replaces it all again; and a
+// re-lock of a protected DACL that is not the lock's, an earlier release's,
+// changes only the DACL. The cache's first lock clears it instead. This needs
+// Windows's own access control lists.
 func TestDirectoriesSecureReplacesOnAFirstLock(t *testing.T) {
 	if directories_test_wine() {
 		t.Skip("wine keeps no DACL a lock sets, so a first lock cannot be told from a later one")
@@ -741,10 +761,13 @@ func TestDirectoriesSecureReplacesOnAFirstLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	user := directories_test_user(t)
-	// Users may read it, as %ProgramData% lets them.
-	directories_test_dacl(t, dir, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+user+")(A;OICI;0x1200a9;;;BU)")
+	if object, err := directories_read(directories_test_open(t, filepath.Dir(dir)), filepath.Base(dir), directories_test_trust(t)); err != nil {
+		t.Fatal(err)
+	} else if object.protected {
+		t.Skipf("this computer's temporary directory has a protected DACL, so %s is not as a directory never locked is", dir)
+	}
 	before := directories_test_identity(t, settings)
-	protected, err := directories_secure(dir)
+	protected, err := directories_secure(dir, directories_replace, nil)
 	if err != nil && (strings.Contains(err.Error(), " lets ") || strings.Contains(err.Error(), " is owned by ")) && !strings.HasPrefix(err.Error(), dir) {
 		t.Skipf("this computer's access control lists refuse the way to its temporary directory: %v", err)
 	}
@@ -760,7 +783,7 @@ func TestDirectoriesSecureReplacesOnAFirstLock(t *testing.T) {
 		t.Errorf("after the first lock %s holds %q", dir, names)
 	}
 	directories_test_locked(t, dir)
-	if _, err := directories_secure(dir); err != nil {
+	if _, err := directories_secure(dir, directories_replace, nil); err != nil {
 		t.Fatalf("the next start: %v", err)
 	}
 	if directories_test_identity(t, settings) != after {
@@ -769,7 +792,7 @@ func TestDirectoriesSecureReplacesOnAFirstLock(t *testing.T) {
 	// A crash left the unfinished lock, laid down for whichever accounts that
 	// start named.
 	directories_test_dacl(t, dir, directories_unfinished(user))
-	if _, err := directories_secure(dir); err != nil {
+	if _, err := directories_secure(dir, directories_replace, nil); err != nil {
 		t.Fatalf("the start after an unfinished lock: %v", err)
 	}
 	if directories_test_identity(t, settings) == after {
@@ -777,6 +800,369 @@ func TestDirectoriesSecureReplacesOnAFirstLock(t *testing.T) {
 	}
 	directories_test_file(t, settings, "settings")
 	directories_test_locked(t, dir)
+	// An earlier release's lock, SYSTEM's and the Administrators group's
+	// alone, protected, with an entry an administrator's Explorer added: the
+	// lock's own DACL goes on, and nothing is replaced.
+	directories_test_dacl(t, dir, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+user+")")
+	again := directories_test_identity(t, settings)
+	if _, err := directories_secure(dir, directories_replace, nil); err != nil {
+		t.Fatalf("the re-lock: %v", err)
+	}
+	if directories_test_identity(t, settings) != again {
+		t.Errorf("a re-lock replaced %s", settings)
+	}
+	directories_test_locked(t, dir)
+
+	// The cache's first lock deletes what it holds but the marker.
+	cache := filepath.Join(directories_test_temporary(t), "cache")
+	if err := os.MkdirAll(filepath.Join(cache, "apps", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "apps", "nested", "fetched"), []byte("fetched"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := directories_secure(cache, directories_clear, nil); err != nil {
+		t.Fatalf("the cache's first lock: %v", err)
+	}
+	if names := directories_test_names(t, cache); !slices.Equal(names, []string{directories_marker}) {
+		t.Errorf("after the cache's first lock it holds %q", names)
+	}
+	directories_test_locked(t, cache)
+
+	// A directory within the data directory is left as it is: what the
+	// running server holds open there is not replaced.
+	within := filepath.Join(dir, "tmp")
+	if err := os.Mkdir(within, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installer := filepath.Join(within, "mochi-server.msi")
+	if err := os.WriteFile(installer, []byte("installer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(installer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	kept := directories_test_identity(t, installer)
+	if _, err := directories_secure(within, directories_within, nil); err != nil {
+		t.Fatalf("the lock of a directory within the data directory: %v", err)
+	}
+	if directories_test_identity(t, installer) != kept {
+		t.Errorf("the lock of a directory within the data directory replaced %s", installer)
+	}
+	directories_test_locked(t, within)
+}
+
+// directories_test_unprotected gives dir the DACL descriptor, an SDDL string,
+// by name, taking entries from its parent's too.
+func directories_test_unprotected(t *testing.T, dir, descriptor string) {
+	t.Helper()
+	dacl, _, err := directories_parse(descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.UNPROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A protected DACL with full control for an account the server does not
+// trust, as Explorer's "Continue" leaves for an administrator's own account,
+// is re-locked: not refused, nothing beneath copied, the entry gone. The same
+// entry in a DACL that still takes entries from its parent's, a directory never
+// locked, is refused. This needs Windows's own access control lists.
+func TestDirectoriesSecureRelocksWhatAnAdministratorOpened(t *testing.T) {
+	if directories_test_wine() {
+		t.Skip("wine keeps no DACL a test sets, so no DACL can grant another account anything")
+	}
+	stranger := "S-1-5-21-1004336348-1177238915-682003330-1002"
+	user := directories_test_user(t)
+	for _, protected := range []bool{true, false} {
+		dir := filepath.Join(directories_test_temporary(t), "data")
+		settings := filepath.Join(dir, "db", "settings.db")
+		if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(settings, []byte("settings"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		entries := "(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user + ")(A;OICI;FA;;;" + stranger + ")"
+		if protected {
+			directories_test_dacl(t, dir, "D:PAI"+entries)
+		} else {
+			directories_test_unprotected(t, dir, "D:AI"+entries)
+		}
+		before := directories_test_identity(t, settings)
+		_, err := directories_secure(dir, directories_replace, nil)
+		if err != nil && (strings.Contains(err.Error(), " lets ") || strings.Contains(err.Error(), " is owned by ")) && !strings.HasPrefix(err.Error(), dir+" ") {
+			t.Skipf("this computer's access control lists refuse the way to its temporary directory: %v", err)
+		}
+		if !protected {
+			// An elevated run trusts not this account's own entry, which comes
+			// first, and is refused for it instead.
+			if err == nil || !strings.HasPrefix(err.Error(), dir+" lets ") || !strings.Contains(err.Error(), " delete it (DELETE), change its permissions (WRITE_DAC), take ownership of it (WRITE_OWNER)") {
+				t.Errorf("a directory never locked that another account may move: %v, want it refused", err)
+			}
+			if directories_test_identity(t, settings) != before {
+				t.Errorf("the refused lock replaced %s", settings)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("the re-lock of a DACL an administrator opened: %v", err)
+		}
+		if directories_test_identity(t, settings) != before {
+			t.Errorf("the re-lock replaced %s", settings)
+		}
+		directories_test_file(t, settings, "settings")
+		directories_test_locked(t, dir)
+	}
+}
+
+// Two handles to one directory share its identifier, and a handle to another
+// directory does not, as the walk made again after a lock compares them.
+func TestDirectoriesIdentifyTellsObjectsApart(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other")
+	if err := os.Mkdir(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first, err := directories_identify(directories_test_open(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := directories_identify(directories_test_open(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsewhere, err := directories_identify(directories_test_open(t, other))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Errorf("two handles to %s read %+v and %+v", dir, first, second)
+	}
+	if first == elsewhere {
+		t.Errorf("%s and %s read as one object: %+v", dir, other, first)
+	}
+	if first == (directories_identifier{}) {
+		t.Errorf("%s reads as no object", dir)
+	}
+	// The walk to a directory reaches the object the walk made again reaches.
+	trust := directories_test_trust(t)
+	handle, _, err := directories_walk(dir, "", false, 0, trust)
+	if err != nil {
+		if directories_test_wine() || !strings.Contains(err.Error(), " lets ") && !strings.Contains(err.Error(), " is owned by ") {
+			t.Fatalf("walk to %s: %v", dir, err)
+		}
+		t.Skipf("this computer's access control lists refuse the way to its temporary directory: %v", err)
+	}
+	defer windows.CloseHandle(handle)
+	if err := directories_same(handle, dir, "", trust); err != nil {
+		t.Errorf("the walk made again reaches another object: %v", err)
+	}
+	if err := directories_same(directories_test_open(t, other), dir, "", trust); err == nil || err.Error() != directories_moved(dir).Error() {
+		t.Errorf("a handle to another directory: %v, want it refused as moved", err)
+	}
+}
+
+// A file moved in beneath a directory whose DACL is protected keeps the
+// entries it brought, marked inherited, which no lock above replaces: the
+// tree a lock judges refuses it when they let another account change it. This
+// needs Windows's own access control lists.
+func TestDirectoriesTreeRefusesAMovedFileOthersMayChange(t *testing.T) {
+	if directories_test_wine() {
+		t.Skip("wine keeps no DACL a test sets, so a file cannot carry another account's entries")
+	}
+	root := directories_test_temporary(t)
+	user := directories_test_user(t)
+	elsewhere := filepath.Join(root, "elsewhere")
+	locked := filepath.Join(root, "locked")
+	below := filepath.Join(locked, "below")
+	for _, dir := range []string{elsewhere, locked, below} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directories_test_dacl(t, elsewhere, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+user+")(A;OICI;0x1301bf;;;AU)")
+	directories_test_dacl(t, below, "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+user+")")
+	if err := os.WriteFile(filepath.Join(elsewhere, "moved.txt"), []byte("moved"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trust := directories_test_trust(t)
+	if err := directories_tree(directories_test_open(t, locked), locked, trust); err != nil {
+		t.Fatalf("the tree before the move is refused: %v", err)
+	}
+	if err := os.Rename(filepath.Join(elsewhere, "moved.txt"), filepath.Join(below, "moved.txt")); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(below, "moved.txt")
+	err := directories_tree(directories_test_open(t, locked), locked, trust)
+	if err == nil || !strings.HasPrefix(err.Error(), moved+" lets ") || !strings.Contains(err.Error(), "(S-1-5-11) write to it (FILE_WRITE_DATA)") || !strings.Contains(err.Error(), `icacls "`+moved+`" /reset`) {
+		t.Errorf("a file moved in that Authenticated Users may change: %v, want it refused", err)
+	}
+}
+
+// The cache's first lock deletes everything in it but the marker, through
+// handles: files, read-only ones included, directories at any depth after
+// what is in them, and an entry named the suffix.
+func TestDirectoriesEmptyClearsAllButTheMarker(t *testing.T) {
+	dir := t.TempDir()
+	for path, content := range map[string]string{
+		filepath.Join("apps", "one", "deep", "file.txt"): "deep",
+		filepath.Join("apps", "two.txt"):                 "two",
+		"top.txt":                                        "top",
+		"readonly.txt":                                   "readonly",
+		directories_suffix:                               "suffix",
+		"db" + directories_suffix:                        "leftover",
+		directories_marker:                               "",
+	} {
+		path = filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, "readonly.txt"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := directories_empty(directories_test_open(t, dir), dir); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if names := directories_test_names(t, dir); !slices.Equal(names, []string{directories_marker}) {
+		t.Errorf("after clearing %s holds %q", dir, names)
+	}
+	// Run again, as a start after an interrupted clear does, it finds nothing.
+	if err := directories_empty(directories_test_open(t, dir), dir); err != nil {
+		t.Errorf("clearing what is clear: %v", err)
+	}
+}
+
+// An entry named the suffix alone was never put aside: a first lock replaces
+// it like any other, and gives it back its name. Each step lists through a
+// handle of its own, as wine needs (directories_test_open).
+func TestDirectoriesReplacementReplacesAnEntryNamedTheSuffix(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, directories_suffix)
+	if err := os.WriteFile(path, []byte("named so"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := directories_test_identity(t, path)
+	trust := directories_test_trust(t)
+	for _, step := range []func() error{
+		func() error { return directories_recover(directories_test_open(t, dir), dir, trust) },
+		func() error { return directories_aside(directories_test_open(t, dir), dir) },
+		func() error { return directories_recover(directories_test_open(t, dir), dir, trust) },
+	} {
+		if err := step(); err != nil {
+			t.Fatalf("replace: %v", err)
+		}
+	}
+	directories_test_file(t, path, "named so")
+	if directories_test_identity(t, path) == before {
+		t.Errorf("%s is the object it was before the lock", path)
+	}
+	if names := directories_test_names(t, dir); !slices.Equal(names, []string{directories_suffix}) {
+		t.Errorf("after the replacement %s holds %q", dir, names)
+	}
+}
+
+// A junction on an empty directory, which a handle from before the lock could
+// have set, is deleted as itself and an empty directory made in its place;
+// one that holds entries of its own, or any other reparse point, is refused
+// and kept.
+func TestDirectoriesReplacementDeletesOnlyAnEmptyJunction(t *testing.T) {
+	dir := directories_test_temporary(t)
+	target := filepath.Join(directories_test_temporary(t), "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "kept.txt"), []byte("kept"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "db"+directories_suffix), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := directories_test_route(target, filepath.Join(dir, "db"+directories_suffix, "linked")); err != nil {
+		t.Skipf("a junction cannot be made here: %v", err)
+	}
+	if err := directories_recover(directories_test_open(t, dir), dir, directories_test_trust(t)); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	information, err := os.Lstat(filepath.Join(dir, "db", "linked"))
+	if err != nil || !information.IsDir() || information.Mode()&os.ModeIrregular != 0 || information.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("the junction was not replaced by an empty directory: %v (%v)", information, err)
+	}
+	if names := directories_test_names(t, filepath.Join(dir, "db", "linked")); len(names) != 0 {
+		t.Errorf("the junction's replacement holds %q", names)
+	}
+	directories_test_file(t, filepath.Join(target, "kept.txt"), "kept")
+}
+
+// The walk to a directory the server keeps refuses a volume's root, naming
+// the setting to change, before anything below it is opened; the walk to
+// mochi.conf's directory does not.
+func TestDirectoriesWalkRefusesARoot(t *testing.T) {
+	trust := directories_test_trust(t)
+	long, plain, _, err := directories_volume(directories_test_temporary(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := directories_walk(plain, "data", true, 0, trust); err == nil || err.Error() != directories_rooted(plain, "data").Error() {
+		t.Errorf("the walk to %s as the data directory: %v, want it refused as a root", plain, err)
+	}
+	if _, _, err := directories_walk(long, "cache", true, 0, trust); err == nil || !strings.Contains(err.Error(), "is the root of a volume or a share; set cache in the [directories] section") {
+		t.Errorf("the walk to %s as the cache: %v, want it refused as a root", long, err)
+	}
+	handle, _, err := directories_walk(plain, "", false, 0, trust)
+	if err != nil {
+		if directories_test_wine() || !strings.Contains(err.Error(), " is owned by ") {
+			t.Errorf("the walk to %s for a file in it: %v", plain, err)
+		}
+		return
+	}
+	windows.CloseHandle(handle)
+}
+
+// The owner this process gives what it makes is read from its token, and is
+// the owner of what it makes.
+func TestDirectoriesCreatorOwnsWhatTheServerMakes(t *testing.T) {
+	creator, err := directories_creator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := windows.StringToSid(creator); err != nil {
+		t.Fatalf("the token's owner %q is not a SID: %v", creator, err)
+	}
+	dir := t.TempDir()
+	if err := directories_keep(directories_test_open(t, dir), dir); err != nil {
+		t.Fatal(err)
+	}
+	object, err := directories_read(directories_test_open(t, dir), directories_marker, directories_test_trust(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !directories_test_wine() && object.owner != creator {
+		t.Errorf("the marker is owned by %s, not the token's owner %s", object.owner, creator)
+	}
+	_, trust, err := directories_present()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(trust.owners, creator) {
+		t.Errorf("the checks trust owners %q without the token's owner %s", trust.owners, creator)
+	}
+	for _, account := range trust.accounts {
+		if !slices.Contains(trust.owners, account) {
+			t.Errorf("the checks trust %s in an entry but not as an owner", account)
+		}
+	}
 }
 
 // A key is judged by what is read of it through its own handle: an entry
@@ -794,7 +1180,7 @@ func TestDirectoriesSecretJudgesTheKeyThroughItsHandle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	trust := directories_trusting(append(accounts, user))
+	trust := directories_trusting(append(accounts, user), "")
 	read := func() error {
 		t.Helper()
 		object, err := directories_read(directories_test_open(t, dir), "example.key", trust)
@@ -810,7 +1196,7 @@ func TestDirectoriesSecretJudgesTheKeyThroughItsHandle(t *testing.T) {
 		reader = "Everyone (S-1-1-0)"
 	}
 	err = read()
-	if err == nil || err.Error() != key+" holds a private key and lets "+reader+" read it; keep it in the data directory, or remove the other accounts' read access" {
+	if err == nil || err.Error() != key+" holds a private key and lets "+reader+` read it; copy it into the data directory and delete the original, since a file moved there keeps the permissions it has now, or move it there and then reset its permissions from an elevated command prompt with: icacls "<its new path>" /reset` {
 		t.Errorf("a key another account may read: %v, want a refusal naming %s", err, reader)
 	}
 	if directories_test_wine() {

@@ -6,14 +6,20 @@
 
 /* Resolution order, first match wins:
 	1. User's ID
-	2. User's groups, @groupname, recursively
+	2. User's groups, @groupname, recursively, together as one tier
 	3. User's role, #administrator or #user
 	4. Authenticated (+)
 	5. Anonymous (*), including not logged in
 The first matching row wins, whether it grants or denies - there is no
 deny-over-allow pass. A deny on * and an allow for the user on the same
 resource resolves to the allow, because subjects are tried in the order
-above. */
+above. Each subject's row for the named operation is tried before its row for
+operation *, and both before the next subject's, so a user's * deny beats a
+group's allow for the named operation. The groups have no order among
+themselves, so they decide together: each group's own decision is its row for
+the operation or else its * row, and any group's allow beats any other
+group's deny. A member of a group capped at view and of another allowed to
+write may write; a cap on every one of their groups still holds. */
 
 package main
 
@@ -46,7 +52,8 @@ var api_access = sls.FromStringDict(sl.String("mochi.access"), sl.StringDict{
 		"resource": sl.NewBuiltin("mochi.access.list.resource", api_access_list_resource),
 		"subject":  sl.NewBuiltin("mochi.access.list.subject", api_access_list_subject),
 	}),
-	"revoke": sl.NewBuiltin("mochi.access.revoke", api_access_revoke),
+	"replace": sl.NewBuiltin("mochi.access.replace", api_access_replace),
+	"revoke":  sl.NewBuiltin("mochi.access.revoke", api_access_revoke),
 })
 
 // access_check_module is a callable module that also has an .any method
@@ -112,34 +119,39 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 		resources = append(resources, strings.Join(parts[:i], "/"))
 	}
 
-	// Build subject list in priority order
-	var subjects []string
+	// Build the subjects in priority order, as tiers: each subject is a tier
+	// of its own except the user's groups, which share one (access_decide).
+	var tiers [][]string
 	if user != "" {
-		subjects = append(subjects, user)
+		tiers = append(tiers, []string{user})
 
 		// Look up group memberships from the owner's user.db
 		if owner != nil {
 			user_db := db_user(owner, "user")
 			defer user_db.close()
+			var groups []string
 			for _, g := range user_db.group_memberships(user) {
-				subjects = append(subjects, "@"+g)
+				groups = append(groups, "@"+g)
+			}
+			if len(groups) > 0 {
+				tiers = append(tiers, groups)
 			}
 		}
 
 		if role == "administrator" {
-			subjects = append(subjects, "#administrator")
+			tiers = append(tiers, []string{"#administrator"})
 		}
 		if role != "" {
-			subjects = append(subjects, "#user")
+			tiers = append(tiers, []string{"#user"})
 		}
 
-		subjects = append(subjects, "+")
+		tiers = append(tiers, []string{"+"})
 	}
 
-	subjects = append(subjects, "*")
+	tiers = append(tiers, []string{"*"})
 
 	for _, operation := range operations {
-		if db.access_decide(resources, subjects, user, resource, operation) {
+		if db.access_decide(resources, tiers, user, resource, operation) {
 			return true
 		}
 	}
@@ -147,19 +159,40 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 	return false
 }
 
-// access_decide settles one operation: the first matching row wins, whether it
-// grants or denies. Resource order is most specific to least.
-func (db *DB) access_decide(resources []string, subjects []string, user string, resource string, operation string) bool {
+// access_decide settles one operation: the first tier with a matching row
+// decides, whether it grants or denies. Resource order is most specific to
+// least. Within a resource the tiers run in priority order, and a subject's
+// row for the operation is tried before its row for "*", so a subject's
+// wildcard row decides before any lower-priority tier is consulted: a user's
+// "*" deny beats a group's or "+"'s allow for the named operation. The groups
+// form one tier because they have no order among themselves: each group
+// decides as one subject would, and any group's allow beats another's deny.
+func (db *DB) access_decide(resources []string, tiers [][]string, user string, resource string, operation string) bool {
+	operations := []string{operation}
+	if operation != "*" {
+		operations = append(operations, "*")
+	}
 	for _, res := range resources {
-		for _, act := range []string{operation, "*"} {
-			for _, subj := range subjects {
-				var a Access
-				if db.scan(&a, "select grant from access where subject=? and resource=? and operation=?", subj, res, act) {
-					if a.Grant != 1 {
-						audit_access_denied(user, resource, operation)
+		for _, tier := range tiers {
+			decided, granted := false, false
+			for _, subj := range tier {
+				for _, act := range operations {
+					var a Access
+					if db.scan(&a, "select grant from access where subject=? and resource=? and operation=?", subj, res, act) {
+						decided = true
+						granted = granted || a.Grant == 1
+						break
 					}
-					return a.Grant == 1
 				}
+				if granted {
+					break
+				}
+			}
+			if decided {
+				if !granted {
+					audit_access_denied(user, resource, operation)
+				}
+				return granted
 			}
 		}
 	}
@@ -199,9 +232,19 @@ func (db *DB) access_list_subject(subject string) ([]map[string]any, error) {
 	return db.rows("select subject, resource, operation, grant, granter, created from access where subject=? order by resource, operation", subject)
 }
 
-// Revoke access.
+// Revoke access: remove the rule whether it allows or denies.
 func (db *DB) access_revoke(subject string, resource string, operation string) {
 	db.exec("delete from access where subject=? and resource=? and operation=?", subject, resource, operation)
+}
+
+// access_revoke_grant removes the rule only when it is of the given kind: an
+// allow when grant is true, a deny when false. A rule of the other kind stays.
+func (db *DB) access_revoke_grant(subject string, resource string, operation string, grant bool) {
+	g := 0
+	if grant {
+		g = 1
+	}
+	db.exec("delete from access where subject=? and resource=? and operation=? and grant=?", subject, resource, operation, g)
 }
 
 // mochi.access.check(user, resource, operation) -> bool: Check if a user has access to a resource
@@ -255,6 +298,10 @@ func api_access_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	if db.access_check(owner, user, role, resource, operation) {
 		return sl.True, nil
@@ -336,6 +383,10 @@ func api_access_check_any(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	if db.access_check_any(owner, user, role, resource, operations) {
 		return sl.True, nil
@@ -390,15 +441,130 @@ func api_access_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, grant bool) (sl
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	db.access_set(subject, resource, operation, grant, granter)
 	return sl.None, nil
 }
 
-// mochi.access.revoke(subject, resource, operation) -> None: Remove an access rule
+// access_replace makes rules, operation to allow (true) or deny (false), the
+// whole of what subject holds on resource, in one transaction: a crash or a
+// failed write leaves the subject's earlier rules, never a mix or none.
+func (db *DB) access_replace(subject string, resource string, rules map[string]bool, granter string) error {
+	tx, err := db.internal.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("delete from access where subject=? and resource=?", subject, resource); err != nil {
+		return err
+	}
+	for operation, grant := range rules {
+		g := 0
+		if grant {
+			g = 1
+		}
+		if _, err := tx.Exec("insert into access ( subject, resource, operation, grant, granter, created ) values ( ?, ?, ?, ?, ?, ? )", subject, resource, operation, g, granter, now()); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for operation, grant := range rules {
+		audit_permission_changed(granter, subject, resource, operation, grant)
+	}
+	return nil
+}
+
+// mochi.access.replace(subject, resource, rules, granter) -> None: Replace every rule subject holds on resource with rules, a dict of operation to True (allow) or False (deny), in one write.
+func api_access_replace(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 4 {
+		return sl_error(fn, "syntax: <subject: string>, <resource: string>, <rules: dict of operation to bool>, <granter: string>")
+	}
+
+	subject, ok := sl.AsString(args[0])
+	if !ok || subject == "" {
+		return sl_error(fn, "invalid subject")
+	}
+
+	resource, ok := sl.AsString(args[1])
+	if !ok || resource == "" {
+		return sl_error(fn, "invalid resource")
+	}
+
+	dict, ok := args[2].(*sl.Dict)
+	if !ok {
+		return sl_error(fn, "invalid rules: expected a dict of operation to True or False")
+	}
+	if dict.Len() > access_operations_maximum {
+		return sl_error(fn, "invalid rules: at most %d", access_operations_maximum)
+	}
+	rules := map[string]bool{}
+	for _, item := range dict.Items() {
+		operation, ok := sl.AsString(item[0])
+		if !ok || operation == "" {
+			return sl_error(fn, "invalid rules: an operation is not a string")
+		}
+		grant, ok := item[1].(sl.Bool)
+		if !ok {
+			return sl_error(fn, "invalid rules: %q is not True or False", operation)
+		}
+		rules[operation] = bool(grant)
+	}
+
+	granter, ok := sl.AsString(args[3])
+	if !ok {
+		return sl_error(fn, "invalid granter")
+	}
+
+	app := principal_app(t)
+	if app == nil {
+		return sl_error(fn, "no app")
+	}
+
+	owner := principal_owner(t)
+	if owner == nil {
+		return sl_error(fn, "no owner")
+	}
+
+	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
+	defer db.close()
+	if err := db.access_replace(subject, resource, rules, granter); err != nil {
+		return sl_error(fn, "database error: %v", err)
+	}
+	return sl.None, nil
+}
+
+// mochi.access.revoke(subject, resource, operation, grant=None) -> None: Remove an access rule.
+// grant=True removes it only if it allows, grant=False only if it denies;
+// omitted, the rule is removed either way.
 func api_access_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 3 {
-		return sl_error(fn, "syntax: <subject: string>, <resource: string>, <operation: string>")
+		return sl_error(fn, "syntax: <subject: string>, <resource: string>, <operation: string>, [grant=bool]")
+	}
+
+	// grant limits the removal to one kind of rule, so "withdraw what was
+	// granted" can be said without also lifting a deny.
+	var grant *bool
+	for _, kv := range kwargs {
+		key, _ := sl.AsString(kv[0])
+		if key != "grant" {
+			return sl_error(fn, "unexpected keyword %q", key)
+		}
+		b, ok := kv[1].(sl.Bool)
+		if !ok {
+			return sl_error(fn, "invalid grant: expected True or False")
+		}
+		value := bool(b)
+		grant = &value
 	}
 
 	subject, ok := sl.AsString(args[0])
@@ -427,8 +593,16 @@ func api_access_revoke(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
-	db.access_revoke(subject, resource, operation)
+	if grant == nil {
+		db.access_revoke(subject, resource, operation)
+	} else {
+		db.access_revoke_grant(subject, resource, operation, *grant)
+	}
 	return sl.None, nil
 }
 
@@ -454,6 +628,10 @@ func api_access_clear_resource(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	db.access_clear_resource(resource)
 	return sl.None, nil
@@ -481,6 +659,10 @@ func api_access_clear_subject(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	db.access_clear_subject(subject)
 	return sl.None, nil
@@ -508,6 +690,10 @@ func api_access_list_resource(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	rows, err := db.access_list_resource(resource)
 	if err != nil {
@@ -538,6 +724,10 @@ func api_access_list_subject(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	}
 
 	db := db_app_system(owner, app)
+	if db == nil {
+		// A removed owner's (user_absent): its storage refuses every call.
+		return sl_error(fn, "no system database")
+	}
 	defer db.close()
 	rows, err := db.access_list_subject(subject)
 	if err != nil {

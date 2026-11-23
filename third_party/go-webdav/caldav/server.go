@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"path"
@@ -42,6 +43,14 @@ type Backend interface {
 	DeleteCalendarObject(ctx context.Context, path string) error
 
 	webdav.UserPrincipalBackend
+}
+
+// Changed for Mochi: CalendarDecoder is a Backend that reads a PUT body
+// itself, as one bounding what the library's decoder does not: its nesting
+// recurses without limit, and a malformed parameter panics, which answered
+// 500 where the body is the client's error.
+type CalendarDecoder interface {
+	DecodeCalendar(r io.Reader) (*ical.Calendar, error)
 }
 
 // Handler handles CalDAV HTTP requests. It can be used to create a CalDAV
@@ -681,7 +690,13 @@ func (b *backend) Put(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	// TODO: check CALDAV:max-resource-size precondition
-	cal, err := ical.NewDecoder(r.Body).Decode()
+	// Changed for Mochi: a backend that reads calendar text itself does.
+	var cal *ical.Calendar
+	if decoder, ok := b.Backend.(CalendarDecoder); ok {
+		cal, err = decoder.DecodeCalendar(r.Body)
+	} else {
+		cal, err = ical.NewDecoder(r.Body).Decode()
+	}
 	if err != nil {
 		// TODO: send CALDAV:valid-calendar-data error
 		return internal.HTTPErrorf(http.StatusBadRequest, "caldav: failed to parse iCalendar: %v", err)

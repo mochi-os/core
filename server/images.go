@@ -18,6 +18,7 @@ import (
 	sls "go.starlark.net/starlarkstruct"
 	_ "golang.org/x/image/webp"
 	"image"
+	"image/color"
 	"image/draw"
 	"image/gif"
 	"image/jpeg"
@@ -87,11 +88,13 @@ func image_kind(kind string) bool {
 }
 
 // Bound the memory one variant render can hold: the file cap covers the
-// compressed bytes, the pixel cap what they decode to. DecodeConfig is
-// consulted before image.Decode, so a small file declaring huge dimensions
-// cannot allocate.
+// compressed bytes, the decoded cap what they decode to, and the pixel cap the
+// resize's working copies, which grow with the pixels whatever their depth.
+// DecodeConfig is consulted before image.Decode, so a small file declaring huge
+// dimensions cannot allocate.
 const (
 	image_decode_pixels_maximum = 100_000_000
+	image_decode_bytes_maximum  = 400_000_000
 	image_file_bytes_maximum    = 100 << 20
 )
 
@@ -99,6 +102,40 @@ const (
 // of file bytes plus 400 MB of pixels, and the HTTP path decodes in the request
 // goroutine - so a slot here is worth half a gigabyte, not a goroutine.
 const image_render_parallel = 4
+
+// image_pixel_bytes is what one pixel of a colour model takes decoded: the
+// image type each standard decoder returns for it. YCbCr is counted at 4:4:4,
+// its largest sampling, and a model no decoder here reports at the 8 bytes of
+// the widest.
+func image_pixel_bytes(model color.Model) int64 {
+	if _, paletted := model.(color.Palette); paletted {
+		return 1
+	}
+	switch model {
+	case color.GrayModel, color.AlphaModel:
+		return 1
+	case color.Gray16Model, color.Alpha16Model:
+		return 2
+	case color.YCbCrModel:
+		return 3
+	case color.RGBAModel, color.NRGBAModel, color.CMYKModel, color.NYCbCrAModel:
+		return 4
+	}
+	return 8
+}
+
+// image_decoded_bytes is what a render of an image of this configuration holds
+// at its peak: the decoded pixels, and for YCbCr the full-size copy the resize
+// converts them to first, three bytes a pixel. The resize's other working
+// copies are as wide as the variant, not the source.
+func image_decoded_bytes(config image.Config) int64 {
+	pixels := int64(config.Width) * int64(config.Height)
+	total := pixels * image_pixel_bytes(config.ColorModel)
+	if config.ColorModel == color.YCbCrModel {
+		total += pixels * 3
+	}
+	return total
+}
 
 // image_render_wait is how long a request waits for a slot before giving up on
 // the variant. A var so tests need not wait it out.
@@ -192,6 +229,10 @@ func variant_render(path string, variant string, destinations ...string) (string
 			info("Refusing to decode image file %q for %s variant: %dx%d exceeds pixel cap", path, variant, config.Width, config.Height)
 			return "", nil
 		}
+		if decoded := image_decoded_bytes(config); decoded > image_decode_bytes_maximum {
+			info("Refusing to decode image file %q for %s variant: %dx%d decodes to %d bytes, over the cap", path, variant, config.Width, config.Height, decoded)
+			return "", nil
+		}
 	}
 
 	i, err := image_decode(b)
@@ -203,11 +244,6 @@ func variant_render(path string, variant string, destinations ...string) (string
 		return "", err
 	}
 
-	// Fix orientation according to EXIF tag before resizing
-	if orientation != 0 {
-		i = fix_orientation(i, orientation)
-	}
-
 	size := variant_size(variant)
 	t := resize.Thumbnail(size, size, i, resize.Lanczos3)
 
@@ -217,6 +253,13 @@ func variant_render(path string, variant string, destinations ...string) (string
 	// a second copy in the cache.
 	if t.Bounds() == i.Bounds() && orientation <= 1 && format == "png" && strings.EqualFold(filepath.Ext(thumb), ".png") && variant_png_plain(b, i.Bounds()) {
 		return variant_own(path, b, t, destinations)
+	}
+
+	// Turned upright as the EXIF tag says after the resize, not before: the box
+	// is square, so the variant is the same, and each step of a turn copies the
+	// variant's pixels rather than the source's.
+	if orientation != 0 {
+		t = fix_orientation(t, orientation)
 	}
 
 	if err := storage_make(filepath.Dir(thumb), 0755); err != nil {

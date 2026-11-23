@@ -121,15 +121,14 @@ func server_domain() string {
 	return domain
 }
 
-// domain_owned reports whether a user runs a domain: a route for the domain's
-// root names them as owner.
+// domain_owned reports whether a user runs a domain: the route over the
+// domain's whole (route_root) names them as owner.
 func domain_owned(user *User, name string) bool {
 	if user == nil || name == "" {
 		return false
 	}
-	db := db_open("db/domains.db")
-	owned, _ := db.exists("select 1 from routes where domain=? and path='' and owner=?", name, user.UID)
-	return owned
+	r := route_root(name)
+	return r != nil && r.Owner == user.UID
 }
 
 // handle_domains lists the domains a user may reserve a handle on: the server's
@@ -267,15 +266,28 @@ func handle_available(user *User, domain string, name string, kind string) (stri
 	return domain, name, ""
 }
 
-// handle_reserve reserves a name for a user, under the rules above.
+// handle_reserve reserves a name for a user, under the rules above. The
+// user's reservations are made one at a time, so the limit is judged on every
+// name they hold: several requests at once each passed the count before any
+// inserted. A name someone else reserves between the check and the insert is
+// answered as taken.
 func handle_reserve(user *User, domain string, name string, kind string) (*handle, error) {
+	held := lock("handles " + user.UID)
+	held.Lock()
+	defer held.Unlock()
 	domain, name, reason := handle_available(user, domain, name, kind)
 	if reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}
 	h := &handle{Domain: domain, Name: name, User: user.UID, Parent: handle_parent(name), Kind: kind, Created: time.Now().Unix()}
 	db := db_open("db/users.db")
-	db.exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?)", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
+	result, err := db.internal.Exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?) on conflict (domain, name) do nothing", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
+	if err != nil {
+		return nil, err
+	}
+	if inserted, _ := result.RowsAffected(); inserted == 0 {
+		return nil, fmt.Errorf("taken")
+	}
 	return h, nil
 }
 

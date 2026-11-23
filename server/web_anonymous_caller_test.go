@@ -34,6 +34,8 @@ var anonymous_reachable = []string{
 	"api_account_list",
 	"api_ai_prompt",
 	"api_entity_owned",
+	// The bool form of the ownership question, written for public actions.
+	"api_entity_owns",
 	"api_interests_bottom",
 	"api_interests_list",
 	"api_interests_summary",

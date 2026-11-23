@@ -168,7 +168,7 @@ func websocket_session(t *testing.T, user string) string {
 	sessions := db_open("db/sessions.db")
 	sessions.exec(`create table if not exists sessions ( code text not null primary key,
 		user text not null, expires integer not null, accessed integer not null default 0 )`)
-	sessions.exec("replace into sessions ( code, user, expires ) values ( ?, ?, ? )", code, user, now()+3600)
+	sessions.exec("replace into sessions ( code, user, expires ) values ( ?, ?, ? )", session_hash(code), user, now()+3600)
 	return code
 }
 

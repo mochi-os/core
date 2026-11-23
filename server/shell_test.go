@@ -616,7 +616,7 @@ func shell_token_test_env(t *testing.T) {
 	db_sessions := db_open("db/sessions.db")
 	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
-	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-token-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", "token-test-session", n+86400, n)
+	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-token-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", session_hash("token-test-session"), n+86400, n)
 
 	apps_lock.Lock()
 	apps["feeds"] = &App{id: "feeds"}
@@ -702,6 +702,55 @@ func TestShellTokenResponseFormat(t *testing.T) {
 	}
 }
 
+// A session that has not yet made its identity is given no menu token: one
+// minted now would last its year and start working the moment the identity
+// exists, as web_shell_token's refusal says. The login app that makes the
+// identity runs in the top window and needs none.
+func TestShellInitMintsNoMenuTokenWithoutIdentity(t *testing.T) {
+	shell_token_test_env(t)
+	n := now()
+	db_open("db/users.db").exec("insert into users (uid, username, role, created, updated) values ('u2', 'new@example.com', 'user', ?, ?)", n, n)
+	db_open("db/sessions.db").exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u2', ?, 'secret-for-new-account-12345678', ?, ?, '127.0.0.1', 'test')", session_hash("new-account-session"), n+86400, n)
+	apps_lock.Lock()
+	apps["menu"] = &App{id: "menu"}
+	apps_lock.Unlock()
+	apps_path_set("menu", "menu")
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "menu")
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/_/shell", web_shell_init)
+	menu := func(session string) string {
+		req := httptest.NewRequest("POST", "/_/shell", nil)
+		req.AddCookie(&http.Cookie{Name: "session", Value: session})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", session, w.Code, w.Body.String())
+		}
+		var resp map[string]interface{}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("%s: failed to parse response JSON: %v", session, err)
+		}
+		token, _ := resp["menuToken"].(string)
+		return token
+	}
+
+	// The control: a session with an identity gets the menu's token.
+	token := menu("token-test-session")
+	if _, app, err := jwt_verify(token); err != nil || app != "menu" {
+		t.Fatalf("a session with an identity gets the menu token: got %q (%v)", app, err)
+	}
+	if token := menu("new-account-session"); token != "" {
+		t.Errorf("THE POINT: a session with no identity is given no menu token, got %q", token)
+	}
+}
+
 // A direct entity URL, /<fingerprint>, names no app in its path: the shell
 // asks for the token by the fingerprint, and the page there is served by the
 // app for the entity's class. Without this the page runs signed out.
@@ -748,7 +797,7 @@ func TestShellInitReturnsTheme(t *testing.T) {
 	db_sessions := db_open("db/sessions.db")
 	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
-	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-theme-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", "theme-test-session", n+86400, n)
+	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-theme-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", session_hash("theme-test-session"), n+86400, n)
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -817,8 +866,8 @@ func TestShellInitReturnsIdentity(t *testing.T) {
 	db_sessions := db_open("db/sessions.db")
 	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
-	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u1', 'identity-session', 'secret-for-identity-test-1234', ?, ?, '127.0.0.1', 'test')", n+86400, n)
-	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u2', 'nobody-session', 'secret-for-nobody-test-123456', ?, ?, '127.0.0.1', 'test')", n+86400, n)
+	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u1', ?, 'secret-for-identity-test-1234', ?, ?, '127.0.0.1', 'test')", session_hash("identity-session"), n+86400, n)
+	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u2', ?, 'secret-for-nobody-test-123456', ?, ?, '127.0.0.1', 'test')", session_hash("nobody-session"), n+86400, n)
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()

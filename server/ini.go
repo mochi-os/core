@@ -136,13 +136,14 @@ const (
 // read it. parent is the directory path is in, and above what was read of it.
 // Any local account may create either file while it is missing, so a reparse
 // point, which carries the read wherever it points, anything but a regular
-// file, and an owner directories_trusted does not accept are refused. So is a
-// file with more than one name: a hard link takes the owner of the file it
-// names, which may be one a trusted account owns and the account that made the
-// link may write to. And so is one that an account directories_trustee does
-// not accept may write to, append to, delete, or change the DACL or owner of,
-// whether its DACL was given or inherited, or may delete from parent.
-func ini_refusal(path string, object directories_object, parent string, above directories_object, accounts []string) error {
+// file, and an owner directories_trusted does not accept among owners are
+// refused. So is a file with more than one name: a hard link takes the owner
+// of the file it names, which may be one a trusted account owns and the
+// account that made the link may write to. And so is one that an account
+// directories_trustee does not accept among accounts may write to, append to,
+// delete, or change the DACL or owner of, whether its DACL was given or
+// inherited, or may delete from parent.
+func ini_refusal(path string, object directories_object, parent string, above directories_object, accounts, owners []string) error {
 	if object.reparse() {
 		return fmt.Errorf("%s is a reparse point (a junction or link); remove it", path)
 	}
@@ -152,7 +153,7 @@ func ini_refusal(path string, object directories_object, parent string, above di
 	if object.links > 1 {
 		return fmt.Errorf("%s has other names (hard links); remove it and create it again", path)
 	}
-	if err := directories_owner(path, object.owner, object.account, accounts); err != nil {
+	if err := directories_owner(path, object.owner, object.account, owners); err != nil {
 		return err
 	}
 	if err := directories_rights(path, object, directories_write|directories_append|directories_delete|directories_permissions|directories_ownership, accounts); err != nil {

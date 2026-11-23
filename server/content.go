@@ -40,6 +40,15 @@ import (
 // content_id_re is the shape of a media id, ours and other servers'.
 var content_id_re = regexp.MustCompile(`^[A-Za-z0-9_-]{1,255}$`)
 
+// content_inline is the media the Matrix specification lets a download show
+// in the browser rather than save; its text and JSON types are left out,
+// since content_type_inline refuses them in this origin anyway.
+var content_inline = []string{
+	"image/jpeg", "image/gif", "image/png", "image/apng", "image/webp", "image/avif",
+	"video/mp4", "video/webm", "video/ogg", "video/quicktime",
+	"audio/mp4", "audio/webm", "audio/aac", "audio/mpeg", "audio/ogg", "audio/wave", "audio/wav", "audio/x-wav", "audio/x-pn-wav", "audio/flac", "audio/x-flac",
+}
+
 // content_tables makes the engine's table of the files its accounts sent.
 func content_tables(db *DB) {
 	db.exec("create table if not exists media (id text not null primary key, domain text not null, user text not null, type text not null, name text not null default '', size integer not null default 0, created integer not null)")

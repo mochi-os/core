@@ -13,11 +13,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -149,17 +151,18 @@ func TestRoutedEntityWinsOverBodyKey(t *testing.T) {
 	// A fresh app id, not the bearer fixture's: the version-resolution cache
 	// is keyed on (user, app id), so reusing it hands back whatever version an
 	// earlier test in this package cached.
-	var seen string
+	request_starlark()
+	star := filepath.Join(t.TempDir(), "entity.star")
+	if err := os.WriteFile(star, []byte("def action_private(a):\n    return {\"wiki\": a.input(\"wiki\")}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	version := &AppVersion{
+		Execute: []string{star},
 		Actions: map[string]AppAction{
-			":wiki/-/private": {
-				Function: "action_private",
-				internal_function: func(a *Action) {
-					seen = a.inputs["wiki"]
-				},
-			},
+			":wiki/-/private": {Function: "action_private"},
 		},
 	}
+	version.Architecture.Engine = "starlark"
 	app := &App{id: "entitytest", latest: version, versions: map[string]*AppVersion{"1.0": version}}
 	version.app = app
 
@@ -182,9 +185,13 @@ func TestRoutedEntityWinsOverBodyKey(t *testing.T) {
 
 	web_action(c, app, "-/private", entity, routing_path)
 
-	if seen == "" {
+	var answer struct {
+		Wiki string `json:"wiki"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || answer.Wiki == "" {
 		t.Fatalf("the action never ran: %d %s", w.Code, w.Body.String())
 	}
+	seen := answer.Wiki
 	if seen != routed {
 		t.Errorf("a.input(\"wiki\") = %q, want the routed entity %q - a body key repointed the action at %q", seen, routed, other)
 	}
@@ -382,9 +389,9 @@ func TestServePathRefusesDirectory(t *testing.T) {
 	}
 }
 
-// jwt_app_token signs a token the way auth_create_app_token does: the session
-// code as the kid header, the session secret as the key, and an app claim,
-// which is what the per-app gate compares.
+// jwt_app_token signs a token the way auth_create_app_token does for the
+// session a cookie names: its stored code as the kid header, the session
+// secret as the key, and an app claim, which is what the per-app gate compares.
 func jwt_app_token(uid string, app string, session string, secret string) (string, error) {
 	claims := mochi_claims{
 		User: uid,
@@ -395,6 +402,6 @@ func jwt_app_token(uid string, app string, session string, secret string) (strin
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	token.Header["kid"] = session
+	token.Header["kid"] = session_hash(session)
 	return token.SignedString([]byte(secret))
 }

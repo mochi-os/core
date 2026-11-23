@@ -861,6 +861,32 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_31.apps", versioning_schema(db_open("db/apps.db")))
 	db_upgrade_32()
 	check("db_upgrade_32.apps", versioning_schema(db_open("db/apps.db")))
+	// sessions.db's sessions and step-ups as schema 32 left them, for
+	// db_upgrade_33 to rewrite.
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create unique index sessions_code on sessions(code)")
+	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
+	db_upgrade_33()
+	check("db_upgrade_33.sessions", versioning_schema(sessions))
+	// users.db's users as schema 33 left them, for db_upgrade_34 to add the
+	// suspension to.
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0)")
+	users.exec("create unique index users_username on users (username)")
+	db_upgrade_34()
+	check("db_upgrade_34.users", versioning_schema(users))
+	db_upgrade_35()
+	check("db_upgrade_35.sessions", versioning_schema(sessions))
+	db_upgrade_36()
+	check("db_upgrade_36.sessions", versioning_schema(sessions))
+	db_upgrade_37()
+	check("db_upgrade_37.users", versioning_schema(users))
+	db_upgrade_38()
+	check("db_upgrade_38.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_39()
+	check("db_upgrade_39.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_40()
+	check("db_upgrade_40.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -996,6 +1022,49 @@ func TestSchema30KeepsSCRAMKeys(t *testing.T) {
 	db_upgrade_30()
 	if scram("old") != before || scram("new") != converted {
 		t.Error("THE POINT: the step run again changed a converted form")
+	}
+}
+
+// TestSchema34KeepsSuspensionApart: schema 34 turns an account suspended until
+// now into an active one marked suspended, leaves every other status as it
+// was, and run again changes nothing.
+func TestSchema34KeepsSuspensionApart(t *testing.T) {
+	test_bare_directory(t)
+	users := db_open("db/users.db")
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0)")
+	for uid, status := range map[string]string{"held": "suspended", "open": "active", "leaving": "closing", "moving": "pending-restore"} {
+		users.exec("insert into users (uid, username, status) values (?, ?, ?)", uid, uid+"@example.org", status)
+	}
+	check := func() {
+		t.Helper()
+		for uid, want := range map[string][2]any{"held": {"active", int64(1)}, "open": {"active", int64(0)}, "leaving": {"closing", int64(0)}, "moving": {"pending-restore", int64(0)}} {
+			row, _ := users.row("select status, suspended from users where uid=?", uid)
+			if row_string(row, "status") != want[0] || row["suspended"] != want[1] {
+				t.Errorf("THE POINT: %s is %v, want status %v suspended %v", uid, row, want[0], want[1])
+			}
+		}
+	}
+	db_upgrade_34()
+	check()
+	db_upgrade_34()
+	check()
+}
+
+// TestSchema37KeepsPasswordsUnderNoApp: schema 37 moves every minted account
+// password to no app and leaves every other token where it was.
+func TestSchema37KeepsPasswordsUnderNoApp(t *testing.T) {
+	test_bare_directory(t)
+	users := db_open("db/users.db")
+	users.exec("create table tokens (hash text primary key not null, user text not null, app text not null, name text not null default '', scopes text not null default '', action text not null default '', entity text not null default '', created integer not null, expires integer not null default 0, kind text not null default '', client text not null default '', account text not null default '', network text not null default '', jkt text not null default '', refresh text not null default '', device text not null default '', scram text not null default '', password text not null default '')")
+	users.exec("insert into tokens (hash, user, app, created, kind) values ('password', 'u', 'settings', 1, 'password')")
+	users.exec("insert into tokens (hash, user, app, created, kind) values ('own', 'u', 'feeds', 1, '')")
+	users.exec("insert into tokens (hash, user, app, created, kind) values ('signin', 'u', '', 1, 'signin')")
+	db_upgrade_37()
+	for hash, want := range map[string]string{"password": "", "own": "feeds", "signin": ""} {
+		row, _ := users.row("select app from tokens where hash=?", hash)
+		if row_string(row, "app") != want {
+			t.Errorf("THE POINT: token %s is under app %q, want %q", hash, row_string(row, "app"), want)
+		}
 	}
 }
 

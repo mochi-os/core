@@ -70,7 +70,7 @@ func TestIdentityEmailOnlyForTheLoginApp(t *testing.T) {
 		t.Fatalf("cookie caller: status %d, user %v", code, account)
 	}
 
-	token := auth_create_app_token(user.UID, session, app.id)
+	token := auth_create_app_token(user.UID, session_hash(session), app.id)
 	code, account = identity_request(t, "", "Bearer "+token)
 	if code != http.StatusOK {
 		t.Fatalf("app token: status %d", code)
@@ -83,7 +83,7 @@ func TestIdentityEmailOnlyForTheLoginApp(t *testing.T) {
 	}
 
 	login := login_stub(t)
-	token = auth_create_app_token(user.UID, session, login)
+	token = auth_create_app_token(user.UID, session_hash(session), login)
 	code, account = identity_request(t, "", "Bearer "+token)
 	if code != http.StatusOK || account["email"] != "bearer@example.com" {
 		t.Errorf("the login app's token: status %d, user %v", code, account)
@@ -95,7 +95,7 @@ func TestIdentityEmailOnlyForTheLoginApp(t *testing.T) {
 // allowed user gets the seed as before.
 func TestPermissionSeedWaitsForTheGate(t *testing.T) {
 	app, user, session := web_bearer_env(t)
-	token := auth_create_app_token(user.UID, session, app.id)
+	token := auth_create_app_token(user.UID, session_hash(session), app.id)
 	db := db_user(user, "user")
 	rows := func() int {
 		return db.integer("select count(*) from apps where app=?", app.id)

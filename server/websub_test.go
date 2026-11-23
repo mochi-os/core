@@ -428,8 +428,12 @@ func TestWebsubHub(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		api_websub_publish(thread, sl.NewBuiltin("mochi.websub.publish", nil), sl.Tuple{sl.String("t1")}, nil)
 	}
-	websub_eventually(t, "the change was not sent", func() bool { return reader.received() >= 1 })
+	websub_eventually(t, "the change was not sent", func() bool {
+		websub_work()
+		return reader.received() >= 1
+	})
 	time.Sleep(150 * time.Millisecond)
+	websub_work()
 	if reader.received() != 1 || calls.count("websub/content") != 1 {
 		t.Errorf("THE POINT: three changes in a row went out %d times", reader.received())
 	}
@@ -448,6 +452,7 @@ func TestWebsubHub(t *testing.T) {
 	reader.lock.Unlock()
 	api_websub_publish(thread, sl.NewBuiltin("mochi.websub.publish", nil), sl.Tuple{sl.String("t1")}, nil)
 	websub_eventually(t, "a subscriber that answered gone was kept", func() bool {
+		websub_work()
 		held, _ := networks_database().exists("select 1 from subscribers where callback=?", callback)
 		return !held
 	})

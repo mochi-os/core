@@ -666,10 +666,20 @@ func url_request(ctx context.Context, method string, url string, options map[str
 				return nil
 			}
 		}
-		return fmt.Errorf("redirect to %s not allowed by granted url permissions", redirect_host)
+		return &url_redirect_refused{host: redirect_host}
 	}
 
 	return c.Do(r)
+}
+
+// url_redirect_refused is a redirect url_request did not follow because no
+// granted url permission covers the host it leads to.
+type url_redirect_refused struct {
+	host string
+}
+
+func (e *url_redirect_refused) Error() string {
+	return fmt.Sprintf("redirect to %s not allowed by granted url permissions", e.host)
 }
 
 // valid checks s against a named validator type, or against match itself as a

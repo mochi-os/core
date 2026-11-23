@@ -196,7 +196,7 @@ func web_auth_restore(c *gin.Context) {
 			// Unpacked under the user's own data dir, on the same filesystem as
 			// the eventual destination, so the swap is a rename(2).
 			restore_dir = filepath.Join(data_dir, "users", uid, "restore")
-			if err := os.MkdirAll(restore_dir, 0o700); err != nil {
+			if err := storage_make(restore_dir, 0o700); err != nil {
 				part.Close()
 				user_delete(uid)
 				respond_error(c, http.StatusInternalServerError, "restore_failed", "errors.restore_failed", nil)
@@ -549,6 +549,10 @@ func restore_finish_account(uid string, manifest export_manifest, bundle string)
 	}
 	restore_handles(uid, bundle)
 	restore_hosted(uid)
+	// The restored user.db brought its own follows, which the index learns.
+	if user := user_by_uid(uid); user != nil {
+		follows_index(user, "", "")
+	}
 }
 
 // restore_hosted settles the restored user's hosted accounts, as "Export,
@@ -734,6 +738,7 @@ func restore_fediverse(user *User, row map[string]any, name string) bool {
 			deliver(user, id, "fediverse", []string{inbox}, []byte(json_encode(follow)))
 		}
 	}
+	follows_index(user, id, "")
 	info("Restore %s: fediverse account %s moved here as %s, %d follower servers told, %d follows sent again", user.UID, former, actor, len(inboxes), len(following))
 	return true
 }
@@ -809,13 +814,15 @@ func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
 		if first := strings.SplitN(filepath.ToSlash(f.Name), "/", 2)[0]; first != "" && top == "" {
 			top = first
 		}
+		// In the user's storage (storage_make), so a purge of the account
+		// as it unpacks is not undone by the rest of the bundle.
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o700); err != nil {
+			if err := storage_make(target, 0o700); err != nil {
 				return "", err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		if err := storage_make(filepath.Dir(target), 0o700); err != nil {
 			return "", err
 		}
 		in, err := f.Open()

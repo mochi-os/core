@@ -1724,17 +1724,7 @@ func clients_media(c *gin.Context, parts []string) {
 		} else {
 			name = content_name(s.h.user, server, id)
 		}
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("Content-Security-Policy", "sandbox; default-src 'none'; script-src 'none'; plugin-types application/pdf; style-src 'unsafe-inline'; object-src 'self';")
-		disposition := "attachment"
-		if strings.HasPrefix(kind, "image/") || strings.HasPrefix(kind, "video/") || strings.HasPrefix(kind, "audio/") {
-			disposition = "inline"
-		}
-		if name != "" {
-			c.Header("Content-Disposition", disposition+"; filename*=utf-8''"+url.PathEscape(name))
-		} else {
-			c.Header("Content-Disposition", disposition)
-		}
+		content_headers(c, kind, name, content_inline)
 		if file != nil {
 			// A file's id names its bytes for good, so the id is its
 			// validator; the cache's copy is touched on every read.

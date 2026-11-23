@@ -246,7 +246,8 @@ func auth_redirect_login(c *gin.Context, user *User, target string) {
 	c.Redirect(http.StatusFound, target)
 }
 
-// auth_create_app_token creates an app-scoped JWT for a session
+// auth_create_app_token creates an app-scoped JWT for a session, named as
+// sessions.code stores it (session_hash of its cookie).
 func auth_create_app_token(user_uid string, login string, app string) string {
 	return auth_create_token(user_uid, login, app, "", jwt_expiry)
 }
@@ -286,6 +287,9 @@ func auth_create_token(user_uid string, login string, app string, purpose string
 		},
 	}
 	t := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	// The stored code, readable by whoever holds the token: it names the
+	// session to jwt_verify_claims, and as a cookie it signs nothing in, since
+	// a cookie is hashed before it is looked up.
 	t.Header["kid"] = login
 	signed, err := t.SignedString([]byte(s.Secret))
 	if err != nil {
@@ -385,12 +389,9 @@ func web_auth_totp(c *gin.Context) {
 	auth_complete_login(c, user)
 }
 
-// Verify a JWT and return the user id and app claim, or -1 if invalid.
-// If the token header contains a "kid" referencing a login code, attempt to verify
-// using that login's secret. Otherwise fall back to the global secret.
-// jwt_session returns the login code a token was signed under - its `kid`
-// header, which names the session. Only meaningful for a token jwt_verify has
-// already accepted: the header alone is unauthenticated.
+// jwt_session returns the session a token was signed under - its `kid`
+// header, the session's stored code. Only meaningful for a token jwt_verify
+// has already accepted: the header alone is unauthenticated.
 func jwt_session(token string) string {
 	parsed, _, err := new(jwt.Parser).ParseUnverified(token, &mochi_claims{})
 	if err != nil {
@@ -400,17 +401,23 @@ func jwt_session(token string) string {
 	return kid
 }
 
+// jwt_verify verifies an ordinary app token and returns its user and app. A
+// token minted for a narrower purpose is refused: the asset token travels in
+// URLs and is honoured only where a caller reads the purpose and judges it.
 func jwt_verify(token_string string) (string, string, error) {
 	claims, err := jwt_verify_claims(token_string)
 	if err != nil {
 		return "", "", err
 	}
+	if claims.Purpose != "" {
+		return "", "", errors.New("token minted for another purpose")
+	}
 	return claims.User, claims.App, nil
 }
 
-// jwt_verify_claims is jwt_verify with the whole claim set, for the callers
-// that need more than the user and the app - the purpose, which decides what
-// the token may be used for.
+// jwt_verify_claims is jwt_verify with the whole claim set and no judgement
+// of the purpose, for the callers that decide what each purpose may do
+// (web_action, websocket_authenticate, web_session_held).
 func jwt_verify_claims(token_string string) (*mochi_claims, error) {
 	// First parse the token without verification to read header/kid
 	token, _, err := new(jwt.Parser).ParseUnverified(token_string, &mochi_claims{})
@@ -418,7 +425,7 @@ func jwt_verify_claims(token_string string) (*mochi_claims, error) {
 		return nil, err
 	}
 
-	// Require kid header (login code) to look up per-login secret
+	// Require kid header (the session's stored code) to look up per-login secret
 	kid, ok := token.Header["kid"].(string)
 	if !ok || kid == "" {
 		return nil, errors.New("token missing kid header referencing login code")

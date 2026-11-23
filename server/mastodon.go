@@ -182,9 +182,10 @@ func mastodon_address(acct string, host string) string {
 	return "@" + acct
 }
 
-// mastodon_owned reports whether an account's address lies on the server, the
-// host Mochi reached it at.
-func mastodon_owned(address string, server string) bool {
+// linked_owned reports whether an account's address lies on the server, the
+// host Mochi reached it at: a server a linked account is on may name only an
+// account of its own.
+func linked_owned(address string, server string) bool {
 	u, err := url.Parse(address)
 	return err == nil && server != "" && (u.Scheme == "https" || u.Scheme == "http") && strings.EqualFold(u.Host, server)
 }
@@ -211,7 +212,7 @@ func mastodon_profile(ctx context.Context, l *linked) (*linked_profile, error) {
 	// The account's address is its identity here, the one a sign-in with it is
 	// known by, so a server may name only an account of its own: one naming
 	// an account elsewhere would sign in as whoever that account belongs to.
-	if !mastodon_owned(account.URL, l.get("server")) {
+	if !linked_owned(account.URL, l.get("server")) {
 		return nil, fmt.Errorf("the server named an account on another server: %s", account.URL)
 	}
 	l.set("account", account.ID)

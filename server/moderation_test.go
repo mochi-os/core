@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -257,5 +259,95 @@ func TestBlockRefusesWhatIsNotADomain(t *testing.T) {
 	load_core_labels()
 	if label := resolve_core_label("en", "errors.block_invalid", nil); label == "" || label == "errors.block_invalid" {
 		t.Errorf("the refusal has no words: %q", label)
+	}
+}
+
+// TestMuteRemoveReadsAsAddKeeps: unmuting reads the person as muting does, so
+// an XMPP address written otherwise unmutes them; a mute kept in a form the
+// reading refuses is removed as given.
+func TestMuteRemoveReadsAsAddKeeps(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	app := create_external_app("app4")
+	thread := create_test_thread(alice, app)
+	permission_grant(alice, app.id, "accounts/write")
+	db := db_user(alice, "user")
+	muted := func(actor string) bool {
+		found, _ := db.exists("select 1 from muted where actor=?", actor)
+		return found
+	}
+
+	if _, err := api_account_mute_add(thread, fn, sl.Tuple{sl.String("xmpp:Carol@Remote.Example")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !muted("xmpp:carol@remote.example") {
+		t.Fatal("CONTROL: the mute was not kept as the XMPP engine keeps the address")
+	}
+	if _, err := api_account_mute_remove(thread, fn, sl.Tuple{sl.String(" xmpp:CAROL@remote.example ")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if muted("xmpp:carol@remote.example") {
+		t.Error("THE POINT: an XMPP address written otherwise did not unmute the person muted")
+	}
+
+	db.exec("insert into muted (actor, created) values ('http://plain.example/u/dave', 1)")
+	saved := url_allow_private
+	url_allow_private = false
+	defer func() { url_allow_private = saved }()
+	if _, ok := actor_target("http://plain.example/u/dave"); ok {
+		t.Fatal("CONTROL: actor_target takes the http id")
+	}
+	if _, err := api_account_mute_remove(thread, fn, sl.Tuple{sl.String("http://plain.example/u/dave")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if muted("http://plain.example/u/dave") {
+		t.Error("THE POINT: a mute kept in a form actor_target refuses was not removed")
+	}
+}
+
+// TestBlockEndsFollowsAtTheirServer: blocking a person sends their server the
+// Undo of each Follow a hosted fediverse account sent them and a Reject of
+// theirs, as their server reads one; a Bluesky account's follow is not the
+// fediverse's to undo; and what the client interface kept of them is
+// forgotten.
+func TestBlockEndsFollowsAtTheirServer(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	db := db_user(alice, "user")
+	follow := "https://example.com/~f1/follows/x1"
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, ?, 1, 1)", bob.id, bob.inbox, follow)
+	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, 'https://remote.example/inbox', 1)", bob.id, bob.inbox)
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('b1', ?, 'https://remote.example/u/bob/inbox', 'at://did:plc:alice/app.bsky.graph.follow/1', 1, 1)", bob.id)
+	db_user_brief(alice, "networks").exec("insert into snapshots (kind, key, document, created, updated) values ('account', ?, '{}', 1, 1)", bob.id)
+
+	blocked_add(alice, bob.id)
+
+	rows, _ := networks_database().rows("select account, inbox, body from deliveries order by rowid")
+	sent := map[string]map[string]any{}
+	for _, row := range rows {
+		var activity map[string]any
+		json.Unmarshal([]byte(row_string(row, "body")), &activity)
+		if row_string(row, "account") != "f1" || row_string(row, "inbox") != bob.inbox {
+			t.Errorf("THE POINT: %v sent as %s to %s", activity["type"], row_string(row, "account"), row_string(row, "inbox"))
+		}
+		sent[fmt.Sprint(activity["type"])] = activity
+	}
+	if len(rows) != 2 {
+		t.Errorf("THE POINT: %d activities sent, want the Undo and the Reject: %v", len(rows), sent)
+	}
+	undo := sent["Undo"]
+	undone, _ := undo["object"].(map[string]any)
+	if undo == nil || undo["actor"] != "https://example.com/~f1" || undone["id"] != follow || undone["type"] != "Follow" || undone["object"] != bob.id {
+		t.Errorf("THE POINT: the Undo = %v", undo)
+	}
+	reject := sent["Reject"]
+	rejected, _ := reject["object"].(map[string]any)
+	if reject == nil || reject["actor"] != "https://example.com/~f1" || rejected["type"] != "Follow" || rejected["actor"] != bob.id || rejected["object"] != "https://example.com/~f1" {
+		t.Errorf("THE POINT: the Reject = %v", reject)
+	}
+	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", bob.id, bob.id); found {
+		t.Error("a blocked person stayed followed or a follower")
+	}
+	if found, _ := db_user_brief(alice, "networks").exists("select 1 from snapshots where kind='account' and key=?", bob.id); found {
+		t.Error("THE POINT: what the client interface kept of a blocked person was not forgotten")
 	}
 }

@@ -1128,13 +1128,15 @@ func structured_string(value string) string {
 // its key is heard at once and a stream of forged signatures costs its server
 // one fetch a minute. A failed fetch is remembered for an hour, except a
 // refusal by our own limiter, which says nothing about the key. Bounded as the
-// resolve cache is.
+// resolve cache is. A key's owner is kept only once confirmed: the owner's own
+// document, served at its own id, lists the key.
 const signature_key_maximum = 10000
 const signature_key_refresh = time.Minute
 
 type signature_key_entry struct {
 	public    string
-	owner     string // the actor the document the key was read from names
+	owner     string // the actor whose own document lists the key, confirmed
+	claimed   string // the actor the key's document names, not yet confirmed
 	expires   time.Time
 	refreshed time.Time
 	signed    bool
@@ -1220,7 +1222,7 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 
 // signature_key_keep fetches a key and keeps what was learnt of it.
 func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, error) {
-	public, owner, err := signature_key_read(ctx, key_id)
+	public, owner, claimed, err := signature_key_read(ctx, key_id)
 
 	signature_keys_lock.Lock()
 	defer signature_keys_lock.Unlock()
@@ -1233,7 +1235,7 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 	var limited *RateLimitError
 	switch {
 	case err == nil:
-		signature_keys[key_id] = signature_key_entry{public: public, owner: owner, expires: now.Add(resolve_cache_success), refreshed: entry.refreshed}
+		signature_keys[key_id] = signature_key_entry{public: public, owner: owner, claimed: claimed, expires: now.Add(resolve_cache_success), refreshed: entry.refreshed}
 	case errors.As(err, &limited):
 		// Refused by our own limiter: nothing was learnt about the key.
 	case found && entry.public != "" && now.Before(entry.expires):
@@ -1245,58 +1247,129 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 	return public, err
 }
 
-// signature_key_read reads the key from the actor document, uncached, with the
-// owner the document names for it, empty where it names none.
-func signature_key_read(ctx context.Context, key_id string) (string, string, error) {
-	key, err := signature_key_document(ctx, key_id)
+// signature_key_read reads the key from its document, uncached, with the actor
+// it is confirmed to be, where the document is that actor's own, and the actor
+// the document names for it, empty where it names none.
+func signature_key_read(ctx context.Context, key_id string) (string, string, string, error) {
+	key, confirmed, err := signature_key_lookup(ctx, key_id)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	public, _ := key["publicKeyPem"].(string)
-	if public == "" {
-		return "", "", fmt.Errorf("actor document carries no key %s", key_id)
+	claimed, _ := key["owner"].(string)
+	owner := ""
+	if confirmed {
+		owner = claimed
 	}
-	owner, _ := key["owner"].(string)
-	return public, owner, nil
+	return public, owner, claimed, nil
 }
 
-// signature_key_owner reads the owner the actor document names for a key: the
-// actor the key signs for. Asked only when the key's URL is not the actor's
-// own, as GoToSocial's is not, so once for each activity such a server sends:
-// the owner named by the document the kept key was read from is taken, and
-// the document is read again only where none was kept, so a burst of
-// activities costs the budget of requests to their server nothing more.
-func signature_key_owner(ctx context.Context, key_id string) (string, error) {
+// signature_key_owner reads whose a key that verified a signature is: owner,
+// the actor confirmed as its own, and claimed, the actor the key's document
+// names, which stands for nothing until that actor's own document lists the
+// key (signature_key_listed). Read from the key kept where it is the one that
+// verified, so a burst of activities costs the budget of requests to their
+// server nothing more, and else from the key's document again.
+func signature_key_owner(ctx context.Context, key_id string, public string) (string, string, error) {
 	signature_keys_lock.Lock()
 	entry, found := signature_keys[key_id]
 	signature_keys_lock.Unlock()
-	if found && entry.public != "" && entry.owner != "" && time.Now().Before(entry.expires) {
-		return entry.owner, nil
+	if found && time.Now().Before(entry.expires) && (entry.owner != "" || entry.claimed != "") && key_same(entry.public, public) {
+		return entry.owner, entry.claimed, nil
 	}
-	key, err := signature_key_document(ctx, key_id)
+	read, owner, claimed, err := signature_key_read(ctx, key_id)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	owner, _ := key["owner"].(string)
-	if owner == "" {
-		return "", fmt.Errorf("key %s names no owner", key_id)
+	if !key_same(read, public) {
+		return "", "", fmt.Errorf("key %s is not the one that signed", key_id)
 	}
-	return owner, nil
+	return owner, claimed, nil
+}
+
+// signature_key_listed says whether an actor's own document lists a key: the
+// document at the actor's id, naming that id as its own, carries an entry
+// whose id is the keyId and whose key is the one given, owned by the actor
+// where it names an owner. The error is why the document could not be read.
+func signature_key_listed(ctx context.Context, actor string, key_id string, public string) (bool, error) {
+	body, err := resolve_fetch(ctx, actor, "application/activity+json, application/ld+json")
+	if err != nil {
+		return false, err
+	}
+	var document struct {
+		ID        string `json:"id"`
+		PublicKey any    `json:"publicKey"`
+	}
+	if err := json.Unmarshal(body, &document); err != nil || document.ID != actor {
+		return false, nil
+	}
+	for _, item := range object_list_any(document.PublicKey) {
+		key, _ := item.(map[string]any)
+		id, _ := key["id"].(string)
+		pem, _ := key["publicKeyPem"].(string)
+		owner, _ := key["owner"].(string)
+		if id == key_id && key_same(pem, public) && (owner == "" || owner == actor) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// signature_key_confirm keeps the owner confirmed for a key, while the key
+// kept is the one confirmed.
+func signature_key_confirm(key_id string, public string, owner string) {
+	signature_keys_lock.Lock()
+	defer signature_keys_lock.Unlock()
+	if entry, found := signature_keys[key_id]; found && key_same(entry.public, public) {
+		entry.owner = owner
+		signature_keys[key_id] = entry
+	}
+}
+
+// key_same says whether two PEM public keys are the same key, however each
+// is written.
+func key_same(a string, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.TrimSpace(a) == strings.TrimSpace(b) {
+		return true
+	}
+	x, err := key_public(a)
+	if err != nil {
+		return false
+	}
+	y, err := key_public(b)
+	if err != nil {
+		return false
+	}
+	equal, ok := x.(interface{ Equal(crypto.PublicKey) bool })
+	return ok && equal.Equal(y)
 }
 
 // signature_key_document fetches the document a keyId names - the actor
 // document, or the key's own document as some servers serve it - and returns
-// the key entry whose id is the keyId, or the only one. An http keyId is
-// accepted on a loopback host under the development switch that admits private
-// addresses, for a stand-in server under test.
+// the key entry whose id is the keyId, or the only one of a document at its
+// own id. An http keyId is accepted on a loopback host under the development
+// switch that admits private addresses, for a stand-in server under test.
 func signature_key_document(ctx context.Context, key_id string) (map[string]any, error) {
+	key, _, err := signature_key_lookup(ctx, key_id)
+	return key, err
+}
+
+// signature_key_lookup is signature_key_document, saying as well whether the
+// key's owner is confirmed by the document: it is the owner's own, served at
+// the id it names, and lists the key. A key's own document confirms nothing,
+// nor does an actor's document fetched at another address than its id, as
+// GoToSocial serves one at the key's.
+func signature_key_lookup(ctx context.Context, key_id string) (map[string]any, bool, error) {
 	if !strings.HasPrefix(key_id, "https://") && !(url_allow_private && strings.HasPrefix(key_id, "http://")) {
-		return nil, fmt.Errorf("keyId is not an https URL")
+		return nil, false, fmt.Errorf("keyId is not an https URL")
 	}
 	address, _, _ := strings.Cut(key_id, "#")
 	body, err := resolve_fetch(ctx, address, "application/activity+json, application/ld+json")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var document struct {
 		ID        string `json:"id"`
@@ -1305,31 +1378,32 @@ func signature_key_document(ctx context.Context, key_id string) (map[string]any,
 		PublicKey any    `json:"publicKey"`
 	}
 	if err := json.Unmarshal(body, &document); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	// The document may be the key itself.
-	if document.Pem != "" && (document.ID == key_id || document.ID == "") {
-		return map[string]any{"id": document.ID, "owner": document.Owner, "publicKeyPem": document.Pem}, nil
+	if document.ID == "" {
+		return nil, false, fmt.Errorf("the document at %s names no id", address)
 	}
-	var keys []any
-	switch value := document.PublicKey.(type) {
-	case map[string]any:
-		keys = []any{value}
-	case []any:
-		keys = value
+	// The document may be the key itself, at its own id.
+	if document.Pem != "" {
+		if document.ID != key_id && document.ID != address {
+			return nil, false, fmt.Errorf("the key at %s names another id, %s", address, document.ID)
+		}
+		return map[string]any{"id": document.ID, "owner": document.Owner, "publicKeyPem": document.Pem}, false, nil
 	}
+	keys := object_list_any(document.PublicKey)
+	own := document.ID == address
 	for _, item := range keys {
 		key, _ := item.(map[string]any)
-		if id, _ := key["id"].(string); id == key_id || (id == "" && len(keys) == 1) {
+		if id, _ := key["id"].(string); id == key_id || (id == "" && len(keys) == 1 && own) {
 			if public, _ := key["publicKeyPem"].(string); public != "" {
-				if _, set := key["owner"]; !set && document.ID != "" {
+				if _, set := key["owner"]; !set {
 					key["owner"] = document.ID
 				}
-				return key, nil
+				return key, own && key["owner"] == document.ID, nil
 			}
 		}
 	}
-	return nil, fmt.Errorf("actor document carries no key %s", key_id)
+	return nil, false, fmt.Errorf("actor document carries no key %s", key_id)
 }
 
 // === Starlark API ===

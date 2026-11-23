@@ -24,10 +24,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
 	rd "runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -198,6 +200,36 @@ func mastodon_snapshot_get(user *User, kind string, key string) map[string]any {
 	var document map[string]any
 	json.Unmarshal([]byte(row_string(row, "document")), &document)
 	return document
+}
+
+// mastodon_snapshot_age is how long a status or a person clients were shown
+// is kept unshown.
+const mastodon_snapshot_age = 30 * 86400
+
+// mastodon_snapshots_prune lets go of what the user's clients were shown and
+// have not been shown for mastodon_snapshot_age: the Notes and comments kept
+// as statuses, and the people kept as accounts, except those the user's
+// accounts follow, are followed by, block or mute, whom their lists show from
+// what is kept. Statuses of other keys are read from their apps each time
+// and kept no more, so those kept before go at once.
+func mastodon_snapshots_prune(user *User) {
+	cutoff := now() - mastodon_snapshot_age
+	networks := db_user(user, "networks")
+	defer networks.close()
+	networks.exec("delete from snapshots where kind='status' and (updated<? or (key not like 'note:%' and key not like 'comment:%'))", cutoff)
+	rows, _ := networks.rows("select key from snapshots where kind='account' and updated<?", cutoff)
+	if len(rows) == 0 {
+		return
+	}
+	db := db_user(user, "user")
+	defer db.close()
+	for _, row := range rows {
+		key := row_string(row, "key")
+		if kept, _ := db.exists("select 1 from followers where actor=? union all select 1 from following where actor=? union all select 1 from blocked where actor=? union all select 1 from muted where actor=?", key, key, key, key); kept {
+			continue
+		}
+		networks.exec("delete from snapshots where kind='account' and key=? and updated<?", key, cutoff)
+	}
 }
 
 // === Routing ===
@@ -678,10 +710,13 @@ func mastodon_own(s *mastodon_session, source bool) map[string]any {
 	if image, ok := document["image"].(map[string]any); ok {
 		header, _ = image["url"].(string)
 	}
-	fields := []any{}
+	// A field's value as the account shows it, and as plain text in the
+	// source a client edits.
+	fields, plain := []any{}, []any{}
 	if attachments, ok := document["attachment"].([]map[string]any); ok {
 		for _, f := range attachments {
 			fields = append(fields, map[string]any{"name": f["name"], "value": f["value"], "verified_at": nil})
+			plain = append(plain, map[string]any{"name": f["name"], "value": strip_tags(fmt.Sprint(f["value"])), "verified_at": nil})
 		}
 	}
 	created := a.Created
@@ -720,7 +755,7 @@ func mastodon_own(s *mastodon_session, source bool) map[string]any {
 		out["last_status_at"] = time.Unix(last, 0).UTC().Format("2006-01-02")
 	}
 	if source {
-		out["source"] = map[string]any{"privacy": "public", "sensitive": false, "language": "", "note": strip_tags(note), "fields": fields, "follow_requests_count": 0, "hide_collections": false, "discoverable": document["discoverable"], "indexable": document["indexable"]}
+		out["source"] = map[string]any{"privacy": "public", "sensitive": false, "language": "", "note": strip_tags(note), "fields": plain, "follow_requests_count": 0, "hide_collections": false, "discoverable": document["discoverable"], "indexable": document["indexable"]}
 		out["role"] = map[string]any{"id": "-99", "name": "", "permissions": "0", "color": "", "highlighted": false}
 	}
 	mastodon_snapshot(s.user, "account", s.actor, out)
@@ -972,15 +1007,14 @@ func mastodon_accounts_dispatch(c *gin.Context, s *mastodon_session, version str
 		c.JSON(http.StatusOK, out)
 		return true
 	case "POST v1/domain_blocks", "DELETE v1/domain_blocks":
-		domain := strings.ToLower(strings.TrimSpace(mastodon_read(c).text("domain")))
-		if domain == "" || strings.ContainsAny(domain, "/ @") {
-			mastodon_error(c, http.StatusUnprocessableEntity, "Validation failed: Domain is invalid")
-			return true
-		}
+		domain := mastodon_read(c).text("domain")
 		if method == "POST" {
-			db_user_brief(s.user, "user").exec("insert or ignore into blocks (domain, created) values (?, ?)", domain, now())
+			if err := block_add(db_user_brief(s.user, "user"), domain); err != nil {
+				mastodon_error(c, http.StatusUnprocessableEntity, "Validation failed: Domain is invalid")
+				return true
+			}
 		} else {
-			db_user_brief(s.user, "user").exec("delete from blocks where domain=?", domain)
+			block_remove(db_user_brief(s.user, "user"), domain)
 		}
 		c.JSON(http.StatusOK, map[string]any{})
 		return true
@@ -1037,21 +1071,181 @@ func mastodon_accounts_dispatch(c *gin.Context, s *mastodon_session, version str
 	return false
 }
 
-// mastodon_update_credentials changes what the account shows: its name, its
-// description and its links. Its picture and banner are the profile's, set
-// in Mochi.
+// mastodon_update_credentials changes what a client may change of the
+// account: its name, and whether it is marked a bot. Its description, links,
+// picture and banner are the profile's and whether it is listed the user's,
+// set in Mochi, and it takes every follower: a request changing one of those
+// is refused, and nothing it asks is changed; one sending them as they stand,
+// as clients send a whole form, is not.
 func mastodon_update_credentials(c *gin.Context, s *mastodon_session) {
 	in := mastodon_read(c)
+	var name *string
 	if in.has("display_name") {
-		name := strings.TrimSpace(in.text("display_name"))
-		if len(name) > 100 {
+		label := strings.TrimSpace(in.text("display_name"))
+		if len(label) > 100 {
 			mastodon_error(c, http.StatusUnprocessableEntity, "Validation failed: Display name is too long")
 			return
 		}
-		db_user_brief(s.user, "user").account_set(s.account, map[string]any{"label": name})
-		s.row = account_hosted_get(s.user, s.account)
+		name = &label
 	}
+	if refused := mastodon_credentials_refused(c, in, mastodon_own(s, true)); refused != "" {
+		mastodon_error(c, http.StatusUnprocessableEntity, "Validation failed: "+refused)
+		return
+	}
+	var automated *bool
+	if in.has("bot") {
+		bot := in.flag("bot")
+		automated = &bot
+	}
+	mastodon_credentials_set(s.user, s.account, name, automated)
+	s.row = account_hosted_get(s.user, s.account)
 	c.JSON(http.StatusOK, mastodon_own(s, true))
+}
+
+// mastodon_credentials_refused is why a request to change the account asks
+// what a client may not change, given the account as it stands, or "".
+func mastodon_credentials_refused(c *gin.Context, in *mastodon_input, current map[string]any) string {
+	lines := func(text string) string {
+		return strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
+	}
+	source, _ := current["source"].(map[string]any)
+	if note := lines(in.text("note")); in.has("note") && note != lines(mastodon_string(source, "note")) && note != lines(mastodon_string(current, "note")) {
+		return "The bio is set in Mochi"
+	}
+	if given, found := mastodon_fields_given(in); found && !mastodon_fields_same(given, current["fields"]) {
+		return "The profile's links are set in Mochi"
+	}
+	for _, field := range [][2]string{{"avatar", "The avatar"}, {"header", "The header"}} {
+		if in.text(field[0]) != "" || (c.Request.MultipartForm != nil && len(c.Request.MultipartForm.File[field[0]]) > 0) {
+			return field[1] + " is set in Mochi"
+		}
+	}
+	if in.has("locked") && in.flag("locked") {
+		return "Follow requests are not used in Mochi"
+	}
+	for _, field := range []string{"discoverable", "indexable"} {
+		if in.has(field) && in.flag(field) != (current[field] == true) {
+			return "Whether the account is listed is set in Mochi"
+		}
+	}
+	return ""
+}
+
+// mastodon_fields_given are the profile fields a request sends, in their
+// order, each its name and value, those left blank left out; and whether it
+// sends any. Clients send them as a JSON list or a JSON object by position,
+// or as a form's fields_attributes[position][name] and [value].
+func mastodon_fields_given(in *mastodon_input) ([][2]string, bool) {
+	var out [][2]string
+	add := func(name string, value string) {
+		name, value = strings.TrimSpace(name), strings.TrimSpace(value)
+		if name != "" || value != "" {
+			out = append(out, [2]string{name, value})
+		}
+	}
+	if in.json != nil {
+		switch given := in.json["fields_attributes"].(type) {
+		case []any:
+			for _, raw := range given {
+				field, _ := raw.(map[string]any)
+				add(mastodon_string(field, "name"), mastodon_string(field, "value"))
+			}
+			return out, true
+		case map[string]any:
+			positions := slices.Collect(maps.Keys(given))
+			slices.SortFunc(positions, func(a string, b string) int {
+				x, _ := strconv.Atoi(a)
+				y, _ := strconv.Atoi(b)
+				return x - y
+			})
+			for _, position := range positions {
+				field, _ := given[position].(map[string]any)
+				add(mastodon_string(field, "name"), mastodon_string(field, "value"))
+			}
+			return out, true
+		}
+		return nil, false
+	}
+	positions := map[int]bool{}
+	found := false
+	for key := range in.values {
+		inner, ok := strings.CutPrefix(key, "fields_attributes[")
+		if !ok {
+			continue
+		}
+		found = true
+		if position, err := strconv.Atoi(strings.SplitN(inner, "]", 2)[0]); err == nil {
+			positions[position] = true
+		}
+	}
+	for _, position := range slices.Sorted(maps.Keys(positions)) {
+		prefix := "fields_attributes[" + strconv.Itoa(position) + "]"
+		add(in.text(prefix+"[name]"), in.text(prefix+"[value]"))
+	}
+	// The form of a list, fields_attributes[][name], pairs by order.
+	names, values := in.values["fields_attributes[][name]"], in.values["fields_attributes[][value]"]
+	for i := range max(len(names), len(values)) {
+		name, value := "", ""
+		if i < len(names) {
+			name = names[i]
+		}
+		if i < len(values) {
+			value = values[i]
+		}
+		add(name, value)
+	}
+	return out, found
+}
+
+// mastodon_fields_same says whether the fields a request sends are the
+// account's as they stand: each its name, and its value as the account
+// shows it or as plain text.
+func mastodon_fields_same(given [][2]string, current any) bool {
+	held, _ := current.([]any)
+	if len(given) != len(held) {
+		return false
+	}
+	for i, raw := range held {
+		field, _ := raw.(map[string]any)
+		value := mastodon_string(field, "value")
+		if given[i][0] != strings.TrimSpace(mastodon_string(field, "name")) || (given[i][1] != strings.TrimSpace(value) && given[i][1] != strings.TrimSpace(strip_tags(value))) {
+			return false
+		}
+	}
+	return true
+}
+
+// mastodon_credentials_set changes what an app may change of a hosted
+// account: its label, which its document shows as its name, and whether it
+// is marked automated, which the fediverse shows as a Service; nil leaves
+// one as it stands. Other networks are told where either changed.
+func mastodon_credentials_set(user *User, account string, label *string, automated *bool) {
+	db := db_user(user, "user")
+	defer db.close()
+	row, _ := db.row("select label, data from accounts where id=?", account)
+	if row == nil {
+		return
+	}
+	updates := map[string]any{}
+	if label != nil && *label != row_string(row, "label") {
+		updates["label"] = *label
+	}
+	if automated != nil {
+		data := account_data(row)
+		if held, _ := data["automated"].(bool); held != *automated {
+			if *automated {
+				data["automated"] = true
+			} else {
+				delete(data, "automated")
+			}
+			updates["data"] = json_encode(data)
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	db.account_set(account, updates)
+	account_changed(user, account)
 }
 
 // mastodon_relationship is the account's standing with someone.

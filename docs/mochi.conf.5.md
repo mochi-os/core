@@ -31,7 +31,8 @@ output, so the effective configuration is safe to copy into bug reports.
 
 **cache** = *path*
 :   Cache directory. Defaults to */var/cache/mochi*. Safe to delete; will
-    be recreated.
+    be recreated. On Windows the server empties it the first time it
+    locks it.
 
 **data** = *path*
 :   Data directory. Defaults to */var/lib/mochi*. Holds peer identity,
@@ -39,8 +40,11 @@ output, so the effective configuration is safe to copy into bug reports.
     attachments, and installed app code. Treat as essential for backups.
     On Windows it defaults to *%ProgramData%\Mochi\data*, and the server
     refuses one that is a junction or link: name the directory it leads to
-    here instead. The server keeps an empty file, *.keep*, in it on Windows,
-    and in the cache directory; leave it there.
+    here instead, and a volume mounted in a folder by its
+    *\\\\?\\Volume{...}\\* path. It refuses the root of a volume or a share,
+    for the data and the cache directory alike. The server keeps an empty
+    file, *.keep*, in it on Windows, and in the cache directory; leave it
+    there.
 
 **ensure** = **true** | **false**
 :   When **true**, the server starts as root, creates and chowns the
@@ -58,13 +62,29 @@ output, so the effective configuration is safe to copy into bug reports.
 ## [web]
 
 **ports** = *port*[,*port*...]
-:   Comma-separated list of ports to bind. If a port is **443** or **8443**
-    the listener serves HTTPS using auto-provisioned certificates managed
-    through the Domains UI; otherwise plain HTTP. Required (no default).
+:   Comma-separated list of ports to bind. Port **443** serves HTTPS, with
+    certificates provisioned automatically for the domains registered
+    through the Domains UI, when at least one domain is registered as the
+    server starts; without one it is skipped. Every other port serves plain
+    HTTP. HTTPS is served on 443 only, the one port certificate validation
+    reaches. While it is served, port **80** answers certificate validation
+    and redirects every other request to HTTPS, whether or not it is
+    listed, and is never also a plain listener. When unset, *port* is used.
+
+**port** = *port*
+:   The one port to bind when *ports* is not set. Defaults to **80**. **0**
+    serves no web listener at all.
 
 **listen** = *address*
-:   Bind address, e.g. *127.0.0.1* to limit to loopback. Defaults to all
-    interfaces.
+:   Bind address for every listener, HTTPS and port 80 included, e.g.
+    *127.0.0.1* to limit to loopback. Defaults to all interfaces.
+
+**domain** = *name*
+:   The server's own host name. It is registered as a verified domain at
+    startup, so HTTPS can be served for it on first boot; it names the
+    server in absolute links such as the sitemap's; and it is the domain
+    hosted accounts take their handles under. Empty or **localhost**
+    means none. Defaults to empty.
 
 **acme** = *url*
 :   ACME directory to obtain certificates from. Defaults to empty, meaning
@@ -200,7 +220,9 @@ the sending host, or the mail will be filed as spam.
     may read, and one on a volume that keeps no access control lists. Every
     local account may read what is in *%ProgramData%\Mochi* itself, so keep
     the keys in the data directory, or in a directory only SYSTEM and the
-    Administrators group may read.
+    Administrators group may read. Copy a key there rather than moving it: a
+    moved file keeps the permissions it had, until **icacls** "*path*"
+    **/reset** gives it those of its new directory.
 
 ## [starlark]
 
@@ -366,14 +388,15 @@ Local-relay config (host postfix on loopback with snake-oil cert):
     while it is missing, so at each start the server refuses to start if
     *mochi.conf*, or the default when it is about to copy it, is a junction
     or link, is not a regular file, has other names (hard links), or is
-    owned by an account other than
-    SYSTEM, TrustedInstaller, the Administrators group, the account the
-    server runs as and the account the Mochi service runs as, naming the file
-    and its owner. A user in the Administrators group is not trusted as an
-    owner. Remove the file, or make the Administrators group its owner from
-    an elevated command prompt with **icacls** "*path*" **/setowner
-    \*S-1-5-32-544**, and start the server again. A configuration named with
-    **-f** elsewhere is not checked.
+    owned by an account other than SYSTEM, TrustedInstaller, the
+    Administrators group, the account the Mochi service runs as, the
+    account the server runs as when it runs neither as LocalSystem nor
+    elevated, and the owner the server's process gives what it creates,
+    naming the file and its owner. A user in the Administrators group is
+    not otherwise trusted as an owner. Remove the file, or make the
+    Administrators group its owner from an elevated command prompt with
+    **icacls** "*path*" **/setowner \*S-1-5-32-544**, and start the server
+    again. A configuration named with **-f** elsewhere is not checked.
 
 # SEE ALSO
 

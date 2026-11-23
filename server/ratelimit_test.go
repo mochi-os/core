@@ -7,9 +7,12 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
+
+	sl "go.starlark.net/starlark"
 )
 
 // reset drops an account's throttle unconditionally, for test cleanup:
@@ -277,6 +280,78 @@ func TestRateLimitURLConfig(t *testing.T) {
 	}
 	if rate_limit_url.window != 60 {
 		t.Errorf("rate_limit_url.window = %d, want 60", rate_limit_url.window)
+	}
+}
+
+// An app serving many users through one installation declares its outbound
+// URL budget in app.json under limits.url. url_budget reads it, bounded by
+// url_budget_maximum, and falls back to the default for an app declaring none;
+// url_admit holds each app to its own version's figure.
+func TestRateLimitURLBudget(t *testing.T) {
+	version := func(manifest string) *AppVersion {
+		var av AppVersion
+		if err := json.Unmarshal([]byte(manifest), &av); err != nil {
+			t.Fatalf("app.json %s: %v", manifest, err)
+		}
+		return &av
+	}
+
+	cases := []struct {
+		manifest string
+		budget   int
+	}{
+		{`{"limits": {"url": 600}}`, 600},
+		{`{}`, rate_limit_url.limit},
+		{`{"limits": {}}`, rate_limit_url.limit},
+		{`{"limits": {"url": 0}}`, rate_limit_url.limit},
+		{`{"limits": {"url": -5}}`, rate_limit_url.limit},
+		{`{"limits": {"url": 1000000}}`, url_budget_maximum},
+	}
+	for _, c := range cases {
+		if got := url_budget(version(c.manifest)); got != c.budget {
+			t.Errorf("url_budget(%s) = %d, want %d", c.manifest, got, c.budget)
+		}
+	}
+	if got := url_budget(nil); got != rate_limit_url.limit {
+		t.Errorf("url_budget(nil) = %d, want the default %d", got, rate_limit_url.limit)
+	}
+
+	limiter := &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	for i := 1; i <= 5; i++ {
+		if !limiter.admit("raised", 5) {
+			t.Fatalf("admit %d of 5 refused", i)
+		}
+	}
+	if limiter.admit("raised", 5) {
+		t.Error("admit 6 passed a limit of 5")
+	}
+	if !limiter.allow("default") || !limiter.allow("default") || limiter.allow("default") {
+		t.Error("allow no longer holds a key to the limiter's own limit")
+	}
+
+	// Through a thread, as mochi.url.* charges it: the declaring app gets its
+	// figure, and the app beside it on the same limiter keeps the default.
+	charge := func(id string, av *AppVersion) int {
+		app := &App{id: id, internal: av}
+		thread := &sl.Thread{}
+		thread.SetLocal("app", app)
+		defer rate_limit_url.reset(id)
+		admitted := 0
+		for i := 0; i < url_budget_maximum+10; i++ {
+			if url_admit(thread) {
+				admitted++
+			}
+		}
+		return admitted
+	}
+	if got := charge("test-url-budget-raised", version(`{"limits": {"url": 250}}`)); got != 250 {
+		t.Errorf("an app declaring 250 was admitted %d requests in a window", got)
+	}
+	if got := charge("test-url-budget-default", version(`{}`)); got != rate_limit_url.limit {
+		t.Errorf("an app declaring nothing was admitted %d requests, want %d", got, rate_limit_url.limit)
+	}
+	if !url_admit(&sl.Thread{}) {
+		t.Error("a call with no app context was charged")
 	}
 }
 

@@ -30,7 +30,6 @@ type Token struct {
 	Action   string   `db:"action"`
 	Entity   string   `db:"entity"`
 	Created  int64    `db:"created"`
-	Used     int64    `db:"used"`
 	Expires  int64    `db:"expires"`
 	// A token of another kind (signin.go): a sign-in by another client,
 	// bound to the client and the hosted account it signed in to, with a
@@ -95,7 +94,8 @@ func token_create(user string, app string, name string, scopes []string, expires
 }
 
 // token_delete deletes a token by its hash. A minted password's sign-ins and
-// XMPP streams end with it.
+// XMPP streams end with it, and a Mastodon app's sign-in's streams and push
+// subscription.
 func token_delete(hash string) bool {
 	if hash == "" {
 		return false
@@ -106,9 +106,13 @@ func token_delete(hash string) bool {
 	for _, row := range rows {
 		sessions.exec("delete from accesses where hash=?", row_string(row, "hash"))
 	}
+	ended, _ := users.rows("select hash, user from tokens where (hash=? or password=?) and kind=? and network='fediverse'", hash, hash, token_signin)
 	users.exec("delete from tokens where hash=? or password=?", hash, hash)
 	sessions.exec("delete from accesses where hash=?", hash)
 	xmpp_password_ended(hash)
+	for _, row := range ended {
+		mastodon_token_ended(row_string(row, "user"), row_string(row, "hash"))
+	}
 	return true
 }
 
@@ -182,6 +186,14 @@ func token_useds(user string) map[string]int64 {
 	return out
 }
 
+// token_used returns when a token was last used, by its hash: kept in
+// sessions.db's accesses, beside token_useds' answer for every token of a
+// user. Zero for one never used.
+func token_used(hash string) int64 {
+	row, _ := db_open("db/sessions.db").row("select used from accesses where hash=?", hash)
+	return row_int(row, "used")
+}
+
 // token_lookup returns a token's info, or nil if invalid, WITHOUT recording
 // use. Introspection (mochi.token.*) uses this so that merely inspecting a
 // token does not bump its used timestamp.
@@ -210,10 +222,14 @@ func token_lookup(token string) *Token {
 }
 
 // token_validate validates a token and records its use (bumps the used
-// timestamp). Used by the request-auth paths where the token is exercised.
+// timestamp). Used by the request-auth paths where the token is exercised:
+// web actions, DAV, git and /_/identity, which an app's own token opens. A
+// token of another kind (signin.go) - a sign-in another network's client
+// holds, or a password minted for one - opens none of them; the engines that
+// accept those read them with token_lookup.
 func token_validate(token string) *Token {
 	t := token_lookup(token)
-	if t == nil {
+	if t == nil || t.Kind != "" {
 		return nil
 	}
 
@@ -602,7 +618,7 @@ func api_token_validate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		"action":  token.Action,
 		"entity":  token.Entity,
 		"created": token.Created,
-		"used":    token.Used,
+		"used":    token_used(token.Hash),
 		"expires": token.Expires,
 	}), nil
 }

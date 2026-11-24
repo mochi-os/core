@@ -113,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 43
+	schema_version = 44
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -469,8 +469,11 @@ func db_create(names ...string) {
 		queue.exec("create index if not exists queue_status_target_priority_retry on queue (status, target, priority desc, next_retry)")
 		// The hourly cleanup reads aged rows a page at a time along it.
 		queue.exec("create index if not exists queue_created on queue (created)")
-		// A row waits behind an earlier one of its stream along it (queue_earlier).
-		queue.exec("create index if not exists queue_stream on queue (from_entity, to_entity, service, priority, sequence)")
+		// The rows that can hold the rows of their stream behind them
+		// (queue_holds), by stream, target and place: a row waits behind an
+		// earlier one along it (queue_earlier). Its condition names
+		// queue_order_attempts.
+		queue.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<7")
 		// journal_inflight bridges send->ack for the per-peer journal delivery
 		// cursor (#28): one row per shipped journal op, resolved when the
 		// transport ACK lands so journal_delivery can advance. Co-located with
@@ -2255,6 +2258,8 @@ func db_upgrade() {
 			db_upgrade_42()
 		case 43:
 			db_upgrade_43()
+		case 44:
+			db_upgrade_44()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4658,6 +4663,26 @@ func db_upgrade_43() {
 	networks.exec("create table if not exists operations (did text not null primary key, operation text not null, rotation text not null, endpoint text not null, attempts integer not null default 0, next integer not null, created integer not null)")
 	networks.exec("create index if not exists operations_next on operations(next)")
 	networks.exec("create table if not exists heads (did text not null primary key, cid text not null, updated integer not null)")
+}
+
+// db_upgrade_44 replaces queue.db's stream index with one of only the rows that
+// can hold the rows of their stream behind them - direct, pending or being
+// sent, short of queue_order_attempts failures - keyed by target too: a row's
+// check that it waits behind an earlier one read every earlier row of its
+// stream, on every target, parked or past the cut, and cost the square of a
+// long stream. A queue.db with no queue table is laid at the latest shape by
+// db_create.
+func db_upgrade_44() {
+	queue := db_open("db/queue.db")
+	found, err := queue.exists("select 1 from sqlite_master where type='table' and name='queue'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 44: queue table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	queue.exec("drop index if exists queue_stream")
+	queue.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<7")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

@@ -18,8 +18,8 @@
 //
 // One process-wide goroutine (senders_sweep_manager) times out stale
 // inflight entries and unanswered pings for every Sender. On any stream
-// death the inflight map is drained to queue_fail and the Sender is torn
-// down; the next peer_send re-creates it.
+// death the inflight map is handed back to the queue (queue_return) and the
+// Sender is torn down; the next peer_send re-creates it.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -1041,6 +1041,8 @@ func (s *Sender) resolve_fail(p *pending, reason string) {
 	if reason == "" {
 		reason = fail_transient
 	}
+	// Refused is answered: a later return of the row starts free again.
+	queue_answered(p.queue)
 	queue_fail(p.queue, fmt.Sprintf("retry: %s", reason))
 }
 
@@ -1209,19 +1211,39 @@ func (s *Sender) shutdown() {
 
 	// In-flight messages go back to the queue before the Sender leaves the
 	// registry, so no row is left 'sending' with no Sender behind it. Taken
-	// under the lock and failed outside it: queue_fail writes queue.db, and
-	// the lock is the one acks and window checks wait on.
+	// under the lock and handed back outside it: queue_return writes queue.db,
+	// and the lock is the one acks and window checks wait on. A message still
+	// being written never reached the far side, and goes back as it was
+	// (queue_unsending). A written one went unanswered: the first time free,
+	// so one stream closing does not back off every stream it carried, after
+	// that counted (queue_return).
 	s.lock.Lock()
-	failed := make([]string, 0, len(s.inflight))
+	written := []string{}
+	unwritten := []string{}
 	for id, p := range s.inflight {
 		if p.queue != "" {
-			failed = append(failed, p.queue)
+			if p.sent != 0 {
+				written = append(written, p.queue)
+			} else {
+				unwritten = append(unwritten, p.queue)
+			}
 		}
 		delete(s.inflight, id)
 	}
 	s.lock.Unlock()
-	for _, row := range failed {
-		queue_fail(row, "stream closed")
+	for _, row := range unwritten {
+		queue_unsending(row)
+	}
+	for _, row := range written {
+		queue_return(row)
+	}
+	// Frames the far side took and left unanswered as the stream went - reset
+	// or closed on a frame it would not take, or its process gone - are the
+	// evidence an inflight timeout is: a peer doing it to every frame is
+	// stalled (peer_progress.go). A close this server began, draining for its
+	// own shutdown, is none.
+	if len(written) > 0 && !s.draining.Load() {
+		peer_mark_no_progress(s.peer)
 	}
 
 	senders_lock.Lock()
@@ -1274,8 +1296,13 @@ func senders_sweep_all() {
 			}
 			delete(s.inflight, id)
 			s.lock.Unlock()
+			// Unanswered is not refused: handed back (queue_return), due and
+			// with no attempt counted the first time since the row was last
+			// answered, counted after. A receiver still running the first copy
+			// refuses the second as transient, which counts; one that never
+			// answers at all is stalled below.
 			if p.queue != "" {
-				queue_fail(p.queue, "inflight timeout")
+				queue_return(p.queue)
 			}
 		}
 

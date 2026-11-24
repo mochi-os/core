@@ -1143,16 +1143,18 @@ func TestSenderHandsBackTheRestAfterAFailedWrite(t *testing.T) {
 	}
 }
 
-// A message whose write fails after shutdown has already failed it back from
-// inflight is failed once, not again by the write's own failure.
+// A message whose write fails after shutdown has already handed it back from
+// inflight is handed back once, with no attempt counted - the stream closing
+// is the transport's failure (queue_return) - and not charged again by the
+// write's own failure.
 func TestSenderFailsAMessageOnceWhenShutdownTakesItMidWrite(t *testing.T) {
 	setup_replication_test(t)
 	s := new_test_sender(t, "12D3KooWShutMidWrite")
 	s.stream = &broken_stream{writing: s.shutdown}
 	install_queue_row(t, "mid-1")
 	s.send(&outbound{queue: "mid-1", frame: &Frame{Type: frame_type_message, ID: "mid-1"}})
-	if row := sender_test_status("mid-1"); row == nil || row["attempts"].(int64) != 1 {
-		t.Errorf("THE POINT: a message failed back by shutdown mid-write is %v, want one attempt charged", row)
+	if row := sender_test_status("mid-1"); row == nil || row["status"] != "pending" || row["attempts"].(int64) != 0 {
+		t.Errorf("THE POINT: a message handed back by shutdown mid-write is %v, want it pending with no attempt charged", row)
 	}
 }
 

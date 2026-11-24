@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -93,7 +94,7 @@ func TestStreamBackedOffRowHoldsTheRowsBehindIt(t *testing.T) {
 
 			stream_test_due(db, "second")
 			var stepped []QueueEntry
-			if err := db.scans(&stepped, queue_heads_query, now(), now()); err != nil {
+			if err := db.scans(&stepped, queue_heads_query, now()); err != nil {
 				t.Fatal(err)
 			}
 			if ids := queue_test_ids(stepped); ids["second"] || len(ids) != 1 {
@@ -379,7 +380,7 @@ func TestStreamRowStopsHoldingAfterItsAttempts(t *testing.T) {
 	stepped := func() map[string]bool {
 		t.Helper()
 		var rows []QueueEntry
-		if err := db.scans(&rows, queue_heads_query, now(), now()); err != nil {
+		if err := db.scans(&rows, queue_heads_query, now()); err != nil {
 			t.Fatal(err)
 		}
 		return queue_test_ids(rows)
@@ -448,49 +449,85 @@ func TestStreamUnroutedRowStopsHoldingAfterItsAttempts(t *testing.T) {
 	}
 }
 
-// TestStreamCheckSeeksTheStreamIndex: the check runs for every row a claim or a
-// pass reads, on a queue that has held rows by the million, so it must seek the
-// stream's earlier rows, not read the table.
-func TestStreamCheckSeeksTheStreamIndex(t *testing.T) {
-	setup_replication_test(t)
-	db := queue_test_table()
+// stream_test_plan answers the details of query's plan.
+func stream_test_plan(t *testing.T, db *DB, query string, values ...any) []string {
+	t.Helper()
+	plan, err := db.rows("explain query plan "+query, values...)
+	if err != nil {
+		t.Fatalf("planning %q: %v", query, err)
+	}
+	details := []string{}
+	for _, row := range plan {
+		details = append(details, row_string(row, "detail"))
+	}
+	return details
+}
+
+// TestStreamStatementsSeekTheirRows: a queue with no statistics, as every
+// queue.db is, has the planner guess, and it took the status index for an
+// id list it was given beside status='pending', reading every pending row to
+// claim or put off a handful: a claim took over a second on a quarter of a
+// million rows, a pass sixteen, and sends timed out behind them. Each
+// statement over rows by id seeks the primary key, and each check that a row
+// is held seeks queue_holders, on a table as db_create lays it.
+func TestStreamStatementsSeekTheirRows(t *testing.T) {
+	test_bare_directory(t)
+	db_create("queue")
+	db := db_open("db/queue.db")
+	ids := []any{"a", "b", "c"}
 	for _, c := range []struct {
-		query  string
-		values []any
+		name    string
+		query   string
+		values  []any
+		key     bool
+		holders int
 	}{
-		{"select 1 from queue where id=? and " + queue_earlier, []any{"x", now()}},
-		{"select " + queue_until + " from queue where id=?", []any{now(), now(), "x"}},
+		{"claim", queue_claim_query(3), append([]any{now()}, ids...), true, 2},
+		{"put off", queue_wait_query(3), ids, true, 4},
+		{"positions", queue_positions_query(3), ids, true, 0},
+		{"inline send", queue_sending_query, []any{now(), "a"}, true, 2},
+		{"next holder", queue_advance_query, []any{"f", "t", "s", 20, "p", 1}, false, 3},
+		{"next holders, no target", queue_advance_unrouted_query, []any{"f", "t", "s", 20, 1}, false, 3},
+		{"released stream", queue_release_query, []any{"f", "t", "s", "p"}, false, 3},
+		{"claim's due rows", queue_claim_due_query, []any{"p", now(), now(), 10}, false, 2},
+		{"due rows", queue_due_query, []any{20, now(), 10}, false, 2},
+		{"due count", queue_due_count, []any{20, now(), 10}, false, 0},
+		{"due held", queue_due_held, []any{20, now(), 10}, false, 2},
+		{"resurrect", queue_resurrect_query, []any{now(), "p", now()}, false, 2},
+		{"direct dispatch", queue_stream_waiting_query, []any{"f", "t", "s", "p"}, false, 1},
 	} {
-		plan, err := db.rows("explain query plan "+c.query, c.values...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seeks := false
-		for _, row := range plan {
-			detail, _ := row["detail"].(string)
-			if strings.HasPrefix(detail, "SCAN") {
-				t.Errorf("THE POINT: the check reads a table whole: %q", detail)
+		details := stream_test_plan(t, db, c.query, c.values...)
+		t.Logf("%s: %q", c.name, details)
+		holders := 0
+		for _, detail := range details {
+			// A subquery's own rows, read in full, are not the table's.
+			if strings.HasPrefix(detail, "SCAN") && !strings.HasPrefix(detail, "SCAN (subquery") {
+				t.Errorf("THE POINT: %s reads a table whole: %q", c.name, detail)
 			}
-			if strings.Contains(detail, "queue_stream") {
-				seeks = true
+			if strings.Contains(detail, "queue_holders") {
+				holders++
 			}
 		}
-		if !seeks {
-			t.Errorf("THE POINT: the check does not seek queue_stream: %v", plan)
+		if c.key && !strings.Contains(details[0], "sqlite_autoindex_queue_1") {
+			t.Errorf("THE POINT: %s does not find its rows by id: %v", c.name, details)
+		}
+		if holders < c.holders {
+			t.Errorf("THE POINT: %s seeks queue_holders %d times, want %d: %v", c.name, holders, c.holders, details)
 		}
 	}
 }
 
-// TestQueueSchemaCarriesSequence: db_create lays queue.sequence and the stream
-// index for a new install, and db_upgrade_41 adds them to an existing queue,
-// whose rows keep their data and take place 0, which holds none of them behind
-// another.
+// TestQueueSchemaCarriesSequence: db_create lays queue.sequence and the
+// holders' index for a new install; db_upgrade_41 adds the column to an
+// existing queue, whose rows keep their data and take place 0, which holds
+// none of them behind another, and db_upgrade_44 replaces the stream index it
+// laid with the holders'.
 func TestQueueSchemaCarriesSequence(t *testing.T) {
 	test_bare_directory(t)
 	db_create("queue")
 	fresh := db_open("db/queue.db")
-	if !versioning_column(fresh, "queue", "sequence") || !queue_test_index(fresh, "queue_stream") {
-		t.Error("THE POINT: db_create does not lay queue.sequence and its index")
+	if !versioning_column(fresh, "queue", "sequence") || !queue_test_index(fresh, "queue_holders") || queue_test_index(fresh, "queue_stream") {
+		t.Error("THE POINT: db_create does not lay queue.sequence and the holders' index alone")
 	}
 	db_purge_prefix("db")
 
@@ -505,10 +542,542 @@ func TestQueueSchemaCarriesSequence(t *testing.T) {
 	if row, _ := old.row("select cast(content as text) as content, sequence from queue where id='kept'"); row == nil || row_string(row, "content") != "body" || row_int(row, "sequence") != 0 {
 		t.Errorf("the queued row came through the upgrade as %v; want its content and place 0", row)
 	}
+	db_upgrade_44()
+	if !queue_test_index(old, "queue_holders") || queue_test_index(old, "queue_stream") {
+		t.Error("THE POINT: db_upgrade_44 does not replace the stream index with the holders'")
+	}
+	db_upgrade_44()
+	if !queue_test_index(old, "queue_holders") {
+		t.Error("db_upgrade_44 run again lost the holders' index")
+	}
 }
 
 // queue_test_index reports whether db holds the named index.
 func queue_test_index(db *DB, name string) bool {
 	found, _ := db.exists("select 1 from sqlite_master where type='index' and name=?", name)
 	return found
+}
+
+// stream_test_route makes peer the recipient's route in the directory.
+func stream_test_route(peer string) {
+	setup_users_test_schema()
+	directory := setup_directory_test_schema()
+	directory.exec("delete from entries where entity=?", stream_test_recipient)
+	directory.exec("insert into entries (entity, peer, created, seen) values (?, ?, ?, ?)", stream_test_recipient, peer, now(), now())
+}
+
+// stream_test_held puts id off behind the row ahead of it, as a claim does,
+// and fails the test unless that held it.
+func stream_test_held(t *testing.T, db *DB, id string) {
+	t.Helper()
+	stream_test_due(db, id)
+	queue_wait(db, []any{id})
+	if row := stream_test_row(t, db, id); row.NextRetry <= now() {
+		t.Fatalf("CONTROL: %q was not held behind the row ahead of it", id)
+	}
+}
+
+// TestStreamSendLaterKeepsCallOrder: mochi.message.send from an event handler,
+// or from an action past its budget, goes by send_later, which queued each
+// message on a goroutine of its own, so two sent one after the other took their
+// places in whichever order the goroutines ran: the second came first in most
+// runs. A stream's messages are queued in the order sent, and a send made
+// while earlier ones still wait joins them rather than going ahead.
+func TestStreamSendLaterKeepsCallOrder(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_route(stream_test_peer)
+	previous := message_attempt_send
+	message_attempt_send = func(*Message, string, []byte) {}
+	t.Cleanup(func() { message_attempt_send = previous })
+	settled := func(ids ...string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			message_lines_lock.Lock()
+			idle := len(message_lines) == 0
+			message_lines_lock.Unlock()
+			if idle && db.integer("select count(*) from queue where id in ("+queue_marks(len(ids))+")", queue_any(ids)...) == len(ids) {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("CONTROL: %v were not all queued", ids)
+	}
+	place := func(id string) int { return db.integer("select sequence from queue where id=?", id) }
+
+	reversed := 0
+	for i := 0; i < 100; i++ {
+		first := message(stream_test_sender, stream_test_recipient, "games", "new")
+		first.ID = fmt.Sprintf("first-%d", i)
+		second := message(stream_test_sender, stream_test_recipient, "games", "move")
+		second.ID = fmt.Sprintf("second-%d", i)
+		first.send_later()
+		second.send_later()
+		settled(first.ID, second.ID)
+		if place(second.ID) < place(first.ID) {
+			reversed++
+		}
+	}
+	if reversed > 0 {
+		t.Errorf("THE POINT: in %d of 100 runs the second message sent took the earlier place", reversed)
+	}
+
+	// A send made behind a message still waiting in the line joins it.
+	message_lines_lock.Lock()
+	message_lines[message_line_key(&Message{From: stream_test_sender, To: stream_test_recipient, Service: "games"})] = []*message_waiting{}
+	message_lines_lock.Unlock()
+	waiting := message(stream_test_sender, stream_test_recipient, "games", "new")
+	waiting.ID = "waiting"
+	waiting.send_later()
+	direct := message(stream_test_sender, stream_test_recipient, "games", "move")
+	direct.ID = "direct"
+	if err := direct.send(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	go message_line_run(message_line_key(direct))
+	settled("waiting", "direct")
+	if place("direct") < place("waiting") {
+		t.Error("THE POINT: a send made while an earlier message of its stream waited to be queued went ahead of it")
+	}
+}
+
+// TestStreamReleaseFindsTheHolder: when the row ahead is settled, the row let
+// go is the next that holds the stream - not one past it that has given up
+// its place, which waits on its own retry and was left backing off, while the
+// held row behind both waited its whole hold.
+func TestStreamReleaseFindsTheHolder(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	for _, id := range []string{"head", "spent", "held"} {
+		stream_test_add(t, id, stream_test_peer, priority_interactive)
+	}
+	db.exec("update queue set status='sending' where id='head'")
+	db.exec("update queue set attempts=?, next_retry=? where id='spent'", queue_order_attempts, now()+3600)
+	stream_test_held(t, db, "held")
+	queue_settle(db, []string{"head"})
+	if held := stream_test_row(t, db, "held"); held.NextRetry > now() {
+		t.Errorf("THE POINT: the held row is still put off until %d once the row ahead was acknowledged", held.NextRetry)
+	}
+	if spent := stream_test_row(t, db, "spent"); spent.NextRetry <= now() {
+		t.Error("the row past its attempts was made due before its own retry")
+	}
+}
+
+// TestStreamHoldEndsAtTheHoldersExpiry: a row held behind one that expires
+// sooner than it would next be tried is put off only until that expiry, when
+// the holder holds nothing: chat's typing frame, which expires in eight
+// seconds, failed once and held the receipt behind it for five minutes.
+func TestStreamHoldEndsAtTheHoldersExpiry(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	if err := queue_add_direct_priority("typing", stream_test_peer, stream_test_sender, stream_test_recipient, "chat", "typing", "", nil, []byte("x"), nil, "", now()+8, priority_interactive); err != nil {
+		t.Fatal(err)
+	}
+	stream_test_add_to(t, "receipt", stream_test_peer, stream_test_recipient, "chat", priority_interactive)
+	queue_fail("typing", "dial failed")
+	stream_test_held(t, db, "receipt")
+	if receipt := stream_test_row(t, db, "receipt"); receipt.NextRetry > now()+8 {
+		t.Errorf("THE POINT: the receipt is put off %d s, past the typing frame's expiry in 8 s", receipt.NextRetry-now())
+	}
+}
+
+// TestStreamEndedHoldersLetGo: whichever way the row ahead of a held row ends
+// or leaves its target - expired or its sender deleted as a pass screens it,
+// aged out by the cleanup or by its own failure, moved to another route, or
+// spread over its recipient's routes from no target - the held row goes at
+// once, not when its hold runs out.
+func TestStreamEndedHoldersLetGo(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, db *DB)
+		end   func(t *testing.T, db *DB)
+	}{
+		{"expired", nil, func(t *testing.T, db *DB) {
+			db.exec("update queue set expires=? where id='head'", now()-1)
+			head := stream_test_row(t, db, "head")
+			queue_screen(db, db_open("db/users.db"), &head)
+		}},
+		{"sender deleted", func(t *testing.T, db *DB) { setup_users_test_schema() }, func(t *testing.T, db *DB) {
+			head := stream_test_row(t, db, "head")
+			queue_screen(db, db_open("db/users.db"), &head)
+		}},
+		{"aged out", nil, func(t *testing.T, db *DB) {
+			db.exec("update queue set created=? where id='head'", now()-queue_age_maximum-10)
+			queue_cleanup()
+		}},
+		{"aged out failing", nil, func(t *testing.T, db *DB) {
+			db.exec("update queue set created=? where id='head'", now()-queue_age_maximum-10)
+			queue_fail("head", "test")
+		}},
+		{"moved", func(t *testing.T, db *DB) { stream_test_route(stream_test_other) }, func(t *testing.T, db *DB) {
+			queue_fail("head", "test")
+			if head := stream_test_row(t, db, "head"); head.Target != stream_test_other {
+				t.Fatalf("CONTROL: the row ahead is aimed at %q, want it moved", head.Target)
+			}
+		}},
+		{"spread", func(t *testing.T, db *DB) {
+			stream_test_route(stream_test_other)
+			db.exec("update queue set target='' where id='head'")
+		}, func(t *testing.T, db *DB) {
+			head := stream_test_row(t, db, "head")
+			queue_expand_empty_target(&head)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setup_replication_test(t)
+			db := queue_test_table()
+			stream_test_add(t, "head", stream_test_peer, priority_interactive)
+			stream_test_add(t, "held", stream_test_peer, priority_interactive)
+			if c.setup != nil {
+				c.setup(t, db)
+			}
+			db.exec("update queue set next_retry=? where id='head'", now()+600)
+			stream_test_held(t, db, "held")
+			c.end(t, db)
+			if held := stream_test_row(t, db, "held"); held.NextRetry > now() {
+				t.Errorf("THE POINT: once the row ahead was %s the held row is still put off for %d s", c.name, held.NextRetry-now())
+			}
+		})
+	}
+}
+
+// TestStreamLocalDispatchKeepsOrder: two users on one server playing a game.
+// A message to a recipient here goes to its worker directly; while it is with
+// the worker the stream's next message waits in the queue, unsent, and if the
+// first then fails it is queued again ahead of the one waiting, which goes
+// after it. Handed to the worker behind the first, the second ran first.
+func TestStreamLocalDispatchKeepsOrder(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	reset_workers(t)
+	defer reset_workers(t)
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	defer release()
+	test_service(t, "orderapp", "arrive", func(e *Event) {
+		<-gate
+		panic("handler failure")
+	})
+	recipient, _ := new_entity_keys(t)
+	db := queue_test_table()
+	send := func(id string) *Message {
+		return &Message{ID: id, From: stream_test_sender, To: recipient, Service: "orderapp", Event: "arrive", target: net_id}
+	}
+	if !message_self_loop_dispatch(send("first"), nil) {
+		t.Fatal("CONTROL: the first message did not go to its worker directly")
+	}
+	if message_self_loop_dispatch(send("second"), nil) {
+		t.Fatal("THE POINT: the second message went to the worker behind the first, unanswered")
+	}
+	if err := queue_add_direct("second", net_id, stream_test_sender, recipient, "orderapp", "arrive", "", nil, []byte{}, nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	self_loop_pass()
+	if second := stream_test_row(t, db, "second"); second.Status != "pending" || second.NextRetry <= now() {
+		t.Fatalf("THE POINT: the self-loop drain left the second message %s due at %d while the first was with the worker; want it put off", second.Status, second.NextRetry)
+	}
+	release()
+	deadline := time.Now().Add(5 * time.Second)
+	for db.integer("select count(*) from queue where id='first'") == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	first := stream_test_row(t, db, "first")
+	second := stream_test_row(t, db, "second")
+	if first.Sequence >= second.Sequence {
+		t.Fatalf("THE POINT: the first message, failed and queued again, is at place %d, not ahead of the second's %d", first.Sequence, second.Sequence)
+	}
+	if local_outstanding(stream_test_sender, recipient, "orderapp") {
+		t.Error("the stream is still counted with the worker after its answer")
+	}
+	stream_test_due(db, "second")
+	if claimed := stream_test_claim(net_id); fmt.Sprint(claimed) != "[first]" {
+		t.Errorf("THE POINT: the self-loop claim took %v; want the first message alone", claimed)
+	}
+}
+
+// TestStreamCutIsAboutAnHour: a failing row stops holding its stream after
+// about an hour of retries, as decided: the waits before its last held
+// attempt come to an hour at the least.
+func TestStreamCutIsAboutAnHour(t *testing.T) {
+	waited := int64(0)
+	for _, delay := range retry_delays[:queue_order_attempts-1] {
+		waited += delay
+	}
+	if waited < 3600 || waited > 2*3600 {
+		t.Errorf("THE POINT: a row stops holding its stream %d s after its first failure; want about an hour", waited)
+	}
+}
+
+// TestSenderHandsBackOnTransportFailure: a row in flight when its Sender's
+// stream closes, or whose answer does not come in time, was neither applied
+// nor refused as far as this side knows: it goes back due, with no attempt
+// counted and no backoff, rather than holding its stream a minute or more
+// behind a retry and counting towards the cut.
+func TestSenderHandsBackOnTransportFailure(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail func(s *Sender)
+	}{
+		{"stream closed", func(s *Sender) { s.shutdown() }},
+		{"no answer", func(s *Sender) { senders_sweep_all() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setup_replication_test(t)
+			db := queue_test_table()
+			s := new_test_sender(t, stream_test_peer)
+			defer stash_sender(t, stream_test_peer, s)()
+			stream_test_add(t, "flight", stream_test_peer, priority_interactive)
+			if claimed := stream_test_claim(stream_test_peer); fmt.Sprint(claimed) != "[flight]" {
+				t.Fatalf("CONTROL: the claim took %v", claimed)
+			}
+			s.inflight["flight"] = &pending{queue: "flight", sent: now() - int64(peer_inflight_timeout()) - 5}
+			c.fail(s)
+			flight := stream_test_row(t, db, "flight")
+			if flight.Status != "pending" || flight.Attempts != 0 || flight.NextRetry > now() {
+				t.Errorf("THE POINT: after %s the row is %s with %d attempts, due in %d s; want it pending, due, no attempt counted", c.name, flight.Status, flight.Attempts, flight.NextRetry-now())
+			}
+		})
+	}
+}
+
+// stream_test_return claims id, puts it in flight, written, on a Sender of the
+// stream's peer, and closes that Sender's stream without an answer.
+func stream_test_return(t *testing.T, db *DB, id string) {
+	t.Helper()
+	s := new_test_sender(t, stream_test_peer)
+	defer stash_sender(t, stream_test_peer, s)()
+	stream_test_due(db, id)
+	if claimed := stream_test_claim(stream_test_peer); fmt.Sprint(claimed) != fmt.Sprint([]string{id}) {
+		t.Fatalf("CONTROL: the claim took %v; want %q", claimed, id)
+	}
+	s.inflight[id] = &pending{queue: id, sent: now()}
+	s.shutdown()
+}
+
+// stream_test_progress forgets the stream's peer's progress record, before and
+// after the test.
+func stream_test_progress(t *testing.T) {
+	forget := func() {
+		peer_progress_lock.Lock()
+		delete(peer_progress, stream_test_peer)
+		peer_progress_lock.Unlock()
+	}
+	forget()
+	t.Cleanup(forget)
+}
+
+// TestSenderReturnsCountAfterTheFirst: a row handed back unanswered the first
+// time since its receiver last answered it goes back due with no attempt
+// counted - one stream closing must not back off every stream it carried - but
+// handed back again with no answer between, it is counted and backed off, as a
+// receiver that resets its stream on the frame, or dies on it, would otherwise
+// have it sent at the speed of the network for ever.
+func TestSenderReturnsCountAfterTheFirst(t *testing.T) {
+	setup_replication_test(t)
+	stream_test_progress(t)
+	db := queue_test_table()
+	stream_test_add(t, "flight", stream_test_peer, priority_interactive)
+
+	stream_test_return(t, db, "flight")
+	if flight := stream_test_row(t, db, "flight"); flight.Status != "pending" || flight.Attempts != 0 || flight.NextRetry > now() {
+		t.Errorf("THE POINT: returned once the row is %s with %d attempts, due in %d s; want it pending, due, none counted", flight.Status, flight.Attempts, flight.NextRetry-now())
+	}
+	stream_test_return(t, db, "flight")
+	if flight := stream_test_row(t, db, "flight"); flight.Status != "pending" || flight.Attempts != 1 || flight.NextRetry <= now() {
+		t.Errorf("THE POINT: returned again unanswered the row is %s with %d attempts, due in %d s; want one attempt and a backoff", flight.Status, flight.Attempts, flight.NextRetry-now())
+	}
+
+	// Its receiver answering - here refusing it - makes the next return free.
+	s := new_test_sender(t, stream_test_peer)
+	s.resolve_fail(&pending{queue: "flight"}, fail_transient)
+	stream_test_return(t, db, "flight")
+	if flight := stream_test_row(t, db, "flight"); flight.Attempts != 2 || flight.NextRetry > now() {
+		t.Errorf("THE POINT: returned once after an answer the row has %d attempts, due in %d s; want the refusal's two and due", flight.Attempts, flight.NextRetry-now())
+	}
+}
+
+// TestStreamReturnedRowReachesTheCut: a row its receiver never answers, only
+// ever closing the stream on it, counts towards queue_order_attempts from its
+// second return, reaches it, and stops holding its stream, so the row behind
+// it goes, as the user decided a failing row must after about an hour.
+func TestStreamReturnedRowReachesTheCut(t *testing.T) {
+	setup_replication_test(t)
+	stream_test_progress(t)
+	db := queue_test_table()
+	stream_test_add(t, "poison", stream_test_peer, priority_interactive)
+	stream_test_add(t, "behind", stream_test_peer, priority_interactive)
+	for range queue_order_attempts + 1 {
+		stream_test_return(t, db, "poison")
+	}
+	if poison := stream_test_row(t, db, "poison"); poison.Attempts != queue_order_attempts {
+		t.Fatalf("THE POINT: returned %d times the row has %d attempts; want %d", queue_order_attempts+1, poison.Attempts, queue_order_attempts)
+	}
+	if claimed := stream_test_claim(stream_test_peer); fmt.Sprint(claimed) != "[behind]" {
+		t.Errorf("THE POINT: the claim took %v; want the row behind the one past the cut", claimed)
+	}
+}
+
+// TestSenderStreamCloseIsNoProgress: a stream that closes with frames it took
+// and never answered is evidence the peer is not making progress, as an
+// inflight timeout is, so a peer that does it to every frame is stalled and its
+// backlog put off; a close this server began, draining for its own shutdown,
+// is none.
+func TestSenderStreamCloseIsNoProgress(t *testing.T) {
+	setup_replication_test(t)
+	stream_test_progress(t)
+	db := queue_test_table()
+	stream_test_add(t, "flight", stream_test_peer, priority_interactive)
+	marked := func() bool {
+		peer_progress_lock.Lock()
+		defer peer_progress_lock.Unlock()
+		return peer_progress[stream_test_peer].Since != 0
+	}
+
+	draining := new_test_sender(t, stream_test_peer)
+	draining.draining.Store(true)
+	stream_test_due(db, "flight")
+	stream_test_claim(stream_test_peer)
+	draining.inflight["flight"] = &pending{queue: "flight", sent: now()}
+	draining.shutdown()
+	if marked() {
+		t.Error("THE POINT: a close this server began while draining was taken as the peer making no progress")
+	}
+
+	stream_test_return(t, db, "flight")
+	if !marked() {
+		t.Error("THE POINT: a stream closed on an unanswered frame was not taken as the peer making no progress")
+	}
+}
+
+// TestStreamControlLane: a subscriber's resync request and acknowledgements
+// ride a lane of their own, so they never wait behind the app's own events to
+// the publisher, one of which the publisher may be refusing while the
+// publisher's stream to the subscriber is held by refusals of its own.
+func TestStreamControlLane(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	db := queue_test_table()
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	test_service(t, "laneapp", "post", func(*Event) {})
+	from, _ := new_entity_keys(t)
+	user := user_owning_entity(from)
+	a := app_by_id("laneapp")
+	if user == nil || a == nil {
+		t.Fatal("CONTROL: no user or app")
+	}
+	if err := queue_add_direct("event", stream_test_peer, from, stream_test_recipient, "laneapp", "post", "", nil, []byte("x"), nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	queue_fail("event", "refused")
+	key := "lane-" + uid()
+	broadcast_request_resync(user, a, from, stream_test_recipient, key, stream_test_peer, 3)
+	broadcast_acknowledge_enqueue(user.UID, a.id, from, stream_test_recipient, key, stream_test_peer, 4)
+	broadcast_acknowledge_flush(user.UID + "|" + key + "|" + stream_test_peer)
+	for _, event := range []string{"broadcast/resync", "broadcast/acknowledge"} {
+		if priority := db.integer("select priority from queue where event=?", event); priority != priority_control {
+			t.Errorf("THE POINT: %s was queued in lane %d; want the control lane, %d", event, priority, priority_control)
+		}
+	}
+	rows := queue_claim_for_peer(stream_test_peer, 10)
+	if len(rows) != 1 || rows[0].Event != "broadcast/resync" {
+		t.Errorf("THE POINT: with the app's event waiting for its retry the claim took %v; want the resync request", rows)
+	}
+}
+
+// TestStreamClaimReachesPastHeldRows: a stream's held rows whose put-off ran
+// out together sort ahead of the row let go behind them and of another
+// stream's row; a claim reads past thousands of them to the free ones, where
+// it took one pass for every few dozen, and puts them all off.
+func TestStreamClaimReachesPastHeldRows(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	tx, err := db.internal.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2000; i++ {
+		if _, err := tx.Exec("insert into queue (id, type, target, from_entity, to_entity, service, event, next_retry, created, priority, sequence, status) values (?, 'direct', ?, 'feed', 'subscriber', 'feeds', 'post', ?, ?, 20, ?, ?)",
+			fmt.Sprintf("held-%04d", i), stream_test_peer, now()-100, now(), i+10, map[bool]string{true: "sending", false: "pending"}[i == 0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	stream_test_add(t, "other", stream_test_peer, priority_interactive)
+	claimed := stream_test_claim(stream_test_peer)
+	if fmt.Sprint(claimed) != "[other]" {
+		t.Errorf("THE POINT: the claim took %v past two thousand held rows; want the other stream's row", claimed)
+	}
+	if due := db.integer("select count(*) from queue where status='pending' and next_retry<=?", now()); due != 0 {
+		t.Errorf("the claim left %d held rows due for the next to read again", due)
+	}
+}
+
+// TestStreamSendingPutsOffAnUnheldRefusal: a row an inline send was refused
+// because a row ahead held it, where that row ended before the refused one
+// could be put off behind it, is put off a moment all the same: left due,
+// queue_process would count a failed attempt against a send never made.
+func TestStreamSendingPutsOffAnUnheldRefusal(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_add(t, "head", stream_test_peer, priority_interactive)
+	stream_test_add(t, "refused", stream_test_peer, priority_interactive)
+	db.exec("update queue set status='sending' where id='head'")
+	if queue_sending("refused") {
+		t.Fatal("CONTROL: the row behind the one in flight was claimed")
+	}
+	db.exec("delete from queue where id='head'")
+	stream_test_due(db, "refused")
+	queue_sending_refused(db, "refused")
+	if queue_untouched("refused") {
+		t.Error("THE POINT: the refused row, its holder gone, was left due for queue_process to fail")
+	}
+}
+
+// TestStreamPassPutsOffHeldRowsPastItsLimit: with more due rows than a pass
+// reads one by one, it counts them from the index instead of reading them, and
+// still puts off the held rows among the earliest, so they stop filling the due
+// set and the target-by-target step walks fewer of them.
+func TestStreamPassPutsOffHeldRowsPastItsLimit(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_add(t, "first", stream_test_peer, priority_interactive)
+	stream_test_add(t, "second", stream_test_peer, priority_interactive)
+	stream_test_add_to(t, "other", stream_test_peer, "someone-else", "games", priority_interactive)
+	saved := queue_heads_due_limit
+	queue_heads_due_limit = 1
+	defer func() { queue_heads_due_limit = saved }()
+	if _, ok := queue_heads_due(db, now()); ok {
+		t.Fatal("CONTROL: three due rows were not too many to read")
+	}
+	if second := stream_test_row(t, db, "second"); second.NextRetry <= now() {
+		t.Error("THE POINT: past its limit the pass left the held row due")
+	}
+	if heads := queue_test_ids(queue_heads(db, now())); heads["second"] || len(heads) != 1 {
+		t.Errorf("past its limit the heads are %v; want one stream's first row", heads)
+	}
+}
+
+// TestStreamSpentRowsAreHeldByNothing: a row past queue_order_attempts holds
+// nothing and has given up its place, so no row holds it either: a peer's
+// parked rows revived together go as a batch, not one at a time behind each
+// other.
+func TestStreamSpentRowsAreHeldByNothing(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	for _, id := range []string{"a", "b", "c"} {
+		stream_test_add(t, id, stream_test_peer, priority_interactive)
+	}
+	db.exec("update queue set status='parked', attempts=? where id in ('b', 'c')", queue_park_attempts)
+	db.exec("update queue set next_retry=? where id='a'", now()+600)
+	queue_resurrect_peer(stream_test_peer)
+	db.exec("update queue set next_retry=? where id='a'", now()+600)
+	claimed := stream_test_claim(stream_test_peer)
+	slices.Sort(claimed)
+	if fmt.Sprint(claimed) != "[b c]" {
+		t.Errorf("THE POINT: the claim took %v; want both revived rows past their attempts", claimed)
+	}
 }

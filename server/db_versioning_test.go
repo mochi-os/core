@@ -894,6 +894,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_42.users", versioning_schema(users))
 	db_upgrade_43()
 	check("db_upgrade_43.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_44()
+	check("db_upgrade_44.queue", versioning_schema(queue))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],

@@ -342,6 +342,11 @@ func (m *Message) publish(allow_queue bool) {
 // wake-up, run in the background.
 func (m *Message) send(bound time.Duration) error {
 	content := m.prepare()
+	// Behind messages of its stream still waiting to be queued, it waits with
+	// them: queued now, it would take its place ahead of theirs.
+	if message_line_join(m, content) {
+		return nil
+	}
 	primary, wake, err := m.queue(content, bound)
 	if err != nil {
 		return err
@@ -357,18 +362,86 @@ func (m *Message) send(bound time.Duration) error {
 // handler, repeating its writes and its earlier sends, and an action that sends
 // to several recipients has told some and not others - so a busy queue.db is
 // waited out for message_send_patience and a message it still refuses is
-// reported to the administrator.
+// reported to the administrator. Its stream's messages are queued in the
+// order they were handed over (message_lines).
 func (m *Message) send_later() {
 	content := m.prepare()
-	attempt := message_attempt_send
-	go guard("message send", nil, func() {
-		primary, wake, err := m.queue(content, message_send_patience)
-		if err != nil {
-			warn("Messages unable to queue %s/%s %q from %q to %q: %v", m.Service, m.Event, m.ID, m.From, m.To, err)
+	message_line_add(&message_waiting{message: m, content: content, attempt: message_attempt_send}, true)
+}
+
+// message_lines holds, per stream (one sender to one recipient for one
+// service), the messages handed to send_later and not yet queued, in the order
+// they were handed over. One goroutine a stream queues them in that order, so
+// each takes its place in the stream (queue_place) after the ones handed over
+// before it, not in whatever order goroutines of their own would run.
+var (
+	message_lines      = map[string][]*message_waiting{}
+	message_lines_lock sync.Mutex
+)
+
+// message_waiting is a message waiting in its stream's line, with what queueing
+// it needs.
+type message_waiting struct {
+	message *Message
+	content []byte
+	attempt func(*Message, string, []byte)
+}
+
+func message_line_key(m *Message) string {
+	return m.From + "\x00" + m.To + "\x00" + m.Service
+}
+
+// message_line_add puts w at the end of its stream's line: always, or, with
+// always unset, only when the line is there already.
+func message_line_add(w *message_waiting, always bool) bool {
+	key := message_line_key(w.message)
+	message_lines_lock.Lock()
+	line, running := message_lines[key]
+	if !running && !always {
+		message_lines_lock.Unlock()
+		return false
+	}
+	message_lines[key] = append(line, w)
+	message_lines_lock.Unlock()
+	if !running {
+		go message_line_run(key)
+	}
+	return true
+}
+
+// message_line_join puts m in its stream's line if the stream has one, for a
+// caller that would otherwise queue it at once.
+func message_line_join(m *Message, content []byte) bool {
+	return message_line_add(&message_waiting{message: m, content: content, attempt: message_attempt_send}, false)
+}
+
+// message_line_run queues a stream's line, first to last, until it is empty. A
+// line stays registered while its last message is being queued, so a message
+// handed over meanwhile joins it rather than starting a second line beside it.
+func message_line_run(key string) {
+	for {
+		message_lines_lock.Lock()
+		line := message_lines[key]
+		if len(line) == 0 {
+			delete(message_lines, key)
+			message_lines_lock.Unlock()
 			return
 		}
-		m.release(attempt, primary, wake, content)
-	})
+		w := line[0]
+		message_lines_lock.Unlock()
+		guard("message send", nil, func() {
+			m := w.message
+			primary, wake, err := m.queue(w.content, message_send_patience)
+			if err != nil {
+				warn("Messages unable to queue %s/%s %q from %q to %q: %v", m.Service, m.Event, m.ID, m.From, m.To, err)
+				return
+			}
+			m.release(w.attempt, primary, wake, w.content)
+		})
+		message_lines_lock.Lock()
+		message_lines[key] = message_lines[key][1:]
+		message_lines_lock.Unlock()
+	}
 }
 
 // prepare gives m its id and answers its encoded content.
@@ -558,6 +631,11 @@ fanout:
 	for _, m := range list {
 		if m.ID == "" {
 			m.ID = uid()
+		}
+		// Behind messages of its stream waiting in send_later's line, it joins
+		// them, so it is not queued ahead of them; still with no inline send.
+		if m.target == "" && message_line_add(&message_waiting{message: m, content: content, attempt: func(*Message, string, []byte) {}}, false) {
+			continue
 		}
 		if m.target != "" {
 			if !message_self_loop_dispatch(m, content) {

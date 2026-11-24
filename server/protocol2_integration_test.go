@@ -386,7 +386,7 @@ func TestEndToEndUnclaimedTriggersReclaim(t *testing.T) {
 
 func TestEndToEndStreamDeathQueueFailsInflight(t *testing.T) {
 	// Plan: "On stream death (writer or reader errors): ... Drain
-	// inflight: every queue ID gets queue_fail("stream closed")."
+	// inflight: every queue ID goes back to the queue" (queue_return).
 	setup_replication_test(t)
 	setup_users_test_schema()
 	reset_workers(t)
@@ -448,7 +448,7 @@ func TestEndToEndStreamDeathQueueFailsInflight(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Both rows must be 'pending' (queue_fail set), not 'sending'.
+	// Both rows must be 'pending' (handed back), not 'sending'.
 	for _, mid := range []string{"death-1", "death-2"} {
 		row, _ := db.row("select status from queue where id=?", mid)
 		if row == nil {
@@ -456,7 +456,7 @@ func TestEndToEndStreamDeathQueueFailsInflight(t *testing.T) {
 			continue
 		}
 		if st, _ := row["status"].(string); st != "pending" {
-			t.Errorf("%s status=%q, want pending (queue_fail on stream death)", mid, st)
+			t.Errorf("%s status=%q, want pending (handed back on stream death)", mid, st)
 		}
 	}
 }

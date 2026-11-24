@@ -46,7 +46,7 @@ func queue_test_table() *DB {
 	db.exec("create index if not exists queue_target on queue (target)")
 	db.exec("create index if not exists queue_status_target_priority_retry on queue (status, target, priority desc, next_retry)")
 	db.exec("create index if not exists queue_created on queue (created)")
-	db.exec("create index if not exists queue_stream on queue (from_entity, to_entity, service, priority, sequence)")
+	db.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<" + itoa(queue_order_attempts))
 	db.exec(delivered_schema)
 	db.exec(delivered_index)
 	return db
@@ -688,7 +688,7 @@ func TestQueueSelectSkipsParkedRows(t *testing.T) {
 func TestQueueHeadsSeekPendingRows(t *testing.T) {
 	setup_replication_test(t)
 	db := queue_test_table()
-	plan, err := db.rows("explain query plan "+queue_heads_query, now(), now())
+	plan, err := db.rows("explain query plan "+queue_heads_query, now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -741,7 +741,7 @@ func TestQueueHeadsAgree(t *testing.T) {
 		t.Fatal("a dozen due rows were too many to read")
 	}
 	var targets []QueueEntry
-	if err := db.scans(&targets, queue_heads_query, now(), now()); err != nil {
+	if err := db.scans(&targets, queue_heads_query, now()); err != nil {
 		t.Fatal(err)
 	}
 	if a, b := fmt.Sprint(best(due)), fmt.Sprint(best(targets)); a != b || len(best(due)) != 4 {

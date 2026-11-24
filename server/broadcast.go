@@ -1350,7 +1350,10 @@ func broadcast_request_resync(user *User, a *App, from, to, key, peer string, la
 		"after": last,
 	}
 	// The gap stays and is detected again, so a lost request is asked again.
-	if err := m.send_peer(peer); err != nil {
+	// In a lane of its own, so it never waits behind the app's own events to
+	// the publisher, whose head may be waiting out a refusal while the gap it
+	// asks to fill holds the publisher's stream here.
+	if err := m.send_peer_priority(peer, priority_control); err != nil {
 		info("Broadcast unable to queue resync for %q from peer %q: %v", key, peer, err)
 	}
 }
@@ -1457,7 +1460,8 @@ func broadcast_acknowledge_flush(tag string) {
 		"peer":     pending.peer,
 		"sequence": pending.sequence,
 	}
-	if err := m.send_peer(pending.peer); err != nil {
+	// In the resync request's lane, apart from the app's events.
+	if err := m.send_peer_priority(pending.peer, priority_control); err != nil {
 		info("Broadcast unable to queue acknowledgement for %q to peer %q: %v", pending.key, pending.peer, err)
 	}
 }

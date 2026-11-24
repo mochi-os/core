@@ -539,19 +539,22 @@ func (q queue_reply) fail(reason string) {
 // through queue.db: no row to ack, so ack() is a no-op and fail() only logs. A
 // self-loop failure is usually a code error, so most reasons only log. A
 // transient one is not: it is exactly what a remote sender would retry, so
-// fail() re-enqueues those through queue.db instead of losing them. The
-// message fields below are what queue_add_direct needs to do that.
+// fail() re-enqueues those through queue.db instead of losing them, ahead of
+// the rows of its stream queued while it was with the worker. The message
+// fields below are what queue_add_ahead needs to do that; recipient is the
+// recipient as the message named it, which its stream's rows carry.
 type local_reply struct {
-	message  string
-	service  string
-	event    string
-	to       string
-	from     string
-	app      string
-	services []string
-	content  []byte
-	data     []byte
-	expires  int64
+	message   string
+	service   string
+	event     string
+	to        string
+	recipient string
+	from      string
+	app       string
+	services  []string
+	content   []byte
+	data      []byte
+	expires   int64
 }
 
 // ack has no queue row to delete, but an in-process delivery is still a
@@ -560,20 +563,27 @@ type local_reply struct {
 // gated). health_success is a no-op point read for healthy recipients.
 func (l local_reply) ack() {
 	health_success(l.to)
+	local_end(l)
 }
 
 func (l local_reply) fail(reason string) {
+	defer local_end(l)
 	if reason == "" {
 		reason = fail_transient
 	}
-	// `to` and `service` are what queue_add_direct routes on; a reply built
+	// `to` and `service` are what queue_add_ahead routes on; a reply built
 	// without them (a bare probe) has nothing to re-enqueue.
 	if fail_retryable(reason) && l.to != "" && l.service != "" {
 		// Transient to a LOCAL recipient must not be dropped where the same
 		// reason to a remote one is retried. queue.db is the same fallback a
-		// full inbox already takes.
-		if err := queue_add_direct(l.message, net_id, l.from, l.to, l.service, l.event,
-			l.app, l.services, l.content, l.data, "", l.expires); err != nil {
+		// full inbox already takes. Queued before the stream's next message is
+		// let go (local_end), so that one does not run first.
+		recipient := l.recipient
+		if recipient == "" {
+			recipient = l.to
+		}
+		if err := queue_add_ahead(l.message, l.from, recipient, l.service, l.event,
+			l.app, l.services, l.content, l.data, l.expires); err != nil {
 			warn("Self-loop direct dispatch: %s/%s id=%q failed: %s - unable to requeue: %v",
 				l.service, l.event, l.message, reason, err)
 			return
@@ -587,13 +597,98 @@ func (l local_reply) fail(reason string) {
 		l.service, l.event, l.message, reason)
 }
 
+// local_dispatched counts, per stream (one sender to one recipient for one
+// service), the messages handed straight to a worker here and not yet
+// answered. While one is, the stream's next message goes by queue.db and waits
+// there (self_loop_pass): handed to the worker behind the first, it would run
+// first if the first then failed and were queued again.
+var (
+	local_dispatched      = map[string]*local_dispatch{}
+	local_dispatched_lock sync.Mutex
+)
+
+// local_dispatch is a stream's unanswered messages and when the last was
+// handed over.
+type local_dispatch struct {
+	count int
+	last  int64
+}
+
+// local_dispatch_timeout is how long after the last of a stream's messages was
+// handed to a worker its answers are waited for. A worker answers every frame
+// it is given, however long the handler runs; this keeps a stream moving if an
+// answer were ever lost, at the cost of its order should the message then fail.
+const local_dispatch_timeout = 3600
+
+func local_stream(from, to, service string) string {
+	return from + "\x00" + to + "\x00" + service
+}
+
+// local_outstanding reports whether a message of the stream is with a worker
+// here, unanswered.
+func local_outstanding(from, to, service string) bool {
+	local_dispatched_lock.Lock()
+	defer local_dispatched_lock.Unlock()
+	d := local_dispatched[local_stream(from, to, service)]
+	if d == nil {
+		return false
+	}
+	if now()-d.last > local_dispatch_timeout {
+		delete(local_dispatched, local_stream(from, to, service))
+		return false
+	}
+	return d.count > 0
+}
+
+// local_begin records a message of the stream handed to its worker.
+func local_begin(from, to, service string) {
+	local_dispatched_lock.Lock()
+	defer local_dispatched_lock.Unlock()
+	key := local_stream(from, to, service)
+	d := local_dispatched[key]
+	if d == nil {
+		d = &local_dispatch{}
+		local_dispatched[key] = d
+	}
+	d.count++
+	d.last = now()
+}
+
+// local_end records a message answered, and once none of its stream is with
+// the worker lets go the rows of the stream the self-loop drain put off.
+func local_end(l local_reply) {
+	if l.service == "" {
+		return
+	}
+	recipient := l.recipient
+	if recipient == "" {
+		recipient = l.to
+	}
+	key := local_stream(l.from, recipient, l.service)
+	local_dispatched_lock.Lock()
+	d := local_dispatched[key]
+	idle := false
+	if d != nil {
+		d.count--
+		if d.count <= 0 {
+			delete(local_dispatched, key)
+			idle = true
+		}
+	}
+	local_dispatched_lock.Unlock()
+	if idle {
+		queue_release_stream(l.from, recipient, l.service, net_id)
+	}
+}
+
 // message_self_loop_dispatch enqueues m onto the local (user, app) worker
 // inbox, bypassing queue.db. Returns false - caller uses the normal queue path
 // - when m.target is not net_id, m has a file payload, the recipient is not
-// local, the inbox is full, or a row of its stream is still queued for this
-// server (queue_stream_waiting): it would overtake that row, which a worker
-// with no room for it or a transient failure left there. `content` is the
-// caller's already-CBOR-encoded body.
+// local, the inbox is full, a row of its stream is still queued for this
+// server (queue_stream_waiting) - it would overtake that row, which a worker
+// with no room for it or a transient failure left there - or an earlier
+// message of its stream is with the worker unanswered (local_outstanding).
+// `content` is the caller's already-CBOR-encoded body.
 func message_self_loop_dispatch(m *Message, content []byte) bool {
 	if m.target != net_id || net_id == "" {
 		return false
@@ -601,7 +696,7 @@ func message_self_loop_dispatch(m *Message, content []byte) bool {
 	if m.file != "" {
 		return false
 	}
-	if queue_stream_waiting(m.From, m.To, m.Service, net_id) {
+	if local_outstanding(m.From, m.To, m.Service) || queue_stream_waiting(m.From, m.To, m.Service, net_id) {
 		return false
 	}
 
@@ -647,12 +742,18 @@ func message_self_loop_dispatch(m *Message, content []byte) bool {
 		user: user,
 		reply: local_reply{
 			message: m.ID, service: m.Service, event: m.Event, to: to,
-			from: m.From, app: m.FromApp, services: m.Services,
+			recipient: m.To, from: m.From, app: m.FromApp, services: m.Services,
 			content: content, data: m.data, expires: m.expires,
 		},
 	}
 
 	// Non-blocking, creating the worker on first use. A full inbox falls back to
-	// queue.db, where the back-pressure shows up as queue depth.
-	return worker_inbox_offer(user.UID, a.id, wf)
+	// queue.db, where the back-pressure shows up as queue depth. Counted first,
+	// so the answer can never come before it.
+	local_begin(m.From, m.To, m.Service)
+	if !worker_inbox_offer(user.UID, a.id, wf) {
+		local_end(wf.reply.(local_reply))
+		return false
+	}
+	return true
 }

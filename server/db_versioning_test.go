@@ -896,6 +896,11 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_43.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_44()
 	check("db_upgrade_44.queue", versioning_schema(queue))
+	// schedule.db as db_create laid it before schema 45, for db_upgrade_45 to
+	// rebuild.
+	jobs := schedule_ids_old()
+	db_upgrade_45()
+	check("db_upgrade_45.schedule", versioning_schema(jobs))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],

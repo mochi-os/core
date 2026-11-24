@@ -113,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 44
+	schema_version = 45
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -519,7 +519,7 @@ func db_create(names ...string) {
 	if lay("schedule") {
 		// Scheduled events
 		schedule := db_open("db/schedule.db")
-		schedule.exec("create table if not exists schedule (id integer primary key, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+		schedule.exec("create table if not exists schedule (id integer primary key autoincrement, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
 		schedule.exec("create index if not exists schedule_due on schedule(due)")
 		schedule.exec("create index if not exists schedule_app_event on schedule(app, event)")
 	}
@@ -2260,6 +2260,8 @@ func db_upgrade() {
 			db_upgrade_43()
 		case 44:
 			db_upgrade_44()
+		case 45:
+			db_upgrade_45()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4683,6 +4685,46 @@ func db_upgrade_44() {
 	}
 	queue.exec("drop index if exists queue_stream")
 	queue.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<7")
+}
+
+// db_upgrade_45 rebuilds schedule.db's schedule table with AUTOINCREMENT. An
+// integer primary key alone hands the highest id out again once its row is
+// gone, and a job leaves the table when it fires, so the next job scheduled
+// anywhere on the server took the id of the one that had just run: an app
+// keeping a job's id to check or cancel it later could reach another job. The
+// rows keep their ids. A schedule.db with no schedule table is laid at the
+// latest shape by db_create, and one already rebuilt is left as it is.
+func db_upgrade_45() {
+	schedule := db_open("db/schedule.db")
+	shape, err := schedule.row("select sql from sqlite_master where type='table' and name='schedule'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 45: schedule table lookup: %v", err))
+	}
+	if shape == nil || strings.Contains(strings.ToLower(row_string(shape, "sql")), "autoincrement") {
+		return
+	}
+	// One transaction, so a start cut short finds the table as it was and
+	// the step runs again.
+	tx, err := schedule.internal.Begin()
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 45: %v", err))
+	}
+	defer tx.Rollback()
+	step := func(query string) {
+		if _, err := tx.Exec(query); err != nil {
+			panic(fmt.Sprintf("Schema upgrade 45: %v", err))
+		}
+	}
+	step("create table rebuilt (id integer primary key autoincrement, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+	step("insert into rebuilt (id, user, app, due, event, data, interval, created) select id, user, app, due, event, data, interval, created from schedule")
+	step("drop table schedule")
+	step("alter table rebuilt rename to schedule")
+	step("create index if not exists schedule_due on schedule(due)")
+	step("create index if not exists schedule_app_event on schedule(app, event)")
+	if err := tx.Commit(); err != nil {
+		panic(fmt.Sprintf("Schema upgrade 45: %v", err))
+	}
+	schedule.stmts_close()
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

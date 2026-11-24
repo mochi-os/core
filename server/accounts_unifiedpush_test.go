@@ -189,7 +189,7 @@ func TestWebPushGoneRetires(t *testing.T) {
 		if ok != (c.status == http.StatusCreated) || retire != c.unifiedpush {
 			t.Errorf("UnifiedPush answered %d: success %v, retire %v; want success %v, retire %v", c.status, ok, retire, c.status == http.StatusCreated, c.unifiedpush)
 		}
-		ok, retire = account_deliver_browser(data, "T", "B", "", "tag")
+		ok, retire = account_deliver_browser(data, "T", "B", "", "tag", "")
 		if ok != (c.status == http.StatusCreated) || retire != c.browser {
 			t.Errorf("browser push answered %d: success %v, retire %v; want success %v, retire %v", c.status, ok, retire, c.status == http.StatusCreated, c.browser)
 		}
@@ -202,7 +202,7 @@ func TestWebPushGoneRetires(t *testing.T) {
 		{auth, "BAECAwQ"},
 	} {
 		data := map[string]any{"endpoint": "https://push.example/abc", "auth": bad.auth, "p256dh": bad.p256dh}
-		if ok, retire := account_deliver_browser(data, "T", "B", "", "tag"); ok || !retire {
+		if ok, retire := account_deliver_browser(data, "T", "B", "", "tag", ""); ok || !retire {
 			t.Errorf("a browser subscription with keys %q, %q no push can be encrypted to: success %v, retire %v; want it retired", bad.auth, bad.p256dh, ok, retire)
 		}
 	}
@@ -210,7 +210,7 @@ func TestWebPushGoneRetires(t *testing.T) {
 	for _, missing := range []string{"endpoint", "auth", "p256dh"} {
 		data := map[string]any{"endpoint": "https://push.example/abc", "auth": auth, "p256dh": p256dh}
 		delete(data, missing)
-		if ok, retire := account_deliver_browser(data, "T", "B", "", "tag"); ok || !retire {
+		if ok, retire := account_deliver_browser(data, "T", "B", "", "tag", ""); ok || !retire {
 			t.Errorf("a browser subscription stored without its %s: success %v, retire %v; want it retired, as it can never deliver", missing, ok, retire)
 		}
 	}

@@ -7,8 +7,16 @@
 package main
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -38,6 +46,95 @@ func webpush_endpoint_redact(endpoint string) string {
 	}
 	sum := sha256.Sum256([]byte(endpoint))
 	return host + "#" + hex.EncodeToString(sum[:])[:8]
+}
+
+// webpush_record_size is the record size a sealed message's header names. A
+// message is one record, so this bounds it: 4096, as RFC 8291's example and
+// the push services use, and the most the Android connector's decrypt takes.
+const webpush_record_size = 4096
+
+// webpush_encrypt seals plaintext to a subscription's keys, as their
+// base64 strings are stored (webpush_key), with a fresh salt and sender key.
+// webpush-go seals inside its send and exports no way to seal alone, so FCM's
+// messages, which go through Google's API rather than a push endpoint, are
+// sealed here.
+func webpush_encrypt(plaintext []byte, auth, p256dh string) ([]byte, error) {
+	secret, ok := webpush_key(auth)
+	if !ok {
+		return nil, errors.New("authentication secret is not base64")
+	}
+	point, ok := webpush_key(p256dh)
+	if !ok {
+		return nil, errors.New("public key is not base64")
+	}
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+	sender, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return webpush_seal(plaintext, secret, point, salt, sender)
+}
+
+// webpush_seal encrypts plaintext to a receiver's authentication secret and
+// P-256 public key as RFC 8291 prescribes: one aes128gcm record (RFC 8188)
+// behind a header of salt, record size and the sender's public key. salt and
+// sender are fresh for every message (webpush_encrypt); a test passes the
+// RFC's own to check its example.
+func webpush_seal(plaintext, auth, p256dh, salt []byte, sender *ecdh.PrivateKey) ([]byte, error) {
+	if len(auth) != 16 {
+		return nil, fmt.Errorf("authentication secret is %d bytes, not 16", len(auth))
+	}
+	if len(salt) != 16 {
+		return nil, fmt.Errorf("salt is %d bytes, not 16", len(salt))
+	}
+	receiver, err := ecdh.P256().NewPublicKey(p256dh)
+	if err != nil {
+		return nil, fmt.Errorf("public key: %w", err)
+	}
+	shared, err := sender.ECDH(receiver)
+	if err != nil {
+		return nil, err
+	}
+	public := sender.PublicKey().Bytes()
+
+	// The input keying material binds the secret to both public keys and the
+	// receiver's authentication secret; the record's key and nonce come from
+	// it and the salt.
+	information := "WebPush: info\x00" + string(p256dh) + string(public)
+	material, err := hkdf.Key(sha256.New, shared, auth, information, 32)
+	if err != nil {
+		return nil, err
+	}
+	key, err := hkdf.Key(sha256.New, material, salt, "Content-Encoding: aes128gcm\x00", 16)
+	if err != nil {
+		return nil, err
+	}
+	nonce, err := hkdf.Key(sha256.New, material, salt, "Content-Encoding: nonce\x00", 12)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+
+	// The last record ends in the delimiter 2, with no padding after it.
+	record := append(append([]byte{}, plaintext...), 2)
+	if len(record)+gcm.Overhead() > webpush_record_size {
+		return nil, fmt.Errorf("message is %d bytes, more than one record holds", len(plaintext))
+	}
+	header := append([]byte{}, salt...)
+	header = binary.BigEndian.AppendUint32(header, webpush_record_size)
+	header = append(header, byte(len(public)))
+	header = append(header, public...)
+	return gcm.Seal(header, nonce, record, nil), nil
 }
 
 // VAPID keys (auto-generated and stored in settings)
@@ -245,9 +342,16 @@ self.addEventListener('push', function(event) {
   const options = {
     body: data.body,
     tag: data.tag || 'mochi',
-    icon: '/icon-192.png',
     data: { link: data.link }
   };
+  // The path of the app the notification comes from locates its icons: its
+  // favicon beside the text, its monochrome icon in the status bar. A push
+  // naming none shows the browser's own.
+  if (typeof data.path === 'string' && data.path) {
+    const images = '/' + encodeURIComponent(data.path) + '/images/';
+    options.icon = images + 'favicon.svg';
+    options.badge = images + 'icon.svg';
+  }
 
   event.waitUntil(
     coveredByOpenTab(data.link).then(function(covered) {

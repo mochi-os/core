@@ -9,7 +9,8 @@
 // token and the envelope is POSTed to
 // https://fcm.googleapis.com/v1/projects/<project_id>/messages:send. Each
 // server has its own Firebase project; device tokens are per-user accounts with
-// type="fcm".
+// type="fcm". A message to an account holding the device's Web Push keys is
+// sealed to them (RFC 8291), so Google relays ciphertext.
 
 package main
 
@@ -27,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -42,6 +44,11 @@ const (
 	// most one more.
 	fcm_send_attempts = 2
 	fcm_send_timeout  = 15 * time.Second
+	// fcm_sealed_maximum bounds the JSON a sealed message carries. FCM refuses
+	// a message whose data passes 4096 bytes; sealing adds 103 (the RFC 8291
+	// header, delimiter and tag) and base64 a third, so 2800 leaves room for
+	// the field's name with a margin.
+	fcm_sealed_maximum = 2800
 )
 
 // fcm_retry_backoff is the pause between the two attempts. A var so tests can
@@ -87,14 +94,15 @@ var (
 )
 
 // account_deliver_fcm sends a notification to one user's FCM token, which lives
-// in the account row's data blob (`{"token": "..."}`). retire=true means the
-// token is permanently dead and the caller should delete the row.
+// in the account row's data blob (`{"token": "...", "auth": "...", "p256dh":
+// "..."}`). retire=true means the token is permanently dead and the caller
+// should delete the row.
 func account_deliver_fcm(data map[string]any, title, body, link, tag, app, id string) (success bool, retire bool, detail string) {
 	token, _ := data["token"].(string)
 	if token == "" {
 		return false, true, "Account has no token"
 	}
-	return fcm_send(token, map[string]string{
+	return fcm_send(data, map[string]string{
 		"title": title,
 		"body":  body,
 		"link":  link,
@@ -104,9 +112,74 @@ func account_deliver_fcm(data map[string]any, title, body, link, tag, app, id st
 	})
 }
 
-// fcm_send posts one data-only message to a device token: a notification's
-// fields, or a sync signal. retire=true means the token is permanently dead.
-func fcm_send(token string, fields map[string]string) (success bool, retire bool, detail string) {
+// fcm_message is the data an FCM message carries to an account's device. An
+// account whose app registered Web Push keys gets the fields sealed to them in
+// one "encrypted" field, base64url, so Google relays ciphertext; one registered
+// by an app that sent none gets the fields themselves, all that app can read.
+// Keys that will not take a message are an error, never a plain message.
+func fcm_message(data map[string]any, fields map[string]string) (map[string]string, error) {
+	auth, _ := data["auth"].(string)
+	p256dh, _ := data["p256dh"].(string)
+	if auth == "" && p256dh == "" {
+		return fields, nil
+	}
+	sealed, err := webpush_encrypt(fcm_plaintext(fields), auth, p256dh)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"encrypted": base64.RawURLEncoding.EncodeToString(sealed)}, nil
+}
+
+// fcm_plaintext is the JSON a sealed message carries, inside
+// fcm_sealed_maximum: an overlong body is shortened, ending in an ellipsis, and
+// a link that alone overruns the limit is dropped, so a tap opens the app.
+func fcm_plaintext(fields map[string]string) []byte {
+	const ellipsis = "…"
+	shortened := maps.Clone(fields)
+	for {
+		var buffer bytes.Buffer
+		encoder := json.NewEncoder(&buffer)
+		// The device parses JSON, not HTML: escaping <, > and & would only
+		// spend the limit.
+		encoder.SetEscapeHTML(false)
+		encoder.Encode(shortened)
+		encoded := bytes.TrimSuffix(buffer.Bytes(), []byte("\n"))
+		excess := len(encoded) - fcm_sealed_maximum
+		if excess <= 0 {
+			return encoded
+		}
+		// A byte cut from the body takes at least one from the JSON, so one
+		// cut makes room; when the whole body cannot, the link goes next.
+		switch body := shortened["body"]; {
+		case body != "":
+			keep := len(body) - excess - len(ellipsis)
+			if keep > 0 {
+				shortened["body"] = text_cut(body, keep) + ellipsis
+			} else {
+				shortened["body"] = ""
+			}
+		case shortened["link"] != "":
+			shortened["link"] = ""
+		default:
+			return encoded
+		}
+	}
+}
+
+// fcm_send posts one data-only message to an account's device: a
+// notification's fields, or a sync signal, sealed to the device's keys when
+// the account holds them (fcm_message). retire=true means the token is
+// permanently dead.
+func fcm_send(data map[string]any, fields map[string]string) (success bool, retire bool, detail string) {
+	token, _ := data["token"].(string)
+	message, err := fcm_message(data, fields)
+	if err != nil {
+		// The keys were sealed to when they were stored (api_account_add),
+		// so this is a row no registration made.
+		warn("FCM: seal message: %v", err)
+		return false, false, fmt.Sprintf("Encryption failed: %v", err)
+	}
+
 	sa_raw := setting_effective("fcm.service_account")
 	if sa_raw == "" {
 		debug("FCM: fcm_send called but fcm.service_account is empty")
@@ -134,7 +207,7 @@ func fcm_send(token string, fields map[string]string) (success bool, retire bool
 			// Data-only: no "notification" field, so Android does not post a
 			// default-styled notification and the app keeps channel routing and
 			// pending-intent shape.
-			"data": fields,
+			"data": message,
 		},
 	}
 

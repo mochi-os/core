@@ -8,7 +8,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1187,5 +1189,64 @@ func TestNotifyKeepsABrowserSubscriptionThatFailsOnce(t *testing.T) {
 				t.Errorf("%d rows to retry the failed push, want 1", len(rows))
 			}
 		})
+	}
+}
+
+// TestBrowserPushNamesTheAppPath: a browser push carries the path the sending
+// app is served at, from which the service worker takes its icons: the app is
+// named by id, which on a server running published apps is an entity id no
+// route serves. An app this server does not have names no path.
+func TestBrowserPushNamesTheAppPath(t *testing.T) {
+	private_endpoints_allowed(t)
+	setup_vapid(t)
+	var lock sync.Mutex
+	var bodies [][]byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		lock.Lock()
+		bodies = append(bodies, body)
+		lock.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+
+	const published = "12254aHfG39LqrizXg8Wv7"
+	apps_lock.Lock()
+	apps[published] = &App{id: published, internal: &AppVersion{Paths: []string{"chat"}}}
+	apps_lock.Unlock()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, published)
+		apps_lock.Unlock()
+	})
+
+	data := map[string]any{"endpoint": server.URL + "/push/abc", "auth": webpush_example_auth, "p256dh": webpush_example_p256dh}
+	for _, app := range []string{published, "absent"} {
+		p := &Push{User: &User{UID: "u1"}, Type: "browser", Data: data, App: app, Category: "message", Object: "c1", Title: "Ann", Body: "Hello", Link: "/chat/c1"}
+		if success, _ := push_deliverers["browser"](p); !success {
+			t.Fatalf("push from %q was not delivered", app)
+		}
+	}
+
+	if len(bodies) != 2 {
+		t.Fatalf("%d pushes reached the push service, want 2", len(bodies))
+	}
+	paths := []string{}
+	for _, body := range bodies {
+		plain := webpush_open(t, body, webpush_test_receiver(t), webpush_test_decode(t, webpush_example_auth))
+		var payload map[string]string
+		if err := json.Unmarshal(plain, &payload); err != nil {
+			t.Fatalf("payload is not JSON: %v", err)
+		}
+		if payload["title"] != "Ann" || payload["link"] != "/chat/c1" {
+			t.Errorf("payload %v lost its fields", payload)
+		}
+		paths = append(paths, payload["path"])
+	}
+	if paths[0] != "chat" {
+		t.Errorf("a push from the published app names path %q, want chat", paths[0])
+	}
+	if paths[1] != "" {
+		t.Errorf("a push from an app this server lacks names path %q, want none", paths[1])
 	}
 }

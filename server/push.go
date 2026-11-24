@@ -53,12 +53,29 @@ type Push struct {
 // tag is the collapse key the client groups notifications by.
 func (p *Push) tag() string { return p.App + "-" + p.Category + "-" + p.Object }
 
+// path is the path the app the push comes from is served at, which locates its
+// icons: App is its id, an entity id on a server running published apps, which
+// no route serves. "" for an app this server does not have, or one serving no
+// path.
+func (p *Push) path() string {
+	a := app_by_id(p.App)
+	if a == nil {
+		return ""
+	}
+	apps_lock.Lock()
+	defer apps_lock.Unlock()
+	if av := a.active_locked(p.User); av != nil && len(av.Paths) > 0 {
+		return av.Paths[0]
+	}
+	return ""
+}
+
 // push_deliverers maps provider type to its delivery function. Both the live
 // path (api_account_notify) and the retry path below go through it, so a
 // provider is wired once; push_test asserts every notify provider has an entry.
 var push_deliverers = map[string]func(*Push) (success, retire bool){
 	"browser": func(p *Push) (bool, bool) {
-		return account_deliver_browser(p.Data, p.Title, p.Body, p.Link, p.tag())
+		return account_deliver_browser(p.Data, p.Title, p.Body, p.Link, p.tag(), p.path())
 	},
 	"email": func(p *Push) (bool, bool) {
 		return account_deliver_email(p.Identifier, p.Title, p.Body, p.Link), false
@@ -665,8 +682,9 @@ func account_sync_forget(uid string) {
 }
 
 // account_sync_send pushes {"sync": kind} to each of the user's verified FCM
-// and UnifiedPush accounts: the Mochi app's own. A signal that fails is not
-// retried; the device's scheduled sync catches up.
+// and UnifiedPush accounts: the Mochi app's own, sealed to an FCM account's
+// keys as a notification is. A signal that fails is not retried; the device's
+// scheduled sync catches up.
 func account_sync_send(user *User, kind string) {
 	rows, err := db_user_brief(user, "user").rows("select id, type, data from accounts where verified>0 and type in ('fcm', 'unifiedpush')")
 	if err != nil {
@@ -685,7 +703,7 @@ func account_sync_send(user *User, kind string) {
 		switch provider {
 		case "fcm":
 			if token, _ := data["token"].(string); token != "" {
-				fcm_send(token, fields)
+				fcm_send(data, fields)
 			}
 		case "unifiedpush":
 			unifiedpush_send(user, account, data, fields)

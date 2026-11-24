@@ -1108,9 +1108,24 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		if install_id == "" {
 			return sl_error(fn, "required field %q is missing", "install_id")
 		}
+		data["token"] = token
+		// auth and p256dh are the device's Web Push keys, which every message
+		// is sealed to so that Google relays ciphertext (fcm_message). An app
+		// that sends none, as builds before them do, is sent plain fields; a
+		// registration replaces the row's data whole, so an app downgraded to
+		// such a build stops being sent what it cannot read. Keys no message
+		// can be sealed to are refused rather than stored.
+		auth, _ := fields["auth"].(string)
+		p256dh, _ := fields["p256dh"].(string)
+		if auth != "" || p256dh != "" {
+			if _, err := webpush_encrypt(nil, auth, p256dh); err != nil {
+				return sl_error(fn, "invalid push keys: %v", err)
+			}
+			data["auth"] = auth
+			data["p256dh"] = p256dh
+		}
 		existing, _ := db.row("select id from accounts where type='fcm' and identifier=?", install_id)
 		if existing != nil {
-			data["token"] = token
 			data_json, _ := json.Marshal(data)
 			db.exec("update accounts set label=?, data=? where id=?", label, string(data_json), existing["id"])
 			superseded := account_device_bind(db, row_string(existing, "id"), device)
@@ -1118,7 +1133,6 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 			return sl_encode(account_superseded(account_redact(row), superseded)), nil
 		}
 		identifier = install_id
-		data["token"] = token
 
 	case "fediverse", "bluesky", "xmpp", "matrix":
 		// A hosted account on another network, on a handle the user holds. The
@@ -2805,8 +2819,10 @@ func api_account_notify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}), nil
 }
 
-// account_deliver_browser sends a push notification to a browser
-func account_deliver_browser(data map[string]any, title, body, link, tag string) (success, retire bool) {
+// account_deliver_browser sends a push notification to a browser. path is the
+// path the sending app is served at, from which the service worker takes the
+// notification's icons; "" for none.
+func account_deliver_browser(data map[string]any, title, body, link, tag, path string) (success, retire bool) {
 	webpush_ensure()
 	if webpush_public == "" || webpush_private == "" {
 		return false, false
@@ -2822,12 +2838,16 @@ func account_deliver_browser(data map[string]any, title, body, link, tag string)
 		return false, true
 	}
 
-	payload, _ := json.Marshal(map[string]string{
+	fields := map[string]string{
 		"title": title,
 		"body":  body,
 		"link":  link,
 		"tag":   tag,
-	})
+	}
+	if path != "" {
+		fields["path"] = path
+	}
+	payload, _ := json.Marshal(fields)
 
 	sub := webpush.Subscription{
 		Endpoint: endpoint,

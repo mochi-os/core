@@ -848,7 +848,7 @@ func xmpp_server_serve(conn net.Conn, admission *xmpp_admission) {
 			}
 			many := !claimed[to+" "+from] && len(claimed) >= xmpp_claims_maximum
 			claimed[to+" "+from] = true
-			if many || !rate_limit_dialback.allow(address) {
+			if many || !rate_limit_dialback.allow(rate_limit_prefix(address)) {
 				x.fail("policy-violation")
 				return
 			}

@@ -171,6 +171,134 @@ func TestAPIURLRequestMaximumBoundsAReplay(t *testing.T) {
 	}
 }
 
+// A redirect is checked against the grants in the form the transport dials:
+// gİthub.invalid lowercases to the granted github.invalid but is looked up as
+// xn--github-qyd.invalid, so it is refused and named as that host. A Location
+// naming no host is refused and names none.
+func TestAPIURLRequestChecksARedirectAsDialled(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	allow_private_for_test(t)
+	user := create_permission_test_user(t, "u1")
+	app := create_external_app("test-app")
+	thread := create_test_thread(user, app)
+	location := ""
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer start.Close()
+	permission_grant(user, app.id, "url:127.0.0.1")
+	permission_grant(user, app.id, "url:github.invalid")
+
+	location = "http://gİthub.invalid/feed"
+	if out := url_test_get(t, thread, start.URL+"/feed"); out["status"] != int64(0) || out["redirect"] != "xn--github-qyd.invalid" {
+		t.Errorf("THE POINT: a redirect to gİthub.invalid = %v, want it refused naming xn--github-qyd.invalid", out)
+	}
+	location = "https:///feed"
+	if out := url_test_get(t, thread, start.URL+"/feed"); out["status"] != int64(0) || out["redirect"] != nil {
+		t.Errorf("a redirect naming no host = %v, want status 0 alone", out)
+	}
+}
+
+// A dict body is sent as JSON when the headers argument is None, rather than
+// written into a headers map the call never made.
+func TestAPIURLRequestSendsJSONWithoutHeaders(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+	allow_private_for_test(t)
+	user := create_permission_test_user(t, "u1")
+	app := create_external_app("test-app")
+	thread := create_test_thread(user, app)
+	kind, sent := "", ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kind = r.Header.Get("Content-Type")
+		body, _ := io.ReadAll(r.Body)
+		sent = string(body)
+	}))
+	defer server.Close()
+	permission_grant(user, app.id, "url:127.0.0.1")
+
+	data := sl.NewDict(1)
+	data.SetKey(sl.String("a"), sl.MakeInt(1))
+	fn := sl.NewBuiltin("mochi.url.post", api_url_request)
+	var out sl.Value
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("THE POINT: a dict body with None for the headers panicked: %v", r)
+			}
+		}()
+		var err error
+		out, err = api_url_request(thread, fn, sl.Tuple{sl.String(server.URL), sl.NewDict(0), sl.None, data}, nil)
+		if err != nil {
+			t.Errorf("api_url_request: %v", err)
+		}
+	}()
+	if out == nil {
+		return
+	}
+	if answer := sl_decode(out).(map[string]any); answer["status"] != int64(200) || kind != "application/json" || sent != `{"a":1}` {
+		t.Errorf("answer %v; the server read %q as %q, want the JSON body", answer, sent, kind)
+	}
+}
+
+// A body past the maximum under an idempotency key is recorded as answered,
+// so a replay is answered from the record and the request is not sent again;
+// replayed without the maximum it is still the 413, never a 200 holding part
+// of the body.
+func TestAPIURLRequestMaximumRecordsALargeAnswer(t *testing.T) {
+	create_test_routing_env(t)
+	allow_private_for_test(t)
+	owner := &User{UID: "u-owner", Username: "owner@example.com"}
+	test_account(owner.UID)
+	app := create_external_app("public-app")
+	apps[app.id] = app
+	t.Cleanup(func() { delete(apps, app.id) })
+	db := db_user(owner, "user")
+	db.permissions_setup()
+	db.permissions_upsert(app.id, "url", "127.0.0.1", 1)
+	db.close()
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Write([]byte("0123456789"))
+	}))
+	defer server.Close()
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("app", app)
+	thread.SetLocal("owner", owner)
+	post := func(key string, kwargs ...sl.Tuple) map[string]any {
+		t.Helper()
+		fn := sl.NewBuiltin("mochi.url.post", api_url_request)
+		result, err := api_url_request(thread, fn, sl.Tuple{sl.String(server.URL)}, append([]sl.Tuple{{sl.String("idempotency_key"), sl.String(key)}}, kwargs...))
+		if err != nil {
+			t.Fatalf("api_url_request: %v", err)
+		}
+		return sl_decode(result).(map[string]any)
+	}
+	maximum := func(n int) sl.Tuple { return sl.Tuple{sl.String("maximum"), sl.MakeInt(n)} }
+
+	// The cache answers a replay here at all, so the case below proves something.
+	post("fits", maximum(100))
+	if out := post("fits", maximum(100)); out["status"] != int64(200) || out["body"] != "0123456789" || requests != 1 {
+		t.Fatalf("a replay within the maximum = %v after %d requests, want the recorded body from one", out, requests)
+	}
+
+	requests = 0
+	for range 2 {
+		if out := post("order-7", maximum(4)); out["status"] != int64(413) || out["large"] != true {
+			t.Errorf("a body past the maximum = %v, want 413 and large", out)
+		}
+	}
+	if requests != 1 {
+		t.Errorf("THE POINT: %d requests for one idempotency key, want the replay answered from the record", requests)
+	}
+	if out := post("order-7"); out["status"] != int64(413) || requests != 1 {
+		t.Errorf("the replay without the maximum = %v after %d requests, want the recorded 413", out, requests)
+	}
+}
+
 // Mochi server: api_server_network unit tests
 // Application Interface Exception - see license.txt and license-exception.md.
 //

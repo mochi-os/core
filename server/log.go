@@ -60,8 +60,10 @@ func info(message string, values ...any) {
 	log.Printf(message+"\n", values...)
 }
 
-// warn_application writes a warning raised by an app, and emails the admin
-// under a throttle keyed on the app rather than on the message.
+// warn_application_email sends the admin mail for a warning an app raised, a
+// line already written to the journal - sl_log formats and escapes app text
+// itself and cannot hand it back - under a throttle keyed on the app rather
+// than on the message.
 //
 // warn() keys its throttle on the format string, which for core is the call
 // site's fixed identity. An app supplies its own, so a format built from data -
@@ -70,20 +72,6 @@ func info(message string, values ...any) {
 // Keying on the app instead bounds it to one mail per app per window however
 // the app varies its text, and bounds warn_email_state to the number of
 // installed apps rather than to what they choose to write.
-//
-// The line is also repeat-suppressed, unlike core's warn(): that exemption
-// rests on warns being rare and their formats fixed, and neither holds here.
-// Without it an app floods the journal through the one level that never
-// suppressed, which is how the 2026-07 flood cut yuzu's history to ~35 minutes.
-func warn_application(app string, message string, values ...any) {
-	if !log_repeat_allow(message) {
-		return
-	}
-	warn_application_email(app, warn_log(message, values...))
-}
-
-// warn_application_email sends the admin mail for a line already written to the
-// journal - sl_log formats and escapes app text itself and cannot hand it back.
 func warn_application_email(app string, out string) {
 	admin := ini_string("email", "admin", "")
 	if admin == "" {
@@ -353,7 +341,7 @@ func sl_log(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.
 		format = fmt.Sprintf("App %s:%s() %s", a.id, t.Local("function"), log_escape(format))
 	}
 
-	// Bounded here, not in debug/info/warn_application: those suppress on the
+	// Bounded here, not in debug/info: those suppress on the
 	// format string, and one key per app is the only key an app cannot vary.
 	if !log_app_allow(app) {
 		return sl.None, nil

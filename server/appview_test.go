@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
@@ -72,6 +73,10 @@ func create_appview_fake(t *testing.T) *appview_fake {
 			json.NewEncoder(w).Encode(map[string]any{"feed": []any{map[string]any{"post": map[string]any{"uri": "at://did:plc:bobbobbobbobbobbobbobbob/app.bsky.feed.post/g1", "cid": "bafyg1", "author": map[string]any{"did": "did:plc:bobbobbobbobbobbobbobbob", "handle": "bob.example"}, "record": map[string]any{"text": "From a custom feed", "createdAt": "2026-10-15T00:00:00Z"}}}}})
 		case "app.bsky.graph.muteActor", "app.bsky.graph.unmuteActor":
 			w.WriteHeader(http.StatusOK)
+		case "app.bsky.unspecced.getPage":
+			// A service that answers a document in place of its data.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write([]byte("<script>document.cookie</script>"))
 		default:
 			w.WriteHeader(http.StatusNotImplemented)
 			json.NewEncoder(w).Encode(map[string]any{"error": "MethodNotImplemented"})
@@ -270,13 +275,25 @@ func TestAppviewOutage(t *testing.T) {
 }
 
 // TestAppviewToken: a token for another service names it and the method and
-// is signed by the account's key; a tampered token does not verify.
+// is signed by the account's key, lasting until the time given; a tampered
+// token does not verify; a token for no method names none, not an empty one.
 func TestAppviewToken(t *testing.T) {
 	alice, f, _ := create_appview_test_env(t)
 	row := account_hosted_get(alice, "b1")
-	token, err := atproto_token(alice, row, bluesky_appview_did, "app.bsky.feed.getTimeline")
+	expires := now() + 1234
+	token, err := atproto_token(alice, row, bluesky_appview_did, "app.bsky.feed.getTimeline", expires)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if exp, _ := xrpc_claims(t, token)["exp"].(float64); int64(exp) != expires {
+		t.Errorf("exp = %v, want %d", exp, expires)
+	}
+	bare, err := atproto_token(alice, row, bluesky_appview_did, "", now()+60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, named := xrpc_claims(t, bare)["lxm"]; named {
+		t.Errorf("THE POINT: a token for no method names one: %v", xrpc_claims(t, bare))
 	}
 	request := httptest.NewRequest("GET", "https://api.example/xrpc/app.bsky.feed.getTimeline", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
@@ -556,5 +573,50 @@ func TestAtprotoSubject(t *testing.T) {
 	json.Unmarshal(w.Body.Bytes(), &answer)
 	if w.Code != 200 || answer["sub"] != f.did || answer["token_type"] != "DPoP" {
 		t.Errorf("token answer = %d %v", w.Code, answer)
+	}
+}
+
+// TestAtprotoRelayStatus: the relay's answer is kept for a few minutes for
+// the Status page, read by many requests at once; each has its own copy, so
+// one changing what it was given changes no other's.
+func TestAtprotoRelayStatus(t *testing.T) {
+	create_atproto_test_env(t)
+	var asked atomic.Int64
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		answer(w, 200, map[string]any{"status": "active", "accountCount": 3, "accountLimit": 10, "seq": 7})
+	}))
+	t.Cleanup(relay.Close)
+	saved, domain := bluesky_relay, server_domain_name
+	bluesky_relay, server_domain_name = relay.URL, "example.com"
+	atproto_relay_cache.Store(nil)
+	t.Cleanup(func() {
+		bluesky_relay, server_domain_name = saved, domain
+		atproto_relay_cache.Store(nil)
+	})
+
+	var wait sync.WaitGroup
+	answers := make([]map[string]any, 8)
+	for i := range answers {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			answers[i] = atproto_relay_status(context.Background())
+		}()
+	}
+	wait.Wait()
+	for i, a := range answers {
+		if a["status"] != "active" || a["accounts"] != int64(3) {
+			t.Errorf("answer %d = %v", i, a)
+		}
+	}
+	before := asked.Load()
+	given := atproto_relay_status(context.Background())
+	given["status"] = "changed by a caller"
+	if again := atproto_relay_status(context.Background()); again["status"] != "active" {
+		t.Errorf("THE POINT: a caller's change reached the kept answer: %v", again)
+	}
+	if asked.Load() != before {
+		t.Errorf("the kept answer was not used: the relay was asked %d more times", asked.Load()-before)
 	}
 }

@@ -290,38 +290,103 @@ func TestAccessCheckModuleNamesItselfInErrors(t *testing.T) {
 	}
 }
 
-// TestAccessGroupsDecideTogether: a user's groups have no order among
+// TestAccessGroupsDecideTogether: the groups at one depth have no order among
 // themselves, so none of them may cap another. A level ceiling written for a
 // group (an allow at its level, a deny above it) refused a member another
-// group allowed whenever the capped group happened to be listed first.
+// group allowed whenever the capped group happened to be listed first. Across
+// depths the nearest decides first, so a subgroup caps its parent; and a group's
+// "*" deny, "No access", vetoes every group's grant on the resource.
 func TestAccessGroupsDecideTogether(t *testing.T) {
+	// Family at comment, Kids at view inside it, as the people app writes a
+	// level: an allow for each level up to it and a deny for each above.
+	family := [][4]any{
+		{"@family", "project/p", "view", 1}, {"@family", "project/p", "react", 1}, {"@family", "project/p", "comment", 1},
+	}
+	kids := [][4]any{
+		{"@kids", "project/p", "view", 1}, {"@kids", "project/p", "react", 0}, {"@kids", "project/p", "comment", 0},
+	}
+	join := func(parts ...[][4]any) [][4]any {
+		var rows [][4]any
+		for _, part := range parts {
+			rows = append(rows, part...)
+		}
+		return rows
+	}
+	inside := [][2]string{{"kids", "family"}}
+
 	cases := []struct {
 		name      string
 		groups    []string // the user's memberships, in the order they are made
 		rows      [][4]any // subject, resource, operation, grant
 		operation string
 		allow     bool
+		nesting   [][2]string // a group, and the group holding it
 	}{
 		{"a capped group listed first does not cap another group's grant", []string{"low", "high"}, [][4]any{
 			{"@low", "project/p", "view", 1}, {"@low", "project/p", "write", 0},
 			{"@high", "project/p", "view", 1}, {"@high", "project/p", "write", 1},
-		}, "write", true},
+		}, "write", true, nil},
 		{"a capped group listed last does not cap another group's grant", []string{"high", "low"}, [][4]any{
 			{"@low", "project/p", "view", 1}, {"@low", "project/p", "write", 0},
 			{"@high", "project/p", "view", 1}, {"@high", "project/p", "write", 1},
-		}, "write", true},
+		}, "write", true, nil},
 		{"a group's star allow is that group's decision", []string{"low", "high"}, [][4]any{
 			{"@low", "project/p", "write", 0}, {"@high", "project/p", "*", 1},
-		}, "write", true},
+		}, "write", true, nil},
 		{"a cap on every one of the user's groups holds against a broader authenticated grant", []string{"low", "other"}, [][4]any{
 			{"@low", "project/p", "write", 0}, {"@other", "project/p", "write", 0}, {"+", "project/p", "write", 1},
-		}, "write", false},
+		}, "write", false, nil},
 		{"the user's own deny still beats every group's allow", []string{"high"}, [][4]any{
 			{"u1", "project/p", "write", 0}, {"@high", "project/p", "write", 1},
-		}, "write", false},
+		}, "write", false, nil},
 		{"groups with no row for the operation leave it to the next tier", []string{"low", "high"}, [][4]any{
 			{"@low", "project/p", "view", 1}, {"+", "project/p", "write", 1},
-		}, "write", true},
+		}, "write", true, nil},
+
+		// Depth: the nearest groups decide first.
+		{"a subgroup's cap holds against its parent's allow", []string{"kids"}, join(family, kids), "comment", false, inside},
+		{"a subgroup's cap holds on every level above it", []string{"kids"}, join(family, kids), "react", false, inside},
+		{"a subgroup's allow at its own level stands", []string{"kids"}, join(family, kids), "view", true, inside},
+		{"a subgroup with no row leaves the operation to its parent", []string{"kids"}, [][4]any{
+			{"@kids", "project/p", "view", 1}, {"@family", "project/p", "comment", 1},
+		}, "comment", true, inside},
+		{"a parent's deny does not cap its subgroup's allow", []string{"kids"}, [][4]any{
+			{"@kids", "project/p", "comment", 1}, {"@family", "project/p", "comment", 0},
+		}, "comment", true, inside},
+		{"a group held directly as well as through a subgroup is at the nearer depth", []string{"kids", "family"}, join(family, kids), "comment", true, inside},
+		{"the user's own allow beats a subgroup's cap", []string{"kids"}, join(family, kids, [][4]any{{"u1", "project/p", "comment", 1}}), "comment", true, inside},
+
+		// The veto: a group's "*" deny, "No access", whatever its depth.
+		{"a group's star deny vetoes another group's specific allow", []string{"low", "high"}, [][4]any{
+			{"@low", "project/p", "*", 0}, {"@high", "project/p", "write", 1},
+		}, "write", false, nil},
+		{"a group's star deny vetoes another group's star allow", []string{"high", "low"}, [][4]any{
+			{"@low", "project/p", "*", 0}, {"@high", "project/p", "*", 1},
+		}, "view", false, nil},
+		{"a group's star deny vetoes its own specific allow", []string{"low"}, [][4]any{
+			{"@low", "project/p", "*", 0}, {"@low", "project/p", "view", 1},
+		}, "view", false, nil},
+		{"a parent's star deny vetoes its subgroup's allow", []string{"kids"}, [][4]any{
+			{"@kids", "project/p", "view", 1}, {"@family", "project/p", "*", 0},
+		}, "view", false, inside},
+		{"a subgroup's star deny vetoes its parent's allow", []string{"kids"}, [][4]any{
+			{"@kids", "project/p", "*", 0}, {"@family", "project/p", "view", 1},
+		}, "view", false, inside},
+		{"a group's star deny vetoes a broader authenticated grant", []string{"low"}, [][4]any{
+			{"@low", "project/p", "*", 0}, {"+", "project/p", "view", 1},
+		}, "view", false, nil},
+		{"the user's own allow beats a group's star deny", []string{"low"}, [][4]any{
+			{"@low", "project/p", "*", 0}, {"u1", "project/p", "view", 1},
+		}, "view", true, nil},
+		{"a group's deny of one operation is no veto", []string{"low", "high"}, [][4]any{
+			{"@low", "project/p", "write", 0}, {"@high", "project/p", "write", 1},
+		}, "write", true, nil},
+		{"a veto on the parent resource does not reach a grant on the child", []string{"low", "high"}, [][4]any{
+			{"@low", "project", "*", 0}, {"@high", "project/p", "view", 1},
+		}, "view", true, nil},
+		{"a veto on the child resource beats a grant on the parent", []string{"low", "high"}, [][4]any{
+			{"@low", "project/p", "*", 0}, {"@high", "project", "view", 1},
+		}, "view", false, nil},
 	}
 
 	for _, c := range cases {
@@ -336,6 +401,9 @@ func TestAccessGroupsDecideTogether(t *testing.T) {
 			for _, group := range c.groups {
 				members.exec("insert into group_members (parent, member, type, created) values (?, 'u1', 'user', 0)", group)
 			}
+			for _, nested := range c.nesting {
+				members.exec("insert into group_members (parent, member, type, created) values (?, ?, 'group', 0)", nested[1], nested[0])
+			}
 			for _, r := range c.rows {
 				access_test_grant(t, db, r[0].(string), r[1].(string), r[2].(string), r[3].(int))
 			}
@@ -343,6 +411,28 @@ func TestAccessGroupsDecideTogether(t *testing.T) {
 				t.Errorf("THE POINT: access_check(u1, %s) = %v, want %v", c.operation, got, c.allow)
 			}
 		})
+	}
+}
+
+// TestAccessRefusesOnAFailedGroupWalk: a veto or a cap may be on a group the
+// walk of the user's groups did not reach, so a walk that fails refuses rather
+// than deciding on part of them.
+func TestAccessRefusesOnAFailedGroupWalk(t *testing.T) {
+	db := access_test_database(t)
+	owner := &User{UID: "u-access"}
+	members := db_user(owner, "user")
+	if members == nil {
+		t.Fatal("db_user returned nil")
+	}
+	defer members.close()
+	access_test_grant(t, db, "+", "project/p", "view", 1)
+	if !db.access_check(owner, "u1", "user", "project/p", "view") {
+		t.Fatal("CONTROL: the authenticated allow did not grant while the walk could run")
+	}
+	// The owner's user.db stops answering.
+	members.internal.Close()
+	if db.access_check(owner, "u1", "user", "project/p", "view") {
+		t.Error("THE POINT: a check whose group walk failed granted on the groups it did not see")
 	}
 }
 

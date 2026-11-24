@@ -16,6 +16,8 @@ mochictl - Mochi server admin/ops CLI
 
 **mochictl** **stop** | **start** | **restart**
 
+**mochictl** **administrator add** *username*
+
 # DESCRIPTION
 
 **mochictl** is the operator's control tool for a running **mochi-server**(8).
@@ -30,7 +32,7 @@ from a non-privileged shell can join the mochi group with
 `usermod -aG mochi <user>` (and start a new login session for it to take
 effect).
 
-Subcommands fall into three groups:
+Subcommands fall into four groups:
 
 **Inspection** — *status*, *version*, *health*, *identity*, *worlds*, *config show*,
 *rsync-filter*. Read-only. Output goes to stdout in one of three formats
@@ -50,8 +52,13 @@ exit code 0 (supervisor will not restart). *restart* exits with code 75
 the server back. *start* shells out to `systemctl start mochi-server` on
 native installs; not applicable inside Docker containers.
 
-Every state-changing subcommand (*snapshot*, *stop*, *restart*) writes one
-audit row to syslog (LOG_DAEMON). Read-only subcommands do not.
+**Accounts** — *administrator add*. Gives a user the administrator role, for
+a server left with no administrator.
+
+Every state-changing subcommand (*snapshot*, *stop*, *restart*,
+*administrator add*) writes one audit row to syslog (LOG_DAEMON);
+*administrator add* also records the promotion (LOG_AUTH). Read-only
+subcommands do not.
 
 # OPTIONS
 
@@ -116,9 +123,12 @@ Global flags can appear before or after the subcommand name; both
 **rsync-filter**
 :   Print the canonical rsync exclude rules for backing up *<data_dir>*.
     Excludes live `*.db`, WAL/SHM siblings, in-flight `*.backup.tmp` and
-    `*.snap.tmp` files, and the runtime state directory. Pipe into a temp
-    file with `mochictl rsync-filter > rules` and pass to rsync as
-    `--filter='. rules'`.
+    `*.snap.tmp` files in the directories that hold databases, and the
+    runtime state directory; users' files are kept whatever they are
+    called. The rules are anchored at the data directory, so pass it to
+    rsync as the source with a trailing slash, as in the example below.
+    Pipe into a temp file with `mochictl rsync-filter > rules` and pass to
+    rsync as `--filter='. rules'`.
 
 **snapshot**
 :   Write `*.db.backup` siblings of every live database in the data
@@ -134,8 +144,10 @@ Global flags can appear before or after the subcommand name; both
     automatically; no separate **snapshot** call needed.
 
 **restore** *dir*
-:   Walk *dir* and rename every `*.db.backup` (and legacy `*.db.snap`)
-    to its corresponding `*.db`, overwriting any live database file.
+:   Walk the data directory *dir* and rename every `*.db.backup` (and
+    legacy `*.db.snap`) in a directory that holds databases to its
+    corresponding `*.db`, overwriting any live database file. Users' files
+    are left as they are.
     Refuses to run while the admin socket is live (the server must be
     stopped first).
 
@@ -151,6 +163,11 @@ Global flags can appear before or after the subcommand name; both
 **start**
 :   Start a stopped server via `systemctl start mochi-server`. Native
     installs only; inside Docker, use `docker start` on the container.
+
+**administrator add** *username*
+:   Give the user signed in as *username* (their email address) the
+    administrator role. Prints the user, the role, and whether anything
+    changed. Refused for an account still being restored from a backup.
 
 # EXAMPLES
 

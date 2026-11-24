@@ -312,6 +312,7 @@ func TestBulkWritersEndWithTheirCall(t *testing.T) {
 		{"streams.go", "func (s *Stream) sl_write_cache("},
 		{"streams.go", "func (s *Stream) sl_write_asset("},
 		{"streams.go", "func (s *Stream) sl_write_raw("},
+		{"streams.go", "func (s *Stream) sl_write_upload("},
 		{"git.go", "func api_git_archive("},
 	} {
 		if !strings.Contains(function_body(t, writer.file, writer.signature), "stream_bound(") {

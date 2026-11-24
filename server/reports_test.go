@@ -502,7 +502,7 @@ func TestServerBlockReachesAUserReactivated(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	followers := db_user(alice, "user")
 	followers.exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
-	db_open("db/users.db").exec("update users set status='suspended' where uid=?", alice.UID)
+	db_open("db/users.db").exec("update users set suspended=1 where uid=?", alice.UID)
 	if err := server_blocked_add(bob.id); err != nil {
 		t.Fatal(err)
 	}

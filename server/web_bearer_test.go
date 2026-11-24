@@ -42,7 +42,7 @@ func web_bearer_env(t *testing.T) (*App, *User, string) {
 	// test is about.
 	users := db_open("db/users.db")
 	users.exec("drop table if exists users")
-	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active')")
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	users.exec("insert into users (uid, username, role, status) values ('bearer-user', 'bearer@example.com', 'user', 'active')")
 
 	// A person entity: web_action refuses an authenticated user with no identity

@@ -28,7 +28,7 @@ func TestUnifiedPushReachesOnlyTheNotificationsApp(t *testing.T) {
 	websocket_registry_reset(t)
 	defer websocket_registry_reset(t)
 
-	version := &AppVersion{Version: "1.0", Paths: []string{"notifications"}}
+	version := &AppVersion{Version: "1.0", Paths: []string{"notifications"}, Services: []string{"notifications"}}
 	notifications := &App{id: "notifications-app", internal: version}
 	version.app = notifications
 	apps_lock.Lock()
@@ -54,6 +54,52 @@ func TestUnifiedPushReachesOnlyTheNotificationsApp(t *testing.T) {
 	defer stop()
 	if _, data, err := theirs.Read(quiet); err == nil {
 		t.Errorf("THE POINT: another app's connection on the push key received %q", data)
+	}
+}
+
+// The push channel's app is the one the notifications service names, which a
+// client asks /_/token for by service: an app that only holds the
+// notifications path, as a domain's route target holds every path it covers,
+// gets no frame.
+func TestUnifiedPushFollowsTheServiceNotThePath(t *testing.T) {
+	create_test_routing_env(t)
+	websocket_registry_reset(t)
+	defer websocket_registry_reset(t)
+
+	for _, version := range []*AppVersion{
+		{Version: "1.0", Paths: []string{"inbox"}, Services: []string{"notifications"}},
+		{Version: "1.0", Paths: []string{"notifications"}},
+	} {
+		id := "service-app"
+		if len(version.Services) == 0 {
+			id = "path-app"
+		}
+		a := &App{id: id, internal: version}
+		version.app = a
+		apps_lock.Lock()
+		apps[a.id] = a
+		apps_lock.Unlock()
+	}
+	resolution_invalidate()
+	if a := app_for_path(&User{UID: "u1"}, "notifications"); a == nil || a.id != "path-app" {
+		t.Fatalf("CONTROL: the notifications path resolves to %v, want the app holding it", a)
+	}
+
+	service := websocket_ends(t, "u1", "service-app", "unifiedpush", "service")
+	path := websocket_ends(t, "u1", "path-app", "unifiedpush", "path")
+	data := map[string]any{"endpoint": "/notifications/-/push/inbound/abc123"}
+	if ok, _ := account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "Title", "the secret body", "", "tag", "", ""); !ok {
+		t.Fatal("the local delivery reported failure")
+	}
+	read, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, frame, err := service.Read(read); err != nil || !strings.Contains(string(frame), "the secret body") {
+		t.Errorf("THE POINT: the notifications service's push connection received %q, %v; want the push", frame, err)
+	}
+	quiet, stop := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer stop()
+	if _, frame, err := path.Read(quiet); err == nil {
+		t.Errorf("THE POINT: the app holding the notifications path received %q", frame)
 	}
 }
 

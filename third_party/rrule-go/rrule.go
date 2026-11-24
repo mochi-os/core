@@ -134,6 +134,21 @@ type RRule struct {
 	byeaster                []int
 	timeset                 []time.Time
 	len                     int
+	// Changed for Mochi: byyearday as a lookup, each day from -366 at 0,
+	// and the BYEASTER offsets that can mark a day. See buildRRule.
+	yeardays []bool
+	easter   []int
+}
+
+// Changed for Mochi: intervalMaximum is longer than the seconds from the year
+// 0 to the year 9999, the most periods of any frequency between them.
+const intervalMaximum = 1 << 40
+
+// Changed for Mochi: yearday reports whether day, counted from the start of
+// the year or, negative, back from its end, is one of BYYEARDAY's.
+func (r *RRule) yearday(day int) bool {
+	day += 366
+	return day >= 0 && day < len(r.yeardays) && r.yeardays[day]
 }
 
 // NewRRule construct a new RRule instance
@@ -167,6 +182,15 @@ func buildRRule(arg ROption) RRule {
 	// INTERVAL default to 1
 	if arg.Interval < 1 {
 		arg.Interval = 1
+	}
+	// Changed for Mochi: an interval is held to intervalMaximum. Any longer
+	// one, of whatever frequency, steps past the year 9999 from its first
+	// period, as that one does, so the rule's occurrences are the same; and
+	// adding it to a month, or seven times it to a day, can no longer wrap
+	// negative, which indexed the month masks out of range or walked the
+	// past.
+	if arg.Interval > intervalMaximum {
+		arg.Interval = intervalMaximum
 	}
 	r.interval = arg.Interval
 
@@ -212,7 +236,25 @@ func buildRRule(arg ROption) RRule {
 	}
 	r.bymonth = arg.Bymonth
 	r.byyearday = arg.Byyearday
+	// Changed for Mochi: each day of a period is tested against BYYEARDAY
+	// twice, so the values are looked up rather than searched for.
+	if len(r.byyearday) != 0 {
+		r.yeardays = make([]bool, 2*366+1)
+		for _, day := range r.byyearday {
+			if day >= -366 && day <= 366 {
+				r.yeardays[day+366] = true
+			}
+		}
+	}
 	r.byeaster = arg.Byeaster
+	// Changed for Mochi: the offsets that can mark a day, every one further
+	// from Easter than a year cannot. byeaster keeps them all, since a rule
+	// whose offsets are all too far still marks no day at all.
+	for _, offset := range r.byeaster {
+		if offset >= -366 && offset <= 366 {
+			r.easter = append(r.easter, offset)
+		}
+	}
 	for _, mday := range arg.Bymonthday {
 		if mday > 0 {
 			r.bymonthday = append(r.bymonthday, mday)
@@ -340,11 +382,16 @@ type iterInfo struct {
 	wnomask     []int
 	nwdaymask   []int
 	eastermask  []int
+	// Changed for Mochi: whether the masks have been built. See rebuild.
+	built bool
 }
 
 func (info *iterInfo) rebuild(year int, month time.Month) {
 	// Every mask is 7 days longer to handle cross-year weekly periods.
-	if year != info.lastyear {
+	// Changed for Mochi: the first rebuild builds the masks whatever the
+	// year. lastyear starts at 0, so a rule from the year 0 had none, and
+	// its first period indexed an empty one.
+	if !info.built || year != info.lastyear {
 		info.yearlen = 365 + isLeap(year)
 		info.nextyearlen = 365 + isLeap(year+1)
 		info.firstyday = time.Date(
@@ -477,11 +524,23 @@ func (info *iterInfo) rebuild(year int, month time.Month) {
 				for _, y := range info.rrule.bynweekday {
 					wday, n := y.weekday, y.n
 					var i int
+					// Changed for Mochi: an ordinal past the weeks of
+					// the range marks no day. The adjustment for the
+					// weekday only moves i further out, so the test
+					// below would refuse it, but it read the mask at i
+					// first, outside the year for a month's -53MO or
+					// 53MO, and panicked.
 					if n < 0 {
 						i = last + (n+1)*7
+						if i < first {
+							continue
+						}
 						i -= pymod(info.wdaymask[i]-wday, 7)
 					} else {
 						i = first + (n-1)*7
+						if i > last {
+							continue
+						}
 						i += pymod(7-info.wdaymask[i]+wday, 7)
 					}
 					if first <= i && i <= last {
@@ -494,7 +553,9 @@ func (info *iterInfo) rebuild(year int, month time.Month) {
 	if len(info.rrule.byeaster) != 0 {
 		info.eastermask = make([]int, info.yearlen+7)
 		eyday := easter(year).YearDay() - 1
-		for _, offset := range info.rrule.byeaster {
+		// Changed for Mochi: only the offsets that can mark a day are
+		// read, so a long list of others costs each period nothing.
+		for _, offset := range info.rrule.easter {
 			// Changed for Mochi: an offset that leaves the year marks no
 			// day, where it indexed past the mask and panicked.
 			if day := eyday + offset; day >= 0 && day < len(info.eastermask) {
@@ -504,6 +565,7 @@ func (info *iterInfo) rebuild(year int, month time.Month) {
 	}
 	info.lastyear = year
 	info.lastmonth = month
+	info.built = true
 }
 
 func (info *iterInfo) calcDaySet(freq Frequency, year int, month time.Month, day int) (start, end int) {
@@ -630,6 +692,12 @@ func (iterator *rIterator) generate() {
 
 		// Do the "hard" work ;-)
 		for dayIndex, day := range dayset {
+			// Changed for Mochi: each day examined is a step. A yearly
+			// period examines every day of its year, so a rule that
+			// matches none spent one step for hundreds of days' tests.
+			if !iterator.spend() {
+				return
+			}
 			i := day.Int
 			if len(r.bymonth) != 0 && !contains(r.bymonth, iterator.ii.mmask[i]) ||
 				len(r.byweekno) != 0 && iterator.ii.wnomask[i] == 0 ||
@@ -639,13 +707,14 @@ func (iterator *rIterator) generate() {
 				(len(r.bymonthday) != 0 || len(r.bynmonthday) != 0) &&
 					!contains(r.bymonthday, iterator.ii.mdaymask[i]) &&
 					!contains(r.bynmonthday, iterator.ii.nmdaymask[i]) ||
+				// Changed for Mochi: BYYEARDAY is looked up; see yearday.
 				len(r.byyearday) != 0 &&
 					(i < iterator.ii.yearlen &&
-						!contains(r.byyearday, i+1) &&
-						!contains(r.byyearday, -iterator.ii.yearlen+i) ||
+						!r.yearday(i+1) &&
+						!r.yearday(-iterator.ii.yearlen+i) ||
 						i >= iterator.ii.yearlen &&
-							!contains(r.byyearday, i+1-iterator.ii.yearlen) &&
-							!contains(r.byyearday, -iterator.ii.nextyearlen+i-iterator.ii.yearlen)) {
+							!r.yearday(i+1-iterator.ii.yearlen) &&
+							!r.yearday(-iterator.ii.nextyearlen+i-iterator.ii.yearlen)) {
 				dayset[dayIndex].Defined = false
 				filtered = true
 			}

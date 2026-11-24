@@ -8,6 +8,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,6 +67,77 @@ func TestOauthAvailableNeedsAVerifiableIdentity(t *testing.T) {
 	networks_development = true
 	if !user_method_available(load(), "oauth") {
 		t.Error("a Mastodon identity did not count while networks are on")
+	}
+}
+
+// TestRequiredOauthDropsOutWhenItCannotBeVerified: a user who required OAuth
+// while their provider was offered keeps it in their methods when the operator
+// stops offering it. Sign-in and step-up then ask, as with nothing required,
+// for any one usable factor, the grid no longer reads it as required, and the
+// user may step it down - but not lean on it as their way in.
+func TestRequiredOauthDropsOutWhenItCannotBeVerified(t *testing.T) {
+	create_test_users_db(t)
+	users := db_open("db/users.db")
+	users.exec("create table oauth (id integer primary key, user text not null, provider text not null, subject text not null, email text not null default '', verified integer not null default 0, name text not null default '', created integer not null, unique(provider, subject))")
+	users.exec("create table credentials (id blob primary key, user text not null, public_key blob not null, sign_count integer not null default 0, name text not null default '', transports text not null default '', backup_eligible integer not null default 0, backup_state integer not null default 0, created integer not null)")
+	users.exec("create table totp (user text primary key, secret text not null, verified integer not null default 0, used integer not null default 0, created integer not null)")
+	db_open("db/settings.db").exec("create table settings (name text primary key, value text not null)")
+	users.exec("insert into users (uid, username, methods) values ('u1', 'a@example.com', 'email')")
+	users.exec("insert into oauth (user, provider, subject, created) values ('u1', 'google', 's1', 1)")
+	setting_set("oauth_google_client_id", "id")
+	setting_set("oauth_google_client_secret", "secret")
+	if code := user_methods_configure(&User{UID: "u1", Username: "a@example.com", Methods: "email"}, "oauth", "required"); code != "" {
+		t.Fatalf("require oauth on a verifiable identity = %q, want ok", code)
+	}
+	users.exec("update users set methods='oauth' where uid='u1'")
+
+	load := func() *User {
+		var u User
+		if !users.scan(&u, "select uid, username, role, methods, disabled, status from users where uid='u1'") {
+			t.Fatal("reload failed")
+		}
+		return &u
+	}
+	required := func(list []string) bool {
+		return slices.Contains(list, "oauth")
+	}
+
+	// Positive control: while Google is offered, OAuth is asked of sign-in and
+	// step-up alike, and is all the login screen offers.
+	if !required(auth_remaining_methods(load(), "")) || !required(reauthentication_required(load())) {
+		t.Fatal("oauth not required while its provider is offered")
+	}
+	if offered := user_login_offered(load()); len(offered) != 0 {
+		t.Fatalf("login offered %v while only oauth is required, want nothing but the oauth button", offered)
+	}
+
+	// The operator removes Google's client.
+	setting_set("oauth_google_client_id", "")
+	user := load()
+	if got := auth_remaining_methods(user, ""); required(got) {
+		t.Errorf("sign-in still requires oauth (%v): only recovery codes get this user in", got)
+	}
+	if got := reauthentication_required(user); required(got) {
+		t.Errorf("step-up still requires oauth (%v): it can never complete", got)
+	}
+	if offered := user_login_offered(user); len(offered) == 0 {
+		t.Error("login offers nothing: the user is left with recovery codes alone")
+	}
+	if state := user_method_state(user, "oauth"); state == "required" {
+		t.Error("the settings grid reads an unverifiable oauth as required")
+	}
+	// Disabling email would leave nothing that signs in: the stale requirement
+	// is no way in.
+	if code := user_method_refusal(user, "email", "disabled"); code != "last" {
+		t.Errorf("disable email beside an unverifiable oauth = %q, want last", code)
+	}
+	for _, state := range []string{"allowed", "disabled"} {
+		if code := user_method_refusal(user, "oauth", state); code != "" {
+			t.Errorf("step oauth down to %s = %q, want ok", state, code)
+		}
+	}
+	if code := user_method_refusal(user, "oauth", "required"); code != "credential" {
+		t.Errorf("require an unverifiable oauth = %q, want credential", code)
 	}
 }
 
@@ -377,10 +449,12 @@ func TestAccountGateDone(t *testing.T) {
 	}
 }
 
-// TestAccountRateLimit verifies the per-account throttle does NOT hard-lock an
-// account: with spacing neutralised (so serial attempts don't sleep), wrong
-// codes stay 401 indefinitely — never a 429 that a third party could hold a
-// known account in — and a correct credential is never blocked.
+// TestAccountRateLimit verifies how wrong authenticator codes end: with spacing
+// neutralised (so serial attempts don't sleep), each of the account's first
+// account_failures_maximum is answered 401 and counted, and after them the
+// account takes no authenticator code as a first factor, answering the
+// refusal that sends the owner to the emailed code - never a 429 that a third
+// party could hold the account's every factor in.
 func TestAccountRateLimit(t *testing.T) {
 	create_test_users_db(t)
 
@@ -388,6 +462,7 @@ func TestAccountRateLimit(t *testing.T) {
 	users.exec("create table totp (user text primary key, secret text not null, verified integer not null default 0, used integer not null default 0, created integer not null)")
 	users.exec("insert into users (uid, username, methods) values ('u-limit', 'limit@example.com', 'totp')")
 	users.exec("insert into totp (user, secret, verified, created) values ('u-limit', 'JBSWY3DPEHPK3PXP', 1, 1)")
+	db_open("db/sessions.db").exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
 	defer account_login.reset("u-limit")
 	defer account_shared.reset("u-limit")
 
@@ -407,13 +482,18 @@ func TestAccountRateLimit(t *testing.T) {
 		return w.Code
 	}
 
-	for i := 0; i < 25; i++ {
+	for i := 0; i < account_failures_maximum; i++ {
 		if code := attempt(); code != http.StatusUnauthorized {
 			t.Fatalf("wrong attempt %d: got %d, want 401 (never a hard 429 lockout)", i, code)
 		}
 	}
 	if account_shared.entries["u-limit"] == nil || account_shared.entries["u-limit"].failures == 0 {
 		t.Error("failures should accumulate")
+	}
+	for i := 0; i < 5; i++ {
+		if code := attempt(); code != http.StatusForbidden {
+			t.Fatalf("attempt %d past the run of wrong codes: got %d, want 403 (send the owner to the emailed code)", i, code)
+		}
 	}
 }
 
@@ -435,20 +515,40 @@ func TestAccountGateIsScopedToTheSourceAddress(t *testing.T) {
 	}
 }
 
-// The shared gate never refuses: past the window an attempt waits the maximum
-// without taking a slot, so strangers cannot queue the owner out.
-func TestSharedGateDelaysAndNeverRefuses(t *testing.T) {
+// The shared gate refuses what it has no slot for: an attempt past the window
+// that waited and then verified anyway let any number run at once, so the
+// guesses one account took grew with the addresses sending them.
+func TestSharedGateRefusesPastTheWindow(t *testing.T) {
 	defer account_shared.reset("victim")
 	account_shared.entries["victim"] = &account_gate_entry{failures: 7, next: now() + account_wait_maximum}
-	wait, ok := account_shared.reserve("victim")
-	if !ok {
-		t.Fatal("the shared gate refused: a stranger's guesses lock the owner out again")
-	}
-	if wait > account_wait_maximum {
-		t.Errorf("wait %d exceeds the maximum %d", wait, account_wait_maximum)
+	if _, ok := account_shared.reserve("victim"); ok {
+		t.Fatal("THE POINT: the shared gate gave an attempt past its window leave to verify")
 	}
 	if next := account_shared.entries["victim"].next - now(); next > account_wait_maximum {
 		t.Errorf("an overflow attempt pushed the queue to %ds", next)
+	}
+	if pending := account_shared.entries["victim"].pending; pending != 0 {
+		t.Errorf("a refused attempt is pending: %d", pending)
+	}
+}
+
+// Through the guard: a full shared queue refuses an address of its own, and
+// gives back the slot the per-address gate had already handed it, so the
+// refusal costs that address nothing it never used.
+func TestAccountGateGuardRefusesPastTheSharedWindow(t *testing.T) {
+	defer account_login.reset("victim")
+	defer account_shared.reset("victim")
+	gin.SetMode(gin.TestMode)
+	account_shared.entries["victim"] = &account_gate_entry{failures: 7, next: now() + account_wait_maximum}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/_/auth/totp", nil)
+	c.Request.RemoteAddr = "198.51.100.7:4000"
+	if account_gate_guard(c, "victim") || w.Code != http.StatusTooManyRequests {
+		t.Fatalf("THE POINT: an attempt the shared gate has no slot for went on to verify: code %d", w.Code)
+	}
+	if entry := account_login.entries[account_key("victim", "198.51.100.7")]; entry == nil || entry.pending != 0 {
+		t.Errorf("the per-address reservation was not given back: %+v", entry)
 	}
 }
 
@@ -469,7 +569,6 @@ func TestAccountGateGuardRefusesOnlyTheGuessingAddress(t *testing.T) {
 	}
 
 	account_login.entries[account_key("victim", "203.0.113.5")] = &account_gate_entry{failures: 7, next: now() + 8}
-	account_shared.entries["victim"] = &account_gate_entry{failures: 7, next: now() + 8}
 	c, w := request("203.0.113.5")
 	if account_gate_guard(c, "victim") || w.Code != http.StatusTooManyRequests {
 		t.Errorf("the guessing address was not refused: code %d", w.Code)

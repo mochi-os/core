@@ -70,23 +70,21 @@ func fallback_enabled() bool {
 	return web_https_enabled()
 }
 
-// web_https_enabled mirrors web.go's own condition for serving HTTPS:
-// port 443 is among the configured web ports and at least one domain is
-// configured (the web server serves HTTPS only on 443). This is the
-// signal that a usable certificate exists for the WSS half to share.
+// web_https_enabled reports whether the web server serves HTTPS with the
+// configured ports and domains: whether web_endpoints, the rule web_start
+// opens its sockets by, calls for a secure one. This is the signal that a
+// usable certificate exists for the WSS half to share.
 func web_https_enabled() bool {
 	ports := ini_ints_commas("web", "ports")
 	if len(ports) == 0 {
 		ports = []int{ini_int("web", "port", 80)}
 	}
-	served := false
-	for _, p := range ports {
-		if p == 443 {
-			served = true
-			break
+	for _, endpoint := range web_endpoints("", ports, len(domain_list()) > 0) {
+		if endpoint.kind == web_secure {
+			return true
 		}
 	}
-	return served && len(domain_list()) > 0
+	return false
 }
 
 // fallback_listen_addresses are the extra libp2p listen multiaddrs for the 443

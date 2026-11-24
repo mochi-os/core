@@ -9,6 +9,9 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -154,6 +157,46 @@ func completion_read(t *testing.T, parts ...string) string {
 		t.Fatalf("%s: %v", path, err)
 	}
 	return string(data)
+}
+
+// TestAdministratorAddPostsTheUsername: the command names the user to the
+// server's route, escaped, and refuses to run without exactly one.
+func TestAdministratorAddPostsTheUsername(t *testing.T) {
+	dir, err := os.MkdirTemp("", "mochictl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "admin.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := make(chan string, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_/admin/administrator", func(w http.ResponseWriter, r *http.Request) {
+		asked <- r.Method + " " + r.URL.Query().Get("user")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"user":"a+b@example.com","role":"administrator","changed":true}`)
+	})
+	server := &http.Server{Handler: mux}
+	go server.Serve(listener)
+	t.Cleanup(func() { server.Close() })
+	previous := socket
+	socket = path
+	t.Cleanup(func() { socket = previous })
+
+	if err := cmd_administrator_add([]string{"a+b@example.com"}); err != nil {
+		t.Fatalf("administrator add: %v", err)
+	}
+	if got := <-asked; got != "POST a+b@example.com" {
+		t.Errorf("the server was asked %q, want POST for a+b@example.com", got)
+	}
+	for _, args := range [][]string{nil, {""}, {"a@example.com", "b@example.com"}} {
+		if err := cmd_administrator_add(args); err == nil {
+			t.Errorf("%q: accepted, want a usage error", args)
+		}
+	}
 }
 
 // TestBroadcastThresholdRejectsBadValues. A threshold that did not parse was

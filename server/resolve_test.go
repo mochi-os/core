@@ -78,14 +78,25 @@ func resolve_test_install(t *testing.T, documents map[string]string) *resolve_te
 	resolve_fetch = d.fetch
 	resolve_lock.Lock()
 	resolve_cache = map[string]resolve_entry{}
+	resolve_handles = map[string]resolve_entry{}
 	resolve_lock.Unlock()
 	t.Cleanup(func() {
 		resolve_fetch = saved
 		resolve_lock.Lock()
 		resolve_cache = map[string]resolve_entry{}
+		resolve_handles = map[string]resolve_entry{}
 		resolve_lock.Unlock()
 	})
 	return d
+}
+
+// resolve_test_no_dns answers every name lookup with no records, so a handle
+// resolves by its well-known file alone.
+func resolve_test_no_dns(t *testing.T) {
+	t.Helper()
+	saved := bluesky_lookup
+	bluesky_lookup = func(ctx context.Context, name string) ([]string, error) { return nil, nil }
+	t.Cleanup(func() { bluesky_lookup = saved })
 }
 
 // TestResolveActivityPub: a handle goes through WebFinger to the actor
@@ -174,9 +185,11 @@ func TestResolveGroup(t *testing.T) {
 func TestResolveBluesky(t *testing.T) {
 	did := "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
 	resolve_test_install(t, map[string]string{
-		"https://plc.directory/" + did: `{"alsoKnownAs":["at://bob.bsky.social"],"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"https://pds.example"}]}`,
+		"https://plc.directory/" + did:                    `{"alsoKnownAs":["at://bob.bsky.social"],"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"https://pds.example"}]}`,
+		"https://bob.bsky.social/.well-known/atproto-did": did,
 		"https://pds.example/xrpc/com.atproto.repo.getRecord?repo=did%3Aplc%3Aewvi7nxzyoun6zhxrhs64oiz&collection=app.bsky.actor.profile&rkey=self": `{"value":{"displayName":"Bob","avatar":{"ref":{"$link":"bafyavatar"}}}}`,
 	})
+	resolve_test_no_dns(t)
 	r, err := author_resolve(context.Background(), did)
 	if err != nil {
 		t.Fatal(err)
@@ -186,6 +199,54 @@ func TestResolveBluesky(t *testing.T) {
 	}
 	if r.Avatar != "https://pds.example/xrpc/com.atproto.sync.getBlob?did=did%3Aplc%3Aewvi7nxzyoun6zhxrhs64oiz&cid=bafyavatar" {
 		t.Errorf("avatar = %q", r.Avatar)
+	}
+}
+
+// TestResolveBlueskyClaimedHandle: a handle an identity's document claims is
+// shown only where it resolves back to the identity and has a handle's shape;
+// a claim to another's handle, one that resolves nowhere or one that is not a
+// handle shows the identity by its identifier, its profile linked by it too,
+// whether the lookup began from the identifier or from a handle of its own
+// the document does not claim.
+func TestResolveBlueskyClaimedHandle(t *testing.T) {
+	did := "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+	other := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	documents := map[string]string{
+		"https://bob.bsky.social/.well-known/atproto-did": did,
+		"https://whitehouse.gov/.well-known/atproto-did":  other,
+		"https://mallory.example/.well-known/atproto-did": did,
+		"https://bob/.well-known/atproto-did":             did,
+		"https://pds.example/xrpc/com.atproto.repo.getRecord?repo=did%3Aplc%3Aewvi7nxzyoun6zhxrhs64oiz&collection=app.bsky.actor.profile&rkey=self": `{"value":{"displayName":"Bob"}}`,
+	}
+	identity := func(alias string) string {
+		return `{"alsoKnownAs":["` + alias + `"],"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"https://pds.example"}]}`
+	}
+	for _, c := range []struct {
+		name, alias, lookup string
+	}{
+		{"another's handle", "at://whitehouse.gov", did},
+		{"a handle resolving nowhere", "at://nowhere.example", did},
+		{"not a handle", "at://bob", did},
+		{"a handle of its own the document does not claim", "at://whitehouse.gov", "mallory.example"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			documents["https://plc.directory/"+did] = identity(c.alias)
+			resolve_test_install(t, documents)
+			resolve_test_no_dns(t)
+			r, err := author_resolve(context.Background(), c.lookup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.ID != did || r.Address != did || r.Username != "" || r.URL != "https://bsky.app/profile/"+did {
+				t.Errorf("THE POINT: the identity claiming %s resolved as %s, %q, %s", c.alias, r.Address, r.Username, r.URL)
+			}
+		})
+	}
+	documents["https://plc.directory/"+did] = identity("at://Bob.bsky.social")
+	resolve_test_install(t, documents)
+	resolve_test_no_dns(t)
+	if r, err := author_resolve(context.Background(), did); err != nil || r.Address != "@bob.bsky.social" || r.URL != "https://bsky.app/profile/bob.bsky.social" {
+		t.Errorf("a handle that resolves back is shown: %+v, %v", r, err)
 	}
 }
 
@@ -341,6 +402,21 @@ func TestResolveSecureModeAccount(t *testing.T) {
 		if r, err := author_resolve(context.Background(), actor); err == nil {
 			t.Errorf("THE POINT: a subject whose host %q is not a name was taken: %+v", host, r)
 		}
+	}
+
+	// A look-alike host, which lowercases to mastodon.social but which the
+	// transport dials by another name, is not that domain: its word for an
+	// address there needs the domain's own.
+	lookalike := "https://mastodon.socİal/users/Mastodon"
+	resolve_test_install(t, map[string]string{
+		lookalike: "401",
+		"https://mastodon.socİal/.well-known/webfinger?resource=" + url.QueryEscape(lookalike): strings.Replace(answer, `"href":"https://mastodon.social/users/Mastodon"`, `"href":"`+lookalike+`"`, 1),
+	})
+	if r, err := author_resolve(context.Background(), lookalike); err == nil && r.Address == "@Mastodon@mastodon.social" {
+		t.Errorf("THE POINT: a look-alike host was taken as mastodon.social: %+v", r)
+	}
+	if host := identifier_host(lookalike); host == "mastodon.social" || host == "" {
+		t.Errorf("THE POINT: the look-alike host reads as %q", host)
 	}
 
 	// A handle whose WebFinger names an account on another host, which
@@ -555,7 +631,9 @@ func TestBlueskyPublicPosts(t *testing.T) {
 		"https://pds.example/xrpc/com.atproto.repo.getRecord?repo=did%3Aplc%3Aewvi7nxzyoun6zhxrhs64oiz&collection=app.bsky.actor.profile&rkey=self":         `{"value":{"displayName":"Bob","avatar":{"ref":{"$link":"bafyavatar"}}}}`,
 		"https://pds.example/xrpc/com.atproto.repo.listRecords?repo=did%3Aplc%3Aewvi7nxzyoun6zhxrhs64oiz&collection=app.bsky.feed.post&limit=2":             `{"cursor":"next","records":[{"uri":"at://` + did + `/app.bsky.feed.post/1","cid":"c1","value":{"text":"One","createdAt":"2026-10-03T00:00:00Z","embed":{"$type":"app.bsky.embed.recordWithMedia","media":{"$type":"app.bsky.embed.images","images":[{"alt":"Alt","image":{"ref":{"$link":"bafyone"}}}]}}}},{"uri":"at://` + did + `/app.bsky.feed.post/2","cid":"c2","value":{"text":"Two","embed":{"$type":"app.bsky.embed.external","external":{"uri":"https://example.com","title":"Example","thumb":{"ref":{"$link":"bafythumb"}}}}}}]}`,
 		"https://pds.example/xrpc/com.atproto.repo.listRecords?repo=did%3Aplc%3Aewvi7nxzyoun6zhxrhs64oiz&collection=app.bsky.feed.post&limit=2&cursor=next": `{"records":[]}`,
+		"https://bob.bsky.social/.well-known/atproto-did": did,
 	})
+	resolve_test_no_dns(t)
 	page, err := bluesky_public_posts(context.Background(), did, "", 2)
 	if err != nil {
 		t.Fatal(err)

@@ -12,10 +12,8 @@
 package main
 
 import (
-	"log"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -212,144 +210,41 @@ func schedule_bounds_count(app, user string) int {
 	return db_open("db/schedule.db").integer("select count(*) from schedule where app=? and user=?", app, user)
 }
 
-// TestScheduleRefusesPastTheRowCap is the finding. The payload cap bounds a
-// row; nothing bounded the count, and db/schedule.db is one global table
-// outside the per-user storage quota, so the two multiplied into shared disk an
-// app fills for free.
-func TestScheduleRefusesPastTheRowCap(t *testing.T) {
+// TestScheduleHoldsEveryRowAnAppAsksFor. How many rows an app holds for a user
+// is not capped: a count cap refuses a user's reminders and polls at an
+// arbitrary number, and a refused mochi.schedule call ends the action that made
+// it, so the calendars list answered 500 once a user's reminders reached it.
+func TestScheduleHoldsEveryRowAnAppAsksFor(t *testing.T) {
 	thread := schedule_bounds_setup(t)
-	schedule_bounds_fill(t, "scheduler", "u-schedule", schedule_rows_maximum-1)
+	held := 20000
+	schedule_bounds_fill(t, "scheduler", "u-schedule", held)
 
-	// The last row inside the cap is accepted.
-	_, err := api_schedule_after(thread, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
-		sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil)
-	if err != nil {
-		t.Fatalf("a call at the cap boundary was refused: %v", err)
+	calls := map[string]func() (sl.Value, error){
+		"at": func() (sl.Value, error) {
+			return api_schedule_at(thread, sl.NewBuiltin("mochi.schedule.at", api_schedule_at),
+				sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt64(now() + 60)}, nil)
+		},
+		"after": func() (sl.Value, error) {
+			return api_schedule_after(thread, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
+				sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil)
+		},
+		"every": func() (sl.Value, error) {
+			return api_schedule_every(thread, sl.NewBuiltin("mochi.schedule.every", api_schedule_every),
+				sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(86400)}, nil)
+		},
 	}
-	if got := schedule_bounds_count("scheduler", "u-schedule"); got != schedule_rows_maximum {
-		t.Fatalf("count = %d, want %d", got, schedule_rows_maximum)
-	}
-
-	// The next is refused, and says why rather than "failed to create".
-	_, err = api_schedule_after(thread, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
-		sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil)
-	if err == nil {
-		t.Fatal("a call past the cap was accepted; nothing bounds how much shared disk one app can take")
-	}
-	if !strings.Contains(err.Error(), "limit") {
-		t.Errorf("error was %q, want it to name the limit so an app author can tell this from a database failure", err)
-	}
-	if got := schedule_bounds_count("scheduler", "u-schedule"); got != schedule_rows_maximum {
-		t.Errorf("count = %d after a refusal, want it unchanged at %d", got, schedule_rows_maximum)
-	}
-}
-
-// TestScheduleCapIsPerAppAndUser. The cap has to be keyed on the pair: keyed on
-// the app alone it would punish an app for being installed by many users, and
-// on the user alone it could not say which app was responsible.
-func TestScheduleCapIsPerAppAndUser(t *testing.T) {
-	// The fixture's own thread is unused here: this test drives two others.
-	schedule_bounds_setup(t)
-	schedule_bounds_fill(t, "scheduler", "u-schedule", schedule_rows_maximum)
-
-	// Same app, a different user.
-	other := &sl.Thread{Name: "test"}
-	other.SetLocal("user", &User{UID: "u-other"})
-	other.SetLocal("app", &App{id: "scheduler"})
-	if _, err := api_schedule_after(other, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
-		sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil); err != nil {
-		t.Errorf("a second user was refused because the first had filled the app's quota: %v", err)
-	}
-
-	// Same user, a different app.
-	second := &sl.Thread{Name: "test"}
-	second.SetLocal("user", &User{UID: "u-schedule"})
-	second.SetLocal("app", &App{id: "other"})
-	if _, err := api_schedule_after(second, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
-		sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil); err != nil {
-		t.Errorf("a second app was refused because the first had filled the user's quota: %v", err)
-	}
-}
-
-// schedule_bounds_log captures what the server logs during a test. Probing
-// log_repeat_allow instead is not an option: it consumes the window and would
-// suppress the very line under test.
-type schedule_bounds_log struct {
-	lock sync.Mutex
-	text strings.Builder
-}
-
-func (l *schedule_bounds_log) Write(p []byte) (int, error) {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-	return l.text.Write(p)
-}
-
-func (l *schedule_bounds_log) contains(s string) bool {
-	l.lock.Lock()
-	defer l.lock.Unlock()
-	return strings.Contains(l.text.String(), s)
-}
-
-func schedule_bounds_capture(t *testing.T) *schedule_bounds_log {
-	t.Helper()
-	captured := &schedule_bounds_log{}
-	previous := log.Writer()
-	log.SetOutput(captured)
-	t.Cleanup(func() { log.SetOutput(previous) })
-	return captured
-}
-
-// TestScheduleWarnsOnCrossingHalfTheCap: the warning fires on the crossing
-// only, so a pair legitimately above half does not warn for ever.
-func TestScheduleWarnsOnCrossingHalfTheCap(t *testing.T) {
-	thread := schedule_bounds_setup(t)
-	log_tables_reset(t)
-	defer log_tables_reset(t)
-	captured := schedule_bounds_capture(t)
-
-	schedule_bounds_fill(t, "scheduler", "u-schedule", schedule_rows_warning-2)
-
-	add := func() {
-		t.Helper()
-		if _, err := api_schedule_after(thread, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
-			sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil); err != nil {
-			t.Fatalf("schedule.after: %v", err)
+	for name, call := range calls {
+		value, err := call()
+		if err != nil {
+			t.Errorf("THE POINT: mochi.schedule.%s was refused for a user whose app holds %d rows: %v", name, held, err)
+			continue
+		}
+		if value == sl.None {
+			t.Errorf("THE POINT: mochi.schedule.%s answered None for a user whose app holds %d rows", name, held)
 		}
 	}
-
-	// One below the threshold: nothing said.
-	add()
-	if captured.contains("scheduled events for one user") {
-		t.Error("warned before the threshold was reached")
-	}
-
-	// The crossing itself.
-	add()
-	if !captured.contains("scheduled events for one user") {
-		t.Error("crossing half the cap said nothing; the operator only finds out when the app breaks")
-	}
-}
-
-// TestScheduleWarnsOnceNotForever. Every insert after the crossing is also
-// above half, so a warning that fired on the level rather than the crossing
-// would repeat for as long as the app stayed there.
-func TestScheduleWarnsOnceNotForever(t *testing.T) {
-	thread := schedule_bounds_setup(t)
-	log_tables_reset(t)
-	defer log_tables_reset(t)
-
-	schedule_bounds_fill(t, "scheduler", "u-schedule", schedule_rows_warning)
-
-	captured := schedule_bounds_capture(t)
-	for i := 0; i < 5; i++ {
-		if _, err := api_schedule_after(thread, sl.NewBuiltin("mochi.schedule.after", api_schedule_after),
-			sl.Tuple{sl.String("event"), sl.NewDict(0), sl.MakeInt(60)}, nil); err != nil {
-			t.Fatalf("schedule.after: %v", err)
-		}
-	}
-	if captured.contains("scheduled events for one user") {
-		t.Error("warned again while already above the threshold; the line fires on the level rather than the crossing")
+	if got := schedule_bounds_count("scheduler", "u-schedule"); got != held+len(calls) {
+		t.Errorf("count = %d, want %d", got, held+len(calls))
 	}
 }
 
@@ -385,6 +280,26 @@ func TestScheduleEveryHasAnIntervalFloor(t *testing.T) {
 	}
 	if event, ok := value.(*SlScheduledEvent); !ok || event.interval != 86400 {
 		t.Errorf("a daily interval came back as %v, want 86400 untouched", value)
+	}
+}
+
+// TestScheduleCreateBoundsTheInterval. The floor lived in the Starlark builtin,
+// so a writer calling schedule_create directly - a restore inserting a
+// bundle's events - stored a one-second repeat, or a negative one, which is
+// claimed as a one-shot and never deleted.
+func TestScheduleCreateBoundsTheInterval(t *testing.T) {
+	schedule_bounds_setup(t)
+	for asked, want := range map[int64]int64{0: 0, 1: schedule_interval_floor, schedule_interval_floor - 1: schedule_interval_floor, 86400: 86400} {
+		id, err := schedule_create("u-schedule", "scheduler", now()+3600, "tick", "{}", asked)
+		if err != nil {
+			t.Fatalf("schedule_create(interval %d): %v", asked, err)
+		}
+		if got := schedule_get(id).Interval; got != want {
+			t.Errorf("THE POINT: an interval of %d was stored as %d, want %d", asked, got, want)
+		}
+	}
+	if _, err := schedule_create("u-schedule", "scheduler", now()+3600, "tick", "{}", -5); err == nil {
+		t.Error("THE POINT: a negative interval was stored")
 	}
 }
 

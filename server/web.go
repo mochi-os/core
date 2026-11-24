@@ -129,7 +129,8 @@ func web_bound(listener net.Listener, maximum int, share int) net.Listener {
 	return netutil.LimitListener(&web_shared{Listener: listener, share: share, held: map[string]int{}}, maximum)
 }
 
-// web_shared counts the connections each address holds on a listener.
+// web_shared counts the connections each address holds on a listener, an IPv6
+// address by its /64 (rate_limit_prefix).
 type web_shared struct {
 	net.Listener
 	share int
@@ -149,6 +150,7 @@ func (l *web_shared) Accept() (net.Conn, error) {
 		if host, _, err := net.SplitHostPort(address); err == nil {
 			address = host
 		}
+		address = rate_limit_prefix(address)
 		l.lock.Lock()
 		if l.held[address] >= l.share {
 			l.lock.Unlock()
@@ -1117,13 +1119,15 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		}
 		// Count what is actually read so a concurrent upload by the same user
 		// sees a smaller ceiling. Innermost, so it meters the network body
-		// rather than what MaxBytesReader let through.
+		// rather than what MaxBytesReader let through. The ceiling replaces
+		// the general one web_body_limit set, on the client's own reader.
+		body := web_body_original(c)
 		if user != nil {
-			counter := &multipart_counter{reader: c.Request.Body, user: user.UID}
+			counter := &multipart_counter{reader: body, user: user.UID}
 			defer counter.release()
-			c.Request.Body = counter
+			body = counter
 		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maximum)
+		c.Request.Body = http.MaxBytesReader(c.Writer, body, maximum)
 		// The parsed form's files are removed here, not left to net/http: an
 		// aborted response skips the clean-up it does when a handler returns.
 		defer func() {
@@ -1217,7 +1221,10 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		}
 
 	default:
+		// manifest_validate admits starlark alone, so only a version built in
+		// place reaches here; answered, so a broken one is not an empty 200.
 		info("Action unknown engine %q version %q", av.Architecture.Engine, av.Architecture.Version)
+		respond_error(c, http.StatusInternalServerError, "action_engine_unsupported", "errors.action_engine_unsupported", nil)
 	}
 
 	return true
@@ -1477,9 +1484,9 @@ func web_path_app(user *User, first string) *App {
 // client chose; a file compressed on the fly, or HTML that may run the app's
 // OpenGraph function, stays charged.
 func web_static_refund(c *gin.Context) {
-	ip := rate_limit_client_ip(c)
-	if rate_limit_static.allow(ip) {
-		rate_limit_api.refund(ip)
+	key := rate_limit_client_key(c)
+	if rate_limit_static.allow(key) {
+		rate_limit_api.refund(key)
 	}
 }
 
@@ -1523,9 +1530,10 @@ func (b *web_idle_body) Close() error {
 	return b.body.Close()
 }
 
-// The ceiling on a request body that carries no file upload. Multipart and git
-// pack bodies are exempt here because uploads legitimately exceed it; they are
-// bounded separately, by web_multipart_maximum and the git RPC respectively.
+// The ceiling on a request body, whatever it says it carries. A route that
+// legitimately takes more - an app action's upload, a restore, a pushed pack, a
+// DAV card - sets its own ceiling on the client's reader (web_body_original);
+// a protocol engine may declare one for its paths (engine.body).
 const web_body_maximum = 1 << 20 // 1MB
 
 // Allowance for multipart framing — boundaries and per-part headers — on top of
@@ -1540,11 +1548,12 @@ const web_multipart_framing = 64 << 10 // 64KB
 // part. A part is read back from the file as from memory.
 const web_multipart_memory = 1 << 20 // 1MB
 
-// Request body size limit middleware (skip multipart/form-data for file uploads
-// and git pack data for push operations). A vCard or iCalendar body gets the
-// DAV ceiling: a card carries its photo inline. The XML bodies of PROPFIND and
-// REPORT are small and keep the general cap. A protocol engine's paths take
-// the cap the engine declares, where it declares one.
+// web_body_limit caps every request body at web_body_maximum, or at the cap a
+// protocol engine declares for its paths. What a body says it is does not move
+// the cap: Content-Type is the client's choice, and a handler that reads a body
+// whole, as the sign-in routes do, would otherwise allocate whatever a body
+// labelled multipart held. The client's own reader is kept for the routes that
+// take more, which set their own cap on it (web_body_original).
 func web_body_limit(c *gin.Context) {
 	// Every body that has content gets the idle bound, a pushed pack and an
 	// upload included. A websocket's upgrade carries none, so no deadline is
@@ -1554,21 +1563,43 @@ func web_body_limit(c *gin.Context) {
 		idle = &web_idle_body{body: c.Request.Body, controller: http.NewResponseController(c.Writer)}
 		c.Request.Body = idle
 	}
-	ct := c.GetHeader("Content-Type")
-	switch {
-	case strings.HasPrefix(ct, "multipart/form-data"), strings.HasPrefix(ct, "application/x-git-"):
-	case strings.HasPrefix(ct, "text/vcard"), strings.HasPrefix(ct, "text/calendar"):
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, dav_body_maximum)
-	default:
-		maximum := int64(web_body_maximum)
-		if m := engine_body_maximum(c.Request.URL.Path); m > 0 {
-			maximum = m
-		} else if idle != nil {
-			idle.deadline = time.Now().Add(web_body_deadline)
-		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maximum)
+	c.Set(web_body_key, &web_body{reader: c.Request.Body, idle: idle})
+	maximum := int64(web_body_maximum)
+	if m := engine_body_maximum(c.Request.URL.Path); m > 0 {
+		maximum = m
+	} else if idle != nil {
+		idle.deadline = time.Now().Add(web_body_deadline)
 	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maximum)
 	c.Next()
+}
+
+// web_body_key is the request context key web_body_limit keeps the client's
+// reader under.
+const web_body_key = "body"
+
+// web_body is a request body as web_body_limit found it, under the idle bound
+// and no cap.
+type web_body struct {
+	reader io.ReadCloser
+	idle   *web_idle_body
+}
+
+// web_body_original returns the client's request body without the cap
+// web_body_limit set on it, for a route that takes more and wraps it in a
+// MaxBytesReader of its own before reading a byte. A body that size keeps the
+// idle bound and loses the deadline a megabyte is held to. Where web_body_limit
+// did not run, it is the body as it stands.
+func web_body_original(c *gin.Context) io.ReadCloser {
+	if value, found := c.Get(web_body_key); found {
+		if body, ok := value.(*web_body); ok {
+			if body.idle != nil {
+				body.idle.deadline = time.Time{}
+			}
+			return body.reader
+		}
+	}
+	return c.Request.Body
 }
 
 // multipart_inflight counts the multipart bytes each user is currently spooling
@@ -1634,9 +1665,9 @@ func (m *multipart_counter) release() {
 	m.count = 0
 }
 
-// web_multipart_maximum bounds a multipart body, derived from the caller's
-// storage quota: multipart is exempt from web_body_limit and ParseMultipartForm
-// spools the whole body to os.TempDir(), usually a tmpfs. Gated on the
+// web_multipart_maximum bounds an app action's multipart body, derived from the
+// caller's storage quota: it replaces web_body_limit's general cap, and
+// ParseMultipartForm spools the whole body to os.TempDir(), usually a tmpfs. Gated on the
 // authenticated user, never the owner - an anonymous request to a public action
 // runs as the owner.
 func web_multipart_maximum(request *storage_request, user *User) int64 {
@@ -2258,11 +2289,17 @@ func web_login_begin(c *gin.Context) {
 	// allowed is the set the login screen offers after email entry; methods is the
 	// effective required set the login AND-s, including the system email floor.
 	// Force non-nil so it marshals to [] not null - the client calls .includes().
-	methods := auth_remaining_methods(user, "")
+	required := auth_remaining_methods(user, "")
+	methods := auth_tripped_escalate(user, required)
 	if methods == nil {
 		methods = []string{}
 	}
 	allowed := user_login_offered(user)
+	// The emailed code a tripped account is asked for is offered with the
+	// factors it already had, first, as auth_method_list orders it.
+	if len(methods) > len(required) {
+		allowed = append([]string{"email"}, allowed...)
+	}
 	has_passkey := false
 	for _, m := range allowed {
 		if m == "passkey" {
@@ -2326,7 +2363,7 @@ func web_identity_get(c *gin.Context) {
 	user_by_id_allow_no_identity := func(id string) *User {
 		db := db_open("db/users.db")
 		var user User
-		if !db.scan(&user, "select uid, username, role, methods, disabled, status from users where uid=?", id) {
+		if !db.scan(&user, "select uid, username, role, methods, disabled, "+user_status_reported+" as status, suspended from users where uid=?", id) {
 			return nil
 		}
 		user.Preferences = user_preferences_load(&user)
@@ -2411,6 +2448,10 @@ func web_login_code(c *gin.Context) {
 		switch reason {
 		case "signup_disabled":
 			respond_error(c, http.StatusForbidden, "signup_disabled", "errors.signup_disabled", nil)
+		case "email_disabled":
+			// The operator's switch, said as such: the address is not at
+			// fault and a retry will not send one.
+			respond_error(c, http.StatusForbidden, "email_disabled", "errors.email_disabled", nil)
 		case "too_many_codes":
 			respond_error(c, http.StatusTooManyRequests, "too_many_login_attempts_please_try_again_later", "errors.too_many_logins", nil)
 		default:
@@ -2950,8 +2991,8 @@ func web_start() {
 	r.RedirectTrailingSlash = false
 
 	// Auth endpoints (grouped under /_/auth/)
-	r.POST("/_/auth/begin", rate_limit_login_middleware, web_samesite_middleware, web_login_begin)
-	r.POST("/_/auth/code", rate_limit_login_middleware, web_samesite_middleware, web_login_code)
+	r.POST("/_/auth/begin", rate_limit_login_charge, web_samesite_middleware, web_login_begin)
+	r.POST("/_/auth/code", rate_limit_login_charge, web_samesite_middleware, web_login_code)
 	r.POST("/_/auth/verify", rate_limit_login_middleware, web_samesite_middleware, web_login_verify)
 	r.POST("/_/auth/totp", rate_limit_login_middleware, web_samesite_middleware, web_auth_totp)
 	r.POST("/_/auth/methods", rate_limit_login_middleware, web_samesite_middleware, web_auth_mfa)
@@ -2964,6 +3005,9 @@ func web_start() {
 	r.GET("/_/auth/oauth/:provider/start", rate_limit_login_middleware, web_oauth_start)
 	r.GET("/_/auth/oauth/:provider/callback", rate_limit_login_middleware, web_oauth_callback)
 	r.POST("/_/auth/oauth/exchange", rate_limit_login_middleware, web_samesite_middleware, web_oauth_exchange)
+	// A form the browser posts from the page a mobile sign-in shows; its
+	// one-time value is the gate.
+	r.POST("/_/auth/oauth/confirm", rate_limit_login_middleware, web_oauth_confirm)
 	r.GET("/_/auth/methods", web_auth_methods)
 	r.GET("/_/auth/partial", web_auth_partial)
 	r.POST("/_/auth/close/cancel", web_auth_close_cancel)

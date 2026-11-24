@@ -19,7 +19,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -307,8 +309,17 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	stream_append(did, "#identity", map[string]any{"did": did, "handle": address})
 	stream_append(did, "#account", map[string]any{"did": did, "active": true})
 	row = account_hosted_get(user, id)
+	// The record is built, asking the apps, before the repository's writer is
+	// taken: an app may publish through the account meanwhile.
 	record := atproto_profile_record(ctx, user, row)
-	if _, _, err := repository_write(ctx, r, "app.bsky.actor.profile", "self", record, false); err != nil {
+	release := repository_lock(user, id)
+	if r = repository_get(user, id); r == nil {
+		release()
+		return fmt.Errorf("account has no repository")
+	}
+	_, _, err = repository_write(ctx, r, "app.bsky.actor.profile", "self", record, false)
+	release()
+	if err != nil {
 		return err
 	}
 	atproto_crawl_later(domain)
@@ -437,32 +448,71 @@ func atproto_profile_record(ctx context.Context, user *User, row map[string]any)
 // repository: after the account is renamed, or the person's profile changes.
 func atproto_profile_write(ctx context.Context, user *User, id string) error {
 	row := account_hosted_get(user, id)
-	r := repository_get(user, id)
-	if row == nil || r == nil {
+	if row == nil {
 		return fmt.Errorf("no such account")
 	}
-	_, _, err := repository_write(ctx, r, "app.bsky.actor.profile", "self", atproto_profile_record(ctx, user, row), false)
+	// Built, asking the apps, before the repository's writer is taken.
+	record := atproto_profile_record(ctx, user, row)
+	release := repository_lock(user, id)
+	defer release()
+	r := repository_get(user, id)
+	if r == nil {
+		return fmt.Errorf("no such account")
+	}
+	_, _, err := repository_write(ctx, r, "app.bsky.actor.profile", "self", record, false)
 	return err
 }
 
-// atproto_keys_replaced announces an account's new signing key: the identity
-// names it, a commit signed with it goes out, and the stream says the
-// identity changed so relays read it again.
+// atproto_keys_replaced replaces an account's signing key: a new one is made
+// and the identity told of it, and only once the directory has taken it is
+// the key kept, a commit signed with it sent and the stream told the identity
+// changed, so relays read it again. Until then the key the identity names
+// goes on signing; one the directory refuses is never kept.
 func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 	row := account_hosted_get(user, id)
-	r := repository_get(user, id)
-	if row == nil || r == nil {
+	if row == nil || repository_get(user, id) == nil {
 		return fmt.Errorf("no such account")
 	}
+	// Taken down, its repository could not be re-signed with the new key,
+	// so the directory is not told of one.
+	if atproto_down(row) {
+		return atproto_takendown
+	}
 	did := atproto_did(row)
-	signing := keypair_get(user, id, key_signing)
-	if did == "" || signing == nil {
+	if did == "" {
 		return fmt.Errorf("account has no identity")
 	}
-	if err := plc_update(ctx, user, id, did, func(op map[string]any) {
-		op["verificationMethods"] = map[string]any{"atproto": signing.Public}
-	}); err != nil {
+	key, err := keypair_next(user, id)
+	if err != nil {
 		return err
+	}
+	if err := plc_update(ctx, user, id, did, func(op map[string]any) {
+		methods := map[string]any{}
+		if last, ok := op["verificationMethods"].(map[string]any); ok {
+			for name, method := range last {
+				methods[name] = method
+			}
+		}
+		methods["atproto"] = key.Public
+		op["verificationMethods"] = methods
+	}); err != nil {
+		// An answer lost on its way back leaves the identity naming the
+		// new key all the same, which is then kept as if it had come.
+		last, _, unread := plc_fresh(ctx, did)
+		if methods, _ := last["verificationMethods"].(map[string]any); unread != nil || methods["atproto"] != key.Public {
+			return refuse(http.StatusBadGateway, "errors.key_not_announced", map[string]any{"reason": refusal_reason(err)})
+		}
+	}
+	// The key is kept and the repository re-signed with it together, from
+	// the repository as it now stands, so no commit is signed between the
+	// two with the key the identity no longer names: under the account's
+	// writer, taken only now, so its writes do not wait out the directory.
+	release := repository_lock(user, id)
+	defer release()
+	keypair_keep(user, key)
+	r := repository_get(user, id)
+	if r == nil {
+		return fmt.Errorf("no such account")
 	}
 	if _, err := repository_commit(ctx, r, nil); err != nil {
 		return err
@@ -471,9 +521,10 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 	return nil
 }
 
-// atproto_recovery_added puts the recovery key the user has just made above
-// the server's own among the identity's rotation keys, in place of any before
-// it. The key is not kept yet, so it is given here.
+// atproto_recovery_added puts the recovery key the user has just made among
+// the identity's rotation keys in place of the one core kept, where that one
+// stood, or else just above the server's own; every other key the identity
+// lists stays as it is. The key is not kept yet, so it is given here.
 func atproto_recovery_added(ctx context.Context, user *User, id string, recovery string) error {
 	row := account_hosted_get(user, id)
 	if row == nil || atproto_did(row) == "" {
@@ -483,8 +534,12 @@ func atproto_recovery_added(ctx context.Context, user *User, id string, recovery
 	if rotation == nil {
 		return fmt.Errorf("account has no rotation key")
 	}
+	kept := ""
+	if held := keypair_get(user, id, key_recovery); held != nil {
+		kept = held.Public
+	}
 	return plc_update(ctx, user, id, atproto_did(row), func(op map[string]any) {
-		op["rotationKeys"] = []any{recovery, rotation.Public}
+		op["rotationKeys"] = plc_recovery(object_strings(op["rotationKeys"]), kept, recovery, rotation.Public)
 	})
 }
 
@@ -672,14 +727,14 @@ func atproto_repair_soon() {
 // identity, that it is active, and its latest commit as a #sync, from which a
 // relay that lacks it reads its repository.
 func atproto_announce(a atproto_held) {
-	blocks, err := repository_head(a.r)
+	blocks, rev, err := repository_head(context.Background(), a.r.user, a.r.account)
 	if err != nil {
 		debug("Bluesky account %s not announced: %v", a.did, err)
 		return
 	}
 	stream_append(a.did, "#identity", map[string]any{"did": a.did, "handle": a.identifier})
 	stream_append(a.did, "#account", map[string]any{"did": a.did, "active": true})
-	stream_append(a.did, "#sync", map[string]any{"did": a.did, "blocks": atdata.Bytes(blocks), "rev": a.r.rev})
+	stream_append(a.did, "#sync", map[string]any{"did": a.did, "blocks": atdata.Bytes(blocks), "rev": rev})
 	info("Bluesky account %s announced again: the relay did not hold it", a.did)
 }
 
@@ -734,12 +789,12 @@ func atproto_relay_holds(ctx context.Context, did string) (bool, bool) {
 
 // request_remembered answers what an account's request under a key was
 // answered with, if it was made: a post is made once however often an app
-// asks with the same key.
+// asks with the same key. Kept a day in the user's networks.db.
 func request_remembered(user *User, account string, key string) map[string]any {
 	if key == "" {
 		return nil
 	}
-	row, _ := db_user_brief(user, "user").row("select result from requests where account=? and key=?", account, key)
+	row, _ := db_user_brief(user, "networks").row("select result from requests where account=? and key=?", account, key)
 	if row == nil {
 		return nil
 	}
@@ -754,7 +809,7 @@ func request_remember(user *User, account string, key string, result map[string]
 	if key == "" {
 		return
 	}
-	db := db_user(user, "user")
+	db := db_user(user, "networks")
 	defer db.close()
 	db.exec("delete from requests where created<?", now()-86400)
 	db.exec("insert or replace into requests (account, key, result, created) values (?, ?, ?, ?)", account, key, json_encode(result), now())
@@ -765,7 +820,7 @@ func request_remember(user *User, account string, key string, result map[string]
 // gone makes it anew - a like taken back and given again, a feed published
 // again.
 func request_forget(user *User, account string, object string) {
-	db := db_user(user, "user")
+	db := db_user(user, "networks")
 	defer db.close()
 	rows, _ := db.rows("select key, result from requests where account=?", account)
 	for _, row := range rows {
@@ -790,14 +845,17 @@ func atproto_result(did string, collection string, rkey string, c string, commit
 // atproto_create writes a record to a hosted account's repository: the object
 // is the record, with $type naming its collection (app.bsky.feed.post when
 // absent) and createdAt filled in; sourced says the write may wait for the
-// budget. Once per key.
+// budget. Once per key: the key is looked for and kept under the repository's
+// writer, so two asking at once make one record.
 func atproto_create(ctx context.Context, user *User, row map[string]any, object map[string]any, key string, sourced bool) (map[string]any, error) {
 	id, _ := row["id"].(string)
+	release := repository_lock(user, id)
+	defer release()
 	if result := request_remembered(user, id, key); result != nil {
 		return result, nil
 	}
-	if atproto_deactivated(row) {
-		return nil, fmt.Errorf("account is deactivated")
+	if err := atproto_stopped(row); err != nil {
+		return nil, err
 	}
 	r := repository_get(user, id)
 	if r == nil {
@@ -845,10 +903,12 @@ func atproto_record_of(r *repository, uri string) (string, string, error) {
 
 // atproto_update writes a new version of a record the account holds.
 func atproto_update(ctx context.Context, user *User, row map[string]any, uri string, object map[string]any) (map[string]any, error) {
-	if atproto_deactivated(row) {
-		return nil, fmt.Errorf("account is deactivated")
+	if err := atproto_stopped(row); err != nil {
+		return nil, err
 	}
 	id, _ := row["id"].(string)
+	release := repository_lock(user, id)
+	defer release()
 	r := repository_get(user, id)
 	if r == nil {
 		return nil, fmt.Errorf("account has no repository")
@@ -883,10 +943,12 @@ func atproto_created(current map[string]any) any {
 
 // atproto_delete deletes a record the account holds.
 func atproto_delete(ctx context.Context, user *User, row map[string]any, uri string) error {
-	if atproto_deactivated(row) {
-		return fmt.Errorf("account is deactivated")
+	if err := atproto_stopped(row); err != nil {
+		return err
 	}
 	id, _ := row["id"].(string)
+	release := repository_lock(user, id)
+	defer release()
 	r := repository_get(user, id)
 	if r == nil {
 		return fmt.Errorf("account has no repository")
@@ -949,7 +1011,9 @@ func stream_error(name string, message string) []byte {
 }
 
 // stream_append gives an event the next sequence number, keeps its frame and
-// wakes the subscribers. Answers the sequence.
+// wakes the subscribers. Answers the sequence, or zero for an event that could
+// not be kept, which is reported: a relay finds the gap and reads the
+// repository afresh.
 func stream_append(did string, kind string, body map[string]any) int64 {
 	stream_lock.Lock()
 	defer stream_lock.Unlock()
@@ -971,7 +1035,10 @@ func stream_append(did string, kind string, body map[string]any) int64 {
 		warn("Stream event %s not encoded: %v", kind, err)
 		return 0
 	}
-	db.exec("insert into firehose (sequence, did, kind, body, created) values (?, ?, ?, ?, ?)", sequence, did, kind, frame, now())
+	if err := db.exec_e("insert into firehose (sequence, did, kind, body, created) values (?, ?, ?, ?, ?)", sequence, did, kind, frame, now()); err != nil {
+		warn("Stream event %s not kept: %v", kind, err)
+		return 0
+	}
 	for ch := range stream_subscribers {
 		select {
 		case ch <- struct{}{}:
@@ -1215,13 +1282,23 @@ func atproto_well_known(c *gin.Context) {
 }
 
 // atproto_describe_server describes this server as a data server: its own
-// identifier on the host asked, the domain handles are made under, and that
+// identifier as the data server of the accounts on the domain asked, one of
+// its own, else on the server's domain (xrpc_server_did, which a token for
+// this server must name), the domain handles are made under, and that
 // accounts are not made through the protocol.
 func atproto_describe_server(c *gin.Context) {
-	host := activitypub_host(c)
+	domain := activitypub_host(c)
+	if !domain_ours(domain) {
+		domain = server_domain()
+	}
+	did := xrpc_server_did(domain)
+	if domain == "" || did == "" {
+		atproto_error(c, http.StatusBadRequest, "InvalidRequest")
+		return
+	}
 	c.JSON(http.StatusOK, map[string]any{
-		"did":                  "did:web:" + host,
-		"availableUserDomains": []string{"." + host},
+		"did":                  did,
+		"availableUserDomains": []string{"." + domain},
 		"inviteCodeRequired":   true,
 		"links":                map[string]any{},
 	})
@@ -1241,7 +1318,7 @@ func atproto_resolve_handle(c *gin.Context) {
 	// accounts' apps; a token that does not verify is refused, so the app
 	// can sign in again, and anyone else is told the handle is not here.
 	if _, raw := xrpc_bearer(c); raw != "" {
-		session := xrpc_authenticate(c, false)
+		session := xrpc_authorize(c, xrpc_level_none, "")
 		if session == nil {
 			return
 		}
@@ -1281,7 +1358,7 @@ func atproto_describe_repo(c *gin.Context) {
 		return
 	}
 	collections := []string{}
-	rows, _ := db_user_brief(user, "user").rows("select distinct collection from records where account=? order by collection", r.account)
+	rows, _ := db_user_brief(user, "networks").rows("select distinct collection from records where account=? order by collection", r.account)
 	for _, item := range rows {
 		collections = append(collections, row_string(item, "collection"))
 	}
@@ -1355,9 +1432,10 @@ func atproto_limit(c *gin.Context, fallback int, maximum int) int {
 	return limit
 }
 
-// atproto_sync_repo answers the whole repository as an archive.
+// atproto_sync_repo answers the whole repository as an archive, written as it
+// is read; a few at once for each repository.
 func atproto_sync_repo(c *gin.Context) {
-	_, row, r := atproto_repository(c.Query("did"))
+	user, row, r := atproto_repository(c.Query("did"))
 	if r == nil || r.head == "" {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -1365,13 +1443,30 @@ func atproto_sync_repo(c *gin.Context) {
 	if atproto_refused(c, row) {
 		return
 	}
-	archive, err := repository_archive(c.Request.Context(), r)
-	if err != nil {
-		warn("Repository %s: %v", r.account, err)
-		atproto_error(c, http.StatusInternalServerError, "InternalError")
+	done, allowed := repository_reading(user, r.account)
+	if !allowed {
+		c.Header("Retry-After", "1")
+		atproto_error(c, http.StatusTooManyRequests, "RateLimitExceeded")
 		return
 	}
-	c.Data(http.StatusOK, "application/vnd.ipld.car", archive)
+	defer done()
+	started := false
+	err := repository_archive(c.Request.Context(), user, r.account, func() io.Writer {
+		started = true
+		c.Header("Content-Type", "application/vnd.ipld.car")
+		c.Status(http.StatusOK)
+		return c.Writer
+	})
+	switch {
+	case err == nil:
+	case started:
+		debug("Repository %s: archive cut short: %v", r.account, err)
+	case errors.Is(err, repository_uncommitted):
+		atproto_error(c, http.StatusNotFound, "RepoNotFound")
+	default:
+		warn("Repository %s: %v", r.account, err)
+		atproto_error(c, http.StatusInternalServerError, "InternalError")
+	}
 }
 
 // atproto_sync_commit answers the latest commit's id and revision.
@@ -1406,8 +1501,9 @@ func atproto_sync_status(c *gin.Context) {
 	c.JSON(http.StatusOK, answer)
 }
 
-// atproto_sync_record answers a record with the commit and tree that prove
-// it, as an archive.
+// atproto_sync_record answers a record with the commit and the nodes of the
+// tree that prove it, as an archive. A record that only waits for the budget
+// is in no commit yet, and is not found.
 func atproto_sync_record(c *gin.Context) {
 	user, row, r := atproto_repository(c.Query("did"))
 	if r == nil || r.head == "" {
@@ -1417,16 +1513,23 @@ func atproto_sync_record(c *gin.Context) {
 	if atproto_refused(c, row) {
 		return
 	}
-	if id, _ := repository_record(user, r.account, c.Query("collection"), c.Query("rkey")); id == "" {
+	path := c.Query("collection") + "/" + c.Query("rkey")
+	if _, _, err := syntax.ParseRepoPath(path); err != nil {
 		atproto_error(c, http.StatusNotFound, "RecordNotFound")
 		return
 	}
-	archive, err := repository_archive(c.Request.Context(), r)
-	if err != nil {
+	archive, found, err := repository_proof(c.Request.Context(), user, r.account, path)
+	switch {
+	case errors.Is(err, repository_uncommitted):
+		atproto_error(c, http.StatusNotFound, "RepoNotFound")
+	case err != nil:
+		warn("Repository %s: %v", r.account, err)
 		atproto_error(c, http.StatusInternalServerError, "InternalError")
-		return
+	case !found:
+		atproto_error(c, http.StatusNotFound, "RecordNotFound")
+	default:
+		c.Data(http.StatusOK, "application/vnd.ipld.car", archive)
 	}
-	c.Data(http.StatusOK, "application/vnd.ipld.car", archive)
 }
 
 // atproto_sync_blob answers a blob's bytes.
@@ -1451,9 +1554,12 @@ func atproto_sync_blob(c *gin.Context) {
 
 // atproto_sync_blobs lists a repository's blobs.
 func atproto_sync_blobs(c *gin.Context) {
-	user, _, r := atproto_repository(c.Query("did"))
+	user, row, r := atproto_repository(c.Query("did"))
 	if r == nil {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
+		return
+	}
+	if atproto_refused(c, row) {
 		return
 	}
 	limit := atproto_limit(c, 500, 1000)
@@ -1464,7 +1570,7 @@ func atproto_sync_blobs(c *gin.Context) {
 	}
 	query += " order by cid limit ?"
 	args = append(args, limit+1)
-	rows, _ := db_user_brief(user, "user").rows(query, args...)
+	rows, _ := db_user_brief(user, "networks").rows(query, args...)
 	ids := []string{}
 	answer := map[string]any{}
 	for i, row := range rows {
@@ -1520,16 +1626,33 @@ func atproto_sync_repos(c *gin.Context) {
 // account of them.
 
 // atproto_graph finds the account's record of a graph collection naming a
-// person: the record key, or empty.
+// person: the record key, or empty. A follow is found by the record its
+// following row names, while that record still names the person; one with no
+// such row - written before, or imported - and a block are looked for among
+// every record of the collection.
 func atproto_graph(user *User, account string, collection string, did string) string {
-	items, _ := repository_records(user, account, collection, 500, "", false)
-	for _, item := range items {
-		value, _ := item["value"].(map[string]any)
-		if subject, _ := value["subject"].(string); subject == did {
-			return item["rkey"].(string)
+	if collection == "app.bsky.graph.follow" {
+		row, _ := db_user_brief(user, "user").row("select activity from following where account=? and actor=?", account, did)
+		if _, kind, rkey, err := bluesky_uri(row_string(row, "activity")); err == nil && kind == collection {
+			if _, value := repository_record(user, account, collection, rkey); value != nil && value["subject"] == did {
+				return rkey
+			}
 		}
 	}
-	return ""
+	cursor := ""
+	for {
+		items, next := repository_records(user, account, collection, 500, cursor, false)
+		for _, item := range items {
+			value, _ := item["value"].(map[string]any)
+			if subject, _ := value["subject"].(string); subject == did {
+				return item["rkey"].(string)
+			}
+		}
+		if next == "" {
+			return ""
+		}
+		cursor = next
+	}
 }
 
 // atproto_follow follows a person as a hosted Bluesky account: a follow record,
@@ -1537,7 +1660,12 @@ func atproto_graph(user *User, account string, collection string, did string) st
 // has no acceptance. Following them again writes nothing. Answers the
 // record's URI.
 func atproto_follow(ctx context.Context, user *User, row map[string]any, did string) (string, error) {
+	if err := atproto_stopped(row); err != nil {
+		return "", err
+	}
 	id, _ := row["id"].(string)
+	release := repository_lock(user, id)
+	defer release()
 	r := repository_get(user, id)
 	if r == nil {
 		return "", fmt.Errorf("account has no repository")
@@ -1561,45 +1689,63 @@ func atproto_follow(ctx context.Context, user *User, row map[string]any, did str
 	return uri, nil
 }
 
-// atproto_unfollow deletes the follow record and the row.
+// atproto_unfollow deletes the follow record, found by the row before it goes,
+// and then the row.
 func atproto_unfollow(ctx context.Context, user *User, row map[string]any, did string) error {
+	if err := atproto_stopped(row); err != nil {
+		return err
+	}
 	id, _ := row["id"].(string)
+	release := repository_lock(user, id)
+	defer release()
 	r := repository_get(user, id)
 	if r == nil {
 		return fmt.Errorf("account has no repository")
 	}
+	if rkey := atproto_graph(user, id, "app.bsky.graph.follow", did); rkey != "" {
+		if _, err := repository_remove(ctx, r, "app.bsky.graph.follow", rkey, false); err != nil {
+			return err
+		}
+	}
 	db_user_brief(user, "user").exec("delete from following where account=? and actor=?", id, did)
 	follows_index(user, id, did)
-	rkey := atproto_graph(user, id, "app.bsky.graph.follow", did)
-	if rkey == "" {
-		return nil
-	}
-	_, err := repository_remove(ctx, r, "app.bsky.graph.follow", rkey, false)
-	return err
+	return nil
 }
 
 // atproto_block writes or deletes a block record for a person on each of the
-// user's hosted Bluesky accounts: a block is public on the network.
+// user's hosted Bluesky accounts that is not stopped: a block is public on
+// the network.
 func atproto_block(ctx context.Context, user *User, did string, on bool) {
 	for _, row := range accounts_hosted(user, "bluesky") {
 		id, _ := row["id"].(string)
-		r := repository_get(user, id)
-		if r == nil || atproto_did(row) == "" {
+		if atproto_did(row) == "" || atproto_stopped(row) != nil {
 			continue
 		}
-		rkey := atproto_graph(user, id, "app.bsky.graph.block", did)
-		var err error
-		switch {
-		case on && rkey == "":
-			record := map[string]any{"$type": "app.bsky.graph.block", "subject": did, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
-			_, _, err = repository_write(ctx, r, "app.bsky.graph.block", repository_clock.Next().String(), record, false)
-		case !on && rkey != "":
-			_, err = repository_remove(ctx, r, "app.bsky.graph.block", rkey, false)
-		}
-		if err != nil {
+		if err := atproto_block_account(ctx, user, id, did, on); err != nil {
 			warn("Bluesky account %s: block of %s not written: %v", id, did, err)
 		}
 	}
+}
+
+// atproto_block_account writes or deletes one account's block record for a
+// person, under the repository's writer.
+func atproto_block_account(ctx context.Context, user *User, id string, did string, on bool) error {
+	release := repository_lock(user, id)
+	defer release()
+	r := repository_get(user, id)
+	if r == nil {
+		return nil
+	}
+	rkey := atproto_graph(user, id, "app.bsky.graph.block", did)
+	var err error
+	switch {
+	case on && rkey == "":
+		record := map[string]any{"$type": "app.bsky.graph.block", "subject": did, "createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
+		_, _, err = repository_write(ctx, r, "app.bsky.graph.block", repository_clock.Next().String(), record, false)
+	case !on && rkey != "":
+		_, err = repository_remove(ctx, r, "app.bsky.graph.block", rkey, false)
+	}
+	return err
 }
 
 // atproto_posts is a hosted account's own posts from its repository, newest
@@ -1622,8 +1768,26 @@ func atproto_posts(user *User, row map[string]any, cursor string, limit int) *li
 
 // === Account status (phase 19) ===
 //
-// The owner takes a hosted account down: its repository stops being served,
-// relays are told, and its identity stays, so restoring it is one event.
+// The owner takes a hosted account down: its repository stops being served
+// and written, relays are told, and its identity stays, so restoring it is one
+// event.
+
+// atproto_takendown refuses a write to an account the owner has taken down,
+// and atproto_inactive one to an account deactivated.
+var atproto_takendown = refuse(http.StatusForbidden, "errors.account_taken_down", nil)
+var atproto_inactive = refuse(http.StatusForbidden, "errors.account_deactivated", nil)
+
+// atproto_stopped refuses a write to an account taken down or deactivated,
+// and answers nil for one that writes.
+func atproto_stopped(row map[string]any) error {
+	if atproto_down(row) {
+		return atproto_takendown
+	}
+	if atproto_deactivated(row) {
+		return atproto_inactive
+	}
+	return nil
+}
 
 // atproto_down says whether the owner has taken an account down.
 func atproto_down(row map[string]any) bool {
@@ -1678,7 +1842,8 @@ var api_server_account = sls.FromStringDict(sl.String("mochi.server.account"), s
 
 // mochi.server.account.takedown(did, down=True) -> None: Take a hosted Bluesky
 // account on this server down by its identifier, or restore it with
-// down=False: a taken-down repository is not served and relays are told.
+// down=False: a taken-down repository is not served, nothing is written to it
+// and relays are told.
 // Requires settings/write
 func api_server_account_takedown(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var did string

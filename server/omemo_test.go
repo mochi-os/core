@@ -903,7 +903,7 @@ func TestOmemoLinkedWithdrawn(t *testing.T) {
 			} else {
 				// The rest of core's schema, which a purge goes through.
 				db_create()
-				if _, err := user_purge_local(alice.UID); err != nil {
+				if _, err := user_delete(alice.UID); err != nil {
 					t.Fatal(err)
 				}
 			}

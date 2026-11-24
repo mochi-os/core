@@ -27,7 +27,7 @@ func owner_suspended_env(t *testing.T) (*gin.Engine, *Entity) {
 	request_starlark()
 	users := db_open("db/users.db")
 	users.exec("drop table if exists users")
-	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active')")
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	users.exec("insert into users (uid, username) values ('feed-owner', 'owner@example.com')")
 	users.exec("drop table if exists entities")
 	users.exec("create table entities (id text not null primary key, private text not null default '', fingerprint text not null default '', user text not null, parent text not null default '', class text not null default '', name text not null default '', privacy text not null default 'public', data text not null default '', published integer not null default 0)")
@@ -119,20 +119,23 @@ func TestSuspendedOwnersEntitiesAreNotFound(t *testing.T) {
 	served("active")
 
 	users := db_open("db/users.db")
-	for _, status := range []string{"suspended", "closing"} {
-		users.exec("update users set status=? where uid='feed-owner'", status)
+	for _, state := range []struct{ name, update string }{
+		{"suspended", "update users set suspended=1 where uid='feed-owner'"},
+		{"closing", "update users set status='closing' where uid='feed-owner'"},
+	} {
+		users.exec(state.update)
 		for _, route := range routes {
 			code, body := owner_suspended_get(router, route.host, route.path)
 			if code != http.StatusNotFound || strings.Contains(body, feed.ID) {
-				t.Errorf("THE POINT: %s, %s: %d %.200s, want 404", status, route.name, code, body)
+				t.Errorf("THE POINT: %s, %s: %d %.200s, want 404", state.name, route.name, code, body)
 			}
 		}
 		if _, _, ok := target_resolve(feed.ID); ok {
-			t.Errorf("THE POINT: an inbound message to a %s account's feed resolved its owner", status)
+			t.Errorf("THE POINT: an inbound message to a %s account's feed resolved its owner", state.name)
 		}
 
-		users.exec("update users set status='active' where uid='feed-owner'")
-		served("back from " + status)
+		users.exec("update users set status='active', suspended=0 where uid='feed-owner'")
+		served("back from " + state.name)
 	}
 
 	users.exec("update users set status='closing' where uid='feed-owner'")

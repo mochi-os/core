@@ -131,21 +131,25 @@ func user_purge(uid string) int64 {
 // closure_manager hard-deletes accounts whose grace period has elapsed. Runs
 // shortly after startup so a purge due while the server was down does not wait
 // an hour, but late enough for P2P to carry the farewell messages, then hourly.
+// Each pass is guarded: an account whose purge panics would otherwise end the
+// server a minute after every start, as it is still due.
 func closure_manager() {
 	time.Sleep(time.Minute)
-	closure_run_due(now())
+	guard("account closure", nil, func() { closure_run_due(now()) })
 	for range time.Tick(time.Hour) {
-		closure_run_due(now())
+		guard("account closure", nil, func() { closure_run_due(now()) })
 	}
 }
 
-// closure_run_due purges every account whose purge timestamp has passed. The
-// one cross-host effect is each entity's directory tombstone, idempotent on
-// receivers.
+// closure_run_due purges every account whose purge timestamp has passed,
+// whether or not an administrator has it suspended. An account whose purge
+// fails is logged and passed over until the next pass. The one cross-host
+// effect is each entity's directory tombstone, idempotent on receivers.
 func closure_run_due(t int64) {
 	db := db_open("db/users.db")
 	rows, err := db.rows("select uid from users where status='closing' and purge>0 and purge<=?", t)
 	if err != nil {
+		info("Account closure could not list the accounts due: %v", err)
 		return
 	}
 	for _, row := range rows {
@@ -154,13 +158,14 @@ func closure_run_due(t int64) {
 			continue
 		}
 		// user_delete broadcasts each entity's directory tombstone before
-		// removing this host's copy: the tombstone is signed by the entity,
-		// whose key the delete is about to destroy, so the order matters.
-		if _, err := user_delete(uid); err != nil {
-			info("Account closure purge failed for %q: %v", uid, err)
+		// removing the account: the tombstone is signed by the entity, whose
+		// key the delete is about to destroy, so the order matters.
+		target, err := user_delete(uid)
+		if err != nil {
+			warn("Account closure purge failed for %q: %v", uid, err)
 			continue
 		}
-		audit_user_deleted(uid, uid)
+		audit_user_deleted("closure", target)
 	}
 }
 
@@ -206,7 +211,11 @@ func email_account_closing(user *User, to string, purge int64, language string) 
 </body>
 </html>`
 
-	email_send_multipart(to, subject, text, html_body)
+	// Recorded only once sent, so a notice the mail server refused is not
+	// taken for one delivered.
+	if err := email_send_multipart(to, subject, text, html_body); err != nil {
+		return
+	}
 	if user != nil {
 		email_mark_delivered(user, to, event_id)
 	}

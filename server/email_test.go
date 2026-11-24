@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	gm "github.com/wneessen/go-mail"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -102,22 +103,87 @@ func TestEmailMessageBuildsEachShape(t *testing.T) {
 		}
 		return out
 	}
-	plain, ok := email_message("user@mochi-os.org", "Subject", email_body_plain("hello"))
-	if !ok || !slices.Equal(types(plain), []string{string(gm.TypeTextPlain)}) {
-		t.Errorf("plain message: ok=%v parts=%v", ok, types(plain))
+	plain, err := email_message("user@mochi-os.org", "Subject", email_body_plain("hello"))
+	if err != nil || plain == nil || !slices.Equal(types(plain), []string{string(gm.TypeTextPlain)}) {
+		t.Fatalf("plain message: %v %v", plain, err)
 	}
 	if from := plain.GetFrom(); len(from) != 1 || from[0].Address != "noreply@mochi-os.org" {
 		t.Errorf("from = %v", from)
 	}
-	html, ok := email_message("user@mochi-os.org", "Subject", email_body_html("<b>hi</b>"))
-	if !ok || !slices.Equal(types(html), []string{string(gm.TypeTextHTML)}) {
-		t.Errorf("html message: ok=%v parts=%v", ok, types(html))
+	html, err := email_message("user@mochi-os.org", "Subject", email_body_html("<b>hi</b>"))
+	if err != nil || html == nil || !slices.Equal(types(html), []string{string(gm.TypeTextHTML)}) {
+		t.Errorf("html message: %v %v", html, err)
 	}
-	both, ok := email_message("user@mochi-os.org", "Subject", email_body_multipart("hi", "<b>hi</b>"))
-	if !ok || !slices.Equal(types(both), []string{string(gm.TypeTextPlain), string(gm.TypeTextHTML)}) {
-		t.Errorf("multipart message: ok=%v parts=%v", ok, types(both))
+	both, err := email_message("user@mochi-os.org", "Subject", email_body_multipart("hi", "<b>hi</b>"))
+	if err != nil || both == nil || !slices.Equal(types(both), []string{string(gm.TypeTextPlain), string(gm.TypeTextHTML)}) {
+		t.Errorf("multipart message: %v %v", both, err)
 	}
-	if _, ok := email_message("user@example.com", "Subject", func(m *gm.Msg) {}); ok {
-		t.Error("a reserved-domain address was built into a message")
+	// Suppressed, which is no failure: nothing is built and nothing is wrong.
+	if m, err := email_message("user@example.com", "Subject", func(m *gm.Msg) {}); m != nil || err != nil {
+		t.Errorf("a reserved-domain address was built into a message: %v %v", m, err)
 	}
+}
+
+// A relay across a network must take STARTTLS; one on the loopback interface
+// is asked for it where it offers it; tls = false is plain SMTP anywhere.
+func TestEmailTlsPolicyRequiresTlsOffTheLoopback(t *testing.T) {
+	host, enabled := email_host, email_tls
+	t.Cleanup(func() { email_host, email_tls = host, enabled })
+
+	for _, tt := range []struct {
+		host string
+		tls  bool
+		want gm.TLSPolicy
+	}{
+		{"127.0.0.1", true, gm.TLSOpportunistic},
+		{"::1", true, gm.TLSOpportunistic},
+		{"[::1]", true, gm.TLSOpportunistic},
+		{"localhost", true, gm.TLSOpportunistic},
+		{"127.0.0.2", true, gm.TLSOpportunistic},
+		{"smtp.mochi-os.org", true, gm.TLSMandatory},
+		{"192.0.2.25", true, gm.TLSMandatory},
+		{"localhost.mochi-os.org", true, gm.TLSMandatory},
+		{"smtp.mochi-os.org", false, gm.NoTLS},
+		{"127.0.0.1", false, gm.NoTLS},
+	} {
+		email_host, email_tls = tt.host, tt.tls
+		if got := email_tls_policy(); got != tt.want {
+			t.Errorf("THE POINT: host %q with tls=%v: policy %v, want %v", tt.host, tt.tls, got, tt.want)
+		}
+	}
+}
+
+// A message the mail server cannot be reached for is reported, as a warning,
+// and one to an address suppressed as undeliverable is no failure.
+func TestEmailDeliverReportsAFailedSend(t *testing.T) {
+	test_data_directory(t)
+	setup_settings_test_schema()
+	setting_set("email_from", "noreply@mochi-os.org")
+	email_closed_relay(t)
+	captured := log_captured(t)
+
+	if err := email_send("user@mochi-os.org", "Subject", "body"); err == nil {
+		t.Error("THE POINT: a send to a relay that refused the connection reported success")
+	}
+	if !strings.Contains(strings.Join(captured.lines, "\n"), "Email failed to send message") {
+		t.Errorf("the failed send was not logged: %v", captured.lines)
+	}
+	if err := email_send("user@example.com", "Subject", "body"); err != nil {
+		t.Errorf("a suppressed address reported a failure: %v", err)
+	}
+}
+
+// email_closed_relay points the mail client at a local port nothing listens
+// on, plainly, for the rest of the test: every send is refused at once.
+func email_closed_relay(t *testing.T) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	host, number, enabled := email_host, email_port, email_tls
+	email_host, email_port, email_tls = "127.0.0.1", port, false
+	t.Cleanup(func() { email_host, email_port, email_tls = host, number, enabled })
 }

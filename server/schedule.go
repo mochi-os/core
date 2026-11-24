@@ -41,19 +41,10 @@ var schedule_wake = make(chan struct{}, 1)
 
 // schedule_data_maximum bounds one row's payload. db/schedule.db is one global
 // table outside the per-user storage quota, so an unbounded blob is server-wide
-// disk an app fills for free. A payload carries ids, not work.
+// disk an app fills for free. A payload carries ids, not work. How many rows an
+// app holds is not bounded: a count cap refuses a user's reminders and polls at
+// an arbitrary number, which breaks their data to save disk.
 const schedule_data_maximum = 4 * 1024
-
-// schedule_rows_maximum bounds how many rows one (app, user) pair may hold, so
-// the payload cap and the row count cannot multiply into unbounded shared disk.
-// Keyed on the pair because that is how the table is keyed and how abuse
-// happens.
-const schedule_rows_maximum = 10000
-
-// schedule_rows_warning is the level at which the operator hears about it,
-// while there is still room to act. Reported on the crossing only, so a pair
-// sitting legitimately above it does not warn for ever.
-const schedule_rows_warning = schedule_rows_maximum / 2
 
 // schedule_interval_floor is the shortest repeat a caller may ask for. A
 // recurring row lives until something cancels it, so a one-second interval is
@@ -104,24 +95,33 @@ func schedule_db() *DB {
 	return db_open("db/schedule.db")
 }
 
+// schedule_interval is the repeat a row is stored with: zero for a one-shot, a
+// negative one refused, and one shorter than schedule_interval_floor raised to
+// it rather than refused - the clamp is the established contract, and nothing
+// in the tree asks for less than a day, so refusing would only ever surprise a
+// future caller.
+func schedule_interval(interval int64) (int64, error) {
+	if interval < 0 {
+		return 0, fmt.Errorf("invalid interval %d", interval)
+	}
+	if interval > 0 && interval < schedule_interval_floor {
+		return schedule_interval_floor, nil
+	}
+	return interval, nil
+}
+
 // schedule_create inserts a new scheduled event and returns its ID. A system
 // event passes an empty user.
 func schedule_create(user string, app string, due int64, event string, data string, interval int64) (int64, error) {
 	created := now()
 	db := schedule_db()
 
-	// The cap is enforced here rather than in the three API functions so the
-	// count and the insert cannot drift apart, and so a path added later
-	// inherits it.
-	held := db.integer("select count(*) from schedule where app=? and user=?", app, user)
-	if held >= schedule_rows_maximum {
-		return 0, fmt.Errorf("scheduled event limit reached: %d events for this app", schedule_rows_maximum)
-	}
-	if held+1 == schedule_rows_warning {
-		// On the crossing only. warn_application keys the admin-email throttle
-		// on the app, so one app approaching its limit cannot silence another's
-		// first warning.
-		warn_application(app, "Schedule: app %q holds %d of its %d scheduled events for one user", app, held+1, schedule_rows_maximum)
+	// Bounded here so every writer inherits it: a
+	// negative interval would be claimed as a one-shot and never deleted, and a
+	// short one fires for as long as the row lives.
+	interval, err := schedule_interval(interval)
+	if err != nil {
+		return 0, err
 	}
 
 	result := must(db.internal.Exec("insert into schedule (user, app, due, event, data, interval, created) values (?, ?, ?, ?, ?, ?, ?)",
@@ -869,12 +869,14 @@ func api_schedule_every(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		return sl_error(fn, "invalid interval")
 	}
 
-	// A repeat shorter than the floor is raised to it rather than refused: the
-	// clamp is the established contract here, and nothing in the tree asks for
-	// less than a day, so refusing would only ever surprise a future caller.
-	if interval < schedule_interval_floor {
+	// every always repeats: a zero or negative repeat, which schedule_create
+	// would store as a one-shot or refuse, takes the floor. Read back through
+	// schedule_interval for the first due time and the answer, which then name
+	// what is stored.
+	if interval <= 0 {
 		interval = schedule_interval_floor
 	}
+	interval, _ = schedule_interval(interval)
 
 	// Get user and app from context
 	user, _ := principal_storage(t)

@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"core/common/adminclient"
+	"core/common/paths"
 )
 
 // http_error formats a non-2xx admin-socket response: the JSON `message`
@@ -131,6 +133,10 @@ func commands_build() map[string]command {
 		"pubsub status": {
 			help: "Per-topic GossipSub mesh peer count + published/received counters during the /mochi/2 migration.",
 			run:  cmd_pubsub_status,
+		},
+		"administrator add": {
+			help: "Give the user with the given username the administrator role",
+			run:  cmd_administrator_add,
 		},
 		"check starlark": {
 			help: "Parse every .star file under <path> using the server's go.starlark.net parser. Non-zero exit + file:line:col on the first parse error. Use in deploy.sh before zipping the bundle.",
@@ -309,23 +315,31 @@ func cmd_backup(args []string) error {
 	return nil
 }
 
+// rsync_database_names are the names of a live database, its sidecars and an
+// in-flight snapshot, which a backup leaves out where databases live; the
+// *.db.backup siblings are what it keeps of them.
+var rsync_database_names = []string{"*.db", "*.db-wal", "*.db-shm", "*.db-journal", "*.backup.tmp", "*.snap.tmp"}
+
 // rsync_filter_rules is the canonical filter set for backing up the data dir
-// with rsync (or restic / borg / S3 sync): live SQLite files, in-flight
-// snapshot temps and run/ are excluded; the *.db.backup siblings are kept.
-var rsync_filter_rules = []string{
-	"- *.db",
-	"- *.db-wal",
-	"- *.db-shm",
-	"- *.db-journal",
-	"- *.backup.tmp",
-	"- *.snap.tmp",
-	"- run/",
+// with rsync: the runtime directory, and the live databases, sidecars and
+// snapshot temps in each directory paths.Databases names. Elsewhere - an app's
+// files above all - every file is kept, whatever it is called. The rules are
+// anchored at the data directory, so rsync is given it as its source with a
+// trailing slash.
+func rsync_filter_rules() []string {
+	rules := []string{"- /run/"}
+	for _, directory := range paths.Databases {
+		for _, name := range rsync_database_names {
+			rules = append(rules, "- /"+directory+"/"+name)
+		}
+	}
+	return rules
 }
 
 // cmd_rsync_filter prints the filter rules to stdout, one per line. Suitable
 // for piping into `rsync --filter='merge <(mochictl rsync-filter)'`.
 func cmd_rsync_filter(args []string) error {
-	for _, line := range rsync_filter_rules {
+	for _, line := range rsync_filter_rules() {
 		fmt.Println(line)
 	}
 	return nil
@@ -375,10 +389,6 @@ func backup_write(path string, body io.Reader) error {
 	return nil
 }
 
-// cmd_restore walks the given directory tree and renames every *.db.backup (and
-// legacy *.db.snap) file to its sibling with the suffix stripped, then removes
-// any legacy db/replication.db. Run with the server stopped, after rsync brings
-// a backup to the destination.
 // server_is_live reports whether a server is running against the data directory
 // about to be restored, and which admin transport answered.
 //
@@ -404,6 +414,12 @@ func server_is_live(root string) (bool, string) {
 	return false, ""
 }
 
+// cmd_restore walks the given data directory and renames every *.db.backup (and
+// legacy *.db.snap) file in a directory that holds databases (paths.Databases)
+// to its sibling with the suffix stripped, then removes any legacy
+// db/replication.db. A file elsewhere - in an app's files, say - is a user's,
+// whatever it is called, and is left as it is. Run with the server stopped,
+// after rsync brings a backup to the destination.
 func cmd_restore(args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("restore <dir>: directory argument required")
@@ -429,6 +445,9 @@ func cmd_restore(args []string) error {
 		case strings.HasSuffix(name, ".db.snap"):
 			live = strings.TrimSuffix(p, ".snap")
 		default:
+			return nil
+		}
+		if directory, err := filepath.Rel(root, filepath.Dir(p)); err != nil || !paths.Database(directory) {
 			return nil
 		}
 		if err := os.Rename(p, live); err != nil {
@@ -470,6 +489,16 @@ func cmd_restore(args []string) error {
 		fmt.Printf("Removed %d stale WAL/SHM file(s) beside them\n", sidecars)
 	}
 	return nil
+}
+
+// cmd_administrator_add gives a user the administrator role: the way back for
+// a server left with no administrator, which nothing in the web interface can
+// promote anyone from. The server records it in the audit log.
+func cmd_administrator_add(args []string) error {
+	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
+		return fmt.Errorf("administrator add <username>: one username required")
+	}
+	return post_dump("/_/admin/administrator?user="+url.QueryEscape(args[0]), "user", "role", "changed")
 }
 
 // cmd_start shells to systemctl to start the mochi-server unit. Errors if

@@ -8,7 +8,7 @@
 _mochictl() {
 	local cur="${COMP_WORDS[COMP_CWORD]}"
 	local prev="${COMP_WORDS[COMP_CWORD-1]}"
-	local subcommands="backup broadcast check config health identity pipelining pubsub restart restore rsync-filter snapshot start status stop vacuum version worlds"
+	local subcommands="administrator backup broadcast check config health identity pipelining pubsub restart restore rsync-filter snapshot start status stop vacuum version worlds"
 	local flags="-f -s -j -t -v -h --help"
 
 	# Global flags expecting a path argument.
@@ -51,6 +51,10 @@ _mochictl() {
 
 	# Second word of the two-word subcommands.
 	case "$subcommand" in
+		administrator)
+			COMPREPLY=( $(compgen -W "add" -- "$cur") )
+			return 0
+			;;
 		config)
 			COMPREPLY=( $(compgen -W "show" -- "$cur") )
 			return 0

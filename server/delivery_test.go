@@ -54,12 +54,13 @@ func create_delivery_test_env(t *testing.T) *User {
 		t.Fatal("fediverse is off in the test environment")
 	}
 
-	saved_private, saved_limiter, saved_cache, saved_handles := url_allow_private, rate_limit_host, resolve_cache, resolve_handles
+	saved_private, saved_limiter, saved_provoked, saved_cache, saved_handles := url_allow_private, rate_limit_host, rate_limit_provoked, resolve_cache, resolve_handles
 	url_allow_private = true
 	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: saved_provoked.limit, window: saved_provoked.window}
 	resolve_cache, resolve_handles = map[string]resolve_entry{}, map[string]resolve_entry{}
 	t.Cleanup(func() {
-		url_allow_private, rate_limit_host, resolve_cache, resolve_handles = saved_private, saved_limiter, saved_cache, saved_handles
+		url_allow_private, rate_limit_host, rate_limit_provoked, resolve_cache, resolve_handles = saved_private, saved_limiter, saved_provoked, saved_cache, saved_handles
 	})
 	return alice
 }
@@ -375,6 +376,33 @@ func TestDeliveryLimiter(t *testing.T) {
 	rows := delivery_rows(t)
 	if len(rows) != 1 || rows[0]["attempts"].(int64) != 0 || rows[0]["next"].(int64) <= now() {
 		t.Errorf("row past the budget = %v, want deferred with no attempt counted", rows)
+	}
+}
+
+// TestNetworkLimiterHostAsDialled: the spellings of a host the transport
+// dials as that host share its budget, so a full-width spelling is no second
+// one.
+func TestNetworkLimiterHostAsDialled(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	box := create_inbox(t, alice)
+	rate_limit_host.limit = 1
+	port := box.server.URL[strings.LastIndex(box.server.URL, ":"):]
+	for i, address := range []string{box.server.URL + "/a", "http://１２７.０.０.１" + port + "/b"} {
+		r, err := http.NewRequest("POST", address, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := network_request(context.Background(), alice, "fediverse", r, 0)
+		if err == nil {
+			response.Body.Close()
+		}
+		var limited *RateLimitError
+		if i == 1 && !errors.As(err, &limited) {
+			t.Errorf("THE POINT: a full-width spelling of the host past its budget: %v", err)
+		}
+	}
+	if box.count() != 1 {
+		t.Errorf("%d requests under a budget of 1", box.count())
 	}
 }
 

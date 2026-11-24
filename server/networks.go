@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -527,6 +528,16 @@ var rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry),
 // it.
 var rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 20, window: 60}
 
+// network_share is how many of rate_limit_provoked's requests to one host a
+// minute one address can make this server send: 5, so a stranger at one
+// address cannot spend what the host's genuine server needs for its first
+// delivery's key. The address is what tells them apart: the actor an inbox
+// POST claims is read before it is verified, so an allowance for hosts with
+// follows here would be anyone's to spend. An IPv6 address counts by its /64.
+// Kept in rate_limit_provoked's own entries, under the host's key and the
+// address. A variable so tests can lower it.
+var network_share = 5
+
 type network_provoked_key struct{}
 
 // network_provoking returns a context whose requests a stranger caused: an
@@ -534,19 +545,44 @@ type network_provoked_key struct{}
 // fetch, or a lookup by a public action with no user signed in. Such requests
 // draw on rate_limit_provoked.
 func network_provoking(ctx context.Context) context.Context {
+	return network_stranger(ctx, "")
+}
+
+// network_stranger is network_provoking for a stranger at an address, the
+// request's own (rate_limit_client_ip): the requests draw on the address's
+// share of the host's budget as well (network_share). Empty is a stranger of
+// no known address, charged to the host's budget alone.
+func network_stranger(ctx context.Context, address string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, network_provoked_key{}, true)
+	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
+		address = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return context.WithValue(ctx, network_provoked_key{}, network_provoker{address: address})
+}
+
+// A network_provoker is who caused a context's requests: a stranger, at an
+// address where it is known.
+type network_provoker struct {
+	address string
 }
 
 // network_provoked says whether a context's requests are a stranger's doing.
 func network_provoked(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	provoked, _ := ctx.Value(network_provoked_key{}).(bool)
+	_, provoked := network_provoked_by(ctx)
 	return provoked
+}
+
+// network_provoked_by is the address of the stranger whose doing a context's
+// requests are, empty where it is not known, and whether they are a
+// stranger's at all.
+func network_provoked_by(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	provoker, provoked := ctx.Value(network_provoked_key{}).(network_provoker)
+	return provoker.address, provoked
 }
 
 // network_timeout bounds one request to another server.
@@ -604,8 +640,10 @@ func networks_create(db *DB) {
 	db.exec("create table if not exists copies (object text not null, account text not null, actor text not null, created integer not null, primary key (object, account, actor))")
 	db.exec("create index if not exists copies_account on copies(account)")
 	db.exec("create index if not exists copies_created on copies(created)")
-	// The Bluesky identities by did and the update stream (atproto.go).
+	// The Bluesky identities by did and the update stream (atproto.go), and
+	// the identity operations waiting for the directory (plc.go).
 	atproto_tables(db)
+	plc_tables(db)
 	// Subscriptions to web feeds and to this server's, and the mentions
 	// waiting (websub.go, webmention.go).
 	websub_tables(db)
@@ -656,7 +694,7 @@ func (e *host_refusal) Error() string {
 // or a domain above it. The network is empty for a lookup any network makes, the
 // user nil for a request on the server's own behalf.
 func host_allowed(user *User, network string, host string) error {
-	host = strings.ToLower(host)
+	host = url_host(host)
 	if host == "" {
 		return &host_refusal{Host: host, Reason: "no host"}
 	}
@@ -721,7 +759,7 @@ func network_target(user *User, network string, u *url.URL) error {
 // every hop. The user may be nil; a *host_refusal or a *RateLimitError says why
 // a request was not made.
 func network_request(ctx context.Context, user *User, network string, r *http.Request, redirects int) (*http.Response, error) {
-	return network_send(ctx, user, network, strings.ToLower(r.URL.Hostname()), r, redirects)
+	return network_send(ctx, user, network, url_host(r.URL.Hostname()), r, redirects)
 }
 
 // network_send is network_request with the limiter's key given: a linked
@@ -733,15 +771,23 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 	if err := network_target(user, network, r.URL); err != nil {
 		return nil, err
 	}
-	host := strings.ToLower(r.URL.Hostname())
+	host := url_host(r.URL.Hostname())
 	limiter, what := rate_limit_host, "requests per minute to "+host
-	if network_provoked(ctx) {
+	address, provoked := network_provoked_by(ctx)
+	if provoked {
 		limiter, key, what = rate_limit_provoked, key+"|provoked", "requests per minute others caused to "+host
 	}
 	// The limiter spares other servers; a verified domain of this server's
 	// own is none, and a community and its members here talk through it.
-	if !domain_served(host) && !limiter.allow(key) {
-		return nil, rate_limit_refuse(limiter, key, what)
+	// A stranger at a known address spends their own share first, so one
+	// refused there leaves the host's budget as it was.
+	if !domain_served(host) {
+		if share := key + "|" + address; provoked && address != "" && !limiter.admit(share, network_share) {
+			return nil, &RateLimitError{Retry: limiter.retry(share), detail: strconv.Itoa(network_share) + " requests per minute " + address + " caused to " + host}
+		}
+		if !limiter.allow(key) {
+			return nil, rate_limit_refuse(limiter, key, what)
+		}
 	}
 	if r.Header.Get("User-Agent") == "" {
 		r.Header.Set("User-Agent", "Mochi/"+build_version)

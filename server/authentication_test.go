@@ -182,6 +182,10 @@ func TestRedirectLocal(t *testing.T) {
 		{"/login/identity", "/login/identity"},
 		{"/settings/?tab=oauth", "/settings/?tab=oauth"},
 		{"/feeds/abc/-/posts", "/feeds/abc/-/posts"},
+		{"/wikis/a#section", "/wikis/a#section"},
+		// re-encoded from the parse, not the caller's string
+		{"/a b?q=1", "/a%20b?q=1"},
+		{"/café", "/caf%C3%A9"},
 		// rejected -> "" (caller applies its own default)
 		{"", ""},
 		{"https://evil.example/x", ""},
@@ -190,6 +194,15 @@ func TestRedirectLocal(t *testing.T) {
 		{"http:/evil", ""},
 		{"javascript:alert(1)", ""},
 		{"evil.example", ""},
+		// browsers strip tabs and newlines and read a backslash as a slash
+		{"/\t/evil.example", ""},
+		{"/\n/evil.example", ""},
+		{"/\r/evil.example", ""},
+		{"/x\\y", ""},
+		{"/\x00", ""},
+		{"/\x7f", ""},
+		{"/%2F/evil.example", ""},
+		{"?next=/", ""},
 	}
 	for _, tc := range cases {
 		if got := redirect_local(tc.in); got != tc.want {

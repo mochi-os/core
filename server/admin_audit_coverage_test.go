@@ -11,10 +11,62 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
 )
+
+// TestAdminAdministratorPromotesANamedUser. Once a server had users and no
+// administrator, nothing could make one: the first signup takes the role only
+// while there are no users, and api_user_update needs an administrator. The
+// operator's socket can.
+func TestAdminAdministratorPromotesANamedUser(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, role) values ('u-plain', 'plain@example.com', 'user'), ('u-boss', 'boss@example.com', 'administrator')")
+	users.exec("insert into users (uid, username, role, status) values ('u-moving', 'moving@example.com', 'user', 'pending-restore')")
+	router := gin.New()
+	admin_register_routes(router)
+	post := func(user string) (int, map[string]any) {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest("POST", "/_/admin/administrator?user="+url.QueryEscape(user), nil))
+		answer := map[string]any{}
+		json.Unmarshal(recorder.Body.Bytes(), &answer)
+		return recorder.Code, answer
+	}
+	role := func(uid string) string {
+		row, _ := users.row("select role from users where uid=?", uid)
+		return as_string(row["role"])
+	}
+	capture := log_captured(t)
+
+	status, answer := post("Plain@Example.com")
+	if status != http.StatusOK || answer["changed"] != true || role("u-plain") != "administrator" {
+		t.Errorf("THE POINT: the named user was not made an administrator: %d %v, role %q", status, answer, role("u-plain"))
+	}
+	if !strings.Contains(strings.Join(capture.lines, "\n"), `"plain@example.com" given the administrator role`) {
+		t.Errorf("the promotion was not logged: %v", capture.lines)
+	}
+	if status, answer := post("boss@example.com"); status != http.StatusOK || answer["changed"] != false {
+		t.Errorf("an administrator already: %d %v, want unchanged", status, answer)
+	}
+	if status, _ := post("nobody@example.com"); status != http.StatusNotFound {
+		t.Errorf("an unknown user: %d, want 404", status)
+	}
+	if status, _ := post(""); status != http.StatusBadRequest {
+		t.Errorf("no user: %d, want 400", status)
+	}
+	if status, _ := post("moving@example.com"); status != http.StatusConflict || role("u-moving") != "user" {
+		t.Errorf("CONTROL: a restore placeholder was promoted: %d, role %q", status, role("u-moving"))
+	}
+}
 
 // TestAuditedOperationNamesTheWrites is the set the middleware must cover.
 func TestAuditedOperationNamesTheWrites(t *testing.T) {
@@ -24,6 +76,7 @@ func TestAuditedOperationNamesTheWrites(t *testing.T) {
 		{"POST", "/_/admin/stop", "admin.stop"},
 		{"POST", "/_/admin/restart", "admin.restart"},
 		{"POST", "/_/admin/migrate", "admin.migrate"},
+		{"POST", "/_/admin/administrator", "admin.administrator"},
 		{"GET", "/_/admin/backup", "admin.backup"},
 		{"GET", "/_/admin/config", "admin.config"},
 	} {

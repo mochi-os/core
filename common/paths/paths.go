@@ -1,6 +1,7 @@
 // Package paths resolves the platform default locations of mochi.conf and
-// the cache/data directories. Shared by mochi-server and mochictl so both
-// see the same installed layout on every platform.
+// the cache/data directories, and where databases live within the data
+// directory. Shared by mochi-server and mochictl so both see the same
+// installed layout on every platform.
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
 // This file is part of Mochi, licensed under the GNU AGPL v3 with the

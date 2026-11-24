@@ -4,22 +4,38 @@
 // This file is part of Mochi, licensed under the GNU AGPL v3 with the
 // Mochi Application Interface Exception - see license.txt and license-exception.md.
 
-/* Resolution order, first match wins:
+/* Resolution order. The resources are tried most specific first, "project/p"
+before "project". At each resource the subjects are tried in this order, and
+the first with a matching row decides, whether it grants or denies:
 	1. User's ID
-	2. User's groups, @groupname, recursively, together as one tier
-	3. User's role, #administrator or #user
-	4. Authenticated (+)
-	5. Anonymous (*), including not logged in
-The first matching row wins, whether it grants or denies - there is no
-deny-over-allow pass. A deny on * and an allow for the user on the same
-resource resolves to the allow, because subjects are tried in the order
-above. Each subject's row for the named operation is tried before its row for
+	2. A veto: a * deny held by any of the user's groups, at any depth
+	3. User's groups, @groupname, by depth: the groups holding the user, then
+	   the groups holding those, and so on, each depth a tier of its own
+	4. User's role, #administrator or #user
+	5. Authenticated (+)
+	6. Anonymous (*), including not logged in
+A resource where none of them has a row leaves the operation to the next, less
+specific, resource. Apart from the veto there is no deny-over-allow pass: a
+deny on * and an allow for the user on the same resource resolves to the
+allow. Each subject's row for the named operation is tried before its row for
 operation *, and both before the next subject's, so a user's * deny beats a
-group's allow for the named operation. The groups have no order among
+group's allow for the named operation.
+
+A group's * deny is "No access" for that group's members. It vetoes every
+group's grant on the resource, its own included, whatever the depth of either
+group, so a member of a group with no access does not gain it through another.
+It does not override the user's own rules, which decide before it.
+
+Otherwise the groups decide by depth, nearest first, so a subgroup caps its
+parent: a member of Kids, a group inside Family, is decided by Kids' rows, and
+Kids at view holds against Family at comment. A group reached at more than one
+depth is at the nearest. The groups at one depth have no order among
 themselves, so they decide together: each group's own decision is its row for
-the operation or else its * row, and any group's allow beats any other
-group's deny. A member of a group capped at view and of another allowed to
-write may write; a cap on every one of their groups still holds. */
+the operation or else its * row (an allow, since a * deny is a veto), and any
+group's allow beats any other group's deny. A member of a group capped at view
+and of another allowed to write, at the same depth, may write; a cap on every
+group at that depth holds. A depth with no row for the operation leaves it to
+the next. */
 
 package main
 
@@ -108,7 +124,7 @@ func (db *DB) access_check(owner *User, user string, role string, resource strin
 // access_check would decide it, so a caller passing one operation per call and
 // a caller passing them all here get the same answer; only the setup is
 // shared. That setup is the expensive part - the subject list costs a
-// group_memberships walk of up to group_depth_maximum levels, and the old
+// group_levels walk of up to group_depth_maximum levels, and the old
 // per-operation calling pattern paid for it once per level.
 func (db *DB) access_check_any(owner *User, user string, role string, resource string, operations []string) bool {
 
@@ -119,22 +135,33 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 		resources = append(resources, strings.Join(parts[:i], "/"))
 	}
 
-	// Build the subjects in priority order, as tiers: each subject is a tier
-	// of its own except the user's groups, which share one (access_decide).
+	// Build the subjects in priority order (access_decide): the user's groups
+	// by depth, each depth one tier, and after them the role, "+" and "*", a
+	// tier each.
+	var levels [][]string
 	var tiers [][]string
 	if user != "" {
-		tiers = append(tiers, []string{user})
-
-		// Look up group memberships from the owner's user.db
+		// Look up group memberships from the owner's user.db. A walk that
+		// fails part-way is refused: a veto or a cap may be on a group it did
+		// not reach.
 		if owner != nil {
 			user_db := db_user(owner, "user")
 			defer user_db.close()
-			var groups []string
-			for _, g := range user_db.group_memberships(user) {
-				groups = append(groups, "@"+g)
+			// A removed owner's (user_absent) reads nothing.
+			if user_db == nil || user_db.absent {
+				return false
 			}
-			if len(groups) > 0 {
-				tiers = append(tiers, groups)
+			found, err := user_db.group_levels(user)
+			if err != nil {
+				warn("Database error loading group memberships: %v", err)
+				return false
+			}
+			for _, level := range found {
+				var groups []string
+				for _, g := range level {
+					groups = append(groups, "@"+g)
+				}
+				levels = append(levels, groups)
 			}
 		}
 
@@ -151,7 +178,7 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 	tiers = append(tiers, []string{"*"})
 
 	for _, operation := range operations {
-		if db.access_decide(resources, tiers, user, resource, operation) {
+		if db.access_decide(resources, user, levels, tiers, resource, operation) {
 			return true
 		}
 	}
@@ -159,45 +186,100 @@ func (db *DB) access_check_any(owner *User, user string, role string, resource s
 	return false
 }
 
-// access_decide settles one operation: the first tier with a matching row
-// decides, whether it grants or denies. Resource order is most specific to
-// least. Within a resource the tiers run in priority order, and a subject's
-// row for the operation is tried before its row for "*", so a subject's
-// wildcard row decides before any lower-priority tier is consulted: a user's
-// "*" deny beats a group's or "+"'s allow for the named operation. The groups
-// form one tier because they have no order among themselves: each group
-// decides as one subject would, and any group's allow beats another's deny.
-func (db *DB) access_decide(resources []string, tiers [][]string, user string, resource string, operation string) bool {
+// access_decide settles one operation. The resources run most specific to
+// least, and the first resource where a subject has a matching row decides,
+// whether it grants or denies. At each resource:
+//   - the user's own rows decide first, their row for the operation and else
+//     their "*" row;
+//   - then a "*" deny held by any of the user's groups denies, whatever its
+//     depth: "No access" on a group is a veto over every group's grant there;
+//   - then the groups by depth (levels), nearest first: the groups at one
+//     depth decide together, each by its row for the operation or else its
+//     "*" row, and any one's allow beats another's deny;
+//   - then the role, "+" and "*" tiers in order, each by its row for the
+//     operation or else its "*" row.
+//
+// A subject's "*" row decides before any later tier is consulted, so a user's
+// "*" deny beats a group's or "+"'s allow for the named operation.
+func (db *DB) access_decide(resources []string, user string, levels [][]string, tiers [][]string, resource string, operation string) bool {
 	operations := []string{operation}
 	if operation != "*" {
 		operations = append(operations, "*")
 	}
+	var groups []string
+	for _, level := range levels {
+		groups = append(groups, level...)
+	}
 	for _, res := range resources {
-		for _, tier := range tiers {
-			decided, granted := false, false
-			for _, subj := range tier {
-				for _, act := range operations {
-					var a Access
-					if db.scan(&a, "select grant from access where subject=? and resource=? and operation=?", subj, res, act) {
-						decided = true
-						granted = granted || a.Grant == 1
-						break
-					}
-				}
-				if granted {
-					break
-				}
-			}
+		decided, granted := false, false
+		if user != "" {
+			decided, granted = db.access_tier([]string{user}, res, operations)
+		}
+		if !decided && db.access_vetoed(groups, res) {
+			decided = true
+		}
+		for _, level := range levels {
 			if decided {
-				if !granted {
-					audit_access_denied(user, resource, operation)
-				}
-				return granted
+				break
 			}
+			decided, granted = db.access_tier(level, res, operations)
+		}
+		for _, tier := range tiers {
+			if decided {
+				break
+			}
+			decided, granted = db.access_tier(tier, res, operations)
+		}
+		if decided {
+			if !granted {
+				audit_access_denied(user, resource, operation)
+			}
+			return granted
 		}
 	}
 
 	return false
+}
+
+// access_tier settles one tier at one resource, answering whether any of its
+// subjects has a row there and whether the tier grants. Each subject decides
+// by its row for the first of the operations it holds a row for, and any
+// subject's allow beats another's deny.
+func (db *DB) access_tier(subjects []string, resource string, operations []string) (bool, bool) {
+	decided := false
+	for _, subject := range subjects {
+		for _, operation := range operations {
+			var a Access
+			if db.scan(&a, "select grant from access where subject=? and resource=? and operation=?", subject, resource, operation) {
+				if a.Grant == 1 {
+					return true, true
+				}
+				decided = true
+				break
+			}
+		}
+	}
+	return decided, false
+}
+
+// access_vetoed reports whether any of the groups holds a "*" deny on the
+// resource, "No access" for its members. A query that fails is taken as a
+// veto: it is a deny that could not be read.
+func (db *DB) access_vetoed(groups []string, resource string) bool {
+	if len(groups) == 0 {
+		return false
+	}
+	placeholders := strings.Repeat("?,", len(groups))
+	values := []any{resource}
+	for _, group := range groups {
+		values = append(values, group)
+	}
+	vetoed, err := db.exists("select 1 from access where resource=? and operation='*' and grant=0 and subject in ("+placeholders[:len(placeholders)-1]+")", values...)
+	if err != nil {
+		info("Access veto lookup failed for %q: %v", resource, err)
+		return true
+	}
+	return vetoed
 }
 
 // Grant or deny access
@@ -452,13 +534,19 @@ func api_access_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, grant bool) (sl
 
 // access_replace makes rules, operation to allow (true) or deny (false), the
 // whole of what subject holds on resource, in one transaction: a crash or a
-// failed write leaves the subject's earlier rules, never a mix or none.
+// failed write leaves the subject's earlier rules, never a mix or none. Each
+// earlier rule that rules leaves out is audited as revoked, and each of rules
+// as set.
 func (db *DB) access_replace(subject string, resource string, rules map[string]bool, granter string) error {
 	tx, err := db.internal.Beginx()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	var earlier []string
+	if err := tx.Select(&earlier, "select operation from access where subject=? and resource=?", subject, resource); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("delete from access where subject=? and resource=?", subject, resource); err != nil {
 		return err
 	}
@@ -473,6 +561,11 @@ func (db *DB) access_replace(subject string, resource string, rules map[string]b
 	}
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	for _, operation := range earlier {
+		if _, kept := rules[operation]; !kept {
+			audit_permission_revoked(granter, subject, resource, operation)
+		}
 	}
 	for operation, grant := range rules {
 		audit_permission_changed(granter, subject, resource, operation, grant)

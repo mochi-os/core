@@ -235,15 +235,16 @@ type xmpp_admission struct {
 // xmpp_admit gives a stream from an address a place among those not yet
 // signed in, or nil where the address or the server has as many as it may.
 func xmpp_admit(address string) *xmpp_admission {
+	key := rate_limit_prefix(address)
 	xmpp_unproven_lock.Lock()
 	defer xmpp_unproven_lock.Unlock()
-	if xmpp_unproven[address] >= xmpp_unproven_each || xmpp_unproven_count >= xmpp_unproven_maximum {
+	if xmpp_unproven[key] >= xmpp_unproven_each || xmpp_unproven_count >= xmpp_unproven_maximum {
 		debug("XMPP stream from %s refused: too many not yet signed in", address)
 		return nil
 	}
-	xmpp_unproven[address]++
+	xmpp_unproven[key]++
 	xmpp_unproven_count++
-	return &xmpp_admission{address: address}
+	return &xmpp_admission{address: key}
 }
 
 // release gives the stream's place up, once, as it signs in or ends.
@@ -1093,7 +1094,7 @@ func xmpp_sasl(x xmpp_stream, domain string, ip string) (*User, map[string]any, 
 			x.write(`<failure xmlns="` + xmpp_ns_sasl + `"><not-authorized/></failure>`)
 			continue
 		}
-		rate_limit_login.reset(ip)
+		rate_limit_password_refund(ip)
 		if additional != "" {
 			x.write(`<success xmlns="` + xmpp_ns_sasl + `">` + base64.StdEncoding.EncodeToString([]byte(additional)) + `</success>`)
 		} else {

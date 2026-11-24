@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -71,6 +72,7 @@ type oauth_state struct {
 	Challenge string       `json:"challenge,omitempty"` // S256(verifier) for app exchange (mobile)
 	Email     string       `json:"email,omitempty"`     // address the email-login flow is verifying
 	Binding   string       `json:"binding,omitempty"`   // browser cookie a web login ceremony must present at the callback
+	Session   string       `json:"session,omitempty"`   // the session a step-up began in, the only one its proof accrues to
 	Return    oauth_return `json:"return"`
 	// A grant ceremony asks the provider for the scopes a capability needs
 	// beside the identity, and lands the refresh token on the connected
@@ -238,7 +240,7 @@ func oauth_client_config(p *oauth_provider, redirect string) (*oauth2.Config, *o
 		cfg.Endpoint = oauth2.Endpoint{AuthURL: p.auth_url, TokenURL: p.token_url}
 		return cfg, nil, nil
 	}
-	provider, err := oauth_oidc_provider(p.discovery())
+	provider, err := oauth_oidc_provider(p.discovery(), oauth_issuer_tenanted(p.name))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -246,8 +248,12 @@ func oauth_client_config(p *oauth_provider, redirect string) (*oauth2.Config, *o
 	return cfg, provider, nil
 }
 
-// oauth_oidc_provider fetches and caches an OIDC discovery document.
-func oauth_oidc_provider(issuer string) (*oidc.Provider, error) {
+// oauth_oidc_provider fetches and caches an OIDC discovery document. A
+// tenanted issuer (oauth_issuer_tenanted) publishes a document whose issuer is
+// not the URL it is fetched from - Microsoft's shared endpoints name a template
+// or one tenant - so its discovery skips that match, and each ID token's issuer
+// is checked against the token's own tenant instead (oauth_oidc_profile).
+func oauth_oidc_provider(issuer string, tenanted bool) (*oidc.Provider, error) {
 	oidc_providers_mu.Lock()
 	defer oidc_providers_mu.Unlock()
 	if p, ok := oidc_providers[issuer]; ok {
@@ -256,10 +262,9 @@ func oauth_oidc_provider(issuer string) (*oidc.Provider, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	ctx = oidc.ClientContext(ctx, oauth_http_client)
-	// Microsoft's "common" tenant returns issuer URLs that embed the caller's
-	// real tenant ID, so enforcing a strict issuer match breaks multi-tenant
-	// logins. Skip issuer checks in the library and rely on signature + audience
-	// verification via the configured client ID.
+	if tenanted {
+		ctx = oidc.InsecureIssuerURLContext(ctx, issuer)
+	}
 	p, err := oidc.NewProvider(ctx, issuer)
 	if err != nil {
 		return nil, err
@@ -372,10 +377,9 @@ func web_oauth_begin(c *gin.Context) {
 		body.Mode = ""
 	}
 
-	// Mobile flow validation: scheme must be either the consolidated
-	// Mochi super-app's "mochi" or one of the legacy per-app schemes
-	// ("mochi-<app>"), and the PKCE challenge is mandatory so we can prove
-	// the exchange came from the same app instance that started the flow.
+	// Mobile flow validation: the scheme must be the Mochi app's "mochi",
+	// and the PKCE challenge is mandatory so we can prove the exchange came
+	// from the same app instance that started the flow.
 	if body.Mode == "mobile" {
 		if !oauth_valid_mobile_scheme(body.Scheme) {
 			respond_error(c, http.StatusBadRequest, "invalid_scheme", "errors.invalid_scheme", nil)
@@ -676,7 +680,7 @@ func web_oauth_callback(c *gin.Context) {
 
 	var profile *oauth_profile
 	if provider.oidc {
-		profile, err = oauth_oidc_profile(ctx, oidc_prov, cfg.ClientID, token, st.Nonce)
+		profile, err = oauth_oidc_profile(ctx, oidc_prov, cfg.ClientID, token, st.Nonce, oauth_issuer_tenanted(name))
 	} else {
 		profile, err = provider.fetch(ctx, token.AccessToken)
 	}
@@ -697,9 +701,9 @@ func web_oauth_callback(c *gin.Context) {
 		oauth_mobile_grant(c, name, profile, token, st, link_user)
 	case oauth_destination_reauthentication:
 		if user := user_by_uid(link_user); user != nil {
-			oauth_reauthenticate(c, name, profile, user, st.Challenge)
+			oauth_reauthenticate(c, name, profile, user, st)
 		} else {
-			oauth_reauthenticate_page(c)
+			oauth_reauthentication_refused(c, st)
 		}
 	case oauth_destination_mobile_link:
 		oauth_mobile_link(c, name, profile, st, link_user)
@@ -788,7 +792,8 @@ func oauth_callback_ceremony(c *gin.Context, name, state string) (*oauth_state, 
 // ceremony, returning the audit reason when they may not. Web login: the /begin
 // binding cookie. Web link: the session, since the settings app's sandboxed
 // iframe cannot set a cookie. Mobile: nothing here - bound at /exchange by the
-// PKCE verifier. Step-up: nothing here - Android's browser holds no session.
+// PKCE verifier. Step-up: the ceremony's user here; its proof is bound to the
+// session that began it as it completes (oauth_reauthentication_complete).
 func oauth_ceremony_bound(c *gin.Context, st *oauth_state, link_user string) string {
 	switch {
 	case st.Mode == "mobile":
@@ -1086,7 +1091,7 @@ func oauth_login(c *gin.Context, provider string, p *oauth_profile, target, expe
 		// factor. OAuth is its own factor (not the email factor), so
 		// auth_remaining_oauth clears only the oauth requirement - every other
 		// required method (email, passkey, authenticator) must still complete.
-		if user_method_disabled(user, "oauth") {
+		if !user_method_allowed(user, "oauth") {
 			audit_login_failed(user.Username, rate_limit_client_ip(c), "oauth_disabled")
 			oauth_error_redirect(c, "oauth_disallowed", nil)
 			return
@@ -1222,20 +1227,34 @@ func oauth_issuer_unpinned() bool {
 	return false
 }
 
+// oauth_issuer_tenanted reports whether a provider's tokens are checked against
+// their own tenant rather than against the discovery document's issuer: only
+// Microsoft's, and only on a multi-tenant endpoint.
+func oauth_issuer_tenanted(provider string) bool {
+	return provider == "microsoft" && oauth_issuer_unpinned()
+}
+
+// oauth_microsoft_issuer is the issuer Microsoft gives a token from a tenant.
+func oauth_microsoft_issuer(tenant string) string {
+	return "https://login.microsoftonline.com/" + tenant + "/v2.0"
+}
+
 // oauth_oidc_profile verifies the ID token returned by an OIDC provider and
 // extracts the profile claims we care about.
-func oauth_oidc_profile(ctx context.Context, provider *oidc.Provider, client_id string, token *oauth2.Token, nonce string) (*oauth_profile, error) {
+func oauth_oidc_profile(ctx context.Context, provider *oidc.Provider, client_id string, token *oauth2.Token, nonce string, tenanted bool) (*oauth_profile, error) {
 	raw, ok := token.Extra("id_token").(string)
 	if !ok || raw == "" {
 		return nil, errors.New("missing id_token")
 	}
-	// The issuer check is skipped only where it cannot be satisfied: a Microsoft
-	// multi-tenant endpoint mints tokens whose issuer embeds the real tenant id,
-	// which never equals the /common/ discovery issuer. Every other provider -
-	// Google, and a Microsoft deployment pinned to one tenant - keeps the check.
+	// The library's issuer check is skipped only where it cannot be satisfied:
+	// a Microsoft multi-tenant endpoint mints tokens whose issuer embeds the
+	// real tenant id, which never equals the discovery issuer. Such a token is
+	// held instead to the issuer Microsoft documents for multi-tenant apps, the
+	// one its own tenant claim names. Every other provider - Google, and a
+	// Microsoft deployment pinned to one tenant - keeps the library's check.
 	verifier := provider.Verifier(&oidc.Config{
 		ClientID:        client_id,
-		SkipIssuerCheck: oauth_issuer_unpinned(),
+		SkipIssuerCheck: tenanted,
 	})
 	idt, err := verifier.Verify(ctx, raw)
 	if err != nil {
@@ -1243,6 +1262,17 @@ func oauth_oidc_profile(ctx context.Context, provider *oidc.Provider, client_id 
 	}
 	if idt.Nonce != nonce {
 		return nil, errors.New("nonce mismatch")
+	}
+	if tenanted {
+		var tenancy struct {
+			Tenant string `json:"tid"`
+		}
+		if err := idt.Claims(&tenancy); err != nil {
+			return nil, err
+		}
+		if tenancy.Tenant == "" || idt.Issuer != oauth_microsoft_issuer(tenancy.Tenant) {
+			return nil, fmt.Errorf("issuer %q does not belong to tenant %q", idt.Issuer, tenancy.Tenant)
+		}
 	}
 	var claims struct {
 		Sub           string `json:"sub"`
@@ -1505,9 +1535,12 @@ func api_user_oauth_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 }
 
 // api_user_oauth_verify_begin is mochi.user.oauth.verify.begin(provider,
-// challenge) -> {url}: start a popup OAuth re-authentication for the current
-// user. challenge is base64url(sha256(verifier)) the caller holds; the proof
-// is retrieved afterwards with verify.finish(verifier).
+// challenge, scheme?) -> {url, nonce?}: start an OAuth re-authentication for
+// the current user. challenge is base64url(sha256(verifier)) the caller holds;
+// the proof is retrieved afterwards with verify.finish(verifier). A native app
+// names its scheme: its consent completes in a browser holding no session of
+// ours, so the callback hands the app a code through its deep link instead,
+// with the nonce returned here, and the app redeems it with verify.finish.
 func api_user_oauth_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1521,12 +1554,22 @@ func api_user_oauth_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 		return sl_error(fn, "no request context")
 	}
 
-	var name, challenge string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "provider", &name, "challenge", &challenge); err != nil {
+	var name, challenge, scheme string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "provider", &name, "challenge", &challenge, "scheme?", &scheme); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	if len(challenge) < 32 || len(challenge) > 128 {
 		return sl_error(fn, "invalid challenge")
+	}
+	if scheme != "" && !oauth_valid_mobile_scheme(scheme) {
+		return sl_error(fn, "invalid scheme")
+	}
+	// The proof accrues to the session asking for it and is spent only from
+	// there; a caller with none could spend a proof accrued to "no session",
+	// which any browser holding no cookie of ours would complete.
+	session := reauthentication_session(t)
+	if session == "" {
+		return sl_error(fn, "no session")
 	}
 
 	if !oauth_verifiable(name) {
@@ -1541,26 +1584,39 @@ func api_user_oauth_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 	// A Mastodon or Bluesky account consents on its own server, which the
 	// linked identity names.
 	if provider.network != "" {
-		url, err := linked_reauthentication_begin(action.web, provider, user, challenge)
+		url, nonce, err := linked_reauthentication_begin(action.web, provider, user, challenge, session, scheme)
 		if err != nil {
 			return sl_error(fn, "%v", err)
 		}
-		return sl_encode(map[string]any{"url": url}), nil
+		return sl_encode(oauth_reauthentication_begun(url, nonce, scheme)), nil
 	}
 
-	// Step-up reauthentication completes in the browser, not through a deep
-	// link, so the return nonce has nothing to authenticate here.
-	url, _, err := oauth_begin_ceremony(action.web, provider, name, user.UID, "", "reauthentication", "", challenge, "", nil)
+	// The ceremony records the session asking for the proof, which is the
+	// only one it accrues to (oauth_reauthentication_complete).
+	state, st := oauth_ceremony_prepare(action.web, name, user.UID, "", "reauthentication", scheme, challenge, "")
+	st.Session = session
+	url, nonce, err := oauth_ceremony_begin(action.web, provider, name, user.UID, state, st)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	return sl_encode(map[string]any{"url": url}), nil
+	return sl_encode(oauth_reauthentication_begun(url, nonce, scheme)), nil
 }
 
-// api_user_oauth_verify_finish is mochi.user.oauth.verify.finish(verifier) ->
-// {token}|{remaining}|None: retrieve the step-up proof the OAuth popup produced,
-// keyed by the verifier's S256. Single-use; None if absent, expired, or the
-// authenticated provider account was not linked to this user.
+// oauth_reauthentication_begun is what verify.begin answers: the consent to
+// open and, for a native app, the nonce its deep-link return will carry.
+func oauth_reauthentication_begun(url string, nonce string, scheme string) map[string]any {
+	if scheme == "" {
+		return map[string]any{"url": url}
+	}
+	return map[string]any{"url": url, "nonce": nonce}
+}
+
+// api_user_oauth_verify_finish is mochi.user.oauth.verify.finish(verifier,
+// code?) -> {token}|{remaining}|None: retrieve the step-up proof the OAuth
+// popup produced, keyed by the verifier's S256, or redeem the code a native
+// app's deep link carried. Single-use; None if absent, expired, redeemed from
+// another session, or the authenticated provider account was not linked to
+// this user.
 func api_user_oauth_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1570,13 +1626,21 @@ func api_user_oauth_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, k
 		return sl_error(fn, "no user")
 	}
 
-	var verifier string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "verifier", &verifier); err != nil {
+	var verifier, code string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "verifier", &verifier, "code?", &code); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
 	h := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(h[:])
+
+	if code != "" {
+		result := oauth_reauthentication_redeem(user, reauthentication_session(t), challenge, code)
+		if result == nil {
+			return sl.None, nil
+		}
+		return sl_encode(result), nil
+	}
 
 	db := db_open("db/sessions.db")
 	row, _ := db.row("select id, data from ceremonies where challenge=? and type='reauthentication_oauth' and user=? and expires>?",
@@ -1595,26 +1659,141 @@ func api_user_oauth_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, k
 	return sl_encode(result), nil
 }
 
-// oauth_reauthenticate completes a popup OAuth step-up: it advances the oauth
-// factor for an identity already linked to the user and stashes the proof under
-// the caller's challenge. A mismatched account stores nothing, so finish gets
-// None.
-func oauth_reauthenticate(c *gin.Context, provider string, p *oauth_profile, user *User, challenge string) {
+// oauth_reauthenticate completes an OAuth step-up for an identity already
+// linked to the user (oauth_reauthentication_complete). A mismatched account
+// proves nothing, so finish gets None.
+func oauth_reauthenticate(c *gin.Context, provider string, p *oauth_profile, user *User, st *oauth_state) {
 	users := db_open("db/users.db")
-	if oauth_reauthentication_owned(users, provider, p.Subject, user) {
+	owned := oauth_reauthentication_owned(users, provider, p.Subject, user)
+	if owned {
 		oauth_update_profile(users, provider, p)
-		oauth_reauthentication_prove(users, provider, p.Subject, user, web_session(c), challenge)
+	}
+	oauth_reauthentication_complete(c, users, provider, p.Subject, user, st, owned)
+}
+
+// oauth_verify_return is the deep-link name a native app's step-up returns on.
+const oauth_verify_return = "oauth-verify-return"
+
+// oauth_reauthentication_lifetime is how long the code a native step-up's
+// return carries stays good: the app's time to come back to the foreground.
+const oauth_reauthentication_lifetime = 120
+
+// oauth_reauthentication_complete ends a step-up whose consent the provider
+// has answered. The proof accrues only to the session that began the step-up,
+// and only on that session's own device: a consent finished in another
+// browser proves nothing to whoever began it, or a stolen session could begin
+// a step-up and have its owner, signed in at the provider, open the link.
+// The web popup's browser must carry that session's cookie. A native app's
+// browser holds no session of ours, so its return carries a one-time code to
+// the app's deep link, which the app redeems from its own session
+// (oauth_reauthentication_redeem); delivered to another device, the code
+// reaches no app holding the session that began the step-up.
+func oauth_reauthentication_complete(c *gin.Context, users *DB, provider string, subject string, user *User, st *oauth_state, owned bool) {
+	if st.Scheme != "" {
+		if !owned || st.Session == "" {
+			oauth_mobile_error_named(c, st, oauth_verify_return, "reauthentication_failed", nil)
+			return
+		}
+		code, err := oauth_reauthentication_hold(user, provider, subject, st)
+		if err != nil {
+			oauth_mobile_error_named(c, st, oauth_verify_return, "server_error", nil)
+			return
+		}
+		oauth_mobile_redirect_named(c, st, oauth_verify_return, code, "", nil)
+		return
+	}
+	finishing := web_session_held(c, user)
+	if owned && st.Session != "" && subtle.ConstantTimeCompare([]byte(finishing), []byte(st.Session)) == 1 {
+		oauth_reauthentication_prove(users, provider, subject, user, st.Session, st.Challenge)
 	}
 	oauth_reauthenticate_page(c)
 }
 
+// oauth_reauthentication_refused ends a step-up that proved nothing, in the
+// shape its client waits for: the popup closes, or the native app is told.
+func oauth_reauthentication_refused(c *gin.Context, st *oauth_state) {
+	if st.Scheme != "" && oauth_valid_mobile_scheme(st.Scheme) {
+		oauth_mobile_error_named(c, st, oauth_verify_return, "reauthentication_failed", nil)
+		return
+	}
+	oauth_reauthenticate_page(c)
+}
+
+// oauth_reauthentication_held is what a native step-up's return code stands
+// for until the app redeems it.
+type oauth_reauthentication_held struct {
+	Provider string `json:"provider"`
+	Subject  string `json:"subject"`
+	Session  string `json:"session"`
+}
+
+// oauth_reauthentication_hold stores the outcome of a native step-up's consent
+// under a fresh code, bound to the user, the challenge and the session that
+// began it. Nothing is proved yet: the factor accrues when the app redeems it.
+func oauth_reauthentication_hold(user *User, provider string, subject string, st *oauth_state) (string, error) {
+	code := random_alphanumeric(32)
+	body, err := json.Marshal(oauth_reauthentication_held{Provider: provider, Subject: subject, Session: st.Session})
+	if err != nil {
+		return "", err
+	}
+	if _, err := db_open("db/sessions.db").internal.Exec(
+		"insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'reauthentication_exchange', ?, ?, ?, ?)",
+		code, user.UID, []byte(st.Challenge), string(body), now()+oauth_reauthentication_lifetime); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// oauth_reauthentication_redeem spends the code a native step-up's return
+// carried, from the session that began the step-up, and advances the oauth
+// factor there. The code is gone whatever the outcome, so it is tried once.
+// Nil when the code is unknown or expired, the verifier is not the one the
+// step-up began with, the session is another, or the identity is no longer
+// one the user may step up with.
+func oauth_reauthentication_redeem(user *User, session string, challenge string, code string) map[string]any {
+	db := db_open("db/sessions.db")
+	row, _ := db.row("select challenge, data from ceremonies where id=? and type='reauthentication_exchange' and user=? and expires>?", code, user.UID, now())
+	if row == nil {
+		return nil
+	}
+	// Settled by the delete: of two redemptions of one code, only the one
+	// whose delete took the row goes on.
+	deleted, err := db.internal.Exec("delete from ceremonies where id=? and type='reauthentication_exchange'", code)
+	if err != nil {
+		return nil
+	}
+	if taken, _ := deleted.RowsAffected(); taken != 1 {
+		return nil
+	}
+	if subtle.ConstantTimeCompare([]byte(row_string(row, "challenge")), []byte(challenge)) != 1 {
+		return nil
+	}
+	var held oauth_reauthentication_held
+	if json.Unmarshal([]byte(row_string(row, "data")), &held) != nil {
+		return nil
+	}
+	if session == "" || subtle.ConstantTimeCompare([]byte(held.Session), []byte(session)) != 1 {
+		return nil
+	}
+	users := db_open("db/users.db")
+	if !oauth_reauthentication_owned(users, held.Provider, held.Subject, user) {
+		return nil
+	}
+	oauth_verification_record(users, held.Provider, held.Subject, user.UID)
+	token, remaining := reauthentication_advance(user, session, "oauth")
+	if token != "" {
+		return map[string]any{"token": token}
+	}
+	return map[string]any{"remaining": remaining}
+}
+
 // oauth_reauthentication_owned reports whether an identity the provider has
-// just proved is linked to the user stepping up, as a way to sign in they
-// have not turned off.
+// just proved is linked to the user stepping up, as a way to sign in that
+// neither they nor the operator has turned off.
 func oauth_reauthentication_owned(users *DB, provider string, subject string, user *User) bool {
 	row, _ := users.row("select user from oauth where provider=? and subject=?", provider, subject)
 	owner := row_string(row, "user")
-	return owner != "" && owner == user.UID && !user_method_disabled(user, "oauth")
+	return owner != "" && owner == user.UID && user_method_allowed(user, "oauth")
 }
 
 // oauth_reauthentication_prove advances the user's oauth factor in the
@@ -1751,26 +1930,12 @@ func api_user_oauth_unlink(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 // /_/auth/oauth/exchange for the session token. The exchange row is single-use.
 // Providers only ever see the server's own https redirect_uri.
 
-// oauth_valid_mobile_scheme accepts "mochi" and the legacy "mochi-<app>" forms.
-// Callbacks redirect to <scheme>:oauth-return, so an arbitrary scheme would
-// make this an open redirect.
+// oauth_valid_mobile_scheme accepts "mochi", the one scheme the Mochi app
+// declares. Callbacks redirect to <scheme>:oauth-return, so an arbitrary scheme
+// would make this an open redirect, and each further one is another an
+// installed app could claim.
 func oauth_valid_mobile_scheme(s string) bool {
-	if s == "mochi" {
-		return true
-	}
-	if !strings.HasPrefix(s, "mochi-") {
-		return false
-	}
-	rest := s[len("mochi-"):]
-	if rest == "" || len(rest) > 32 {
-		return false
-	}
-	for _, r := range rest {
-		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
-			return false
-		}
-	}
-	return true
+	return s == "mochi"
 }
 
 // oauth_mobile_redirect 302s to the app's deep-link return with an exchange
@@ -1866,10 +2031,10 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 			oauth_mobile_error(c, st, "provider_error", nil)
 			return
 		}
-		// Refuse only if the user has explicitly disabled OAuth as a login
-		// factor (OAuth is its own factor, not the email factor), matching
-		// the web path.
-		if user_method_disabled(user, "oauth") {
+		// Refuse if the user has explicitly disabled OAuth as a login factor
+		// (OAuth is its own factor, not the email factor), matching the web
+		// path.
+		if !user_method_allowed(user, "oauth") {
 			audit_login_failed(user.Username, rate_limit_client_ip(c), "oauth_disabled")
 			oauth_mobile_error(c, st, "oauth_disallowed", nil)
 			return
@@ -1878,6 +2043,9 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 		oauth_update_profile(db, provider, p)
 		account_oauth_linked(user.UID, provider, p)
 		oauth_verification_record(db, provider, p.Subject, user.UID)
+		// An unguessable factor proved, as partial_continue counts it on the
+		// web path.
+		account_failures_clear(user.UID)
 
 		remaining := auth_remaining_oauth(user)
 		if len(remaining) > 0 {
@@ -1889,40 +2057,19 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 			}
 			partial := random_alphanumeric(32)
 			partial_create(db_open("db/sessions.db"), partial, user.UID, "oauth", strings.Join(remaining, ","), now()+300)
-			code, err := oauth_mobile_store(st.Challenge, map[string]any{
+			oauth_mobile_confirm(c, st, user, map[string]any{
 				"mfa":       true,
 				"partial":   partial,
 				"remaining": remaining,
 			})
-			if err != nil {
-				oauth_mobile_error(c, st, "server_error", nil)
-				return
-			}
-			oauth_mobile_redirect(c, st, code, "", nil)
 			return
 		}
 
-		// Full login. This path bypasses auth_establish_session, so clear the per-IP
-		// counter here; OAuth never engages the per-account throttle.
-		rate_limit_login.reset(rate_limit_client_ip(c))
-		session := login_create(user.UID, c.ClientIP(), c.GetHeader("User-Agent"))
-		db_open("db/sessions.db").exec("replace into logins (user, last) values (?, ?)", user.UID, now())
-		audit_login(user.Username, rate_limit_client_ip(c))
-		if user.Identity == nil {
-			user.Identity = user.identity()
-		}
-		has_identity := user.Identity != nil && user.Identity.Name != ""
-
-		code, err := oauth_mobile_store(st.Challenge, map[string]any{
-			"session":      session,
-			"has_identity": has_identity,
-			"name":         identity_name_or_empty(user),
-		})
-		if err != nil {
-			oauth_mobile_error(c, st, "server_error", nil)
-			return
-		}
-		oauth_mobile_redirect(c, st, code, "", nil)
+		// Full login, made when the app exchanges this code with its verifier
+		// (web_oauth_exchange): the browser carrying this callback has proved
+		// nothing about the app, so no session, sign-in stamp or audit line
+		// exists until the app that began the sign-in collects it.
+		oauth_mobile_confirm(c, st, user, map[string]any{"login": user.UID})
 		return
 	}
 
@@ -1954,17 +2101,98 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 		user.UID, provider, p.Subject, p.Email, boolint(p.Verified), p.Name, now())
 	oauth_verification_record(db, provider, p.Subject, user.UID)
 	account_oauth_linked(user.UID, provider, p)
-	rate_limit_login.reset(rate_limit_client_ip(c))
 
-	session := login_create(user.UID, c.ClientIP(), c.GetHeader("User-Agent"))
-	db_open("db/sessions.db").exec("replace into logins (user, last) values (?, ?)", user.UID, now())
-	audit_login(user.Username, rate_limit_client_ip(c))
-
-	code, err := oauth_mobile_store(st.Challenge, map[string]any{
-		"session":      session,
-		"has_identity": false,
-		"profile":      map[string]string{"name": p.Name, "email": p.Email},
+	// The account exists from here; its first session waits for the app's
+	// exchange, as an existing account's does.
+	oauth_mobile_confirm(c, st, user, map[string]any{
+		"login":   user.UID,
+		"profile": map[string]string{"name": p.Name, "email": p.Email},
 	})
+}
+
+// oauth_confirm_lifetime is how long the page a mobile sign-in shows stays
+// good for: a reader's time to decide, not an exchange's.
+const oauth_confirm_lifetime = 600
+
+// oauth_confirmation is what the page a mobile sign-in shows holds back until
+// its button is pressed: where the app is sent, and what its exchange answers.
+type oauth_confirmation struct {
+	Scheme    string         `json:"scheme"`
+	Nonce     string         `json:"nonce"`
+	Challenge string         `json:"challenge"`
+	Result    map[string]any `json:"result"`
+}
+
+// oauth_mobile_confirm shows the browser that completed a mobile sign-in or
+// signup a page naming the account, whose one button sends the app its code
+// (web_oauth_confirm). Any installed app can begin a ceremony with a verifier
+// of its own and open the consent in the user's browser, and a provider that
+// skips consent for an application already authorised (GitHub does) shows
+// nothing but a tab flash; the page puts the choice in front of the user, as
+// RFC 8252 section 8.6 asks of a client whose identity cannot be assured. The
+// button posts a value good once, and the exchange code is made only then.
+func oauth_mobile_confirm(c *gin.Context, st *oauth_state, user *User, result map[string]any) {
+	value := random_alphanumeric(32)
+	data := json_encode(oauth_confirmation{Scheme: st.Scheme, Nonce: st.Return.Nonce, Challenge: st.Challenge, Result: result})
+	db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'oauth_confirm', ?, ?, ?, ?)",
+		value, user.UID, []byte(value), data, now()+oauth_confirm_lifetime)
+
+	name := identity_name_or_empty(user)
+	if name == "" {
+		name = user.Username
+	}
+	language := request_language(c, user)
+	label := resolve_core_label(language, "oauth.mobile.continue", map[string]any{"name": name})
+	page := `<!doctype html><html lang="` + html.EscapeString(language) + `" dir="` + language_direction(language) + `"><head><meta charset="utf-8">` +
+		`<meta name="viewport" content="width=device-width, initial-scale=1"><title>Mochi</title><style>` +
+		`body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif;background:#fafafa;color:#18181b}` +
+		`button{font:inherit;max-width:90vw;padding:.75rem 1.25rem;border:0;border-radius:10px;background:#18181b;color:#fafafa;cursor:pointer}` +
+		`@media (prefers-color-scheme:dark){body{background:#18181b;color:#fafafa}button{background:#fafafa;color:#18181b}}` +
+		`</style></head><body><form method="post" action="/_/auth/oauth/confirm">` +
+		`<input type="hidden" name="confirmation" value="` + value + `"><button type="submit">` + html.EscapeString(label) + `</button>` +
+		`</form></body></html>`
+	// The button's redirect leaves for the app's scheme, which form-action
+	// must name; no other page may frame this one and have it pressed.
+	c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' mochi:; frame-ancestors 'none'; base-uri 'none'")
+	c.Header("X-Frame-Options", "DENY")
+	c.Header("Cache-Control", "no-store")
+	c.Header("Referrer-Policy", "no-referrer")
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
+}
+
+// POST /_/auth/oauth/confirm
+// The button of the page a mobile sign-in shows (oauth_mobile_confirm). Its
+// value, good once, makes the exchange code and sends the browser back to the
+// app with it, as the callback itself once did.
+func web_oauth_confirm(c *gin.Context) {
+	value := c.PostForm("confirmation")
+	db := db_open("db/sessions.db")
+	row, _ := db.row("select data from ceremonies where id=? and type='oauth_confirm' and expires>?", value, now())
+	if value == "" || row == nil {
+		audit_login_failed("", rate_limit_client_ip(c), "oauth_confirmation_invalid")
+		respond_error(c, http.StatusNotFound, "ceremony_expired", "errors.ceremony_expired", nil)
+		return
+	}
+	// Single use, settled by the delete: of two posts of one value, only the
+	// one whose delete took the row goes on.
+	deleted, err := db.internal.Exec("delete from ceremonies where id=? and type='oauth_confirm'", value)
+	if err != nil {
+		respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
+		return
+	}
+	if taken, _ := deleted.RowsAffected(); taken != 1 {
+		audit_login_failed("", rate_limit_client_ip(c), "oauth_confirmation_invalid")
+		respond_error(c, http.StatusNotFound, "ceremony_expired", "errors.ceremony_expired", nil)
+		return
+	}
+
+	var confirmation oauth_confirmation
+	if err := json.Unmarshal([]byte(row_string(row, "data")), &confirmation); err != nil || !oauth_valid_mobile_scheme(confirmation.Scheme) {
+		respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
+		return
+	}
+	st := &oauth_state{Scheme: confirmation.Scheme, Return: oauth_return{Nonce: confirmation.Nonce}}
+	code, err := oauth_mobile_store(confirmation.Challenge, confirmation.Result)
 	if err != nil {
 		oauth_mobile_error(c, st, "server_error", nil)
 		return
@@ -2044,15 +2272,25 @@ func web_oauth_exchange(c *gin.Context) {
 		return
 	}
 
-	// Full session — set the cookie too so a same-device browser opening the
-	// app's webview gets logged in, and return the JSON the app expects.
-	session, _ := data["session"].(string)
-	if session != "" {
-		web_cookie_set(c, "session", session)
+	// Full sign-in: the session is made now that the verifier has proved the
+	// app that began it, with this request's address and agent, and set as
+	// the cookie too so a same-device browser opening the app's webview is
+	// signed in. The account the sign-in made has no identity yet, so it is
+	// found by its address; it may have been suspended since the callback.
+	login, _ := data["login"].(string)
+	account, _ := db_open("db/users.db").row("select username from users where uid=?", login)
+	user := user_by_username(row_string(account, "username"))
+	if user == nil || login == "" || user.UID != login {
+		respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
+		return
 	}
-	has_identity, _ := data["has_identity"].(bool)
-	resp := gin.H{"has_identity": has_identity}
-	if name, ok := data["name"].(string); ok && name != "" {
+	if user_suspended(login) {
+		respond_error(c, http.StatusForbidden, "suspended", "errors.suspended", nil)
+		return
+	}
+	auth_establish_session(c, user)
+	resp := gin.H{"has_identity": user.Identity != nil && user.Identity.Name != ""}
+	if name := identity_name_or_empty(user); name != "" {
 		resp["name"] = name
 	}
 	if profile, ok := data["profile"].(map[string]any); ok {

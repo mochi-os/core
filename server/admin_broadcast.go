@@ -8,8 +8,6 @@
 // received vs log, surfacing subscribers that have fallen behind an idle owner,
 // which the gap detector cannot see for itself.
 
-//go:build linux || darwin || windows
-
 package main
 
 import (

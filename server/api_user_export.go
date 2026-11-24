@@ -39,6 +39,18 @@ import (
 
 const export_manifest_version = 1
 
+// export_work_factor is the scrypt work factor, as a power of two, that keys.age
+// and secrets.age are written with, and the most restore accepts: the factor
+// is read from the uploaded file before the passphrase is tried, and each step
+// above it doubles the memory one decrypt takes (2^18 is 256 MiB).
+const export_work_factor = 18
+
+// export_lifetime is how long a built bundle is kept, in seconds from when it
+// was built: a download leaves it in place, so an interrupted one can resume,
+// and the bundle goes once it is a day old - when its download is next asked
+// for, or at the user's next export.
+const export_lifetime = 24 * 3600
+
 // export_file is one entry in the manifest's integrity map.
 type export_file struct {
 	Hash  string `json:"sha256"`
@@ -104,6 +116,40 @@ type export_secrets struct {
 	// Private keys of hosted accounts on other networks (keys.go), moved out of
 	// the bundle's plain user.db for the same reason.
 	Keys []export_key_secret `json:"keys"`
+	// The push secrets of the user's networks.db, moved out of its plain copy
+	// the same way: each Mastodon client's Web Push keys, each Matrix pusher's
+	// key and gateway, each XMPP push registration's options.
+	Subscriptions []export_subscription_secret `json:"subscriptions"`
+	Pushers       []export_pusher_secret       `json:"pushers"`
+	Pushes        []export_push_secret         `json:"pushes"`
+}
+
+// export_subscription_secret carries one Mastodon client's Web Push keys, by
+// the subscription's token. The row ships in networks.db with both blanked.
+type export_subscription_secret struct {
+	Token string `json:"token"`
+	Auth  string `json:"auth"`
+	Key   string `json:"key"`
+}
+
+// export_pusher_secret carries one Matrix pusher's key and body. The key is
+// part of the row's primary key, so the row ships under a placeholder key of
+// its own, unique to it, which is how restore finds it again.
+type export_pusher_secret struct {
+	App         string `json:"app"`
+	User        string `json:"user"`
+	Placeholder string `json:"placeholder"`
+	Key         string `json:"key"`
+	Body        string `json:"body"`
+}
+
+// export_push_secret carries one XMPP push registration's publish options, by
+// the row's primary key. The row ships in networks.db with them blanked.
+type export_push_secret struct {
+	Account string `json:"account"`
+	Service string `json:"service"`
+	Node    string `json:"node"`
+	Options string `json:"options"`
 }
 
 // export_key_secret carries one hosted account key's private half under the
@@ -260,8 +306,8 @@ const export_error_maximum = 1024
 
 // An export_job is one user's export while it is built, and its failure until
 // the next export starts. A built bundle is not held here: it is the file in
-// the calling app's files, which outlasts a restart and goes once the download
-// consumes it.
+// the calling app's files, which outlasts a restart and goes once it is
+// export_lifetime old.
 type export_job struct {
 	app   string
 	event string
@@ -399,19 +445,21 @@ func export_bundle_named(name string) bool {
 	return strings.HasPrefix(name, "mochi-export-") && strings.HasSuffix(name, ".zip")
 }
 
-// export_bundle is the newest built bundle in the app's files, or "".
+// export_bundle is the newest built bundle in the app's files, or "". One past
+// export_lifetime is not offered: its download answers that it is gone.
 func export_bundle(uid, app string) string {
 	entries, err := os.ReadDir(export_directory(uid, app))
 	if err != nil {
 		return ""
 	}
 	newest, at := "", int64(0)
+	cutoff := now() - export_lifetime
 	for _, e := range entries {
 		if !e.Type().IsRegular() || !export_bundle_named(e.Name()) {
 			continue
 		}
 		stat, err := e.Info()
-		if err != nil {
+		if err != nil || stat.ModTime().Unix() < cutoff {
 			continue
 		}
 		if modified := stat.ModTime().UnixNano(); newest == "" || modified > at || (modified == at && e.Name() > newest) {
@@ -553,8 +601,7 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 
 	// Wholesale per-user data: top-level user.db, then every app/entity
 	// subtree. The walk is opaque to what an app stores there.
-	var account_secrets []export_account_secret
-	var key_secrets []export_key_secret
+	secrets := export_secrets{}
 	if file_exists(filepath.Join(root, "user.db")) {
 		if _, err := snapshot_copy_db(filepath.Join(root, "user.db"), filepath.Join(tree, "user.db")); err != nil {
 			return "", fmt.Errorf("copy user.db: %w", err)
@@ -565,8 +612,8 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 		if staged == nil {
 			return "", fmt.Errorf("open the copy of user.db")
 		}
-		account_secrets = export_accounts_extract(staged)
-		key_secrets = export_keys_extract(staged)
+		secrets.Accounts = export_accounts_extract(staged)
+		secrets.Keys = export_keys_extract(staged)
 		// The blanking sits in the copy's log until its last connection
 		// closes, and the old values stay in freed space until the file is
 		// rewritten: rewrite it, and close it, before the tree is read.
@@ -579,10 +626,23 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 	// What is the user's on the other networks - their client interfaces'
 	// filters, push subscriptions and the ids their clients were given, their
 	// XMPP accounts' rosters and rooms - goes with the user, for a restore to
-	// put back.
+	// put back. Its push secrets go in secrets.age, lifted from the copy as
+	// user.db's credentials are.
 	if file_exists(filepath.Join(root, "networks.db")) {
 		if _, err := snapshot_copy_db(filepath.Join(root, "networks.db"), filepath.Join(tree, "networks.db")); err != nil {
 			return "", fmt.Errorf("copy networks.db: %w", err)
+		}
+		staged, _, reused := db_open_work(filepath.Join("users", uid, "export", "staging", bundle, "networks.db"))
+		if staged == nil {
+			return "", fmt.Errorf("open the copy of networks.db")
+		}
+		err := export_networks_extract(staged, &secrets)
+		if err == nil {
+			err = staged.exec_e("vacuum")
+		}
+		db_discard(staged, reused)
+		if err != nil {
+			return "", fmt.Errorf("rewrite the copy of networks.db: %w", err)
 		}
 	}
 	entries, err := os.ReadDir(root)
@@ -616,7 +676,7 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 	if err := export_keys_age(udb, uid, passphrase, filepath.Join(tree, "keys.age")); err != nil {
 		return "", err
 	}
-	if err := export_secrets_age(udb, uid, passphrase, filepath.Join(tree, "secrets.age"), account_secrets, key_secrets); err != nil {
+	if err := export_secrets_age(udb, uid, passphrase, filepath.Join(tree, "secrets.age"), secrets); err != nil {
 		return "", err
 	}
 
@@ -681,10 +741,16 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 	return relative, nil
 }
 
-// export_copy_subtree mirrors src into dst, snapshot-copying *.db files
-// (online backup, safe against concurrent writers) and plain-copying
-// everything else. SQLite sidecars and generated thumbnails are skipped.
+// export_copy_subtree mirrors src, one app's directory in the user's, into
+// dst. Where databases live (database_user_directory: the app's directory and
+// its db/), *.db files are snapshot-copied (online backup, safe against
+// concurrent writers) and their sidecars and snapshot siblings left out, the
+// copy being a self-contained database. Everywhere else - every files tree -
+// each file is copied byte for byte under its own name, whatever it ends in:
+// an attachment called Thumbs.db is the user's file, not a database. Generated
+// thumbnails are skipped.
 func export_copy_subtree(src, dst string) error {
+	user := filepath.Dir(src)
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -701,19 +767,19 @@ func export_copy_subtree(src, dst string) error {
 			return storage_make(target, 0o700)
 		}
 		name := d.Name()
-		// SQLite write-ahead-log / shared-memory sidecars and the operator
-		// backup machinery's snapshot siblings: the online-backup copy is a
-		// self-contained DB, so all of these are redundant duplicates.
-		if strings.HasSuffix(name, "-wal") || strings.HasSuffix(name, "-shm") ||
-			strings.HasSuffix(name, ".db.snap") || strings.HasSuffix(name, ".db.backup") {
-			return nil
-		}
-		if strings.HasSuffix(name, ".db") {
-			if err := storage_make(filepath.Dir(target), 0o700); err != nil {
+		directory, _ := filepath.Rel(user, filepath.Dir(path))
+		if database_user_directory(directory) {
+			if database_sidecar(name) || strings.HasSuffix(name, ".db.snap") || strings.HasSuffix(name, ".db.backup") ||
+				strings.HasSuffix(name, ".db.snap.tmp") || strings.HasSuffix(name, ".db.backup.tmp") {
+				return nil
+			}
+			if strings.HasSuffix(name, ".db") {
+				if err := storage_make(filepath.Dir(target), 0o700); err != nil {
+					return err
+				}
+				_, err := snapshot_copy_db(path, target)
 				return err
 			}
-			_, err := snapshot_copy_db(path, target)
-			return err
 		}
 		return export_copy_file(path, target)
 	})
@@ -850,11 +916,17 @@ func export_keys_age(udb *DB, uid, passphrase, path string) error {
 	if err != nil {
 		return err
 	}
+	return export_encrypt(passphrase, path, plain)
+}
 
+// export_encrypt writes plain to path under the passphrase with age (scrypt),
+// at export_work_factor.
+func export_encrypt(passphrase, path string, plain []byte) error {
 	recipient, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return fmt.Errorf("passphrase recipient: %w", err)
 	}
+	recipient.SetWorkFactor(export_work_factor)
 	out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -915,12 +987,66 @@ func export_keys_extract(staged *DB) []export_key_secret {
 	return out
 }
 
-// export_secrets_age writes the restorable auth credentials (authenticator
-// secret, recovery-code hashes, connected-account data) to secrets.age,
-// passphrase-encrypted with age. Always written, even when empty, so restore
-// is uniform.
-func export_secrets_age(udb *DB, uid, passphrase, path string, accounts []export_account_secret, keys []export_key_secret) error {
-	secrets := export_secrets{Recovery: []export_recovery{}, Accounts: accounts, Keys: keys}
+// export_networks_extract lifts the push secrets out of the staged copy of
+// networks.db into secrets, blanking them there: each subscription's Web Push
+// auth and key, each pusher's key and body, each push registration's options,
+// keyed by the rows' primary keys. A pusher's key is part of its primary key,
+// so it is replaced by a placeholder unique to the row rather than blanked. A
+// copy from before a table was laid has none of its rows.
+func export_networks_extract(staged *DB, secrets *export_secrets) error {
+	present := func(table string) bool {
+		found, _ := staged.exists("select 1 from sqlite_master where type='table' and name=?", table)
+		return found
+	}
+	secrets.Subscriptions = []export_subscription_secret{}
+	secrets.Pushers = []export_pusher_secret{}
+	secrets.Pushes = []export_push_secret{}
+	if present("subscriptions") {
+		rows, err := staged.rows("select token, auth, key from subscriptions")
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			secrets.Subscriptions = append(secrets.Subscriptions, export_subscription_secret{Token: as_string(r["token"]), Auth: as_string(r["auth"]), Key: as_string(r["key"])})
+		}
+		if err := staged.exec_e("update subscriptions set auth='', key=''"); err != nil {
+			return err
+		}
+	}
+	if present("pushers") {
+		rows, err := staged.rows("select app, key, user, body from pushers")
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			pusher := export_pusher_secret{App: as_string(r["app"]), User: as_string(r["user"]), Placeholder: "removed-" + uid(), Key: as_string(r["key"]), Body: as_string(r["body"])}
+			if err := staged.exec_e("update pushers set key=?, body='' where app=? and key=? and user=?", pusher.Placeholder, pusher.App, pusher.Key, pusher.User); err != nil {
+				return err
+			}
+			secrets.Pushers = append(secrets.Pushers, pusher)
+		}
+	}
+	if present("pushes") {
+		rows, err := staged.rows("select account, service, node, options from pushes")
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			secrets.Pushes = append(secrets.Pushes, export_push_secret{Account: as_string(r["account"]), Service: as_string(r["service"]), Node: as_string(r["node"]), Options: as_string(r["options"])})
+		}
+		if err := staged.exec_e("update pushes set options=''"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// export_secrets_age writes the restorable credentials (authenticator secret,
+// recovery-code hashes, and what the caller lifted from the copies of user.db
+// and networks.db) to secrets.age, passphrase-encrypted with age. Always
+// written, even when empty, so restore is uniform.
+func export_secrets_age(udb *DB, uid, passphrase, path string, secrets export_secrets) error {
+	secrets.Recovery = []export_recovery{}
 	if row, _ := udb.row("select secret, verified, created from totp where user=?", uid); row != nil {
 		if secret := as_string(row["secret"]); secret != "" {
 			secrets.Totp = &export_totp{
@@ -943,27 +1069,7 @@ func export_secrets_age(udb *DB, uid, passphrase, path string, accounts []export
 	if err != nil {
 		return err
 	}
-	recipient, err := age.NewScryptRecipient(passphrase)
-	if err != nil {
-		return fmt.Errorf("passphrase recipient: %w", err)
-	}
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-	w, err := age.Encrypt(out, recipient)
-	if err != nil {
-		return err
-	}
-	if _, err := w.Write(plain); err != nil {
-		w.Close()
-		return err
-	}
-	if err := w.Close(); err != nil {
-		return err
-	}
-	return out.Close()
+	return export_encrypt(passphrase, path, plain)
 }
 
 func export_write_json(path string, value any) error {
@@ -1100,14 +1206,14 @@ func as_int64(v any) int64 {
 	return 0
 }
 
-// export_cleanup_orphans removes staging trees and finished bundles older than
-// an hour, left by a crash or an abandoned download. Piggybacks on the next
+// export_cleanup_orphans removes staging trees older than an hour, left by a
+// crash (no build of the user's is running when it is called), and finished
+// bundles past export_lifetime, downloaded or not. Piggybacks on the next
 // export rather than a periodic per-user sweep.
 func export_cleanup_orphans(uid, app string) {
-	cutoff := now() - 3600
-	for _, dir := range []string{
-		filepath.Join(data_dir, "users", uid, "export"),
-		filepath.Join(data_dir, "users", uid, app, "files", "mochi-export"),
+	for dir, cutoff := range map[string]int64{
+		filepath.Join(data_dir, "users", uid, "export"):                     now() - 3600,
+		filepath.Join(data_dir, "users", uid, app, "files", "mochi-export"): now() - export_lifetime,
 	} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {

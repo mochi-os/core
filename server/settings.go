@@ -8,6 +8,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -496,6 +497,12 @@ func api_setting_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "invalid value for setting %q", name)
 	}
 
+	// Switching email codes off drops them from every account's sign-in, so
+	// it waits until every account has another way in.
+	if name == "auth_email" && value == "disabled" && setting_email_stranded() {
+		return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.email_stranded", nil))
+	}
+
 	setting_set(name, value)
 	// Announce hostname changes immediately rather than waiting for the
 	// hourly publish.
@@ -561,6 +568,28 @@ func api_setting_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 
 	return sl_encode(settings), nil
+}
+
+// setting_email_stranded reports whether some account would have no way to
+// sign in with email codes switched off: no passkey, authenticator or OAuth
+// identity that the operator allows, the user keeps on and the account holds.
+func setting_email_stranded() bool {
+	db := db_open("db/users.db")
+	rows, _ := db.rows("select uid, disabled from users")
+	for _, row := range rows {
+		user := &User{UID: row_string(row, "uid"), Disabled: row_string(row, "disabled")}
+		usable := false
+		for _, method := range auth_factor_list {
+			if method != "email" && user_method_usable(user, method) {
+				usable = true
+				break
+			}
+		}
+		if !usable {
+			return true
+		}
+	}
+	return false
 }
 
 // setting_signup_enabled returns whether new user signup is enabled

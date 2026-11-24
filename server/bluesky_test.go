@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
@@ -503,6 +504,135 @@ func TestBlueskyPassword(t *testing.T) {
 	}
 }
 
+// TestBlueskyUnlinkEndsTheSignin: unlinking a Bluesky account takes away the
+// sign-in its link gave, unless that sign-in is the user's last way in, which
+// stays.
+func TestBlueskyUnlinkEndsTheSignin(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	server_domain_name = ""
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	users := db_open("db/users.db")
+	signin := func() int {
+		return users.integer("select count(*) from oauth where user=? and provider='bluesky' and subject=?", alice.UID, fake.did)
+	}
+	link := func() string {
+		t.Helper()
+		account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle, "password", "app-pass")))
+		if signin() != 1 {
+			t.Fatalf("the link gave %d sign-ins", signin())
+		}
+		return account["id"].(string)
+	}
+
+	if value, err := api_account_remove(thread, fn, sl.Tuple{sl.String(link())}, nil); err != nil || value != sl.True {
+		t.Fatalf("remove = %v, %v", value, err)
+	}
+	if signin() != 0 {
+		t.Error("THE POINT: the unlinked account can still sign in as the user")
+	}
+
+	// With OAuth the one method the user must sign in with, the sign-in is
+	// the last way in, and stays when the account is unlinked.
+	id := link()
+	alice.Methods = "oauth"
+	users.exec("update users set methods='oauth' where uid=?", alice.UID)
+	if value, err := api_account_remove(thread, fn, sl.Tuple{sl.String(id)}, nil); err != nil || value != sl.True {
+		t.Fatalf("remove = %v, %v", value, err)
+	}
+	if signin() != 1 {
+		t.Error("THE POINT: unlinking took away the user's last way in")
+	}
+	if linked_get(alice, id) != nil {
+		t.Error("the account stayed linked")
+	}
+}
+
+// TestBlueskyClaimedHandle: a linked account's address is the handle its
+// identity's document claims only where that resolves back to it; one claiming
+// another's handle is shown by its identifier, and a handle the server names
+// in its session stands only as the document has it.
+func TestBlueskyClaimedHandle(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	// Another's handle, which resolves to their own identity.
+	someone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("did:web:someone.example"))
+	}))
+	t.Cleanup(someone.Close)
+	typed := fake.handle
+	fake.lock.Lock()
+	fake.handle = fake_host(someone)
+	fake.lock.Unlock()
+	identity, err := bluesky_resolve(context.Background(), alice, typed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.Handle != fake.did {
+		t.Errorf("THE POINT: an identity claiming another's handle links as %q, want its identifier", identity.Handle)
+	}
+
+	server_domain_name = ""
+	fake.lock.Lock()
+	fake.handle = typed
+	fake.lock.Unlock()
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", typed, "password", "app-pass")))
+	l := linked_get(alice, account["id"].(string))
+	l.set("handle", "")
+	l.save()
+	fake.lock.Lock()
+	fake.handle = fake_host(someone)
+	fake.lock.Unlock()
+	if err := bluesky_session(context.Background(), l); err != nil {
+		t.Fatal(err)
+	}
+	if l.get("handle") != fake.did {
+		t.Errorf("THE POINT: a handle the server names but the identity's claim does not stand for is kept: %q", l.get("handle"))
+	}
+}
+
+// TestBlueskyCachesBounded: the authorization servers' documents and the
+// nonces hosts demand are bounded by count - entries past their time go
+// first, then the whole map - and a nonce is forgotten once it is old.
+func TestBlueskyCachesBounded(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	past := time.Now().Add(-time.Second)
+	for i := range resolve_cache_maximum {
+		bluesky_nonces[fmt.Sprintf("old%d.example", i)] = bluesky_nonce_entry{nonce: "n", expires: past}
+	}
+	bluesky_nonce_set("new.example", "fresh")
+	if len(bluesky_nonces) != 1 || bluesky_nonce("new.example") != "fresh" {
+		t.Errorf("THE POINT: a full map of old nonces holds %d after one more", len(bluesky_nonces))
+	}
+	for i := range resolve_cache_maximum {
+		bluesky_nonces[fmt.Sprintf("host%d.example", i)] = bluesky_nonce_entry{nonce: "n", expires: time.Now().Add(time.Hour)}
+	}
+	bluesky_nonce_set("another.example", "fresh")
+	if len(bluesky_nonces) > resolve_cache_maximum {
+		t.Errorf("THE POINT: the nonces grew past their bound to %d", len(bluesky_nonces))
+	}
+	bluesky_nonce_set("aged.example", "stale")
+	bluesky_lock.Lock()
+	entry := bluesky_nonces["aged.example"]
+	entry.expires = past
+	bluesky_nonces["aged.example"] = entry
+	bluesky_lock.Unlock()
+	if bluesky_nonce("aged.example") != "" {
+		t.Error("THE POINT: a nonce past its time is still sent")
+	}
+
+	for i := range resolve_cache_maximum {
+		bluesky_servers[fmt.Sprintf("https://issuer%d.example", i)] = &bluesky_server{expires: time.Now().Add(time.Hour)}
+	}
+	if _, err := bluesky_authorization(context.Background(), alice, fake.server.URL); err != nil {
+		t.Fatal(err)
+	}
+	if len(bluesky_servers) > resolve_cache_maximum || bluesky_servers[fake.server.URL] == nil {
+		t.Errorf("THE POINT: the authorization servers grew past their bound to %d", len(bluesky_servers))
+	}
+}
+
 // TestBlueskyOAuth: with a configured domain a Bluesky account links by the
 // protocol's OAuth - the request pushed with the client assertion and a DPoP
 // proof, taking up the nonce the server demands, the consent at the
@@ -637,20 +767,25 @@ func TestBlueskyClientDocument(t *testing.T) {
 // TestNetworkStepUpBluesky: a Bluesky account linked as a way to sign in
 // confirms its user's identity from its DID: the consent is its own
 // authorization server's, the callback must come from that issuer, the
-// factor accrues in the browser that completed the consent, and the session
-// the exchange minted is revoked, since the step-up keeps nothing.
+// factor accrues in the session that began the step-up and only when the
+// consent is finished in that session's browser, and the session the
+// exchange minted is revoked, since the step-up keeps nothing.
 func TestNetworkStepUpBluesky(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'bluesky', ?, ?, 1, 'Alice', ?)", alice.UID, fake.did, alice.Username, now())
+	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	began := session_hash(browser.Value)
 
 	begin := func(challenge string) {
 		t.Helper()
 		thread := &sl.Thread{}
 		thread.SetLocal("app", &App{id: "internal", internal: &AppVersion{}})
 		thread.SetLocal("user", alice)
-		thread.SetLocal("session", "s-step")
+		thread.SetLocal("session", began)
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("POST", "http://example.com/settings/-/user/account/oauth/verify/begin", nil)
@@ -680,7 +815,7 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 	wrong := oauth_challenge(random_alphanumeric(64))
 	begin(wrong)
 	state, _ := oauth_only_ceremony(t)
-	network_login_callback("bluesky", "state="+state+"&code=code-1&iss=https://evil.example", &http.Cookie{Name: "session", Value: "s-browser"})
+	network_login_callback("bluesky", "state="+state+"&code=code-1&iss=https://evil.example", browser)
 	if proved(wrong) || revoked() != 0 {
 		t.Errorf("a callback from another issuer: proved %v, revocations %d", proved(wrong), revoked())
 	}
@@ -691,17 +826,30 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 	if st.Mode != "reauthentication" || st.Identifier != fake.did {
 		t.Fatalf("ceremony = %+v", st)
 	}
-	r := network_login_callback("bluesky", "state="+state+"&code=code-1&iss="+url.QueryEscape(fake.server.URL), &http.Cookie{Name: "session", Value: "s-browser"})
+	r := network_login_callback("bluesky", "state="+state+"&code=code-1&iss="+url.QueryEscape(fake.server.URL), browser)
 	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "mochi-oauth-done") {
 		t.Fatalf("callback: %d %q", r.Code, r.Body.String())
 	}
 	if !proved(first) {
 		t.Error("THE POINT: the linked Bluesky account's consent stored no proof")
 	}
-	if accrued, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, session_hash("s-browser")); !accrued {
-		t.Error("the factor did not accrue in the browser that completed the consent")
+	if accrued, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, began); !accrued {
+		t.Error("the factor did not accrue in the session that began the step-up")
 	}
 	if revoked() != 1 {
 		t.Errorf("THE POINT: %d sessions revoked after a step-up, want 1", revoked())
+	}
+
+	// The consent finished in a browser holding another of the user's
+	// sessions proves nothing to the session that began the step-up.
+	elsewhere := oauth_challenge(random_alphanumeric(64))
+	begin(elsewhere)
+	state, _ = oauth_only_ceremony(t)
+	network_login_callback("bluesky", "state="+state+"&code=code-1&iss="+url.QueryEscape(fake.server.URL), stranger)
+	if revoked() != 2 {
+		t.Fatalf("the consent finished elsewhere was not exchanged: %d revocations, want 2", revoked())
+	}
+	if proved(elsewhere) {
+		t.Error("THE POINT: a consent finished in another session's browser proved the beginning session")
 	}
 }

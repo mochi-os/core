@@ -605,6 +605,7 @@ func shell_token_test_env(t *testing.T) {
 	db_users.exec("alter table users add column methods text not null default ''")
 	db_users.exec("alter table users add column disabled text not null default ''")
 	db_users.exec("alter table users add column status text not null default 'active'")
+	db_users.exec("alter table users add column suspended integer not null default 0")
 	// Recreate entities table without created/updated (Entity struct doesn't have those fields)
 	db_users.exec("drop table entities")
 	db_users.exec("create table entities (id text not null primary key, private text not null default '', fingerprint text not null, user text not null default '', parent text not null default '', class text not null, name text not null, privacy text not null default 'public', data text not null default '', published integer not null default 0)")
@@ -791,6 +792,7 @@ func TestShellInitReturnsTheme(t *testing.T) {
 	db_users.exec("alter table users add column methods text not null default ''")
 	db_users.exec("alter table users add column disabled text not null default ''")
 	db_users.exec("alter table users add column status text not null default 'active'")
+	db_users.exec("alter table users add column suspended integer not null default 0")
 	n := now()
 	db_users.exec("insert into users (uid, username, role, created, updated) values (?, ?, ?, ?, ?)", "u1", "test@example.com", "user", n, n)
 
@@ -854,6 +856,7 @@ func TestShellInitReturnsIdentity(t *testing.T) {
 	db_users.exec("alter table users add column methods text not null default ''")
 	db_users.exec("alter table users add column disabled text not null default ''")
 	db_users.exec("alter table users add column status text not null default 'active'")
+	db_users.exec("alter table users add column suspended integer not null default 0")
 	n := now()
 	db_users.exec("insert into users (uid, username, role, created, updated) values (?, ?, ?, ?, ?)", "u1", "test@example.com", "user", n, n)
 	db_users.exec("insert into users (uid, username, role, created, updated) values (?, ?, ?, ?, ?)", "u2", "none@example.com", "user", n, n)
@@ -1072,6 +1075,50 @@ func TestShellTokenFollowsTheDomainRoute(t *testing.T) {
 	// Control: off any routed host the app's own path is minted its token.
 	if code, answer := token("localhost", "bearertest"); code != http.StatusOK || answer["app"] != "bearertest" {
 		t.Errorf("a token for /bearertest off any routed host: %d %v, want bearertest's", code, answer["app"])
+	}
+}
+
+// TestShellTokenForAServiceIgnoresTheDomainRoute: a client that wants one
+// app's token, not a page's - the Android client's push channel, the menu's
+// bell - asks for it by service and is given that app's, on a domain whose
+// route covers /notifications as anywhere else. Asked for by the path, it is
+// the route target's, as the page at that path is.
+func TestShellTokenForAServiceIgnoresTheDomainRoute(t *testing.T) {
+	session := shell_routed(t)
+	version := &AppVersion{Version: "1.0", Paths: []string{"notifications"}, Services: []string{"notifications"}}
+	notifications := &App{id: "notifications-app", internal: version}
+	version.app = notifications
+	apps_lock.Lock()
+	apps[notifications.id] = notifications
+	apps_lock.Unlock()
+	resolution_invalidate()
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(domains_middleware())
+	r.POST("/_/token", web_shell_token)
+	token := func(host string, body string) (int, map[string]any) {
+		request := httptest.NewRequest("POST", "/_/token", strings.NewReader(body))
+		request.Host = host
+		request.Header.Set("Content-Type", "application/json")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, request)
+		answer := map[string]any{}
+		_ = json.Unmarshal(recorder.Body.Bytes(), &answer)
+		return recorder.Code, answer
+	}
+
+	if code, answer := token("site.test", `{"app":"notifications"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+		t.Errorf("CONTROL: the page at /notifications of a routed domain: %d %v, want the route target's", code, answer["app"])
+	}
+	for _, host := range []string{"site.test", "localhost"} {
+		if code, answer := token(host, `{"service":"notifications"}`); code != http.StatusOK || answer["app"] != notifications.id {
+			t.Errorf("THE POINT: the notifications service's token on %s: %d %v, want %s's", host, code, answer["app"], notifications.id)
+		}
+	}
+	if code, _ := token("site.test", `{"service":"nothing-provides-this"}`); code != http.StatusNotFound {
+		t.Errorf("a service no app provides answered %d, want 404", code)
 	}
 }
 

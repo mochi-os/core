@@ -143,18 +143,18 @@ func TestPurgeRemovesTheUsersScheduleRows(t *testing.T) {
 }
 
 // TestPurgeIsWiredIntoUserDeletion. The statement above only matters if the
-// deletion path actually runs it, and user_purge_local is the single place a
-// users row is removed. Its db_purge_prefix covers users/<uid>/ but schedule
-// lives in a shared core database, so it needs its own delete.
+// deletion path actually runs it, and user_delete is the single place a users
+// row is removed. Its db_purge_prefix covers users/<uid>/ but schedule lives
+// in a shared core database, so it needs its own delete.
 func TestPurgeIsWiredIntoUserDeletion(t *testing.T) {
 	source, err := os.ReadFile("users.go")
 	if err != nil {
 		t.Fatalf("reading users.go: %v", err)
 	}
 	text := string(source)
-	at := strings.Index(text, "func user_purge_local(")
+	at := strings.Index(text, "func user_delete(")
 	if at < 0 {
-		t.Fatal("users.go no longer defines user_purge_local")
+		t.Fatal("users.go no longer defines user_delete")
 	}
 	body := text[at:]
 	if end := strings.Index(body, "\n}\n"); end > 0 {
@@ -162,6 +162,6 @@ func TestPurgeIsWiredIntoUserDeletion(t *testing.T) {
 	}
 
 	if !strings.Contains(body, `delete from schedule where user=?`) {
-		t.Error("user_purge_local does not delete the user's schedule rows, so every account deletion leaks its recurring events permanently")
+		t.Error("user_delete does not delete the user's schedule rows, so every account deletion leaks its recurring events permanently")
 	}
 }

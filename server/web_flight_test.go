@@ -95,14 +95,14 @@ func TestFlightBoundsRequestsInFlight(t *testing.T) {
 
 // deadline_send opens a connection, sends the head of a POST of length bytes
 // of that content type, and then a byte every interval until the body is sent.
-func deadline_send(t *testing.T, address string, content string, length int, interval time.Duration) {
+func deadline_send(t *testing.T, address string, path string, content string, length int, interval time.Duration) {
 	t.Helper()
 	connection, err := net.Dial("tcp", address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { connection.Close() })
-	fmt.Fprintf(connection, "POST / HTTP/1.1\r\nHost: test\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", content, length)
+	fmt.Fprintf(connection, "POST %s HTTP/1.1\r\nHost: test\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", path, content, length)
 	go func() {
 		for i := 0; i < length; i++ {
 			if _, err := connection.Write([]byte("a")); err != nil {
@@ -115,24 +115,27 @@ func deadline_send(t *testing.T, address string, content string, length int, int
 
 // A body read whole into memory has a deadline for the whole of it: one that
 // keeps arriving a byte at a time, within the idle bound at every byte, is
-// still cut once the deadline passes. An upload keeps the idle bound alone.
+// still cut once the deadline passes, whatever it says it is. A route that
+// takes uploads keeps the idle bound alone.
 func TestRequestBodyDeadline(t *testing.T) {
 	idle, deadline := web_body_idle, web_body_deadline
 	web_body_idle, web_body_deadline = 5*time.Second, 600*time.Millisecond
 	t.Cleanup(func() { web_body_idle, web_body_deadline = idle, deadline })
 
 	address, ended := body_idle_server(t)
-	deadline_send(t, address, "application/json", 30, 50*time.Millisecond)
-	select {
-	case err := <-ended:
-		if err == nil {
-			t.Error("THE POINT: a JSON body that took 1.5 s against a 600 ms deadline was read whole")
+	for _, content := range []string{"application/json", "multipart/form-data; boundary=x"} {
+		deadline_send(t, address, "/", content, 30, 50*time.Millisecond)
+		select {
+		case err := <-ended:
+			if err == nil {
+				t.Errorf("THE POINT: a %s body that took 1.5 s against a 600 ms deadline was read whole", content)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("THE POINT: a trickling %s body was still being read after 5 s, with a 600 ms deadline", content)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("THE POINT: a trickling JSON body was still being read after 5 s, with a 600 ms deadline")
 	}
 
-	deadline_send(t, address, "multipart/form-data; boundary=x", 30, 50*time.Millisecond)
+	deadline_send(t, address, "/upload", "multipart/form-data; boundary=x", 30, 50*time.Millisecond)
 	select {
 	case err := <-ended:
 		if err != nil {

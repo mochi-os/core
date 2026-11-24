@@ -42,7 +42,7 @@ func snapshots_test_store(t *testing.T) {
 func matrix_test_owners(t *testing.T, addresses ...string) {
 	t.Helper()
 	users := db_open("db/users.db")
-	users.exec("create table if not exists users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active')")
+	users.exec("create table if not exists users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	users.exec("create table if not exists entities (id text not null primary key, private text not null default '', fingerprint text not null default '', user text not null, parent text not null default '', class text not null default '', name text not null default '', privacy text not null default 'public', data text not null default '', published integer not null default 0)")
 	networks_create(networks_database())
 	for _, address := range addresses {

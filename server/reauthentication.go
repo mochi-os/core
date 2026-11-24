@@ -35,14 +35,15 @@ func reauthentication_session(t *sl.Thread) string {
 }
 
 // reauthentication_required returns the factors a step-up must re-verify: the
-// user's login methods, recovery excluded. Empty means any one usable factor
-// satisfies it; the verify verbs still refuse a disabled method.
+// user's login methods, recovery and any no verifier would accept excluded,
+// as at login (auth_remaining_after, user_method_enforced). Empty means any one
+// usable factor satisfies it; the verify verbs still refuse a disabled method.
 func reauthentication_required(user *User) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, m := range strings.Split(user.Methods, ",") {
 		m = strings.TrimSpace(m)
-		if m == "" || m == "recovery" {
+		if m == "" || m == "recovery" || !user_method_enforced(user, m) {
 			continue
 		}
 		if !seen[m] {
@@ -55,7 +56,30 @@ func reauthentication_required(user *User) []string {
 	if auth_method_state("email") == "required" && !seen["email"] {
 		out = append(out, "email")
 	}
-	return out
+	// Past its run of wrong guesses a guessable factor only completes what an
+	// unguessable one began, here as at login (auth_tripped_escalate).
+	return auth_tripped_escalate(user, out)
+}
+
+// reauthentication_proven reports whether the session's step-up in progress
+// holds an unguessable factor, which a guessable one may then complete, as a
+// sign-in's partial does (partial_proven). A proof already complete is
+// another step-up's, as reauthentication_advance treats it, so it counts for
+// nothing here.
+func reauthentication_proven(user *User, session string) bool {
+	var r Reauthentication
+	if !db_open("db/sessions.db").scan(&r, "select id, user, session, methods, expires from reauthentication where user=? and session=? and expires>=? order by expires desc limit 1", user.UID, session, now()) {
+		return false
+	}
+	if len(reauthentication_remaining(user, r.Methods)) == 0 {
+		return false
+	}
+	for m := range methods_parse(r.Methods) {
+		if !auth_method_guessable(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // reauthentication_remaining returns the required factors not yet present
@@ -127,8 +151,8 @@ func reauthentication_advance(user *User, session string, factor string) (string
 
 // reauthentication_consume verifies and consumes a completed step-up proof
 // for the user, returning true if the token was valid, unexpired, matched
-// the user, and covered the user's required factors. Mirrors code_consume,
-// including the peer fan-out so a second host drops the token too.
+// the user, and covered the user's required factors. Single-use, as
+// code_consume is.
 func reauthentication_consume(user *User, session string, token string) bool {
 	if user == nil || token == "" {
 		return false
@@ -176,8 +200,13 @@ func reauthentication_contains(completed, factor string) bool {
 // reauthentication_result advances the accrual for a just-verified factor
 // and returns the Starlark result a verify builtin hands back: a dict
 // {"token": ...} once the step-up is complete, or {"remaining": [...]}
-// when more factors are still needed.
+// when more factors are still needed. A factor the operator or the user has
+// turned off accrues nothing and answers None, the verify builtins' refusal,
+// whichever of them reached here.
 func reauthentication_result(user *User, session string, factor string) sl.Value {
+	if !user_method_allowed(user, factor) {
+		return sl.None
+	}
 	token, remaining := reauthentication_advance(user, session, factor)
 	if token != "" {
 		return sl_encode(map[string]any{"token": token})

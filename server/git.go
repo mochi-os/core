@@ -125,8 +125,10 @@ func (l *git_loader) Load(ep *transport.Endpoint) (storer.Storer, error) {
 		meter:  git_meter{remaining: l.budget, metered: l.budget > 0},
 		path:   ep.Path,
 	}
+	// The staging store makes its folders through git_live as the repository
+	// does, so a push across its owner's purge does not lay them again.
 	if l.staging != "" {
-		wrapped.staging = filesystem.NewStorage(osfs.New(l.staging), cache.NewObjectLRUDefault())
+		wrapped.staging = filesystem.NewStorage(git_live{Filesystem: osfs.New(l.staging)}, cache.NewObjectLRUDefault())
 	}
 	return wrapped, nil
 }
@@ -557,8 +559,9 @@ func git_can_write(t *sl.Thread, owner *User, app *App, entity string) bool {
 }
 
 // git_can_read reports whether the thread's identity - or anyone, for a public
-// "*" read grant - holds repository/<entity> read. Unlike git_can_write it does
-// not fail closed on a missing identity, so anonymous read of public
+// "*" read grant - holds repository/<entity> read or write: a write grant
+// carries read, and a collaborator is given write alone. Unlike git_can_write
+// it does not fail closed on a missing identity, so anonymous read of public
 // repositories survives. It cannot see that core runs a `public: true` action
 // as the entity OWNER and a service call as the CALLING user; refusing those is
 // the app's job.
@@ -581,8 +584,12 @@ func git_can_read(t *sl.Thread, owner *User, app *App, entity string) bool {
 	if app_db == nil {
 		return false
 	}
-	return app_db.access_check(owner, identity_id, role, "repository/"+entity, "read")
+	return app_db.access_check_any(owner, identity_id, role, "repository/"+entity, git_reading)
 }
+
+// git_reading are the operations that let a caller read a repository: write
+// carries read (the repositories app's levels).
+var git_reading = []string{"read", "write"}
 
 // git_init creates a bare repository with no commits and no refs - only HEAD
 // pointing symbolically at refs/heads/main, so the first pushed branch lands as
@@ -625,9 +632,13 @@ func git_init(owner *User, app *App, entity string) error {
 // that resolves HEAD then answers "not found" against a repository that plainly
 // has commits - the archive default ref, and the default branch the browser
 // asks for. Only an unborn HEAD moves: once it resolves, a later push must not
-// retarget it, and an owner's explicit default must stick.
+// retarget it, and an owner's explicit default must stick. The repository is
+// opened through git_live (git_kept), so a settle across the owner's purge
+// writes no HEAD into a repository being removed.
 func git_head_settle(path string) {
-	repo, err := git.PlainOpen(path)
+	storage := git_kept(path)
+	defer git_close(storage)
+	repo, err := git.Open(storage, nil)
 	if err != nil {
 		return
 	}
@@ -661,9 +672,9 @@ func git_head_settle(path string) {
 // manufacturing a placeholder commit, so a first push is not refused as
 // unrelated history. Runs once at startup. The glob spans every app directory
 // because app.id is the app's entity id on a published install, not the app's
-// name.
+// name. Each repository is opened through git_live (git_kept), so one whose
+// owner is purged meanwhile is not written to.
 func git_placeholder_sweep() {
-	const empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 	candidates, err := filepath.Glob(filepath.Join(data_dir, "users", "*", "*", "*"))
 	if err != nil {
 		return
@@ -673,44 +684,60 @@ func git_placeholder_sweep() {
 		if !file_exists(filepath.Join(path, "HEAD")) {
 			continue
 		}
-		repo, err := git.PlainOpen(path)
-		if err != nil {
-			continue
+		if git_placeholder_clear(path) {
+			swept++
 		}
-		refs, err := repo.References()
-		if err != nil {
-			continue
-		}
-		var only *plumbing.Reference
-		count := 0
-		refs.ForEach(func(r *plumbing.Reference) error {
-			if r.Type() == plumbing.HashReference {
-				count++
-				only = r
-			}
-			return nil
-		})
-		if count != 1 || only == nil || only.Name() != plumbing.NewBranchReferenceName("main") {
-			continue
-		}
-		commit, err := repo.CommitObject(only.Hash())
-		if err != nil {
-			continue
-		}
-		if commit.NumParents() != 0 || commit.TreeHash.String() != empty_tree ||
-			strings.TrimSpace(commit.Message) != "Initial commit" ||
-			commit.Author.Name != "Mochi" || commit.Author.Email != "mochi@localhost" {
-			continue
-		}
-		if err := repo.Storer.RemoveReference(only.Name()); err != nil {
-			warn("git: unable to remove placeholder ref in %q: %v", path, err)
-			continue
-		}
-		swept++
 	}
 	if swept > 0 {
 		info("git: returned %d repository/repositories holding only the old placeholder commit to empty", swept)
 	}
+}
+
+// git_placeholder_clear removes the placeholder commit's main from the
+// repository at path when that is the only reference it holds, and reports
+// whether it did.
+func git_placeholder_clear(path string) bool {
+	const empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	storage := git_kept(path)
+	defer git_close(storage)
+	repo, err := git.Open(storage, nil)
+	if err != nil {
+		return false
+	}
+	refs, err := repo.References()
+	if err != nil {
+		return false
+	}
+	var only *plumbing.Reference
+	count := 0
+	refs.ForEach(func(r *plumbing.Reference) error {
+		if r.Type() == plumbing.HashReference {
+			count++
+			only = r
+		}
+		return nil
+	})
+	if count != 1 || only == nil || only.Name() != plumbing.NewBranchReferenceName("main") {
+		return false
+	}
+	commit, err := repo.CommitObject(only.Hash())
+	if err != nil {
+		return false
+	}
+	if commit.NumParents() != 0 || commit.TreeHash.String() != empty_tree ||
+		strings.TrimSpace(commit.Message) != "Initial commit" ||
+		commit.Author.Name != "Mochi" || commit.Author.Email != "mochi@localhost" {
+		return false
+	}
+	if err := repo.Storer.RemoveReference(only.Name()); err != nil {
+		if errors.Is(err, error_user_absent) {
+			info("git: placeholder ref in %q left: its owner was removed", path)
+		} else {
+			warn("git: unable to remove placeholder ref in %q: %v", path, err)
+		}
+		return false
+	}
+	return true
 }
 
 // Delete a repository
@@ -4422,11 +4449,11 @@ func git_http_handler(c *gin.Context, a *App, owner *User, user *User, e *Entity
 		}
 		role = user.Role
 	}
-	op := "read"
+	operations := git_reading
 	if is_write {
-		op = "write"
+		operations = []string{"write"}
 	}
-	if !app_db.access_check(owner, identity_id, role, "repository/"+e.ID, op) {
+	if !app_db.access_check_any(owner, identity_id, role, "repository/"+e.ID, operations) {
 		if user == nil {
 			c.Header("WWW-Authenticate", `Basic realm="Mochi Git"`)
 			c.String(http.StatusUnauthorized, "Authentication required") // i18n-ok: git protocol, read by the client not a person
@@ -5053,9 +5080,10 @@ func git_request_maximum(service string, budget int64) int64 {
 
 // git_service_rpc handles POST /git-upload-pack and /git-receive-pack
 func git_service_rpc(c *gin.Context, repo_path string, service string, owner *User) bool {
-	// Bound the request body. git pack bodies are exempt from web_body_limit, so
-	// without this both the compressed body and its gzip expansion are unbounded
-	// and any client allowed to fetch can send a decompression bomb.
+	// Bound the request body. A pushed pack takes more than web_body_limit's
+	// general cap, so this replaces it on the client's own reader; the gzip
+	// expansion is bounded below, or any client allowed to fetch could send a
+	// decompression bomb.
 	//
 	// Only receive-pack spends the budget: git_request_maximum answers the fixed
 	// negotiation ceiling for every other service without reading it. Measuring
@@ -5067,7 +5095,7 @@ func git_service_rpc(c *gin.Context, repo_path string, service string, owner *Us
 		budget = git_storage_budget(owner)
 	}
 	maximum := git_request_maximum(service, budget)
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maximum)
+	c.Request.Body = http.MaxBytesReader(c.Writer, web_body_original(c), maximum)
 
 	// Handle gzip compressed request body
 	var reader io.ReadCloser = c.Request.Body

@@ -295,7 +295,7 @@ func web_passkey_login_finish(c *gin.Context) {
 	}
 
 	// Refuse if the user has turned passkeys off as a login factor.
-	if user_method_disabled(user, "passkey") {
+	if !user_method_allowed(user, "passkey") {
 		audit_login_failed(user.Username, rate_limit_client_ip(c), "passkey_disabled")
 		respond_error(c, http.StatusUnauthorized, "authentication_failed", "errors.authentication_failed", nil)
 		return
@@ -423,9 +423,9 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 		return sl_error(fn, "no user")
 	}
 
-	// A user who turned passkeys off as a login factor cannot use one for
-	// step-up either.
-	if user_method_disabled(user, "passkey") {
+	// A passkey the operator or the user has turned off as a login factor
+	// cannot be used for step-up either.
+	if !user_method_allowed(user, "passkey") {
 		return sl.None, nil
 	}
 

@@ -66,7 +66,25 @@ func (db *DB) group_members_remove(where string, args ...any) {
 
 // Get all groups a user belongs to
 func (db *DB) group_memberships(user string) []string {
+	levels, err := db.group_levels(user)
+	if err != nil {
+		warn("Database error loading group memberships: %v", err)
+	}
 	var groups []string
+	for _, level := range levels {
+		groups = append(groups, level...)
+	}
+	return groups
+}
+
+// group_levels answers the groups a user belongs to by depth: first the groups
+// holding the user, then the groups holding those, and so on, up to
+// group_depth_maximum levels. A group reached at more than one depth is in the
+// shallowest only. On a database error it answers the levels walked so far
+// with the error, so access_check_any can refuse rather than decide on part of
+// the user's groups.
+func (db *DB) group_levels(user string) ([][]string, error) {
+	var levels [][]string
 	seen := make(map[string]bool)
 
 	// Check direct memberships
@@ -92,8 +110,7 @@ func (db *DB) group_memberships(user string) []string {
 		var gms []GroupMember
 		err := db.scans(&gms, query, args...)
 		if err != nil {
-			warn("Database error loading group memberships: %v", err)
-			return groups
+			return levels, err
 		}
 
 		// Collect new groups for next iteration
@@ -101,9 +118,11 @@ func (db *DB) group_memberships(user string) []string {
 		for _, gm := range gms {
 			if !seen[gm.Parent] {
 				seen[gm.Parent] = true
-				groups = append(groups, gm.Parent)
 				next = append(next, gm.Parent)
 			}
+		}
+		if len(next) > 0 {
+			levels = append(levels, next)
 		}
 
 		// Next iteration looks for groups containing these groups
@@ -111,7 +130,7 @@ func (db *DB) group_memberships(user string) []string {
 		current_type = "group"
 	}
 
-	return groups
+	return levels, nil
 }
 
 // Get members of a group

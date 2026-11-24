@@ -550,7 +550,7 @@ func TestXMPPAccountRemoved(t *testing.T) {
 	couch := env.raw(t, "carol@example.com", laptop, "couch")
 	// The rest of core's schema, which a purge goes through.
 	db_create()
-	if _, err := user_purge_local(env.alice.UID); err != nil {
+	if _, err := user_delete(env.alice.UID); err != nil {
 		t.Fatal(err)
 	}
 	couch.expect(t, "THE POINT: a deleted user's client is reset", "<reset")

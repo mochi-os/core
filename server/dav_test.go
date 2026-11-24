@@ -775,40 +775,53 @@ func TestWebOptionsProbeReachesTheRoute(t *testing.T) {
 	}
 }
 
+// The DAV ceiling is the DAV route's, not a property of what a body says it is:
+// a body labelled as a card is held to the general cap anywhere else, and the
+// DAV route raises it for a PUT and nothing else.
 func TestWebBodyLimitRaisesTheCeilingForCards(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(web_body_limit)
-	r.PUT("/x", func(c *gin.Context) {
+	read := func(c *gin.Context) {
 		if _, err := io.ReadAll(c.Request.Body); err != nil {
 			c.String(http.StatusRequestEntityTooLarge, "too large")
 			return
 		}
 		c.String(http.StatusOK, "ok")
-	})
+	}
+	r.Handle(http.MethodPut, "/x", read)
+	r.Handle(http.MethodPut, "/dav", func(c *gin.Context) { dav_body_allow(c); read(c) })
+	r.Handle("PROPFIND", "/dav", func(c *gin.Context) { dav_body_allow(c); read(c) })
 	body := bytes.Repeat([]byte("x"), web_body_maximum+1)
 	for _, c := range []struct {
+		method  string
+		path    string
 		content string
 		want    int
 	}{
-		{"text/vcard; charset=utf-8", http.StatusOK},
-		{"text/calendar", http.StatusOK},
-		{"application/json", http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/dav", "text/vcard; charset=utf-8", http.StatusOK},
+		{http.MethodPut, "/dav", "text/calendar", http.StatusOK},
+		{"PROPFIND", "/dav", "application/xml", http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/x", "text/vcard", http.StatusRequestEntityTooLarge},
+		{http.MethodPut, "/x", "text/calendar", http.StatusRequestEntityTooLarge},
 	} {
 		recorder := httptest.NewRecorder()
-		request := httptest.NewRequest(http.MethodPut, "/x", bytes.NewReader(body))
+		request := httptest.NewRequest(c.method, c.path, bytes.NewReader(body))
 		request.Header.Set("Content-Type", c.content)
 		r.ServeHTTP(recorder, request)
 		if recorder.Code != c.want {
-			t.Errorf("%s: %d, want %d", c.content, recorder.Code, c.want)
+			t.Errorf("%s %s %s: %d, want %d", c.method, c.path, c.content, recorder.Code, c.want)
 		}
 	}
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPut, "/x", bytes.NewReader(bytes.Repeat([]byte("x"), dav_body_maximum+1)))
+	request := httptest.NewRequest(http.MethodPut, "/dav", bytes.NewReader(bytes.Repeat([]byte("x"), dav_body_maximum+1)))
 	request.Header.Set("Content-Type", "text/vcard")
 	r.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("a card past the DAV ceiling was accepted")
+	}
+	if !strings.Contains(function_body(t, "dav.go", "func dav_http_handler("), "dav_body_allow(c)") {
+		t.Error("the DAV route no longer raises its own ceiling")
 	}
 }
 
@@ -839,6 +852,98 @@ func TestDavRootFromManifests(t *testing.T) {
 	}
 	if dav_root("caldav") != "" {
 		t.Fatal("caldav root from an app that declares only carddav")
+	}
+}
+
+// dav_table_app installs, for the rest of the test, a development app serving
+// CardDAV whose action table its load built, as app_read builds one, and
+// answers it with a device credential bound to its DAV route.
+func dav_table_app(t *testing.T) (*AppVersion, *Token) {
+	t.Helper()
+	apps_lock.Lock()
+	previous := apps
+	apps = map[string]*App{}
+	apps_lock.Unlock()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		apps = previous
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	av := &AppVersion{Paths: []string{"people"}, Actions: map[string]AppAction{
+		"carddav/*path": {Feature: "carddav", Public: true},
+		"-/contacts":    {Function: "action_contacts"},
+	}}
+	a := &App{id: "people", development: true, internal: av}
+	av.app = a
+	av.table.Store(av.actions_index(av.Actions))
+	apps_lock.Lock()
+	apps["people"] = a
+	apps_lock.Unlock()
+	// The path resolves to this test's app, not one an earlier test cached.
+	resolution_invalidate()
+	return av, &Token{App: "people", Action: "carddav/*path", Scopes: []string{"dav"}}
+}
+
+// DAV reads a version's actions through the table its load built, which a
+// reload replaces whole, never the actions map, which a development reload
+// replaces while a request may be reading it.
+func TestDavReadsTheActionTable(t *testing.T) {
+	av, token := dav_table_app(t)
+	if !dav_token_shared(token) || dav_root("carddav") != "/people/carddav/" {
+		t.Fatalf("CONTROL: the device credential shared %v, root %q", dav_token_shared(token), dav_root("carddav"))
+	}
+	// The map changing in place, as nothing but a reload may, is not what
+	// DAV reads.
+	apps_lock.Lock()
+	delete(av.Actions, "carddav/*path")
+	apps_lock.Unlock()
+	if !dav_token_shared(token) {
+		t.Error("THE POINT: dav_token_shared read the actions map rather than the table")
+	}
+	if got := dav_root("carddav"); got != "/people/carddav/" {
+		t.Errorf("THE POINT: dav_root read the actions map rather than the table: %q", got)
+	}
+}
+
+// A development reload replacing a version's actions while DAV resolves them
+// is no data race: run with -race.
+func TestDavLookupsRaceNoReload(t *testing.T) {
+	av, token := dav_table_app(t)
+	for name, lookup := range map[string]func() bool{
+		"dav_token_shared": func() bool { return dav_token_shared(token) },
+		"dav_root":         func() bool { return dav_root("carddav") == "/people/carddav/" },
+	} {
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				// What reload does under apps_lock with the manifest it read.
+				fresh := map[string]AppAction{
+					"carddav/*path": {Feature: "carddav", Public: true},
+					"-/contacts":    {Function: "action_contacts"},
+				}
+				table := av.actions_index(fresh)
+				apps_lock.Lock()
+				av.Actions = fresh
+				av.table.Store(table)
+				apps_lock.Unlock()
+			}
+		}()
+		for i := 0; i < 2000; i++ {
+			if !lookup() {
+				t.Errorf("%s during a reload lost the DAV route", name)
+				break
+			}
+		}
+		close(stop)
+		<-done
 	}
 }
 
@@ -1046,7 +1151,8 @@ func TestDavListingsAskForContentOnlyWhenNamed(t *testing.T) {
 }
 
 // A rule that recurs every second from 1970 is two billion steps from a query
-// about this week. The query leaves it out instead of expanding it.
+// about this week. The query stops walking it when its steps run out, and
+// lists it for the client to read, rather than expanding it.
 func TestDavCalendarQuerySkipsRunawayRecurrences(t *testing.T) {
 	fake := new_dav_fake_app("main")
 	server := dav_test_server(t, "caldav", fake)
@@ -1082,8 +1188,8 @@ func TestDavCalendarQuerySkipsRunawayRecurrences(t *testing.T) {
 	if elapsed := time.Since(began); elapsed > 5*time.Second {
 		t.Fatalf("query took %s", elapsed)
 	}
-	if len(hits) != 1 || !strings.HasSuffix(hits[0].Path, "/weekly.ics") {
-		t.Fatalf("hits = %d", len(hits))
+	if len(hits) != 2 {
+		t.Fatalf("hits = %d, want the weekly event and the runaway one", len(hits))
 	}
 }
 
@@ -1447,7 +1553,8 @@ func TestDavCalendarQueryLeavesOutAReplacedOccurrence(t *testing.T) {
 }
 
 // The objects of one query spend one budget: an object whose walk would take
-// more than the query has left is left out, and what it walked is spent.
+// more than the query has left is listed unwalked, for the client to read, and
+// what it walked is spent.
 func TestDavCalendarQuerySpendsOneBudget(t *testing.T) {
 	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:o1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:19700105T090000Z\r\nDTEND:19700105T100000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
 	if err != nil {
@@ -1460,7 +1567,7 @@ func TestDavCalendarQuerySpendsOneBudget(t *testing.T) {
 		End:   time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC),
 	}}}}
 	budget := ical_budget_query
-	if !dav_query_matches(query, co, &budget) {
+	if !dav_query_matches(query, co, &budget, time.UTC) {
 		t.Fatal("a weekly event from 1970 did not match a week it falls in")
 	}
 	spent := ical_budget_query - budget
@@ -1468,8 +1575,8 @@ func TestDavCalendarQuerySpendsOneBudget(t *testing.T) {
 		t.Fatalf("the walk spent %d steps", spent)
 	}
 	budget = spent / 2
-	if dav_query_matches(query, co, &budget) || budget != 0 {
-		t.Errorf("THE POINT: with half the steps it needs left the object matched, or left %d", budget)
+	if !dav_query_matches(query, co, &budget, time.UTC) || budget != 0 {
+		t.Errorf("THE POINT: with half the steps it needs left the object was left out, or left %d", budget)
 	}
 }
 

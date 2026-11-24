@@ -1017,6 +1017,9 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	name, website := signin_client_describe(r.Client)
 	var accounts []map[string]any
 	for _, row := range accounts_hosted(user, r.Network) {
+		if signin_down(row) {
+			continue
+		}
 		data := account_data(row)
 		home, _ := data["home"].(string)
 		identifier, _ := row["identifier"].(string)
@@ -1075,6 +1078,9 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	row := account_hosted_get(user, account)
 	if row == nil || row["type"] != r.Network {
 		return sl_error(fn, "the account is not the user's on %s", r.Network)
+	}
+	if signin_down(row) {
+		return sl_error(fn, "the account has been taken down")
 	}
 	data := account_data(row)
 	if feed != "" {
@@ -1156,11 +1162,25 @@ func signin_token_code(c *gin.Context, cl *signin_client, key string) {
 	}
 	uid, account, _ := strings.Cut(code.Hint, "/")
 	user := user_by_uid(uid)
-	if user == nil || account_hosted_get(user, account) == nil {
+	var row map[string]any
+	if user != nil {
+		row = account_hosted_get(user, account)
+	}
+	if row == nil {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account is gone")
 		return
 	}
+	if signin_down(row) {
+		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account has been taken down")
+		return
+	}
 	signin_issue(c, cl, user, account, code.Scope, key, "")
+}
+
+// signin_down says whether an account is a hosted Bluesky one the owner has
+// taken down, which no client signs in to.
+func signin_down(row map[string]any) bool {
+	return row["type"] == "bluesky" && atproto_down(row)
 }
 
 // A signin_minted is a sign-in's new tokens: the access token, the refresh
@@ -1292,9 +1312,18 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 		return
 	}
 	user := user_by_uid(t.User)
-	if user == nil || account_hosted_get(user, t.Account) == nil {
+	var row map[string]any
+	if user != nil {
+		row = account_hosted_get(user, t.Account)
+	}
+	if row == nil {
 		token_delete(t.Hash)
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account is gone")
+		return
+	}
+	// A session of an account taken down waits for it to be restored.
+	if signin_down(row) {
+		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account has been taken down")
 		return
 	}
 	token_delete(t.Hash)
@@ -1388,10 +1417,6 @@ func api_account_password(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	if token_carried(t) {
 		return sl_error(fn, "a credential carried in a URL cannot mint passwords")
 	}
-	app := principal_app(t)
-	if app == nil {
-		return sl_error(fn, "no app")
-	}
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 100 {
 		return sl_error(fn, "a name for the device is required")
@@ -1400,7 +1425,7 @@ func api_account_password(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	if row == nil {
 		return sl_error(fn, "no such hosted account")
 	}
-	password := password_mint(user, app.id, account, row_string(row, "type"), name)
+	password := password_mint(user, account, row_string(row, "type"), name)
 	if password == "" {
 		return sl_error(fn, "cannot mint a password")
 	}
@@ -1409,12 +1434,12 @@ func api_account_password(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 
 // password_mint makes a password token for an account: stored hashed, with the
 // SCRAM forms an XMPP server needs kept from the start.
-func password_mint(user *User, app string, account string, network string, name string) string {
+func password_mint(user *User, account string, network string, name string) string {
 	password := token_generate()
 	if password == "" {
 		return ""
 	}
-	password_store(user, app, account, network, name, password)
+	password_store(user, account, network, name, password)
 	return password
 }
 
@@ -1422,8 +1447,10 @@ func password_mint(user *User, app string, account string, network string, name 
 // ones it makes; a registration in development gives its own (clients.go).
 // Its SCRAM form is the server's (RFC 5802 3): for each hash, the stored key
 // a client's proof is checked against and the server key the server signs
-// with, from which no client's proof can be made.
-func password_store(user *User, app string, account string, network string, name string, password string) {
+// with, from which no client's proof can be made. It is kept under no app, as
+// a sign-in is: it opens no app's routes, and the account's own Sessions page
+// lists and revokes it (token_list_kind, mochi.token.delete).
+func password_store(user *User, account string, network string, name string, password string) {
 	// One salt for all of an account's passwords: a SCRAM exchange names
 	// the salt before the client proves which password it holds, so the
 	// server can try each only where they share it.
@@ -1443,8 +1470,8 @@ func password_store(user *User, app string, account string, network string, name
 		"sha1":       keys(sha1.New),
 		"sha256":     keys(sha256.New),
 	}
-	db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires, kind, account, network, scram) values (?, ?, ?, ?, '[]', '', '', ?, 0, ?, ?, ?, ?)",
-		token_hash(password), user.UID, app, name, now(), token_password, account, network, json_encode(scram))
+	db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires, kind, account, network, scram) values (?, ?, '', ?, '[]', '', '', ?, 0, ?, ?, ?, ?)",
+		token_hash(password), user.UID, name, now(), token_password, account, network, json_encode(scram))
 	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, 0)", token_hash(password), user.UID)
 }
 
@@ -1488,31 +1515,36 @@ func account_by_address(network string, address string) (*User, map[string]any) 
 	return user, row
 }
 
-// account_by_did finds the hosted Bluesky account with a DID, across the
-// server's users.
+// account_by_did finds the hosted Bluesky account with a DID, of an active
+// user, through the registry of the identities the server holds
+// (atproto_register): one lookup, then that user's account.
 func account_by_did(did string) (*User, map[string]any) {
-	rows, _ := db_open("db/users.db").rows("select uid from users where status='active'")
-	for _, row := range rows {
-		user := user_by_uid(row_string(row, "uid"))
-		if user == nil {
-			continue
-		}
-		for _, account := range accounts_hosted(user, "bluesky") {
-			if account_data(account)["did"] == did {
-				return user, account
-			}
-		}
+	row, _ := networks_database().row("select account, user from identities where did=?", did)
+	if row == nil {
+		return nil, nil
 	}
-	return nil, nil
+	user := user_by_uid(row_string(row, "user"))
+	if user == nil || user.Status != "active" || user.Suspended {
+		return nil, nil
+	}
+	account := account_hosted_get(user, row_string(row, "account"))
+	if account == nil || account["type"] != "bluesky" || atproto_did(account) != did {
+		return nil, nil
+	}
+	return user, account
 }
 
 // password_check verifies a password typed to a protocol against the minted
 // passwords of the account an address names on a network, and answers the
 // user, the account and the password, whose name is its device's and whose
-// hash a sign-in made with it keeps. The password's use is recorded.
+// hash a sign-in made with it keeps. The password's use is recorded. What is
+// not a minted password is refused before the address is looked for.
 func password_check(network string, address string, password string) (*User, map[string]any, *Token) {
+	if !strings.HasPrefix(password, "mochi-") {
+		return nil, nil, nil
+	}
 	user, row := account_by_address(network, address)
-	if user == nil || !strings.HasPrefix(password, "mochi-") {
+	if user == nil {
 		return nil, nil, nil
 	}
 	t := token_lookup(password)
@@ -1660,19 +1692,106 @@ func number_identifier(user *User, kind string, number int64) string {
 }
 
 // signin_scopes_check reports whether a token holds a scope, for the engines:
-// the scope itself, or a wider one that covers it on the network.
+// the scope itself, or a wider one that covers it on the network: read for
+// read:statuses, urn:matrix:client:api:* for what is under it. On the AT
+// Protocol transition:generic covers every rpc:, repo: and blob: scope but
+// the chat service's methods, which transition:chat.bsky covers, an rpc:
+// scope covers the methods and the service it names (signin_rpc), and a
+// blob: scope the media types it names (signin_blob_covers). No scope covers
+// every other, and "transition", "rpc" and "blob" alone cover nothing.
 func signin_scopes_check(t *Token, scope string) bool {
+	chat := strings.HasPrefix(scope, "rpc:chat.bsky.")
 	for _, held := range t.Scopes {
 		switch {
-		case held == scope, held == "*":
+		case held == scope:
 			return true
+		case held == "transition:generic" && (strings.HasPrefix(scope, "repo:") || strings.HasPrefix(scope, "blob:") || (strings.HasPrefix(scope, "rpc:") && !chat)):
+			return true
+		case (held == "blob" || strings.HasPrefix(held, "blob:") || strings.HasPrefix(held, "blob?")) && strings.HasPrefix(scope, "blob:"):
+			if signin_blob_covers(held, strings.TrimPrefix(scope, "blob:")) {
+				return true
+			}
+		case held == "transition:chat.bsky" && chat:
+			return true
+		case held == "rpc" || strings.HasPrefix(held, "rpc:") || strings.HasPrefix(held, "rpc?"):
+			if signin_rpc_covers(held, scope) {
+				return true
+			}
+		case held == "transition":
 		case strings.HasPrefix(scope, held+":"):
-			return true
-		case held == "transition:generic" && (strings.HasPrefix(scope, "rpc:") || strings.HasPrefix(scope, "repo:")):
 			return true
 		case strings.HasSuffix(held, ":*") && strings.HasPrefix(scope, strings.TrimSuffix(held, "*")):
 			return true
 		}
 	}
 	return false
+}
+
+// signin_rpc reads an rpc: scope: the methods it names and the service, from
+// rpc:<method>?aud=<service> or rpc?lxm=<method>&lxm=...&aud=<service>, or
+// false for one that names no method or not one service.
+func signin_rpc(scope string) ([]string, string, bool) {
+	rest, ok := strings.CutPrefix(scope, "rpc")
+	if !ok {
+		return nil, "", false
+	}
+	positional, query, _ := strings.Cut(rest, "?")
+	var methods []string
+	if positional != "" {
+		method, ok := strings.CutPrefix(positional, ":")
+		if !ok || method == "" {
+			return nil, "", false
+		}
+		methods = append(methods, method)
+	}
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return nil, "", false
+	}
+	methods = append(methods, values["lxm"]...)
+	if len(methods) == 0 || len(values["aud"]) != 1 || values["aud"][0] == "" {
+		return nil, "", false
+	}
+	return methods, values["aud"][0], true
+}
+
+// signin_blob_covers says whether a held blob: scope covers an upload of a
+// media type: blob:<pattern> or blob?accept=<pattern>&accept=..., each pattern
+// a type, a major type with /*, or */*. An upload of no declared type ("*/*")
+// is covered by */* alone.
+func signin_blob_covers(held string, media string) bool {
+	var patterns []string
+	if pattern, ok := strings.CutPrefix(held, "blob:"); ok {
+		patterns = []string{pattern}
+	} else if query, ok := strings.CutPrefix(held, "blob?"); ok {
+		values, err := url.ParseQuery(query)
+		if err != nil {
+			return false
+		}
+		patterns = values["accept"]
+	}
+	major, _, _ := strings.Cut(media, "/")
+	for _, pattern := range patterns {
+		if pattern == "*/*" || pattern == media || (major != "*" && pattern == major+"/*") {
+			return true
+		}
+	}
+	return false
+}
+
+// signin_rpc_covers says whether a held rpc: scope covers a wanted one: each
+// method wanted is named or "*", and the service is the one wanted or "*". A
+// scope naming every method of every service covers nothing.
+func signin_rpc_covers(held string, scope string) bool {
+	methods, service, ok := signin_rpc(held)
+	wanted, audience, valid := signin_rpc(scope)
+	if !ok || !valid || (service != "*" && service != audience) {
+		return false
+	}
+	for _, method := range wanted {
+		if !slices.Contains(methods, method) && !(slices.Contains(methods, "*") && service != "*") {
+			return false
+		}
+	}
+	return true
 }

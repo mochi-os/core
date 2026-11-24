@@ -325,6 +325,63 @@ func TestDomainMatchesWildcard(t *testing.T) {
 	}
 }
 
+// TestDomainCheckedAsDialled: a host is checked in the form the transport
+// dials. Go lowercases U+0130 to a plain i, while the transport looks a
+// non-ASCII name up in its IDNA form, so gİthub.com is xn--github-qyd.com and
+// a grant for github.com never admits it. An ASCII host is dialled as
+// written, so an underscore or an IP literal, which IDNA refuses, still
+// passes; a non-ASCII host IDNA refuses is refused.
+func TestDomainCheckedAsDialled(t *testing.T) {
+	setup_test_data_dir(t)
+	defer cleanup_test_data_dir(t)
+
+	for raw, want := range map[string]string{
+		"https://gİthub.com/x":          "xn--github-qyd.com",
+		"https://g%C4%B0thub.com/x":     "xn--github-qyd.com",
+		"https://GitHub.com./x":         "github.com",
+		"https://my_host.example.com/x": "my_host.example.com",
+		"http://[::1]:8080/x":           "::1",
+	} {
+		if got, err := domain_extract(raw); err != nil || got != want {
+			t.Errorf("domain_extract(%q) = %q, %v, want %q", raw, got, err, want)
+		}
+	}
+	for _, raw := range []string{"https://gİt_hub.com/x", "https://github.com../x"} {
+		if got, err := domain_extract(raw); err == nil {
+			t.Errorf("domain_extract(%q) = %q, want an error", raw, got)
+		}
+	}
+	for _, tt := range []struct {
+		permission string
+		request    string
+		want       bool
+	}{
+		{"github.com", "gİthub.com", false},
+		{"github.com", "api.gİthub.com", false},
+		{"xn--github-qyd.com", "gİthub.com", true},
+		{"github.com", "github。com", true},
+		{"github.com", "github.com.", true},
+		{"github.com", "", false},
+		{"", "", false},
+	} {
+		if got := domain_matches(tt.permission, tt.request); got != tt.want {
+			t.Errorf("domain_matches(%q, %q) = %v, want %v", tt.permission, tt.request, got, tt.want)
+		}
+	}
+
+	user := create_permission_test_user(t, "u1")
+	app := create_external_app("test-app")
+	thread := create_test_thread(user, app)
+	fn := sl.NewBuiltin("test", nil)
+	permission_grant(user, app.id, "url:github.com")
+	if err := require_permission_url(thread, fn, "https://gİthub.com/user/repo"); err == nil {
+		t.Error("THE POINT: a grant for github.com admitted gİthub.com, dialled as xn--github-qyd.com")
+	}
+	if err := require_permission_url(thread, fn, "https://GitHub.com/user/repo"); err != nil {
+		t.Errorf("a grant for github.com refused GitHub.com: %v", err)
+	}
+}
+
 // =============================================================================
 // Internal App Bypass Tests
 // =============================================================================
@@ -2664,13 +2721,18 @@ func TestTokensCreateGateRefusesUngrantedApp(t *testing.T) {
 func TestAPIUserCountFilters(t *testing.T) {
 	create_test_users_db(t)
 	db := db_open("db/users.db")
-	for _, row := range [][]string{
-		{"a1", "a1@example.com", "administrator", "active"},
-		{"a2", "a2@example.com", "administrator", "suspended"},
-		{"u1", "u1@example.com", "user", "active"},
-		{"u2", "u2@example.org", "user", "active"},
+	// a2 is suspended and in the middle of its life, as db_upgrade_34 leaves
+	// an account suspended before it: the two are separate columns.
+	for _, row := range []struct {
+		uid, username, role string
+		suspended           int
+	}{
+		{"a1", "a1@example.com", "administrator", 0},
+		{"a2", "a2@example.com", "administrator", 1},
+		{"u1", "u1@example.com", "user", 0},
+		{"u2", "u2@example.org", "user", 0},
 	} {
-		db.exec("insert into users (uid, username, role, status) values (?, ?, ?, ?)", row[0], row[1], row[2], row[3])
+		db.exec("insert into users (uid, username, role, status, suspended) values (?, ?, ?, 'active', ?)", row.uid, row.username, row.role, row.suspended)
 	}
 	user := create_test_admin(t, "a1")
 	app := create_external_app("test-app")
@@ -2701,7 +2763,10 @@ func TestAPIUserCountFilters(t *testing.T) {
 		t.Errorf("role: %d, want 2", n)
 	}
 	if n := count(nil, kw("role", "administrator", "status", "active")); n != 1 {
-		t.Errorf("role+status: %d, want 1", n)
+		t.Errorf("THE POINT: role+status: %d, want 1; a suspended administrator is not an active one", n)
+	}
+	if n := count(nil, kw("status", "suspended")); n != 1 {
+		t.Errorf("THE POINT: status=suspended: %d, want 1, the status mochi.user.list reports it with", n)
 	}
 	if n := count(sl.Tuple{sl.String("example.com")}, kw("role", "user")); n != 1 {
 		t.Errorf("query+role: %d, want 1", n)

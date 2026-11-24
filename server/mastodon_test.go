@@ -447,3 +447,99 @@ func TestMastodonMobileLink(t *testing.T) {
 		t.Errorf("stash = %v", stash)
 	}
 }
+
+// TestMastodonStepupProvesTheBeginningSession: a step-up through a linked
+// Mastodon account accrues to the session that began it, and only on that
+// session's own device. A web return proves it only in a browser holding that
+// session; a native app's return, from a browser that holds none, carries a
+// code the app redeems from the beginning session.
+func TestMastodonStepupProvesTheBeginningSession(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_mastodon_fake(t)
+	subject := fake.server.URL + "/@alice"
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, created) values (?, 'mastodon', ?, 1)", alice.UID, subject)
+	sessions := db_open("db/sessions.db")
+	cookie := login_create(alice.UID, "", "")
+	began := session_hash(cookie)
+	challenge := strings.Repeat("c", 43)
+
+	begin := func(scheme string) (oauth_state, string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/settings/-/user/account/oauth/verify/begin", nil)
+		consent, nonce, err := linked_reauthentication_begin(c, oauth_providers()["mastodon"], alice, challenge, began, scheme)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		_, st := oauth_only_ceremony(t)
+		sessions.exec("delete from ceremonies where type='oauth'")
+		if st.Session != began {
+			t.Errorf("THE POINT: the ceremony recorded session %q, want the beginning one", st.Session)
+		}
+		address, err := url.Parse(consent)
+		if err != nil || address.Query().Get("code_challenge") == "" {
+			t.Fatalf("consent = %q", consent)
+		}
+		fake.lock.Lock()
+		fake.challenge = address.Query().Get("code_challenge")
+		fake.lock.Unlock()
+		return st, nonce
+	}
+	callback := func(st oauth_state, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		back := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(back)
+		c.Request = httptest.NewRequest("GET", "/_/auth/oauth/mastodon/callback", nil)
+		for _, each := range cookies {
+			c.Request.AddCookie(each)
+		}
+		linked_reauthenticate(c, "mastodon", &st, alice.UID, "code-1", "")
+		return back
+	}
+	proved := func() bool {
+		found, _ := sessions.exists("select 1 from reauthentication where user=? and methods like '%oauth%'", alice.UID)
+		return found
+	}
+
+	// A web return in a browser holding no session of ours proves nothing.
+	st, _ := begin("")
+	callback(st)
+	if proved() {
+		t.Error("THE POINT: a consent finished in a browser without the beginning session proved it")
+	}
+
+	// The same return in the browser holding the beginning session proves it.
+	st, _ = begin("")
+	callback(st, &http.Cookie{Name: "session", Value: cookie})
+	if found, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, began); !found {
+		t.Error("THE POINT: the proof did not accrue to the session that began the step-up")
+	}
+	sessions.exec("delete from reauthentication")
+	sessions.exec("delete from ceremonies")
+
+	// A native return proves nothing by itself: it carries a code to the app.
+	st, nonce := begin("mochi")
+	if nonce == "" || nonce != st.Return.Nonce {
+		t.Fatalf("native begin answered nonce %q, ceremony holds %q", nonce, st.Return.Nonce)
+	}
+	back := callback(st)
+	location, err := url.Parse(back.Header().Get("Location"))
+	if back.Code != http.StatusFound || err != nil || location.Scheme != "mochi" || location.Opaque != oauth_verify_return {
+		t.Fatalf("native return = %d %q, want a redirect to mochi:%s", back.Code, back.Header().Get("Location"), oauth_verify_return)
+	}
+	code := location.Query().Get("code")
+	if code == "" || location.Query().Get("nonce") != nonce {
+		t.Fatalf("native return %q carries no code or the wrong nonce", back.Header().Get("Location"))
+	}
+	if proved() {
+		t.Error("THE POINT: the native return proved the step-up before the app redeemed its code")
+	}
+	result := oauth_reauthentication_redeem(alice, began, challenge, code)
+	if result == nil {
+		t.Fatal("THE POINT: the beginning session could not redeem the native return's code")
+	}
+	if found, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, began); !found {
+		t.Errorf("redeem answered %v, and the oauth factor did not accrue to the beginning session", result)
+	}
+}

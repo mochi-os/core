@@ -266,6 +266,222 @@ func TestDavClientKeepsTheCredentialToTheAccount(t *testing.T) {
 	}
 }
 
+// TestDavClientComparesOriginsAsDialled: an origin is compared in the form
+// the transport dials it. Go lowercases U+0130 to a plain i while the
+// transport looks a non-ASCII name up in its IDNA form, so
+// caldav.fastmaİl.com is caldav.xn--fastmail-u0e.com and never the account's
+// caldav.fastmail.com, nor p01-caldav.İcloud.com a host under icloud.com. A
+// default port and a fully qualified name's trailing dot spell the same
+// origin as the name alone, wherever the origin is written.
+func TestDavClientComparesOriginsAsDialled(t *testing.T) {
+	client := func(address string, origins ...string) *dav_client {
+		t.Helper()
+		account := dav_client_test_account(address)
+		account["data"] = json_encode(map[string]any{"url": address, "username": "u", "password": "p", "origins": origins})
+		c, err := dav_client_for(&User{UID: "u-sync"}, account)
+		if err != nil {
+			t.Fatalf("client for %s: %v", address, err)
+		}
+		return c
+	}
+	fastmail := client("https://caldav.fastmail.com/dav/")
+	apple, err := dav_client_for(&User{UID: "u-sync"}, map[string]any{"id": "acc-a", "type": "apple", "data": json_encode(map[string]any{"username": "u", "password": "p"})})
+	if err != nil {
+		t.Fatalf("apple client: %v", err)
+	}
+	for _, tt := range []struct {
+		client  *dav_client
+		address string
+		want    bool
+	}{
+		{fastmail, "https://caldav.fastmaİl.com/x.ics", false},
+		{fastmail, "https://caldav.fastma%C4%B0l.com/x.ics", false},
+		{apple, "https://p01-caldav.İcloud.com/1/calendars/", false},
+		{client("https://caldav.xn--fastmail-u0e.com/"), "https://caldav.fastmaİl.com/x.ics", true},
+		{fastmail, "https://CALDAV.fastmail.com/x.ics", true},
+		{fastmail, "https://caldav.fastmail.com:443/x.ics", true},
+		{fastmail, "https://caldav.fastmail.com./x.ics", true},
+		{fastmail, "https://caldav.fastmail.com.:443/x.ics", true},
+		{fastmail, "https://caldav.fastmail.com:8443/x.ics", false},
+		{client("http://cal.example.org/dav/"), "http://cal.example.org:80/x.ics", true},
+		{client("http://cal.example.org/dav/"), "https://cal.example.org:443/x.ics", true},
+		{client("https://cal.example.org:443/dav/"), "https://cal.example.org/x.ics", true},
+		{client("https://cal.example.org/", "https://Other.example.org.:443"), "https://other.example.org/cal/", true},
+	} {
+		u, err := url.Parse(tt.address)
+		if err != nil {
+			t.Fatalf("parse %s: %v", tt.address, err)
+		}
+		if got := tt.client.allowed(u); got != tt.want {
+			t.Errorf("%s allowed %s = %v, want %v", dav_client_origin(tt.client.base), tt.address, got, tt.want)
+		}
+	}
+	if got := apple.learn("https://P42-caldav.icloud.com.:443/1/"); got != "https://p42-caldav.icloud.com" {
+		t.Errorf("learned origin = %q, want the one spelling https://p42-caldav.icloud.com", got)
+	}
+	if got := apple.learn("https://[::1]:8443/1/"); got != "https://[::1]:8443" {
+		t.Errorf("learned origin = %q, want https://[::1]:8443", got)
+	}
+	if u, _ := url.Parse("https://gİt_hub.com/"); dav_client_origin(u) != "" {
+		t.Errorf("a host IDNA refuses has origin %q, want none", dav_client_origin(u))
+	}
+
+	// Discovery records a calendar's origin unless the provider's domain
+	// covers it, judged as dialled: p02-caldav.İcloud.com is not under
+	// icloud.com, so its origin is recorded, the only one that is.
+	private_endpoints_allowed(t)
+	multistatus := func(body string) string {
+		return `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">` + body + `</D:multistatus>`
+	}
+	calendar := func(href string) string {
+		return `<D:response><D:href>` + href + `</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+	}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusMultiStatus)
+		switch r.URL.Path {
+		case "/":
+			w.Write([]byte(multistatus(`<D:response><D:href>/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>/principals/me/</D:href></D:current-user-principal><C:calendar-home-set><D:href>/home/</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		case "/principals/me/":
+			w.Write([]byte(multistatus(`<D:response><D:href>/principals/me/</D:href><D:propstat><D:prop><C:calendar-home-set><D:href>/home/</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		case "/home/":
+			w.Write([]byte(multistatus(calendar("https://p01-caldav.icloud.com/1/work/") + calendar("https://p02-caldav.İcloud.com/1/home/"))))
+		}
+	}))
+	defer provider.Close()
+	apple.base, _ = url.Parse(provider.URL + "/")
+	if list, err := apple.calendars(context.Background()); err != nil || len(list) != 2 {
+		t.Fatalf("discovery = %+v, %v", list, err)
+	}
+	if len(apple.found) != 1 || !strings.HasPrefix(apple.found[0], "https://p02-caldav.xn--") {
+		t.Errorf("found = %v, want only p02-caldav.İcloud.com's origin, as dialled", apple.found)
+	}
+}
+
+// TestDavClientRefusesAnHrefWithNoOriginAtOnce: an href naming no http or
+// https origin - empty, relative, another scheme, a host IDNA refuses - can
+// never be the account's, so it is refused before any request, without the
+// discovery an origin not yet recorded earns.
+func TestDavClientRefusesAnHrefWithNoOriginAtOnce(t *testing.T) {
+	private_endpoints_allowed(t)
+	served := 0
+	own := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served++
+		http.NotFound(w, r)
+	}))
+	defer own.Close()
+	host := strings.TrimPrefix(own.URL, "http://")
+	for _, href := range []string{"", "cal/", "/cal/", "webcal://" + host + "/cal/", "mailto:someone@example.org", "https://gİt_hub.com/cal/"} {
+		client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(own.URL+"/"))
+		if err != nil {
+			t.Fatalf("client: %v", err)
+		}
+		served = 0
+		if _, _, err := client.status(context.Background(), href); err == nil || err.Error() != "transport" {
+			t.Errorf("status of %q = %v, want transport", href, err)
+		}
+		if served != 0 {
+			t.Errorf("THE POINT: %q cost %d requests to the account's server before it was refused", href, served)
+		}
+	}
+}
+
+// TestDavClientUpgradesTheServersHttpHrefs: a server behind a TLS proxy may
+// write absolute http hrefs for its own host. For an account set up over
+// https such an href is requested over https, when that is an origin of the
+// account's, so discovery and the calls on its calendars work; an http href
+// is never sent the credential over http.
+func TestDavClientUpgradesTheServersHttpHrefs(t *testing.T) {
+	private_endpoints_allowed(t)
+	multistatus := func(body string) string {
+		return `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/">` + body + `</D:multistatus>`
+	}
+	plain := ""
+	var seen []string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusMultiStatus)
+		switch r.URL.Path {
+		case "/dav/":
+			w.Write([]byte(multistatus(`<D:response><D:href>` + plain + `/dav/</D:href><D:propstat><D:prop><D:current-user-principal><D:href>` + plain + `/principals/me/</D:href></D:current-user-principal></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		case "/principals/me/":
+			w.Write([]byte(multistatus(`<D:response><D:href>` + plain + `/principals/me/</D:href><D:propstat><D:prop><C:calendar-home-set><D:href>` + plain + `/home/</D:href></C:calendar-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		case "/home/":
+			w.Write([]byte(multistatus(`<D:response><D:href>` + plain + `/home/work/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype><D:displayname>Work</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		case "/home/work/":
+			w.Write([]byte(multistatus(`<D:response><D:href>` + plain + `/home/work/</D:href><D:propstat><D:prop><CS:getctag>c1</CS:getctag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)))
+		}
+	}))
+	defer server.Close()
+	plain = "http://" + strings.TrimPrefix(server.URL, "https://")
+	client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(server.URL+"/dav/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	client.http = server.Client()
+	client.http.CheckRedirect = func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }
+	ctx := context.Background()
+	list, err := client.calendars(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("THE POINT: discovery through the server's own http hrefs: %+v, %v (served %v)", list, err, seen)
+	}
+	if ctag, _, err := client.status(ctx, list[0].Href); err != nil || ctag != "c1" {
+		t.Errorf("status of the calendar %s = %q, %v", list[0].Href, ctag, err)
+	}
+	if len(seen) != 4 {
+		t.Errorf("served %v, want the three discovery steps and the status", seen)
+	}
+	for _, request := range seen {
+		if !strings.HasSuffix(request, " Basic dTpw") {
+			t.Errorf("%s carried no credential", request)
+		}
+	}
+
+	// The https form of an http href is tried, never the http form: here
+	// the account's host speaks only http, so nothing is sent.
+	var clear []string
+	insecure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clear = append(clear, r.Method+" "+r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusMultiStatus)
+	}))
+	defer insecure.Close()
+	secure, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account("https://"+strings.TrimPrefix(insecure.URL, "http://")+"/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if _, _, err := secure.status(ctx, insecure.URL+"/cal/"); err == nil || err.Error() != "transport" {
+		t.Errorf("status of an http href on an https account's host that speaks only http = %v, want transport", err)
+	}
+	if len(clear) != 0 {
+		t.Errorf("the credential went over http: %v", clear)
+	}
+
+	// The https form of http://host and http://host:80 is https://host; an
+	// http href on another origin, or on an account set up over http, stays.
+	account, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account("https://caldav.example.com/dav/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	unsecured, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account("http://caldav.example.com/dav/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	for _, tt := range []struct {
+		client  *dav_client
+		address string
+		want    string
+	}{
+		{account, "http://caldav.example.com/cal/", "https://caldav.example.com/cal/"},
+		{account, "http://caldav.example.com:80/cal/", "https://caldav.example.com/cal/"},
+		{account, "http://other.example.com/cal/", "http://other.example.com/cal/"},
+		{unsecured, "http://caldav.example.com/cal/", "http://caldav.example.com/cal/"},
+	} {
+		u, _ := url.Parse(tt.address)
+		if got := tt.client.upgrade(u).String(); got != tt.want {
+			t.Errorf("%s upgraded %s to %s, want %s", dav_client_origin(tt.client.base), tt.address, got, tt.want)
+		}
+	}
+}
+
 // TestDavClientDiscoveryFollowsTheServersRedirect: a well-known path on the
 // address the user typed commonly redirects to the provider's own host.
 // Discovery starts from the account's address, never from an app's href, so

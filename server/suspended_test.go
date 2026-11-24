@@ -33,15 +33,19 @@ func suspended_env(t *testing.T) {
 		"methods text not null default ''",
 		"disabled text not null default ''",
 		"status text not null default 'active'",
+		"suspended integer not null default 0",
 	} {
 		users.exec("alter table users add column " + column)
 	}
-	for _, account := range []struct{ uid, username, status string }{
-		{"u-suspended", "suspended@example.com", "suspended"},
-		{"u-active", "active@example.com", "active"},
+	for _, account := range []struct {
+		uid, username string
+		suspended     int
+	}{
+		{"u-suspended", "suspended@example.com", 1},
+		{"u-active", "active@example.com", 0},
 	} {
-		users.exec("insert into users (uid, username, role, status, created, updated) values (?, ?, 'user', ?, ?, ?)",
-			account.uid, account.username, account.status, now(), now())
+		users.exec("insert into users (uid, username, role, suspended, created, updated) values (?, ?, 'user', ?, ?, ?)",
+			account.uid, account.username, account.suspended, now(), now())
 		users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'person', ?)",
 			"entity-"+account.uid, "fingerprint-"+account.uid, account.uid, account.username)
 	}
@@ -162,15 +166,25 @@ func TestLiveSuspendedChecksAreLeftAlone(t *testing.T) {
 
 	user := user_by_username("suspended@example.com")
 	if user == nil {
-		t.Fatal("user_by_username hid a suspended account; the status check in web_auth_totp is now dead too")
+		t.Fatal("user_by_username hid a suspended account; the suspension check in web_auth_totp is now dead too")
 	}
-	if user.Status != "suspended" {
-		t.Errorf("user_by_username returned status %q, want suspended", user.Status)
+	if !user.Suspended || user_status(user) != "suspended" {
+		t.Errorf("user_by_username returned suspended %v, status %q, want a suspended account", user.Suspended, user_status(user))
 	}
 
+	// Suspension is its own column, so the status of a suspended account is
+	// where it is in its life, and a check on it never sees a suspension. The
+	// check stands after the code is verified, so it says nothing to a caller
+	// who does not have the code (TestTotpSuspensionOnlyAfterTheRightCode).
 	body := function_body(t, "authentication.go", "func web_auth_totp(")
-	if !strings.Contains(body, `Status == "suspended"`) {
-		t.Error("web_auth_totp no longer checks the status, but its lookup does not filter suspended accounts, so one can now complete TOTP login")
+	if strings.Contains(body, `Status == "suspended"`) {
+		t.Error(`web_auth_totp checks Status == "suspended", which no account has: suspension is users.suspended`)
+	}
+	verify, suspended := strings.Index(body, "totp_verify("), strings.Index(body, "user_suspended(user.UID)")
+	if suspended < 0 {
+		t.Error("web_auth_totp no longer checks for a suspension, but its lookup does not filter suspended accounts, so one can now complete TOTP login")
+	} else if verify < 0 || suspended < verify {
+		t.Error("web_auth_totp answers a suspension before the code is verified")
 	}
 }
 

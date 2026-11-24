@@ -623,6 +623,12 @@ func TestBlocks(t *testing.T) {
 	if err := host_allowed(alice, "fediverse", "notspam.example"); err != nil {
 		t.Errorf("a sibling domain is refused: %v", err)
 	}
+	// Spellings the transport dials as the blocked host are blocked too.
+	for _, spelling := range []string{"ｓpam.example", "spam。example", "SPAM.example.", "a.b.Ｓpam.example"} {
+		if err := host_allowed(alice, "fediverse", spelling); err == nil {
+			t.Errorf("THE POINT: %q, dialled as the blocked spam.example, is allowed", spelling)
+		}
+	}
 	if err := host_allowed(nil, "fediverse", "spam.example"); err != nil {
 		t.Errorf("the user's block applied to the server: %v", err)
 	}

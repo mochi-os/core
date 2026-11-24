@@ -447,7 +447,7 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 			case "deleted":
 				// The rest of core's schema, which a purge goes through.
 				db_create()
-				if _, err := user_purge_local(env.bob.UID); err != nil {
+				if _, err := user_delete(env.bob.UID); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -534,6 +534,64 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestNetworkStrangerShare: a stranger at one address spends no more than
+// their share of the budget for requests strangers cause to a host, and one
+// refused at their share leaves the host's budget as it was, for the others;
+// an IPv6 address counts by its /64; the server's own requests are apart.
+func TestNetworkStrangerShare(t *testing.T) {
+	create_activitypub_test_env(t)
+	saved, saved_share := rate_limit_provoked, network_share
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	network_share = 2
+	t.Cleanup(func() { rate_limit_provoked, network_share = saved, saved_share })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(server.Close)
+	send := func(ctx context.Context) error {
+		t.Helper()
+		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL, nil)
+		response, err := network_request(ctx, nil, "", request, 0)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	var limited *RateLimitError
+	one := network_stranger(context.Background(), "198.51.100.1")
+	for i := range 2 {
+		if err := send(one); err != nil {
+			t.Fatalf("request %d of the first address: %v", i, err)
+		}
+	}
+	if err := send(one); !errors.As(err, &limited) || !strings.Contains(err.Error(), "198.51.100.1") {
+		t.Errorf("THE POINT: a request past one address's share: %v, want refused", err)
+	}
+	two := network_stranger(context.Background(), "198.51.100.2")
+	for i := range 2 {
+		if err := send(two); err != nil {
+			t.Errorf("THE POINT: request %d of another address after the first spent its share: %v", i, err)
+		}
+	}
+	if err := send(network_stranger(context.Background(), "198.51.100.3")); !errors.As(err, &limited) {
+		t.Errorf("the host's budget for strangers, spent by two shares: %v, want refused", err)
+	}
+	if err := send(context.Background()); err != nil {
+		t.Errorf("the server's own request after strangers spent theirs: %v", err)
+	}
+
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	for i, address := range []string{"2001:db8:1:2::1", "2001:db8:1:2::ffff"} {
+		if err := send(network_stranger(context.Background(), address)); err != nil {
+			t.Fatalf("request %d from the /64: %v", i, err)
+		}
+	}
+	if err := send(network_stranger(context.Background(), "2001:db8:1:2:abcd::9")); !errors.As(err, &limited) {
+		t.Errorf("THE POINT: a third address of one /64 past its share: %v, want refused", err)
+	}
+	if err := send(network_stranger(context.Background(), "2001:db8:1:3::1")); err != nil {
+		t.Errorf("another /64: %v", err)
 	}
 }
 

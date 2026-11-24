@@ -4,14 +4,16 @@
 // This file is part of Mochi, licensed under the GNU AGPL v3 with the Mochi
 // Application Interface Exception - see license.txt and license-exception.md.
 //
-// Handlers run only on the admin listener, registered in admin_linux.go.
+// Handlers run only on the admin listener, registered in admin_routes.go.
 
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"core/common/ini"
@@ -108,6 +110,50 @@ func admin_restart(c *gin.Context) {
 	default:
 		respond_error(c, http.StatusConflict, "shutdown_in_progress", "errors.shutdown_in_progress", nil)
 	}
+}
+
+// admin_administrator is POST /_/admin/administrator?user=<username>: it gives
+// the named user the administrator role. It is the operator's way back to an
+// administrator for a server that has none - the first signup takes the role
+// only while the server has no users, and nothing in the product promotes
+// anyone without an administrator (api_user_update). Recorded in the audit log
+// as an escalation by the operator, beside the socket's own row.
+func admin_administrator(c *gin.Context) {
+	name := strings.TrimSpace(c.Query("user"))
+	if name == "" {
+		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+		return
+	}
+	users := db_open("db/users.db")
+	u := &User{}
+	found := users.scan(u, "select uid, username, role, methods, disabled, status from users where username=?", name)
+	if !found {
+		if canonical := email_address(name); canonical != "" && canonical != name {
+			found = users.scan(u, "select uid, username, role, methods, disabled, status from users where username=?", canonical)
+		}
+	}
+	if !found {
+		respond_error(c, http.StatusNotFound, "user_not_found", "errors.user_not_found", nil)
+		return
+	}
+	// A placeholder is deleted if its restore fails, and takes its role from
+	// nothing the operator sees.
+	if u.Status == "pending-restore" {
+		respond_error(c, http.StatusConflict, "account_restoring", "errors.account_restoring", nil)
+		return
+	}
+	if u.Role == "administrator" {
+		c.JSON(http.StatusOK, gin.H{"user": u.Username, "role": u.Role, "changed": false})
+		return
+	}
+	users.exec("update users set role='administrator' where uid=?", u.UID)
+	// An administrator's storage is exempt and never measured, so a figure
+	// kept from before the promotion would hold them to the quota.
+	storage_forget(u.UID)
+	peer, _, _ := audit_peer_identity(c.Request.Context())
+	audit_admin_escalation(fmt.Sprintf("operator:%d", peer), u.UID, "promote")
+	info("Admin: %q given the administrator role by the operator", u.Username)
+	c.JSON(http.StatusOK, gin.H{"user": u.Username, "role": "administrator", "changed": true})
 }
 
 // admin_migrate opens every installed app's data DB for every user, running any

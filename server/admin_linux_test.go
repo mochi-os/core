@@ -271,3 +271,107 @@ func TestSnapshotSkipsRunAndCache(t *testing.T) {
 		t.Errorf("snapshot_skip does not match the top-level ephemeral directories exactly")
 	}
 }
+
+// snapshot_test_files writes the given files under the data directory.
+func snapshot_test_files(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestSnapshotLeavesUsersFilesAlone. The reaper took every *.db.backup with no
+// *.db beside it for an orphaned snapshot, attachments included, and the
+// snapshot took every *.db for a database.
+func TestSnapshotLeavesUsersFilesAlone(t *testing.T) {
+	tmp := test_bare_directory(t)
+	if err := os.MkdirAll(filepath.Join(tmp, "run"), 0750); err != nil {
+		t.Fatal(err)
+	}
+	make_test_db(t, filepath.Join(tmp, "db", "users.db"))
+	make_test_db(t, filepath.Join(tmp, "users", "u1", "feeds", "db", "feeds.db"))
+	snapshot_test_files(t, tmp, map[string]string{
+		"users/u1/feeds/files/1_site.db.backup": "a user's dump",
+		"users/u1/feeds/files/2_old.db.snap":    "a user's notes",
+		"users/u1/feeds/files/Thumbs.db":        "not SQLite",
+		"apps/feeds/1.0/shipped.db":             "not SQLite",
+	})
+
+	out := snapshot_in_place()
+
+	for _, name := range []string{"users/u1/feeds/files/1_site.db.backup", "users/u1/feeds/files/2_old.db.snap"} {
+		if !file_exists(filepath.Join(tmp, filepath.FromSlash(name))) {
+			t.Errorf("THE POINT: the snapshot deleted the user's %s", name)
+		}
+	}
+	if file_exists(filepath.Join(tmp, "users", "u1", "feeds", "files", "Thumbs.db.backup")) || len(out.Errors) > 0 {
+		t.Errorf("THE POINT: a user's Thumbs.db was taken for a database: %v", out.Errors)
+	}
+	if out.Dbs != 2 || out.Reaped != 0 {
+		t.Errorf("CONTROL: %d databases snapshotted and %d reaped, want 2 and 0", out.Dbs, out.Reaped)
+	}
+}
+
+// TestBackupArchivesUsersFilesVerbatim. The archive left out every *.db that
+// had no snapshot, and wrote every *.backup or *.snap without its suffix,
+// attachments included: Thumbs.db was missing from it and notes.backup
+// arrived as notes.
+func TestBackupArchivesUsersFilesVerbatim(t *testing.T) {
+	tmp := test_bare_directory(t)
+	if err := os.MkdirAll(run_dir(), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	make_test_db(t, filepath.Join(tmp, "db", "users.db"))
+	files := map[string]string{
+		"users/u1/feeds/files/Thumbs.db":        "not SQLite",
+		"users/u1/feeds/files/notes.backup":     "a user's notes",
+		"users/u1/feeds/files/1_site.db.backup": "a user's dump",
+		"users/u1/feeds/files/2_old.snap":       "a user's snap",
+		// Where databases live, only a database's snapshot loses its suffix.
+		"users/u1/feeds/notes.backup": "an app's own file",
+	}
+	snapshot_test_files(t, tmp, files)
+
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	admin_backup(context)
+	archive, err := gzip.NewReader(recorder.Body)
+	if err != nil {
+		t.Fatalf("the backup is not gzip (%d): %v", recorder.Code, err)
+	}
+	reader := tar.NewReader(archive)
+	archived := map[string]string{}
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, _ := io.ReadAll(reader)
+		archived[filepath.ToSlash(header.Name)] = string(content)
+	}
+	for name, content := range files {
+		if archived[name] != content {
+			t.Errorf("THE POINT: the user's %s is %q in the archive, want it as it is", name, archived[name])
+		}
+	}
+	for _, renamed := range []string{"users/u1/feeds/files/notes", "users/u1/feeds/files/1_site.db", "users/u1/feeds/files/2_old", "users/u1/feeds/notes"} {
+		if _, found := archived[renamed]; found {
+			t.Errorf("the archive renamed a user's file to %s", renamed)
+		}
+	}
+	if _, found := archived["db/users.db"]; !found {
+		t.Errorf("CONTROL: the archive has no snapshot of db/users.db: %v", archived)
+	}
+	if _, found := archived["db/users.db.backup"]; found {
+		t.Error("CONTROL: the archive carries the snapshot under its snapshot name")
+	}
+}

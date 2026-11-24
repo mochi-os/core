@@ -32,7 +32,7 @@ func route_owner_env(t *testing.T) {
 	db_open("db/users.db").exec(`create table if not exists users (uid text not null primary key,
 		username text not null default '', role text not null default 'user',
 		methods text not null default '', disabled text not null default '',
-		status text not null default 'active')`)
+		status text not null default 'active', suspended integer not null default 0)`)
 	db_open("db/users.db").exec(`create table if not exists entities (id text primary key,
 		user text not null default '', class text not null default '', name text not null default '',
 		private text not null default '', fingerprint text not null default '',
@@ -63,7 +63,7 @@ func route_owner_user(t *testing.T, uid, role, status string) *User {
 
 // route_owner_identity gives uid the person entity user_by_uid insists on.
 // Only the tests that go through user_by_uid need it: an entity makes
-// user_purge_local tombstone it network-wide, which is a different subsystem.
+// user_delete tombstone it network-wide, which is a different subsystem.
 func route_owner_identity(t *testing.T, uid string) {
 	t.Helper()
 	db_open("db/users.db").exec("insert into entities (id, user, class, name, fingerprint) values (?, ?, 'person', ?, ?)",
@@ -105,7 +105,7 @@ func TestSuspendedRouteOwnerStopsServingTheDomain(t *testing.T) {
 		t.Fatalf("an active owner's route did not serve (owner=%q matched=%v)", owner, matched)
 	}
 
-	db_open("db/users.db").exec("update users set status='suspended' where uid=?", "live")
+	db_open("db/users.db").exec("update users set suspended=1 where uid=?", "live")
 
 	if owner, matched := routed_owner("hosted.invalid", "/"); matched {
 		t.Errorf("the hostname still routes after its owner was suspended (owner=%q) - "+
@@ -174,8 +174,8 @@ func TestPurgeRemovesTheUsersRoutesAndDelegations(t *testing.T) {
 	domains.exec("insert into delegations (domain, path, owner, created, updated) values (?, ?, ?, ?, ?)",
 		"shared.invalid", "/stayer", "stayer", now(), now())
 
-	if _, err := user_purge_local("leaver"); err != nil {
-		t.Fatalf("user_purge_local: %v", err)
+	if _, err := user_delete("leaver"); err != nil {
+		t.Fatalf("user_delete: %v", err)
 	}
 
 	if n := domains.integer("select count(*) from routes where owner=?", "leaver"); n != 0 {
@@ -215,7 +215,7 @@ func TestAnonymousOwnerRefusesAnUnresolvableRoute(t *testing.T) {
 		t.Errorf("a live route owner resolved %v, want the route owner", got)
 	}
 
-	db_open("db/users.db").exec("update users set status='suspended' where uid=?", "site")
+	db_open("db/users.db").exec("update users set suspended=1 where uid=?", "site")
 	if got := web_anonymous_owner("site"); got != nil {
 		t.Errorf("a suspended route owner resolved %v, want nobody - answering as the "+
 			"administrator publishes their storage under someone else's domain", got)

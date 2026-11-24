@@ -21,6 +21,7 @@ import (
 	md_parser "github.com/gomarkdown/markdown/parser"
 	"github.com/google/uuid"
 	"github.com/microcosm-cc/bluemonday"
+	"golang.org/x/net/idna"
 	"golang.org/x/text/unicode/norm"
 	"io"
 	"io/fs"
@@ -569,6 +570,29 @@ func url_own(host string) bool {
 	return d != nil && d.Verified == 1
 }
 
+// url_host writes a host name as the transport dials it, for comparing it
+// with a granted or recorded one: lower case, without the one trailing dot a
+// fully qualified name may carry, and a name holding anything but ASCII in
+// the IDNA form the transport looks it up by. Lowercasing alone is not that
+// form: Go lowercases U+0130 to a plain i, so gİthub.com would read as
+// github.com while the transport dials xn--github-qyd.com. An ASCII host is
+// dialled as written, so an IP literal or an underscore, which IDNA refuses,
+// keeps working. "" for a name IDNA refuses, which matches nothing.
+func url_host(host string) string {
+	if strings.IndexFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) >= 0 {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return ""
+		}
+		host = ascii
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if strings.HasSuffix(host, ".") {
+		return ""
+	}
+	return host
+}
+
 // url_transport is the shared outbound transport for every app-driven HTTP
 // request.
 var url_transport = &http.Transport{
@@ -629,6 +653,9 @@ func url_request(ctx context.Context, method string, url string, options map[str
 
 		default:
 			br = strings.NewReader(json_encode(b))
+			if headers == nil {
+				headers = map[string]string{}
+			}
 			_, found := headers["Content-Type"]
 			if !found {
 				headers["Content-Type"] = "application/json"
@@ -660,7 +687,7 @@ func url_request(ctx context.Context, method string, url string, options map[str
 		if len(allowed_domains) == 0 {
 			return nil
 		}
-		redirect_host := strings.ToLower(req.URL.Hostname())
+		redirect_host := url_host(req.URL.Hostname())
 		for _, domain := range allowed_domains {
 			if domain_matches(domain, redirect_host) {
 				return nil

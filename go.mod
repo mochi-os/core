@@ -116,7 +116,7 @@ require (
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/go-tpm v0.9.6 // indirect
 	github.com/gorilla/css v1.0.1 // indirect
-	github.com/gorilla/websocket v1.5.3 // indirect
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect
 	github.com/gotnospirit/makeplural v0.0.0-20180622080156-a5f48d94d976 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/hashicorp/go-retryablehttp v0.7.7 // indirect
@@ -266,16 +266,28 @@ replace github.com/matrix-org/gomatrixserverlib => ./third_party/gomatrixserverl
 // (internal/elements.go, carddav and caldav server.go); a calendar-query's
 // time-range tests can be answered by the server (TimeRange and FilterRange,
 // caldav/match.go), which also reads a range with only an end, matches an
-// object without content to nothing, tests every property of a name rather
-// than the first, and matches is-not-defined only when nothing has the name;
-// and a backend may decode a PUT body itself (CalendarDecoder,
+// object without content to nothing, tests every property of a name and every
+// value of a parameter rather than the first, answers a component filter by
+// the first child that matches, and matches is-not-defined only when nothing
+// has the name; and a backend may decode a PUT body itself (CalendarDecoder,
 // caldav/server.go).
 replace github.com/emersion/go-webdav => ./third_party/go-webdav
 
 // rrule-go at the pinned version with bounds upstream does not have, each
 // marked "Changed for Mochi:" in third_party/rrule-go: an iterator that takes
-// at most a given number of steps (Bounded, rrule.go and rruleset.go), so a
-// rule that never matches cannot walk to the year 9999 in one call; each BYxxx
-// value kept once; and a BYEASTER offset outside the year ignored rather than
-// a panic. go-ical's import of the module is replaced with it.
+// at most a given number of steps (Bounded, rrule.go and rruleset.go), each day
+// a period examines one of them, so a rule that never matches cannot walk to
+// the year 9999 in one call; each BYxxx value kept once, BYYEARDAY looked up
+// and only the BYEASTER offsets that can mark a day read; and a BYEASTER
+// offset outside the year, a BYDAY ordinal past the weeks of a month, an
+// interval long enough to wrap and a start in the year 0 each read as the
+// rule they are rather than a panic. go-ical's import of the module is
+// replaced with it.
 replace github.com/teambition/rrule-go => ./third_party/rrule-go
+
+// go-ical at the pinned commit with changes upstream does not have, marked
+// "Changed for Mochi:" in third_party/go-ical: a parameter value is read in
+// one slice of its line rather than a byte at a time, each byte copying the
+// value so far (decoder.go); and a zone a date-time names is loaded from the
+// zone database once rather than at every value read (ical.go).
+replace github.com/emersion/go-ical => ./third_party/go-ical

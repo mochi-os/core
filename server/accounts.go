@@ -1834,11 +1834,14 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 			return sl.True, nil
 		}
 	}
-	// A linked account's session ends and its server is told, best effort.
+	// A linked account's session ends and its server is told, best effort;
+	// the sign-in a Mastodon or Bluesky link gave goes with it, unless it is
+	// the user's last way in.
 	if l := linked_from(user, row); l != nil {
 		ctx, cancel := context.WithTimeout(thread_context(t), 10*time.Second)
 		defer cancel()
 		linked_forget(ctx, l)
+		linked_signin_end(l)
 	}
 	// A hosted account's followers are told it is gone, and its id answers
 	// gone from now on (activitypub.go); a Bluesky account's identity is
@@ -2949,13 +2952,16 @@ func unifiedpush_send(user *User, account string, data map[string]any, fields ma
 	// as the Android client opens its push channel: any app's page can open a
 	// socket on the key, and the frames carry every app's notification text. With
 	// no such connection open, the notifications app's queue keeps the push for
-	// the client's next drain.
+	// the client's next drain. The app is the one the notifications service
+	// names, as /_/token resolves a token asked for by service: by name, so a
+	// domain whose route covers /notifications, which mints a token for the
+	// route's app when one is asked for by path, does not separate the two.
 	if strings.HasPrefix(endpoint, "/") {
 		sub_id := endpoint
 		if i := strings.LastIndex(endpoint, "/"); i >= 0 {
 			sub_id = endpoint[i+1:]
 		}
-		if a := app_for_path(user, "notifications"); a != nil {
+		if a := app_for_service(user, "notifications"); a != nil {
 			websockets_send(user, a.id, "unifiedpush", map[string]any{
 				"sub_id":  sub_id,
 				"payload": string(payload),

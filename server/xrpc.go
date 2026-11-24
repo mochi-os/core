@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,13 +33,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
-	atrepo "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/gin-gonic/gin"
-	"github.com/ipfs/go-cid"
 )
 
 // xrpc_access_lifetime and xrpc_refresh_lifetime bound an old-style
@@ -70,7 +70,7 @@ func xrpc_password_allowed(c *gin.Context) bool {
 	if rate_limit_password(ip, "bluesky") {
 		return true
 	}
-	c.Header("Retry-After", strconv.Itoa(max(rate_limit_login.retry(ip), 1)))
+	c.Header("Retry-After", strconv.Itoa(rate_limit_password_retry(ip)))
 	xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "Too many sign-in attempts")
 	return false
 }
@@ -103,11 +103,13 @@ func xrpc_jwt(did string, scope string, audience string, expires int64) string {
 // xrpc_mint mints an old-style session for an account: an access token that
 // expires within hours and the refresh token that renews it, both kept as
 // any sign-in's tokens are, with the hash of the password it was made with;
-// none where that password was revoked meanwhile.
-func xrpc_mint(c *gin.Context, user *User, row map[string]any, name string, password string) (string, string, error) {
+// none where that password was revoked meanwhile. Both are for this server as
+// the account's data server (xrpc_server_did), whatever host was asked.
+func xrpc_mint(user *User, row map[string]any, name string, password string) (string, string, error) {
 	id, _ := row["id"].(string)
 	did := atproto_did(row)
-	audience := "did:web:" + activitypub_host(c)
+	domain, _ := account_data(row)["domain"].(string)
+	audience := xrpc_server_did(domain)
 	access := xrpc_jwt(did, "com.atproto.access", audience, now()+xrpc_access_lifetime)
 	refresh := xrpc_jwt(did, "com.atproto.refresh", audience, now()+xrpc_refresh_lifetime)
 	db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device, password) values (?, ?, '', ?, ?, '', '', ?, ?, ?, '', ?, 'bluesky', '', ?, '', ?)",
@@ -146,10 +148,54 @@ func xrpc_token(raw string) *Token {
 	return &t
 }
 
-// xrpc_authenticate checks a request's token is a Bluesky app's, signed in
-// to a hosted account, with the scope to write where it writes, and writes
-// the refusal. A token bound to a key needs its proof.
-func xrpc_authenticate(c *gin.Context, writes bool) *xrpc_session {
+// An xrpc_level is what a request needs of the session it comes in.
+type xrpc_level int
+
+const (
+	// xrpc_level_none needs a session and nothing more: the session's own
+	// reads.
+	xrpc_level_none xrpc_level = iota
+	// xrpc_level_generic needs the account's data, read or written:
+	// transition:generic, or the rpc: or repo: scope naming the request.
+	xrpc_level_generic
+	// xrpc_level_chat needs the account's direct messages:
+	// transition:chat.bsky, or the rpc: scope naming the chat method.
+	xrpc_level_chat
+	// xrpc_level_account needs the account itself, to move it or take it
+	// off the network: a session made with a password the user minted, as
+	// no OAuth client's grant stands for that.
+	xrpc_level_account
+)
+
+// xrpc_allowed says whether a session's token reaches a level; scope is the
+// rpc: or repo: scope that names the request, which reaches it too, and for
+// direct messages only an rpc: scope the token holds itself, which no wider
+// grant stands in for.
+func xrpc_allowed(t *Token, level xrpc_level, scope string) bool {
+	switch level {
+	case xrpc_level_generic:
+		return signin_scopes_check(t, "transition:generic") || (scope != "" && signin_scopes_check(t, scope))
+	case xrpc_level_chat:
+		if signin_scopes_check(t, "transition:chat.bsky") {
+			return true
+		}
+		for _, held := range t.Scopes {
+			if strings.HasPrefix(held, "rpc") && signin_rpc_covers(held, scope) {
+				return true
+			}
+		}
+		return false
+	case xrpc_level_account:
+		return t.Client == "" && t.Password != ""
+	}
+	return true
+}
+
+// xrpc_authorize checks a request's token is a Bluesky app's, signed in to a
+// hosted account the owner has not taken down, and reaches the level the
+// request needs (xrpc_allowed), and writes the refusal. A token bound to a
+// key needs its proof.
+func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_session {
 	scheme, raw := xrpc_bearer(c)
 	if raw == "" || (!strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, "DPoP")) {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Authentication Required")
@@ -179,8 +225,8 @@ func xrpc_authenticate(c *gin.Context, writes bool) *xrpc_session {
 			return nil
 		}
 	}
-	if writes && !signin_scopes_check(t, "transition:generic") && !signin_scopes_check(t, "repo:*") {
-		xrpc_fail(c, http.StatusForbidden, "InsufficientScope", "The token does not allow writing")
+	if !xrpc_allowed(t, level, scope) {
+		xrpc_fail(c, http.StatusForbidden, "InsufficientScope", "The token does not allow this")
 		return nil
 	}
 	user := user_by_uid(t.User)
@@ -191,6 +237,10 @@ func xrpc_authenticate(c *gin.Context, writes bool) *xrpc_session {
 	row := account_hosted_get(user, t.Account)
 	if row == nil || row["type"] != "bluesky" || atproto_did(row) == "" {
 		xrpc_fail(c, http.StatusUnauthorized, "InvalidToken", "Token could not be verified")
+		return nil
+	}
+	if atproto_down(row) {
+		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
 		return nil
 	}
 	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", t.Hash, t.User, now())
@@ -266,13 +316,16 @@ func xrpc_dispatch(c *gin.Context, name string) bool {
 	case "POST com.atproto.server.refreshSession":
 		xrpc_refresh_session(c)
 	case "GET com.atproto.server.getSession":
-		if s := xrpc_authenticate(c, false); s != nil {
+		if s := xrpc_authorize(c, xrpc_level_none, ""); s != nil {
 			c.JSON(http.StatusOK, xrpc_session_answer(c, s.user, s.row))
 		}
 	case "POST com.atproto.server.deleteSession":
 		_, raw := xrpc_bearer(c)
 		if raw != "" {
-			db_open("db/users.db").exec("delete from tokens where (hash=? or refresh=?) and network='bluesky' and kind=?", token_hash(raw), token_hash(raw), token_signin)
+			rows, _ := db_open("db/users.db").rows("select hash from tokens where (hash=? or refresh=?) and network='bluesky' and kind=?", token_hash(raw), token_hash(raw), token_signin)
+			for _, row := range rows {
+				token_delete(row_string(row, "hash"))
+			}
 		}
 		c.JSON(http.StatusOK, map[string]any{})
 	case "GET com.atproto.server.getServiceAuth":
@@ -286,13 +339,13 @@ func xrpc_dispatch(c *gin.Context, name string) bool {
 	case "GET com.atproto.server.listAppPasswords":
 		c.JSON(http.StatusOK, map[string]any{"passwords": []any{}})
 	case "POST com.atproto.server.createAppPassword", "POST com.atproto.server.requestEmailUpdate", "POST com.atproto.server.updateEmail", "POST com.atproto.server.requestAccountDelete", "POST com.atproto.server.deleteAccount":
-		if s := xrpc_authenticate(c, true); s != nil {
+		if s := xrpc_authorize(c, xrpc_level_generic, ""); s != nil {
 			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "This is done in Mochi")
 		}
 	case "POST com.atproto.identity.updateHandle":
 		// A hosted account's handle is kept for good (the federation plan,
 		// decision 13), changed only by moving the account elsewhere.
-		if s := xrpc_authenticate(c, true); s != nil {
+		if s := xrpc_authorize(c, xrpc_level_generic, ""); s != nil {
 			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "A handle on this server cannot be changed")
 		}
 	case "GET com.atproto.identity.getRecommendedDidCredentials":
@@ -314,7 +367,7 @@ func xrpc_dispatch(c *gin.Context, name string) bool {
 	case "GET com.atproto.repo.listMissingBlobs":
 		xrpc_missing_blobs(c)
 	case "GET app.bsky.actor.getPreferences":
-		if s := xrpc_authenticate(c, false); s != nil {
+		if s := xrpc_authorize(c, xrpc_level_generic, xrpc_rpc(name, xrpc_proxy(c, name))); s != nil {
 			preferences := []any{}
 			if held := mastodon_snapshot_get(s.user, "preferences", s.id); held != nil {
 				if list, ok := held["preferences"].([]any); ok {
@@ -324,7 +377,7 @@ func xrpc_dispatch(c *gin.Context, name string) bool {
 			c.JSON(http.StatusOK, map[string]any{"preferences": preferences})
 		}
 	case "POST app.bsky.actor.putPreferences":
-		if s := xrpc_authenticate(c, true); s != nil {
+		if s := xrpc_authorize(c, xrpc_level_generic, xrpc_rpc(name, xrpc_proxy(c, name))); s != nil {
 			var body struct {
 				Preferences []any `json:"preferences"`
 			}
@@ -367,8 +420,12 @@ func xrpc_create_session(c *gin.Context) {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 		return
 	}
-	rate_limit_login.reset(rate_limit_client_ip(c))
-	access, refresh, err := xrpc_mint(c, user, row, password.Name, password.Hash)
+	rate_limit_password_refund(rate_limit_client_ip(c))
+	if atproto_down(row) {
+		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
+		return
+	}
+	access, refresh, err := xrpc_mint(user, row, password.Name, password.Hash)
 	if err != nil {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 		return
@@ -379,7 +436,8 @@ func xrpc_create_session(c *gin.Context) {
 }
 
 // xrpc_refresh_session renews an old-style session by its refresh token:
-// the old tokens end.
+// the old tokens end. An account taken down renews none, and its sessions
+// wait for it to be restored.
 func xrpc_refresh_session(c *gin.Context) {
 	_, raw := xrpc_bearer(c)
 	var t Token
@@ -387,14 +445,21 @@ func xrpc_refresh_session(c *gin.Context) {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
-	token_delete(t.Hash)
 	user := user_by_uid(t.User)
-	row := account_hosted_get(user, t.Account)
-	if user == nil || row == nil || now()-t.Created > xrpc_refresh_lifetime {
+	var row map[string]any
+	if user != nil {
+		row = account_hosted_get(user, t.Account)
+	}
+	if row != nil && atproto_down(row) {
+		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
+		return
+	}
+	token_delete(t.Hash)
+	if row == nil || now()-t.Created > xrpc_refresh_lifetime {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
-	access, refresh, err := xrpc_mint(c, user, row, t.Name, t.Password)
+	access, refresh, err := xrpc_mint(user, row, t.Name, t.Password)
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
@@ -404,56 +469,73 @@ func xrpc_refresh_session(c *gin.Context) {
 	c.JSON(http.StatusOK, answer)
 }
 
+// xrpc_service_level is the level a token for a method stands for: the
+// account itself for making an account elsewhere or changing its identity,
+// direct messages for the chat service's methods and for a token to the chat
+// service, the account's data for the rest.
+func xrpc_service_level(method string, service string) xrpc_level {
+	switch {
+	case method == "com.atproto.server.createAccount" || strings.HasPrefix(method, "com.atproto.identity."):
+		return xrpc_level_account
+	case strings.HasPrefix(method, "chat.bsky.") || xrpc_chat(service):
+		return xrpc_level_chat
+	}
+	return xrpc_level_generic
+}
+
+// xrpc_chat says whether a service is a chat service: Bluesky's, by its
+// identifier, or any by the name it is reached under.
+func xrpc_chat(service string) bool {
+	did, name, _ := strings.Cut(service, "#")
+	chat, _, _ := strings.Cut(xrpc_services["chat.bsky."], "#")
+	return did == chat || name == "bsky_chat"
+}
+
+// xrpc_rpc is the rpc: scope that names a method for a service.
+func xrpc_rpc(method string, service string) string {
+	return "rpc:" + method + "?aud=" + url.QueryEscape(service)
+}
+
 // xrpc_service_auth answers a token signed as the account for another
-// service: for a minute, or up to an hour where the app asks.
+// service and one method: for a minute, or up to an hour where the app asks.
+// The session must reach what the token would let its holder do as the
+// account (xrpc_service_level).
 func xrpc_service_auth(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	audience, method := c.Query("aud"), c.Query("lxm")
+	s := xrpc_authorize(c, xrpc_service_level(method, audience), xrpc_rpc(method, audience))
 	if s == nil {
 		return
 	}
-	audience := c.Query("aud")
 	if !strings.HasPrefix(audience, "did:") {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "aud must be a DID")
 		return
 	}
-	token, err := atproto_token(s.user, s.row, audience, c.Query("lxm"))
+	if _, err := syntax.ParseNSID(method); err != nil {
+		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "lxm must name a method")
+		return
+	}
+	expires := now() + appview_token_lifetime
+	if given := c.Query("exp"); given != "" {
+		exp, err := strconv.ParseInt(given, 10, 64)
+		switch {
+		case err != nil:
+			xrpc_fail(c, http.StatusBadRequest, "BadExpiration", "exp must be a time in seconds")
+			return
+		case exp <= now():
+			xrpc_fail(c, http.StatusBadRequest, "BadExpiration", "The expiration is in the past")
+			return
+		case exp > now()+3600:
+			xrpc_fail(c, http.StatusBadRequest, "BadExpiration", "The token may last an hour at most")
+			return
+		}
+		expires = exp
+	}
+	token, err := atproto_token(s.user, s.row, audience, method, expires)
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
 	}
-	if exp, err := strconv.ParseInt(c.Query("exp"), 10, 64); err == nil && exp > now() {
-		if exp > now()+3600 {
-			xrpc_fail(c, http.StatusBadRequest, "BadExpiration", "The token may last an hour at most")
-			return
-		}
-		token, err = xrpc_token_until(s, audience, c.Query("lxm"), exp)
-		if err != nil {
-			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
-			return
-		}
-	}
 	c.JSON(http.StatusOK, map[string]any{"token": token})
-}
-
-// xrpc_token_until is atproto_token lasting until a time.
-func xrpc_token_until(s *xrpc_session, audience string, method string, expires int64) (string, error) {
-	key := keypair_get(s.user, s.id, key_signing)
-	if key == nil {
-		return "", fmt.Errorf("account has no signing key")
-	}
-	encode := func(v map[string]any) string {
-		return base64.RawURLEncoding.EncodeToString([]byte(json_encode(v)))
-	}
-	claims := map[string]any{"iss": s.did, "aud": audience, "exp": expires, "iat": now(), "jti": uid()}
-	if method != "" {
-		claims["lxm"] = method
-	}
-	data := encode(map[string]any{"typ": "JWT", "alg": "ES256"}) + "." + encode(claims)
-	signature, err := key_sign_p256(key.Private, []byte(data))
-	if err != nil {
-		return "", err
-	}
-	return data + "." + base64.RawURLEncoding.EncodeToString(signature), nil
 }
 
 // === Records ===
@@ -463,6 +545,10 @@ func xrpc_token_until(s *xrpc_session, audience string, method string, expires i
 func xrpc_repository(c *gin.Context, s *xrpc_session, repo string) *repository {
 	if repo != s.did && !strings.EqualFold(repo, row_string(s.row, "identifier")) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The repository is not the account's")
+		return nil
+	}
+	if atproto_down(s.row) {
+		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
 		return nil
 	}
 	if atproto_deactivated(s.row) {
@@ -511,31 +597,27 @@ func xrpc_check(w *xrpc_write) error {
 	return nil
 }
 
-// xrpc_apply makes writes in one commit, each told to the apps that mirror
-// records, and answers each result.
-func xrpc_apply(ctx context.Context, s *xrpc_session, r *repository, writes []*xrpc_write) ([]map[string]any, error) {
-	db := db_user(s.user, "user")
-	defer db.close()
+// xrpc_apply makes writes as one change of the repository, all or nothing:
+// every record is encoded before anything changes, then under the
+// repository's writer check is asked - false for nothing to do - the account
+// is held to its share of the relay's budget, and the change is made in one
+// transaction with the operations waiting. Once the writer is let go each
+// write is told to the apps that mirror records. Answers each result, or none
+// when check found nothing to do.
+func xrpc_apply(ctx context.Context, s *xrpc_session, writes []*xrpc_write, check func() (bool, error)) ([]map[string]any, error) {
 	var ops []repository_operation
 	var results []map[string]any
-	var deleted []map[string]any
 	for _, w := range writes {
 		path := w.collection + "/" + w.rkey
 		if w.action == "delete" {
-			_, held := repository_record(s.user, s.id, w.collection, w.rkey)
-			deleted = append(deleted, xrpc_plain(held))
-			db.exec("delete from records where account=? and collection=? and rkey=?", s.id, w.collection, w.rkey)
 			ops = append(ops, repository_operation{path: path})
 			results = append(results, map[string]any{"$type": "com.atproto.repo.applyWrites#deleteResult"})
 			continue
 		}
-		deleted = append(deleted, nil)
 		_, data, c, err := repository_encode(w.record)
 		if err != nil {
 			return nil, err
 		}
-		db.exec("insert or ignore into nodes (account, cid, data) values (?, ?, ?)", s.id, c.String(), data)
-		db.exec("insert into records (account, collection, rkey, cid, created, updated) values (?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid, updated=?", s.id, w.collection, w.rkey, c.String(), now(), now())
 		cc := c
 		ops = append(ops, repository_operation{path: path, cid: &cc, data: data})
 		kind := "createResult"
@@ -544,8 +626,37 @@ func xrpc_apply(ctx context.Context, s *xrpc_session, r *repository, writes []*x
 		}
 		results = append(results, map[string]any{"$type": "com.atproto.repo.applyWrites#" + kind, "uri": "at://" + s.did + "/" + path, "cid": c.String(), "validationStatus": "unknown"})
 	}
-	event, err := repository_commit(ctx, r, append(repository_waiting(r), ops...))
-	if err != nil {
+	proceed, deleted, event, err := func() (bool, []map[string]any, *repository_event, error) {
+		release := repository_lock(s.user, s.id)
+		defer release()
+		r := repository_get(s.user, s.id)
+		if r == nil {
+			return false, nil, nil, &repository_refusal{http.StatusBadRequest, "RepoNotFound", "The account has no repository"}
+		}
+		if check != nil {
+			if proceed, err := check(); err != nil || !proceed {
+				return false, nil, nil, err
+			}
+		}
+		var deleted []map[string]any
+		for _, w := range writes {
+			var record map[string]any
+			if w.action == "delete" {
+				_, held := repository_record(s.user, s.id, w.collection, w.rkey)
+				record = xrpc_plain(held)
+			}
+			deleted = append(deleted, record)
+		}
+		all := append(repository_waiting(r), ops...)
+		held, refused := atproto_budget_reserve(r.did, repository_commits(len(all)), false, true)
+		if refused != nil {
+			return false, nil, nil, refused
+		}
+		defer held()
+		event, err := repository_commit(ctx, r, all)
+		return true, deleted, event, err
+	}()
+	if err != nil || !proceed {
 		return nil, err
 	}
 	for i, w := range writes {
@@ -567,7 +678,7 @@ func xrpc_apply(ctx context.Context, s *xrpc_session, r *repository, writes []*x
 
 // xrpc_record answers one write: createRecord, putRecord or deleteRecord.
 func xrpc_record(c *gin.Context, kind string) {
-	s := xrpc_authenticate(c, true)
+	s := xrpc_authorize(c, xrpc_level_generic, "repo:*")
 	if s == nil {
 		return
 	}
@@ -581,8 +692,7 @@ func xrpc_record(c *gin.Context, kind string) {
 	if !xrpc_body(c, &body) {
 		return
 	}
-	r := xrpc_repository(c, s, body.Repo)
-	if r == nil {
+	if xrpc_repository(c, s, body.Repo) == nil {
 		return
 	}
 	w := &xrpc_write{collection: body.Collection, rkey: body.Rkey, record: body.Record}
@@ -599,22 +709,28 @@ func xrpc_record(c *gin.Context, kind string) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
 	}
-	held, _ := repository_record(s.user, s.id, w.collection, w.rkey)
-	if body.SwapRecord != nil && *body.SwapRecord != held {
-		xrpc_fail(c, http.StatusBadRequest, "InvalidSwap", "The record has changed")
+	// Checked under the repository's writer, so nothing is written between
+	// the check and the change.
+	check := func() (bool, error) {
+		held, _ := repository_record(s.user, s.id, w.collection, w.rkey)
+		if body.SwapRecord != nil && *body.SwapRecord != held {
+			return false, &repository_refusal{http.StatusBadRequest, "InvalidSwap", "The record has changed"}
+		}
+		if w.action == "create" && held != "" {
+			return false, &repository_refusal{http.StatusBadRequest, "InvalidRequest", "The record exists"}
+		}
+		return w.action != "delete" || held != "", nil
+	}
+	results, err := xrpc_apply(c.Request.Context(), s, []*xrpc_write{w}, check)
+	if xrpc_refused(c, err) {
 		return
 	}
-	if w.action == "create" && held != "" {
-		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The record exists")
-		return
-	}
-	if w.action == "delete" && held == "" {
-		c.JSON(http.StatusOK, map[string]any{})
-		return
-	}
-	results, err := xrpc_apply(c.Request.Context(), s, r, []*xrpc_write{w})
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
+		return
+	}
+	if results == nil {
+		c.JSON(http.StatusOK, map[string]any{})
 		return
 	}
 	answer := results[0]
@@ -624,7 +740,7 @@ func xrpc_record(c *gin.Context, kind string) {
 
 // xrpc_apply_writes answers several writes in one commit.
 func xrpc_apply_writes(c *gin.Context) {
-	s := xrpc_authenticate(c, true)
+	s := xrpc_authorize(c, xrpc_level_generic, "repo:*")
 	if s == nil {
 		return
 	}
@@ -635,8 +751,7 @@ func xrpc_apply_writes(c *gin.Context) {
 	if !xrpc_body(c, &body) {
 		return
 	}
-	r := xrpc_repository(c, s, body.Repo)
-	if r == nil {
+	if xrpc_repository(c, s, body.Repo) == nil {
 		return
 	}
 	if len(body.Writes) == 0 || len(body.Writes) > xrpc_commit_maximum {
@@ -663,21 +778,54 @@ func xrpc_apply_writes(c *gin.Context) {
 		}
 		writes = append(writes, w)
 	}
-	results, err := xrpc_apply(c.Request.Context(), s, r, writes)
+	results, err := xrpc_apply(c.Request.Context(), s, writes, nil)
+	if xrpc_refused(c, err) {
+		return
+	}
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
 	}
 	answer := map[string]any{"results": results}
-	if len(results) > 0 {
+	if len(results) > 0 && results[0]["commit"] != nil {
 		answer["commit"] = results[0]["commit"]
 	}
 	c.JSON(http.StatusOK, answer)
 }
 
+// xrpc_refused answers a change refused for what it is - over the relay's
+// budget, with the rate-limit headers clients wait by; the account taken
+// down; a refusal with its own name - and says whether it did.
+func xrpc_refused(c *gin.Context, err error) bool {
+	var budget *atproto_budget_refusal
+	var refusal *repository_refusal
+	switch {
+	case errors.As(err, &budget):
+		c.Header("RateLimit-Limit", strconv.FormatInt(budget.limit, 10))
+		c.Header("RateLimit-Remaining", strconv.FormatInt(budget.remaining, 10))
+		c.Header("RateLimit-Reset", strconv.FormatInt(budget.reset, 10))
+		c.Header("RateLimit-Policy", fmt.Sprintf("%d;w=%d", budget.limit, budget.window))
+		c.Header("Retry-After", strconv.FormatInt(max(budget.reset-now(), 1), 10))
+		xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "The account has written as much as the network takes for now")
+	case errors.Is(err, atproto_takendown):
+		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
+	case errors.As(err, &refusal):
+		xrpc_fail(c, refusal.status, refusal.name, refusal.message)
+	default:
+		return false
+	}
+	return true
+}
+
 // xrpc_upload_blob keeps a blob for the account.
 func xrpc_upload_blob(c *gin.Context) {
-	s := xrpc_authenticate(c, true)
+	// A blob: scope for the type the upload declares, before any of it is
+	// read; one that declares none needs a scope for every type.
+	declared := c.ContentType()
+	if declared == "" {
+		declared = "*/*"
+	}
+	s := xrpc_authorize(c, xrpc_level_generic, "blob:"+declared)
 	if s == nil {
 		return
 	}
@@ -691,6 +839,10 @@ func xrpc_upload_blob(c *gin.Context) {
 		kind = http.DetectContentType(data)
 	}
 	uploaded, err := atproto_upload(s.user, s.row, data, kind)
+	if errors.Is(err, storage_exceeded) {
+		xrpc_fail(c, http.StatusRequestEntityTooLarge, "BlobTooLarge", "The blob does not fit the storage left to the account")
+		return
+	}
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
@@ -829,21 +981,30 @@ func xrpc_service_endpoint(ctx context.Context, did string, service string) (str
 	return "", fmt.Errorf("unknown service %s", did)
 }
 
+// xrpc_proxy is the service a method goes to: the one the app names, else
+// the method's own.
+func xrpc_proxy(c *gin.Context, name string) string {
+	if proxy := c.GetHeader("Atproto-Proxy"); proxy != "" {
+		return proxy
+	}
+	for prefix, service := range xrpc_services {
+		if strings.HasPrefix(name, prefix) {
+			return service
+		}
+	}
+	return ""
+}
+
 // xrpc_forward sends a method an app asks of the network to the service it
 // names, or the method's own, with a token signed as the account, and
-// answers what the service answers.
+// answers what the service answers. Read or written, the session must reach
+// what the method does as the account: the account's data, or direct
+// messages for the chat service (xrpc_service_level).
 func xrpc_forward(c *gin.Context, name string) {
-	s := xrpc_authenticate(c, c.Request.Method == "POST")
+	proxy := xrpc_proxy(c, name)
+	s := xrpc_authorize(c, xrpc_service_level(name, proxy), xrpc_rpc(name, proxy))
 	if s == nil {
 		return
-	}
-	proxy := c.GetHeader("Atproto-Proxy")
-	if proxy == "" {
-		for prefix, service := range xrpc_services {
-			if strings.HasPrefix(name, prefix) {
-				proxy = service
-			}
-		}
 	}
 	did, service, found := strings.Cut(proxy, "#")
 	if !found || !strings.HasPrefix(did, "did:") || service == "" {
@@ -861,7 +1022,7 @@ func xrpc_forward(c *gin.Context, name string) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The service is blocked")
 		return
 	}
-	token, err := atproto_token(s.user, s.row, did, name)
+	token, err := atproto_token(s.user, s.row, did, name, now()+appview_token_lifetime)
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
@@ -917,6 +1078,9 @@ func xrpc_forward(c *gin.Context, name string) {
 	if kind == "" {
 		kind = "application/json"
 	}
+	// The service's bytes are served from this server's origin: whatever
+	// type it names, never as a document that runs here.
+	content_headers(c, kind, "", nil)
 	c.Data(response.StatusCode, kind, data)
 }
 
@@ -925,11 +1089,11 @@ func xrpc_forward(c *gin.Context, name string) {
 // xrpc_account_status answers how far an account's repository and blobs
 // are, as a client moving it checks.
 func xrpc_account_status(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_none, "")
 	if s == nil {
 		return
 	}
-	db := db_user(s.user, "user")
+	db := repository_database(s.user)
 	defer db.close()
 	count := func(sql string) int64 {
 		row, _ := db.row(sql, s.id)
@@ -948,7 +1112,7 @@ func xrpc_account_status(c *gin.Context) {
 		"validDid":           strings.HasPrefix(s.did, "did:plc:"),
 		"repoCommit":         head,
 		"repoRev":            rev,
-		"repoBlocks":         count("select count(*) as n from nodes where account=?"),
+		"repoBlocks":         count("select count(*) as n from blocks where account=?"),
 		"indexedRecords":     records,
 		"privateStateValues": 0,
 		"expectedBlobs":      max(expected, blobs),
@@ -958,9 +1122,9 @@ func xrpc_account_status(c *gin.Context) {
 
 // xrpc_referenced is every blob the account's records name.
 func xrpc_referenced(s *xrpc_session) map[string]string {
-	db := db_user(s.user, "user")
+	db := repository_database(s.user)
 	defer db.close()
-	rows, _ := db.rows("select r.collection, r.rkey, n.data from records r join nodes n on n.account=r.account and n.cid=r.cid where r.account=?", s.id)
+	rows, _ := db.rows("select r.collection, r.rkey, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid where r.account=?", s.id)
 	out := map[string]string{}
 	for _, row := range rows {
 		uri := "at://" + s.did + "/" + row_string(row, "collection") + "/" + row_string(row, "rkey")
@@ -1013,11 +1177,11 @@ func xrpc_blobs_in(v any, found func(string)) {
 // xrpc_missing_blobs answers the blobs the account's records name that it
 // does not hold, as a client moving it uploads them.
 func xrpc_missing_blobs(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_none, "")
 	if s == nil {
 		return
 	}
-	db := db_user(s.user, "user")
+	db := repository_database(s.user)
 	defer db.close()
 	blobs := []any{}
 	limit := atproto_limit(c, 500, 1000)
@@ -1050,16 +1214,23 @@ func xrpc_missing_blobs(c *gin.Context) {
 }
 
 // xrpc_activation activates an account - one that has arrived, once its
-// identity names this server - or deactivates one that is moving away.
+// identity names this server - or deactivates one that is moving away. A
+// taken-down account does neither: only the owner restores it. The change is
+// made under the repository's writer, so no commit goes out between the
+// account's status and the events that tell it.
 func xrpc_activation(c *gin.Context, active bool) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_account, "")
 	if s == nil {
+		return
+	}
+	if atproto_down(s.row) {
+		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
 		return
 	}
 	ctx := c.Request.Context()
 	data := account_data(s.row)
 	if active {
-		op, _, err := plc_last(ctx, s.did)
+		op, _, err := plc_fresh(ctx, s.did)
 		if err != nil {
 			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 			return
@@ -1068,6 +1239,20 @@ func xrpc_activation(c *gin.Context, active bool) {
 		if !xrpc_names_here(s, op, domain) {
 			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The identity does not name this server and the account's key yet")
 			return
+		}
+	}
+	release := repository_lock(s.user, s.id)
+	defer release()
+	if active {
+		// A commit signed with this server's key, which the identity now
+		// names, made while the account is still deactivated: the relays read
+		// it from the #sync below, having heard nothing of what was imported.
+		if r := repository_get(s.user, s.id); r != nil && atproto_deactivated(s.row) {
+			if _, err := repository_commit(ctx, r, nil); err != nil {
+				warn("Repository %s not signed on activation: %v", s.id, err)
+				xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be signed")
+				return
+			}
 		}
 		delete(data, "deactivated")
 		delete(data, "arriving")
@@ -1078,9 +1263,10 @@ func xrpc_activation(c *gin.Context, active bool) {
 	if active {
 		stream_append(s.did, "#identity", map[string]any{"did": s.did, "handle": row_string(s.row, "identifier")})
 		stream_append(s.did, "#account", map[string]any{"did": s.did, "active": true})
-		// A commit signed with this server's key, which the identity now names.
-		if r := repository_get(s.user, s.id); r != nil {
-			repository_commit(ctx, r, nil)
+		if blocks, rev, err := repository_head(ctx, s.user, s.id); err == nil {
+			stream_append(s.did, "#sync", map[string]any{"did": s.did, "blocks": atdata.Bytes(blocks), "rev": rev})
+		} else if !errors.Is(err, repository_uncommitted) {
+			warn("Repository %s not announced on activation: %v", s.id, err)
 		}
 		domain, _ := data["domain"].(string)
 		atproto_crawl_later(domain)
@@ -1107,7 +1293,7 @@ func xrpc_names_here(s *xrpc_session, op map[string]any, domain string) bool {
 // xrpc_recommended answers the identity this server would have the account
 // name: its rotation keys, its handle, its signing key and this server.
 func xrpc_recommended(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_none, "")
 	if s == nil {
 		return
 	}
@@ -1128,10 +1314,16 @@ func xrpc_recommended(c *gin.Context) {
 
 // xrpc_plc_request sends the account's user the code a change of identity
 // needs, as their notification, since a moving account's identity is the
-// user's to give away.
+// user's to give away. One code is sent while it lasts: asking again answers
+// as sent and sends nothing, so the user is not flooded and the code a move
+// waits on stays the one they were given.
 func xrpc_plc_request(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_account, "")
 	if s == nil {
+		return
+	}
+	if held := mastodon_snapshot_get(s.user, "plc", s.id); held != nil && mastodon_string(held, "code") != "" && mastodon_integer(held, "expires") > now() {
+		c.JSON(http.StatusOK, map[string]any{})
 		return
 	}
 	code := strings.ToUpper(random_alphanumeric(5)) + "-" + strings.ToUpper(random_alphanumeric(5))
@@ -1141,6 +1333,8 @@ func xrpc_plc_request(c *gin.Context) {
 	body := resolve_core_label(language, "bluesky.identity_code.body", map[string]any{"account": row_string(s.row, "identifier"), "code": code})
 	topic := resolve_core_label(language, "bluesky.identity_code.topic", nil)
 	if err := xrpc_notify(s.user, Map{"topic": "bluesky/identity", "object": s.id, "title": title, "body": body, "url": "/settings/user/networks", "label": topic, "event": "identity:" + code}); err != nil {
+		// A code never sent is not kept, so asking again sends a new one.
+		db_user_brief(s.user, "networks").exec("delete from snapshots where kind='plc' and key=?", s.id)
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The code could not be sent")
 		return
 	}
@@ -1156,7 +1350,7 @@ var xrpc_notify = func(user *User, args Map) error {
 // rotation key: the keys, handle and server another server recommends, once
 // the user gives the code sent them.
 func xrpc_plc_sign(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_account, "")
 	if s == nil {
 		return
 	}
@@ -1176,7 +1370,7 @@ func xrpc_plc_sign(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	last, previous, err := plc_last(ctx, s.did)
+	last, previous, err := plc_fresh(ctx, s.did)
 	if err != nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 		return
@@ -1210,7 +1404,7 @@ func xrpc_plc_sign(c *gin.Context) {
 // xrpc_plc_submit sends a signed change of an arriving account's identity to
 // the directory: one that names this server and the account's key here.
 func xrpc_plc_submit(c *gin.Context) {
-	s := xrpc_authenticate(c, false)
+	s := xrpc_authorize(c, xrpc_level_account, "")
 	if s == nil {
 		return
 	}
@@ -1263,14 +1457,15 @@ func xrpc_create_account(c *gin.Context) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidInviteCode", "Make the account ready in Mochi first, and give the password it mints")
 		return
 	}
-	rate_limit_login.reset(rate_limit_client_ip(c))
+	rate_limit_password_refund(rate_limit_client_ip(c))
 	data := account_data(row)
 	if arriving, _ := data["arriving"].(bool); !arriving || atproto_did(row) != "" {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The account is not waiting for one to arrive")
 		return
 	}
 	ctx := c.Request.Context()
-	if err := xrpc_service_verify(ctx, c, body.DID, "com.atproto.server.createAccount"); err != nil {
+	domain, _ := data["domain"].(string)
+	if err := xrpc_service_verify(ctx, c, body.DID, "com.atproto.server.createAccount", xrpc_server_did(domain)); err != nil {
 		xrpc_fail(c, http.StatusUnauthorized, "InvalidToken", err.Error())
 		return
 	}
@@ -1285,7 +1480,7 @@ func xrpc_create_account(c *gin.Context) {
 	atproto_register(body.DID, id, user)
 	repository_create(user, id, body.DID)
 	row = account_hosted_get(user, id)
-	access, refresh, err := xrpc_mint(c, user, row, minted.Name, minted.Hash)
+	access, refresh, err := xrpc_mint(user, row, minted.Name, minted.Hash)
 	if err != nil {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "The password was revoked")
 		return
@@ -1293,9 +1488,22 @@ func xrpc_create_account(c *gin.Context) {
 	c.JSON(http.StatusOK, map[string]any{"accessJwt": access, "refreshJwt": refresh, "handle": row_string(row, "identifier"), "did": body.DID})
 }
 
+// xrpc_server_did is this server's identifier as the data server of the
+// accounts on a domain: did:web on the host other services reach them at
+// (atproto_endpoint), a port written as did:web writes one; empty for a
+// domain with no such host.
+func xrpc_server_did(domain string) string {
+	endpoint, err := url.Parse(atproto_endpoint(domain))
+	if err != nil || endpoint.Host == "" {
+		return ""
+	}
+	return "did:web:" + strings.ReplaceAll(strings.ToLower(endpoint.Host), ":", "%3A")
+}
+
 // xrpc_service_verify checks a request carries a token signed by an
-// identity's current key for this server and the method.
-func xrpc_service_verify(ctx context.Context, c *gin.Context, did string, method string) error {
+// identity's current key for audience, this server as the account's data
+// server (xrpc_server_did), and naming the method.
+func xrpc_service_verify(ctx context.Context, c *gin.Context, did string, method string, audience string) error {
 	_, raw := xrpc_bearer(c)
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
@@ -1314,10 +1522,10 @@ func xrpc_service_verify(ctx context.Context, c *gin.Context, did string, method
 	if json.Unmarshal(payload, &claims) != nil || claims.Issuer != did || claims.Expires < now() {
 		return fmt.Errorf("the token is not the identity's or has expired")
 	}
-	if claims.Audience != "did:web:"+activitypub_host(c) || (claims.Method != "" && claims.Method != method) {
-		return fmt.Errorf("the token is not for this server")
+	if audience == "" || claims.Audience != audience || claims.Method != method {
+		return fmt.Errorf("the token is not for this server and the method")
 	}
-	op, _, err := plc_last(ctx, did)
+	op, _, err := plc_fresh(ctx, did)
 	if err != nil {
 		return err
 	}
@@ -1337,62 +1545,63 @@ func xrpc_service_verify(ctx context.Context, c *gin.Context, did string, method
 	return nil
 }
 
-// xrpc_import takes an arriving account's repository: its records, written
-// here in one commit signed with this server's key.
+// xrpc_import_slots bounds the imports running on the server at once, and
+// xrpc_importing holds the accounts importing now: one import each at a time.
+var xrpc_import_slots = make(chan struct{}, 2)
+var xrpc_importing sync.Map
+
+// xrpc_import takes an arriving account's repository as it is sent
+// (repository_import): its records, written here in commits signed with this
+// server's key, which go to no relay while the account is deactivated - the
+// #sync on activation tells them.
 func xrpc_import(c *gin.Context) {
-	s := xrpc_authenticate(c, true)
+	s := xrpc_authorize(c, xrpc_level_account, "")
 	if s == nil {
+		return
+	}
+	if atproto_down(s.row) {
+		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
 		return
 	}
 	if !atproto_deactivated(s.row) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "A repository is imported only before the account is activated")
 		return
 	}
-	data, err := io.ReadAll(io.LimitReader(c.Request.Body, xrpc_import_maximum+1))
-	if err != nil || len(data) > xrpc_import_maximum {
-		xrpc_fail(c, http.StatusRequestEntityTooLarge, "PayloadTooLarge", "The repository is too large")
+	key := s.user.UID + "/" + s.id
+	if _, busy := xrpc_importing.LoadOrStore(key, true); busy {
+		c.Header("Retry-After", "60")
+		xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "The account's repository is being imported already")
 		return
 	}
-	ctx := c.Request.Context()
-	commit, imported, err := atrepo.LoadRepoFromCAR(ctx, bytes.NewReader(data))
-	if err != nil || commit == nil || commit.DID != s.did {
-		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The repository is not the account's")
+	defer xrpc_importing.Delete(key)
+	select {
+	case xrpc_import_slots <- struct{}{}:
+		defer func() { <-xrpc_import_slots }()
+	default:
+		c.Header("Retry-After", "60")
+		xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "Too many repositories are being imported at once")
 		return
 	}
+	room, err := storage_remaining(nil, s.user)
+	if err != nil {
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The account's storage could not be measured")
+		return
+	}
+	release := repository_lock(s.user, s.id)
+	defer release()
 	r := repository_get(s.user, s.id)
 	if r == nil {
 		xrpc_fail(c, http.StatusBadRequest, "RepoNotFound", "The account has no repository")
 		return
 	}
-	db := db_user(s.user, "user")
-	defer db.close()
-	var ops []repository_operation
-	walked := imported.MST.Walk(func(key []byte, value cid.Cid) error {
-		block, err := imported.RecordStore.Get(ctx, value)
-		if err != nil {
-			return err
-		}
-		path := string(key)
-		collection, rkey, found := strings.Cut(path, "/")
-		if !found {
-			return fmt.Errorf("invalid path %s", path)
-		}
-		db.exec("insert or ignore into nodes (account, cid, data) values (?, ?, ?)", s.id, value.String(), block.RawData())
-		db.exec("insert into records (account, collection, rkey, cid, created, updated) values (?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid", s.id, collection, rkey, value.String(), now())
-		v := value
-		ops = append(ops, repository_operation{path: path, cid: &v, data: block.RawData()})
-		return nil
-	})
-	if walked != nil {
-		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", walked.Error())
+	err = repository_import(c.Request.Context(), r, c.Request.Body, xrpc_import_maximum, room)
+	if xrpc_refused(c, err) {
 		return
 	}
-	// In commits of the most operations the stream carries in one.
-	for start := 0; start < len(ops); start += xrpc_commit_maximum {
-		if _, err := repository_commit(ctx, r, ops[start:min(start+xrpc_commit_maximum, len(ops))]); err != nil {
-			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
-			return
-		}
+	if err != nil {
+		warn("Repository %s not imported: %v", s.id, err)
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be imported")
+		return
 	}
 	c.JSON(http.StatusOK, map[string]any{})
 }

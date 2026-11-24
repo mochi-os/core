@@ -196,7 +196,7 @@ func TestErrorEventAttr(t *testing.T) {
 func TestErrorDispatchGate(t *testing.T) {
 	create_test_apps_db(t)
 	udb := db_open("db/users.db")
-	udb.exec("create table if not exists users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', status text not null default 'active')")
+	udb.exec("create table if not exists users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', status text not null default 'active', suspended integer not null default 0)")
 	udb.exec("insert into users (uid, username) values ('u1', 'test@example.com')")
 	os.MkdirAll(data_dir+"/users/1", 0755)
 	user := &User{UID: "u1", Username: "test@example.com"}

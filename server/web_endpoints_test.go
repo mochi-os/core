@@ -102,6 +102,35 @@ func TestWebPortEightyBelongsToTheRedirect(t *testing.T) {
 	}
 }
 
+// web_https_enabled, which the 443 fallback follows, answers by web_endpoints'
+// rule: across the configurations these tests cover, it is on exactly when
+// web_endpoints opens a secure socket.
+func TestWebHttpsEnabledAgreesWithTheEndpoints(t *testing.T) {
+	test_data_directory(t)
+	domains := setup_domains_test_schema()
+	for _, configuration := range []struct {
+		ports  string
+		domain bool
+	}{
+		{"80", false}, {"80,443", false}, {"443", false},
+		{"80,443", true}, {"443,80", true}, {"443", true},
+		{"8443", true}, {"8080,8080", false}, {"80,443,8080", true}, {"8080", true},
+	} {
+		t.Setenv("MOCHI_WEB_PORTS", configuration.ports)
+		domains.exec("delete from domains")
+		if configuration.domain {
+			domains.exec("insert into domains (domain, verified, created, updated) values ('mochi-os.org', 1, 1, 1)")
+		}
+		secure := false
+		for _, endpoint := range web_endpoints("", ini_ints_commas("web", "ports"), configuration.domain) {
+			secure = secure || endpoint.kind == web_secure
+		}
+		if got := web_https_enabled(); got != secure {
+			t.Errorf("THE POINT: ports %s with a domain %v: web_https_enabled %v, web_endpoints secure %v", configuration.ports, configuration.domain, got, secure)
+		}
+	}
+}
+
 // HTTPS is served on 443 alone: 8443 is a plain port like any other.
 func TestWebServesHttpsOnFourFortyThreeAlone(t *testing.T) {
 	endpoints := web_endpoints("", []int{8443}, true)

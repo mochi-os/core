@@ -148,6 +148,7 @@ func TestAnonymousPageIsMarked(t *testing.T) {
 	users.exec("alter table users add column methods text not null default ''")
 	users.exec("alter table users add column disabled text not null default ''")
 	users.exec("alter table users add column status text not null default 'active'")
+	users.exec("alter table users add column suspended integer not null default 0")
 	n := now()
 	users.exec("insert into users (uid, username, role, created, updated) values ('u1', 'test@example.com', 'user', ?, ?)", n, n)
 	sessions := db_open("db/sessions.db")

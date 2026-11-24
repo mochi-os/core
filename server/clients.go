@@ -781,7 +781,7 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
 		return
 	}
-	rate_limit_login.reset(ip)
+	rate_limit_password_refund(ip)
 	label := strings.TrimSpace(body.Name)
 	if label == "" {
 		label = password.Name
@@ -957,7 +957,7 @@ func clients_register_account(domain string, name string, password string) (*Use
 		return nil, "", fmt.Errorf("cannot make the account: %v", err)
 	}
 	if password != "" {
-		password_store(user, "", account, "matrix", "registration", clients_password(network_address("matrix", h.Name, domain), password))
+		password_store(user, account, "matrix", "registration", clients_password(network_address("matrix", h.Name, domain), password))
 	}
 	return user, account, nil
 }
@@ -1061,14 +1061,14 @@ func clients_interactive(c *gin.Context, s *clients_session, raw json.RawMessage
 		c.JSON(http.StatusUnauthorized, flows)
 		return false
 	}
-	rate_limit_login.reset(ip)
+	rate_limit_password_refund(ip)
 	return true
 }
 
 // clients_limited refuses a password tried from an address that has had its
 // tries (rate_limit_password), saying when it may try again.
 func clients_limited(c *gin.Context, ip string) {
-	wait := max(rate_limit_login.retry(ip), 1)
+	wait := rate_limit_password_retry(ip)
 	c.Header("Retry-After", strconv.Itoa(wait))
 	c.JSON(http.StatusTooManyRequests, map[string]any{"errcode": "M_LIMIT_EXCEEDED", "error": "Too many sign-in attempts", "retry_after_ms": wait * 1000}) // i18n-ok: Matrix error codes and their text are protocol, read by clients
 }
@@ -1229,7 +1229,7 @@ func clients_profile_get(c *gin.Context, domain spec.ServerName, person string, 
 	} else {
 		// Asking a server the caller names: anyone may, as the
 		// specification has it, but one not signed in only so often.
-		if !clients_identified(c) && !rate_limit_profile.allow(rate_limit_client_ip(c)) {
+		if !clients_identified(c) && !rate_limit_profile.allow(rate_limit_client_key(c)) {
 			clients_error(c, http.StatusTooManyRequests, "M_LIMIT_EXCEEDED", "Too many profile lookups")
 			return
 		}

@@ -390,3 +390,50 @@ func TestFilterRange(t *testing.T) {
 		t.Errorf("an empty object = %v, %v", matched, err)
 	}
 }
+
+// Changed for Mochi: a component filter is answered by the first child that
+// matches, without testing the rest, each test of which can walk a series.
+func TestFilterStopsAtTheFirstMatch(t *testing.T) {
+	event := "BEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260907T090000Z\r\nEND:VEVENT\r\n"
+	cal, err := ical.NewDecoder(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + event + event + event + "END:VCALENDAR\r\n")).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := 0
+	ranged := func(start, end time.Time, comp *ical.Component, prop *ical.Prop) bool {
+		tests++
+		return true
+	}
+	query := &CalendarQuery{CompFilter: CompFilter{Name: ical.CompCalendar, Comps: []CompFilter{{Name: ical.CompEvent, End: toDate(t, "20260908T000000Z")}}}}
+	got, err := FilterRange(query, []CalendarObject{{Path: "a", Data: cal}}, ranged)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("matched %d, %v", len(got), err)
+	}
+	if tests != 1 {
+		t.Errorf("THE POINT: %d tests for three events, want the first alone", tests)
+	}
+}
+
+// Changed for Mochi: a param-filter tests every value of its parameter, and
+// matches when one of them does.
+func TestParamFilterTestsEveryValue(t *testing.T) {
+	cal, err := ical.NewDecoder(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260907T090000Z\r\n" +
+		"ATTENDEE;MEMBER=\"mailto:a@example.com\",\"mailto:b@example.com\":mailto:c@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")).Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := func(text string) *CalendarQuery {
+		return &CalendarQuery{CompFilter: CompFilter{Name: ical.CompCalendar, Comps: []CompFilter{{Name: ical.CompEvent, Props: []PropFilter{{
+			Name: "ATTENDEE", ParamFilter: []ParamFilter{{Name: "MEMBER", TextMatch: &TextMatch{Text: text}}},
+		}}}}}}
+	}
+	for text, want := range map[string]bool{"a@example.com": true, "b@example.com": true, "z@example.com": false} {
+		got, err := Filter(member(text), []CalendarObject{{Path: "a", Data: cal}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(got) == 1) != want {
+			t.Errorf("THE POINT: a member %s matched %v, want %v", text, len(got) == 1, want)
+		}
+	}
+}

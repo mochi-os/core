@@ -314,8 +314,9 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 // Mochi, as a sign-in with one is also a link (linked_login): the link's
 // consent proves the account as a sign-in's does. An identity another user
 // already signs in with stays theirs, and a user's own is left as it is. It is
-// removed where the user's sign-in methods are listed, with the guard against
-// removing the last.
+// removed where the user's sign-in methods are listed, or with the account as
+// it is unlinked (linked_signin_end), each with the guard against removing
+// the last.
 func linked_signin(user *User, kind string, profile *linked_profile) {
 	if !linked_signs_in(kind) {
 		return
@@ -330,6 +331,31 @@ func linked_signin(user *User, kind string, profile *linked_profile) {
 	}
 	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, ?, ?, ?, 1, ?, ?)",
 		user.UID, kind, subject, user.Username, profile.Name, now())
+}
+
+// linked_signin_end takes away, as a linked Mastodon or Bluesky account is
+// unlinked, the sign-in it gave (linked_signin): the link and the sign-in go
+// together. A sign-in that is the user's last way in stays, under the guard
+// unlinking a sign-in has (api_user_oauth_unlink).
+func linked_signin_end(l *linked) {
+	subject := l.get("id")
+	if !linked_signs_in(l.kind) || subject == "" {
+		return
+	}
+	users := db_open("db/users.db")
+	row, _ := users.row("select id from oauth where user=? and provider=? and subject=?", l.user.UID, l.kind, subject)
+	if row == nil {
+		return
+	}
+	if remaining, _ := users.exists("select 1 from oauth where user=? and not (provider=? and subject=?)", l.user.UID, l.kind, subject); !remaining && user_factor_removal_blocked(l.user, "oauth") != "" {
+		info("Unlinking %s account %s for %s: its sign-in is the last way in, and stays", l.kind, subject, l.user.UID)
+		return
+	}
+	users.exec("delete from oauth where user=? and provider=? and subject=?", l.user.UID, l.kind, subject)
+	if id, ok := row["id"].(int64); ok {
+		db_open("db/sessions.db").exec("delete from verifications where oauth=?", id)
+	}
+	audit_authentication_changed(l.user.Username, "oauth_unlinked_"+l.kind)
 }
 
 // linked_signs_in reports whether a linked account of a network is also a way
@@ -697,16 +723,17 @@ func network_login_begin(c *gin.Context, provider *oauth_provider, target string
 // linked, which its identity names (a Mastodon account's address lies on its
 // server; a Bluesky DID resolves to its PDS). A user who linked more than one
 // account of the network is sent to the latest; the callback accepts any of
-// theirs.
-func linked_reauthentication_begin(c *gin.Context, provider *oauth_provider, user *User, challenge string) (string, error) {
+// theirs. It answers the consent and the nonce a native app's return carries.
+func linked_reauthentication_begin(c *gin.Context, provider *oauth_provider, user *User, challenge string, session string, scheme string) (string, string, error) {
 	row, _ := db_open("db/users.db").row("select subject from oauth where user=? and provider=? order by id desc limit 1", user.UID, provider.name)
 	subject := row_string(row, "subject")
 	if subject == "" {
-		return "", fmt.Errorf("provider not linked")
+		return "", "", fmt.Errorf("provider not linked")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), linked_timeout)
 	defer cancel()
-	state, st := oauth_ceremony_prepare(c, provider.name, user.UID, "", "reauthentication", "", challenge, "")
+	state, st := oauth_ceremony_prepare(c, provider.name, user.UID, "", "reauthentication", scheme, challenge, "")
+	st.Session = session
 	var err error
 	switch provider.network {
 	case "mastodon":
@@ -719,28 +746,26 @@ func linked_reauthentication_begin(c *gin.Context, provider *oauth_provider, use
 	case "bluesky":
 		err = bluesky_prepare(ctx, user, st, subject)
 	default:
-		return "", fmt.Errorf("unknown provider")
+		return "", "", fmt.Errorf("unknown provider")
 	}
 	if err != nil {
 		info("Step-up with a %s account: %v", provider.network, err)
-		return "", refuse(http.StatusServiceUnavailable, "errors.provider_unavailable", nil)
+		return "", "", refuse(http.StatusServiceUnavailable, "errors.provider_unavailable", nil)
 	}
-	consent, _, err := oauth_ceremony_begin(c, provider, provider.name, user.UID, state, st)
-	return consent, err
+	return oauth_ceremony_begin(c, provider, provider.name, user.UID, state, st)
 }
 
 // linked_reauthenticate completes a step-up through a Mastodon or Bluesky
 // account once its server has consented: the account must be one the user
 // linked as a way to sign in, as an OIDC step-up's identity must
-// (oauth_reauthenticate), and the factor accrues in the session of the
-// browser that completed the consent, never in the one that began it, so a
-// consent completed in someone else's browser proves nothing to whoever began
-// it. Anything else, a refusal included, stores no proof, and the popup closes
-// either way.
+// (oauth_reauthenticate), and the proof is bound to the session that began
+// the step-up on its own device as an OIDC step-up's is
+// (oauth_reauthentication_complete). Anything else, a refusal included,
+// proves nothing.
 func linked_reauthenticate(c *gin.Context, kind string, st *oauth_state, user_id string, code string, refused string) {
 	user := user_by_uid(user_id)
 	if user == nil || refused != "" {
-		oauth_reauthenticate_page(c)
+		oauth_reauthentication_refused(c, st)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), linked_timeout)
@@ -763,16 +788,16 @@ func linked_reauthenticate(c *gin.Context, kind string, st *oauth_state, user_id
 	}
 	if err != nil || profile == nil || profile.ID == "" {
 		info("Step-up with a %s account: %v", kind, err)
-		oauth_reauthenticate_page(c)
+		oauth_reauthentication_refused(c, st)
 		return
 	}
 	subject := linked_subject(kind, profile)
 	users := db_open("db/users.db")
-	if oauth_reauthentication_owned(users, kind, subject, user) {
+	owned := oauth_reauthentication_owned(users, kind, subject, user)
+	if owned {
 		users.exec("update oauth set name=? where provider=? and subject=? and name!=?", profile.Name, kind, subject, profile.Name)
-		oauth_reauthentication_prove(users, kind, subject, user, web_session(c), st.Challenge)
 	}
-	oauth_reauthenticate_page(c)
+	oauth_reauthentication_complete(c, users, kind, subject, user, st, owned)
 }
 
 // linked_reauthentication_discard revokes the credential a step-up's exchange
@@ -827,7 +852,7 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 			oauth_error_redirect(c, "provider_error", nil)
 			return
 		}
-		if user_method_disabled(user, "oauth") {
+		if !user_method_allowed(user, "oauth") {
 			audit_login_failed(user.Username, rate_limit_client_ip(c), "oauth_disabled")
 			oauth_error_redirect(c, "oauth_disallowed", nil)
 			return
@@ -1909,7 +1934,7 @@ func linked_resume_user(user *User) {
 
 // linked_each calls fn for every enabled linked account of every active user.
 func linked_each(fn func(user *User, l *linked)) {
-	rows, _ := db_open("db/users.db").rows("select uid from users where status='active'")
+	rows, _ := db_open("db/users.db").rows("select uid from users where status='active' and suspended=0")
 	for _, row := range rows {
 		if user := user_by_uid(row_string(row, "uid")); user != nil {
 			linked_user_each(user, fn)

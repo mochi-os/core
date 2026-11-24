@@ -21,7 +21,14 @@ func TestReauthentication(t *testing.T) {
 	if got := reauthentication_required(&User{Methods: ""}); len(got) != 0 {
 		t.Errorf("no methods required = %v, want empty", got)
 	}
-	if got := reauthentication_required(&User{Methods: "oauth"}); len(got) != 1 || got[0] != "oauth" {
+	// OAuth is asked of a step-up while the user holds an identity this
+	// server can still verify (user_method_enforced).
+	db_open("db/users.db").exec("create table oauth (id integer primary key, user text not null, provider text not null, subject text not null, email text not null default '', verified integer not null default 0, name text not null default '', created integer not null, unique(provider, subject))")
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, created) values ('u-oauth', 'google', 's1', 1)")
+	db_open("db/settings.db").exec("create table settings (name text primary key, value text not null)")
+	setting_set("oauth_google_client_id", "id")
+	setting_set("oauth_google_client_secret", "secret")
+	if got := reauthentication_required(&User{UID: "u-oauth", Methods: "oauth"}); len(got) != 1 || got[0] != "oauth" {
 		t.Errorf("oauth required = %v, want [oauth]", got)
 	}
 	if got := reauthentication_required(&User{Methods: "email,totp,recovery"}); len(got) != 2 || got[0] != "email" || got[1] != "totp" {

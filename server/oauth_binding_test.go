@@ -30,6 +30,7 @@ func oauth_binding_setup(t *testing.T) {
 	sessions.exec("create table ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
+	sessions.exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
 	db_open("db/settings.db").exec("create table settings (name text primary key, value text not null default '')")
 
 	users := db_open("db/users.db")
@@ -321,6 +322,26 @@ func TestOauthMobileCeremonyNotBrowserBound(t *testing.T) {
 	}
 }
 
+// TestOauthMobileAcceptsOnlyTheMochiScheme: the callback returns to the
+// scheme a mobile ceremony names, and any further scheme is one more an
+// installed app could claim, so only the Mochi app's own begins one.
+func TestOauthMobileAcceptsOnlyTheMochiScheme(t *testing.T) {
+	oauth_binding_setup(t)
+	challenge := strings.Repeat("c", 43)
+	for _, scheme := range []string{"mochi-feeds", "mochi-x", "https", "Mochi", ""} {
+		w := oauth_begin_request("", `{"mode":"mobile","scheme":"`+scheme+`","challenge":"`+challenge+`"}`)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "invalid_scheme") {
+			t.Errorf("scheme %q: %d %s, want invalid_scheme", scheme, w.Code, w.Body.String())
+		}
+	}
+	if rows, _ := db_open("db/sessions.db").rows("select 1 from ceremonies"); len(rows) != 0 {
+		t.Errorf("%d ceremonies stored for refused schemes", len(rows))
+	}
+	if w := oauth_begin_request("", `{"mode":"mobile","scheme":"mochi","challenge":"`+challenge+`"}`); w.Code != http.StatusOK {
+		t.Errorf("the mochi scheme: %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
 // TestOauthStepupCeremonyNotSessionBound: the step-up is bound to the account
 // being re-proved, and Android's browser holds no session, so the callback must
 // pass without one.
@@ -581,21 +602,43 @@ func TestOauthReauthenticate(t *testing.T) {
 	users.exec("insert into oauth (user, provider, subject, created) values ('u-x', 'google', 'sub-123', 1)")
 	user := &User{UID: "u-x", Username: "x@example.com", Methods: "oauth"}
 
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	// A real request carrying a session cookie: the accrual is bound to the
-	// browser session, so oauth_reauthenticate reads one off the request.
-	c.Request = httptest.NewRequest("POST", "/", nil)
-	c.Request.AddCookie(&http.Cookie{Name: "session", Value: "s-oauth"})
+	// The step-up begins in one of u-x's sessions. Another of u-x's sessions,
+	// and a cookie naming no live session, are other browsers.
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	cookie := login_create("u-x", "", "")
+	began := session_hash(cookie)
+	other := login_create("u-x", "", "")
+	browser := func(value string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/", nil)
+		c.Request.AddCookie(&http.Cookie{Name: "session", Value: value})
+		return c
+	}
 
 	challenge := func(verifier string) string {
 		h := sha256.Sum256([]byte(verifier))
 		return base64.RawURLEncoding.EncodeToString(h[:])
 	}
 
-	// Linked identity -> a single-use proof is stored, scoped to the user.
+	// Finished in a browser that does not hold the session that began it,
+	// the consent proves nothing: a stolen session could begin a step-up and
+	// have its owner, signed in at the provider, open the link.
+	for _, value := range []string{other, "s-stranger"} {
+		v := random_alphanumeric(64)
+		oauth_reauthenticate(browser(value), "google", &oauth_profile{Subject: "sub-123", Email: "x@example.com", Verified: true}, user, &oauth_state{Challenge: challenge(v), Session: began})
+		if r, _ := sessions.row("select 1 from ceremonies where challenge=? and type='reauthentication_oauth'", []byte(challenge(v))); r != nil {
+			t.Error("THE POINT: a consent finished in another browser stored a proof")
+		}
+	}
+	if found, _ := sessions.exists("select 1 from reauthentication where user='u-x'"); found {
+		t.Error("THE POINT: a consent finished in another browser accrued the factor")
+	}
+
+	// Linked identity, finished in the browser that began it -> a single-use
+	// proof is stored, scoped to the user.
+	c := browser(cookie)
 	v1 := random_alphanumeric(64)
-	oauth_reauthenticate(c, "google", &oauth_profile{Subject: "sub-123", Email: "x@example.com", Verified: true}, user, challenge(v1))
+	oauth_reauthenticate(c, "google", &oauth_profile{Subject: "sub-123", Email: "x@example.com", Verified: true}, user, &oauth_state{Challenge: challenge(v1), Session: began})
 	row, _ := sessions.row("select data, user from ceremonies where challenge=? and type='reauthentication_oauth' and expires>?", []byte(challenge(v1)), now())
 	if row == nil {
 		t.Fatal("linked identity stored no proof")
@@ -605,13 +648,21 @@ func TestOauthReauthenticate(t *testing.T) {
 	}
 	var res map[string]any
 	json.Unmarshal([]byte(row["data"].(string)), &res)
-	if tok, _ := res["token"].(string); tok == "" {
+	tok, _ := res["token"].(string)
+	if tok == "" {
 		t.Errorf("oauth-required user: expected a token, got %v", res)
+	}
+	// The proof is the session's that began the step-up and no other's.
+	if !reauthentication_held(user, began, tok) {
+		t.Error("THE POINT: the proof cannot be spent from the session that began the step-up")
+	}
+	if reauthentication_held(user, session_hash(other), tok) {
+		t.Error("THE POINT: the proof can be spent from another of the user's sessions")
 	}
 
 	// Unlinked provider account -> nothing minted (the stolen-session defence).
 	v2 := random_alphanumeric(64)
-	oauth_reauthenticate(c, "google", &oauth_profile{Subject: "attacker-sub", Email: "evil@example.com", Verified: true}, user, challenge(v2))
+	oauth_reauthenticate(c, "google", &oauth_profile{Subject: "attacker-sub", Email: "evil@example.com", Verified: true}, user, &oauth_state{Challenge: challenge(v2), Session: began})
 	if r, _ := sessions.row("select 1 from ceremonies where challenge=? and type='reauthentication_oauth'", []byte(challenge(v2))); r != nil {
 		t.Error("unlinked provider account minted a proof")
 	}

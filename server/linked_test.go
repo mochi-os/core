@@ -37,6 +37,7 @@ func create_linked_test_env(t *testing.T) *User {
 	// A linked Mastodon or Bluesky account is also a way to sign in
 	// (linked_signin), kept where every server keeps its sign-ins.
 	db_open("db/users.db").exec("create table if not exists oauth (id integer primary key, user text not null, provider text not null, subject text not null, email text not null default '', verified integer not null default 0, name text not null default '', created integer not null, unique(provider, subject))")
+	sessions.exec("create table if not exists verifications (oauth integer primary key, user text not null, last integer not null default 0)")
 	// A Mastodon or Bluesky link asks for a step-up (linked_stepup).
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 
@@ -44,7 +45,7 @@ func create_linked_test_env(t *testing.T) *User {
 	network_scheme = "http://"
 	linked_sessions = map[string]*linked_session{}
 	bluesky_servers = map[string]*bluesky_server{}
-	bluesky_nonces = map[string]string{}
+	bluesky_nonces = map[string]bluesky_nonce_entry{}
 	t.Cleanup(func() {
 		linked_lock.Lock()
 		var running []*linked_session

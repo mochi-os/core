@@ -8,6 +8,7 @@
 _mochictl() {
 	local -a subcommands
 	subcommands=(
+		'administrator:Give a user the administrator role (use: administrator add <username>)'
 		'backup:Stream a tar.gz backup to stdout or a file path'
 		'broadcast:Broadcast subscriber lag (use: broadcast lag)'
 		'check:Parse Starlark files before a deploy (use: check starlark)'
@@ -43,6 +44,9 @@ _mochictl() {
 			;;
 		args)
 			case "$words[1]" in
+				administrator)
+					_values 'administrator subcommand' 'add[give a user the administrator role]'
+					;;
 				config)
 					_values 'config subcommand' 'show[show effective config]'
 					;;

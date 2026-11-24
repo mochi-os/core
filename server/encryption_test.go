@@ -1439,7 +1439,7 @@ func TestEncryptionUserPurged(t *testing.T) {
 	omemo_devices["u-gone|x1"] = &omemo_device{}
 	omemo_lock.Unlock()
 	t.Cleanup(encryption_reset)
-	if _, err := user_purge_local("u-gone"); err != nil {
+	if _, err := user_delete("u-gone"); err != nil {
 		t.Fatal(err)
 	}
 	linked_lock.Lock()

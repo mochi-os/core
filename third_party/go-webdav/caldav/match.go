@@ -114,20 +114,18 @@ func matchCompFilter(filter CompFilter, comp *ical.Component, ranged TimeRange) 
 		return true, nil
 	}
 
-	var matches []*ical.Component
-
+	// Changed for Mochi: the first child that matches answers the filter.
+	// Testing the rest could not change the answer, and each test of a
+	// recurring child can walk its series.
 	for _, child := range comp.Children {
 		match, err := match(filter, child, ranged)
 		if err != nil {
 			return false, err
 		} else if match {
-			matches = append(matches, child)
+			return true, nil
 		}
 	}
-	if len(matches) == 0 {
-		return filter.IsNotDefined, nil
-	}
-	return true, nil
+	return filter.IsNotDefined, nil
 }
 
 func matchPropFilter(filter PropFilter, comp *ical.Component, ranged TimeRange) (bool, error) {
@@ -240,18 +238,25 @@ func matchPropTimeRange(start, end time.Time, field *ical.Prop) (bool, error) {
 	return false, nil
 }
 
+// Changed for Mochi: every value of the parameter is tested, and the filter
+// matches when one of them does; the library tested the first alone, so a
+// member of the second group a MEMBER parameter names was not found.
 func matchParamFilter(filter ParamFilter, field *ical.Prop) bool {
-	// TODO there can be multiple values
-	value := field.Params.Get(filter.Name)
-	if value == "" {
+	values := field.Params.Values(filter.Name)
+	if len(values) == 0 || (len(values) == 1 && values[0] == "") {
 		return filter.IsNotDefined
 	} else if filter.IsNotDefined {
 		return false
 	}
-	if filter.TextMatch != nil {
-		return matchTextMatch(*filter.TextMatch, value)
+	if filter.TextMatch == nil {
+		return true
 	}
-	return true
+	for _, value := range values {
+		if matchTextMatch(*filter.TextMatch, value) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchTextMatch(txt TextMatch, value string) bool {

@@ -1,0 +1,227 @@
+// Mochi server: CalDAV calendar-query tests
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the
+// Mochi Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/emersion/go-ical"
+	"github.com/emersion/go-webdav"
+	"github.com/emersion/go-webdav/caldav"
+)
+
+// dav_query_app is the fake app answering dav/objects with the time-range
+// prefilter the calendars app applies, over the columns dav/put was given:
+// an object starting before the range's end, and finishing after its start,
+// or starting in it with no length, or recurring.
+func dav_query_app(fake *dav_fake_app) dav_caller {
+	columns := map[string]Map{}
+	return func(function string, args Map) (any, error) {
+		if function == "dav/put" {
+			columns[dav_string(args["name"])] = Map{"start": args["start"], "finish": args["finish"], "recurring": args["recurring"]}
+		}
+		result, err := fake.call(function, args)
+		if function != "dav/objects" || err != nil {
+			return result, err
+		}
+		start, from := args["start"].(int64)
+		finish, until := args["finish"].(int64)
+		rows, _ := result.([]any)
+		kept := []any{}
+		for _, row := range rows {
+			c := columns[dav_string(row.(map[string]any)["name"])]
+			s, f := dav_int64(c["start"]), dav_int64(c["finish"])
+			if until && s >= finish {
+				continue
+			}
+			if from && f <= start && (f != s || s < start) && !dav_bool(c["recurring"]) {
+				continue
+			}
+			kept = append(kept, row)
+		}
+		return kept, nil
+	}
+}
+
+// dav_query_server mounts the CalDAV engine over call, as dav_test_server
+// does, for an owner in zone.
+func dav_query_server(t *testing.T, call dav_caller, zone *time.Location) *httptest.Server {
+	t.Helper()
+	prefix := "/people/caldav"
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := &dav_backend{feature: "caldav", prefix: prefix, principal: "fp1", call: call,
+			match: webdav.ConditionalMatch(r.Header.Get("If-Match")),
+			none:  webdav.ConditionalMatch(r.Header.Get("If-None-Match")),
+			zone:  func() *time.Location { return zone }}
+		dav_body_settle(r)
+		if status := b.survey(r); status != 0 {
+			http.Error(w, http.StatusText(status), status)
+			return
+		}
+		(&caldav.Handler{Backend: b, Prefix: prefix}).ServeHTTP(w, r)
+	})
+	server := httptest.NewServer(h)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// dav_query_report sends a calendar-query with the given filter beneath its
+// VCALENDAR comp-filter, and answers the status and the names listed.
+func dav_query_report(t *testing.T, server *httptest.Server, filter string) (int, []string) {
+	t.Helper()
+	body := `<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/></D:prop>` +
+		`<C:filter><C:comp-filter name="VCALENDAR">` + filter + `</C:comp-filter></C:filter></C:calendar-query>`
+	r := dav_raw(t, server, "REPORT", "/people/caldav/fp1/calendars/main/", body, map[string]string{"Content-Type": "application/xml", "Depth": "1"})
+	answer, _ := io.ReadAll(r.Body)
+	var names []string
+	for _, part := range strings.Split(string(answer), "/people/caldav/fp1/calendars/main/")[1:] {
+		if name, _, found := strings.Cut(part, ".ics<"); found {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return r.StatusCode, names
+}
+
+// dav_query_object is a calendar of one component with the given name and
+// properties.
+func dav_query_object(name string, body string) string {
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:" + name + "\r\nUID:" + strings.ToLower(name) + "\r\nDTSTAMP:20260901T000000Z\r\n" + body + "END:" + name + "\r\nEND:VCALENDAR\r\n"
+}
+
+// The app is asked for a time range only when an object outside it cannot
+// match: one from an event or journal filter directly under the calendar.
+// An alarm's range is of its triggers, a day or more from the event; a
+// to-do's reads its due time, which the app's columns do not hold; and a
+// property's reads the property. Each of these objects was left out by the
+// app before the query could read it.
+func TestDavQueryAsksForARangeOnlyFromTheEventsOwn(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_query_server(t, dav_query_app(fake), time.UTC)
+	for name, text := range map[string]string{
+		"alarmed": dav_query_object("VEVENT", "DTSTART:20260908T090000Z\r\nDTEND:20260908T100000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Tomorrow\r\nTRIGGER:-P1D\r\nEND:VALARM\r\n"),
+		"todo":    dav_query_object("VTODO", "DTSTART:20260831T090000Z\r\nDUE:20260908T090000Z\r\n"),
+		"stamped": dav_query_object("VEVENT", "DTSTART:20270101T090000Z\r\nDTEND:20270101T100000Z\r\n"),
+	} {
+		if status := dav_test_put(t, server, name, text); status != http.StatusCreated {
+			t.Fatalf("put %s: %d", name, status)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		filter string
+		want   []string
+	}{
+		{"THE POINT: an alarm due today for an event tomorrow", `<C:comp-filter name="VEVENT"><C:comp-filter name="VALARM"><C:time-range start="20260907T090000Z" end="20260907T100000Z"/></C:comp-filter></C:comp-filter>`, []string{"alarmed"}},
+		{"THE POINT: a to-do due tomorrow, started last week", `<C:comp-filter name="VTODO"><C:time-range start="20260907T000000Z" end="20260908T000000Z"/></C:comp-filter>`, []string{"todo"}},
+		{"THE POINT: a stamp in the range on an event next year", `<C:comp-filter name="VEVENT"><C:prop-filter name="DTSTAMP"><C:time-range start="20260901T000000Z" end="20260902T000000Z"/></C:prop-filter></C:comp-filter>`, []string{"alarmed", "stamped"}},
+		{"an event's own range", `<C:comp-filter name="VEVENT"><C:time-range start="20260908T000000Z" end="20260909T000000Z"/></C:comp-filter>`, []string{"alarmed"}},
+	} {
+		fake.calls, fake.arguments = nil, nil
+		status, names := dav_query_report(t, server, c.filter)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+	}
+	// The event's own range is the one the app is asked for.
+	for i, function := range fake.calls {
+		if function == "dav/objects" && (fake.arguments[i]["start"] != time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC).Unix() || fake.arguments[i]["finish"] != time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC).Unix()) {
+			t.Errorf("the app was asked for %v, want the event's range", fake.arguments[i])
+		}
+	}
+}
+
+// A query reads floating times and dates in the owner's zone, as the listing
+// does, and asks the app for a range a day wider each way, since the app's
+// columns read them in UTC: a floating 09:00 in Los Angeles is 16:00 UTC in
+// September, an hour the columns put at 09:00.
+func TestDavQueryReadsFloatingTimesInTheOwnersZone(t *testing.T) {
+	angeles, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := new_dav_fake_app("main")
+	server := dav_query_server(t, dav_query_app(fake), angeles)
+	for name, text := range map[string]string{
+		"floating": dav_query_object("VEVENT", "DTSTART:20260907T090000\r\nDTEND:20260907T100000\r\n"),
+		"day":      dav_query_object("VEVENT", "DTSTART;VALUE=DATE:20260910\r\n"),
+	} {
+		if status := dav_test_put(t, server, name, text); status != http.StatusCreated {
+			t.Fatalf("put %s: %d", name, status)
+		}
+	}
+	for _, c := range []struct {
+		name       string
+		attributes string
+		want       []string
+	}{
+		{"THE POINT: the floating hour in the owner's zone", `start="20260907T160000Z" end="20260907T170000Z"`, []string{"floating"}},
+		{"the floating hour as UTC reads it", `start="20260907T090000Z" end="20260907T100000Z"`, nil},
+		{"the evening of the day in the owner's zone", `start="20260911T030000Z" end="20260911T050000Z"`, []string{"day"}},
+		{"the night before the day in the owner's zone", `start="20260910T010000Z" end="20260910T030000Z"`, nil},
+	} {
+		fake.calls, fake.arguments = nil, nil
+		status, names := dav_test_query(t, server, c.attributes)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+	}
+	for i, function := range fake.calls {
+		if function == "dav/objects" && fake.arguments[i]["start"] != time.Date(2026, 9, 9, 1, 0, 0, 0, time.UTC).Unix() {
+			t.Errorf("the app was asked for %v, want a day before the range", fake.arguments[i])
+		}
+	}
+	// The listing reads them in the same zone.
+	cal, err := ical_decode(dav_query_object("VEVENT", "DTSTART:20260907T090000\r\nDTEND:20260907T100000\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ical_instances(cal, time.Date(2026, 9, 7, 16, 0, 0, 0, time.UTC), time.Date(2026, 9, 7, 17, 0, 0, 0, time.UTC), angeles, false); len(got) != 1 {
+		t.Errorf("the listing = %v, want the floating hour", got)
+	}
+}
+
+// A calendar-query of more filters than any client sends is refused, and
+// each test of one the query does answer is a step of its budget: a body of
+// a megabyte held ten thousand filters, each tested against every object.
+func TestDavQueryBoundsItsFilters(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_query_server(t, dav_query_app(fake), time.UTC)
+	if status := dav_test_put(t, server, "weekly", dav_test_event); status != http.StatusCreated {
+		t.Fatalf("put: %d", status)
+	}
+	filter := `<C:comp-filter name="VEVENT"><C:time-range start="20260907T000000Z" end="20261007T000000Z"/></C:comp-filter>`
+	if status, names := dav_query_report(t, server, strings.Repeat(filter, 50)); status != http.StatusMultiStatus || len(names) != 1 {
+		t.Errorf("fifty filters: %d %v, want the event", status, names)
+	}
+	if status, _ := dav_query_report(t, server, strings.Repeat(filter, 120)); status != http.StatusForbidden {
+		t.Errorf("THE POINT: 120 filters: %d, want 403", status)
+	}
+
+	cal, err := ical_decode(dav_query_object("VEVENT", "DTSTART:20260908T090000Z\r\nDTEND:20260908T100000Z\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	comps := make([]caldav.CompFilter, 5000)
+	for i := range comps {
+		comps[i] = caldav.CompFilter{Name: ical.CompEvent, Start: time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 10, 7, 0, 0, 0, 0, time.UTC)}
+	}
+	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: comps}}
+	budget := ical_budget_query
+	if !dav_query_matches(query, &caldav.CalendarObject{Path: "once.ics", Data: cal}, &budget, time.UTC) {
+		t.Fatal("the event did not match its own month")
+	}
+	if spent := ical_budget_query - budget; spent < 5000 {
+		t.Errorf("THE POINT: 5,000 tests of an event that does not recur spent %d steps", spent)
+	}
+}

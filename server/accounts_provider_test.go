@@ -470,7 +470,8 @@ func TestOauthSignInKeepsItsAccountRow(t *testing.T) {
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("GET", "/_/auth/oauth/github/callback", nil)
 		oauth_mobile_login(c, "github", profile, &oauth_state{Provider: "github", Mode: "mobile", Scheme: "mochi", Challenge: strings.Repeat("c", 43)})
-		if w.Code != http.StatusFound || strings.Contains(w.Header().Get("Location"), "error=") {
+		// A mobile sign-in answers the page that confirms it, not an error.
+		if w.Code != http.StatusOK || w.Header().Get("Location") != "" {
 			t.Fatalf("mobile sign-in: %d %q", w.Code, w.Header().Get("Location"))
 		}
 	}

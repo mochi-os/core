@@ -8,11 +8,13 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/emersion/go-ical"
+	"github.com/emersion/go-webdav/caldav"
 	sl "go.starlark.net/starlark"
 )
 
@@ -223,9 +225,10 @@ func TestIcalInstancesStopOnARunawayRule(t *testing.T) {
 	if elapsed := time.Since(began); elapsed > 5*time.Second {
 		t.Fatalf("expansion took %s", elapsed)
 	}
+	// The query walks it as far as the steps go, and counts it a match.
 	steps := ical_budget_object
-	if ical_query_for(cal, &steps).matches(cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) || steps != 0 {
-		t.Fatalf("a secondly rule from 1970 matched, or left %d steps unspent", steps)
+	if !ical_query_for(cal, &steps, time.UTC).matches(cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) || steps != 0 {
+		t.Fatalf("a secondly rule from 1970 was not counted a match once its steps ran out, or left %d steps unspent", steps)
 	}
 	weekly, _ := ical_decode(ical_test_weekly)
 	if !ical_test_match(weekly, weekly.Children[0], nil, time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC)) {
@@ -237,11 +240,13 @@ func TestIcalInstancesStopOnARunawayRule(t *testing.T) {
 // given an object's budget.
 func ical_test_match(cal *ical.Calendar, comp *ical.Component, prop *ical.Prop, from, until time.Time) bool {
 	steps := ical_budget_object
-	return ical_query_for(cal, &steps).matches(comp, prop, from, until)
+	return ical_query_for(cal, &steps, time.UTC).matches(comp, prop, from, until)
 }
 
 // A rule that never matches is walked within the budget, not to the year
 // 9999: each of these took from minutes to hours, or for ever, in one call.
+// The listing leaves it out; the query, whose steps run out, counts it a
+// match.
 func TestIcalInstancesBoundARuleThatNeverMatches(t *testing.T) {
 	for _, rule := range []string{
 		"FREQ=SECONDLY;BYSETPOS=2",
@@ -258,8 +263,8 @@ func TestIcalInstancesBoundARuleThatNeverMatches(t *testing.T) {
 		if got := ical_instances(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 0 {
 			t.Errorf("%s: %d occurrences", rule, len(got))
 		}
-		if ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Time{}) {
-			t.Errorf("%s: matched", rule)
+		if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Time{}) {
+			t.Errorf("%s: a walk its steps ran out on was not counted a match", rule)
 		}
 		if elapsed := time.Since(began); elapsed > 5*time.Second {
 			t.Errorf("%s: took %s", rule, elapsed)
@@ -618,8 +623,8 @@ func TestIcalDecodeBoundsNesting(t *testing.T) {
 	if _, err := ical_decode(ical_test_alarms(t)); err != nil {
 		t.Errorf("a calendar with an alarm: %v", err)
 	}
-	if depth := ical_depth("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n" + strings.Repeat("BEGIN:A\r\n", 20)); depth != 2 {
-		t.Errorf("depth = %d, want 2", depth)
+	if shape := ical_measure("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\n\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n" + strings.Repeat("BEGIN:A\r\n", 20)); shape.depth != 2 || shape.lines != 4 || shape.components != 2 {
+		t.Errorf("shape = %+v, want depth 2, 4 lines and 2 components", shape)
 	}
 }
 
@@ -1043,5 +1048,456 @@ func TestIcalResolveApi(t *testing.T) {
 	}
 	if got := call("nope"); got != sl.None {
 		t.Fatalf("unparsable text should give None, got %v", got)
+	}
+}
+
+// ical_test_starts lists the starts of an expansion in loc, with each
+// all-day occurrence's date.
+func ical_test_starts(instances []any, loc *time.Location) []string {
+	var got []string
+	for _, item := range instances {
+		m := item.(map[string]any)
+		line := time.Unix(m["start"].(int64), 0).In(loc).Format("01-02 15:04")
+		if date, ok := m["date"].(string); ok {
+			line = date
+		}
+		got = append(got, line)
+	}
+	return got
+}
+
+// mochi.ical.instances answers an empty list for text that does not parse, as
+// parse and summary answer None, rather than an error the app cannot catch:
+// text an older core stored, nested deeper or holding a parameter the decoder
+// now refuses, failed every listing covering it.
+func TestIcalInstancesApiAnswersNothingForUnreadableText(t *testing.T) {
+	instances := sl.NewBuiltin("mochi.ical.instances", api_ical_instances)
+	nested := "BEGIN:VCALENDAR\r\n" + strings.Repeat("BEGIN:A\r\n", 10) + strings.Repeat("END:A\r\n", 10) + "END:VCALENDAR\r\n"
+	malformed := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:p1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260901T090000Z\r\nATTENDEE;CN=Jo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	for name, text := range map[string]string{"nested ten deep": nested, "a malformed parameter": malformed, "not a calendar": "nope"} {
+		value, err := api_ical_instances(ical_test_thread(), instances, sl.Tuple{sl.String(text)}, nil)
+		list, ok := value.(sl.Sequence)
+		if err != nil || !ok || list.Len() != 0 {
+			t.Errorf("THE POINT: %s: %v, %v, want an empty list", name, value, err)
+		}
+	}
+	value, err := api_ical_instances(ical_test_thread(), instances, sl.Tuple{sl.String(ical_test_weekly)}, nil)
+	if list, ok := value.(sl.Sequence); err != nil || !ok || list.Len() == 0 {
+		t.Errorf("a readable calendar answered %d occurrences, %v", sl.Len(value), err)
+	}
+}
+
+// A rule the recurrence library fails on costs its own event alone: the
+// listing and the query still answer for the others. Each of these rules
+// panicked in the library.
+func TestIcalSurvivesAFaultyRule(t *testing.T) {
+	for _, rule := range []string{"FREQ=MONTHLY;BYDAY=-53MO", "FREQ=MONTHLY;BYDAY=-6MO", "FREQ=YEARLY;BYMONTH=1;BYDAY=-53MO", "FREQ=MONTHLY;INTERVAL=9223372036854775807"} {
+		cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+			"BEGIN:VEVENT\r\nUID:f1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260115T090000Z\r\nRRULE:" + rule + "\r\nEND:VEVENT\r\n" +
+			"BEGIN:VEVENT\r\nUID:f2\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260120T090000Z\r\nSUMMARY:Kept\r\nEND:VEVENT\r\n" +
+			"END:VCALENDAR\r\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer func() {
+				if failure := recover(); failure != nil {
+					t.Errorf("THE POINT: %s: %v", rule, failure)
+				}
+			}()
+			kept := false
+			for _, item := range ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+				kept = kept || item.(map[string]any)["summary"] == "Kept"
+			}
+			if !kept {
+				t.Errorf("%s: the other event was not listed", rule)
+			}
+			query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
+				Name: ical.CompEvent, Start: time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 1, 21, 0, 0, 0, 0, time.UTC),
+			}}}}
+			budget := ical_budget_query
+			if !dav_query_matches(query, &caldav.CalendarObject{Path: "f.ics", Data: cal}, &budget, time.UTC) {
+				t.Errorf("%s: the object's other event did not match", rule)
+			}
+		}()
+	}
+}
+
+// The override in force at an occurrence is found by a search, not a scan of
+// every override, so an object of ten thousand of them that each walk of the
+// series reaches costs no more than one; scanning took half a minute.
+func TestIcalInstancesFindTheGoverningOverrideQuickly(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:g1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20200101T000000Z\r\nDTEND:20200101T000100Z\r\nRRULE:FREQ=MINUTELY;COUNT=100000000\r\nEND:VEVENT\r\n")
+	named := time.Date(1999, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 10000; i++ {
+		at := named.Add(time.Duration(i) * time.Second)
+		start := at
+		if i == 9999 {
+			start = at.AddDate(200, 0, 0)
+		}
+		fmt.Fprintf(&b, "BEGIN:VEVENT\r\nUID:g1\r\nDTSTAMP:20260901T000000Z\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:%s\r\nDTSTART:%s\r\nDTEND:%s\r\nEND:VEVENT\r\n",
+			at.Format(ical_time_format), start.Format(ical_time_format), start.Add(time.Minute).Format(ical_time_format))
+	}
+	b.WriteString("END:VCALENDAR\r\n")
+	cal, err := ical_decode(b.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	if elapsed := time.Since(began); elapsed > 4*time.Second {
+		t.Errorf("THE POINT: the expansion took %v", elapsed)
+	}
+}
+
+// A query reads a series, its overrides and its exceptions once for the
+// object, not once for each component it tests: each of three thousand
+// overrides read every other one and ten thousand exception dates again.
+func TestIcalQueryReadsASeriesOnce(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20260901T000000Z\r\n" +
+		"DTSTART;TZID=Europe/Berlin:20260105T090000\r\nDTEND;TZID=Europe/Berlin:20260105T100000\r\nRRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/Berlin:")
+	first := time.Date(2100, 1, 4, 9, 0, 0, 0, time.UTC)
+	for i := 0; i < 10000; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(first.AddDate(0, 0, 7*i).Format("20060102T150405"))
+	}
+	b.WriteString("\r\nEND:VEVENT\r\n")
+	week := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
+	for i := 0; i < 3000; i++ {
+		at := week.AddDate(0, 0, 7*i).Format("20060102T150405")
+		moved := week.AddDate(0, 0, 7*i).Add(time.Hour).Format("20060102T150405")
+		fmt.Fprintf(&b, "BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20260901T000000Z\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Berlin:%s\r\nDTSTART;TZID=Europe/Berlin:%s\r\nDTEND;TZID=Europe/Berlin:%s\r\nEND:VEVENT\r\n", at, moved, moved)
+	}
+	b.WriteString("END:VCALENDAR\r\n")
+	cal, err := ical_decode(b.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
+		Name: ical.CompEvent, Start: time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC),
+	}}}}
+	began := time.Now()
+	budget := ical_budget_query
+	matched := dav_query_matches(query, &caldav.CalendarObject{Path: "s.ics", Data: cal}, &budget, time.UTC)
+	if elapsed := time.Since(began); elapsed > 1500*time.Millisecond {
+		t.Errorf("THE POINT: the query took %v", elapsed)
+	}
+	if !matched {
+		t.Error("the override in the range did not match")
+	}
+
+	// Testing every component of a series spends one reading of it, a step
+	// for each override and exception date, and a step for each test.
+	single, err := ical_decode(strings.ReplaceAll(b.String(), ";RANGE=THISANDFUTURE", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := ical_budget_object
+	q := ical_query_for(single, &steps, time.UTC)
+	for _, child := range single.Children {
+		if q.matches(child, nil, time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC)) {
+			t.Fatal("a component matched a day none falls on")
+		}
+	}
+	if spent := ical_budget_object - steps; spent > 3000+10000+3001+1000 {
+		t.Errorf("THE POINT: testing each of 3,001 components spent %d steps, want the series read once", spent)
+	}
+}
+
+// Text with more content lines or components than any calendar holds is
+// refused before it is decoded: a line of three bytes became a kilobyte of
+// tree. A sixteen-megabyte export of real events still decodes.
+func TestIcalDecodeBoundsLinesAndComponents(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		line string
+		want int
+	}{
+		{"lines", "X:\r\n", 1100000},
+		{"components", "BEGIN:X\r\nEND:X\r\n", 300000},
+	} {
+		text := "BEGIN:VCALENDAR\r\n" + strings.Repeat(c.line, c.want) + "END:VCALENDAR\r\n"
+		if _, err := ical_decode(text); err == nil {
+			t.Errorf("THE POINT: %d %s decoded", c.want, c.name)
+		}
+	}
+	for name, event := range map[string]string{
+		"events": "BEGIN:VEVENT\r\nDTSTART;TZID=Europe/London:20260901T090000\r\nDTEND;TZID=Europe/London:20260901T100000\r\nDTSTAMP:20260901T000000Z\r\nUID:%08dabcdefghijklmnopqrstuv@google.com\r\n" +
+			"CREATED:20260801T000000Z\r\nDESCRIPTION:Agenda for the weekly meeting\\, see the document\r\nLAST-MODIFIED:20260801T000000Z\r\nLOCATION:Room 3\r\nSEQUENCE:0\r\nSTATUS:CONFIRMED\r\nSUMMARY:Meeting %d\r\nTRANSP:OPAQUE\r\n" +
+			"BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:This is an event reminder\r\nTRIGGER:-P0DT0H10M0S\r\nEND:VALARM\r\nEND:VEVENT\r\n",
+		"birthdays": "BEGIN:VEVENT\r\nUID:%d\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;VALUE=DATE:20260901\r\nRRULE:FREQ=YEARLY\r\nSUMMARY:Jo %d\r\nEND:VEVENT\r\n",
+	} {
+		var b strings.Builder
+		b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n")
+		for i := 0; b.Len() < ical_text_maximum-1000; i++ {
+			fmt.Fprintf(&b, event, i, i)
+		}
+		b.WriteString("END:VCALENDAR\r\n")
+		if _, err := ical_decode(b.String()); err != nil {
+			t.Errorf("a %d-byte export of %s: %v", b.Len(), name, err)
+		}
+	}
+}
+
+// An expansion reads each component's alarms and text once, however many
+// occurrences share them, and lists at most twenty alarms for one: a list
+// built for each occurrence of a minutely event with thousands of alarms
+// filled memory, as did an unescaped copy of a long description.
+func TestIcalInstancesReadAComponentOnce(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:a1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260901T090000Z\r\nRRULE:FREQ=MINUTELY;COUNT=2000\r\n")
+	for i := 1; i <= 500; i++ {
+		fmt.Fprintf(&b, "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT%dM\r\nEND:VALARM\r\n", i)
+	}
+	b.WriteString("END:VEVENT\r\nEND:VCALENDAR\r\n")
+	cal, err := ical_decode(b.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances := ical_instances(cal, time.Time{}, time.Time{}, time.UTC, true)
+	if len(instances) != 2000 {
+		t.Fatalf("%d occurrences, want 2000", len(instances))
+	}
+	for _, item := range instances {
+		alarms := item.(map[string]any)["alarms"].([]any)
+		if len(alarms) != 20 || alarms[19].(map[string]any)["offset"] != int64(-1200) {
+			t.Fatalf("THE POINT: an occurrence lists %d alarms, want the first 20", len(alarms))
+		}
+	}
+
+	description := strings.Repeat("Line\\nof text\\, ", 6000)
+	cal, err = ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:d1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260901T090000Z\r\nRRULE:FREQ=DAILY;COUNT=10000\r\nDESCRIPTION:" + description + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	instances = ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2060, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	runtime.ReadMemStats(&after)
+	if len(instances) != 10000 || !strings.HasPrefix(instances[9999].(map[string]any)["description"].(string), "Line\nof text, ") {
+		t.Fatalf("%d occurrences", len(instances))
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 100<<20 {
+		t.Errorf("THE POINT: 10,000 occurrences of a %d-byte description allocated %d MB", len(description), allocated>>20)
+	}
+}
+
+// A walk the steps run out on answers as a match: the client fetches the
+// object and reads it itself, where leaving it out told the client it was
+// gone. A rule that ends before the range still does not match.
+func TestIcalQueryCountsAnUnfinishedWalkAsAMatch(t *testing.T) {
+	runaway := ical_test_component(t, "VEVENT", "DTSTART:19700101T000000Z\r\nDTEND:19700101T000001Z\r\nRRULE:FREQ=SECONDLY\r\n")
+	steps := 1000
+	if !ical_query_for(runaway, &steps, time.UTC).matches(runaway.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) {
+		t.Error("THE POINT: a walk that ran out of steps did not match")
+	}
+	ended := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\n")
+	if ical_test_match(ended, ended.Children[0], nil, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) {
+		t.Error("a rule that ended before the range matched")
+	}
+	// Reading a series costs a step for each exception date, before any is
+	// read: one with more than the steps left is not read, and matches.
+	excepted := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEXDATE:"+strings.TrimSuffix(strings.Repeat("20300101T000000Z,", 200), ",")+"\r\n")
+	steps = 100
+	if !ical_query_for(excepted, &steps, time.UTC).matches(excepted.Children[0], nil, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)) || steps != 0 {
+		t.Errorf("a series of 200 exception dates read from 100 steps, %d left", steps)
+	}
+}
+
+// A rule the library cannot read is its start alone, as the listing reads
+// it: a trailing semicolon, a lower-case name, an RFC 7529 part and a space
+// in a list each made the event match no range at all.
+func TestIcalQueryReadsAnUnreadableRuleAsItsStart(t *testing.T) {
+	for _, rule := range []string{"FREQ=WEEKLY;BYDAY=MO;", "freq=weekly", "RSCALE=GREGORIAN;FREQ=YEARLY;SKIP=FORWARD", "FREQ=WEEKLY;BYDAY=MO, TU"} {
+		cal := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\nRRULE:"+rule+"\r\n")
+		if got := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 {
+			t.Errorf("%s: listed %d times, want its start alone", rule, len(got))
+		}
+		if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)) {
+			t.Errorf("THE POINT: %s: the event did not match the day it starts", rule)
+		}
+		if ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)) {
+			t.Errorf("%s: the event matched a week after its start", rule)
+		}
+	}
+}
+
+// An override for this and future occurrences moves each later one as it
+// moved its own by the clock of the series' zone, in days and time of day,
+// so a move across a daylight-saving change keeps the hour and the date.
+func TestIcalInstancesMoveByTheWallClock(t *testing.T) {
+	berlin, _ := time.LoadLocation("Europe/Berlin")
+	timed, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Europe/Berlin:20260302T100000\r\nDTEND;TZID=Europe/Berlin:20260302T110000\r\nRRULE:FREQ=WEEKLY;COUNT=10\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Berlin:20260323T100000\r\nDTSTART;TZID=Europe/Berlin:20260331T100000\r\nDTEND;TZID=Europe/Berlin:20260331T110000\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ical_test_starts(ical_instances(timed, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), berlin, false), berlin)
+	want := []string{"03-02 10:00", "03-09 10:00", "03-16 10:00", "03-31 10:00", "04-07 10:00", "04-14 10:00", "04-21 10:00", "04-28 10:00"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: timed = %v, want %v", got, want)
+	}
+	moved := time.Date(2026, 4, 7, 10, 0, 0, 0, berlin)
+	steps := ical_budget_object
+	if !ical_query_for(timed, &steps, berlin).matches(timed.Children[1], nil, moved, moved.Add(30*time.Minute)) {
+		t.Error("the query did not find a moved occurrence at its hour")
+	}
+
+	allday, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:a1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260302\r\nRRULE:FREQ=WEEKLY;COUNT=10\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:a1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;VALUE=DATE;RANGE=THISANDFUTURE:20260323\r\nDTSTART;VALUE=DATE:20260331\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = ical_test_starts(ical_instances(allday, time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC), berlin, false), berlin)
+	want = []string{"2026-03-02", "2026-03-09", "2026-03-16", "2026-03-31", "2026-04-07", "2026-04-14", "2026-04-21", "2026-04-28"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: all-day = %v, want %v", got, want)
+	}
+}
+
+// A whole-day occurrence ends at the midnight its length in days reaches,
+// whether or not a daylight-saving change shortens or lengthens the day: one
+// on the Sunday the clocks go forward reached an hour into the Monday.
+func TestIcalInstancesEndAWholeDayAtMidnight(t *testing.T) {
+	berlin, _ := time.LoadLocation("Europe/Berlin")
+	sunday, monday := time.Date(2026, 3, 29, 0, 0, 0, 0, berlin), time.Date(2026, 3, 30, 0, 0, 0, 0, berlin)
+	for name, body := range map[string]string{
+		"an end date": "DTSTART;VALUE=DATE:20260322\r\nDTEND;VALUE=DATE:20260323\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n",
+		"a duration":  "DTSTART;VALUE=DATE:20260322\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n",
+		"no end":      "DTSTART;VALUE=DATE:20260322\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n",
+	} {
+		cal := ical_test_component(t, "VEVENT", body)
+		if got := ical_instances(cal, monday, monday.AddDate(0, 0, 1), berlin, false); len(got) != 0 {
+			t.Errorf("THE POINT: %s: the Sunday's occurrence reached the Monday: %v", name, got)
+		}
+		got := ical_instances(cal, sunday, monday, berlin, false)
+		if len(got) != 1 || got[0].(map[string]any)["finish"] != monday.Unix() {
+			t.Errorf("%s: the Sunday = %v, want it ending at Monday's midnight", name, got)
+		}
+	}
+}
+
+// The summary is the series', whichever of its components comes first: an
+// override listed first was summarised as an event of its own.
+func TestIcalSummaryReadsTheSeriesNotAnOverride(t *testing.T) {
+	master, override, _ := strings.Cut(strings.TrimPrefix(ical_test_weekly, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"), "BEGIN:VEVENT\r\nUID:w1\r\nRECURRENCE-ID")
+	if override == "" {
+		t.Fatal("the fixture no longer holds the override the test moves")
+	}
+	override, rest, _ := strings.Cut("BEGIN:VEVENT\r\nUID:w1\r\nRECURRENCE-ID"+override, "BEGIN:VEVENT\r\nUID:d1")
+	summary := ical_test_summary_start(t, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"+override+master+"BEGIN:VEVENT\r\nUID:d1"+rest)
+	if summary == nil || summary["recurring"] != true || summary["start"] != time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC).Unix() || summary["finish"] != int64(0) {
+		t.Fatalf("THE POINT: summary = %v, want the weekly series from 1 September", summary)
+	}
+	// An end written before the start is no length, so a range the event
+	// starts in finds it by its finish too.
+	backwards := ical_test_summary_start(t, "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:b1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260901T100000Z\r\nDTEND:20260901T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+	if backwards == nil || backwards["finish"] != backwards["start"] {
+		t.Errorf("an event ending before it starts = %v, want its finish at its start", backwards)
+	}
+}
+
+// An occurrence reaches into the range by its length, never less: an event
+// written ending before it starts counts as an instant, and an override that
+// moves the rest of its series centuries away leaves the occurrences before it
+// in place.
+func TestIcalInstancesClampTheirWindow(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+	}{
+		{"an end before the start", "DTSTART:20260901T100000Z\r\nDTEND:20260901T090000Z\r\nRRULE:FREQ=DAILY\r\n"},
+		{"a negative duration", "DTSTART:20260901T100000Z\r\nDURATION:-P30D\r\nRRULE:FREQ=DAILY\r\n"},
+	} {
+		cal := ical_test_component(t, "VEVENT", c.body)
+		if got := ical_instances(cal, time.Date(2026, 9, 10, 10, 0, 0, 0, time.UTC), time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 1 {
+			t.Errorf("THE POINT: %s: %d occurrences in the range, want the one at its start", c.name, len(got))
+		}
+	}
+	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:c1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T100000Z\r\nDTEND:20260901T110000Z\r\nRRULE:FREQ=DAILY;COUNT=30\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nUID:c1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260920T100000Z\r\nDTSTART:17000101T100000Z\r\nDTEND:17000101T110000Z\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 9 {
+		t.Errorf("THE POINT: %d occurrences before an override moving the rest to 1700, want 9", len(got))
+	}
+}
+
+// A to-do is read by the row of RFC 4791 9.9 its properties choose, and a
+// property that row does not use cannot make it unreadable.
+func TestIcalQueryReadsOnlyATodosOwnRow(t *testing.T) {
+	for name, body := range map[string]string{
+		"a start, with a creation time that cannot be read":           "DTSTART:20260907T090000Z\r\nCREATED:2026-01-01T00:00:00Z\r\n",
+		"a start and due time, with a completion that cannot be read": "DTSTART:20260907T090000Z\r\nDUE:20260907T100000Z\r\nCOMPLETED:soon\r\n",
+		"a due time, with a creation time that cannot be read":        "DUE:20260907T100000Z\r\nCREATED:2026-01-01T00:00:00Z\r\n",
+	} {
+		cal := ical_test_component(t, "VTODO", body)
+		if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)) {
+			t.Errorf("THE POINT: %s: did not match the day it falls on", name)
+		}
+	}
+}
+
+// The query groups an object's events as the listing does: an event without
+// a UID stands alone, so an override without one replaces nothing of it, and
+// the query matches where the listing shows an occurrence.
+func TestIcalQueryGroupsAsTheListingDoes(t *testing.T) {
+	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" +
+		"BEGIN:VEVENT\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nSUMMARY:Daily\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260902T140000Z\r\nSUMMARY:Other\r\nEND:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260902T090000Z\r\nDTSTART:20260902T150000Z\r\nSUMMARY:Override\r\nEND:VEVENT\r\n" +
+		"END:VCALENDAR\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, until := time.Date(2026, 9, 2, 8, 0, 0, 0, time.UTC), time.Date(2026, 9, 2, 10, 0, 0, 0, time.UTC)
+	if got := ical_instances(cal, from, until, time.UTC, false); len(got) != 1 || got[0].(map[string]any)["summary"] != "Daily" {
+		t.Fatalf("the listing = %v, want the daily event", got)
+	}
+	if !ical_test_match(cal, cal.Children[0], nil, from, until) {
+		t.Error("THE POINT: the query left out the occurrence the listing shows")
+	}
+}
+
+// The query reads floating times and dates in the zone of the calendar's
+// owner, as the listing does, not in UTC: a floating 09:00 in Los Angeles is
+// 16:00 UTC in September.
+func TestIcalQueryReadsFloatingTimesInTheOwnersZone(t *testing.T) {
+	angeles, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	timed := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000\r\nDTEND:20260907T100000\r\n")
+	day := ical_test_component(t, "VEVENT", "DTSTART;VALUE=DATE:20260910\r\n")
+	at := func(date, hour int) time.Time { return time.Date(2026, 9, date, hour, 0, 0, 0, time.UTC) }
+	for _, c := range []struct {
+		name  string
+		cal   *ical.Calendar
+		from  time.Time
+		until time.Time
+		want  bool
+	}{
+		{"the floating hour in the owner's zone", timed, at(7, 16), at(7, 17), true},
+		{"the floating hour as UTC reads it", timed, at(7, 9), at(7, 10), false},
+		{"the evening of the day in the owner's zone", day, at(11, 3), at(11, 5), true},
+		{"the night before the day in the owner's zone", day, at(10, 1), at(10, 3), false},
+	} {
+		steps := ical_budget_object
+		matched := ical_query_for(c.cal, &steps, angeles).matches(c.cal.Children[0], nil, c.from, c.until)
+		listed := len(ical_instances(c.cal, c.from, c.until, angeles, false)) == 1
+		if matched != c.want || listed != c.want {
+			t.Errorf("THE POINT: %s: matched %v, listed %v, want %v", c.name, matched, listed, c.want)
+		}
 	}
 }

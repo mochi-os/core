@@ -1459,7 +1459,7 @@ func (a *Action) sl_write_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 	if a.app != nil {
 		app_id = a.app.id
 	}
-	client := app_id + "/" + rate_limit_client_ip(a.web)
+	client := app_id + "/" + rate_limit_client_key(a.web)
 
 	stream, ok := stream_value.(*Stream)
 	if !ok {
@@ -1740,7 +1740,7 @@ func (a *Action) write_stream_spent(fn *sl.Builtin, written int64) (sl.Value, er
 		warn("actions: %s stopped a relay at %d bytes: the caller's byte budget is spent", app, written)
 	}
 	return sl_error(fn, &RateLimitError{
-		Retry:  rate_limit_stream_client.retry(app + "/" + rate_limit_client_ip(a.web)),
+		Retry:  rate_limit_stream_client.retry(app + "/" + rate_limit_client_key(a.web)),
 		detail: strconv.Itoa(rate_limit_stream_client.limit) + " kilobytes relayed per minute per client",
 	})
 }

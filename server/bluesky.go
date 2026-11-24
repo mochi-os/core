@@ -84,7 +84,7 @@ func bluesky_fetch(ctx context.Context, user *User, address string, accept strin
 // bluesky_resolve finds an account from a handle or a DID.
 func bluesky_resolve(ctx context.Context, user *User, identifier string) (*bluesky_identity, error) {
 	identifier = strings.TrimPrefix(strings.TrimSpace(identifier), "@")
-	did := identifier
+	did, known := identifier, ""
 	// A DID stands as written: a did:web's path is case-sensitive and its port
 	// an escaped colon in capitals (%3A). Only a handle is folded.
 	if !strings.HasPrefix(identifier, "did:") {
@@ -103,23 +103,19 @@ func bluesky_resolve(ctx context.Context, user *User, identifier string) (*blues
 		if did, err = resolve_handle(ctx, identifier); err != nil {
 			return nil, err
 		}
+		known = identifier
 	}
 	if !resolve_did_re.MatchString(did) {
 		return nil, fmt.Errorf("invalid identifier")
 	}
-	identity, err := bluesky_document(ctx, user, did)
-	if err != nil {
-		return nil, err
-	}
-	if identity.Handle == "" {
-		identity.Handle = identifier
-	}
-	return identity, nil
+	return bluesky_document(ctx, user, did, known)
 }
 
 // bluesky_document reads a DID document and takes the handle and the server
-// from it.
-func bluesky_document(ctx context.Context, user *User, did string) (*bluesky_identity, error) {
+// from it. The handle is the document's where the claim stands
+// (resolve_alias), known being one already resolved to the identity, and
+// otherwise the identifier itself, which the account is then shown as.
+func bluesky_document(ctx context.Context, user *User, did string, known string) (*bluesky_identity, error) {
 	address := bluesky_plc + "/" + did
 	if rest, ok := strings.CutPrefix(did, "did:web:"); ok {
 		host := strings.ReplaceAll(strings.SplitN(rest, ":", 2)[0], "%3A", ":")
@@ -144,11 +140,9 @@ func bluesky_document(ctx context.Context, user *User, did string) (*bluesky_ide
 	if err := json.Unmarshal(body, &document); err != nil || document.ID != did {
 		return nil, fmt.Errorf("the identity %s has no document", did)
 	}
-	identity := &bluesky_identity{DID: did}
-	for _, known := range document.AlsoKnownAs {
-		if handle, ok := strings.CutPrefix(known, "at://"); ok && identity.Handle == "" {
-			identity.Handle = handle
-		}
+	identity := &bluesky_identity{DID: did, Handle: did}
+	if handle := resolve_alias(ctx, did, document.AlsoKnownAs, known); handle != "" {
+		identity.Handle = handle
 	}
 	for _, service := range document.Service {
 		if service.ID == "#atproto_pds" && service.Type == "AtprotoPersonalDataServer" {
@@ -237,8 +231,12 @@ func bluesky_session(ctx context.Context, l *linked) error {
 	}
 	l.set("token", session.Access)
 	l.set("refresh", session.Refresh)
-	if session.Handle != "" {
-		l.set("handle", session.Handle)
+	// A handle the server names afresh is taken as the identity's document
+	// has it, where that claim stands, never as the server writes it.
+	if session.Handle != "" && !strings.EqualFold(session.Handle, l.get("handle")) {
+		if identity, err := bluesky_document(ctx, l.user, l.get("did"), ""); err == nil {
+			l.set("handle", identity.Handle)
+		}
 	}
 	return nil
 }
@@ -376,8 +374,21 @@ type bluesky_server struct {
 	expires time.Time
 }
 
+// The authorization servers' documents by issuer, kept an hour, and the DPoP
+// nonce each host last demanded, kept bluesky_nonce_time: both are filled from
+// addresses a handle's owner chooses, and a sign-in needs no account here, so
+// each is bounded by count as the resolve cache is. When one is full the
+// entries past their time go, and if that frees nothing the whole map does,
+// which costs a fetch or a demanded nonce again and nothing else.
+const bluesky_nonce_time = 10 * time.Minute
+
+type bluesky_nonce_entry struct {
+	nonce   string
+	expires time.Time
+}
+
 var bluesky_servers = map[string]*bluesky_server{}
-var bluesky_nonces = map[string]string{}
+var bluesky_nonces = map[string]bluesky_nonce_entry{}
 var bluesky_lock sync.Mutex
 
 // bluesky_authorization finds the authorization server of a hosting server:
@@ -412,6 +423,16 @@ func bluesky_authorization(ctx context.Context, user *User, pds string) (*bluesk
 	server.Issuer = issuer
 	server.expires = time.Now().Add(time.Hour)
 	bluesky_lock.Lock()
+	if _, held := bluesky_servers[issuer]; !held && len(bluesky_servers) >= resolve_cache_maximum {
+		for key, held := range bluesky_servers {
+			if !time.Now().Before(held.expires) {
+				delete(bluesky_servers, key)
+			}
+		}
+		if len(bluesky_servers) >= resolve_cache_maximum {
+			bluesky_servers = map[string]*bluesky_server{}
+		}
+	}
 	bluesky_servers[issuer] = &server
 	bluesky_lock.Unlock()
 	return &server, nil
@@ -420,15 +441,35 @@ func bluesky_authorization(ctx context.Context, user *User, pds string) (*bluesk
 // bluesky_nonce_set keeps the nonce a server demanded for its DPoP proofs.
 func bluesky_nonce_set(host string, nonce string) {
 	bluesky_lock.Lock()
-	bluesky_nonces[host] = nonce
-	bluesky_lock.Unlock()
+	defer bluesky_lock.Unlock()
+	now := time.Now()
+	if _, held := bluesky_nonces[host]; !held && len(bluesky_nonces) >= resolve_cache_maximum {
+		for key, entry := range bluesky_nonces {
+			if !now.Before(entry.expires) {
+				delete(bluesky_nonces, key)
+			}
+		}
+		if len(bluesky_nonces) >= resolve_cache_maximum {
+			bluesky_nonces = map[string]bluesky_nonce_entry{}
+		}
+	}
+	bluesky_nonces[host] = bluesky_nonce_entry{nonce: nonce, expires: now.Add(bluesky_nonce_time)}
 }
 
-// bluesky_nonce reads the nonce a server last demanded.
+// bluesky_nonce reads the nonce a server last demanded, within
+// bluesky_nonce_time.
 func bluesky_nonce(host string) string {
 	bluesky_lock.Lock()
 	defer bluesky_lock.Unlock()
-	return bluesky_nonces[host]
+	entry, held := bluesky_nonces[host]
+	if !held {
+		return ""
+	}
+	if !time.Now().Before(entry.expires) {
+		delete(bluesky_nonces, host)
+		return ""
+	}
+	return entry.nonce
 }
 
 // bluesky_wants_nonce reports whether an answer asks for a fresh DPoP nonce,
@@ -637,7 +678,7 @@ func bluesky_callback(ctx context.Context, user *User, st *oauth_state, code str
 	if token.Subject != st.Identifier || !strings.EqualFold(token.Type, "DPoP") {
 		return nil, nil, fmt.Errorf("the tokens are not for the account resolved")
 	}
-	identity, err := bluesky_document(ctx, user, st.Identifier)
+	identity, err := bluesky_document(ctx, user, st.Identifier, "")
 	if err != nil {
 		return nil, nil, err
 	}

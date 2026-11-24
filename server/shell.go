@@ -305,7 +305,9 @@ func shell_menu_entry(base string) (string, string) {
 	return js_tag, css_tag
 }
 
-// web_shell_token handles POST /_/token — returns a per-app JWT token
+// web_shell_token handles POST /_/token — returns a per-app JWT token: for the
+// page at a path ({"app": <first segment>}), or for the app a service names
+// ({"service": <name>}).
 func web_shell_token(c *gin.Context) {
 	user := web_auth(c)
 	if user == nil {
@@ -320,26 +322,37 @@ func web_shell_token(c *gin.Context) {
 	}
 
 	var input struct {
-		App string `json:"app"`
+		App     string `json:"app"`
+		Service string `json:"service"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "app_required", "errors.app_required", nil)
 		return
 	}
 
-	// Resolve the app path to an app, or, for a direct entity URL
-	// (/<fingerprint>), the entity to the app for its class: the shell names
-	// the URL's first segment, and that page is served by the class's app. On
-	// a hosted domain whose route covers that path, the page is the route
-	// target's whatever the segment names, so the token is minted for it:
-	// minted for the app the segment named, the root app's at /, it was one
-	// app's token in another app's page.
-	a, routed := shell_route_app(user, c.Request.Host, "/"+input.App)
-	if !routed {
-		a = app_for_path(user, input.App)
-		if a == nil {
-			if e := entity_by_any(input.App); e != nil {
-				a = class_app_for(user_owning_entity(e.ID), e.Class)
+	var a *App
+	if input.Service != "" {
+		// A client that wants one app's token rather than a page's - a push
+		// channel, which core tags its frames for by the notifications
+		// service - names the app by its service. No page is served, so no
+		// path and no domain route has a say.
+		a = app_for_service(user, input.Service)
+	} else {
+		// Resolve the app path to an app, or, for a direct entity URL
+		// (/<fingerprint>), the entity to the app for its class: the shell
+		// names the URL's first segment, and that page is served by the
+		// class's app. On a hosted domain whose route covers that path, the
+		// page is the route target's whatever the segment names, so the token
+		// is minted for it: minted for the app the segment named, the root
+		// app's at /, it was one app's token in another app's page.
+		var routed bool
+		a, routed = shell_route_app(user, c.Request.Host, "/"+input.App)
+		if !routed {
+			a = app_for_path(user, input.App)
+			if a == nil {
+				if e := entity_by_any(input.App); e != nil {
+					a = class_app_for(user_owning_entity(e.ID), e.Class)
+				}
 			}
 		}
 	}

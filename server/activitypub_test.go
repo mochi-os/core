@@ -55,15 +55,15 @@ func create_activitypub_test_env(t *testing.T) (*User, *remote_person) {
 		t.Fatal(err)
 	}
 	bob := &remote_person{id: "https://remote.example/u/bob", key_id: "https://remote.example/u/bob#main-key", inbox: "https://remote.example/u/bob/inbox", public: public, private: private}
-	saved_fetch, saved_keys := resolve_fetch, signature_keys
-	signature_keys = map[string]signature_key_entry{}
+	saved_fetch, saved_keys, saved_hosts := resolve_fetch, signature_keys, signature_hosts
+	signature_keys, signature_hosts = map[string]signature_key_entry{}, map[string]signature_host_entry{}
 	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
 		if address == bob.id {
 			return []byte(`{"id":"` + bob.id + `","type":"Person","preferredUsername":"bob","inbox":"` + bob.inbox + `","endpoints":{"sharedInbox":"https://remote.example/inbox"},"publicKey":{"id":"` + bob.key_id + `","owner":"` + bob.id + `","publicKeyPem":` + json_encode(bob.public) + `}}`), nil
 		}
 		return nil, &resolve_refusal{Status: 404}
 	}
-	t.Cleanup(func() { resolve_fetch, signature_keys = saved_fetch, saved_keys })
+	t.Cleanup(func() { resolve_fetch, signature_keys, signature_hosts = saved_fetch, saved_keys, saved_hosts })
 	return alice, bob
 }
 
@@ -802,12 +802,24 @@ func TestActivityPubKeyUnavailable(t *testing.T) {
 	if found, _ := db_user(alice, "user").exists("select 1 from followers where account='f1'"); found {
 		t.Error("a Follow whose key was not read recorded a follower")
 	}
+	// Another actor of the failing host, from the same address, waits the
+	// minute out unfetched - fetched, frank has no document here and would be
+	// refused - and is asked to send again.
+	frank_public, frank_private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frank := &remote_person{id: "https://remote.example/u/frank", key_id: "https://remote.example/u/frank#main-key", inbox: "https://remote.example/u/frank/inbox", public: frank_public, private: frank_private}
+	if w := signed_post(t, frank, "/~f1/inbox", follow_activity(frank, "https://remote.example/follows/f1"), nil); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: another actor of the failing host, answered %d with Retry-After %q, want 429 to send again", w.Code, w.Header().Get("Retry-After"))
+	}
 
 	// The host back and the minute past, the Follow sent again is taken.
 	failure = nil
 	signature_keys_lock.Lock()
 	entry.expires = time.Now().Add(-time.Second)
 	signature_keys[bob.key_id] = entry
+	signature_hosts = map[string]signature_host_entry{}
 	signature_keys_lock.Unlock()
 	if w := signed_post(t, bob, "/~f1/inbox", follow_activity(bob, "https://remote.example/follows/k3"), nil); w.Code != http.StatusAccepted {
 		t.Errorf("sent again: %d", w.Code)
@@ -863,6 +875,23 @@ func TestActivityPubKeyUnavailable(t *testing.T) {
 	signature_keys_lock.Unlock()
 	if kept := time.Until(missing.expires); kept < resolve_cache_failure-time.Minute {
 		t.Errorf("a key not there is kept %v, want %v", kept, resolve_cache_failure)
+	}
+
+	// From the address whose lookup found no key - the host's own server,
+	// delivering for an account gone - the next actor's Follow is taken.
+	public, private, err = key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	erin := &remote_person{id: "https://remote.example/u/erin", key_id: "https://remote.example/u/erin#main-key", inbox: "https://remote.example/u/erin/inbox", public: public, private: private}
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == erin.id {
+			return []byte(`{"id":"` + erin.id + `","type":"Person","preferredUsername":"erin","inbox":"` + erin.inbox + `","publicKey":{"id":"` + erin.key_id + `","owner":"` + erin.id + `","publicKeyPem":` + json_encode(erin.public) + `}}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	if w := signed_post(t, erin, "/~f1/inbox", follow_activity(erin, "https://remote.example/follows/e1"), nil); w.Code != http.StatusAccepted {
+		t.Errorf("THE POINT: the next actor's Follow after a key not there: %d, want 202", w.Code)
 	}
 }
 
@@ -1286,11 +1315,14 @@ func TestActivityPubRebuild(t *testing.T) {
 	// A user suspended or mid-restore keeps their accounts' rows, so their
 	// addresses are theirs still when they come back; a user gone does not.
 	db.exec("insert into actors (id, user, domain, handle, network, created) values ('gone', 'u-gone', 'example.com', 'gone', 'fediverse', 1)")
-	for _, status := range []string{"suspended", "pending-restore"} {
-		db_open("db/users.db").exec("update users set status=? where uid=?", status, alice.UID)
+	for _, state := range []struct{ name, update string }{
+		{"suspended", "update users set suspended=1 where uid=?"},
+		{"pending-restore", "update users set suspended=0, status='pending-restore' where uid=?"},
+	} {
+		db_open("db/users.db").exec(state.update, alice.UID)
 		actors_rebuild()
 		if actor_get("f1") == nil || actor_get("b1") == nil {
-			t.Errorf("THE POINT: a %s user's accounts were dropped from the actors table", status)
+			t.Errorf("THE POINT: a %s user's accounts were dropped from the actors table", state.name)
 		}
 	}
 	if actor_get("gone") != nil {
@@ -1402,7 +1434,7 @@ func TestActivityPubUserDeleted(t *testing.T) {
 	db_user(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
 	// The rest of what a purge clears.
 	db_create()
-	if _, err := user_purge_local(alice.UID); err != nil {
+	if _, err := user_delete(alice.UID); err != nil {
 		t.Fatal(err)
 	}
 	rows := delivery_rows(t)
@@ -1462,7 +1494,7 @@ func TestFollowsIndex(t *testing.T) {
 	db_user_brief(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('b1', 'did:plc:carol', '', '', 1, 1)")
 	follows_index(alice, "b1", "did:plc:carol")
 	db_create()
-	if _, err := user_purge_local(alice.UID); err != nil {
+	if _, err := user_delete(alice.UID); err != nil {
 		t.Fatal(err)
 	}
 	if found, _ := networks_database().exists("select 1 from follows where user=?", alice.UID); found {
@@ -1880,6 +1912,25 @@ func TestActivityPubKeyBoundToItsActor(t *testing.T) {
 	}
 	if found, _ := db.exists("select 1 from followers where account='f1' and actor=?", frank.id); found {
 		t.Error("THE POINT: a follower whose server answers they are gone was kept, their key's owner unconfirmed")
+	}
+}
+
+// TestActivityPubHostAsDialled: the same-host checks compare hosts as the
+// transport dials them, so a look-alike that lowercases to another host is
+// not that host, a full-width spelling of a host is that host, and an id on a
+// host IDNA refuses is no remote id at all.
+func TestActivityPubHostAsDialled(t *testing.T) {
+	if activitypub_host_of("https://socİal.example/u/bob") == activitypub_host_of("https://social.example/u/bob") {
+		t.Error("THE POINT: a look-alike host is taken for the host it lowercases to")
+	}
+	if host := activitypub_host_of("https://ｒemote.example/u/bob"); host != "remote.example" {
+		t.Errorf("a full-width spelling of remote.example reads as %q", host)
+	}
+	if !activitypub_remote_ok("https://remote.example/u/bob") {
+		t.Error("an id on a plain host is not a remote id")
+	}
+	if activitypub_remote_ok("https://a\u0080b.example/u/bob") {
+		t.Error("THE POINT: an id on a host IDNA refuses is taken as a remote id")
 	}
 }
 

@@ -48,9 +48,12 @@ import (
 // principal, home and calendars on, which core records in the account when
 // calendars() runs. A client asked for an href on no such origin runs
 // discovery once of its own accord before refusing it, so a calendar linked
-// before its origin was recorded heals. An https origin is never followed to
-// http. A request anywhere else answers {"error": "transport"} without being
-// made.
+// before its origin was recorded heals; an href naming no http or https
+// origin is refused at once. Hosts are compared as the transport dials them.
+// An https origin is never followed to http, and for an account set up over
+// https an http href whose https form is one of its origins is requested
+// over https. A request anywhere else answers {"error": "transport"} without
+// being made.
 var api_caldav = sls.FromStringDict(sl.String("mochi.caldav"), sl.StringDict{
 	"calendars": sl.NewBuiltin("mochi.caldav.calendars", api_caldav_calendars),
 	"delete":    sl.NewBuiltin("mochi.caldav.delete", api_caldav_delete),
@@ -198,12 +201,25 @@ func dav_client_for(user *User, row map[string]any) (*dav_client, error) {
 }
 
 // dav_client_origin is the scheme and host of an absolute http or https URL,
-// "" for anything else.
+// "" for anything else. The host is written as the transport dials it
+// (url_host), and the port only when it is not the scheme's own, so one
+// origin has one spelling: https://host:443 and https://host. are
+// https://host.
 func dav_client_origin(u *url.URL) string {
-	if u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if u == nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
-	return u.Scheme + "://" + strings.ToLower(u.Host)
+	host := url_host(u.Hostname())
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := u.Port(); port != "" && !(u.Scheme == "https" && port == "443") && !(u.Scheme == "http" && port == "80") {
+		host += ":" + port
+	}
+	return u.Scheme + "://" + host
 }
 
 // allowed reports whether the credential may be sent to the URL: one of the
@@ -228,13 +244,31 @@ func (c *dav_client) allowed(u *url.URL) bool {
 		return true
 	}
 	if u.Scheme == "https" {
-		host := strings.ToLower(u.Hostname())
-		if c.domain != "" && strings.HasSuffix(host, "."+c.domain) {
+		if c.domain != "" && strings.HasSuffix(url_host(u.Hostname()), "."+c.domain) {
 			return true
 		}
-		return own("http://" + strings.ToLower(u.Host))
+		return own("http://" + strings.TrimPrefix(origin, "https://"))
 	}
 	return false
+}
+
+// upgrade writes as https an http URL whose https form is one of the
+// account's origins, for an account set up over https: a server behind a TLS
+// proxy may name its own host with http, and the credential goes over https
+// or not at all. Any other URL is returned as it is.
+func (c *dav_client) upgrade(u *url.URL) *url.URL {
+	if u.Scheme != "http" || c.base == nil || c.base.Scheme != "https" {
+		return u
+	}
+	secure := *u
+	secure.Scheme = "https"
+	if secure.Port() == "80" {
+		secure.Host = strings.TrimSuffix(secure.Host, ":80")
+	}
+	if !c.allowed(&secure) {
+		return u
+	}
+	return &secure
 }
 
 // learn adds the origin of an href to those the credential may go to, an
@@ -256,7 +290,8 @@ func (c *dav_client) learn(href string) string {
 }
 
 // permits decides whether one hop of a request may carry the credential: one
-// of the account's origins may, unless it is http after an https hop. During
+// of the account's origins may, unless it is http after an https hop. A
+// target naming no http or https origin is refused at once. During
 // discovery a redirect to another https origin may too, and its origin is
 // learned. Any other target is a calendar the client may not yet know of,
 // linked before its origin was recorded: a client that has not run discovery
@@ -264,7 +299,7 @@ func (c *dav_client) learn(href string) string {
 // and asks again. A foreign href costs at most that one discovery and is
 // never sent the credential.
 func (c *dav_client) permits(ctx context.Context, u *url.URL, redirected bool, secure bool) bool {
-	if secure && u.Scheme != "https" {
+	if dav_client_origin(u) == "" || (secure && u.Scheme != "https") {
 		return false
 	}
 	if c.allowed(u) {
@@ -305,7 +340,8 @@ func dav_client_same(a string, b string) bool {
 // request issues one request, following redirects with the credential and
 // reading the answer up to limit bytes. Every hop must be one of the
 // account's origins, and none after an https hop may be http; any other is
-// refused before it is made. During discovery a redirect to another https
+// refused before it is made. An http hop whose https form is the account's
+// is made over https (upgrade). During discovery a redirect to another https
 // origin is the server's own direction and is followed, its origin then the
 // account's. A transport failure is reported as such; any status comes back
 // for the caller to judge.
@@ -316,6 +352,7 @@ func (c *dav_client) request(ctx context.Context, method string, target string, 
 	}
 	secure := false
 	for hop := 0; ; hop++ {
+		current = c.upgrade(current)
 		if !c.permits(ctx, current, hop > 0, secure) {
 			debug("CalDAV client: refused to send the account's credential to %s", dav_client_origin(current))
 			return 0, nil, nil, nil, dav_client_fail("transport", 0)
@@ -567,7 +604,7 @@ func (c *dav_client) calendars(ctx context.Context) ([]dav_client_calendar, erro
 	found := func(list []dav_client_calendar) []dav_client_calendar {
 		for _, cal := range list {
 			u, err := url.Parse(cal.Href)
-			if err != nil || dav_client_origin(u) == dav_client_origin(c.base) || (c.domain != "" && strings.HasSuffix(strings.ToLower(u.Hostname()), "."+c.domain)) {
+			if err != nil || dav_client_origin(u) == dav_client_origin(c.base) || (c.domain != "" && strings.HasSuffix(url_host(u.Hostname()), "."+c.domain)) {
 				continue
 			}
 			if origin := c.learn(cal.Href); origin != "" && !slices.Contains(c.found, origin) {

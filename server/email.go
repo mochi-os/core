@@ -7,7 +7,9 @@
 package main
 
 import (
+	"fmt"
 	"html"
+	"net"
 	"net/mail"
 	"strings"
 
@@ -15,14 +17,31 @@ import (
 )
 
 // email_tls_policy returns the go-mail TLS policy implied by the [email] tls
-// config flag. Default is opportunistic STARTTLS with full verification;
-// `tls = false` switches to plain SMTP, useful when relaying through a
-// loopback / LAN postfix whose cert isn't in any public CA chain.
+// config flag and the relay's host. A relay across a network must take
+// STARTTLS, verified: sign-in codes are credentials for an hour, and a relay
+// that does not offer it, or a path that strips the offer, would otherwise
+// carry them in the clear with no error. A relay on the loopback interface is
+// asked for STARTTLS where it offers it. `tls = false` is the explicit opt-out
+// to plain SMTP, for a relay whose certificate is in no public CA chain.
 func email_tls_policy() gm.TLSPolicy {
-	if email_tls {
+	if !email_tls {
+		return gm.NoTLS
+	}
+	if email_loopback(email_host) {
 		return gm.TLSOpportunistic
 	}
-	return gm.NoTLS
+	return gm.TLSMandatory
+}
+
+// email_loopback reports whether a relay host is this machine's loopback
+// interface: localhost, or a loopback address.
+func email_loopback(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // email_identifier returns a Message-ID value built from the sender's domain.
@@ -41,16 +60,19 @@ func email_identifier(from string) string {
 // email_send_dedup is email_send with a per-user (address, event_id) dedup
 // gate: a notification emitted more than once produces one email per recipient
 // address within the TTL window. The concurrent-emit race costs a duplicate
-// email.
-func email_send_dedup(u *User, event_id, to, subject, body string) {
+// email. A send that failed is not recorded, so a retry is not passed over.
+func email_send_dedup(u *User, event_id, to, subject, body string) error {
 	if event_id != "" && u != nil && email_already_delivered(u, to, event_id) {
 		debug("email dedup: address=%q event_id=%q already delivered", to, event_id)
-		return
+		return nil
 	}
-	email_send(to, subject, body)
+	if err := email_send(to, subject, body); err != nil {
+		return err
+	}
 	if event_id != "" && u != nil {
 		email_mark_delivered(u, to, event_id)
 	}
+	return nil
 }
 
 // email_dedup_db opens the per-user notifications DB (shared with
@@ -109,49 +131,54 @@ func email_deliverable(address string) bool {
 	return true
 }
 
-// email_message builds a message to one recipient, or returns false when it
-// cannot be sent: a reserved or undeliverable address, or a from address the
-// server cannot set. body adds the content once the envelope is in place.
-func email_message(to string, subject string, body func(*gm.Msg)) (*gm.Msg, bool) {
+// email_message builds a message to one recipient. It answers no message and
+// no error for a reserved or undeliverable address, which is not sent to and
+// is no failure, and an error for an envelope the server cannot set. body adds
+// the content once the envelope is in place.
+func email_message(to string, subject string, body func(*gm.Msg)) (*gm.Msg, error) {
 	// Never attempt delivery to a reserved domain (RFC 2606 / 6761): example.com
 	// and the .test/.example/.invalid/.localhost TLDs can never receive mail, so a
 	// send only produces a bounce to the admin. Test harnesses sign up such users.
 	if !email_deliverable(to) {
 		debug("Email suppressed to reserved/undeliverable address %q", to)
-		return nil, false
+		return nil, nil
 	}
 	m := gm.NewMsg()
 
 	from := setting_effective("email_from")
 	if err := m.From(from); err != nil {
 		info("Email failed to set from address %q: %v", from, err)
-		return nil, false
+		return nil, fmt.Errorf("from address %q: %w", from, err)
 	}
 	m.SetMessageIDWithValue(email_identifier(from))
 	if err := m.To(to); err != nil {
 		info("Email failed to set to address %q: %v", to, err)
-		return nil, false
+		return nil, fmt.Errorf("to address %q: %w", to, err)
 	}
 	m.Subject(subject)
 	body(m)
-	return m, true
+	return m, nil
 }
 
-// email_deliver builds and sends one message. Every failure is logged and
-// swallowed: the callers have nothing to do with a mail error.
-func email_deliver(to string, subject string, body func(*gm.Msg)) {
-	m, ok := email_message(to, subject, body)
-	if !ok {
-		return
+// email_deliver builds and sends one message, answering why it could not be
+// sent. A failure to reach or be accepted by the mail server is a warning, so
+// the operator hears of mail that is not leaving. An address suppressed as
+// undeliverable is sent nothing and is not a failure.
+func email_deliver(to string, subject string, body func(*gm.Msg)) error {
+	m, err := email_message(to, subject, body)
+	if m == nil {
+		return err
 	}
 	c, err := gm.NewClient(email_host, gm.WithPort(email_port), gm.WithTLSPolicy(email_tls_policy()))
 	if err != nil {
-		info("Email failed to create mail client: %v", err)
-		return
+		warn("Email failed to create mail client: %v", err)
+		return err
 	}
 	if err := c.DialAndSend(m); err != nil {
-		info("Email failed to send message: %v", err)
+		warn("Email failed to send message: %v", err)
+		return err
 	}
+	return nil
 }
 
 // email_body_plain, email_body_html and email_body_multipart are the three
@@ -173,22 +200,23 @@ func email_body_multipart(text string, html string) func(*gm.Msg) {
 }
 
 // email_send sends a plain text email.
-func email_send(to string, subject string, body string) {
-	email_deliver(to, subject, email_body_plain(body))
+func email_send(to string, subject string, body string) error {
+	return email_deliver(to, subject, email_body_plain(body))
 }
 
 // email_send_html sends an HTML email.
-func email_send_html(to string, subject string, html string) {
-	email_deliver(to, subject, email_body_html(html))
+func email_send_html(to string, subject string, html string) error {
+	return email_deliver(to, subject, email_body_html(html))
 }
 
 // email_login_code sends a styled HTML login code, localised via the core label
-// fallback chain. With a non-nil user it dedups per (address, code); codes are
-// distinct, so a later legitimate code is never blocked.
-func email_login_code(user *User, to string, code string, language string) {
+// fallback chain, answering why it could not be sent. With a non-nil user it
+// dedups per (address, code); codes are distinct, so a later legitimate code
+// is never blocked.
+func email_login_code(user *User, to string, code string, language string) error {
 	if user != nil && email_already_delivered(user, to, "login:"+code) {
 		debug("email_login_code dedup: address=%q already delivered", to)
-		return
+		return nil
 	}
 
 	subject := resolve_core_label(language, "email.login_code.subject", nil)
@@ -236,15 +264,18 @@ func email_login_code(user *User, to string, code string, language string) {
   </table>
 </body>
 </html>`
-	email_send_multipart(to, subject, text, html_body)
+	if err := email_send_multipart(to, subject, text, html_body); err != nil {
+		return err
+	}
 	if user != nil {
 		email_mark_delivered(user, to, "login:"+code)
 	}
+	return nil
 }
 
 // email_send_multipart sends an email with both plain text and HTML parts.
-func email_send_multipart(to string, subject string, text string, html string) {
-	email_deliver(to, subject, email_body_multipart(text, html))
+func email_send_multipart(to string, subject string, text string, html string) error {
+	return email_deliver(to, subject, email_body_multipart(text, html))
 }
 
 func email_valid(address string) bool {

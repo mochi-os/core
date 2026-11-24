@@ -1963,6 +1963,11 @@ func app_install(id string, version string, file string, check_only bool, peer .
 		_ = os.RemoveAll(tmp)
 		return nil, err
 	}
+	// The install's own mark, which a package's copy must not stand in for.
+	if err := app_version_mark(tmp); err != nil {
+		_ = os.RemoveAll(tmp)
+		return nil, err
+	}
 
 	if version != "" && version != av.Version {
 		_ = os.RemoveAll(tmp)
@@ -2296,7 +2301,7 @@ func apps_seed_default_permissions() {
 	if db == nil {
 		return
 	}
-	rows, _ := db.rows("select uid from users where status = 'active'")
+	rows, _ := db.rows("select uid from users where status='active' and suspended=0")
 	for _, row := range rows {
 		uid, _ := row["uid"].(string)
 		if uid == "" {
@@ -4951,7 +4956,7 @@ func apps_cleanup_unused_versions(previous int) int {
 
 		// Check all users' version bindings
 		db := db_open("db/users.db")
-		rows, _ := db.rows("select uid from users where status = 'active'")
+		rows, _ := db.rows("select uid from users where status='active' and suspended=0")
 		for _, row := range rows {
 			user_id, _ := row["uid"].(string)
 			u := user_by_uid(user_id)
@@ -5025,27 +5030,51 @@ func app_version_directories(id string, versions []string) []app_version_directo
 	for _, v := range versions {
 		path := fmt.Sprintf("%s/apps/%s/%s", data_dir, id, v)
 		if information, err := os.Stat(path); err == nil {
-			dirs = append(dirs, app_version_directory{path: path, information: information})
+			dirs = append(dirs, app_version_directory{path: path, information: information, mark: app_version_marked(path)})
 		}
 	}
 	return dirs
 }
 
 // app_version_directory is an unregistered version's directory as it was when
-// it was unregistered.
+// it was unregistered: the directory, and the mark its install left in it.
 type app_version_directory struct {
 	path        string
 	information os.FileInfo
+	mark        string
+}
+
+// app_version_marker is the file in a version's directory naming the install
+// that made it. A directory removed and another made at the same path can be
+// given the freed inode, so the inode alone does not say which install a
+// directory is; the mark does.
+const app_version_marker = ".install"
+
+// app_version_mark writes a new install's mark into the directory that will
+// become its version's, in place of any the package carried.
+func app_version_mark(directory string) error {
+	return os.WriteFile(filepath.Join(directory, app_version_marker), []byte(uid()), 0o644)
+}
+
+// app_version_marked reads the mark of the install that made a version's
+// directory: "" for one installed before installs were marked.
+func app_version_marked(directory string) string {
+	data, err := os.ReadFile(filepath.Join(directory, app_version_marker))
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 // apps_versions_delete removes the directories of app versions already
-// unregistered, each only while it is still the directory that was: under
-// compressed_lock, which app_install holds to replace a version's directory.
+// unregistered, each only while it is still the directory that was: the same
+// directory holding the same install's mark. Under compressed_lock, which
+// app_install holds to replace a version's directory.
 func apps_versions_delete(dirs []app_version_directory) {
 	for _, dir := range dirs {
 		compressed_lock.Lock()
 		current, err := os.Stat(dir.path)
-		if err == nil && os.SameFile(current, dir.information) {
+		if err == nil && os.SameFile(current, dir.information) && app_version_marked(dir.path) == dir.mark {
 			err = os.RemoveAll(dir.path)
 			if err != nil {
 				warn("Failed to delete app version directory %s: %v", dir.path, err)

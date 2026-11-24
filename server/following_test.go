@@ -75,7 +75,9 @@ func TestActivityPubInboxSigning(t *testing.T) {
 		return saved(ctx, address, accept)
 	}
 	t.Cleanup(func() { resolve_fetch = saved })
-	fresh := func() { fetches, signature_keys = nil, map[string]signature_key_entry{} }
+	fresh := func() {
+		fetches, signature_keys, signature_hosts = nil, map[string]signature_key_entry{}, map[string]signature_host_entry{}
+	}
 	create := func(id string, cc ...string) map[string]any {
 		return map[string]any{"@context": activitystreams, "id": id, "type": "Create", "actor": bob.id, "to": []string{activitystreams_public}, "cc": cc,
 			"object": map[string]any{"id": id + "/note", "type": "Note", "attributedTo": bob.id, "content": "<p>Hello</p>", "to": []string{activitystreams_public}, "cc": cc}}

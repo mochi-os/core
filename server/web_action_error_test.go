@@ -31,6 +31,21 @@ func action_error_response(err error) *httptest.ResponseRecorder {
 	return recorder
 }
 
+// An action of a version whose engine is not starlark, which only a version
+// built in place can have, answers a 500 saying so, not an empty 200 that
+// hides a broken fixture.
+func TestActionUnknownEngineIsA500(t *testing.T) {
+	load_core_labels()
+	app, _, _ := web_bearer_env(t)
+	if engine := app.latest.Architecture.Engine; engine != "" {
+		t.Fatalf("CONTROL: the fixture's engine is %q, want none", engine)
+	}
+	code, body := web_bearer_action(t, app, "", "", "GET", "-/open")
+	if code != http.StatusInternalServerError || !strings.Contains(body, "action_engine_unsupported") {
+		t.Errorf("THE POINT: an action with no engine answered %d %q, want a 500 naming the engine", code, body)
+	}
+}
+
 // TestActionErrorRateLimitIsA429 is the point of the change. A refused call used
 // to arrive as a 500, which a client is entitled to retry - and the retry
 // recharges the budget the limiter exists to protect.

@@ -23,7 +23,6 @@ import (
 	sls "go.starlark.net/starlarkstruct"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
-	"golang.org/x/net/idna"
 )
 
 var (
@@ -498,13 +497,18 @@ func domain_lookup(host string) *domain {
 // a request. A name the ASCII conversion refuses is returned lowercased, for
 // domain_name_valid to refuse.
 func domain_normalise(name string) string {
-	name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
 	wildcard := strings.HasPrefix(name, "*.")
 	if wildcard {
 		name = name[2:]
 	}
-	if ascii, err := idna.Lookup.ToASCII(name); err == nil {
-		name = ascii
+	// In the form a client dials it, IDNA before any lowercasing: Go lowercases
+	// İ to an ASCII i, where IDNA maps it to i with a combining dot, so a name
+	// lowercased first is stored as another domain than the one it reaches.
+	if host := url_host(name); host != "" {
+		name = host
+	} else {
+		name = strings.ToLower(name)
 	}
 	if wildcard {
 		return "*." + name
@@ -987,7 +991,7 @@ func delegation_check(domain_name, path string, owner string) bool {
 // routed: none when its owner is no longer active (user_active: suspended, or
 // closing). The owner names the account whose data this hostname publishes.
 // Suspension and closure leave the route in place, and purge deletes only the
-// rows that user_purge_local reaches, so without this the hostname keeps
+// rows that user_delete reaches, so without this the hostname keeps
 // serving after its owner is gone: web.go cannot resolve the owner, so every
 // storage-backed action on the hostname answers 401 in place of the owner's
 // pages. Declining to route is the reversible answer, which suspension and a

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"time"
 
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
@@ -116,6 +117,26 @@ func token_delete(hash string) bool {
 	return true
 }
 
+// tokens_manager sweeps ended sign-ins every hour.
+func tokens_manager() {
+	for range time.Tick(time.Hour) {
+		tokens_sweep()
+	}
+}
+
+// tokens_sweep deletes the sign-ins other networks' clients have left to
+// end, through token_delete so what each holds goes with it: one with a
+// refresh token once that can renew it no more - its access token expired
+// longer ago than any refresh token lasts unused - and one without once its
+// token has expired. A sign-in that never expires is kept.
+func tokens_sweep() {
+	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
+	rows, _ := db_open("db/users.db").rows("select hash from tokens where kind=? and expires>0 and ((refresh!='' and expires<?) or (refresh='' and expires<?))", token_signin, now()-refresh, now())
+	for _, row := range rows {
+		token_delete(row_string(row, "hash"))
+	}
+}
+
 // token_delete_account deletes every token naming a user's account on another
 // network: its minted passwords, with what each ends, and the sign-ins of the
 // apps signed in to it.
@@ -194,9 +215,9 @@ func token_used(hash string) int64 {
 	return row_int(row, "used")
 }
 
-// token_lookup returns a token's info, or nil if invalid, WITHOUT recording
-// use. Introspection (mochi.token.*) uses this so that merely inspecting a
-// token does not bump its used timestamp.
+// token_lookup returns a token's info, of any kind, or nil if invalid,
+// WITHOUT recording use. The engines that accept a sign-in or a minted
+// password read it with this; an app's reads go through token_inspect.
 func token_lookup(token string) *Token {
 	if token == "" || len(token) < 7 || token[:6] != "mochi-" {
 		return nil
@@ -221,15 +242,26 @@ func token_lookup(token string) *Token {
 	return &t
 }
 
-// token_validate validates a token and records its use (bumps the used
-// timestamp). Used by the request-auth paths where the token is exercised:
-// web actions, DAV, git and /_/identity, which an app's own token opens. A
-// token of another kind (signin.go) - a sign-in another network's client
-// holds, or a password minted for one - opens none of them; the engines that
-// accept those read them with token_lookup.
-func token_validate(token string) *Token {
+// token_inspect returns an app's own token's info, or nil, without recording
+// use: token_lookup refusing a token of another kind (signin.go), a sign-in
+// another network's client holds or a password minted for one. The engines
+// that accept those read them with token_lookup; everything an app reaches,
+// the request-auth paths and mochi.token.*, reads through this.
+func token_inspect(token string) *Token {
 	t := token_lookup(token)
 	if t == nil || t.Kind != "" {
+		return nil
+	}
+	return t
+}
+
+// token_validate validates a token and records its use (bumps the used
+// timestamp). Used by the request-auth paths where the token is exercised:
+// web actions, DAV, git and /_/identity, which an app's own token opens and a
+// token of another kind opens none of (token_inspect).
+func token_validate(token string) *Token {
+	t := token_inspect(token)
+	if t == nil {
 		return nil
 	}
 
@@ -559,10 +591,11 @@ func api_token_scope(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 
 	// Scope to the calling app's own tokens: an app must not be able to
-	// introspect tokens minted for a different app. token_lookup (not
-	// token_validate) so inspecting a token does not bump its used timestamp.
+	// introspect tokens minted for a different app, nor a sign-in or a minted
+	// password from its plaintext. token_inspect (not token_validate) so
+	// inspecting a token does not bump its used timestamp.
 	app := principal_app(t)
-	token := token_lookup(token_str)
+	token := token_inspect(token_str)
 	if token == nil || app == nil || token.App != app.id {
 		return sl.False, nil
 	}
@@ -585,7 +618,7 @@ func api_token_user(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 
 	app := principal_app(t)
-	token := token_lookup(token_str)
+	token := token_inspect(token_str)
 	if token == nil || app == nil || token.App != app.id {
 		return sl.None, nil
 	}
@@ -605,7 +638,7 @@ func api_token_validate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 
 	app := principal_app(t)
-	token := token_lookup(token_str)
+	token := token_inspect(token_str)
 	if token == nil || app == nil || token.App != app.id {
 		return sl.None, nil
 	}

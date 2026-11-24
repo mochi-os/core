@@ -1,0 +1,1487 @@
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the
+// Mochi Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+
+	comatproto "github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	"github.com/bluesky-social/indigo/atproto/atdata"
+	atrepo "github.com/bluesky-social/indigo/atproto/repo"
+	"github.com/bluesky-social/indigo/atproto/repo/mst"
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/bluesky-social/indigo/events"
+	"github.com/gin-gonic/gin"
+	"github.com/ipfs/go-cid"
+	"github.com/ipld/go-car"
+	carutil "github.com/ipld/go-car/util"
+)
+
+// repository_test_post is a post record saying text.
+func repository_test_post(text string) map[string]any {
+	return map[string]any{"$type": "app.bsky.feed.post", "text": text, "createdAt": "2026-11-23T00:00:00Z"}
+}
+
+// repository_test_operation is the operation writing a post at a path.
+func repository_test_operation(t *testing.T, path string, text string) repository_operation {
+	t.Helper()
+	_, data, c, err := repository_encode(repository_test_post(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return repository_operation{path: path, cid: &c, data: data}
+}
+
+// repository_test_commit makes a change under the repository's writer.
+func repository_test_commit(user *User, account string, ops []repository_operation) (*repository_event, error) {
+	release := repository_lock(user, account)
+	defer release()
+	return repository_commit(context.Background(), repository_get(user, account), ops)
+}
+
+// repository_test_write writes a post under the repository's writer, answering
+// whether it was committed now.
+func repository_test_write(t *testing.T, user *User, account string, rkey string, text string, sourced bool) bool {
+	t.Helper()
+	release := repository_lock(user, account)
+	defer release()
+	_, committed, err := repository_write(context.Background(), repository_get(user, account), "app.bsky.feed.post", rkey, repository_test_post(text), sourced)
+	if err != nil {
+		t.Fatalf("writing %s: %v", rkey, err)
+	}
+	return committed
+}
+
+// repository_test_waiting counts an account's waiting operations.
+func repository_test_waiting(user *User, account string) int64 {
+	row, _ := db_user_brief(user, "networks").row("select count(*) as n from waiting where account=?", account)
+	return row_int(row, "n")
+}
+
+// repository_test_events decodes every frame on the stream after a sequence.
+func repository_test_events(t *testing.T, after int64) []*events.XRPCStreamEvent {
+	t.Helper()
+	var out []*events.XRPCStreamEvent
+	for {
+		rows := stream_after(after, 100)
+		if len(rows) == 0 {
+			return out
+		}
+		for _, row := range rows {
+			var event events.XRPCStreamEvent
+			if err := event.Deserialize(bytes.NewReader(repository_bytes(row["body"]))); err != nil {
+				t.Fatalf("frame %d: %v", row_int(row, "sequence"), err)
+			}
+			out = append(out, &event)
+			after = row_int(row, "sequence")
+		}
+	}
+}
+
+// repository_test_commits is the commit events of an identifier after a
+// sequence.
+func repository_test_commits(t *testing.T, did string, after int64) []*comatproto.SyncSubscribeRepos_Commit {
+	t.Helper()
+	var out []*comatproto.SyncSubscribeRepos_Commit
+	for _, event := range repository_test_events(t, after) {
+		if event.RepoCommit != nil && event.RepoCommit.Repo == did {
+			out = append(out, event.RepoCommit)
+		}
+	}
+	return out
+}
+
+// repository_test_chain checks commits as a relay does - each verifies, and
+// each follows on from the one before, its prevData the root that one made
+// and its since that one's revision - from the root and revision before the
+// first. Answers the root and revision after the last.
+func repository_test_chain(t *testing.T, commits []*comatproto.SyncSubscribeRepos_Commit, root string, rev string) (string, string) {
+	t.Helper()
+	for _, c := range commits {
+		if _, err := atrepo.VerifyCommitMessage(context.Background(), c); err != nil {
+			t.Errorf("THE POINT: commit %s does not verify: %v", c.Rev, err)
+		}
+		commit, _, err := atrepo.LoadCommitFromCAR(context.Background(), bytes.NewReader(c.Blocks))
+		if err != nil {
+			t.Fatalf("commit %s: %v", c.Rev, err)
+		}
+		prior, since := "", ""
+		if c.PrevData != nil {
+			prior = c.PrevData.String()
+		}
+		if c.Since != nil {
+			since = *c.Since
+		}
+		if prior != root || since != rev {
+			t.Errorf("THE POINT: commit %s follows %q %q, not the %q %q before it", c.Rev, prior, since, root, rev)
+		}
+		if rev != "" && c.Rev <= rev {
+			t.Errorf("THE POINT: revision %s does not rise past %s", c.Rev, rev)
+		}
+		root, rev = commit.Data.String(), c.Rev
+	}
+	return root, rev
+}
+
+// repository_test_archive is the repository a relay reads with getRepo.
+func repository_test_archive(t *testing.T, did string) (*atrepo.Commit, *atrepo.Repo, []byte) {
+	t.Helper()
+	w := atproto_request(t, "example.com", "/xrpc/com.atproto.sync.getRepo?did="+did)
+	if w.Code != http.StatusOK {
+		t.Fatalf("getRepo = %d %s", w.Code, w.Body.String())
+	}
+	commit, repo, err := atrepo.LoadRepoFromCAR(context.Background(), bytes.NewReader(w.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("the archive does not load: %v", err)
+	}
+	return commit, repo, w.Body.Bytes()
+}
+
+// repository_test_blocks is the set of blocks an archive holds.
+func repository_test_blocks(t *testing.T, archive []byte) map[string]bool {
+	t.Helper()
+	reader, err := car.NewCarReader(bytes.NewReader(archive))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := map[string]bool{}
+	for {
+		block, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return set
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		set[block.Cid().String()] = true
+	}
+}
+
+// repository_test_kept is the set of blocks an account keeps.
+func repository_test_kept(user *User, account string) map[string]bool {
+	rows, _ := db_user_brief(user, "networks").rows("select cid from blocks where account=?", account)
+	set := map[string]bool{}
+	for _, row := range rows {
+		set[row_string(row, "cid")] = true
+	}
+	return set
+}
+
+// repository_test_xrpc drives one request to the data server, safely from
+// any goroutine, and answers its status and decoded answer.
+func repository_test_xrpc(method string, name string, token string, body any) (int, map[string]any, http.Header) {
+	var reader io.Reader = bytes.NewReader(nil)
+	switch b := body.(type) {
+	case nil:
+	case []byte:
+		reader = bytes.NewReader(b)
+	default:
+		reader = strings.NewReader(json_encode(b))
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(method, "https://example.com/xrpc/"+name, reader)
+	c.Request.Host = "example.com"
+	if _, raw := body.([]byte); !raw && body != nil {
+		c.Request.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		c.Request.Header.Set("Authorization", "Bearer "+token)
+	}
+	if !atproto_route(c) {
+		return 0, nil, nil
+	}
+	var answer map[string]any
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	return w.Code, answer, w.Header()
+}
+
+// repository_test_second gives root a hosted Bluesky account c1, a second
+// repository on the server.
+func repository_test_second(t *testing.T) *User {
+	t.Helper()
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "carol", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	db_user_brief(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('c1', 'bluesky', '', 'carol.example.com', '{\"hosted\":true,\"handle\":\"carol\",\"domain\":\"example.com\"}', 1, 1)")
+	if err := keypairs_create(root, "c1", "bluesky"); err != nil {
+		t.Fatal(err)
+	}
+	actor_register(root, "c1", "bluesky", "example.com", "carol")
+	if err := atproto_account_create(context.Background(), root, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// TestRepositoryConcurrentWrites: writes made at once to one account - an
+// app's posts through the account and a Bluesky client's likes - each commit
+// from the root the one before left: every record is in the tree a relay
+// reads, and the commits on the stream follow on from one another.
+func TestRepositoryConcurrentWrites(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	ctx := context.Background()
+	row := account_hosted_get(alice, "b1")
+	did := atproto_did(row)
+	access, _ := xrpc_signin(t, alice)
+	before := repository_get(alice, "b1")
+	after := stream_last()
+	const writers = 16
+	var wg sync.WaitGroup
+	failures := make(chan string, 2*writers)
+	for i := range writers {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, err := atproto_create(ctx, alice, row, map[string]any{"text": fmt.Sprintf("From Mochi %d", i)}, "", false); err != nil {
+				failures <- err.Error()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			like := map[string]any{"$type": "app.bsky.feed.like", "subject": map[string]any{"uri": fmt.Sprintf("at://did:plc:bobbobbobbobbobbobbobbob/app.bsky.feed.post/3p%d", i), "cid": "bafyreigwtffq5rlqskq6f4xx2t5vakrwrcytiffms7krlk53yxh4gcjok4"}, "createdAt": "2026-11-23T00:00:00Z"}
+			if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.createRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.like", "record": like}); code != http.StatusOK {
+				failures <- fmt.Sprintf("%d %v", code, answer)
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Errorf("a write failed: %s", failure)
+	}
+
+	_, repo, _ := repository_test_archive(t, did)
+	held := 0
+	for _, collection := range []string{"app.bsky.feed.post", "app.bsky.feed.like"} {
+		items, _ := repository_records(alice, "b1", collection, 1000, "", false)
+		for _, item := range items {
+			_, c, err := repo.GetRecordBytes(ctx, syntax.NSID(collection), syntax.RecordKey(item["rkey"].(string)))
+			if err != nil || c.String() != item["cid"] {
+				t.Errorf("THE POINT: record %s/%s is in the index and not in the tree: %v", collection, item["rkey"], err)
+			}
+			held++
+		}
+	}
+	if held != 2*writers {
+		t.Errorf("THE POINT: %d records held, want %d", held, 2*writers)
+	}
+	commits := repository_test_commits(t, did, after)
+	if len(commits) != 2*writers {
+		t.Errorf("THE POINT: %d commits for %d writes", len(commits), 2*writers)
+	}
+	root, rev := repository_test_chain(t, commits, before.root, before.rev)
+	if r := repository_get(alice, "b1"); r.root != root || r.rev != rev {
+		t.Errorf("THE POINT: the repository stands at %s %s, the stream at %s %s", r.root, r.rev, root, rev)
+	}
+
+	// A caller's copy of the row that another commit has passed since is read
+	// afresh: the commit starts from the repository as it stands.
+	stale := repository_get(alice, "b1")
+	repository_test_write(t, alice, "b1", "3fresh", "Fresh", false)
+	release := repository_lock(alice, "b1")
+	_, err := repository_commit(ctx, stale, []repository_operation{repository_test_operation(t, "app.bsky.feed.post/3stale", "Stale")})
+	release()
+	if err != nil {
+		t.Fatalf("THE POINT: a commit from a copy of the row passed since: %v", err)
+	}
+	_, repo, _ = repository_test_archive(t, did)
+	for _, rkey := range []string{"3fresh", "3stale"} {
+		if _, _, err := repo.GetRecordBytes(ctx, syntax.NSID("app.bsky.feed.post"), syntax.RecordKey(rkey)); err != nil {
+			t.Errorf("THE POINT: %s is not in the tree: %v", rkey, err)
+		}
+	}
+}
+
+// TestRepositoryWaitingKept: what waits for the budget is dropped only with
+// the commit that makes it; an account whose commit fails keeps its waits
+// for the next pass, and the account after it is drained still.
+func TestRepositoryWaitingKept(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	root := repository_test_second(t)
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	for _, rkey := range []string{"3aaa", "3aab"} {
+		if repository_test_write(t, alice, "b1", rkey, "Waits "+rkey, true) {
+			t.Fatal("CONTROL: a sourced write went with the budget spent")
+		}
+	}
+	if repository_test_write(t, root, "c1", "3caa", "Waits too", true) {
+		t.Fatal("CONTROL: a sourced write went with the budget spent")
+	}
+	atproto_budget_hour = 1500
+
+	// b1 cannot commit: its signing key is gone for now.
+	keys := db_user(alice, "user")
+	defer keys.close()
+	key, _ := keys.row("select * from keys where account='b1' and kind=?", key_signing)
+	keys.exec("delete from keys where account='b1' and kind=?", key_signing)
+	if made := atproto_drain(ctx); made != 1 {
+		t.Errorf("THE POINT: the pass made %d commits, want c1's after b1's failed", made)
+	}
+	if n := repository_test_waiting(alice, "b1"); n != 2 {
+		t.Errorf("THE POINT: %d of b1's 2 waits kept after its commit failed", n)
+	}
+	if n := repository_test_waiting(root, "c1"); n != 0 {
+		t.Errorf("c1 still has %d waits", n)
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3aab"); id == "" {
+		t.Error("a waiting record is no longer readable")
+	}
+
+	keys.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, ?)", key["account"], key["kind"], key["algorithm"], key["public"], key["private"], key["created"])
+	if made := atproto_drain(ctx); made != 1 {
+		t.Errorf("the next pass made %d commits, want b1's", made)
+	}
+	if n := repository_test_waiting(alice, "b1"); n != 0 {
+		t.Errorf("%d waits left after b1's commit", n)
+	}
+	_, repo, _ := repository_test_archive(t, atproto_did(account_hosted_get(alice, "b1")))
+	for _, rkey := range []string{"3aaa", "3aab"} {
+		if _, _, err := repo.GetRecordBytes(ctx, syntax.NSID("app.bsky.feed.post"), syntax.RecordKey(rkey)); err != nil {
+			t.Errorf("THE POINT: the kept wait %s did not reach the tree: %v", rkey, err)
+		}
+	}
+}
+
+// TestAtprotoDrainRecovers: a pass of the drain survives an account's commit
+// failing as no error does - here its event's telling panicking - and goes
+// on to the next account; and an event the stream cannot keep is reported,
+// the commit standing, rather than taking the pass down.
+func TestAtprotoDrainRecovers(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	root := repository_test_second(t)
+	wait := func(rkey string) {
+		used, _ := atproto_budget_used()
+		atproto_budget_hour = used
+		repository_test_write(t, alice, "b1", rkey, "Waits", true)
+		repository_test_write(t, root, "c1", rkey, "Waits", true)
+		atproto_budget_hour = 1500
+	}
+
+	wait("3one")
+	closed := make(chan struct{})
+	close(closed)
+	stream_lock.Lock()
+	stream_subscribers[closed] = true
+	stream_lock.Unlock()
+	atproto_drain(ctx)
+	stream_lock.Lock()
+	delete(stream_subscribers, closed)
+	stream_lock.Unlock()
+	if repository_test_waiting(alice, "b1") != 0 || repository_test_waiting(root, "c1") != 0 {
+		t.Errorf("THE POINT: after one account's commit panicked the next was not drained: %d and %d waiting", repository_test_waiting(alice, "b1"), repository_test_waiting(root, "c1"))
+	}
+
+	wait("3two")
+	networks_database().exec("create trigger firehose_refused before insert on firehose begin select raise(abort, 'refused for the test'); end")
+	made := atproto_drain(ctx)
+	networks_database().exec("drop trigger firehose_refused")
+	if made != 2 {
+		t.Errorf("THE POINT: with the stream refusing its events, the pass made %d commits, want 2", made)
+	}
+}
+
+// TestRepositoryRemoveWaiting: deleting a record that only ever waited drops
+// its wait and commits no deletion, which relays refuse; a commit never
+// deletes a key its tree does not hold; and a client deleting such a record
+// takes its wait with it, so it does not come back when the budget frees.
+func TestRepositoryRemoveWaiting(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	ctx := context.Background()
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	release := repository_lock(alice, "b1")
+	r := repository_get(alice, "b1")
+	c, committed, err := repository_write(ctx, r, "app.bsky.feed.post", "3waits", repository_test_post("Waits"), false)
+	if err != nil || committed {
+		release()
+		t.Fatalf("CONTROL: an own write with the budget spent: %v %v", committed, err)
+	}
+	events := stream_last()
+	removed, err := repository_remove(ctx, r, "app.bsky.feed.post", "3waits", false)
+	release()
+	if removed || err != nil {
+		t.Errorf("removing a waiting record = %v %v", removed, err)
+	}
+	if n := repository_test_waiting(alice, "b1"); n != 0 {
+		t.Errorf("THE POINT: removing a record that only waited left %d waits", n)
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3waits"); id != "" {
+		t.Error("the removed record is still readable")
+	}
+	if repository_test_kept(alice, "b1")[c] {
+		t.Error("the removed record's block is kept")
+	}
+	atproto_budget_hour = 1500
+	if made := atproto_drain(ctx); made != 0 || stream_last() != events {
+		t.Errorf("THE POINT: the drain made %d commits for a record removed before it went", made)
+	}
+
+	if event, err := repository_test_commit(alice, "b1", []repository_operation{{path: "app.bsky.feed.post/3never"}}); event != nil || err != nil || stream_last() != events {
+		t.Errorf("THE POINT: deleting a key the tree does not hold committed: %v %v", event, err)
+	}
+
+	used, _ = atproto_budget_used()
+	atproto_budget_hour = used + 1
+	saved := atproto_budget_share
+	atproto_budget_share = 1
+	t.Cleanup(func() { atproto_budget_share = saved })
+	if repository_test_write(t, alice, "b1", "3later", "Waits for later", true) {
+		t.Fatal("CONTROL: the sourced write went")
+	}
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.deleteRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": "3later"}); code != http.StatusOK {
+		t.Fatalf("deleteRecord = %d %v", code, answer)
+	}
+	if n := repository_test_waiting(alice, "b1"); n != 0 {
+		t.Errorf("THE POINT: the client's deletion left %d waits", n)
+	}
+	atproto_budget_hour = 1500
+	atproto_drain(ctx)
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3later"); id != "" {
+		t.Error("THE POINT: the record a client deleted came back when the budget freed")
+	}
+	if len(repository_test_commits(t, did, events)) != 0 {
+		t.Error("THE POINT: a commit went out for records that never went")
+	}
+}
+
+// TestRepositoryCommitNormalised: a change names each path once, its last
+// word; past what a relay takes in one commit - operations or bytes - it goes
+// out as several, each following on from the one before; a re-signing is a
+// commit of nothing, while a change that changes nothing makes no commit; and
+// the drain sends a long wait as several commits.
+func TestRepositoryCommitNormalised(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	saved_maximum, saved_size := repository_commit_maximum, repository_commit_size
+	t.Cleanup(func() { repository_commit_maximum, repository_commit_size = saved_maximum, saved_size })
+
+	r := repository_get(alice, "b1")
+	after := stream_last()
+	if _, err := repository_test_commit(alice, "b1", []repository_operation{repository_test_operation(t, "app.bsky.feed.post/3one", "First"), repository_test_operation(t, "app.bsky.feed.post/3one", "Second"), {path: "app.bsky.feed.post/3none"}}); err != nil {
+		t.Fatal(err)
+	}
+	commits := repository_test_commits(t, did, after)
+	if len(commits) != 1 || len(commits[0].Ops) != 1 || commits[0].Ops[0].Action != "create" || commits[0].Ops[0].Path != "app.bsky.feed.post/3one" {
+		t.Fatalf("THE POINT: two writes to a path and a deletion of nothing made %d commits: %+v", len(commits), commits)
+	}
+	repository_test_chain(t, commits, r.root, r.rev)
+	if _, v := repository_record(alice, "b1", "app.bsky.feed.post", "3one"); v["text"] != "Second" {
+		t.Errorf("THE POINT: the path holds %v, not its last write", v)
+	}
+
+	repository_commit_maximum = 3
+	r = repository_get(alice, "b1")
+	after = stream_last()
+	var ops []repository_operation
+	for i := range 7 {
+		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3m%d", i), fmt.Sprintf("Many %d", i)))
+	}
+	if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+		t.Fatal(err)
+	}
+	commits = repository_test_commits(t, did, after)
+	var sizes []int
+	for _, c := range commits {
+		sizes = append(sizes, len(c.Ops))
+	}
+	if fmt.Sprint(sizes) != "[3 3 1]" {
+		t.Errorf("THE POINT: seven operations at three a commit went as %v", sizes)
+	}
+	repository_test_chain(t, commits, r.root, r.rev)
+	repository_commit_maximum = saved_maximum
+
+	repository_commit_size = 6000
+	r = repository_get(alice, "b1")
+	after = stream_last()
+	ops = nil
+	for i := range 6 {
+		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3b%d", i), strings.Repeat(strconv.Itoa(i), 1500)))
+	}
+	if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+		t.Fatal(err)
+	}
+	commits = repository_test_commits(t, did, after)
+	carried := 0
+	for _, c := range commits {
+		if len(c.Blocks) > repository_commit_size && len(c.Ops) > 1 {
+			t.Errorf("THE POINT: a commit of %d operations carries %d bytes of blocks, past %d", len(c.Ops), len(c.Blocks), repository_commit_size)
+		}
+		carried += len(c.Ops)
+	}
+	if len(commits) < 2 || carried != 6 {
+		t.Errorf("THE POINT: six large records went as %d commits carrying %d", len(commits), carried)
+	}
+	repository_test_chain(t, commits, r.root, r.rev)
+	repository_commit_size = saved_size
+
+	r = repository_get(alice, "b1")
+	after = stream_last()
+	event, err := repository_test_commit(alice, "b1", nil)
+	if err != nil || event == nil {
+		t.Fatalf("re-signing = %v %v", event, err)
+	}
+	commits = repository_test_commits(t, did, after)
+	if len(commits) != 1 || len(commits[0].Ops) != 0 || commits[0].Rev == r.rev {
+		t.Errorf("THE POINT: re-signing made %d commits", len(commits))
+	}
+	repository_test_chain(t, commits, r.root, r.rev)
+	r = repository_get(alice, "b1")
+	after = stream_last()
+	event, err = repository_test_commit(alice, "b1", []repository_operation{repository_test_operation(t, "app.bsky.feed.post/3one", "Second")})
+	if err != nil || event != nil || stream_last() != after || repository_get(alice, "b1").rev != r.rev {
+		t.Errorf("THE POINT: writing a record as it stands made a commit: %v %v", event, err)
+	}
+
+	repository_commit_maximum = 3
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	for i := range 5 {
+		repository_test_write(t, alice, "b1", fmt.Sprintf("3w%d", i), "Waits", true)
+	}
+	atproto_budget_hour = 1500
+	r = repository_get(alice, "b1")
+	after = stream_last()
+	if made := atproto_drain(ctx); made != 1 {
+		t.Errorf("the drain made %d commits of accounts, want 1", made)
+	}
+	commits = repository_test_commits(t, did, after)
+	if len(commits) != 2 || len(commits[0].Ops) != 3 || len(commits[1].Ops) != 2 {
+		t.Errorf("THE POINT: five waits at three a commit drained as %d commits", len(commits))
+	}
+	repository_test_chain(t, commits, r.root, r.rev)
+}
+
+// TestXrpcApplyAtomic: a client's writes are all made or none: a record the
+// data model refuses, late in a batch, leaves the earlier ones unmade, and a
+// commit failing in its transaction leaves the index, the blocks and the
+// tree as they were, the next write committing on from the root as it
+// stands.
+func TestXrpcApplyAtomic(t *testing.T) {
+	alice, feeds, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	keep := map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": "3keep", "record": repository_test_post("Kept")}
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.createRecord", access, keep); code != http.StatusOK {
+		t.Fatalf("createRecord = %d %v", code, answer)
+	}
+	before := repository_get(alice, "b1")
+	after := stream_last()
+	told := feeds.count()
+	held := func() bool {
+		id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3keep")
+		return id != ""
+	}
+
+	batch := func(value map[string]any) (int, map[string]any) {
+		code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.applyWrites", access, map[string]any{"repo": did, "writes": []any{
+			map[string]any{"$type": "com.atproto.repo.applyWrites#delete", "collection": "app.bsky.feed.post", "rkey": "3keep"},
+			map[string]any{"$type": "com.atproto.repo.applyWrites#create", "collection": "app.bsky.feed.post", "rkey": "3new", "value": value},
+		}})
+		return code, answer
+	}
+	if code, _ := batch(map[string]any{"text": "Weighed", "weight": 1.5, "createdAt": "2026-11-23T00:00:00Z"}); code != http.StatusBadRequest {
+		t.Errorf("CONTROL: a record with a fraction was taken: %d", code)
+	}
+	if !held() {
+		t.Error("THE POINT: a batch refused for its last record deleted its first")
+	}
+	if stream_last() != after || feeds.count() != told || repository_get(alice, "b1").head != before.head {
+		t.Error("THE POINT: a refused batch committed or was mirrored")
+	}
+
+	networks := db_user(alice, "networks")
+	defer networks.close()
+	networks.exec("create trigger repositories_refused before update on repositories begin select raise(abort, 'refused for the test'); end")
+	code, _ := batch(repository_test_post("New"))
+	networks.exec("drop trigger repositories_refused")
+	if code == http.StatusOK {
+		t.Fatal("CONTROL: the commit was not refused")
+	}
+	if !held() {
+		t.Error("THE POINT: a batch whose commit failed deleted its first record")
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3new"); id != "" {
+		t.Error("THE POINT: a batch whose commit failed indexed its record")
+	}
+	if r := repository_get(alice, "b1"); r.head != before.head || stream_last() != after {
+		t.Error("THE POINT: a commit that failed moved the repository on")
+	}
+
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.createRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": "3after", "record": repository_test_post("After")}); code != http.StatusOK {
+		t.Fatalf("createRecord after = %d %v", code, answer)
+	}
+	repository_test_chain(t, repository_test_commits(t, did, after), before.root, before.rev)
+	_, repo, _ := repository_test_archive(t, did)
+	for rkey, want := range map[string]bool{"3keep": true, "3after": true, "3new": false} {
+		if _, _, err := repo.GetRecordBytes(context.Background(), syntax.NSID("app.bsky.feed.post"), syntax.RecordKey(rkey)); (err == nil) != want {
+			t.Errorf("THE POINT: %s in the tree = %v, want %v", rkey, err == nil, want)
+		}
+	}
+}
+
+// TestRepositoryTreeKept: the tree is kept between commits, so a commit reads
+// none of it back; and the blocks a change leaves unreached go by difference,
+// so what an account keeps is what its repository reaches.
+func TestRepositoryTreeKept(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	var ops []repository_operation
+	for i := range 40 {
+		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3k%02d", i), fmt.Sprintf("Kept %d", i)))
+	}
+	if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 10 {
+		repository_test_write(t, alice, "b1", fmt.Sprintf("3k%02d", i), "Changed", false)
+	}
+	release := repository_lock(alice, "b1")
+	for i := 10; i < 20; i++ {
+		if _, err := repository_remove(ctx, repository_get(alice, "b1"), "app.bsky.feed.post", fmt.Sprintf("3k%02d", i), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release()
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	repository_test_write(t, alice, "b1", "3pend", "First thought", true)
+	repository_test_write(t, alice, "b1", "3pend", "Second thought", true)
+	atproto_budget_hour = 1500
+	atproto_drain(ctx)
+
+	_, _, archive := repository_test_archive(t, did)
+	reached, kept := repository_test_blocks(t, archive), repository_test_kept(alice, "b1")
+	for c := range kept {
+		if !reached[c] {
+			t.Errorf("THE POINT: block %s is kept and reached by nothing", c)
+		}
+	}
+	for c := range reached {
+		if !kept[c] {
+			t.Errorf("block %s is reached and not kept", c)
+		}
+	}
+
+	// Every node but the root gone from the database: a commit that read the
+	// tree back would fail, and one made from the tree kept does not.
+	r := repository_get(alice, "b1")
+	repository_trees_lock.Lock()
+	tree := repository_trees[repository_tree_key(alice, "b1")]
+	repository_trees_lock.Unlock()
+	if tree == nil || tree.root != r.root {
+		t.Fatal("CONTROL: the tree is not kept")
+	}
+	networks := db_user(alice, "networks")
+	defer networks.close()
+	gone := 0
+	for c := range tree.nodes {
+		if c.String() != r.root {
+			networks.exec("delete from blocks where account='b1' and cid=?", c.String())
+			gone++
+		}
+	}
+	if gone == 0 {
+		t.Fatal("CONTROL: a tree of 30 records is one node")
+	}
+	if _, err := repository_test_commit(alice, "b1", []repository_operation{repository_test_operation(t, "app.bsky.feed.post/3zzz", "Last")}); err != nil {
+		t.Errorf("THE POINT: a commit read the tree back: %v", err)
+	}
+}
+
+// TestXrpcBudget: a client's writes are held to the account's share of the
+// relay's budget and refused past it, with the rate-limit headers clients
+// wait by, while the apps' own posts still go; past the server's allowance a
+// client is refused whatever its share; and commits made at once across
+// accounts are held to the allowance together.
+func TestXrpcBudget(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	ctx := context.Background()
+	row := account_hosted_get(alice, "b1")
+	did := atproto_did(row)
+	access, _ := xrpc_signin(t, alice)
+	create := func(rkey string) (int, map[string]any, http.Header) {
+		return repository_test_xrpc("POST", "com.atproto.repo.createRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": rkey, "record": repository_test_post("From a client")})
+	}
+
+	mine, _ := atproto_budget_spent(did)
+	atproto_budget_hour = 2 * (mine + 2)
+	for _, rkey := range []string{"3c1", "3c2"} {
+		if code, answer, _ := create(rkey); code != http.StatusOK {
+			t.Fatalf("CONTROL: a write within the share = %d %v", code, answer)
+		}
+	}
+	code, answer, headers := create("3c3")
+	if code != http.StatusTooManyRequests || answer["error"] != "RateLimitExceeded" {
+		t.Errorf("THE POINT: a write past the account's share = %d %v", code, answer)
+	}
+	limit, _ := strconv.ParseInt(headers.Get("RateLimit-Limit"), 10, 64)
+	reset, _ := strconv.ParseInt(headers.Get("RateLimit-Reset"), 10, 64)
+	retry, _ := strconv.Atoi(headers.Get("Retry-After"))
+	if limit != mine+2 || headers.Get("RateLimit-Remaining") != "0" || reset <= now() || retry < 1 || !strings.HasPrefix(headers.Get("RateLimit-Policy"), strconv.FormatInt(limit, 10)+";w=3600") {
+		t.Errorf("THE POINT: the refusal's headers = %v", headers)
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3c3"); id != "" {
+		t.Error("the refused write was kept")
+	}
+	result, err := atproto_create(ctx, alice, row, map[string]any{"text": "From an app"}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := result["data"].(map[string]any); data["committed"] != true {
+		t.Errorf("THE POINT: an app's own post did not go within the server's allowance: %v", result["data"])
+	}
+
+	saved := atproto_budget_share
+	atproto_budget_share = 1
+	t.Cleanup(func() { atproto_budget_share = saved })
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	if code, answer, _ := create("3c4"); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a write past the server's allowance = %d %v", code, answer)
+	}
+
+	// Two accounts writing at once, with room for five commits.
+	atproto_budget_hour = 1500
+	root := repository_test_second(t)
+	used, _ = atproto_budget_used()
+	atproto_budget_hour = used + 5
+	after := stream_last()
+	var wg sync.WaitGroup
+	var lock sync.Mutex
+	committed := 0
+	for i := range 12 {
+		for _, account := range []struct {
+			user *User
+			id   string
+		}{{alice, "b1"}, {root, "c1"}} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				result, err := atproto_create(ctx, account.user, account_hosted_get(account.user, account.id), map[string]any{"text": fmt.Sprintf("At once %d", i)}, "", false)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if data, _ := result["data"].(map[string]any); data["committed"] == true {
+					lock.Lock()
+					committed++
+					lock.Unlock()
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	if sent := len(repository_test_events(t, after)); committed != 5 || sent != 5 {
+		t.Errorf("THE POINT: with room for five, %d writes committed and %d events went", committed, sent)
+	}
+}
+
+// repository_test_car is an archive of a repository holding records under
+// keys - any the tree takes, which is any short enough - its commit naming
+// did and signed by a key of its own. A record's content id is its bytes' as
+// DAG-CBOR whatever they are; missing leaves a record's block out.
+func repository_test_car(t *testing.T, did string, records map[string][]byte, missing string) []byte {
+	t.Helper()
+	var keys []string
+	for key := range records {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	tree := mst.NewEmptyTree()
+	ids := map[string]cid.Cid{}
+	for _, key := range keys {
+		ids[key] = repository_cid(cid_dagcbor, records[key])
+		if _, err := tree.Insert([]byte(key), ids[key]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodes := repository_store_new()
+	root, err := tree.WriteDiffBlocks(context.Background(), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := atcrypto.GeneratePrivateKeyP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := atrepo.Commit{DID: did, Version: atrepo.ATPROTO_REPO_VERSION, Data: *root, Rev: syntax.NewTIDNow(0).String()}
+	if err := commit.Sign(key); err != nil {
+		t.Fatal(err)
+	}
+	var signed bytes.Buffer
+	if err := commit.MarshalCBOR(&signed); err != nil {
+		t.Fatal(err)
+	}
+	head := repository_cid(cid_dagcbor, signed.Bytes())
+	var archive bytes.Buffer
+	car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, &archive)
+	carutil.LdWrite(&archive, head.Bytes(), signed.Bytes())
+	for _, c := range nodes.order {
+		carutil.LdWrite(&archive, c.Bytes(), nodes.blocks[c])
+	}
+	for _, key := range keys {
+		if key != missing {
+			carutil.LdWrite(&archive, ids[key].Bytes(), records[key])
+		}
+	}
+	return archive.Bytes()
+}
+
+// TestXrpcImportChecked: an archive is read as it arrives and checked whole
+// before anything is written - every path, node and record - and refused at
+// its first fault, leaving the repository as it was; a valid one is written
+// in batches that go to no relay; what it staged goes either way; one import
+// runs for an account at once and a few on the server; and an archive past
+// its bound or the storage left is refused.
+func TestXrpcImportChecked(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	data := account_data(account_hosted_get(alice, "b1"))
+	data["deactivated"] = true
+	db_user_brief(alice, "user").account_set("b1", map[string]any{"data": json_encode(data)})
+	post := func(text string) []byte {
+		_, encoded, _, err := repository_encode(repository_test_post(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+	before := repository_get(alice, "b1")
+	kept := repository_test_kept(alice, "b1")
+	staged := func() int64 {
+		row, _ := db_user_brief(alice, "networks").row("select count(*) as n from imports")
+		return row_int(row, "n")
+	}
+	unchanged := func(name string) {
+		t.Helper()
+		if r := repository_get(alice, "b1"); r.head != before.head {
+			t.Errorf("THE POINT: %s: the repository moved on", name)
+		}
+		if now := repository_test_kept(alice, "b1"); len(now) != len(kept) {
+			t.Errorf("THE POINT: %s: %d blocks kept, %d before", name, len(now), len(kept))
+		}
+		if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3aaa"); id != "" {
+			t.Errorf("THE POINT: %s: a record before the fault was written", name)
+		}
+		if n := staged(); n != 0 {
+			t.Errorf("THE POINT: %s: %d staged blocks left", name, n)
+		}
+	}
+	send := func(archive []byte) (int, map[string]any) {
+		code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.importRepo", access, archive)
+		return code, answer
+	}
+
+	for _, c := range []struct {
+		name    string
+		records map[string][]byte
+		missing string
+		owner   string
+	}{
+		{"a path of three parts", map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "app.bsky.feed.post/b/c": post("B")}, "", did},
+		{"a collection that is no name", map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "not a name/3bbb": post("B")}, "", did},
+		{"a record that is not DAG-CBOR", map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "app.bsky.feed.post/3bbb": []byte("not cbor")}, "", did},
+		{"a record missing", map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "app.bsky.feed.post/3bbb": post("B")}, "app.bsky.feed.post/3bbb", did},
+		{"another identity's", map[string][]byte{"app.bsky.feed.post/3aaa": post("A")}, "", "did:plc:otherotherotherotherother"},
+	} {
+		if code, answer := send(repository_test_car(t, c.owner, c.records, c.missing)); code != http.StatusBadRequest || answer["error"] != "InvalidRequest" {
+			t.Errorf("THE POINT: %s = %d %v", c.name, code, answer)
+		}
+		unchanged(c.name)
+	}
+
+	key := alice.UID + "/b1"
+	xrpc_importing.Store(key, true)
+	if code, answer := send(repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3aaa": post("A")}, "")); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a second import of the account at once = %d %v", code, answer)
+	}
+	xrpc_importing.Delete(key)
+	for range cap(xrpc_import_slots) {
+		xrpc_import_slots <- struct{}{}
+	}
+	if code, answer := send(repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3aaa": post("A")}, "")); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: an import past the server's = %d %v", code, answer)
+	}
+	for range cap(xrpc_import_slots) {
+		<-xrpc_import_slots
+	}
+	unchanged("refused as busy")
+
+	release := repository_lock(alice, "b1")
+	archive := repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "app.bsky.feed.post/3bbb": post("B")}, "")
+	err := repository_import(context.Background(), repository_get(alice, "b1"), bytes.NewReader(archive), int64(len(archive)-1), 1<<30)
+	var refusal *repository_refusal
+	if !errors.As(err, &refusal) || refusal.name != "PayloadTooLarge" {
+		t.Errorf("THE POINT: an archive past its bound = %v", err)
+	}
+	for _, maximum := range []int64{int64(len(archive) - 1), 1 << 30} {
+		capped := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(bytes.NewReader(archive)), int64(len(archive)-1))
+		err = repository_import(context.Background(), repository_get(alice, "b1"), capped, maximum, 1<<30)
+		if !errors.As(err, &refusal) || refusal.name != "PayloadTooLarge" {
+			t.Errorf("THE POINT: an archive past the server's bound on a body, read to %d = %v", maximum, err)
+		}
+	}
+	err = repository_import(context.Background(), repository_get(alice, "b1"), bytes.NewReader(archive), 1<<30, 100)
+	if !errors.As(err, &refusal) || refusal.name != "PayloadTooLarge" {
+		t.Errorf("THE POINT: an archive past the storage left = %v", err)
+	}
+	release()
+	unchanged("too large")
+
+	saved := repository_import_operations
+	repository_import_operations = 1
+	t.Cleanup(func() { repository_import_operations = saved })
+	after := stream_last()
+	records := map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "app.bsky.feed.post/3bbb": post("B"), "app.bsky.feed.like/3ccc": post("C")}
+	if code, answer := send(repository_test_car(t, did, records, "")); code != http.StatusOK {
+		t.Fatalf("a valid import = %d %v", code, answer)
+	}
+	for path := range records {
+		collection, rkey, _ := strings.Cut(path, "/")
+		if id, _ := repository_record(alice, "b1", collection, rkey); id == "" {
+			t.Errorf("THE POINT: the imported %s is not held", path)
+		}
+	}
+	if stream_last() != after {
+		t.Error("THE POINT: the import of a deactivated account went out on the stream")
+	}
+	if n := staged(); n != 0 {
+		t.Errorf("THE POINT: %d staged blocks left after the import", n)
+	}
+	data["deactivated"] = false
+	db_user_brief(alice, "user").account_set("b1", map[string]any{"data": json_encode(data)})
+	_, repo, _ := repository_test_archive(t, did)
+	if _, _, err := repo.GetRecordBytes(context.Background(), syntax.NSID("app.bsky.feed.like"), syntax.RecordKey("3ccc")); err != nil {
+		t.Errorf("THE POINT: the imported records are not in the tree: %v", err)
+	}
+}
+
+// TestAtprotoSyncRecordProof: getRecord answers the commit, the nodes on the
+// way to the record and the record alone - which load and prove it - and a
+// record that only waits for the budget is in no commit yet, so not found.
+func TestAtprotoSyncRecordProof(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	var ops []repository_operation
+	for i := range 60 {
+		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3p%02d", i), fmt.Sprintf("Proved %d", i)))
+	}
+	if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+		t.Fatal(err)
+	}
+	w := atproto_request(t, "example.com", "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection=app.bsky.feed.post&rkey=3p17")
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/vnd.ipld.car" {
+		t.Fatalf("getRecord = %d %s", w.Code, w.Body.String())
+	}
+	commit, repo, err := atrepo.LoadRepoFromCAR(ctx, bytes.NewReader(w.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("THE POINT: the proof does not load: %v", err)
+	}
+	if commit.DID != did || commit.Rev != repository_get(alice, "b1").rev {
+		t.Errorf("the proof's commit = %+v", commit)
+	}
+	if _, value, err := repo.GetRecordBytes(ctx, syntax.NSID("app.bsky.feed.post"), syntax.RecordKey("3p17")); err != nil || value == nil {
+		t.Errorf("THE POINT: the proof does not prove its record: %v", err)
+	}
+	blocks := repository_test_blocks(t, w.Body.Bytes())
+	if len(blocks) > 2+repository_depth || len(blocks) >= len(ops) {
+		t.Errorf("THE POINT: the proof of one record of %d carries %d blocks", len(ops), len(blocks))
+	}
+	records := 0
+	for _, op := range ops {
+		if blocks[op.cid.String()] {
+			records++
+		}
+	}
+	if records != 1 {
+		t.Errorf("THE POINT: the proof carries %d records", records)
+	}
+
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	repository_test_write(t, alice, "b1", "3waits", "Waits", true)
+	atproto_budget_hour = 1500
+	if w, answer := atproto_json(t, "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection=app.bsky.feed.post&rkey=3waits"); w.Code != http.StatusNotFound || answer["error"] != "RecordNotFound" {
+		t.Errorf("THE POINT: a record only waiting = %d %v", w.Code, answer)
+	}
+	if w, _ := atproto_json(t, "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection=app.bsky.feed.post&rkey=3none"); w.Code != http.StatusNotFound {
+		t.Errorf("a record not held = %d", w.Code)
+	}
+}
+
+// TestAtprotoArchiveSnapshot: the archive of a repository is of one state of
+// it, however it changes as it is written; and a repository's archives are
+// written a few at once.
+func TestAtprotoArchiveSnapshot(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	row := account_hosted_get(alice, "b1")
+	did := atproto_did(row)
+	for i := range 20 {
+		repository_test_write(t, alice, "b1", fmt.Sprintf("3s%02d", i), "Before", false)
+	}
+	before := repository_get(alice, "b1")
+	var archive bytes.Buffer
+	err := repository_archive(ctx, alice, "b1", func() io.Writer {
+		if _, err := atproto_create(ctx, alice, row, map[string]any{"text": "Meanwhile"}, "", false); err != nil {
+			t.Errorf("CONTROL: a write while the archive is read: %v", err)
+		}
+		return &archive
+	})
+	if err != nil {
+		t.Fatalf("THE POINT: the archive of a repository changing as it is read: %v", err)
+	}
+	if repository_get(alice, "b1").head == before.head {
+		t.Fatal("CONTROL: the repository did not move on")
+	}
+	commit, repo, err := atrepo.LoadRepoFromCAR(ctx, bytes.NewReader(archive.Bytes()))
+	if err != nil {
+		t.Fatalf("THE POINT: the archive does not load: %v", err)
+	}
+	if commit.Rev != before.rev {
+		t.Errorf("THE POINT: the archive is of revision %s, not %s as it was read", commit.Rev, before.rev)
+	}
+	for i := range 20 {
+		if _, _, err := repo.GetRecordBytes(ctx, syntax.NSID("app.bsky.feed.post"), syntax.RecordKey(fmt.Sprintf("3s%02d", i))); err != nil {
+			t.Errorf("THE POINT: 3s%02d is missing from the archive: %v", i, err)
+		}
+	}
+
+	var releases []func()
+	for range repository_readers_maximum {
+		release, allowed := repository_reading(alice, "b1")
+		if !allowed {
+			t.Fatal("CONTROL: an archive within the bound was refused")
+		}
+		releases = append(releases, release)
+	}
+	if w, answer := atproto_json(t, "/xrpc/com.atproto.sync.getRepo?did="+did); w.Code != http.StatusTooManyRequests || answer["error"] != "RateLimitExceeded" {
+		t.Errorf("THE POINT: an archive past the bound = %d %v", w.Code, answer)
+	}
+	for _, release := range releases {
+		release()
+	}
+	if w, _ := atproto_json(t, "/xrpc/com.atproto.sync.getRepo?did="+did); w.Code != http.StatusOK {
+		t.Errorf("an archive once the others finished = %d", w.Code)
+	}
+}
+
+// TestAtprotoListBlobsRefused: listBlobs refuses a repository taken down or
+// deactivated, as the other reads do.
+func TestAtprotoListBlobsRefused(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	row := account_hosted_get(alice, "b1")
+	did := atproto_did(row)
+	if _, err := repository_blob_store(alice, "b1", []byte("\x89PNG\r\n\x1a\nimage"), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if w, answer := atproto_json(t, "/xrpc/com.atproto.sync.listBlobs?did="+did); w.Code != http.StatusOK || len(answer["cids"].([]any)) != 1 {
+		t.Fatalf("CONTROL: listBlobs = %d %v", w.Code, answer)
+	}
+	atproto_takedown(alice, row, true)
+	if w, answer := atproto_json(t, "/xrpc/com.atproto.sync.listBlobs?did="+did); w.Code != http.StatusBadRequest || answer["error"] != "RepoTakendown" {
+		t.Errorf("THE POINT: listBlobs of a taken-down repository = %d %v", w.Code, answer)
+	}
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), false)
+	data := account_data(account_hosted_get(alice, "b1"))
+	data["deactivated"] = true
+	db_user_brief(alice, "user").account_set("b1", map[string]any{"data": json_encode(data)})
+	if w, answer := atproto_json(t, "/xrpc/com.atproto.sync.listBlobs?did="+did); w.Code != http.StatusBadRequest || answer["error"] != "RepoDeactivated" {
+		t.Errorf("THE POINT: listBlobs of a deactivated repository = %d %v", w.Code, answer)
+	}
+}
+
+// TestRepositoryBlobShared: a blob two of a user's accounts store is one
+// file, kept while either names it: removing one account leaves the other's
+// served, and the file goes with the last, given back to the user's storage.
+func TestRepositoryBlobShared(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	image := []byte("\x89PNG\r\n\x1a\n the same picture on both accounts")
+	id, err := repository_blob_store(alice, "b1", image, "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := repository_blob_store(alice, "b2", image, "image/png"); err != nil || again != id {
+		t.Fatalf("CONTROL: the second account's blob = %s %v", again, err)
+	}
+	storage_forget(alice.UID)
+	t.Cleanup(func() { storage_forget(alice.UID) })
+	before, err := storage_remaining(nil, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository_delete(alice, "b2")
+	if _, data, found := repository_blob(alice, "b1", id); !found || !bytes.Equal(data, image) {
+		t.Error("THE POINT: removing one account took the blob another still names")
+	}
+	repository_delete(alice, "b1")
+	if _, err := os.Stat(repository_blob_path(alice, id)); err == nil {
+		t.Error("THE POINT: the blob no account names is still stored")
+	}
+	if after, _ := storage_remaining(nil, alice); after-before != int64(len(image)) {
+		t.Errorf("THE POINT: removing the blob gave back %d bytes, want %d", after-before, len(image))
+	}
+}
+
+// TestRepositoryBlobMetered: a blob is written through the user's storage
+// quota: past it, refused, nothing kept under its id, and answered to a
+// client as the protocol names it; within it, charged.
+func TestRepositoryBlobMetered(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	saved := file_maximum_storage
+	t.Cleanup(func() { file_maximum_storage = saved; storage_forget(alice.UID) })
+	storage_forget(alice.UID)
+	used, err := dir_size(user_storage_dir(alice))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file_maximum_storage = used + 100
+	image := []byte("\x89PNG\r\n\x1a\n" + strings.Repeat("p", 200))
+	id := repository_cid(cid_raw, image).String()
+	if _, err := repository_blob_store(alice, "b1", image, "image/png"); !errors.Is(err, storage_exceeded) {
+		t.Errorf("THE POINT: a blob past the quota = %v", err)
+	}
+	entries, _ := os.ReadDir(user_storage_dir(alice) + "/blobs")
+	for _, entry := range entries {
+		t.Errorf("THE POINT: a refused blob left %s", entry.Name())
+	}
+	if _, _, found := repository_blob(alice, "b1", id); found {
+		t.Error("THE POINT: the refused blob is served")
+	}
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.uploadBlob", access, image); code != http.StatusRequestEntityTooLarge || answer["error"] != "BlobTooLarge" {
+		t.Errorf("THE POINT: a client's upload past the quota = %d %v", code, answer)
+	}
+
+	file_maximum_storage = used + 10000
+	storage_forget(alice.UID)
+	before, _ := storage_remaining(nil, alice)
+	if _, err := repository_blob_store(alice, "b1", image, "image/png"); err != nil {
+		t.Fatalf("CONTROL: a blob that fits = %v", err)
+	}
+	if after, _ := storage_remaining(nil, alice); before-after != int64(len(image)) {
+		t.Errorf("THE POINT: the blob kept was charged %d, want %d", before-after, len(image))
+	}
+	if _, data, found := repository_blob(alice, "b1", id); !found || !bytes.Equal(data, image) {
+		t.Error("the blob that fits is not served")
+	}
+}
+
+// TestAtprotoGraphPast500: a follow or a block older than the account's 500
+// newest is found, so it can be lifted: by the follow's row where it has one,
+// and else among every record of the collection.
+func TestAtprotoGraphPast500(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	row := account_hosted_get(alice, "b1")
+	did := atproto_did(row)
+	subject := func(collection string, i int) string {
+		return fmt.Sprintf("did:plc:%s%021d", collection[len(collection)-1:], i)
+	}
+	for _, collection := range []string{"app.bsky.graph.follow", "app.bsky.graph.block"} {
+		var ops []repository_operation
+		for i := range 510 {
+			_, data, c, err := repository_encode(map[string]any{"$type": collection, "subject": subject(collection, i), "createdAt": "2026-11-23T00:00:00Z"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ops = append(ops, repository_operation{path: fmt.Sprintf("%s/3g%03d", collection, i), cid: &c, data: data})
+		}
+		if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func(collection string, rkey string) bool {
+		id, _ := repository_record(alice, "b1", collection, rkey)
+		return id != ""
+	}
+
+	// The oldest follow, with no following row, as for an account imported.
+	if err := atproto_unfollow(ctx, alice, row, subject("app.bsky.graph.follow", 0)); err != nil {
+		t.Fatal(err)
+	}
+	if held("app.bsky.graph.follow", "3g000") {
+		t.Error("THE POINT: unfollowing kept a follow older than the newest 500")
+	}
+	// One with its row, which names the record: that record, though a newer
+	// one a client wrote names the person too.
+	_, data, c, _ := repository_encode(map[string]any{"$type": "app.bsky.graph.follow", "subject": subject("app.bsky.graph.follow", 1), "createdAt": "2026-11-23T00:00:00Z", "via": "a client"})
+	if _, err := repository_test_commit(alice, "b1", []repository_operation{{path: "app.bsky.graph.follow/3g999", cid: &c, data: data}}); err != nil {
+		t.Fatal(err)
+	}
+	db_user_brief(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('b1', ?, '', ?, 1, 1)", subject("app.bsky.graph.follow", 1), "at://"+did+"/app.bsky.graph.follow/3g001")
+	if rkey := atproto_graph(alice, "b1", "app.bsky.graph.follow", subject("app.bsky.graph.follow", 1)); rkey != "3g001" {
+		t.Errorf("THE POINT: the follow its row names = %q", rkey)
+	}
+	if err := atproto_unfollow(ctx, alice, row, subject("app.bsky.graph.follow", 1)); err != nil || held("app.bsky.graph.follow", "3g001") {
+		t.Errorf("THE POINT: unfollowing by the row kept the record: %v", err)
+	}
+	if found, _ := db_user_brief(alice, "user").exists("select 1 from following where account='b1' and actor=?", subject("app.bsky.graph.follow", 1)); found {
+		t.Error("the following row outlived the unfollow")
+	}
+	atproto_block(ctx, alice, subject("app.bsky.graph.block", 0), false)
+	if held("app.bsky.graph.block", "3g000") {
+		t.Error("THE POINT: lifting a block older than the newest 500 kept it")
+	}
+}
+
+// TestUserUpgradeSixMovesRepositories: a repository kept in user.db, as a
+// release before this one kept it - a backup it made restored - moves to the
+// user's networks.db when the file is next opened, its blocks' bytes as they
+// were, the tables dropped from user.db, and is read and written there.
+func TestUserUpgradeSixMovesRepositories(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	request_remember(alice, "b1", "key-1", map[string]any{"id": "at://" + did + "/app.bsky.feed.post/3x"})
+	if _, err := repository_blob_store(alice, "b1", []byte("a blob"), "text/plain"); err != nil {
+		t.Fatal(err)
+	}
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	repository_test_write(t, alice, "b1", "3waits", "Waits", true)
+	atproto_budget_hour = 1500
+	head := repository_get(alice, "b1").head
+
+	// Back as it was: the rows in user.db, networks.db before its fourth step.
+	moves := map[string]string{"repositories": "repositories", "blocks": "nodes", "records": "records", "blobs": "blobs", "waiting": "waiting", "requests": "requests"}
+	users, networks := db_user(alice, "user"), db_user(alice, "networks")
+	defer users.close()
+	defer networks.close()
+	networks_tables(users)
+	counts := map[string]int{}
+	for to, from := range moves {
+		rows, err := networks.internal.Query("select * from " + to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		columns, _ := rows.Columns()
+		for rows.Next() {
+			values := make([]any, len(columns))
+			pointers := make([]any, len(columns))
+			for i := range values {
+				pointers[i] = &values[i]
+			}
+			rows.Scan(pointers...)
+			users.exec("insert into "+from+" ("+strings.Join(columns, ", ")+") values ("+strings.TrimSuffix(strings.Repeat("?, ", len(columns)), ", ")+")", values...)
+			counts[to]++
+		}
+		rows.Close()
+		networks.exec("drop table " + to)
+	}
+	networks.exec("drop table imports")
+	networks.exec("pragma user_version=3")
+	users.exec("pragma user_version=5")
+	if counts["blocks"] == 0 || counts["waiting"] != 1 || counts["requests"] != 1 || counts["blobs"] != 1 {
+		t.Fatalf("CONTROL: the rows put back = %v", counts)
+	}
+	networks.versioned.Store(false)
+	users.versioned.Store(false)
+	repository_trees_lock.Lock()
+	repository_trees = map[string]*repository_tree{}
+	repository_trees_lock.Unlock()
+
+	db_user_brief(alice, "user")
+	for to, from := range moves {
+		if users.holds(from) {
+			t.Errorf("THE POINT: user.db still holds %s", from)
+		}
+		if n := networks.integer("select count(*) from " + to); n != counts[to] {
+			t.Errorf("THE POINT: networks.db holds %d rows of %s, want %d", n, to, counts[to])
+		}
+	}
+	if n := networks.integer("select count(*) from blocks where typeof(data)!='blob'"); n != 0 {
+		t.Errorf("THE POINT: %d blocks moved as other than bytes", n)
+	}
+	if r := repository_get(alice, "b1"); r == nil || r.head != head {
+		t.Fatalf("THE POINT: the moved repository = %v", r)
+	}
+	if id, value := repository_record(alice, "b1", "app.bsky.actor.profile", "self"); id == "" || value == nil {
+		t.Error("THE POINT: the moved profile is not read")
+	}
+	if request_remembered(alice, "b1", "key-1") == nil {
+		t.Error("THE POINT: the moved answer is not remembered")
+	}
+	repository_test_archive(t, did)
+	if !repository_test_write(t, alice, "b1", "3after", "After the move", false) {
+		t.Error("THE POINT: the moved repository does not commit")
+	}
+	if repository_test_waiting(alice, "b1") != 0 {
+		t.Error("the moved wait was not committed with the next write")
+	}
+
+	orphan := db_open("db/orphan.db")
+	if err := user_upgrade_1(orphan); err != nil {
+		t.Fatal(err)
+	}
+	orphan.exec("insert into repositories (account, did, created) values ('x', 'did:plc:x', 1)")
+	if err := user_upgrade_6(orphan); err == nil {
+		t.Error("THE POINT: a user.db naming no user moved its repositories nowhere")
+	}
+}
+
+// TestAtprotoTakedownStops: an account taken down writes nothing - neither
+// through Mochi's apps nor its clients - activates or deactivates nothing of
+// its own, imports nothing, and has what waits left untried; nothing goes on
+// the stream until it is restored.
+func TestAtprotoTakedownStops(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	ctx := context.Background()
+	row := account_hosted_get(alice, "b1")
+	did := atproto_did(row)
+	access, _ := xrpc_signin(t, alice)
+	post, err := atproto_create(ctx, alice, row, map[string]any{"text": "Before"}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri, _ := post["id"].(string)
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	repository_test_write(t, alice, "b1", "3waits", "Waits", true)
+	atproto_budget_hour = 1500
+
+	atproto_takedown(alice, row, true)
+	row = account_hosted_get(alice, "b1")
+	events := stream_last()
+	if _, err := atproto_create(ctx, alice, row, map[string]any{"text": "During"}, "", false); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: publishing = %v", err)
+	}
+	if _, err := atproto_update(ctx, alice, row, uri, map[string]any{"text": "Edited"}); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: updating = %v", err)
+	}
+	if err := atproto_delete(ctx, alice, row, uri); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: deleting = %v", err)
+	}
+	if _, err := atproto_follow(ctx, alice, row, "did:plc:bobbobbobbobbobbobbobbob"); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: following = %v", err)
+	}
+	if err := atproto_unfollow(ctx, alice, row, "did:plc:bobbobbobbobbobbobbobbob"); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: unfollowing = %v", err)
+	}
+	atproto_block(ctx, alice, "did:plc:bobbobbobbobbobbobbobbob", true)
+	if items, _ := repository_records(alice, "b1", "app.bsky.graph.block", 10, "", false); len(items) != 0 {
+		t.Error("THE POINT: blocking wrote a record")
+	}
+
+	atproto_budget_hour = used
+	release := repository_lock(alice, "b1")
+	r := repository_get(alice, "b1")
+	if _, _, err := repository_write(ctx, r, "app.bsky.feed.post", "3held", repository_test_post("Held"), true); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: a write that would wait = %v", err)
+	}
+	atproto_budget_hour = 1500
+	if _, err := repository_remove(ctx, r, "app.bsky.feed.post", "3waits", false); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: removing = %v", err)
+	}
+	if _, err := repository_commit(ctx, r, nil); !errors.Is(err, atproto_takendown) {
+		t.Errorf("THE POINT: re-signing = %v", err)
+	}
+	release()
+	if n := repository_test_waiting(alice, "b1"); n != 1 {
+		t.Errorf("THE POINT: %d waits, want the one from before", n)
+	}
+
+	for _, method := range []string{"com.atproto.repo.createRecord", "com.atproto.server.activateAccount", "com.atproto.server.deactivateAccount"} {
+		code, answer, _ := repository_test_xrpc("POST", method, access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "record": repository_test_post("A client's")})
+		if answer["error"] != "AccountTakedown" {
+			t.Errorf("THE POINT: %s = %d %v", method, code, answer)
+		}
+	}
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.importRepo", access, repository_test_car(t, did, map[string][]byte{}, "")); answer["error"] != "AccountTakedown" {
+		t.Errorf("THE POINT: importRepo = %d %v", code, answer)
+	}
+	if !atproto_down(account_hosted_get(alice, "b1")) || atproto_deactivated(account_hosted_get(alice, "b1")) {
+		t.Error("THE POINT: the account's own client changed its standing")
+	}
+	atproto_drain(ctx)
+	if _, warned := atproto_drain_warned.Load(repository_tree_key(alice, "b1")); warned || repository_test_waiting(alice, "b1") != 1 {
+		t.Error("THE POINT: the drain tried what waits on a taken-down account")
+	}
+	if stream_last() != events {
+		t.Errorf("THE POINT: %d events went out for a taken-down account", stream_last()-events)
+	}
+
+	atproto_takedown(alice, row, false)
+	if _, err := atproto_create(ctx, alice, account_hosted_get(alice, "b1"), map[string]any{"text": "After"}, "", false); err != nil {
+		t.Errorf("a restored account does not publish: %v", err)
+	}
+}
+
+// TestAtprotoTestArchiveLoads: the archives repository_test_car makes load as
+// a relay loads one, so the refusals of TestXrpcImportChecked are of their
+// faults alone.
+func TestAtprotoTestArchiveLoads(t *testing.T) {
+	_, data, _, err := repository_encode(repository_test_post("A"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := repository_test_car(t, "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", map[string][]byte{"app.bsky.feed.post/3aaa": data, "app.bsky.feed.post/3aab": data}, "")
+	_, repo, err := atrepo.LoadRepoFromCAR(context.Background(), bytes.NewReader(archive))
+	if err != nil {
+		t.Fatalf("CONTROL: the test's archive does not load: %v", err)
+	}
+	if _, value, err := repo.GetRecordBytes(context.Background(), syntax.NSID("app.bsky.feed.post"), syntax.RecordKey("3aab")); err != nil || value == nil {
+		t.Fatalf("CONTROL: the test's archive does not hold its records: %v", err)
+	}
+	if _, err := atdata.UnmarshalCBOR(data); err != nil {
+		t.Fatal(err)
+	}
+}

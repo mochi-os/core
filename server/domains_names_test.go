@@ -88,6 +88,10 @@ func TestDomainNormalise(t *testing.T) {
 		{" example.org ", "example.org"},
 		{"*.Example.org", "*.example.org"},
 		{"Bücher.example", "xn--bcher-kva.example"},
+		// THE POINT: lowercasing first turned İ into an ASCII i, storing
+		// fastmail.com for a name that dials another domain.
+		{"caldav.fastmaİl.com", "caldav.xn--fastmail-u0e.com"},
+		{"*.fastmaİl.com", "*.xn--fastmail-u0e.com"},
 	} {
 		if got := domain_normalise(tt.given); got != tt.want {
 			t.Errorf("domain_normalise(%q) = %q, want %q", tt.given, got, tt.want)

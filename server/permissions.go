@@ -335,25 +335,35 @@ func permission_join(name, object string) string {
 	return name
 }
 
-// domain_extract extracts the domain from a URL
+// domain_extract extracts the domain from a URL, as the transport dials it
+// (url_host).
 func domain_extract(rawurl string) (string, error) {
 	u, err := url.Parse(rawurl)
 	if err != nil {
 		return "", err
 	}
-	host := u.Hostname()
-	if host == "" {
+	if u.Hostname() == "" {
 		return "", fmt.Errorf("no host in URL")
 	}
-	return strings.ToLower(host), nil
+	host := url_host(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("invalid host in URL")
+	}
+	return host, nil
 }
 
 // domain_matches checks if a permission domain matches a request domain
 // "github.com" matches "github.com" and "api.github.com"
 // Subdomain matching: permission for "github.com" allows "api.github.com"
+// Both are compared as the transport dials them (url_host), so a host that
+// only lowercases to a granted one is not it; an empty or invalid request
+// domain matches nothing.
 func domain_matches(permission_domain, request_domain string) bool {
-	permission_domain = strings.ToLower(permission_domain)
-	request_domain = strings.ToLower(request_domain)
+	permission_domain = url_host(permission_domain)
+	request_domain = url_host(request_domain)
+	if request_domain == "" {
+		return false
+	}
 
 	// Exact match
 	if permission_domain == request_domain {

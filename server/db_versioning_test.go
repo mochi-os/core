@@ -63,7 +63,7 @@ func TestFreshInstallLaysTheNetworkDatabases(t *testing.T) {
 		t.Errorf("a fresh install records schema %d, want %d", schema, schema_version)
 	}
 	networks := networks_database()
-	for _, name := range []string{"deliveries", "actors", "identities", "firehose", "websub", "webmentions", "reports", "pictrs", "copies"} {
+	for _, name := range []string{"deliveries", "actors", "identities", "firehose", "websub", "webmentions", "reports", "pictrs", "copies", "operations", "heads"} {
 		if !versioning_has(networks, name) {
 			t.Errorf("THE POINT: a fresh networks.db has no %s", name)
 		}
@@ -450,19 +450,20 @@ func TestUserDatabaseIsVersioned(t *testing.T) {
 	if identifier, _ := db.row("select identifier from accounts where id='3'"); row_string(identifier, "identifier") != "@alice@example.com" {
 		t.Errorf("the hosted address became %q, want @alice@example.com", row_string(identifier, "identifier"))
 	}
-	for _, name := range []string{"preferences", "permissions", "groups", "keys", "objects", "repositories", "directory", "apps"} {
+	for _, name := range []string{"preferences", "permissions", "groups", "keys", "objects", "directory", "apps"} {
 		if !versioning_has(db, name) {
 			t.Errorf("user.db has no %s", name)
 		}
 	}
 	// What is the user's on the other networks - the client interfaces'
 	// tables, written on nearly every request a client makes, the activities
-	// each account has taken, and the XMPP accounts' rosters, queues and
-	// rooms - is their networks.db's, never user.db's.
+	// each account has taken, the XMPP accounts' rosters, queues and rooms,
+	// and the hosted Bluesky repositories with the answers kept for
+	// publishing under a key - is their networks.db's, never user.db's.
 	networks := db_user(alice, "networks")
-	for _, name := range []string{"snowflakes", "snapshots", "markers", "filters", "subscriptions", "alerts", "numbers", "seen", "roster", "offline", "pushes", "nodes", "items", "joined"} {
-		// user.db's nodes are its Bluesky repository's (repository.go).
-		if name != "nodes" && versioning_has(db, name) {
+	for _, name := range []string{"snowflakes", "snapshots", "markers", "filters", "subscriptions", "alerts", "numbers", "seen", "roster", "offline", "pushes", "nodes", "items", "joined", "repositories", "blocks", "records", "blobs", "waiting", "imports", "requests"} {
+		// user.db's blocks are the user's blocked domains (objects.go).
+		if name != "blocks" && versioning_has(db, name) {
 			t.Errorf("THE POINT: user.db lays %s", name)
 		}
 		if !versioning_has(networks, name) {
@@ -889,6 +890,10 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_40.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_41()
 	check("db_upgrade_41.queue", versioning_schema(queue))
+	db_upgrade_42()
+	check("db_upgrade_42.users", versioning_schema(users))
+	db_upgrade_43()
+	check("db_upgrade_43.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],

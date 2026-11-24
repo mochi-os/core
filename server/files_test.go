@@ -1380,7 +1380,7 @@ func TestStorageForgottenWithTheUser(t *testing.T) {
 	if _, err := user_storage_remaining(user); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := user_purge_local("u-gone"); err != nil {
+	if _, err := user_delete("u-gone"); err != nil {
 		t.Fatal(err)
 	}
 	if _, kept := storage_figures.Load("u-gone"); kept {
@@ -1508,6 +1508,52 @@ func TestStorageOwnerThroughALink(t *testing.T) {
 	}
 	if owner := storage_owner(filepath.Join(link, "users", "u-linked", "files")); owner != "u-linked" {
 		t.Errorf("a path through the link belongs to %q, want u-linked", owner)
+	}
+}
+
+// TestStorageUsersIsResolvedOncePerDataDirectory: storage_owner is asked for
+// every entry a restore unpacks and every folder a push makes, and resolved
+// the users folder's links on every call. The folder is resolved once for a
+// data directory and kept, and resolved afresh when the data directory
+// changes, so a path through the new one's links is still placed.
+func TestStorageUsersIsResolvedOncePerDataDirectory(t *testing.T) {
+	test_data_directory(t)
+	previous := data_dir
+	t.Cleanup(func() { data_dir = previous })
+	linked := func(uid string) string {
+		t.Helper()
+		real := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(real, "users", uid, "files"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(t.TempDir(), "data")
+		if err := os.Symlink(real, link); err != nil {
+			t.Skipf("no symbolic links here: %v", err)
+		}
+		data_dir = link
+		resolved, err := filepath.EvalSymlinks(filepath.Join(real, "users", uid, "files"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resolved
+	}
+
+	first := linked("u-first")
+	if owner := storage_owner(first); owner != "u-first" {
+		t.Fatalf("CONTROL: a path through the resolved data directory belongs to %q, want u-first", owner)
+	}
+	kept := storage_resolutions.Load()
+	if kept == nil || kept.users != filepath.Join(data_dir, "users") {
+		t.Fatalf("THE POINT: the resolved users folder was not kept (%+v)", kept)
+	}
+	storage_owner(first)
+	if storage_resolutions.Load() != kept {
+		t.Error("THE POINT: the users folder was resolved again for the same data directory")
+	}
+
+	second := linked("u-second")
+	if owner := storage_owner(second); owner != "u-second" {
+		t.Errorf("THE POINT: after the data directory changed, a path through its links belongs to %q, want u-second", owner)
 	}
 }
 

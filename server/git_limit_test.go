@@ -21,8 +21,8 @@ import (
 )
 
 // TestGitLimitedReaderStopsDecompressionBomb pins the bound on a gzipped git
-// request body: pack bodies are exempt from web_body_limit, so nothing else
-// bounds the compressed body or its expansion.
+// request body: a pushed pack replaces web_body_limit's general cap with its
+// own, which bounds the compressed body and nothing of its expansion.
 func TestGitLimitedReaderStopsDecompressionBomb(t *testing.T) {
 	// 64 MB of zeros compresses to a few tens of KB.
 	var compressed bytes.Buffer

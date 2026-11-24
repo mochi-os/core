@@ -50,59 +50,71 @@ func snapshot_skip(root, path string) bool {
 	return false
 }
 
-// snapshot_walk_dbs returns all live *.db file paths under root, skipping the
-// directories snapshot_skip names. Backup siblings (*.db.backup, the legacy
-// *.db.snap, and their *.tmp partials) do not end in .db so the `.db` suffix
-// match excludes them automatically.
-func snapshot_walk_dbs(root string) ([]string, error) {
-	var paths []string
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if p == root {
-				return nil
-			}
-			if snapshot_skip(root, p) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := d.Name()
-		if !strings.HasSuffix(name, ".db") {
-			return nil
-		}
-		paths = append(paths, p)
-		return nil
-	})
-	return paths, err
+// snapshot_held reports whether a path under root lies where databases live
+// (database_directory): for a directory, that the directory is one; for a
+// file, that its directory is.
+func snapshot_held(root, path string, directory bool) bool {
+	if !directory {
+		path = filepath.Dir(path)
+	}
+	relative, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return database_directory(relative)
 }
 
-// snapshot_walk_backups returns all *.db.backup file paths under root, plus
-// any legacy *.db.snap files from before the 2026-05-27 suffix rename.
-func snapshot_walk_backups(root string) ([]string, error) {
+// snapshot_enter reports whether a walk for databases goes into a directory:
+// the data directory itself, users/, and every directory database_directory
+// accepts, since each of those lies under one of them and nothing else does.
+func snapshot_enter(root, path string) bool {
+	relative, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return relative == "." || relative == "users" || database_directory(relative)
+}
+
+// snapshot_walk_files returns the files under root, in the directories where
+// databases live, whose names match.
+func snapshot_walk_files(root string, match func(name string) bool) ([]string, error) {
 	var paths []string
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if p == root {
-				return nil
-			}
-			if snapshot_skip(root, p) {
+			if !snapshot_enter(root, p) {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		name := d.Name()
-		if strings.HasSuffix(name, ".db.backup") || strings.HasSuffix(name, ".db.snap") {
+		if snapshot_held(root, p, false) && match(d.Name()) {
 			paths = append(paths, p)
 		}
 		return nil
 	})
 	return paths, err
+}
+
+// snapshot_walk_dbs returns the live *.db file paths under root, in the
+// directories where databases live. Backup siblings (*.db.backup, the legacy
+// *.db.snap, and their *.tmp partials) do not end in .db so the `.db` suffix
+// match excludes them automatically.
+func snapshot_walk_dbs(root string) ([]string, error) {
+	return snapshot_walk_files(root, func(name string) bool {
+		return strings.HasSuffix(name, ".db")
+	})
+}
+
+// snapshot_walk_backups returns the *.db.backup file paths under root, plus
+// any legacy *.db.snap files from before the 2026-05-27 suffix rename, in the
+// directories where databases live. A user's attachment named site.db.backup
+// is not a snapshot, so the reaper never sees it.
+func snapshot_walk_backups(root string) ([]string, error) {
+	return snapshot_walk_files(root, func(name string) bool {
+		return strings.HasSuffix(name, ".db.backup") || strings.HasSuffix(name, ".db.snap")
+	})
 }
 
 // snapshot_trim_backup_suffix strips `.backup` or the legacy `.snap` suffix
@@ -239,10 +251,12 @@ func admin_backup(c *gin.Context) {
 	gz := gzip.NewWriter(c.Writer)
 	tw := tar.NewWriter(gz)
 
-	// Walk the data dir, including .backup files (rewritten to drop the
+	// Walk the data dir, including .db.backup files (rewritten to drop the
 	// suffix in the tar) and static files. Legacy .snap siblings from
 	// before the rename are handled the same way. Skip live DB sidecars,
-	// in-flight temps, and ephemeral state.
+	// in-flight temps, and ephemeral state. Those rules hold only where
+	// databases live (database_directory): every other file, an attachment
+	// called Thumbs.db or notes.backup among them, is archived as it is.
 	_ = filepath.WalkDir(data_dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -257,12 +271,13 @@ func admin_backup(c *gin.Context) {
 			return nil
 		}
 		name := d.Name()
+		held := snapshot_held(data_dir, p, false)
 		switch {
 		case p == filepath.Join(data_dir, directories_marker):
 			// The marker a locked Windows data directory keeps (directories_marker)
 			// is the server's own, made again at every start: not data.
 			return nil
-		case strings.HasSuffix(name, ".backup") || strings.HasSuffix(name, ".snap"):
+		case held && (strings.HasSuffix(name, ".db.backup") || strings.HasSuffix(name, ".db.snap")):
 			// .db.backup (or legacy .db.snap) -> .db inside the archive,
 			// so a restore lands the snapshot at the canonical path.
 			rel, err := filepath.Rel(data_dir, p)
@@ -273,12 +288,12 @@ func admin_backup(c *gin.Context) {
 			if err := backup_tar_file(tw, p, rel); err != nil {
 				warn("backup: tar %s: %v", rel, err)
 			}
-		case strings.HasSuffix(name, ".db"),
-			strings.HasSuffix(name, ".db-wal"),
-			strings.HasSuffix(name, ".db-shm"),
-			strings.HasSuffix(name, ".db-journal"),
-			strings.HasSuffix(name, ".backup.tmp"),
-			strings.HasSuffix(name, ".snap.tmp"):
+		case held && (strings.HasSuffix(name, ".db") ||
+			strings.HasSuffix(name, ".db-wal") ||
+			strings.HasSuffix(name, ".db-shm") ||
+			strings.HasSuffix(name, ".db-journal") ||
+			strings.HasSuffix(name, ".db.backup.tmp") ||
+			strings.HasSuffix(name, ".db.snap.tmp")):
 			// Live DB files and in-flight temps are excluded; .backup
 			// siblings cover the data.
 			return nil

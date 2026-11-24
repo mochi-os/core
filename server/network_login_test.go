@@ -29,6 +29,7 @@ func network_login_env(t *testing.T) *User {
 	db_open("db/users.db").exec("create table if not exists oauth (id integer primary key, user text not null, provider text not null, subject text not null, email text not null default '', verified integer not null default 0, name text not null default '', created integer not null, unique(provider, subject))")
 	db_open("db/sessions.db").exec("create table if not exists logins (user text primary key, last integer not null)")
 	db_open("db/sessions.db").exec("create table if not exists partial (id text primary key, user text not null, completed text not null default '', remaining text not null, expires integer not null)")
+	db_open("db/sessions.db").exec("create table if not exists failures (user text primary key, count integer not null default 0, updated integer not null)")
 	db_open("db/sessions.db").exec("create table if not exists codes (code text not null, username text not null, expires integer not null, primary key (code, username))")
 	setting_set("signup_enabled", "true")
 	gin.SetMode(gin.TestMode)
@@ -548,14 +549,20 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
+	// The browser whose session begins every step-up here, and another live
+	// session of the same user.
+	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	began := session_hash(browser.Value)
 
 	begin := func(challenge string) (string, error) {
 		thread := &sl.Thread{}
 		thread.SetLocal("app", &App{id: "internal", internal: &AppVersion{}})
 		thread.SetLocal("user", alice)
-		thread.SetLocal("session", "s-step")
+		thread.SetLocal("session", began)
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("POST", "http://example.com/settings/-/user/account/oauth/verify/begin", nil)
@@ -603,29 +610,26 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	}
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', ?)", alice.UID, fake.server.URL+"/@alice", alice.Username, now())
 
-	// The linked account consents on its own server, and its consent proves
-	// the user. The callback carries no cookie: the ceremony's user binds it.
+	// The linked account consents on its own server, and its consent, finished
+	// in the browser whose session began the step-up, proves the user there.
 	first := challenge()
 	state, err := begin(first)
 	if err != nil {
 		t.Fatalf("THE POINT: the step-up through the linked Mastodon account did not begin: %v", err)
 	}
-	r := network_login_callback("mastodon", "state="+state+"&code=code-1", &http.Cookie{Name: "session", Value: "s-browser"})
+	r := network_login_callback("mastodon", "state="+state+"&code=code-1", browser)
 	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "mochi-oauth-done") {
 		t.Fatalf("callback: %d %q", r.Code, r.Body.String())
 	}
 	if !proved(first) {
 		t.Error("THE POINT: the linked Mastodon account's consent stored no proof")
 	}
-	// The factor accrues in the session of the browser that completed the
-	// consent, never in the one that began it: a consent completed in someone
-	// else's browser proves nothing to whoever began the step-up.
 	accrued := func(session string) bool {
 		found, _ := sessions.exists("select 1 from reauthentication where user=? and session=? and methods like '%oauth%'", alice.UID, session)
 		return found
 	}
-	if !accrued(session_hash("s-browser")) || accrued("s-step") {
-		t.Errorf("the factor accrued in the completing browser's session %v, in the beginning one %v", accrued(session_hash("s-browser")), accrued("s-step"))
+	if !accrued(began) || accrued(session_hash(stranger.Value)) {
+		t.Errorf("the factor accrued in the beginning session %v, in another %v", accrued(began), accrued(session_hash(stranger.Value)))
 	}
 	// The step-up keeps nothing, so the token its exchange minted is revoked.
 	if revoked() != 1 {
@@ -638,7 +642,7 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	fake.lock.Lock()
 	exchanges := fake.exchanges
 	fake.lock.Unlock()
-	network_login_callback("mastodon", "state="+state+"&error=access_denied")
+	network_login_callback("mastodon", "state="+state+"&error=access_denied", browser)
 	if proved(declined) {
 		t.Error("a refused consent stored a proof")
 	}
@@ -654,7 +658,7 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	other := challenge()
 	state, _ = begin(other)
 	before := exchanged()
-	network_login_callback("mastodon", "state="+state+"&code=code-1")
+	network_login_callback("mastodon", "state="+state+"&code=code-1", browser)
 	if proved(other) || exchanged() != before+1 {
 		t.Errorf("an account the user did not link: proved %v, exchanges %d -> %d", proved(other), before, exchanged())
 	}
@@ -667,7 +671,7 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	bobs := challenge()
 	state, _ = begin(bobs)
 	before = exchanged()
-	network_login_callback("mastodon", "state="+state+"&code=code-1")
+	network_login_callback("mastodon", "state="+state+"&code=code-1", browser)
 	if proved(bobs) || exchanged() != before+1 {
 		t.Errorf("another user's account: proved %v, exchanges %d -> %d", proved(bobs), before, exchanged())
 	}
@@ -677,11 +681,30 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	db_open("db/users.db").exec("update users set disabled='oauth' where uid=?", alice.UID)
 	off := challenge()
 	state, _ = begin(off)
-	network_login_callback("mastodon", "state="+state+"&code=code-1")
+	network_login_callback("mastodon", "state="+state+"&code=code-1", browser)
 	if proved(off) {
 		t.Error("a user with the method turned off stored a proof")
 	}
 	db_open("db/users.db").exec("update users set disabled='' where uid=?", alice.UID)
+
+	// The linked account's consent finished in a browser holding another of
+	// the user's sessions, or none, proves nothing to the session that began
+	// the step-up: a stolen session could have begun it.
+	for _, browser := range []struct {
+		name    string
+		cookies []*http.Cookie
+	}{{"another of the user's sessions", []*http.Cookie{stranger}}, {"no session", nil}} {
+		elsewhere := challenge()
+		state, _ = begin(elsewhere)
+		before = exchanged()
+		network_login_callback("mastodon", "state="+state+"&code=code-1", browser.cookies...)
+		if exchanged() != before+1 {
+			t.Fatalf("the consent finished elsewhere was not exchanged: %d -> %d", before, exchanged())
+		}
+		if proved(elsewhere) {
+			t.Errorf("THE POINT: a consent finished in a browser holding %s proved the beginning session", browser.name)
+		}
+	}
 
 	// The identity list says which identities can confirm the user, so the
 	// step-up offers only those; with sign-in through other providers off

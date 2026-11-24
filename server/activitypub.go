@@ -398,14 +398,14 @@ func activitypub_webfinger(c *gin.Context) {
 		if err == nil {
 			switch {
 			case u.Path == "/~/actor" && domain_ours(u.Hostname()):
-				activitypub_server_webfinger(c, strings.ToLower(u.Hostname()))
+				activitypub_server_webfinger(c, url_host(u.Hostname()))
 				return
 			case strings.HasPrefix(u.Path, "/~"):
 				a = actor_get(strings.TrimPrefix(u.Path, "/~"))
 			case strings.HasPrefix(u.Path, "/@"):
 				a = actor_by_handle(u.Hostname(), strings.TrimPrefix(u.Path, "/@"))
 			}
-			if a != nil && (a.Domain != strings.ToLower(u.Hostname()) || a.Deleted != 0) {
+			if a != nil && (a.Domain != url_host(u.Hostname()) || a.Deleted != 0) {
 				a = nil
 			}
 		}
@@ -579,7 +579,7 @@ func host_meta_document(c *gin.Context, lrdd bool) {
 // and the server's description from the system settings.
 func activitypub_nodeinfo_document(c *gin.Context) {
 	users := int64(0)
-	if row, _ := db_open("db/users.db").row("select count(*) as n from users where status='active'"); row != nil {
+	if row, _ := db_open("db/users.db").row("select count(*) as n from users where status='active' and suspended=0"); row != nil {
 		users = row_int(row, "n")
 	}
 	c.Header("Content-Type", `application/json; profile="`+activitypub_nodeinfo+`#"; charset=utf-8`)
@@ -1126,7 +1126,7 @@ func activitypub_requester(c *gin.Context) string {
 	if c.GetHeader("Signature") == "" && len(c.Request.Header.Values("Signature-Input")) == 0 {
 		return ""
 	}
-	ctx := network_provoking(c.Request.Context())
+	ctx := network_stranger(c.Request.Context(), rate_limit_client_ip(c))
 	if domain_ours(activitypub_host(c)) {
 		ctx = activitypub_server_signing(ctx, activitypub_host(c))
 	}
@@ -1293,8 +1293,12 @@ func activitypub_actor_of(v any) string {
 // activitypub_remote_ok says whether an identifier is a remote fediverse id:
 // an https URL, or an http one on a loopback host under the development
 // switch that admits private addresses, so a stand-in server under test can
-// act.
+// act. Its host must be one the transport can dial (url_host), so no two ids
+// on hosts IDNA refuses share an empty host in the same-host checks.
 func activitypub_remote_ok(id string) bool {
+	if activitypub_host_of(id) == "" {
+		return false
+	}
 	if author_network(id) == "fediverse" {
 		return true
 	}
@@ -1305,13 +1309,14 @@ func activitypub_remote_ok(id string) bool {
 	return false
 }
 
-// activitypub_host_of is the host a remote id or key URL names, lowercased.
+// activitypub_host_of is the host a remote id or key URL names, as the
+// transport dials it (url_host).
 func activitypub_host_of(id string) string {
 	u, err := url.Parse(id)
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Hostname())
+	return url_host(u.Hostname())
 }
 
 // activitypub_received records an activity id as seen by an account, and says
@@ -1392,8 +1397,9 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// account on the domain signs them. An activity for nobody here is checked
 	// all the same, so the answer says nothing of who follows whom. Whatever
 	// the inbox fetches, anyone may have asked for: it is charged to a budget
-	// of its own for the host (network_provoking).
-	base := network_provoking(c.Request.Context())
+	// of its own for the host, and each asking address has its share of it
+	// (network_stranger).
+	base := network_stranger(c.Request.Context(), rate_limit_client_ip(c))
 	targets, followers := []*actor{}, []*actor{}
 	if a != nil {
 		targets = append(targets, a)
@@ -1852,7 +1858,7 @@ func activitypub_targets(remote string, activity map[string]any) ([]*actor, []*a
 			return
 		}
 		seen[id] = true
-		if a := actor_get(id); a != nil && a.Deleted == 0 && a.Network == "fediverse" && a.Domain == strings.ToLower(u.Hostname()) {
+		if a := actor_get(id); a != nil && a.Deleted == 0 && a.Network == "fediverse" && a.Domain == url_host(u.Hostname()) {
 			targets = append(targets, a)
 		}
 	}
@@ -2091,7 +2097,7 @@ func activitypub_community_flagged(activity map[string]any) bool {
 			}
 			id, _, _ := strings.Cut(strings.TrimPrefix(u.Path, "/~"), "/")
 			a := actor_get(id)
-			if a == nil || a.Deleted != 0 || a.Network != "fediverse" || a.Domain != strings.ToLower(u.Hostname()) {
+			if a == nil || a.Deleted != 0 || a.Network != "fediverse" || a.Domain != url_host(u.Hostname()) {
 				continue
 			}
 			if owner := user_by_uid(a.User); owner != nil && account_group(account_hosted_get(owner, a.ID)) {

@@ -292,12 +292,17 @@ func stream_answer_error(st *Stream, answer map[string]any) {
 // net_id, since libp2p refuses to dial self: two io.Pipes crosswise, the
 // handler running on the far end via stream_dispatch. The handshake is skipped
 // - the same-process boundary is trusted. Target resolution stays on the far
-// end so an unhosted entity fails exactly as it would over the wire.
+// end so an unhosted entity fails exactly as it would over the wire. A handler
+// that answers while the request is still being written to it closes its read
+// side (pipe_loop), so the writer fails at once and reads the answer, as the
+// handler's return closes a peer's stream under it.
 func stream_self_loop(from, to, service, event, from_app string, services []string) *Stream {
+	loop := &pipe_loop{}
 	r1, w1 := io.Pipe()
 	r2, w2 := io.Pipe()
-	far := stream_rw(&pipe_reader{PipeReader: r1}, &pipe_writer{PipeWriter: w2})
-	near := stream_rw(&pipe_reader{PipeReader: r2}, &pipe_writer{PipeWriter: w1})
+	far := stream_rw(&pipe_reader{PipeReader: r1, loop: loop, direction: pipe_request}, &pipe_writer{PipeWriter: w2, loop: loop, direction: pipe_answer})
+	near := stream_rw(&pipe_reader{PipeReader: r2, loop: loop, direction: pipe_answer}, &pipe_writer{PipeWriter: w1, loop: loop, direction: pipe_request})
+	loop.refuse = far.close_read
 	near.requester = true
 
 	open := &Frame{

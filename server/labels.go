@@ -514,6 +514,19 @@ func resolve_label(av *AppVersion, language, key string, args map[string]any) st
 	return key
 }
 
+// language_right is the languages written right to left, by their bare tag.
+var language_right = map[string]bool{"ar": true, "ckb": true, "fa": true, "he": true, "ps": true, "sd": true, "ur": true, "yi": true}
+
+// language_direction is the dir attribute a page in language takes: "rtl" or
+// "ltr", judged on the bare language, so a regional tag reads as its parent.
+func language_direction(language string) string {
+	bare, _, _ := strings.Cut(strings.ToLower(language), "-")
+	if language_right[bare] {
+		return "rtl"
+	}
+	return "ltr"
+}
+
 // resolve_core_label walks the fallback chain across core_labels and returns
 // the first matching label, substituted with args. Returns the literal key
 // if nothing resolves.

@@ -128,6 +128,9 @@ type dav_backend struct {
 	// retained counts the bytes of object content this request holds for its
 	// answer; see dav_retained_maximum.
 	retained int
+	// zone is the zone of the account the request acts for, in which a query
+	// reads floating times and dates as its listing does; nil for UTC.
+	zone func() *time.Location
 }
 
 // dav_calls_maximum bounds the app calls one request may make. A report's
@@ -227,6 +230,7 @@ func dav_http_handler(c *gin.Context, a *App, aa *AppAction) bool {
 			args["identity"] = identity.ID
 			return app_call_as_server(user, a, function, args)
 		},
+		zone: func() *time.Location { return user_timezone(user) },
 	}
 	var handler http.Handler
 	switch aa.Feature {
@@ -238,6 +242,7 @@ func dav_http_handler(c *gin.Context, a *App, aa *AppAction) bool {
 		c.String(http.StatusNotFound, "Not found") // i18n-ok: DAV protocol, read by the client not a person
 		return true
 	}
+	dav_body_allow(c)
 	// The router reached web_path through NoRoute, which pre-sets 404; a GET
 	// the library answers with a body alone would carry it. Recorded, not
 	// written: the library's own status still wins.
@@ -251,6 +256,15 @@ func dav_http_handler(c *gin.Context, a *App, aa *AppAction) bool {
 	handler.ServeHTTP(c.Writer, c.Request)
 	debug("DAV %s %s %s -> %d user=%s agent=%q", aa.Feature, c.Request.Method, c.Request.URL.Path, c.Writer.Status(), user.UID, c.GetHeader("User-Agent"))
 	return true
+}
+
+// dav_body_allow gives a PUT the DAV ceiling in place of web_body_limit's
+// general cap: a card carries its photo inline. The XML bodies of PROPFIND and
+// REPORT are small and keep the general cap.
+func dav_body_allow(c *gin.Context) {
+	if c.Request.Method == http.MethodPut {
+		c.Request.Body = http.MaxBytesReader(c.Writer, web_body_original(c), dav_body_maximum)
+	}
 }
 
 // dav_body_settle makes an empty request body read as empty. The library
@@ -495,8 +509,26 @@ func dav_token_shared(token *Token) bool {
 	if version == nil {
 		return false
 	}
-	action, ok := version.Actions[token.Action]
-	return ok && (action.Feature == "carddav" || action.Feature == "caldav")
+	for _, route := range dav_actions(version).routes {
+		if route.action.name == token.Action {
+			return route.action.Feature == "carddav" || route.action.Feature == "caldav"
+		}
+	}
+	return false
+}
+
+// dav_actions is a version's action table as find_action reads it: the one
+// its load built, which a reload replaces whole, or for a version app_read did
+// not load one built now under apps_lock. Never the actions map itself, which a
+// development reload replaces while a request may be reading it.
+func dav_actions(av *AppVersion) *action_table {
+	if table := av.table.Load(); table != nil {
+		return table
+	}
+	apps_lock.Lock()
+	defer apps_lock.Unlock()
+	table, _ := action_table_build(av.Actions)
+	return table
 }
 
 // dav_route_literal returns the literal segments of a feature route before its
@@ -557,11 +589,11 @@ func dav_root(feature string) string {
 		if av == nil || app_for_path(nil, a.url_path(nil)) != a {
 			continue
 		}
-		for name, aa := range av.Actions {
-			if aa.Feature != feature {
+		for _, route := range dav_actions(av).routes {
+			if route.action.Feature != feature {
 				continue
 			}
-			if literal := dav_route_literal(name); literal != "" {
+			if literal := dav_route_literal(route.action.name); literal != "" {
 				return "/" + a.url_path(nil) + "/" + literal + "/"
 			}
 		}
@@ -1344,24 +1376,44 @@ func (b *dav_backend) ListCalendarObjects(ctx context.Context, p string, req *ca
 	return b.calendar_objects(p, nil, b.data)
 }
 
-// dav_query_range finds the time range a calendar-query asks about: the
-// filter is VCALENDAR at the top, and the range sits on a component filter
-// beneath it or on a property filter beneath that.
-func dav_query_range(filter *caldav.CompFilter) (start time.Time, finish time.Time) {
-	if !filter.Start.IsZero() || !filter.End.IsZero() {
-		return filter.Start, filter.End
+// dav_query_range finds the time range the app may prefilter a calendar-query
+// by, from the columns ical_summary gives it: a range only an object holding
+// an occurrence in it can match. That is a range on an event or journal
+// entry filter directly beneath the VCALENDAR at the top, which every match
+// must pass, and which tests what the columns hold: the start and end of an
+// object's series. A to-do's range reads its due time, which the columns do
+// not hold; an alarm's, its triggers, hours or days from the event; a
+// property's, the property; and a range on a filter beneath another, or
+// asking for what is not there, need not hold at all. With none of the first
+// kind ok is false, and the app is asked for every object.
+func dav_query_range(filter *caldav.CompFilter) (start time.Time, finish time.Time, ok bool) {
+	for _, c := range filter.Comps {
+		if c.IsNotDefined || (c.Name != ical.CompEvent && c.Name != "VJOURNAL") {
+			continue
+		}
+		if !c.Start.IsZero() || !c.End.IsZero() {
+			return c.Start, c.End, true
+		}
 	}
+	return time.Time{}, time.Time{}, false
+}
+
+// dav_query_filters_maximum bounds the filters of one calendar-query, each
+// tested against every component and property of every object: clients send
+// a handful, and a body of a megabyte can hold ten thousand.
+const dav_query_filters_maximum = 100
+
+// dav_query_filters counts the filters of a calendar-query, its component,
+// property and parameter filters at every level.
+func dav_query_filters(filter *caldav.CompFilter) int {
+	count := 1
 	for i := range filter.Comps {
-		if s, f := dav_query_range(&filter.Comps[i]); !s.IsZero() || !f.IsZero() {
-			return s, f
-		}
+		count += dav_query_filters(&filter.Comps[i])
 	}
-	for i := range filter.Props {
-		if !filter.Props[i].Start.IsZero() || !filter.Props[i].End.IsZero() {
-			return filter.Props[i].Start, filter.Props[i].End
-		}
+	for _, p := range filter.Props {
+		count += 1 + len(p.ParamFilter)
 	}
-	return time.Time{}, time.Time{}
+	return count
 }
 
 // QueryCalendarObjects asks the app for the candidates in the query's time
@@ -1369,10 +1421,14 @@ func dav_query_range(filter *caldav.CompFilter) (start time.Time, finish time.Ti
 // query here, which is where recurrences expand. Time ranges are tested by
 // ical_query, not the library: it applies the rule RFC 4791 9.9 gives each
 // component, reads comma-separated and period dates and a range open at
-// either end, leaves out an occurrence an override replaces, and walks each
-// rule within a budget, an object's share and the query's in all.
-// An object it cannot read, or whose walk runs out, is left out of the answer
-// rather than failing the query; a client still lists and fetches it by etag.
+// either end, leaves out an occurrence an override replaces, reads floating
+// times and dates in the owner's zone, and walks each rule within a budget, an
+// object's share and the query's in all. The columns read floating times in
+// UTC, so for an owner in any other zone the range the app is asked for is a
+// day wider each way, more than any zone's offset. An object it cannot read
+// is left out of the answer rather than failing the query; one whose tests
+// the budget runs out on is in it, since the client then fetches and reads it,
+// where one left out would be taken as gone.
 func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query *caldav.CalendarQuery) ([]caldav.CalendarObject, error) {
 	kind, collection, _, err := b.parse(p)
 	if err != nil {
@@ -1381,13 +1437,24 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 	if kind != dav_kind_collection {
 		return nil, dav_not_found
 	}
+	if dav_query_filters(&query.CompFilter) > dav_query_filters_maximum {
+		return nil, webdav.NewHTTPError(http.StatusForbidden, errors.New("too many filters"))
+	}
+	loc := time.UTC
+	if b.zone != nil {
+		loc = b.zone()
+	}
 	extra := Map{}
-	if start, finish := dav_query_range(&query.CompFilter); !start.IsZero() || !finish.IsZero() {
+	if start, finish, ok := dav_query_range(&query.CompFilter); ok {
+		widen := time.Duration(0)
+		if loc != time.UTC {
+			widen = ical_margin
+		}
 		if !start.IsZero() {
-			extra["start"] = start.Unix()
+			extra["start"] = start.Add(-widen).Unix()
 		}
 		if !finish.IsZero() {
-			extra["finish"] = finish.Unix()
+			extra["finish"] = finish.Add(widen).Unix()
 		}
 	}
 	list, err := b.objects(collection, nil, extra, true)
@@ -1404,7 +1471,7 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 		if err != nil {
 			continue
 		}
-		if dav_query_matches(query, co, &budget) {
+		if dav_query_matches(query, co, &budget, loc) {
 			out = append(out, *co)
 		}
 	}
@@ -1412,14 +1479,15 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 }
 
 // dav_query_matches applies a calendar-query to one object, spending its
-// time-range tests from budget. They read a copy whose unknown zone names are
-// resolved, since a time in a zone that cannot be loaded cannot be read.
-func dav_query_matches(query *caldav.CalendarQuery, co *caldav.CalendarObject, budget *int) bool {
+// time-range tests from budget, floating times and dates read in loc. They
+// read a copy whose unknown zone names are resolved, since a time in a zone
+// that cannot be loaded cannot be read.
+func dav_query_matches(query *caldav.CalendarQuery, co *caldav.CalendarObject, budget *int, loc *time.Location) bool {
 	allowance := min(ical_budget_object, *budget)
 	given := allowance
 	resolved := *co
 	resolved.Data = ical_resolve(co.Data)
-	tests := ical_query_for(resolved.Data, &allowance)
+	tests := ical_query_for(resolved.Data, &allowance, loc)
 	ranged := func(start, end time.Time, comp *ical.Component, prop *ical.Prop) bool {
 		return tests.matches(comp, prop, start, end)
 	}

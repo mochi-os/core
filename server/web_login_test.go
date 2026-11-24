@@ -102,3 +102,24 @@ func TestWebAuthPartial(t *testing.T) {
 		t.Errorf("partial without cookie = %v, want empty", resp["partial"])
 	}
 }
+
+// With email codes switched off by the operator, the code request says so with
+// its own refusal, not as an address that cannot be mailed.
+func TestWebLoginCodeSaysEmailIsDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	username_test_setup(t)
+	setup_settings_test_schema()
+	setting_set("auth_email", "disabled")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/_/auth/code", strings.NewReader(`{"email":"alice@example.com"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	web_login_code(c)
+	var answer struct {
+		Error string `json:"error"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	if w.Code != http.StatusForbidden || answer.Error != "email_disabled" {
+		t.Errorf("THE POINT: with email disabled the code request answered %d %s", w.Code, w.Body.String())
+	}
+}

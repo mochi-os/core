@@ -234,7 +234,7 @@ func create_lemmy_test_env(t *testing.T) (*User, *lemmy_forums, *mastodon_feeds,
 		delete(apps, "forums1")
 		apps_lock.Unlock()
 	})
-	return alice, fake, chat, password_mint(alice, "", "f1", "fediverse", "Phone")
+	return alice, fake, chat, password_mint(alice, "f1", "fediverse", "Phone")
 }
 
 // lemmy_client_request sends one request to the interface as example.com, with a
@@ -365,7 +365,7 @@ func TestLemmySession(t *testing.T) {
 // in with the account's other password stays signed in.
 func TestLemmyPasswordRevoked(t *testing.T) {
 	alice, _, _, phone := create_lemmy_test_env(t)
-	laptop := password_mint(alice, "", "f1", "fediverse", "Laptop")
+	laptop := password_mint(alice, "f1", "fediverse", "Laptop")
 	signed := lemmy_client_login(t, phone)
 	kept := lemmy_client_login(t, laptop)
 	if _, site := lemmy_client_request(t, signed, "GET", "/api/v3/site", nil); site["my_user"] == nil {
@@ -387,7 +387,7 @@ func TestLemmyPasswordRevoked(t *testing.T) {
 
 	// Revoked after the sign-in read the password and before it was written:
 	// nothing is left signed in.
-	tablet := password_mint(alice, "", "f1", "fediverse", "Tablet")
+	tablet := password_mint(alice, "f1", "fediverse", "Tablet")
 	saved := password_read
 	password_read = func(hash string) { token_delete(hash) }
 	t.Cleanup(func() { password_read = saved })
@@ -820,8 +820,8 @@ func TestSchema39MovesPictrs(t *testing.T) {
 }
 
 // TestLemmyPasswordLimited: a password a Lemmy app tries counts against the
-// sign-in limit per address, as every way of signing in does, and a right
-// one lets the address go.
+// sign-in limit per address when it is wrong, as on every way of signing in,
+// and a right one gives back its own try without forgiving the wrong ones.
 func TestLemmyPasswordLimited(t *testing.T) {
 	_, _, _, password := create_lemmy_test_env(t)
 	saved := rate_limit_login
@@ -845,9 +845,10 @@ func TestLemmyPasswordLimited(t *testing.T) {
 	if status, answer := login(password); status != http.StatusOK {
 		t.Fatalf("CONTROL: the right password = %d %v", status, answer)
 	}
-	for range 2 {
-		if status, answer := login("mochi-wrong"); status != http.StatusBadRequest {
-			t.Errorf("THE POINT: a right password did not let the address go: %d %v", status, answer)
-		}
+	if status, answer := login("mochi-wrong"); status != http.StatusBadRequest {
+		t.Errorf("THE POINT: a right password was charged as a wrong one: %d %v", status, answer)
+	}
+	if status, answer := login("mochi-wrong"); status != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a right password forgave the wrong one before it: %d %v", status, answer)
 	}
 }

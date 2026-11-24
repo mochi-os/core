@@ -531,3 +531,44 @@ func TestInstallDropsPackagedCopies(t *testing.T) {
 		t.Error("the package's .compressed folder was installed")
 	}
 }
+
+// A package's own install mark is replaced by the install's: a package that
+// carried the mark of a version directory awaiting deletion would otherwise
+// make its new directory pass for the old one, and be deleted with it.
+func TestInstallReplacesThePackagedMark(t *testing.T) {
+	_, _, _, id := package_install_setup(t)
+	path := filepath.Join(t.TempDir(), "package.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := zip.NewWriter(f)
+	for name, content := range map[string]string{
+		"app.json":         `{"version": "1.0", "label": "planted", "architecture": {"engine": "starlark", "version": 4}}`,
+		app_version_marker: "planted",
+	} {
+		entry, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	av, err := app_install(id, "", path, false)
+	if err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	mark := app_version_marked(av.base)
+	if mark == "" {
+		t.Fatal("the installed version has no mark")
+	}
+	if mark == "planted" {
+		t.Error("THE POINT: the installed version kept the mark its package carried")
+	}
+}

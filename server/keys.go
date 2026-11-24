@@ -34,6 +34,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"strconv"
@@ -131,23 +132,6 @@ func key_generate(algorithm string) (string, string, error) {
 func key_did(public *ecdsa.PublicKey) string {
 	point := elliptic.MarshalCompressed(elliptic.P256(), public.X, public.Y)
 	return "did:key:z" + base58.Encode(append([]byte{0x80, 0x24}, point...))
-}
-
-// key_did_parse reads a did:key for a P-256 public key.
-func key_did_parse(did string) (*ecdsa.PublicKey, error) {
-	encoded, ok := strings.CutPrefix(did, "did:key:z")
-	if !ok {
-		return nil, fmt.Errorf("not a did:key")
-	}
-	raw := base58.Decode(encoded)
-	if len(raw) != 35 || raw[0] != 0x80 || raw[1] != 0x24 {
-		return nil, fmt.Errorf("not a P-256 did:key")
-	}
-	x, y := elliptic.UnmarshalCompressed(elliptic.P256(), raw[2:])
-	if x == nil {
-		return nil, fmt.Errorf("invalid P-256 point")
-	}
-	return &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, nil
 }
 
 // key_rsa_private reads a PEM RSA private key.
@@ -265,29 +249,6 @@ func key_sign_p256(private string, data []byte) ([]byte, error) {
 	return out, nil
 }
 
-// key_verify_p256 checks a raw r || s P-256 signature against a did:key,
-// refusing a high s as the AT Protocol does.
-func key_verify_p256(did string, data []byte, signature []byte) error {
-	public, err := key_did_parse(did)
-	if err != nil {
-		return err
-	}
-	if len(signature) != 64 {
-		return fmt.Errorf("signature is %d bytes, not 64", len(signature))
-	}
-	r := new(big.Int).SetBytes(signature[:32])
-	s := new(big.Int).SetBytes(signature[32:])
-	order := elliptic.P256().Params().N
-	if s.Cmp(new(big.Int).Rsh(order, 1)) > 0 {
-		return fmt.Errorf("signature s is not low")
-	}
-	digest := sha256.Sum256(data)
-	if !ecdsa.Verify(public, digest[:], r, s) {
-		return fmt.Errorf("signature does not verify")
-	}
-	return nil
-}
-
 // === Keys of an account ===
 
 // keypairs lists an account's keys.
@@ -331,24 +292,39 @@ func keypairs_create(user *User, account string, network string) error {
 }
 
 // keypairs_replace makes a new signing key for an account, keeping the
-// algorithm. The fediverse learns the new key from the account document;
-// Bluesky from the identity operation and the commit atproto_keys_replaced
-// issues after this. The rotation key itself is not replaced here: on Bluesky
-// that is an identity operation, and the recovery key the user holds must
-// outrank whatever replaces it.
+// algorithm, and keeps it in place of the last: the fediverse learns it from
+// the account document. A Bluesky key is made by keypair_next and kept by
+// atproto_keys_replaced only once the identity names it. The rotation key
+// itself is not replaced here: on Bluesky that is an identity operation, and
+// the recovery key the user holds must outrank whatever replaces it.
 func keypairs_replace(user *User, account string) error {
-	key := keypair_get(user, account, key_signing)
-	if key == nil {
-		return refuse(http.StatusBadRequest, "errors.account_no_keys", nil)
-	}
-	public, private, err := key_generate(key.Algorithm)
+	key, err := keypair_next(user, account)
 	if err != nil {
 		return err
 	}
+	keypair_keep(user, key)
+	return nil
+}
+
+// keypair_next makes a new signing key for an account, of the algorithm of the
+// one it has, without keeping it.
+func keypair_next(user *User, account string) (*keypair, error) {
+	key := keypair_get(user, account, key_signing)
+	if key == nil {
+		return nil, refuse(http.StatusBadRequest, "errors.account_no_keys", nil)
+	}
+	public, private, err := key_generate(key.Algorithm)
+	if err != nil {
+		return nil, err
+	}
+	return &keypair{Account: account, Kind: key_signing, Algorithm: key.Algorithm, Public: public, Private: private, Created: time.Now().Unix()}, nil
+}
+
+// keypair_keep keeps a signing key keypair_next made, in place of the last.
+func keypair_keep(user *User, key *keypair) {
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("update keys set public=?, private=?, created=? where account=? and kind=?", public, private, time.Now().Unix(), account, key_signing)
-	return nil
+	db.exec("update keys set public=?, private=?, created=? where account=? and kind=?", key.Public, key.Private, key.Created, key.Account, key.Kind)
 }
 
 // keypair_recovery makes a recovery key for a Bluesky account: the public
@@ -376,22 +352,6 @@ func keypair_recovery_keep(user *User, account string, public string) {
 // keypairs_delete removes an account's keys when the account goes.
 func keypairs_delete(db *DB, account string) {
 	db.exec("delete from keys where account=?", account)
-}
-
-// account_sign signs data with an account's signing key, in the form its
-// algorithm's network expects.
-func account_sign(user *User, account string, data []byte) ([]byte, error) {
-	key := keypair_get(user, account, key_signing)
-	if key == nil {
-		return nil, fmt.Errorf("account has no signing key")
-	}
-	switch key.Algorithm {
-	case key_rsa:
-		return key_sign_rsa(key.Private, data)
-	case key_p256:
-		return key_sign_p256(key.Private, data)
-	}
-	return nil, fmt.Errorf("unknown key algorithm %q", key.Algorithm)
 }
 
 // === HTTP signatures ===
@@ -1146,6 +1106,43 @@ type signature_key_entry struct {
 var signature_keys = map[string]signature_key_entry{}
 var signature_keys_lock sync.Mutex
 
+// A failed lookup is remembered by key id, so naming a new key id each time
+// would cost the key's host a fetch apiece, as would a forced re-read of each
+// of its actors' keys. So a stranger's lookup that failed for now - the host
+// failing or not answering - or a re-read that found the key already held,
+// which the signature had failed against, is remembered for its host and the
+// stranger's address for signature_host_quiet, and their other lookups of
+// that host wait it out unfetched: one fetch a minute, not their whole share
+// of the host's budget (network_share). A lookup held back is answered as
+// this server's own limit, to try again once the memory has passed, never
+// with the failure of the key that was remembered. A key that is not there
+// is not remembered for its host: it is what the host's own server names
+// delivering for an account gone, a server deleting accounts names one after
+// another, and the key's id keeps the failure an hour already, so a stranger
+// naming new ones spends only their share. Another address is not held back.
+// A stranger of no known address is not remembered, since one host-wide
+// memory would hold back the host's own server for every stranger's failure.
+// Under signature_keys_lock, bounded as the keys are.
+const signature_host_quiet = time.Minute
+
+type signature_host_entry struct {
+	failure error
+	until   time.Time
+}
+
+var signature_hosts = map[string]signature_host_entry{}
+
+// signature_host_key is what a stranger's lookup of a key's host is
+// remembered by, or empty for one not to be.
+func signature_host_key(ctx context.Context, key_id string) string {
+	address, provoked := network_provoked_by(ctx)
+	host := identifier_host(key_id)
+	if !provoked || address == "" || host == "" {
+		return ""
+	}
+	return host + "|" + address
+}
+
 // A key not in the cache is fetched once at a time: activities from one
 // actor arriving together wait for the one fetch, under signature_keys_lock,
 // by key id and by whether the fetch is signed and fresh, so a waiter never
@@ -1187,6 +1184,17 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 			return "", fmt.Errorf("key not found")
 		}
 	}
+	if quiet := signature_host_key(ctx, key_id); quiet != "" {
+		signature_keys_lock.Lock()
+		held, remembered := signature_hosts[quiet]
+		signature_keys_lock.Unlock()
+		if remembered && now.Before(held.until) {
+			if found && entry.public != "" && now.Before(entry.expires) {
+				return entry.public, nil
+			}
+			return "", &RateLimitError{Retry: int(math.Ceil(held.until.Sub(now).Seconds())), detail: "lookups of " + identifier_host(key_id) + " held after " + held.failure.Error()}
+		}
+	}
 
 	pending := fmt.Sprintf("%s\x00%t\x00%t", key_id, signed, fresh)
 	signature_keys_lock.Lock()
@@ -1220,7 +1228,8 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 	}
 }
 
-// signature_key_keep fetches a key and keeps what was learnt of it.
+// signature_key_keep fetches a key and keeps what was learnt of it, and of
+// its host for the stranger who asked.
 func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, error) {
 	public, owner, claimed, err := signature_key_read(ctx, key_id)
 
@@ -1233,6 +1242,21 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 		entry.refreshed = now
 	}
 	var limited *RateLimitError
+	if quiet := signature_host_key(ctx, key_id); quiet != "" && !errors.As(err, &limited) {
+		var failure error
+		switch {
+		case err != nil && resolve_transient(err):
+			failure = err
+		case err == nil && fresh && found && key_same(entry.public, public):
+			failure = fmt.Errorf("key %s is the one held", key_id)
+		}
+		if failure != nil {
+			if len(signature_hosts) >= signature_key_maximum {
+				signature_hosts = map[string]signature_host_entry{}
+			}
+			signature_hosts[quiet] = signature_host_entry{failure: failure, until: now.Add(signature_host_quiet)}
+		}
+	}
 	switch {
 	case err == nil:
 		signature_keys[key_id] = signature_key_entry{public: public, owner: owner, claimed: claimed, expires: now.Add(resolve_cache_success), refreshed: entry.refreshed}
@@ -1459,18 +1483,26 @@ func api_account_key_replace(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	if err := keypairs_replace(user, row["id"].(string)); err != nil {
-		return sl_error(fn, "%v", err)
+	id := row["id"].(string)
+	if keypair_get(user, id, key_signing) == nil {
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.account_no_keys", nil))
 	}
+	// A Bluesky key is kept only once the identity names it, so one the
+	// directory does not take leaves the account signing with the key it
+	// has.
 	if row["type"] == "bluesky" {
-		if err := atproto_keys_replaced(thread_context(t), user, row["id"].(string)); err != nil {
-			return sl_error(fn, "%v", refuse(http.StatusBadGateway, "errors.key_not_announced", map[string]any{"reason": refusal_reason(err)}))
+		if err := atproto_keys_replaced(thread_context(t), user, id); err != nil {
+			return sl_error(fn, "%v", err)
 		}
+		return sl.True, nil
+	}
+	if err := keypairs_replace(user, id); err != nil {
+		return sl_error(fn, "%v", err)
 	}
 	// The fediverse learns the new key from the document, sent to the
 	// followers' servers.
 	if row["type"] == "fediverse" {
-		account_changed(user, row["id"].(string))
+		account_changed(user, id)
 	}
 	return sl.True, nil
 }

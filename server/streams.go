@@ -334,6 +334,12 @@ func (d *stream_destination) Write(p []byte) (int, error) {
 // not whether the reader has stopped, and cuts off a relay feeding a slow
 // browser that is still reading. The call bounds the transfer instead
 // (stream_bound). An upload is sent with idle (write_raw).
+//
+// A failure the far end caused wraps error_stream_refused. A requester whose
+// far end closed or reset its side is not reset: that end takes no more, so it
+// cannot take part of the body for the whole of it, and the requester's read
+// side holds the answer it may have given first - a refusal of the upload. A
+// reset would discard it.
 func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 	if s == nil || s.writer == nil {
 		return 0, fmt.Errorf("stream not open for writing")
@@ -348,9 +354,34 @@ func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 		if destination.failed != nil {
 			s.abandoned = true
 		}
-		s.reset()
+		refused := stream_refusal(destination.failed)
+		if refused {
+			err = fmt.Errorf("%w: %w", error_stream_refused, err)
+		}
+		if !s.requester || !refused || deadline_exceeded(destination.failed) {
+			s.reset()
+		}
 	}
 	return n, err
+}
+
+// error_stream_refused marks a transfer the far end stopped taking before it
+// had everything: it closed or reset its side, or stopped reading.
+var error_stream_refused = errors.New("the far end stopped taking the stream")
+
+// stream_refusal reports whether failed, what a write to the far end answered,
+// is the far end's doing rather than this side's own refusal to send (the
+// outbound budget, which stream_writer answers before writing).
+func stream_refusal(failed error) bool {
+	var limited *RateLimitError
+	return failed != nil && !errors.As(failed, &limited)
+}
+
+// refused reports whether a transfer this side asked for failed because the
+// far end stopped taking it. Its answer may say why, so the write builtins
+// answer False for it rather than raising, and the caller reads on.
+func (s *Stream) refused(err error) bool {
+	return s != nil && s.requester && errors.Is(err, error_stream_refused)
 }
 
 // stream_deadline_clear lifts a write deadline, so it does not linger to cut a
@@ -863,7 +894,7 @@ func (sr *StreamRead) Attr(name string) (sl.Value, error) {
 }
 
 // StreamWrite is callable as s.write(values...) and exposes s.write.{asset,
-// cache, file, raw}.
+// cache, file, raw, upload}.
 type StreamWrite struct {
 	stream *Stream
 }
@@ -881,7 +912,7 @@ func (sw *StreamWrite) CallInternal(t *sl.Thread, args sl.Tuple, kwargs []sl.Tup
 }
 
 func (sw *StreamWrite) AttrNames() []string {
-	return []string{"asset", "cache", "file", "raw"}
+	return []string{"asset", "cache", "file", "raw", "upload"}
 }
 
 func (sw *StreamWrite) Attr(name string) (sl.Value, error) {
@@ -894,6 +925,8 @@ func (sw *StreamWrite) Attr(name string) (sl.Value, error) {
 		return sl.NewBuiltin("write.file", sw.stream.sl_write_file), nil
 	case "raw":
 		return sl.NewBuiltin("write.raw", sw.stream.sl_write_raw), nil
+	case "upload":
+		return sl.NewBuiltin("write.upload", sw.stream.sl_write_upload), nil
 	}
 	return nil, nil
 }
@@ -1069,7 +1102,9 @@ func (s *Stream) sl_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	return sl.True, nil
 }
 
-// s.write.raw(data) -> None: Send raw bytes without CBOR encoding
+// s.write.raw(data) -> bool: Send raw bytes without CBOR encoding. False when
+// the far end closed or refused the stream before taking them all, so the
+// caller reads its answer next
 func (s *Stream) sl_write_raw(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <data: bytes>")
@@ -1083,15 +1118,21 @@ func (s *Stream) sl_write_raw(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	stop := stream_bound(t, s) // bulk bytes, not computation - see sl_write_file
 	defer stop()
 	err := s.write_raw([]byte(data))
+	if s.refused(err) {
+		return sl.False, nil
+	}
 	if err != nil {
 		return sl_error(fn, err)
 	}
 
-	return sl.None, nil
+	return sl.True, nil
 }
 
 // sl_write_file is the Go-level implementation behind both s.* and e.* file
 // writers. Sends per-user data file contents as raw bytes; returns bytes written.
+// s.write.file(file, offset=0) -> int | False: False when the far end closed or
+// refused the stream before taking the file, so the caller reads its answer
+// next. e.write.file, which answers a request, raises as before.
 func (s *Stream) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	defer s.close_write()
 	var file string
@@ -1155,6 +1196,9 @@ func (s *Stream) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	defer stop()
 
 	n, err := s.send(f, 0)
+	if s.refused(err) {
+		return sl.False, nil
+	}
 	if err != nil {
 		// The cause is carried, not flattened: a peer that went away and a
 		// disk that would not read reported the same fixed string, so the
@@ -1162,6 +1206,58 @@ func (s *Stream) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 		return sl_error(fn, "unable to send file: %v", err)
 	}
 
+	return sl.MakeInt64(n), nil
+}
+
+// s.write.upload(field, index=0) -> int | False: Send a file uploaded to the
+// current action - the index-th of its multipart field - as raw bytes, without
+// reading it into Starlark, then close the write side; returns the bytes
+// written, or False when the far end closed or refused the stream before taking
+// them all, so the caller reads its answer next. a.files(field) gives each
+// file's name, content type and size. Charged to the app's outbound stream
+// budget, as every stream write is. Raises outside an action, or for a field
+// with no such file
+func (s *Stream) sl_write_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	defer s.close_write()
+	var field string
+	var index int
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "field", &field, "index?", &index); err != nil {
+		return sl_error(fn, "syntax: write.upload(field, index=0)")
+	}
+	if !valid(field, "constant") {
+		return sl_error(fn, "invalid field %q", field)
+	}
+
+	action, ok := t.Local("action").(*Action)
+	if !ok || action == nil || action.web == nil {
+		return sl_error(fn, "no request")
+	}
+	upload := action.upload_header(field, index)
+	if upload == nil {
+		return sl_error(fn, "no file %d for field %q", index, field)
+	}
+	source, err := upload.Open()
+	if err != nil {
+		return sl_error(fn, "unable to read upload for field %q: %v", field, err)
+	}
+	defer source.Close()
+
+	// Moving bytes, not computing, so the transfer bound, ended with its call
+	// (stream_bound). Each piece waits at most the write timeout, as an upload
+	// sent by write.raw does.
+	stop := stream_bound(t, s)
+	defer stop()
+	timeout := s.timeout.write
+	if timeout <= 0 {
+		timeout = 30
+	}
+	n, err := s.send(source, time.Duration(timeout)*time.Second)
+	if s.refused(err) {
+		return sl.False, nil
+	}
+	if err != nil {
+		return sl_error(fn, "unable to send upload for field %q: %v", field, err)
+	}
 	return sl.MakeInt64(n), nil
 }
 

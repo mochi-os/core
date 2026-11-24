@@ -22,10 +22,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,8 +46,8 @@ const appview_token_lifetime = 60
 
 // atproto_token mints the token a hosted account presents to another service:
 // a JWT signed with the account's signing key, naming the account, the service
-// and the method, good for a minute.
-func atproto_token(user *User, row map[string]any, audience string, method string) (string, error) {
+// and the method, good until expires. A token for no method names none.
+func atproto_token(user *User, row map[string]any, audience string, method string, expires int64) (string, error) {
 	id, _ := row["id"].(string)
 	did := atproto_did(row)
 	key := keypair_get(user, id, key_signing)
@@ -55,14 +57,11 @@ func atproto_token(user *User, row map[string]any, audience string, method strin
 	encode := func(v map[string]any) string {
 		return base64.RawURLEncoding.EncodeToString([]byte(json_encode(v)))
 	}
-	data := encode(map[string]any{"typ": "JWT", "alg": "ES256"}) + "." + encode(map[string]any{
-		"iss": did,
-		"aud": audience,
-		"exp": now() + appview_token_lifetime,
-		"iat": now(),
-		"jti": uid(),
-		"lxm": method,
-	})
+	claims := map[string]any{"iss": did, "aud": audience, "exp": expires, "iat": now(), "jti": uid()}
+	if method != "" {
+		claims["lxm"] = method
+	}
+	data := encode(map[string]any{"typ": "JWT", "alg": "ES256"}) + "." + encode(claims)
 	signature, err := key_sign_p256(key.Private, []byte(data))
 	if err != nil {
 		return "", err
@@ -99,7 +98,7 @@ func appview_labelers(row map[string]any) string {
 // index is reached as any other host is, under the bluesky setting, the host
 // policy and the limiter.
 func appview_request(ctx context.Context, user *User, row map[string]any, method string, nsid string, query map[string]string, body any) (int, []byte, error) {
-	token, err := atproto_token(user, row, bluesky_appview_did, nsid)
+	token, err := atproto_token(user, row, bluesky_appview_did, nsid, now()+appview_token_lifetime)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -205,18 +204,24 @@ func atproto_mute(ctx context.Context, user *User, row map[string]any, did strin
 	return nil
 }
 
-// atproto_relay_cache keeps the relay's last answer for a few minutes.
-var atproto_relay_cache struct {
+// An atproto_relay_answer is the relay's answer and when it was read, never
+// changed once kept.
+type atproto_relay_answer struct {
 	when   time.Time
 	answer map[string]any
 }
 
+// atproto_relay_cache keeps the relay's last answer for a few minutes, for
+// any number of requests reading it at once.
+var atproto_relay_cache atomic.Pointer[atproto_relay_answer]
+
 // atproto_relay_status is this server's standing with the relay, for the
 // owner's Status page: whether the relay follows it, how many accounts it
-// admits and how many it counts, read at most every few minutes.
+// admits and how many it counts, read at most every few minutes. Each caller
+// has its own copy of the answer.
 func atproto_relay_status(ctx context.Context) map[string]any {
-	if time.Since(atproto_relay_cache.when) < 5*time.Minute && atproto_relay_cache.answer != nil {
-		return atproto_relay_cache.answer
+	if held := atproto_relay_cache.Load(); held != nil && time.Since(held.when) < 5*time.Minute {
+		return maps.Clone(held.answer)
 	}
 	endpoint, err := url.Parse(atproto_endpoint(server_domain()))
 	if err != nil || endpoint.Host == "" {
@@ -251,6 +256,6 @@ func atproto_relay_status(ctx context.Context) map[string]any {
 			}
 		}
 	}
-	atproto_relay_cache.when, atproto_relay_cache.answer = time.Now(), answer
-	return answer
+	atproto_relay_cache.Store(&atproto_relay_answer{when: time.Now(), answer: answer})
+	return maps.Clone(answer)
 }

@@ -7,22 +7,29 @@
 // A hosted Bluesky account's data is a repository: its records, keyed by
 // collection and record key, in a Merkle search tree whose root each commit
 // signs with the account's key. The tree and the records are blocks addressed
-// by content, kept in the user's own database, and the blobs the records
-// reference are files in the user's directory. Every commit goes out on the
+// by content, kept in the user's own networks.db, and the blobs the records
+// reference are files in the user's directory. A repository has one writer at
+// a time (repository_lock), which keeps the tree in memory between commits and
+// makes each change - the index of records, the blocks, the operations waiting
+// and the repository's row - in one transaction. Every commit goes out on the
 // server's update stream (atproto.go) as the diff of blocks a relay needs to
 // verify it, paced under the relay's budget for a new server: a commit of a
 // person's own post goes at once while the budget holds, a sourced post waits
-// when it is tight, and what waits is written in one commit when the budget
-// frees. The format comes from indigo's packages, so a repository Mochi
-// writes is one every relay and client reads.
+// when it is tight, and what waits is written when the budget frees. The
+// format comes from indigo's packages, so a repository Mochi writes is one
+// every relay and client reads.
 
 package main
 
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +62,17 @@ var repository_clock = syntax.NewTIDClock(0)
 // limits before uploading.
 var repository_blob_maximum = 50 << 20
 
+// repository_commit_maximum and repository_commit_size are the most a relay
+// takes in one commit: two hundred operations and two million bytes of
+// blocks. A change past either goes out as several commits, each its own
+// revision. Variables so tests can lower them.
+var repository_commit_maximum = 200
+var repository_commit_size = 2_000_000
+
+// repository_depth bounds how deep repository_visit follows a tree: an honest
+// tree's depth is set by its keys' hashes and never comes near it.
+const repository_depth = 64
+
 // A repository is a hosted account's row: its identifier, the root of its
 // tree, its last commit and revision; root and head are empty before the
 // first commit.
@@ -69,12 +87,14 @@ type repository struct {
 
 // A repository_operation is one change a commit makes: a record created or
 // replaced (cid and data set) or deleted (cid nil). previous is filled in from
-// the tree as the commit is made.
+// the tree as the commit is made; waiting names the rows of the waiting
+// operations it stands for, which go with the change that makes it.
 type repository_operation struct {
 	path     string
 	cid      *cid.Cid
 	previous *cid.Cid
 	data     []byte
+	waiting  []string
 }
 
 // A repository_event is what a commit answered: its id, revision and the
@@ -85,22 +105,109 @@ type repository_event struct {
 	sequence int64
 }
 
-// repository_tables makes the tables a user's repositories live in, beside
-// the accounts: the repositories themselves, their blocks, an index of their
-// records, their blobs, and the operations waiting for the budget.
-func repository_tables(db *DB) {
-	db.exec("create table if not exists repositories (account text not null primary key, did text not null, root text not null default '', head text not null default '', rev text not null default '', created integer not null, updated integer not null default 0)")
-	db.exec("create table if not exists nodes (account text not null, cid text not null, data blob not null, primary key (account, cid))")
-	db.exec("create table if not exists records (account text not null, collection text not null, rkey text not null, cid text not null, created integer not null, updated integer not null default 0, primary key (account, collection, rkey))")
-	db.exec("create table if not exists blobs (account text not null, cid text not null, type text not null default '', size integer not null default 0, created integer not null, primary key (account, cid))")
-	db.exec("create table if not exists waiting (id text not null primary key, account text not null, path text not null, cid text not null default '', sourced integer not null default 0, created integer not null)")
-	db.exec("create index if not exists waiting_account on waiting(account, created)")
+// A repository_refusal is a change or an archive refused for what it is: the
+// status and the protocol's name for the refusal, which a client reads.
+type repository_refusal struct {
+	status  int
+	name    string
+	message string
 }
 
-// repository_cid is the content id of a block under a prefix.
-func repository_cid(prefix cid.Prefix, data []byte) cid.Cid {
-	c, _ := prefix.Sum(data)
-	return c
+func (e *repository_refusal) Error() string { return e.message }
+
+// repository_uncommitted refuses a read of a repository with no commit yet.
+var repository_uncommitted = errors.New("the repository has no commit")
+
+// repository_lock takes a repository's one writer and answers its release.
+// Every change to the repository is made under it, from reading the row
+// before the change to sending its commits out, so two changes never start
+// from the same root and revisions reach the stream in order. Not reentrant:
+// nothing that holds it calls an app, which could write to the same account.
+func repository_lock(user *User, account string) func() {
+	l := lock("repository " + user.UID + "/" + account)
+	l.Lock()
+	return l.Unlock
+}
+
+// repository_database opens the user's networks.db, which keeps their
+// repositories. The caller closes it.
+func repository_database(user *User) *DB {
+	return db_user(user, "networks")
+}
+
+// A repository_reader is what a repository is read through: a database's
+// pool, or one transaction on it, which sees one state of it throughout.
+type repository_reader interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// repository_transaction runs work in one transaction on a user's networks.db,
+// begun immediate so it holds the write lock from its first statement, and
+// rolled back when work fails. Every statement of work goes through tx: a
+// write through the pool would wait on the lock tx holds.
+func repository_transaction(ctx context.Context, db *DB, work func(tx *sql.Tx) error) error {
+	if db == nil {
+		return fmt.Errorf("the user's database could not be opened")
+	}
+	tx, err := db.internal.BeginTx(ctx, db_transaction_options)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := work(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// repository_snapshot begins a read of a user's networks.db that sees one
+// state of it throughout, however the repository changes meanwhile. The
+// caller rolls it back.
+func repository_snapshot(ctx context.Context, db *DB) (*sql.Tx, error) {
+	if db == nil {
+		return nil, fmt.Errorf("the user's database could not be opened")
+	}
+	return db.internal.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+}
+
+// repository_read reads an account's repository row, or nil before it is
+// made.
+func repository_read(ctx context.Context, q repository_reader, user *User, account string) (*repository, error) {
+	r := &repository{user: user, account: account}
+	err := q.QueryRowContext(ctx, "select did, root, head, rev from repositories where account=?", account).Scan(&r.did, &r.root, &r.head, &r.rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// repository_current reads r's row afresh, under the writer, so a change
+// starts from the repository as it stands rather than as the caller read it.
+func repository_current(ctx context.Context, db *DB, r *repository) error {
+	current, err := repository_read(ctx, db.internal, r.user, r.account)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return fmt.Errorf("account has no repository")
+	}
+	*r = *current
+	return nil
+}
+
+// repository_block reads one of an account's blocks, or nil when it is not
+// kept.
+func repository_block(ctx context.Context, q repository_reader, account string, c string) ([]byte, error) {
+	var data []byte
+	err := q.QueryRowContext(ctx, "select data from blocks where account=? and cid=?", account, c).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return data, err
 }
 
 // repository_bytes reads a blob column, which the driver may hand back as
@@ -115,29 +222,11 @@ func repository_bytes(v any) []byte {
 	return nil
 }
 
-// repository_head is the repository's latest commit alone, as an archive
-// rooted at it: what a #sync event carries, from which a relay reads the
-// repository afresh.
-func repository_head(r *repository) ([]byte, error) {
-	head, err := cid.Decode(r.head)
-	if err != nil {
-		return nil, fmt.Errorf("repository %s has no commit", r.account)
-	}
-	node, _ := db_user_brief(r.user, "user").row("select data from nodes where account=? and cid=?", r.account, r.head)
-	if node == nil {
-		return nil, fmt.Errorf("repository %s does not keep its commit %s", r.account, r.head)
-	}
-	var archive bytes.Buffer
-	if err := car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, &archive); err != nil {
-		return nil, err
-	}
-	carutil.LdWrite(&archive, head.Bytes(), repository_bytes(node["data"]))
-	return archive.Bytes(), nil
-}
-
 // repository_create makes an account's repository row, with no commit yet.
 func repository_create(user *User, account string, did string) *repository {
-	db := db_user(user, "user")
+	release := repository_lock(user, account)
+	defer release()
+	db := repository_database(user)
 	defer db.close()
 	db.exec("insert or ignore into repositories (account, did, created) values (?, ?, ?)", account, did, now())
 	return repository_get(user, account)
@@ -145,24 +234,53 @@ func repository_create(user *User, account string, did string) *repository {
 
 // repository_get reads an account's repository, or nil before it is made.
 func repository_get(user *User, account string) *repository {
-	row, _ := db_user_brief(user, "user").row("select account, did, root, head, rev from repositories where account=?", account)
-	if row == nil {
+	db := repository_database(user)
+	defer db.close()
+	if db == nil {
 		return nil
 	}
-	return &repository{user: user, account: account, did: row_string(row, "did"), root: row_string(row, "root"), head: row_string(row, "head"), rev: row_string(row, "rev")}
+	r, _ := repository_read(context.Background(), db.internal, user, account)
+	return r
 }
 
 // repository_delete removes an account's repository with its blocks, records,
-// blobs and waiting operations.
+// blobs and waiting operations. A blob's file goes once no account of the user
+// names it, and what it held is given back to the user's storage.
 func repository_delete(user *User, account string) {
-	db := db_user(user, "user")
+	release := repository_lock(user, account)
+	defer release()
+	held := repository_blob_hold(user)
+	defer held()
+	defer repository_tree_drop(user, account)
+	db := repository_database(user)
 	defer db.close()
-	rows, _ := db.rows("select cid from blobs where account=?", account)
-	for _, row := range rows {
-		os.Remove(repository_blob_path(user, row_string(row, "cid")))
+	if db == nil {
+		return
 	}
-	for _, table := range []string{"repositories", "nodes", "records", "blobs", "waiting"} {
-		db.exec("delete from "+table+" where account=?", account)
+	rows, _ := db.rows("select cid from blobs where account=?", account)
+	err := repository_transaction(context.Background(), db, func(tx *sql.Tx) error {
+		for _, table := range []string{"repositories", "blocks", "records", "blobs", "waiting", "imports"} {
+			if _, err := tx.Exec("delete from "+table+" where account=?", account); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		warn("Repository %s not removed: %v", account, err)
+		return
+	}
+	root, err := os.OpenRoot(filepath.Join(user_storage_dir(user), "blobs"))
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	for _, row := range rows {
+		id := row_string(row, "cid")
+		if named, _ := db.exists("select 1 from blobs where cid=?", id); named || strings.ContainsAny(id, "/\\") || id == "" {
+			continue
+		}
+		storage_remove(root, user.UID, id)
 	}
 }
 
@@ -170,16 +288,19 @@ func repository_delete(user *User, account string) {
 
 // repository_source reads an account's blocks for the tree loader.
 type repository_source struct {
-	db      *DB
+	q       repository_reader
 	account string
 }
 
 func (s *repository_source) Get(ctx context.Context, c cid.Cid) (blocks.Block, error) {
-	row, _ := s.db.row("select data from nodes where account=? and cid=?", s.account, c.String())
-	if row == nil {
+	data, err := repository_block(ctx, s.q, s.account, c.String())
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
 		return nil, fmt.Errorf("block %s not found", c)
 	}
-	return blocks.NewBlockWithCid(repository_bytes(row["data"]), c)
+	return blocks.NewBlockWithCid(data, c)
 }
 
 // repository_store collects the blocks a commit writes, in the order written,
@@ -247,22 +368,6 @@ func (s *repository_store) AllKeysChan(ctx context.Context) (<-chan cid.Cid, err
 
 func (s *repository_store) HashOnRead(enabled bool) {}
 
-// tree loads the repository's tree: empty before the first commit.
-func (r *repository) tree(ctx context.Context) (*mst.Tree, error) {
-	if r.root == "" {
-		tree := mst.NewEmptyTree()
-		return &tree, nil
-	}
-	root, err := cid.Decode(r.root)
-	if err != nil {
-		return nil, err
-	}
-	// The tree is read whole before it returns, and keeps no source.
-	db := db_user(r.user, "user")
-	defer db.close()
-	return mst.LoadTreeFromStore(ctx, &repository_source{db, r.account}, root)
-}
-
 // repository_nodes lists the content ids of every node of a tree, computing
 // any not yet computed.
 func repository_nodes(node *mst.Node, out *[]cid.Cid) error {
@@ -291,6 +396,111 @@ func repository_nodes(node *mst.Node, out *[]cid.Cid) error {
 	return nil
 }
 
+// repository_node_set is the set of a tree's nodes.
+func repository_node_set(tree *mst.Tree) (map[cid.Cid]bool, error) {
+	var list []cid.Cid
+	if err := repository_nodes(tree.Root, &list); err != nil {
+		return nil, err
+	}
+	set := make(map[cid.Cid]bool, len(list))
+	for _, c := range list {
+		set[c] = true
+	}
+	return set, nil
+}
+
+// === The tree a writer keeps ===
+//
+// A repository's tree is read from its blocks once and kept in memory between
+// commits, with the set of its nodes and how many of its keys name each
+// record, so a commit reads nothing back and drops by difference the blocks
+// it no longer reaches. Only the repository's writer touches it; a few are
+// kept, the least lately used going first.
+
+// A repository_tree is a repository's tree as of a root.
+type repository_tree struct {
+	root   string
+	tree   *mst.Tree
+	nodes  map[cid.Cid]bool
+	values map[cid.Cid]int
+	used   time.Time
+}
+
+// repository_trees_maximum is how many trees are kept at once.
+var repository_trees_maximum = 16
+
+var repository_trees = map[string]*repository_tree{}
+var repository_trees_lock sync.Mutex
+
+// repository_tree_key is the key a repository's tree is kept under.
+func repository_tree_key(user *User, account string) string {
+	return user.UID + "/" + account
+}
+
+// repository_tree_load is the repository's tree as of its root, kept or read
+// from its blocks. The caller holds the writer and has read r afresh.
+func repository_tree_load(ctx context.Context, db *DB, r *repository) (*repository_tree, error) {
+	key := repository_tree_key(r.user, r.account)
+	repository_trees_lock.Lock()
+	t := repository_trees[key]
+	if t != nil && t.root == r.root {
+		t.used = time.Now()
+		repository_trees_lock.Unlock()
+		return t, nil
+	}
+	repository_trees_lock.Unlock()
+	t = &repository_tree{root: r.root, nodes: map[cid.Cid]bool{}, values: map[cid.Cid]int{}}
+	if r.root == "" {
+		empty := mst.NewEmptyTree()
+		t.tree = &empty
+	} else {
+		root, err := cid.Decode(r.root)
+		if err != nil {
+			return nil, err
+		}
+		tree, err := mst.LoadTreeFromStore(ctx, &repository_source{db.internal, r.account}, root)
+		if err != nil {
+			return nil, err
+		}
+		t.tree = tree
+		if t.nodes, err = repository_node_set(tree); err != nil {
+			return nil, err
+		}
+		tree.Walk(func(key []byte, value cid.Cid) error {
+			t.values[value]++
+			return nil
+		})
+	}
+	repository_tree_keep(key, t)
+	return t, nil
+}
+
+// repository_tree_keep keeps a tree as used now, letting the least lately used
+// go past repository_trees_maximum.
+func repository_tree_keep(key string, t *repository_tree) {
+	repository_trees_lock.Lock()
+	defer repository_trees_lock.Unlock()
+	t.used = time.Now()
+	repository_trees[key] = t
+	for len(repository_trees) > repository_trees_maximum {
+		oldest := ""
+		for k, kept := range repository_trees {
+			if oldest == "" || kept.used.Before(repository_trees[oldest].used) {
+				oldest = k
+			}
+		}
+		delete(repository_trees, oldest)
+	}
+}
+
+// repository_tree_drop forgets a repository's tree: a change that failed may
+// have left it part made, and a repository removed has none.
+func repository_tree_drop(user *User, account string) {
+	repository_trees_lock.Lock()
+	delete(repository_trees, repository_tree_key(user, account))
+	repository_trees_lock.Unlock()
+}
+
 // === Records ===
 
 // repository_encode puts a record in the network's form: parsed under the
@@ -311,12 +521,18 @@ func repository_encode(record map[string]any) (map[string]any, []byte, cid.Cid, 
 	return parsed, data, repository_cid(cid_dagcbor, data), nil
 }
 
+// repository_cid is the content id of a block under a prefix.
+func repository_cid(prefix cid.Prefix, data []byte) cid.Cid {
+	c, _ := prefix.Sum(data)
+	return c
+}
+
 // repository_record reads a record of an account as it stands, committed or
 // waiting: its content id and its value, or empty when there is none.
 func repository_record(user *User, account string, collection string, rkey string) (string, map[string]any) {
-	db := db_user(user, "user")
+	db := repository_database(user)
 	defer db.close()
-	row, _ := db.row("select n.cid, n.data from records r join nodes n on n.account=r.account and n.cid=r.cid where r.account=? and r.collection=? and r.rkey=?", account, collection, rkey)
+	row, _ := db.row("select n.cid, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid where r.account=? and r.collection=? and r.rkey=?", account, collection, rkey)
 	if row == nil {
 		return "", nil
 	}
@@ -331,13 +547,13 @@ func repository_record(user *User, account string, collection string, rkey strin
 // record key first (or oldest with reverse), from the cursor given, up to
 // limit of them; the cursor is the record key to continue from.
 func repository_records(user *User, account string, collection string, limit int, cursor string, reverse bool) ([]map[string]any, string) {
-	db := db_user(user, "user")
+	db := repository_database(user)
 	defer db.close()
 	order, compare := "desc", "<"
 	if reverse {
 		order, compare = "asc", ">"
 	}
-	query := "select r.rkey, n.cid, n.data from records r join nodes n on n.account=r.account and n.cid=r.cid where r.account=? and r.collection=?"
+	query := "select r.rkey, n.cid, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid where r.account=? and r.collection=?"
 	args := []any{account, collection}
 	if cursor != "" {
 		query += " and r.rkey" + compare + "?"
@@ -350,7 +566,7 @@ func repository_records(user *User, account string, collection string, limit int
 	next := ""
 	for i, row := range rows {
 		if i == limit {
-			next = out[len(out)-1]["rkey"].(string)
+			next = row_string(rows[i-1], "rkey")
 			break
 		}
 		value, err := atdata.UnmarshalCBOR(repository_bytes(row["data"]))
@@ -362,81 +578,244 @@ func repository_records(user *User, account string, collection string, limit int
 	return out, next
 }
 
+// === Writing ===
+
+// repository_writable refuses a write to an account taken down, or gone.
+func repository_writable(r *repository) error {
+	row := account_hosted_get(r.user, r.account)
+	if row == nil {
+		return fmt.Errorf("no such account")
+	}
+	if atproto_down(row) {
+		return atproto_takendown
+	}
+	return nil
+}
+
+// repository_commits is how many commits n operations make at the most a
+// relay takes in one.
+func repository_commits(n int) int64 {
+	return int64(max(1, (n+repository_commit_maximum-1)/repository_commit_maximum))
+}
+
 // repository_write records a change to an account's repository and commits
 // it, or leaves it waiting when the budget is tight and the change may wait
 // (a sourced post, decision 30). The record is readable at once either way;
 // a relay learns of it with the commit. Answers the record's content id and
-// whether the commit was made now.
+// whether the commit was made now. The caller holds the writer.
 func repository_write(ctx context.Context, r *repository, collection string, rkey string, record map[string]any, sourced bool) (string, bool, error) {
 	_, data, c, err := repository_encode(record)
 	if err != nil {
 		return "", false, err
 	}
-	db := db_user(r.user, "user")
-	defer db.close()
-	db.exec("insert or ignore into nodes (account, cid, data) values (?, ?, ?)", r.account, c.String(), data)
-	db.exec("insert into records (account, collection, rkey, cid, created, updated) values (?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid, updated=?", r.account, collection, rkey, c.String(), now(), now())
-	path := collection + "/" + rkey
-	if !atproto_budget_allows(sourced) {
-		db.exec("insert into waiting (id, account, path, cid, sourced, created) values (?, ?, ?, ?, ?, ?)", uid(), r.account, path, c.String(), sourced, now())
-		return c.String(), false, nil
+	if err := repository_writable(r); err != nil {
+		return "", false, err
 	}
-	_, err = repository_commit(ctx, r, append(repository_waiting(r), repository_operation{path: path, cid: &c, data: data}))
-	return c.String(), err == nil, err
+	op := repository_operation{path: collection + "/" + rkey, cid: &c, data: data}
+	ops := append(repository_waiting(r), op)
+	release, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	if refused != nil {
+		return c.String(), false, repository_hold(ctx, r, []repository_operation{op}, sourced, true)
+	}
+	defer release()
+	if _, err := repository_commit(ctx, r, ops); err != nil {
+		return "", false, err
+	}
+	return c.String(), true, nil
 }
 
 // repository_remove deletes a record, now or when the budget allows as
-// repository_write does.
+// repository_write does. A record the tree never held - one that only waited
+// - has its waits dropped and nothing deleted, which relays would refuse as
+// the deletion of nothing. The caller holds the writer.
 func repository_remove(ctx context.Context, r *repository, collection string, rkey string, sourced bool) (bool, error) {
-	db := db_user(r.user, "user")
+	if err := repository_writable(r); err != nil {
+		return false, err
+	}
+	db := repository_database(r.user)
 	defer db.close()
-	// A record that is not there is gone already: deleting it again would
-	// commit the deletion of nothing, which relays refuse.
 	if held, _ := db.exists("select 1 from records where account=? and collection=? and rkey=?", r.account, collection, rkey); !held {
 		return false, nil
 	}
-	db.exec("delete from records where account=? and collection=? and rkey=?", r.account, collection, rkey)
-	path := collection + "/" + rkey
-	db.exec("delete from waiting where account=? and path=?", r.account, path)
-	if !atproto_budget_allows(sourced) {
-		db.exec("insert into waiting (id, account, path, cid, sourced, created) values (?, ?, ?, '', ?, ?)", uid(), r.account, path, sourced, now())
-		return false, nil
+	if err := repository_current(ctx, db, r); err != nil {
+		return false, err
 	}
-	_, err := repository_commit(ctx, r, append(repository_waiting(r), repository_operation{path: path}))
+	t, err := repository_tree_load(ctx, db, r)
+	if err != nil {
+		return false, err
+	}
+	op := repository_operation{path: collection + "/" + rkey}
+	committed, err := t.tree.Get([]byte(op.path))
+	if err != nil {
+		return false, err
+	}
+	if committed == nil {
+		return false, repository_hold(ctx, r, []repository_operation{op}, sourced, false)
+	}
+	ops := append(repository_waiting(r), op)
+	release, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	if refused != nil {
+		return false, repository_hold(ctx, r, []repository_operation{op}, sourced, true)
+	}
+	defer release()
+	_, err = repository_commit(ctx, r, ops)
 	return err == nil, err
 }
 
 // repository_waiting reads the operations of a repository that wait for the
-// budget, oldest first, each the last word on its path, and drops their
-// rows: they go in the commit being made.
+// budget, oldest first, each with its row: the change that commits one drops
+// its row with it. The caller holds the writer.
 func repository_waiting(r *repository) []repository_operation {
-	db := db_user(r.user, "user")
+	db := repository_database(r.user)
 	defer db.close()
-	rows, _ := db.rows("select id, path, cid from waiting where account=? order by created", r.account)
-	latest := map[string]repository_operation{}
-	var order []string
+	rows, _ := db.rows("select id, path, cid from waiting where account=? order by created, rowid", r.account)
+	var ops []repository_operation
 	for _, row := range rows {
-		path := row_string(row, "path")
-		if _, seen := latest[path]; !seen {
-			order = append(order, path)
-		}
-		op := repository_operation{path: path}
+		op := repository_operation{path: row_string(row, "path"), waiting: []string{row_string(row, "id")}}
 		if text := row_string(row, "cid"); text != "" {
-			if c, err := cid.Decode(text); err == nil {
-				op.cid = &c
-				if node, _ := db.row("select data from nodes where account=? and cid=?", r.account, text); node != nil {
-					op.data = repository_bytes(node["data"])
+			c, err := cid.Decode(text)
+			if err != nil {
+				continue
+			}
+			op.cid = &c
+			op.data, _ = repository_block(context.Background(), db.internal, r.account, text)
+		}
+		ops = append(ops, op)
+	}
+	return ops
+}
+
+// repository_hold keeps operations waiting for the budget: the index changed
+// at once so the record reads as it now stands, the record's block kept, and
+// a waiting row for each, which is the last word on its path. With wait false
+// a deletion only drops what waited, for a record the tree never held. The
+// caller holds the writer.
+func repository_hold(ctx context.Context, r *repository, ops []repository_operation, sourced bool, wait bool) error {
+	db := repository_database(r.user)
+	defer db.close()
+	if err := repository_current(ctx, db, r); err != nil {
+		return err
+	}
+	t, err := repository_tree_load(ctx, db, r)
+	if err != nil {
+		return err
+	}
+	return repository_transaction(ctx, db, func(tx *sql.Tx) error {
+		var candidates []cid.Cid
+		for _, op := range ops {
+			rows, err := tx.QueryContext(ctx, "select cid from waiting where account=? and path=? and cid!=''", r.account, op.path)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var text string
+				if err := rows.Scan(&text); err != nil {
+					rows.Close()
+					return err
+				}
+				if c, err := cid.Decode(text); err == nil {
+					candidates = append(candidates, c)
+				}
+			}
+			rows.Close()
+			if _, err := tx.ExecContext(ctx, "delete from waiting where account=? and path=?", r.account, op.path); err != nil {
+				return err
+			}
+			replaced, err := repository_index(ctx, tx, r.account, op)
+			if err != nil {
+				return err
+			}
+			candidates = append(candidates, replaced...)
+			if op.cid != nil && op.data != nil {
+				if _, err := tx.ExecContext(ctx, "insert or ignore into blocks (account, cid, data) values (?, ?, ?)", r.account, op.cid.String(), op.data); err != nil {
+					return err
+				}
+			}
+			if wait {
+				text := ""
+				if op.cid != nil {
+					text = op.cid.String()
+				}
+				if _, err := tx.ExecContext(ctx, "insert into waiting (id, account, path, cid, sourced, created) values (?, ?, ?, ?, ?, ?)", uid(), r.account, op.path, text, sourced, now()); err != nil {
+					return err
 				}
 			}
 		}
-		latest[path] = op
-		db.exec("delete from waiting where id=?", row_string(row, "id"))
+		return repository_unreferenced(ctx, tx, r.account, t, candidates)
+	})
+}
+
+// repository_index makes an operation's change to the index of records: a
+// record written takes its path, a deletion drops it. Answers the content id
+// the path named before, when the change replaced it.
+func repository_index(ctx context.Context, tx *sql.Tx, account string, op repository_operation) ([]cid.Cid, error) {
+	collection, rkey, _ := strings.Cut(op.path, "/")
+	var replaced []cid.Cid
+	var held string
+	err := tx.QueryRowContext(ctx, "select cid from records where account=? and collection=? and rkey=?", account, collection, rkey).Scan(&held)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
 	}
-	var ops []repository_operation
-	for _, path := range order {
-		ops = append(ops, latest[path])
+	if held != "" && (op.cid == nil || held != op.cid.String()) {
+		if c, err := cid.Decode(held); err == nil {
+			replaced = append(replaced, c)
+		}
 	}
-	return ops
+	if op.cid == nil {
+		_, err = tx.ExecContext(ctx, "delete from records where account=? and collection=? and rkey=?", account, collection, rkey)
+	} else {
+		_, err = tx.ExecContext(ctx, "insert into records (account, collection, rkey, cid, created, updated) values (?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid, updated=? where cid!=excluded.cid", account, collection, rkey, op.cid.String(), now(), now())
+	}
+	return replaced, err
+}
+
+// repository_unreferenced drops the record blocks among candidates that
+// nothing reaches any more: no key of the tree, no record of the index and no
+// operation waiting.
+func repository_unreferenced(ctx context.Context, tx *sql.Tx, account string, t *repository_tree, candidates []cid.Cid) error {
+	seen := map[cid.Cid]bool{}
+	for _, c := range candidates {
+		if seen[c] || t.values[c] > 0 || t.nodes[c] {
+			continue
+		}
+		seen[c] = true
+		var found int
+		err := tx.QueryRowContext(ctx, "select 1 from records where account=? and cid=? union all select 1 from waiting where account=? and cid=? limit 1", account, c.String(), account, c.String()).Scan(&found)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "delete from blocks where account=? and cid=?", account, c.String()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// repository_fold makes each path's operations one, the last, in the place
+// of the first, carrying every waiting row it stands for: a relay refuses a
+// commit naming a path twice. Answers the folded operations and the records
+// the ones folded away wrote.
+func repository_fold(ops []repository_operation) ([]repository_operation, []cid.Cid) {
+	index := map[string]int{}
+	var folded []repository_operation
+	var superseded []cid.Cid
+	for _, op := range ops {
+		if i, seen := index[op.path]; seen {
+			before := folded[i]
+			if before.cid != nil {
+				superseded = append(superseded, *before.cid)
+			}
+			op.waiting = append(append([]string{}, before.waiting...), op.waiting...)
+			folded[i] = op
+			continue
+		}
+		index[op.path] = len(folded)
+		folded = append(folded, op)
+	}
+	return folded, superseded
 }
 
 // repository_key is the account's signing key in the form the commit signs
@@ -453,83 +832,322 @@ func repository_key(user *User, account string) (*atcrypto.PrivateKeyP256, error
 	return atcrypto.ParsePrivateBytesP256(private.D.FillBytes(make([]byte, 32)))
 }
 
-// repository_commit applies operations to the tree, signs the new root as a
-// commit, keeps the blocks, drops the blocks no longer reached, and sends the
-// commit out on the stream with the blocks a relay needs: the commit, the
-// changed nodes and the records written. A commit with no operations
-// re-signs the tree, which is how a new signing key is announced.
+// A repository_made is one commit of a change: its id and block, its revision
+// and the tree's root, the revision and root it follows, the operations it
+// carries and the blocks a relay is sent with it.
+type repository_made struct {
+	head       cid.Cid
+	encoded    []byte
+	rev        string
+	root       cid.Cid
+	since      string
+	prior      string
+	operations []repository_operation
+	archive    []byte
+}
+
+// A repository_change is what one repository_commit makes: its commits in
+// order, every operation as folded, the tree after them, the node blocks
+// written, the record blocks of the operations made, and the records the
+// operations folded away wrote.
+type repository_change struct {
+	commits    []repository_made
+	folded     []repository_operation
+	tree       *mst.Tree
+	written    map[cid.Cid][]byte
+	records    map[cid.Cid][]byte
+	superseded []cid.Cid
+}
+
+// repository_commit makes a change to a repository: its operations, each
+// path's last, applied to the tree, signed as one commit or - past what a
+// relay takes in one - several, each its own revision; the blocks kept, the
+// index changed, the waiting rows the operations stand for dropped, the row
+// moved on and the blocks no longer reached dropped, all in one transaction;
+// then each commit sent out on the stream with the blocks a relay needs - the
+// commit, the changed nodes and the records written. An operation that would
+// change nothing - a record written as it stands, the deletion of a record
+// the tree does not hold - changes the index alone, and a change of nothing
+// but those makes no commit. A commit with no operations (ops nil) re-signs
+// the tree, which is how a new signing key is announced. An account taken
+// down is refused; a deactivated one commits without telling the stream,
+// whose relays the #sync on activation tells. The caller holds the writer.
 func repository_commit(ctx context.Context, r *repository, ops []repository_operation) (*repository_event, error) {
+	row := account_hosted_get(r.user, r.account)
+	if row == nil {
+		return nil, fmt.Errorf("no such account")
+	}
+	if atproto_down(row) {
+		return nil, atproto_takendown
+	}
+	quiet := atproto_deactivated(row)
 	key, err := repository_key(r.user, r.account)
 	if err != nil {
 		return nil, err
 	}
-	tree, err := r.tree(ctx)
+	db := repository_database(r.user)
+	defer db.close()
+	if db == nil {
+		return nil, fmt.Errorf("the user's database could not be opened")
+	}
+	if err := repository_current(ctx, db, r); err != nil {
+		return nil, err
+	}
+	t, err := repository_tree_load(ctx, db, r)
 	if err != nil {
 		return nil, fmt.Errorf("repository %s: %w", r.account, err)
 	}
-	for i := range ops {
-		applied, err := atrepo.ApplyOp(tree, ops[i].path, ops[i].cid)
-		if err != nil {
-			return nil, fmt.Errorf("record %s: %w", ops[i].path, err)
-		}
-		ops[i].previous = applied.Prev
+	folded, superseded := repository_fold(ops)
+	change, err := repository_build(ctx, db, r, t, key, folded, ops == nil, quiet)
+	if err != nil {
+		repository_tree_drop(r.user, r.account)
+		return nil, err
 	}
+	change.superseded = superseded
+	nodes := t.nodes
+	if len(change.commits) > 0 {
+		if nodes, err = repository_node_set(change.tree); err != nil {
+			repository_tree_drop(r.user, r.account)
+			return nil, err
+		}
+		for _, made := range change.commits {
+			for _, op := range made.operations {
+				if op.previous != nil {
+					if t.values[*op.previous]--; t.values[*op.previous] <= 0 {
+						delete(t.values, *op.previous)
+					}
+				}
+				if op.cid != nil {
+					t.values[*op.cid]++
+				}
+			}
+		}
+	}
+	err = repository_transaction(ctx, db, func(tx *sql.Tx) error {
+		return repository_persist(ctx, tx, r, t, change, nodes)
+	})
+	if err != nil {
+		repository_tree_drop(r.user, r.account)
+		return nil, err
+	}
+	if len(change.commits) == 0 {
+		return nil, nil
+	}
+	last := change.commits[len(change.commits)-1]
+	t.tree, t.nodes, t.root = change.tree, nodes, last.root.String()
+	repository_tree_keep(repository_tree_key(r.user, r.account), t)
+	r.root, r.head, r.rev = last.root.String(), last.head.String(), last.rev
+	event := &repository_event{head: r.head, rev: r.rev}
+	if quiet {
+		return event, nil
+	}
+	for _, made := range change.commits {
+		event.sequence = stream_append(r.did, "#commit", repository_body(r.did, made))
+	}
+	domain, _ := account_data(row)["domain"].(string)
+	atproto_notify(domain)
+	return event, nil
+}
+
+// repository_build applies folded operations to the tree, a commit's worth at
+// a time, and signs each commit. A part of a change that would make a
+// commit's blocks larger than a relay takes is tried again at half as many
+// operations, on a copy of the tree, so the part given up leaves nothing
+// behind; a deactivated account's commits go to no relay and are made whole.
+func repository_build(ctx context.Context, db *DB, r *repository, t *repository_tree, key *atcrypto.PrivateKeyP256, folded []repository_operation, resign bool, quiet bool) (*repository_change, error) {
+	change := &repository_change{folded: folded, tree: t.tree, written: map[cid.Cid][]byte{}, records: map[cid.Cid][]byte{}}
+	since, prior := r.rev, r.root
+	for i := 0; i < len(folded) || (resign && len(change.commits) == 0); {
+		limit := len(folded) - i
+		if !quiet {
+			limit = min(limit, repository_commit_maximum)
+		}
+		for {
+			work := change.tree
+			if !quiet && len(folded)-i > 1 {
+				copied := change.tree.Copy()
+				work = &copied
+			}
+			end, applied, err := repository_apply(work, folded, i, limit, quiet)
+			if err != nil {
+				return nil, err
+			}
+			if len(applied) == 0 && !resign {
+				change.tree, i = work, end
+				break
+			}
+			made, store, err := repository_seal(ctx, db, r, key, work, applied, since, prior)
+			if err != nil {
+				return nil, err
+			}
+			if !quiet && len(made.archive) > repository_commit_size && len(applied) > 1 {
+				limit = len(applied) / 2
+				continue
+			}
+			change.tree, i = work, end
+			for _, c := range store.order {
+				change.written[c] = store.blocks[c]
+			}
+			for _, op := range applied {
+				if op.cid != nil && op.data != nil {
+					change.records[*op.cid] = op.data
+				}
+			}
+			change.commits = append(change.commits, *made)
+			since, prior = made.rev, made.root.String()
+			break
+		}
+	}
+	return change, nil
+}
+
+// repository_apply applies folded operations from the one at from to the
+// tree, until limit of them have changed it or, for a commit a relay is sent,
+// the records written would pass what one commit carries. Answers where it
+// stopped and the operations that changed the tree, their previous values
+// filled in; the others - a record written as the tree holds it, a deletion
+// of a key it does not hold - change nothing in it.
+func repository_apply(tree *mst.Tree, folded []repository_operation, from int, limit int, quiet bool) (int, []repository_operation, error) {
+	var applied []repository_operation
+	size := 0
+	for k := from; k < len(folded); k++ {
+		op := folded[k]
+		if len(applied) == limit || (!quiet && len(applied) > 0 && size+len(op.data) > repository_commit_size) {
+			return k, applied, nil
+		}
+		result, err := atrepo.ApplyOp(tree, op.path, op.cid)
+		if err != nil {
+			return 0, nil, fmt.Errorf("record %s: %w", op.path, err)
+		}
+		if result.IsCreate() || result.IsUpdate() || result.IsDelete() {
+			op.previous = result.Prev
+			applied = append(applied, op)
+			size += len(op.data)
+		}
+	}
+	return len(folded), applied, nil
+}
+
+// repository_seal signs the tree as it stands as a commit following since
+// and prior, and builds the archive a relay is sent with it: the commit
+// first as its root, then the nodes changed, then the records written. A
+// commit that changes nothing - a new signing key announced, an account
+// activated - carries the tree's root from the database. Answers the commit
+// and the nodes written.
+func repository_seal(ctx context.Context, db *DB, r *repository, key *atcrypto.PrivateKeyP256, tree *mst.Tree, applied []repository_operation, since string, prior string) (*repository_made, *repository_store, error) {
 	store := repository_store_new()
 	root, err := tree.WriteDiffBlocks(ctx, store)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	commit := atrepo.Commit{DID: r.did, Version: atrepo.ATPROTO_REPO_VERSION, Data: *root, Rev: repository_clock.Next().String()}
 	if err := commit.Sign(key); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var encoded bytes.Buffer
 	if err := commit.MarshalCBOR(&encoded); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	head := repository_cid(cid_dagcbor, encoded.Bytes())
-
-	// The blocks, in the database and in the event's archive: the commit
-	// first as its root, then the nodes changed, then the records written.
-	db := db_user(r.user, "user")
-	defer db.close()
-	db.exec("insert or ignore into nodes (account, cid, data) values (?, ?, ?)", r.account, head.String(), encoded.Bytes())
 	var archive bytes.Buffer
 	if err := car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, &archive); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	carutil.LdWrite(&archive, head.Bytes(), encoded.Bytes())
 	for _, c := range store.order {
-		data := store.blocks[c]
-		db.exec("insert or ignore into nodes (account, cid, data) values (?, ?, ?)", r.account, c.String(), data)
-		carutil.LdWrite(&archive, c.Bytes(), data)
+		carutil.LdWrite(&archive, c.Bytes(), store.blocks[c])
 	}
-	// The tree's root, which a relay reads the commit against, is written
-	// only when it changed; a commit that changes nothing - a new signing
-	// key announced, an account activated - carries it from the database.
 	if _, written := store.blocks[*root]; !written {
-		if node, _ := db.row("select data from nodes where account=? and cid=?", r.account, root.String()); node != nil {
-			carutil.LdWrite(&archive, root.Bytes(), repository_bytes(node["data"]))
+		data, err := repository_block(ctx, db.internal, r.account, root.String())
+		if err != nil {
+			return nil, nil, err
+		}
+		if data != nil {
+			carutil.LdWrite(&archive, root.Bytes(), data)
 		}
 	}
 	written := map[cid.Cid]bool{}
-	for _, op := range ops {
+	for _, op := range applied {
 		if op.cid != nil && op.data != nil && !written[*op.cid] {
 			written[*op.cid] = true
-			db.exec("insert or ignore into nodes (account, cid, data) values (?, ?, ?)", r.account, op.cid.String(), op.data)
 			carutil.LdWrite(&archive, op.cid.Bytes(), op.data)
 		}
 	}
+	return &repository_made{head: head, encoded: encoded.Bytes(), rev: commit.Rev, root: *root, since: since, prior: prior, operations: applied, archive: archive.Bytes()}, store, nil
+}
 
-	previous_root, previous_rev := r.root, r.rev
-	r.root, r.head, r.rev = root.String(), head.String(), commit.Rev
-	db.exec("update repositories set root=?, head=?, rev=?, updated=? where account=?", r.root, r.head, r.rev, now(), r.account)
-	repository_prune(r, tree)
+// repository_persist writes a change in the transaction tx: the last
+// commit's block, the nodes and records it reaches, each operation's change
+// to the index and its waiting rows dropped, the row moved on, and the blocks
+// the change left unreached dropped - the commit before it, the nodes no
+// longer in the tree and the records no longer named.
+func repository_persist(ctx context.Context, tx *sql.Tx, r *repository, t *repository_tree, change *repository_change, nodes map[cid.Cid]bool) error {
+	insert := "insert or ignore into blocks (account, cid, data) values (?, ?, ?)"
+	candidates := append([]cid.Cid{}, change.superseded...)
+	if len(change.commits) > 0 {
+		last := change.commits[len(change.commits)-1]
+		if _, err := tx.ExecContext(ctx, insert, r.account, last.head.String(), last.encoded); err != nil {
+			return err
+		}
+		for c, data := range change.written {
+			if nodes[c] {
+				if _, err := tx.ExecContext(ctx, insert, r.account, c.String(), data); err != nil {
+					return err
+				}
+			}
+		}
+		for c, data := range change.records {
+			if _, err := tx.ExecContext(ctx, insert, r.account, c.String(), data); err != nil {
+				return err
+			}
+		}
+		for _, made := range change.commits {
+			for _, op := range made.operations {
+				if op.previous != nil {
+					candidates = append(candidates, *op.previous)
+				}
+			}
+		}
+	}
+	for _, op := range change.folded {
+		replaced, err := repository_index(ctx, tx, r.account, op)
+		if err != nil {
+			return err
+		}
+		candidates = append(candidates, replaced...)
+		for _, id := range op.waiting {
+			if _, err := tx.ExecContext(ctx, "delete from waiting where id=?", id); err != nil {
+				return err
+			}
+		}
+	}
+	if len(change.commits) > 0 {
+		last := change.commits[len(change.commits)-1]
+		if _, err := tx.ExecContext(ctx, "update repositories set root=?, head=?, rev=?, updated=? where account=?", last.root.String(), last.head.String(), last.rev, now(), r.account); err != nil {
+			return err
+		}
+		if r.head != "" && r.head != last.head.String() {
+			if _, err := tx.ExecContext(ctx, "delete from blocks where account=? and cid=?", r.account, r.head); err != nil {
+				return err
+			}
+		}
+		for c := range t.nodes {
+			if !nodes[c] {
+				if _, err := tx.ExecContext(ctx, "delete from blocks where account=? and cid=?", r.account, c.String()); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return repository_unreferenced(ctx, tx, r.account, &repository_tree{values: t.values, nodes: nodes}, candidates)
+}
 
-	// The event: what changed, with the previous root for a relay to check
-	// the diff against (sync 1.1), and the previous revision.
-	var changes []any
-	for _, op := range ops {
+// repository_body is a commit's #commit event: what changed, with the
+// previous root for a relay to check the diff against (sync 1.1), and the
+// previous revision.
+func repository_body(did string, made repository_made) map[string]any {
+	changes := []any{}
+	for _, op := range made.operations {
 		action := "create"
 		switch {
 		case op.cid == nil:
@@ -546,108 +1164,516 @@ func repository_commit(ctx context.Context, r *repository, ops []repository_oper
 		}
 		changes = append(changes, change)
 	}
-	if changes == nil {
-		changes = []any{}
-	}
 	body := map[string]any{
 		"rebase": false,
 		"tooBig": false,
-		"repo":   r.did,
-		"commit": atdata.CIDLink(head),
-		"rev":    commit.Rev,
+		"repo":   did,
+		"commit": atdata.CIDLink(made.head),
+		"rev":    made.rev,
 		"since":  nil,
-		"blocks": atdata.Bytes(archive.Bytes()),
+		"blocks": atdata.Bytes(made.archive),
 		"ops":    changes,
 		"blobs":  []any{},
 		"time":   time.Now().UTC().Format(time.RFC3339Nano),
 	}
-	if previous_rev != "" {
-		body["since"] = previous_rev
+	if made.since != "" {
+		body["since"] = made.since
 	}
-	if previous_root != "" {
-		if c, err := cid.Decode(previous_root); err == nil {
+	if made.prior != "" {
+		if c, err := cid.Decode(made.prior); err == nil {
 			body["prevData"] = atdata.CIDLink(c)
 		}
 	}
-	sequence := stream_append(r.did, "#commit", body)
-	domain, _ := account_data(account_hosted_get(r.user, r.account))["domain"].(string)
-	atproto_notify(domain)
-	return &repository_event{head: r.head, rev: r.rev, sequence: sequence}, nil
+	return body
 }
 
-// repository_prune drops the blocks of an account that nothing reaches any
-// more: not the commit, not a node of the tree, not a record in it, and not
-// a record waiting to be committed.
-func repository_prune(r *repository, tree *mst.Tree) {
-	live := map[string]bool{r.head: true}
-	var nodes []cid.Cid
-	if err := repository_nodes(tree.Root, &nodes); err != nil {
-		return
-	}
-	for _, c := range nodes {
-		live[c.String()] = true
-	}
-	tree.Walk(func(key []byte, value cid.Cid) error {
-		live[value.String()] = true
-		return nil
-	})
-	db := db_user(r.user, "user")
-	defer db.close()
-	rows, _ := db.rows("select cid from records where account=? union select cid from waiting where account=? and cid!=''", r.account, r.account)
-	for _, row := range rows {
-		live[row_string(row, "cid")] = true
-	}
-	rows, _ = db.rows("select cid from nodes where account=?", r.account)
-	for _, row := range rows {
-		if c := row_string(row, "cid"); !live[c] {
-			db.exec("delete from nodes where account=? and cid=?", r.account, c)
+// === Reading ===
+
+// repository_visit walks the tree under root, reading each node's block with
+// get: node is given each node's block before its keys, and entry each key in
+// order with the record it names. A node met twice, or a tree deeper than
+// repository_depth, is refused: no tree a writer makes has either.
+func repository_visit(get func(cid.Cid) ([]byte, error), root cid.Cid, node func(cid.Cid, []byte) error, entry func([]byte, cid.Cid) error) error {
+	seen := map[cid.Cid]bool{}
+	var visit func(c cid.Cid, depth int) error
+	visit = func(c cid.Cid, depth int) error {
+		if depth > repository_depth {
+			return fmt.Errorf("the tree is deeper than %d", repository_depth)
 		}
+		if seen[c] {
+			return fmt.Errorf("node %s is in the tree twice", c)
+		}
+		seen[c] = true
+		data, err := get(c)
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			return fmt.Errorf("node %s is missing", c)
+		}
+		if node != nil {
+			if err := node(c, data); err != nil {
+				return err
+			}
+		}
+		nd, err := mst.NodeDataFromCBOR(bytes.NewReader(data))
+		if err != nil {
+			return fmt.Errorf("node %s: %w", c, err)
+		}
+		if nd.Left != nil {
+			if err := visit(*nd.Left, depth+1); err != nil {
+				return err
+			}
+		}
+		var key []byte
+		for _, e := range nd.Entries {
+			if e.PrefixLen < 0 || e.PrefixLen > int64(len(key)) {
+				return fmt.Errorf("node %s: %w", c, mst.ErrInvalidTree)
+			}
+			key = append(append([]byte{}, key[:e.PrefixLen]...), e.KeySuffix...)
+			if entry != nil {
+				if err := entry(key, e.Value); err != nil {
+					return err
+				}
+			}
+			if e.Right != nil {
+				if err := visit(*e.Right, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
+	return visit(root, 0)
 }
 
-// repository_archive is the whole repository as a CAR: the commit as its
-// root, every node of the tree and every record. Empty before the first
-// commit.
-func repository_archive(ctx context.Context, r *repository) ([]byte, error) {
-	if r.head == "" {
-		return nil, fmt.Errorf("no commit")
+// repository_head is the repository's latest commit alone, as an archive
+// rooted at it, with its revision: what a #sync event carries, from which a
+// relay reads the repository afresh. Read as one state of the repository.
+func repository_head(ctx context.Context, user *User, account string) ([]byte, string, error) {
+	db := repository_database(user)
+	defer db.close()
+	tx, err := repository_snapshot(ctx, db)
+	if err != nil {
+		return nil, "", err
+	}
+	defer tx.Rollback()
+	r, err := repository_read(ctx, tx, user, account)
+	if err != nil {
+		return nil, "", err
+	}
+	if r == nil || r.head == "" {
+		return nil, "", repository_uncommitted
 	}
 	head, err := cid.Decode(r.head)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	tree, err := r.tree(ctx)
+	data, err := repository_block(ctx, tx, account, r.head)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	var ids []cid.Cid
-	if err := repository_nodes(tree.Root, &ids); err != nil {
-		return nil, err
+	if data == nil {
+		return nil, "", fmt.Errorf("repository %s does not keep its commit %s", account, r.head)
 	}
-	tree.Walk(func(key []byte, value cid.Cid) error {
-		ids = append(ids, value)
-		return nil
-	})
-	db := db_user(r.user, "user")
-	defer db.close()
-	source := &repository_source{db, r.account}
 	var archive bytes.Buffer
 	if err := car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, &archive); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	seen := map[cid.Cid]bool{}
-	for _, c := range append([]cid.Cid{head}, ids...) {
-		if seen[c] {
-			continue
+	carutil.LdWrite(&archive, head.Bytes(), data)
+	return archive.Bytes(), r.rev, nil
+}
+
+// repository_archive writes the whole repository as a CAR - the commit as its
+// root, every node of the tree and every record - to the writer open answers,
+// block by block as each is read, all of one state of the repository. open is
+// called once the commit is read, so a repository with none is refused
+// (repository_uncommitted) before anything is written.
+func repository_archive(ctx context.Context, user *User, account string, open func() io.Writer) error {
+	db := repository_database(user)
+	defer db.close()
+	tx, err := repository_snapshot(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	r, err := repository_read(ctx, tx, user, account)
+	if err != nil {
+		return err
+	}
+	if r == nil || r.head == "" {
+		return repository_uncommitted
+	}
+	head, err := cid.Decode(r.head)
+	if err != nil {
+		return err
+	}
+	root, err := cid.Decode(r.root)
+	if err != nil {
+		return err
+	}
+	data, err := repository_block(ctx, tx, account, r.head)
+	if err != nil {
+		return err
+	}
+	if data == nil {
+		return fmt.Errorf("repository %s does not keep its commit %s", account, r.head)
+	}
+	w := open()
+	if err := car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, w); err != nil {
+		return err
+	}
+	if err := carutil.LdWrite(w, head.Bytes(), data); err != nil {
+		return err
+	}
+	get := func(c cid.Cid) ([]byte, error) { return repository_block(ctx, tx, account, c.String()) }
+	written := map[cid.Cid]bool{}
+	return repository_visit(get, root, func(c cid.Cid, data []byte) error {
+		return carutil.LdWrite(w, c.Bytes(), data)
+	}, func(key []byte, value cid.Cid) error {
+		if written[value] {
+			return nil
 		}
-		seen[c] = true
-		block, err := source.Get(ctx, c)
+		written[value] = true
+		data, err := get(value)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		carutil.LdWrite(&archive, c.Bytes(), block.RawData())
+		if data == nil {
+			return fmt.Errorf("record %s is missing", key)
+		}
+		return carutil.LdWrite(w, value.Bytes(), data)
+	})
+}
+
+// repository_proof answers a record with what proves it: the commit, the
+// nodes of the tree on the way from its root to the record's key, and the
+// record, as a CAR. False when the tree does not hold the key, as for a record
+// that only waits. Read as one state of the repository.
+func repository_proof(ctx context.Context, user *User, account string, path string) ([]byte, bool, error) {
+	db := repository_database(user)
+	defer db.close()
+	tx, err := repository_snapshot(ctx, db)
+	if err != nil {
+		return nil, false, err
 	}
-	return archive.Bytes(), nil
+	defer tx.Rollback()
+	r, err := repository_read(ctx, tx, user, account)
+	if err != nil {
+		return nil, false, err
+	}
+	if r == nil || r.head == "" {
+		return nil, false, repository_uncommitted
+	}
+	head, err := cid.Decode(r.head)
+	if err != nil {
+		return nil, false, err
+	}
+	data, err := repository_block(ctx, tx, account, r.head)
+	if err != nil || data == nil {
+		return nil, false, fmt.Errorf("repository %s does not keep its commit %s", account, r.head)
+	}
+	var archive bytes.Buffer
+	if err := car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{head}, Version: 1}, &archive); err != nil {
+		return nil, false, err
+	}
+	carutil.LdWrite(&archive, head.Bytes(), data)
+	key := []byte(path)
+	next, err := cid.Decode(r.root)
+	if err != nil {
+		return nil, false, err
+	}
+	for depth := 0; depth <= repository_depth; depth++ {
+		data, err := repository_block(ctx, tx, account, next.String())
+		if err != nil {
+			return nil, false, err
+		}
+		if data == nil {
+			return nil, false, fmt.Errorf("node %s is missing", next)
+		}
+		carutil.LdWrite(&archive, next.Bytes(), data)
+		nd, err := mst.NodeDataFromCBOR(bytes.NewReader(data))
+		if err != nil {
+			return nil, false, err
+		}
+		// The key's place: before the node's first key is its left subtree,
+		// between two keys the subtree to the right of the lower one.
+		below := nd.Left
+		var previous []byte
+		for _, e := range nd.Entries {
+			if e.PrefixLen < 0 || e.PrefixLen > int64(len(previous)) {
+				return nil, false, mst.ErrInvalidTree
+			}
+			entry := append(append([]byte{}, previous[:e.PrefixLen]...), e.KeySuffix...)
+			previous = entry
+			order := bytes.Compare(key, entry)
+			if order == 0 {
+				record, err := repository_block(ctx, tx, account, e.Value.String())
+				if err != nil {
+					return nil, false, err
+				}
+				if record == nil {
+					return nil, false, fmt.Errorf("record %s is missing", path)
+				}
+				carutil.LdWrite(&archive, e.Value.Bytes(), record)
+				return archive.Bytes(), true, nil
+			}
+			if order < 0 {
+				break
+			}
+			below = e.Right
+		}
+		if below == nil {
+			return nil, false, nil
+		}
+		next = *below
+	}
+	return nil, false, fmt.Errorf("the tree is deeper than %d", repository_depth)
+}
+
+// repository_readers counts the archives being written of each repository,
+// which repository_reading holds to repository_readers_maximum at once.
+var repository_readers = map[string]int{}
+var repository_readers_lock sync.Mutex
+var repository_readers_maximum = 2
+
+// repository_reading takes a place among the archives being written of a
+// repository, answering its release, or false when they are all taken.
+func repository_reading(user *User, account string) (func(), bool) {
+	key := repository_tree_key(user, account)
+	repository_readers_lock.Lock()
+	defer repository_readers_lock.Unlock()
+	if repository_readers[key] >= repository_readers_maximum {
+		return nil, false
+	}
+	repository_readers[key]++
+	return func() {
+		repository_readers_lock.Lock()
+		defer repository_readers_lock.Unlock()
+		if repository_readers[key]--; repository_readers[key] <= 0 {
+			delete(repository_readers, key)
+		}
+	}, true
+}
+
+// === Importing ===
+//
+// An archive a client imports for an arriving account is read as it comes in
+// into a staging table, block by block, its hashes checked by the reader;
+// then its tree is walked from there twice: once to check every path, node
+// and record, writing nothing, and once to commit the records in batches. The
+// staged blocks go when the import ends, whether it was taken or not.
+
+// repository_import_operations and repository_import_bytes bound a batch of
+// imported records committed at once.
+var repository_import_operations = 5000
+var repository_import_bytes = 8 << 20
+
+// repository_staged reads a block of an import being checked, or nil.
+func repository_staged(ctx context.Context, q repository_reader, account string, c cid.Cid) ([]byte, error) {
+	var data []byte
+	err := q.QueryRowContext(ctx, "select data from imports where account=? and cid=?", account, c.String()).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return data, err
+}
+
+// A repository_limited reads no more than its bound from a body, noting when
+// the body runs past it, or past the bound the server holds a request's body
+// to (http.MaxBytesReader).
+type repository_limited struct {
+	reader   io.Reader
+	left     int64
+	exceeded bool
+}
+
+func (l *repository_limited) Read(p []byte) (int, error) {
+	var capped *http.MaxBytesError
+	if l.left <= 0 {
+		var probe [1]byte
+		if n, err := l.reader.Read(probe[:]); n > 0 || errors.As(err, &capped) {
+			l.exceeded = true
+			return 0, fmt.Errorf("the archive is too large")
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.reader.Read(p)
+	l.left -= int64(n)
+	if errors.As(err, &capped) {
+		l.exceeded = true
+	}
+	return n, err
+}
+
+// repository_import takes an archive into an account's repository as it comes
+// from body, at most maximum bytes, and room bytes of the user's storage. The
+// archive's commit must be the account's, and every key of its tree a valid
+// path naming a record held in it; the records are written on top of the
+// repository's own, signed with the account's key here. The caller holds the
+// writer.
+func repository_import(ctx context.Context, r *repository, body io.Reader, maximum int64, room int64) error {
+	db := repository_database(r.user)
+	defer db.close()
+	clear := func(ctx context.Context) error {
+		return repository_transaction(ctx, db, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "delete from imports where account=?", r.account)
+			return err
+		})
+	}
+	// What an import that did not finish left goes first, and this one's
+	// when it ends.
+	if err := clear(ctx); err != nil {
+		return err
+	}
+	defer clear(context.Background())
+
+	limited := &repository_limited{reader: body, left: maximum}
+	reader, err := car.NewCarReader(limited)
+	if err != nil {
+		return &repository_refusal{http.StatusBadRequest, "InvalidRequest", "The archive could not be read"}
+	}
+	staged, err := repository_stage(ctx, db, r.account, reader, room)
+	if limited.exceeded {
+		return &repository_refusal{http.StatusRequestEntityTooLarge, "PayloadTooLarge", "The repository is too large"}
+	}
+	if err != nil {
+		return err
+	}
+	get := func(c cid.Cid) ([]byte, error) { return repository_staged(ctx, db.internal, r.account, c) }
+	invalid := func(format string, values ...any) error {
+		return &repository_refusal{http.StatusBadRequest, "InvalidRequest", fmt.Sprintf(format, values...)}
+	}
+	data, err := get(reader.Header.Roots[0])
+	if err != nil {
+		return err
+	}
+	var commit atrepo.Commit
+	if data == nil || commit.UnmarshalCBOR(bytes.NewReader(data)) != nil || commit.VerifyStructure() != nil {
+		return invalid("The archive has no commit")
+	}
+	if commit.DID != r.did {
+		return invalid("The repository is not the account's")
+	}
+
+	// The first pass writes nothing: the archive is refused at its first
+	// fault.
+	var previous []byte
+	err = repository_visit(get, commit.Data, func(c cid.Cid, data []byte) error {
+		if c.Prefix() != cid_dagcbor {
+			return invalid("Node %s is not DAG-CBOR", c)
+		}
+		return nil
+	}, func(key []byte, value cid.Cid) error {
+		if previous != nil && bytes.Compare(key, previous) <= 0 {
+			return invalid("The tree's keys are out of order at %s", key)
+		}
+		previous = key
+		if _, _, err := syntax.ParseRepoPath(string(key)); err != nil || !mst.IsValidKey(key) {
+			return invalid("Invalid path %s", key)
+		}
+		if value.Prefix() != cid_dagcbor {
+			return invalid("Record %s is not DAG-CBOR", key)
+		}
+		data, err := get(value)
+		if err != nil {
+			return err
+		}
+		if data == nil {
+			return invalid("Record %s is missing", key)
+		}
+		if _, err := atdata.UnmarshalCBOR(data); err != nil {
+			return invalid("Record %s: %v", key, err)
+		}
+		return nil
+	})
+	if err != nil {
+		var refusal *repository_refusal
+		if errors.As(err, &refusal) {
+			return err
+		}
+		return invalid("%v", err)
+	}
+
+	var batch []repository_operation
+	size := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		_, err := repository_commit(ctx, r, batch)
+		batch, size = nil, 0
+		return err
+	}
+	err = repository_visit(get, commit.Data, nil, func(key []byte, value cid.Cid) error {
+		data, err := get(value)
+		if err != nil {
+			return err
+		}
+		v := value
+		batch = append(batch, repository_operation{path: string(key), cid: &v, data: data})
+		size += len(data)
+		if len(batch) >= repository_import_operations || size >= repository_import_bytes {
+			return flush()
+		}
+		return nil
+	})
+	if err == nil {
+		err = flush()
+	}
+	if err != nil {
+		return err
+	}
+	storage_add(r.user.UID, staged)
+	return nil
+}
+
+// repository_stage reads an archive's blocks into the staging table in
+// batches, each its own short transaction, counting them against room bytes
+// of the user's storage. Answers the bytes staged.
+func repository_stage(ctx context.Context, db *DB, account string, reader *car.CarReader, room int64) (int64, error) {
+	var total int64
+	var batch []blocks.Block
+	size := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := repository_transaction(ctx, db, func(tx *sql.Tx) error {
+			for _, block := range batch {
+				if _, err := tx.ExecContext(ctx, "insert or ignore into imports (account, cid, data) values (?, ?, ?)", account, block.Cid().String(), block.RawData()); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		batch, size = nil, 0
+		return err
+	}
+	for {
+		block, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return total, &repository_refusal{http.StatusBadRequest, "InvalidRequest", "The archive could not be read"}
+		}
+		total += int64(len(block.RawData()))
+		if total > room {
+			return total, &repository_refusal{http.StatusRequestEntityTooLarge, "PayloadTooLarge", "The repository does not fit the storage left to the account"}
+		}
+		batch = append(batch, block)
+		size += len(block.RawData())
+		if len(batch) >= 1000 || size >= 4<<20 {
+			if err := flush(); err != nil {
+				return total, err
+			}
+		}
+	}
+	return total, flush()
 }
 
 // === Blobs ===
@@ -658,32 +1684,62 @@ func repository_blob_path(user *User, id string) string {
 	return filepath.Join(user_storage_dir(user), "blobs", id)
 }
 
+// repository_blob_hold holds a user's blob files: a blob stored and a blob's
+// file removed once no account names it are one at a time.
+func repository_blob_hold(user *User) func() {
+	l := lock("blobs " + user.UID)
+	l.Lock()
+	return l.Unlock
+}
+
 // repository_blob_store keeps a blob for an account and answers its content
-// id; the same bytes stored twice are one blob.
+// id; the same bytes stored twice are one file. The file is written through
+// the user's storage quota under a name of its own and moved into place once
+// whole, so a write refused or cut short leaves nothing under the blob's id.
 func repository_blob_store(user *User, account string, data []byte, kind string) (string, error) {
 	if len(data) == 0 || len(data) > repository_blob_maximum {
 		return "", fmt.Errorf("a blob must be between 1 and %d bytes", repository_blob_maximum)
 	}
 	id := repository_cid(cid_raw, data).String()
-	path := repository_blob_path(user, id)
-	if err := storage_make(filepath.Dir(path), 0o700); err != nil {
-		return "", err
-	}
-	if _, err := os.Stat(path); err != nil {
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			return "", err
-		}
-	}
 	if kind == "" {
 		kind = "application/octet-stream"
 	}
-	db_user_brief(user, "user").exec("insert or ignore into blobs (account, cid, type, size, created) values (?, ?, ?, ?, ?)", account, id, kind, len(data), now())
+	release := repository_blob_hold(user)
+	defer release()
+	directory := filepath.Dir(repository_blob_path(user, id))
+	if err := storage_make(directory, 0o700); err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if _, err := root.Stat(id); err != nil {
+		if _, err := storage_remaining(nil, user); err != nil {
+			return "", err
+		}
+		partial := id + ".partial"
+		if _, err := root_write_file(root, partial, bytes.NewReader(data)); err != nil {
+			storage_remove(root, user.UID, partial)
+			return "", err
+		}
+		if err := storage_rename(root, user.UID, partial, id); err != nil {
+			storage_remove(root, user.UID, partial)
+			return "", err
+		}
+	}
+	db := repository_database(user)
+	defer db.close()
+	if err := db.exec_e("insert or ignore into blobs (account, cid, type, size, created) values (?, ?, ?, ?, ?)", account, id, kind, len(data), now()); err != nil {
+		return "", err
+	}
 	return id, nil
 }
 
 // repository_blob reads a blob of an account: its type and bytes, or false.
 func repository_blob(user *User, account string, id string) (string, []byte, bool) {
-	row, _ := db_user_brief(user, "user").row("select type from blobs where account=? and cid=?", account, id)
+	row, _ := db_user_brief(user, "networks").row("select type from blobs where account=? and cid=?", account, id)
 	if row == nil || strings.ContainsAny(id, "/\\") {
 		return "", nil, false
 	}
@@ -703,12 +1759,26 @@ func repository_blob_reference(id string, kind string, size int) map[string]any 
 //
 // The relay admits a new server at 1,500 events an hour and 10,000 a day
 // (decision 30). Every event this server sends counts, so the stream's own
-// rows are the measure. A person's own writes go out while the budget holds;
-// a sourced post waits once four fifths of it is spent, and the manager
-// writes what waits as the budget frees, one commit per account.
+// rows are the measure, with the commits under way reserved beside them so
+// writes made at once are held to it together. A person's own writes go out
+// while the budget holds; a sourced post waits once four fifths of it is
+// spent, and the manager writes what waits as the budget frees. A Bluesky
+// client's writes are held to the account's share as well, and refused past
+// it, so one client's bulk writes leave the rest of the server room.
 
 var atproto_budget_hour int64 = 1500
 var atproto_budget_day int64 = 10000
+
+// atproto_budget_share is the part of the budget one account's clients may
+// spend.
+var atproto_budget_share = 0.5
+
+var atproto_budget_lock sync.Mutex
+
+// atproto_budget_held counts the events reserved for commits under way, and
+// atproto_budget_reserved the same by identifier.
+var atproto_budget_held int64
+var atproto_budget_reserved = map[string]int64{}
 
 // atproto_budget_used counts the events of the last hour and the last day.
 func atproto_budget_used() (int64, int64) {
@@ -718,19 +1788,101 @@ func atproto_budget_used() (int64, int64) {
 	return row_int(hour, "n"), row_int(day, "n")
 }
 
-// atproto_budget_allows says whether a commit may go out now: under the
-// limits for a person's own write, under four fifths of them for a sourced
-// one.
-func atproto_budget_allows(sourced bool) bool {
-	hour, day := atproto_budget_used()
-	share := 1.0
-	if sourced {
-		share = 0.8
-	}
-	return float64(hour) < float64(atproto_budget_hour)*share && float64(day) < float64(atproto_budget_day)*share
+// atproto_budget_spent counts one identifier's events of the last hour and
+// the last day.
+func atproto_budget_spent(did string) (int64, int64) {
+	db := networks_database()
+	hour, _ := db.row("select count(*) as n from firehose where created>? and did=?", now()-3600, did)
+	day, _ := db.row("select count(*) as n from firehose where created>? and did=?", now()-86400, did)
+	return row_int(hour, "n"), row_int(day, "n")
 }
 
+// An atproto_budget_refusal is a commit the budget does not hold now: the
+// limit of the window it is over, what is left of it and when it next frees,
+// as the protocol's rate-limit headers give them.
+type atproto_budget_refusal struct {
+	limit     int64
+	remaining int64
+	reset     int64
+	window    int64
+}
+
+func (e *atproto_budget_refusal) Error() string { return "the relay's budget is spent for now" }
+
+// atproto_budget_check holds spent events of the last hour and day, and count
+// more, to a fraction of the budget; did names the identifier counted, or ""
+// for the server.
+func atproto_budget_check(hour int64, day int64, count int64, fraction float64, did string) *atproto_budget_refusal {
+	limits := []struct {
+		spent  int64
+		limit  int64
+		window int64
+	}{
+		{hour, int64(float64(atproto_budget_hour) * fraction), 3600},
+		{day, int64(float64(atproto_budget_day) * fraction), 86400},
+	}
+	for _, l := range limits {
+		if l.spent+count <= l.limit {
+			continue
+		}
+		query, args := "select min(created) as oldest from firehose where created>?", []any{now() - l.window}
+		if did != "" {
+			query += " and did=?"
+			args = append(args, did)
+		}
+		reset := now() + 1
+		if row, _ := networks_database().row(query, args...); row_int(row, "oldest") > 0 {
+			reset = max(row_int(row, "oldest")+l.window, reset)
+		}
+		return &atproto_budget_refusal{limit: l.limit, remaining: max(l.limit-l.spent, 0), reset: reset, window: l.window}
+	}
+	return nil
+}
+
+// atproto_budget_reserve reserves count events for an identifier's commits
+// while the budget holds them: all of it for a person's own write, four
+// fifths for a sourced one, and with share the account's share as well.
+// Answers the release, for once the commits have gone out, or the refusal.
+func atproto_budget_reserve(did string, count int64, sourced bool, share bool) (func(), *atproto_budget_refusal) {
+	atproto_budget_lock.Lock()
+	defer atproto_budget_lock.Unlock()
+	fraction := 1.0
+	if sourced {
+		fraction = 0.8
+	}
+	hour, day := atproto_budget_used()
+	if refusal := atproto_budget_check(hour+atproto_budget_held, day+atproto_budget_held, count, fraction, ""); refusal != nil {
+		return nil, refusal
+	}
+	if share {
+		hour, day := atproto_budget_spent(did)
+		mine := atproto_budget_reserved[did]
+		if refusal := atproto_budget_check(hour+mine, day+mine, count, atproto_budget_share, did); refusal != nil {
+			return nil, refusal
+		}
+	}
+	atproto_budget_held += count
+	atproto_budget_reserved[did] += count
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			atproto_budget_lock.Lock()
+			defer atproto_budget_lock.Unlock()
+			atproto_budget_held -= count
+			if atproto_budget_reserved[did] -= count; atproto_budget_reserved[did] <= 0 {
+				delete(atproto_budget_reserved, did)
+			}
+		})
+	}, nil
+}
+
+// === Draining what waits ===
+
 var atproto_drain_lock sync.Mutex
+
+// atproto_drain_warned holds the accounts whose failing drain has been
+// reported, until one succeeds: what waits stays and is tried each pass.
+var atproto_drain_warned sync.Map
 
 // atproto_drain commits what waits, account by account, oldest first, for as
 // long as the budget allows; an account whose oldest wait is a person's own
@@ -741,31 +1893,76 @@ func atproto_drain(ctx context.Context) int {
 	defer atproto_drain_lock.Unlock()
 	made := 0
 	for _, row := range atproto_waiting_accounts() {
-		user := user_by_uid(row_string(row, "user"))
-		if user == nil {
-			continue
+		committed, spent := atproto_drain_account(ctx, row)
+		if committed {
+			made++
 		}
-		account := row_string(row, "account")
-		sourced := row_int(row, "own") == 0
-		if !atproto_budget_allows(sourced) {
+		if spent {
 			break
 		}
-		r := repository_get(user, account)
-		if r == nil {
-			db_user_brief(user, "user").exec("delete from waiting where account=?", account)
-			continue
-		}
-		ops := repository_waiting(r)
-		if len(ops) == 0 {
-			continue
-		}
-		if _, err := repository_commit(ctx, r, ops); err != nil {
-			warn("Repository %s: %v", account, err)
-			continue
-		}
-		made++
 	}
 	return made
+}
+
+// atproto_drain_account commits what waits for one account, as far as the
+// budget allows. A failure of one account's - its database, its key, a
+// record - is reported and leaves what waits for the next pass, without
+// ending the pass or the server. Answers whether a commit was made, and
+// whether the budget is spent.
+func atproto_drain_account(ctx context.Context, row map[string]any) (committed bool, spent bool) {
+	account := row_string(row, "account")
+	defer func() {
+		if failure := recover(); failure != nil {
+			warn("Repository %s: draining failed: %v", account, failure)
+			committed, spent = false, false
+		}
+	}()
+	user := user_by_uid(row_string(row, "user"))
+	if user == nil {
+		return false, false
+	}
+	hosted := account_hosted_get(user, account)
+	if hosted != nil && atproto_status(hosted) != "" {
+		// Waits until the account is restored or activated.
+		return false, false
+	}
+	release := repository_lock(user, account)
+	defer release()
+	r := repository_get(user, account)
+	if hosted == nil || r == nil {
+		db := repository_database(user)
+		defer db.close()
+		if err := db.exec_e("delete from waiting where account=?", account); err != nil {
+			warn("Repository %s: waiting operations not dropped: %v", account, err)
+		}
+		return false, false
+	}
+	ops := repository_waiting(r)
+	if len(ops) == 0 {
+		return false, false
+	}
+	sourced := row_int(row, "own") == 0
+	held, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	if refused != nil {
+		// What one commit carries, if the budget holds that.
+		held, refused = atproto_budget_reserve(r.did, 1, sourced, false)
+		if refused != nil {
+			return false, true
+		}
+		ops = ops[:min(len(ops), repository_commit_maximum)]
+	}
+	defer held()
+	key := repository_tree_key(user, account)
+	if _, err := repository_commit(ctx, r, ops); err != nil {
+		if _, reported := atproto_drain_warned.LoadOrStore(key, true); reported {
+			debug("Repository %s: %v", account, err)
+		} else {
+			warn("Repository %s: %v", account, err)
+		}
+		return false, false
+	}
+	atproto_drain_warned.Delete(key)
+	return true, false
 }
 
 // atproto_waiting_accounts lists the accounts with waiting operations across
@@ -780,7 +1977,7 @@ func atproto_waiting_accounts() []map[string]any {
 		if user == nil {
 			continue
 		}
-		waits, _ := db_user_brief(user, "user").rows("select account, max(case when sourced=0 then 1 else 0 end) as own, min(created) as oldest from waiting group by account")
+		waits, _ := db_user_brief(user, "networks").rows("select account, max(case when sourced=0 then 1 else 0 end) as own, min(created) as oldest from waiting group by account")
 		for _, wait := range waits {
 			wait["user"] = user.UID
 			out = append(out, wait)
@@ -799,13 +1996,26 @@ func atproto_waiting_accounts() []map[string]any {
 }
 
 // atproto_manager writes what waits as the budget frees, every half minute,
-// and drops stream rows past the replay window once an hour.
+// and drops stream rows past the replay window once an hour. A pass that
+// fails is reported and the next one runs.
 func atproto_manager() {
 	go func() {
 		for range time.Tick(30 * time.Second) {
 			if network_enabled("bluesky") {
-				atproto_drain(context.Background())
+				atproto_drain_pass(context.Background())
 			}
+		}
+	}()
+	// Identity operations the directory has not taken go again as they fall
+	// due, the network on or off, since a tombstone is owed for an account
+	// removed after it was turned off.
+	go func() {
+		for range time.Tick(time.Minute) {
+			guard("identity resend", nil, func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				plc_resend(ctx)
+			})
 		}
 	}()
 	// The relay is asked to listen before any account's events go out, and
@@ -817,4 +2027,15 @@ func atproto_manager() {
 		atproto_repair(ctx)
 		cancel()
 	}
+}
+
+// atproto_drain_pass is one pass of the manager's drain, a failure of which
+// is reported rather than ending the server.
+func atproto_drain_pass(ctx context.Context) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			warn("Bluesky drain failed: %v", failure)
+		}
+	}()
+	atproto_drain(ctx)
 }

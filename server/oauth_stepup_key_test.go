@@ -11,6 +11,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -26,13 +27,14 @@ func stepup_env(t *testing.T) {
 
 	users := db_open("db/users.db")
 	users.exec("drop table if exists users")
-	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0)")
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', restore_source text not null default '', restore_passkeys integer not null default 0, purge integer not null default 0, suspended integer not null default 0)")
 	users.exec("create table if not exists oauth (id integer primary key, user text not null, provider text not null, subject text not null, email text not null default '', verified integer not null default 0, name text not null default '', created integer not null, unique(provider, subject))")
 
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists verifications (oauth integer primary key, user text not null, last integer not null default 0)")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
 
 	for _, account := range []struct{ uid, subject string }{
 		{"u-attacker", "subject-attacker"},
@@ -44,17 +46,20 @@ func stepup_env(t *testing.T) {
 	}
 }
 
-// stepup_callback runs the real OAuth step-up callback for one account.
+// stepup_callback runs the real OAuth step-up callback for one account, in
+// the browser whose session began the step-up.
 func stepup_callback(t *testing.T, uid, subject, challenge string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("GET", "/_/auth/oauth/github/callback", nil)
+	cookie := login_create(uid, "", "")
+	c.Request.AddCookie(&http.Cookie{Name: "session", Value: cookie})
 
 	user := &User{UID: uid, Username: uid + "@example.com"}
 	oauth_reauthenticate(c, "github", &oauth_profile{
 		Subject: subject, Email: uid + "@example.com", Verified: true, Name: uid,
-	}, user, challenge)
+	}, user, &oauth_state{Challenge: challenge, Session: session_hash(cookie)})
 }
 
 // stepup_challenge is what the client sends: base64url(sha256(verifier)).

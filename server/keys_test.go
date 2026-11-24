@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -30,6 +31,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bluesky-social/indigo/atproto/atcrypto"
 )
 
 // TestKeyGenerateAndSign: each algorithm's key signs and verifies, a signature
@@ -67,11 +70,13 @@ func TestKeyGenerateAndSign(t *testing.T) {
 	if !strings.HasPrefix(did, "did:key:zDn") {
 		t.Errorf("a P-256 did:key begins did:key:zDn, got %q", did)
 	}
-	parsed, err := key_did_parse(did)
+	// Verified as production verifies a did:key: atcrypto's strict check,
+	// which refuses a high s as the AT Protocol does.
+	parsed, err := atcrypto.ParsePublicDIDKey(did)
 	if err != nil {
 		t.Fatalf("did:key does not parse: %v", err)
 	}
-	if key_did(parsed) != did {
+	if parsed.DIDKey() != did {
 		t.Error("did:key does not round-trip")
 	}
 	signature, err = key_sign_p256(ec_private, data)
@@ -81,19 +86,34 @@ func TestKeyGenerateAndSign(t *testing.T) {
 	if len(signature) != 64 {
 		t.Errorf("P-256 signature is %d bytes, want 64", len(signature))
 	}
-	if err := key_verify_p256(did, data, signature); err != nil {
+	if err := parsed.HashAndVerify(data, signature); err != nil {
 		t.Errorf("P-256 signature should verify: %v", err)
 	}
-	if err := key_verify_p256(did, []byte("other"), signature); err == nil {
+	if err := parsed.HashAndVerify([]byte("other"), signature); err == nil {
 		t.Error("P-256 signature over other data should not verify")
 	}
-	// Flipping s to its high form must be refused, as the AT Protocol does.
-	high := append([]byte{}, signature...)
+	// Half of all signatures come out with a high s before it is lowered, so
+	// a run of them shows the lowering.
 	order := elliptic.P256().Params().N
+	for range 32 {
+		signed, err := key_sign_p256(ec_private, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := new(big.Int).SetBytes(signed[32:]); s.Cmp(new(big.Int).Rsh(order, 1)) > 0 {
+			t.Fatal("THE POINT: key_sign_p256 wrote a high s")
+		}
+		if err := parsed.HashAndVerify(data, signed); err != nil {
+			t.Fatalf("THE POINT: the strict verifier refused key_sign_p256's signature: %v", err)
+		}
+	}
+	// The verifier refuses s flipped to its high form, so the check above
+	// is the one a relay makes.
+	high := append([]byte{}, signature...)
 	s := new(big.Int).SetBytes(high[32:])
 	s.Sub(order, s)
 	s.FillBytes(high[32:])
-	if err := key_verify_p256(did, data, high); err == nil {
+	if err := parsed.HashAndVerify(data, high); err == nil {
 		t.Error("a high-s signature should be refused")
 	}
 	if _, _, err := key_generate("dsa"); err == nil {
@@ -101,8 +121,8 @@ func TestKeyGenerateAndSign(t *testing.T) {
 	}
 }
 
-// TestAccountKeys: a hosted account is created with its network's keys, which
-// sign; replacing changes the signing key alone; a recovery key is stored
+// TestAccountKeys: a hosted account is created with its network's keys;
+// replacing changes the signing key alone; a recovery key is stored
 // public-only and returned once; deleting the account's keys clears them.
 func TestAccountKeys(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
@@ -126,22 +146,6 @@ func TestAccountKeys(t *testing.T) {
 	}
 	if keypairs_create(alice, "f1", "fediverse") != nil || len(keypairs(alice, "f1")) != 1 {
 		t.Error("creating again keeps the existing key")
-	}
-
-	data := []byte("signed as the account")
-	signature, err := account_sign(alice, "f1", data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := key_verify_rsa(fediverse[0].Public, data, signature); err != nil {
-		t.Errorf("the account's signature verifies against its public key: %v", err)
-	}
-	signature, err = account_sign(alice, "b1", data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := key_verify_p256(bluesky[1].Public, data, signature); err != nil {
-		t.Errorf("the Bluesky account's signature verifies against its signing key: %v", err)
 	}
 
 	before := keypair_get(alice, "b1", key_signing).Public
@@ -768,10 +772,99 @@ func signature_keys_test_reset(t *testing.T) {
 	reset := func() {
 		signature_keys_lock.Lock()
 		signature_keys = map[string]signature_key_entry{}
+		signature_hosts = map[string]signature_host_entry{}
 		signature_keys_lock.Unlock()
 	}
 	reset()
 	t.Cleanup(reset)
+}
+
+// TestSignatureHostQuiet: a stranger's lookup that failed for now - the host
+// failing - or a forced re-read that finds the key already held is
+// remembered for the host and their address, so their next lookups of the
+// host wait the memory out unfetched, answered as this server's own limit
+// with the time left and never as the key remembered, while another address,
+// and the same one once it has passed, still reach the host. A key that is
+// not there holds nothing back, as the host's own server names one for each
+// account it deletes; nor is a stranger of no known address remembered.
+func TestSignatureHostQuiet(t *testing.T) {
+	actor := "https://remote.example/users/bob"
+	public, _, _ := key_generate(key_rsa)
+	encoded, _ := json.Marshal(map[string]any{"id": actor, "publicKey": map[string]any{"id": actor + "#main-key", "owner": actor, "publicKeyPem": public}})
+	resolve_test_install(t, map[string]string{actor: string(encoded)})
+	signature_keys_test_reset(t)
+	failing := false
+	fetches := 0
+	installed := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		fetches++
+		if failing {
+			return nil, &resolve_refusal{Status: http.StatusServiceUnavailable}
+		}
+		return installed(ctx, address, accept)
+	}
+	one := network_stranger(context.Background(), "198.51.100.1")
+	two := network_stranger(context.Background(), "198.51.100.2")
+	fetch := func(ctx context.Context, key_id string, fresh bool, fetched int) (string, error) {
+		t.Helper()
+		before := fetches
+		public, err := signature_key_fetch(ctx, key_id, fresh)
+		if fetches-before != fetched {
+			t.Errorf("THE POINT: looking up %s fetched %d times, want %d", key_id, fetches-before, fetched)
+		}
+		return public, err
+	}
+	held := func(err error) {
+		t.Helper()
+		var limited *RateLimitError
+		if !errors.As(err, &limited) || limited.Retry < 1 || limited.Retry > 60 {
+			t.Errorf("THE POINT: a lookup held back answered %v, want this server's own limit with the memory's time left", err)
+		}
+	}
+
+	// Keys that are not there, one after another from one address.
+	for _, ghost := range []string{"ghost1", "ghost2"} {
+		if _, err := fetch(one, "https://remote.example/users/"+ghost+"#main-key", false, 1); err == nil {
+			t.Fatal("a key that is not there was found")
+		}
+	}
+
+	// The host failing: the next lookup from that address waits.
+	failing = true
+	if _, err := fetch(one, "https://remote.example/users/ghost3#main-key", false, 1); err == nil {
+		t.Fatal("a failing host answered a key")
+	}
+	_, err := fetch(one, "https://remote.example/users/ghost4#main-key", false, 0)
+	held(err)
+	failing = false
+	if got, err := fetch(two, actor+"#main-key", false, 1); err != nil || got != public {
+		t.Errorf("another address's lookup: %v", err)
+	}
+
+	// A forced re-read that finds the key already held.
+	if got, err := fetch(two, actor+"#main-key", true, 1); err != nil || got != public {
+		t.Fatalf("a re-read: %v", err)
+	}
+	_, err = fetch(two, "https://remote.example/users/ghost5#main-key", false, 0)
+	held(err)
+
+	signature_keys_lock.Lock()
+	for key, entry := range signature_hosts {
+		entry.until = time.Now().Add(-time.Second)
+		signature_hosts[key] = entry
+	}
+	signature_keys_lock.Unlock()
+	if _, err := fetch(one, "https://remote.example/users/ghost6#main-key", false, 1); err == nil {
+		t.Error("a key that is not there was found")
+	}
+
+	failing = true
+	unknown := network_provoking(context.Background())
+	for i, key_id := range []string{"https://remote.example/users/ghost7#main-key", "https://remote.example/users/ghost8#main-key"} {
+		if _, err := fetch(unknown, key_id, false, 1); err == nil {
+			t.Errorf("lookup %d: a failing host answered a key", i)
+		}
+	}
 }
 
 // TestSignatureKeyRefresh: a signature that fails against the remembered key

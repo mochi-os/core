@@ -17,7 +17,7 @@ COPY build/docker/bin/mochictl-${TARGETARCH}     /usr/bin/mochictl
 COPY build/docker/mochi.conf                     /etc/mochi/mochi.conf
 
 VOLUME /var/lib/mochi
-EXPOSE 8080 8443 1443/tcp 1443/udp
+EXPOSE 8080 80 443 443/udp 1443/tcp 1443/udp
 
 # Probe the admin UDS at /var/lib/mochi/run/admin.sock — works on TLS-only
 # deployments and doesn't need to know the HTTP port. Public /_/health

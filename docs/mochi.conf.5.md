@@ -196,11 +196,14 @@ the sending host, or the mail will be filed as spam.
 :   SMTP relay port. Defaults to **25**.
 
 **tls** = **true** | **false**
-:   When **true** (default), the server uses opportunistic STARTTLS and
-    verifies the relay's certificate against the system trust store.
-    Set to **false** when relaying through a localhost or LAN-private
-    postfix whose certificate isn't in any public CA chain — the network
-    path is private by position, so plain SMTP is acceptable there.
+:   When **true** (default), mail to a relay on another machine is sent
+    only over STARTTLS, with the relay's certificate verified against the
+    system trust store; a relay that offers no STARTTLS, or presents a
+    certificate that does not verify, is refused and the mail is not sent.
+    A relay on the loopback interface (**localhost** or a loopback
+    address) uses STARTTLS when it offers it and plain SMTP when it does
+    not. Set to **false** to send plain SMTP to any relay, for one on a
+    private network whose certificate no public authority signs.
 
 **admin** = *address*
 :   Email address that receives **warn()**-level alerts. If empty (the

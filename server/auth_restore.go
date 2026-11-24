@@ -30,7 +30,24 @@ import (
 
 	"filippo.io/age"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/bcrypt"
 )
+
+// restore_slot admits one restore at a time, server-wide, from the unzip to
+// the end of the apply: each holds a decrypt's scrypt memory and a bundle's
+// worth of disk work, and uploads that stacked could exhaust both.
+var restore_slot = make(chan struct{}, 1)
+
+// restore_busy reports whether a restore is running now. Asked before the
+// emailed code is spent, so a caller refused for it can try again with the
+// same code; the slot itself is taken only once the bundle has arrived.
+func restore_busy() bool {
+	return len(restore_slot) == cap(restore_slot)
+}
+
+// restore_failure_lifetime is how long, in seconds, a failed restore's reason
+// is kept for the page waiting on it, after the account is gone.
+const restore_failure_lifetime = 600
 
 // restore_cleanup_orphans deletes pending-restore placeholders left by a
 // restart mid-restore - the apply goroutine does not survive a process exit, so
@@ -85,7 +102,7 @@ func web_auth_restore(c *gin.Context) {
 		respond_error(c, http.StatusRequestEntityTooLarge, "bundle_too_large", "errors.bundle_too_large", nil)
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	c.Request.Body = http.MaxBytesReader(c.Writer, web_body_original(c), limit)
 
 	// Streamed, not ParseMultipartForm: that spools the whole body - up to the
 	// cap above - to os.TempDir before any field can be read, so a caller with no
@@ -103,6 +120,7 @@ func web_auth_restore(c *gin.Context) {
 	generate := uid
 	uid, restore_dir, zip_path := "", "", ""
 	stored := false
+	var spent *Code
 	for {
 		part, err := reader.NextPart()
 		if err == io.EOF {
@@ -171,17 +189,25 @@ func web_auth_restore(c *gin.Context) {
 				respond_error(c, http.StatusBadRequest, "missing_code", "errors.missing_code", nil)
 				return
 			}
-			if !code_consume_email(email, code) {
+			if restore_busy() {
+				respond_error(c, http.StatusServiceUnavailable, "restore_busy", "errors.restore_busy", nil)
+				return
+			}
+			spent = code_take_email(email, code)
+			if spent == nil {
 				respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 				return
 			}
 
 			// Fresh destination-side uid; the bundle's uid is informational only.
-			// First-user-becomes-administrator is decided inside the insert as
-			// user_create does - never from the bundle, never from an earlier read.
+			// The placeholder is never an administrator: it is deleted on any
+			// failure, and holding the role meanwhile would make every signup
+			// in the window a user. restore_activate decides the role when the
+			// account goes live - never from the bundle, never from an earlier
+			// read.
 			uid = generate()
 			udb.exec(`insert into users (uid, username, role, methods, status)
-				values (?, ?, case when exists (select 1 from users) then 'user' else 'administrator' end, '', 'pending-restore')`,
+				values (?, ?, 'user', '', 'pending-restore')`,
 				uid, email)
 
 			// Belt-and-braces freshness check before any staging, so the walk
@@ -237,6 +263,25 @@ func web_auth_restore(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "bundle_required", "errors.bundle_required", nil)
 		return
 	}
+
+	// From here to the end of the apply this restore holds the slot: released
+	// on every refusal below, and by the apply's goroutine once it ends.
+	// A restore that started while this bundle arrived holds the slot: the
+	// code is put back, since it was refused for capacity, not for the code.
+	select {
+	case restore_slot <- struct{}{}:
+	default:
+		user_delete(uid)
+		code_return(spent)
+		respond_error(c, http.StatusServiceUnavailable, "restore_busy", "errors.restore_busy", nil)
+		return
+	}
+	holding := true
+	defer func() {
+		if holding {
+			<-restore_slot
+		}
+	}()
 
 	staging := filepath.Join(restore_dir, "staging")
 	bundle, err := restore_unzip(zip_path, staging, restore_cap)
@@ -331,7 +376,11 @@ func web_auth_restore(c *gin.Context) {
 	// absent from pre-secrets bundles. Decrypted with the same passphrase;
 	// ignore the error and restore without it when missing.
 	secrets, _ := restore_decrypt_secrets(filepath.Join(bundle, "secrets.age"), passphrase)
-	go restore_run(uid, bundle, manifest, account, keys, secrets)
+	holding = false
+	go func() {
+		defer func() { <-restore_slot }()
+		restore_run(uid, bundle, manifest, account, keys, secrets)
+	}()
 
 	c.JSON(http.StatusOK, gin.H{"status": "pending", "uid": uid})
 }
@@ -345,25 +394,90 @@ func restore_run(uid, bundle string, manifest export_manifest, account export_ac
 	})
 }
 
-// restore_fail ends a restore that cannot finish: the /restoring page is told,
-// and the placeholder is deleted (which removes users/<uid>/ entirely).
+// restore_fail ends a restore that cannot finish: the reason is kept where the
+// /restoring page can still read it once the account is gone (restore_record),
+// and the placeholder is deleted (which removes users/<uid>/ entirely, its
+// sessions and progress file with it).
 func restore_fail(uid, reason string) {
 	warn("Restore failed for user %q: %s", uid, reason)
-	restore_progress(uid, "error", 100, reason)
+	restore_record(uid, reason)
+	restore_progress(uid, "error", 100, "")
 	user_delete(uid)
+}
+
+// restore_record keeps a failed restore's reason in sessions.db for
+// restore_failure_lifetime, under each session the account holds as the
+// sessions table stores it - the one the upload was given - so
+// web_auth_restore_progress can answer the cookie with it after the purge.
+// Expired rows are swept as it writes. Nothing here may stop the purge.
+func restore_record(uid, reason string) {
+	db := db_open("db/sessions.db")
+	moment := now()
+	if err := db.exec_e("delete from restores where expires<?", moment); err != nil {
+		warn("Restore %s: failure not recorded: %v", uid, err)
+		return
+	}
+	rows, err := db.rows("select code from sessions where user=?", uid)
+	if err != nil {
+		warn("Restore %s: failure not recorded: %v", uid, err)
+		return
+	}
+	for _, row := range rows {
+		if session := as_string(row["code"]); session != "" {
+			if err := db.exec_e("replace into restores (session, reason, expires) values (?, ?, ?)", session, reason, moment+restore_failure_lifetime); err != nil {
+				warn("Restore %s: failure not recorded: %v", uid, err)
+			}
+		}
+	}
+}
+
+// restore_failure is the reason recorded for a failed restore under the
+// session a cookie names, or "".
+func restore_failure(cookie string) string {
+	if cookie == "" {
+		return ""
+	}
+	row, err := db_open("db/sessions.db").row("select reason from restores where session=? and expires>=?", session_hash(cookie), now())
+	if err != nil || row == nil {
+		return ""
+	}
+	return as_string(row["reason"])
+}
+
+// restore_failure_label is the label telling the user why a restore failed.
+func restore_failure_label(reason string) string {
+	switch {
+	case reason == "bundle_tampered":
+		return "errors.bundle_tampered"
+	case strings.HasPrefix(reason, "bundle_corrupt"):
+		return "errors.bundle_invalid"
+	}
+	return "errors.restore_failed"
+}
+
+// restore_activate takes a restored account live and gives it its role, decided
+// inside the update as user_create decides a signup's: administrator when the
+// server has none, since the placeholder never held the role while it waited.
+func restore_activate(uid string) {
+	db_open("db/users.db").exec(`update users set status='active',
+		role=case when exists (select 1 from users where role='administrator' and status!='pending-restore') then 'user' else 'administrator' end
+		where uid=? and status='pending-restore'`, uid)
 }
 
 // restore_apply does the destructive part: verify file hashes, swap the
 // staged tree into place, re-insert core rows, install entity keys, then
 // flip the user to active. On any failure the placeholder is deleted
-// (which removes users/<uid>/ entirely), matching replication cleanup.
+// (which removes users/<uid>/ entirely). It stops at the first step that finds
+// the account gone (restore_progress), laying nothing more of its storage.
 func restore_apply(uid, bundle string, manifest export_manifest, account export_account, keys map[string]string, secrets *export_secrets) {
 	fail := func(reason string) {
 		restore_fail(uid, reason)
 	}
 
 	// Integrity: every file the manifest names must match its hash.
-	restore_progress(uid, "verifying", 15, "")
+	if !restore_progress(uid, "verifying", 15, "") {
+		return
+	}
 	for rel, want := range manifest.Files {
 		got, _, err := export_hash(filepath.Join(bundle, filepath.FromSlash(rel)))
 		if err != nil || got != want.Hash {
@@ -380,14 +494,18 @@ func restore_apply(uid, bundle string, manifest export_manifest, account export_
 	}
 
 	// Atomic-ish swap: rename each data entry into the user's directory.
-	restore_progress(uid, "unpacking", 45, "")
+	if !restore_progress(uid, "unpacking", 45, "") {
+		return
+	}
 	if err := restore_swap(uid, bundle); err != nil {
 		fail("swap: " + err.Error())
 		return
 	}
 
 	// Core-DB rows scoped to the user.
-	restore_progress(uid, "linking", 75, "")
+	if !restore_progress(uid, "linking", 75, "") {
+		return
+	}
 	if !restore_entities(uid, account, keys) {
 		fail("bundle_tampered")
 		return
@@ -405,9 +523,10 @@ func restore_apply(uid, bundle string, manifest export_manifest, account export_
 	// Migrations run lazily on first app access via db_open's forward
 	// ladder; the schema guard already ruled out any downgrade. Flip to
 	// active so the gates release and the user lands on a populated home.
-	restore_progress(uid, "migrating", 95, "")
-	udb := db_open("db/users.db")
-	udb.exec("update users set status='active' where uid=? and status='pending-restore'", uid)
+	if !restore_progress(uid, "migrating", 95, "") {
+		return
+	}
+	restore_activate(uid)
 	db_purge_prefix(filepath.Join("users", uid))
 	// A block made while the user was restoring passed them over; now active,
 	// any later block reaches them itself (server_blocked_add). Their linked
@@ -417,17 +536,29 @@ func restore_apply(uid, bundle string, manifest export_manifest, account export_
 		linked_resume_user(user)
 	}
 
-	// Restore is single-shot. On a replication-paired destination a follow
-	// up bulk-bootstrap would push the freshly-restored user to the pair in
-	// one pass; that optimisation is conditional on pairing and tracked
-	// separately.
 	restore_progress(uid, "done", 100, "")
 	_ = os.RemoveAll(filepath.Join(data_dir, "users", uid, "restore"))
 }
 
+// restore_carried reports whether a top-level entry of a bundle is one restore
+// puts in the account's directory: the account's user.db and networks.db, and
+// a directory of each app's data. Nothing else is an export's: the metadata
+// files are consumed, not stored, and anything more - another of core's files,
+// a sidecar, a name core's own work uses (export, restore) - stays in the
+// staging directory and goes with it.
+func restore_carried(entry fs.DirEntry) bool {
+	name := entry.Name()
+	if entry.Type().IsRegular() {
+		return name == "user.db" || name == "networks.db"
+	}
+	if !entry.IsDir() || strings.HasPrefix(name, ".") {
+		return false
+	}
+	return name != "export" && name != "restore" && valid(name, "constant")
+}
+
 // restore_swap renames each top-level data entry from the staged bundle
 // into the user's data directory, replacing the fresh placeholder files.
-// Metadata files are consumed, not stored.
 func restore_swap(uid, bundle string) error {
 	dest := filepath.Join(data_dir, "users", uid)
 	db_purge_prefix(filepath.Join("users", uid))
@@ -437,8 +568,12 @@ func restore_swap(uid, bundle string) error {
 		return err
 	}
 	for _, e := range entries {
-		switch e.Name() {
-		case "manifest.json", "user.json", "schedule.json", "linked.json", "handles.json", "keys.age", "secrets.age":
+		if !restore_carried(e) {
+			switch e.Name() {
+			case "manifest.json", "user.json", "schedule.json", "linked.json", "handles.json", "keys.age", "secrets.age":
+			default:
+				info("Restore %s: leaving %q out, as no export carries it", uid, e.Name())
+			}
 			continue
 		}
 		dst := filepath.Join(dest, e.Name())
@@ -454,12 +589,17 @@ func restore_swap(uid, bundle string) error {
 // restore_entities inserts the bundle's entities under the destination uid and
 // republishes public ones. An entity whose key is absent is skipped: a keyless
 // row looks locally owned, so the host would answer streams it cannot prove.
+// Every entity is checked before any is written, and one that fails refuses
+// the whole bundle.
 func restore_entities(uid string, account export_account, keys map[string]string) bool {
-	udb := db_open("db/users.db")
+	primary := restore_primary_entity(account)
+	if primary == "" {
+		warn("Restore refusing the bundle for user %q: it holds no single person entity", uid)
+		return false
+	}
 	for _, e := range account.Entities {
 		private := keys[e.ID]
 		if private == "" {
-			warn("Restore skipping entity %q for user %q: no private key in bundle", e.ID, uid)
 			continue
 		}
 		// Derive the identity from the key rather than believing the bundle. Only
@@ -473,6 +613,19 @@ func restore_entities(uid string, account export_account, keys map[string]string
 			warn("Restore refusing entity %q for user %q: the bundle's id is not the public half of its key", e.ID, uid)
 			return false
 		}
+		if reason := restore_entity_invalid(e, primary); reason != "" {
+			warn("Restore refusing entity %q for user %q: %s", e.ID, uid, reason)
+			return false
+		}
+	}
+
+	udb := db_open("db/users.db")
+	for _, e := range account.Entities {
+		private := keys[e.ID]
+		if private == "" {
+			warn("Restore skipping entity %q for user %q: no private key in bundle", e.ID, uid)
+			continue
+		}
 		mark := fingerprint(e.ID)
 		udb.exec("replace into entities (id, private, fingerprint, user, parent, class, name, privacy, data, published) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
 			e.ID, private, mark, uid, e.Parent, e.Class, e.Name, e.Privacy, e.Data)
@@ -483,6 +636,26 @@ func restore_entities(uid string, account export_account, keys map[string]string
 		}
 	}
 	return true
+}
+
+// restore_entity_invalid says what is wrong with an entity's fields, or "":
+// the checks entity_create, the only other writer, makes of a name, a class
+// and a privacy, the bound api_entity_update holds data to, and the parent
+// entity_create sets - none for the person, the person for every other.
+func restore_entity_invalid(e export_entity, primary string) string {
+	switch {
+	case !valid(e.Name, "name"):
+		return "invalid name"
+	case !valid(e.Class, "constant"):
+		return "invalid class"
+	case !valid(e.Privacy, "privacy"):
+		return "invalid privacy"
+	case !valid(e.Data, "text"):
+		return "invalid data"
+	case e.Parent != "" && e.Parent != primary:
+		return "its parent is not the account's person"
+	}
+	return ""
 }
 
 // entity_key_matches reports whether id is the base58 public half of private.
@@ -501,16 +674,28 @@ func entity_key_matches(id string, private string) bool {
 }
 
 // restore_schedule re-inserts the bundle's durable scheduled events under
-// the destination uid. Absolute due times are preserved.
+// the destination uid. Absolute due times are preserved. Each goes through
+// schedule_create, which holds it to the bounds every other writer meets - the
+// rows per app, the repeat's floor - after the payload size test
+// schedule_data_encode applies; an event for an app not installed here, or
+// one past a bound, is skipped.
 func restore_schedule(uid, bundle string) {
 	var events []export_schedule
 	if err := restore_read_json(filepath.Join(bundle, "schedule.json"), &events); err != nil {
 		return
 	}
-	db := db_open("db/schedule.db")
+	skipped := 0
 	for _, s := range events {
-		db.exec("insert into schedule (user, app, due, event, data, interval, created) values (?, ?, ?, ?, ?, ?, ?)",
-			uid, s.App, s.Due, s.Event, s.Data, s.Interval, s.Created)
+		if s.Event == "" || app_by_id(s.App) == nil || len(s.Data) > schedule_data_maximum || !json.Valid([]byte(s.Data)) {
+			skipped++
+			continue
+		}
+		if _, err := schedule_create(uid, s.App, s.Due, s.Event, s.Data, s.Interval); err != nil {
+			skipped++
+		}
+	}
+	if skipped > 0 {
+		info("Restore %s: %d of %d scheduled events not restored", uid, skipped, len(events))
 	}
 }
 
@@ -618,9 +803,25 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 	address := network_address("bluesky", name, domain)
 	ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
 	defer cancel()
+	// The handle here goes first and replaces the old at:// ones, and this
+	// server becomes the data server; the identity's other aliases and
+	// services are its own and stay.
 	err := plc_update(ctx, user, id, did, func(op map[string]any) {
-		op["alsoKnownAs"] = []any{"at://" + address}
-		op["services"] = map[string]any{"atproto_pds": map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": atproto_endpoint(domain)}}
+		aliases := []any{"at://" + address}
+		for _, alias := range object_strings(op["alsoKnownAs"]) {
+			if !strings.HasPrefix(alias, "at://") {
+				aliases = append(aliases, alias)
+			}
+		}
+		op["alsoKnownAs"] = aliases
+		services := map[string]any{}
+		if last, ok := op["services"].(map[string]any); ok {
+			for name, service := range last {
+				services[name] = service
+			}
+		}
+		services["atproto_pds"] = map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": atproto_endpoint(domain)}
+		op["services"] = services
 	})
 	if err != nil {
 		info("Restore %s: Bluesky account %s not moved here: %v", user.UID, did, err)
@@ -743,50 +944,48 @@ func restore_fediverse(user *User, row map[string]any, name string) bool {
 	return true
 }
 
-// restore_handles reserves the bundle's handles again where this server serves
-// the domain and the name is free, parents before the names under them. A
-// handle on a domain this server does not serve, or one already taken here,
-// is skipped: the user picks a new one on the Networks page, as "Export,
-// restore and deletion" in the federation plan describes.
+// restore_handles reserves the bundle's handles again, as the restored user,
+// through handle_reserve: under every rule a reservation made on the Networks
+// page meets (the domains the user may reserve on, the names closed to
+// everyone or kept for administrators, the user's limit, a free name, a suffix
+// name only under a handle of the user's), bare names before the names under
+// them. The file gives the domain, the name and the kind and nothing more: the
+// parent comes from the name and the time from now. What handle_reserve
+// refuses is skipped and logged, for the user to pick a new one on the
+// Networks page, as "Export, restore and deletion" in the federation plan
+// describes.
 func restore_handles(uid string, bundle string) {
 	var handles []export_handle
 	if err := restore_read_json(filepath.Join(bundle, "handles.json"), &handles); err != nil {
 		return
 	}
-	served := map[string]bool{}
-	if d := server_domain(); d != "" {
-		served[d] = true
+	user := user_by_uid(uid)
+	if user == nil {
+		return
 	}
-	for _, d := range domain_list() {
-		served[strings.ToLower(d.Domain)] = true
-	}
-	db := db_open("db/users.db")
-	for _, pass := range []bool{true, false} {
+	for _, bare := range []bool{true, false} {
 		for _, h := range handles {
-			if (h.Parent == "") != pass || !served[h.Domain] || !handle_name_valid(h.Name) {
-				continue
-			}
-			if h.Parent != "" {
-				if parent := handle_get(h.Domain, h.Parent); parent == nil || parent.User != uid {
-					continue
-				}
-			}
-			if handle_get(h.Domain, h.Name) != nil {
+			name := handle_normalise(h.Name)
+			if (handle_parent(name) == "") != bare {
 				continue
 			}
 			kind := h.Kind
 			if kind != "community" {
 				kind = "handle"
 			}
-			db.exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?)", h.Domain, h.Name, uid, h.Parent, kind, h.Created)
+			if _, err := handle_reserve(user, h.Domain, name, kind); err != nil {
+				info("Restore %s: handle %q on %q not reserved again: %v", uid, name, h.Domain, err)
+			}
 		}
 	}
 }
 
 // restore_entries_maximum caps the bundle's file count; maximum_bytes caps
 // total decompressed size. The uploader is unauthenticated, so without both a
-// zip-bomb could exhaust the disk. The byte cap is the caller's storage quota.
-const restore_entries_maximum = 5_000_000
+// zip-bomb could exhaust the disk. The byte cap is the caller's storage quota;
+// empty files and directories cost no bytes but an inode each, which no quota
+// counts, so the entry cap is what bounds those.
+const restore_entries_maximum = 100_000
 
 // restore_unzip extracts zip_path into dest and returns the bundle root
 // (the single top-level directory inside the archive). Guards against path
@@ -854,9 +1053,12 @@ func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
 	return filepath.Join(dest, top), nil
 }
 
-// restore_decrypt_keys decrypts keys.age with the passphrase and returns
-// the entity-id -> base58-private-key map.
-func restore_decrypt_keys(path, passphrase string) (map[string]string, error) {
+// restore_decrypt reads a file the export encrypted under the passphrase. The
+// scrypt work factor is read from the file before the passphrase is tried, so
+// one above export_work_factor, the factor exports are written at, is refused
+// before any of that work is done: at the library's own limit a crafted file
+// costs 4 GiB of memory per request.
+func restore_decrypt(path, passphrase string) ([]byte, error) {
 	if passphrase == "" {
 		return nil, fmt.Errorf("passphrase required")
 	}
@@ -869,11 +1071,18 @@ func restore_decrypt_keys(path, passphrase string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	identity.SetMaxWorkFactor(export_work_factor)
 	reader, err := age.Decrypt(f, identity)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := io.ReadAll(reader)
+	return io.ReadAll(reader)
+}
+
+// restore_decrypt_keys decrypts keys.age with the passphrase and returns
+// the entity-id -> base58-private-key map.
+func restore_decrypt_keys(path, passphrase string) (map[string]string, error) {
+	plain, err := restore_decrypt(path, passphrase)
 	if err != nil {
 		return nil, err
 	}
@@ -888,23 +1097,7 @@ func restore_decrypt_keys(path, passphrase string) (map[string]string, error) {
 // (nil, err) when the file is absent (pre-secrets bundle) — the caller treats
 // that as "no restorable auth credentials" and restores without them.
 func restore_decrypt_secrets(path, passphrase string) (*export_secrets, error) {
-	if passphrase == "" {
-		return nil, fmt.Errorf("passphrase required")
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	identity, err := age.NewScryptIdentity(passphrase)
-	if err != nil {
-		return nil, err
-	}
-	reader, err := age.Decrypt(f, identity)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := io.ReadAll(reader)
+	plain, err := restore_decrypt(path, passphrase)
 	if err != nil {
 		return nil, err
 	}
@@ -929,12 +1122,24 @@ func restore_auth(uid string, account export_account, secrets *export_secrets) {
 				uid, t.Secret, t.Verified, t.Created)
 			totp_restored = t.Verified == 1
 		}
+		// A recovery code is checked against every hash the account holds, at
+		// the cost each hash names: Go accepts up to 31, a day of a core per
+		// comparison. Only hashes this server would have made are taken, and no
+		// more than a set of codes.
+		restored := 0
 		for _, r := range secrets.Recovery {
-			if r.Hash == "" {
+			if restored >= recovery_code_count {
+				break
+			}
+			if cost, err := bcrypt.Cost([]byte(r.Hash)); err != nil || cost != bcrypt.DefaultCost {
 				continue
 			}
 			udb.exec("insert into recovery (user, hash, created) values (?, ?, ?)", uid, r.Hash, r.Created)
+			restored++
 			recovery_restored = true
+		}
+		if restored < len(secrets.Recovery) {
+			info("Restore %s: %d of %d recovery codes restored", uid, restored, len(secrets.Recovery))
 		}
 		// Connected-account credentials travel in secrets.age rather than in the
 		// bundle's plain user.db; put them back on the rows the copy restored.
@@ -961,6 +1166,7 @@ func restore_auth(uid string, account export_account, secrets *export_secrets) {
 				}
 			}
 		}
+		restore_network_secrets(uid, secrets)
 	}
 
 	methods, disabled := restore_safe_methods(account.Methods, account.Disabled, totp_restored, recovery_restored)
@@ -972,6 +1178,39 @@ func restore_auth(uid string, account export_account, secrets *export_secrets) {
 		passkeys = 1
 	}
 	udb.exec("update users set methods=?, disabled=?, restore_passkeys=? where uid=?", methods, disabled, passkeys, uid)
+}
+
+// restore_network_secrets puts the push secrets export_networks_extract lifted
+// into secrets.age back on the rows of the restored networks.db: a
+// subscription's Web Push keys by its token, a pusher's key and body on the
+// row shipped under its placeholder key, a push registration's options by its
+// primary key. A bundle written before they travelled this way carries them
+// in networks.db already and has none here.
+func restore_network_secrets(uid string, secrets *export_secrets) {
+	if len(secrets.Subscriptions)+len(secrets.Pushers)+len(secrets.Pushes) == 0 {
+		return
+	}
+	user := user_by_uid(uid)
+	if user == nil {
+		return
+	}
+	db := db_user(user, "networks")
+	if db == nil {
+		return
+	}
+	defer db.close()
+	for _, s := range secrets.Subscriptions {
+		db.exec("update subscriptions set auth=?, key=? where token=?", s.Auth, s.Key, s.Token)
+	}
+	for _, p := range secrets.Pushers {
+		if p.Placeholder == "" {
+			continue
+		}
+		db.exec("update pushers set key=?, body=? where app=? and key=? and user=?", p.Key, p.Body, p.App, p.Placeholder, p.User)
+	}
+	for _, p := range secrets.Pushes {
+		db.exec("update pushes set options=? where account=? and service=? and node=?", p.Options, p.Account, p.Service, p.Node)
+	}
 }
 
 // restore_safe_methods filters a bundle's required and disabled sets to what is
@@ -1015,14 +1254,20 @@ func restore_safe_methods(methods_csv, disabled_csv string, totp_restored, recov
 }
 
 // restore_primary_entity returns the id of the account's person-class
-// entity (the one that signs the manifest), or "".
+// entity (the one that signs the manifest), or "" unless there is exactly
+// one: an account has one person, and with several User.identity() would pick
+// by id order, the case web_login_identity refuses.
 func restore_primary_entity(account export_account) string {
+	primary := ""
 	for _, e := range account.Entities {
 		if e.Class == "person" {
-			return e.ID
+			if primary != "" {
+				return ""
+			}
+			primary = e.ID
 		}
 	}
-	return ""
+	return primary
 }
 
 // restore_schema_guard reports the first installed app whose staged DB is
@@ -1090,19 +1335,43 @@ func restore_schema_guard(bundle string) (string, error) {
 	return newer, err
 }
 
-// restore_integrity_guard returns the name of the first *.db in the bundle that
-// fails quick_check, or "". The manifest file-hash is self-attested, so it
-// cannot prove a DB is sound. -wal/-shm siblings are not standalone databases.
+// restore_integrity_guard returns the name of the first database in the bundle
+// that fails quick_check or holds a schema object beyond tables and indexes
+// (database_schema_plain), or "". The manifest file-hash is self-attested, so
+// it cannot prove a DB is sound. A database is any *.db, or any file that is
+// SQLite by its header, where databases live (database_user_directory: the
+// bundle's root, an app's directory, an app's db/); a file anywhere else is a
+// user's file under its own name. Sidecars there are removed before anything
+// is checked: an export never carries one, and a log or journal would change
+// the database after it was checked.
 func restore_integrity_guard(bundle string) (string, error) {
-	var bad string
+	held := func(path string) bool {
+		directory, _ := filepath.Rel(bundle, filepath.Dir(path))
+		return database_user_directory(directory)
+	}
 	err := filepath.WalkDir(bundle, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || !held(path) || !database_sidecar(d.Name()) {
 			return err
 		}
-		if filepath.Ext(d.Name()) != ".db" {
+		return os.Remove(path)
+	})
+	if err != nil {
+		return "", err
+	}
+	var bad string
+	err = filepath.WalkDir(bundle, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !held(path) {
+			return err
+		}
+		if filepath.Ext(d.Name()) != ".db" && !database_magic(path) {
 			return nil
 		}
 		if !snapshot_integrity_ok(path) {
+			bad = d.Name()
+			return io.EOF
+		}
+		if err := database_schema_plain(path); err != nil {
+			warn("Restore refusing %s: %v", d.Name(), err)
 			bad = d.Name()
 			return io.EOF
 		}
@@ -1117,7 +1386,7 @@ func restore_integrity_guard(bundle string) (string, error) {
 // restore_db_version reads a SQLite DB's pragma user_version read-only,
 // without the db_open migration wrapper.
 func restore_db_version(path string) (int, error) {
-	d, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	d, err := sql.Open("sqlite3", db_source_read(path)+"&_pragma=trusted_schema(0)")
 	if err != nil {
 		return 0, err
 	}
@@ -1138,21 +1407,31 @@ func restore_read_json(path string, value any) error {
 }
 
 // restore_progress writes the latest step snapshot for the /restoring
-// page to poll via /_/auth/restore/progress.
-func restore_progress(uid, step string, percent int, detail string) {
+// page to poll via /_/auth/restore/progress. Its folder is made in the user's
+// storage (storage_make), so it answers false, writing nothing, once the
+// account is gone (user_absent): restore_apply stops there.
+func restore_progress(uid, step string, percent int, detail string) bool {
 	dir := filepath.Join(data_dir, "users", uid, "restore")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
+	if err := storage_make(dir, 0o700); err != nil {
+		return !errors.Is(err, error_user_absent)
 	}
 	data, _ := json.Marshal(gin.H{"step": step, "percent": percent, "detail": detail})
 	_ = os.WriteFile(filepath.Join(dir, "progress.json"), data, 0o600)
+	return true
 }
 
 // web_auth_restore_progress is GET /_/auth/restore/progress — the latest
-// progress snapshot for the authenticated (pending-restore) user.
+// progress snapshot for the authenticated (pending-restore) user. Once a
+// failed restore has removed the account, the cookie's session has no user,
+// and the answer says why it failed (restore_record) for as long as that is
+// kept.
 func web_auth_restore_progress(c *gin.Context) {
 	u := web_auth(c)
 	if u == nil {
+		if reason := restore_failure(web_cookie_get(c, "session", "")); reason != "" {
+			respond_error(c, http.StatusUnauthorized, "restore_failed", restore_failure_label(reason), nil)
+			return
+		}
 		respond_error(c, http.StatusUnauthorized, "authentication_required", "errors.authentication_required", nil)
 		return
 	}

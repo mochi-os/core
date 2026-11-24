@@ -55,7 +55,8 @@ var api_account_object = sls.FromStringDict(sl.String("mochi.account.object"), s
 
 // networks_tables makes the tables beside a user's accounts: what each hosted
 // account published, who follows it, whom it follows, and the user's own
-// domain blocks.
+// domain blocks. user_upgrade_1 lays user.db with it, so what it lays stays
+// as that step laid it.
 func networks_tables(db *DB) {
 	db.exec("create table if not exists objects (id text not null primary key, account text not null, app text not null default '', type text not null default '', addressing text not null default '', created integer not null, updated integer not null default 0, deleted integer not null default 0)")
 	db.exec("create index if not exists objects_account on objects(account)")
@@ -75,8 +76,15 @@ func networks_tables(db *DB) {
 	// A hosted fediverse account's identifier is its address, written
 	// @name@domain; accounts made before 2026-10-14 held name@domain.
 	db.exec("update accounts set identifier='@'||identifier where type='fediverse' and identifier not like '@%' and data like '%\"hosted\":true%'")
-	// A hosted Bluesky account's repository (repository.go).
-	repository_tables(db)
+	// A hosted Bluesky account's repository, as user_upgrade_1 laid it in
+	// user.db: user_upgrade_6 moves it to the user's networks.db
+	// (networks_upgrade_4), with the requests above.
+	db.exec("create table if not exists repositories (account text not null primary key, did text not null, root text not null default '', head text not null default '', rev text not null default '', created integer not null, updated integer not null default 0)")
+	db.exec("create table if not exists nodes (account text not null, cid text not null, data blob not null, primary key (account, cid))")
+	db.exec("create table if not exists records (account text not null, collection text not null, rkey text not null, cid text not null, created integer not null, updated integer not null default 0, primary key (account, collection, rkey))")
+	db.exec("create table if not exists blobs (account text not null, cid text not null, type text not null default '', size integer not null default 0, created integer not null, primary key (account, cid))")
+	db.exec("create table if not exists waiting (id text not null primary key, account text not null, path text not null, cid text not null default '', sourced integer not null default 0, created integer not null)")
+	db.exec("create index if not exists waiting_account on waiting(account, created)")
 }
 
 // account_acting resolves the account an app acts through: the account

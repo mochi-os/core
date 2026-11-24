@@ -114,7 +114,7 @@ func webmention_here(value string) bool {
 // addresses are not web pages or the target is not here, accepted otherwise
 // and queued to be checked. A mention sent again replaces the one waiting.
 func webmention_accept(c *gin.Context, id string) {
-	if !rate_limit_webmention.allow(c.ClientIP()) {
+	if !rate_limit_webmention.allow(rate_limit_client_key(c)) {
 		c.AbortWithStatus(http.StatusTooManyRequests)
 		return
 	}

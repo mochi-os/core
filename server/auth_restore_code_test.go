@@ -30,10 +30,11 @@ func restore_code_issue(t *testing.T, email string, code string, expires int64) 
 	db_open("db/sessions.db").exec("replace into codes ( code, username, expires ) values ( ?, ?, ? )", code, email, expires)
 }
 
-// restore_tables_create builds the tables user_delete sweeps. A restore that
-// gets past the code gate and then fails on its bundle cleans up the
-// placeholder, and db.exec panics on a missing table, so without these the
-// success path cannot be exercised at all.
+// restore_tables_create builds the tables user_delete reads and sweeps. A
+// restore that gets past the code gate and then fails on its bundle cleans up
+// the placeholder, and user_delete stops at the first table it cannot read or
+// write, leaving the account, so without these the success path cannot be
+// exercised at all.
 func restore_tables_create(t *testing.T) {
 	t.Helper()
 	sessions := db_open("db/sessions.db")
@@ -45,6 +46,7 @@ func restore_tables_create(t *testing.T) {
 	for _, table := range []string{"credentials", "totp", "recovery", "oauth"} {
 		users.exec("create table if not exists " + table + " ( user text not null )")
 	}
+	users.exec("create table if not exists entities (id text not null primary key, private text not null, fingerprint text not null, user text not null, parent text not null default '', class text not null, name text not null, privacy text not null default 'public', data text not null default '', published integer not null default 0)")
 	users.exec("create table if not exists settings ( name text not null primary key, value text not null )")
 	db_open("db/schedule.db").exec("create table if not exists schedule ( id integer primary key, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null )")
 }

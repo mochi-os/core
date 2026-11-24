@@ -146,7 +146,7 @@ func report_name(names map[string]string, address string) string {
 
 // report_notify tells each active administrator of a new report.
 func report_notify(id string, r report) {
-	rows, _ := db_open("db/users.db").rows("select uid from users where role='administrator' and status='active'")
+	rows, _ := db_open("db/users.db").rows("select uid from users where role='administrator' and status='active' and suspended=0")
 	for _, row := range rows {
 		user := user_by_uid(row_string(row, "uid"))
 		if user == nil {

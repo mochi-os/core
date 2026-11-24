@@ -115,8 +115,9 @@ func resolved_host(r *resolved) string {
 	return identifier_host(r.Server)
 }
 
-// identifier_host is the host an identifier names, for the host policy: empty
-// where the identifier names none, as a did:plc does.
+// identifier_host is the host an identifier names, for the host policy, as
+// the transport dials it (url_host): empty where the identifier names none,
+// as a did:plc does, or a host IDNA refuses.
 func identifier_host(identifier string) string {
 	host := ""
 	switch {
@@ -145,7 +146,7 @@ func identifier_host(identifier string) string {
 			host = identifier
 		}
 	}
-	return strings.ToLower(host)
+	return url_host(host)
 }
 
 // resolve_handle_form says whether a string is shaped as a Bluesky handle and
@@ -499,12 +500,16 @@ func resolve_network(ctx context.Context, identifier string) (*resolved, error) 
 			r.Template = template
 		}
 		return r, err
-	} else if resolve_handle_form(identifier) {
+	}
+	// A handle looked up is one that resolves to the identity, which the
+	// identity's own document must still claim for it to be shown.
+	known := ""
+	if resolve_handle_form(identifier) {
 		did, err := resolve_handle(ctx, identifier)
 		if err != nil {
 			return nil, err
 		}
-		identifier = did
+		known, identifier = identifier, did
 	}
 	switch author_network(identifier) {
 	case "fediverse":
@@ -519,7 +524,7 @@ func resolve_network(ctx context.Context, identifier string) (*resolved, error) 
 		}
 		return r, err
 	case "bluesky":
-		return resolve_bluesky(ctx, identifier)
+		return resolve_bluesky(ctx, identifier, known)
 	case "matrix":
 		return resolve_matrix(ctx, identifier)
 	case "xmpp":
@@ -615,11 +620,14 @@ func resolve_refused(ctx context.Context, actor string) *resolved {
 	if !prefixed || m == nil || strings.HasPrefix(rest, "@") {
 		return nil
 	}
-	user, host := m[1], strings.ToLower(m[2])
+	user, host := m[1], url_host(m[2])
+	if host == "" {
+		return nil
+	}
 	if page == "" {
 		page = actor
 	}
-	if host != strings.ToLower(u.Host) {
+	if host != url_host(u.Host) {
 		if confirmed, _, _, err := resolve_webfinger(ctx, user, host); err != nil || confirmed != actor {
 			return nil
 		}
@@ -660,9 +668,25 @@ func resolve_profile(ctx context.Context, r *resolved) {
 }
 
 // resolve_handle turns a Bluesky handle into its DID: the _atproto TXT record
-// of the name, else the well-known file on it.
+// of the name, else the well-known file on it. What it finds is kept for
+// resolve_handle_kept, so the identity's claim to the handle, checked next
+// (resolve_alias), costs no second lookup.
 func resolve_handle(ctx context.Context, handle string) (string, error) {
 	handle = strings.ToLower(strings.TrimSpace(handle))
+	did, err := resolve_handle_lookup(ctx, handle)
+	if err == nil {
+		resolve_lock.Lock()
+		if len(resolve_handles) >= resolve_cache_maximum {
+			resolve_handles = map[string]resolve_entry{}
+		}
+		resolve_handles[handle] = resolve_entry{value: &resolved{Network: "bluesky", ID: did}, expires: time.Now().Add(resolve_handle_success)}
+		resolve_lock.Unlock()
+	}
+	return did, err
+}
+
+// resolve_handle_lookup is resolve_handle's lookup, of a handle folded.
+func resolve_handle_lookup(ctx context.Context, handle string) (string, error) {
 	records, lookup := bluesky_lookup(ctx, "_atproto."+handle)
 	if lookup == nil {
 		for _, record := range records {
@@ -733,6 +757,34 @@ func resolve_handle_kept(ctx context.Context, handle string) (string, error) {
 // can be moved to another identity, so for less than the day a profile is.
 const resolve_handle_success = time.Hour
 
+// resolve_alias is the handle an identity's document claims, its first at://
+// alias, where the claim stands: it has a handle's shape and resolves back to
+// the identity. The document's owner writes the alias freely, so a claim to
+// another's handle is shown as no handle at all, as the protocol has a client
+// show it. known is a handle already resolved to the identity, which needs no
+// lookup again. Under the development switch that admits private addresses a
+// handle may carry a port, as a stand-in server's does.
+func resolve_alias(ctx context.Context, did string, aliases []string, known string) string {
+	for _, alias := range aliases {
+		handle, ok := strings.CutPrefix(alias, "at://")
+		if !ok {
+			continue
+		}
+		handle = strings.ToLower(handle)
+		if !resolve_handle_form(handle) && !(url_allow_private && bluesky_handle_re.MatchString(handle)) {
+			return ""
+		}
+		if handle == strings.ToLower(strings.TrimSpace(known)) {
+			return handle
+		}
+		if resolved, err := resolve_handle_kept(ctx, handle); err == nil && resolved == did {
+			return handle
+		}
+		return ""
+	}
+	return ""
+}
+
 // The actor types: a document of any other type is an object, not a person.
 var resolve_actor_types = map[string]bool{"person": true, "group": true, "service": true, "application": true, "organization": true}
 
@@ -767,8 +819,8 @@ func resolve_activitypub(ctx context.Context, actor string) (*resolved, error) {
 	}
 	host, hostname := "", ""
 	if u, err := url.Parse(actor); err == nil {
-		host = strings.ToLower(u.Host)
-		hostname = strings.ToLower(u.Hostname())
+		host = url_host(u.Host)
+		hostname = url_host(u.Hostname())
 	}
 	// An actor's document must be served by the host its id names, so no
 	// server can claim an id on another domain.
@@ -843,8 +895,10 @@ func resolve_icon(v any) string {
 }
 
 // resolve_bluesky reads the DID document for the account's handle and data
-// server, then its profile record there.
-func resolve_bluesky(ctx context.Context, did string) (*resolved, error) {
+// server, then its profile record there. The handle is shown only where it
+// stands (resolve_alias); known is one already resolved to the identity.
+// Otherwise the person is shown, and their profile linked, by identifier.
+func resolve_bluesky(ctx context.Context, did string, known string) (*resolved, error) {
 	var document struct {
 		AlsoKnownAs []string `json:"alsoKnownAs"`
 		Service     []struct {
@@ -861,14 +915,11 @@ func resolve_bluesky(ctx context.Context, did string) (*resolved, error) {
 	if err := resolve_json(ctx, address, "application/did+ld+json, application/json", &document); err != nil {
 		return nil, err
 	}
-	r := &resolved{Network: "bluesky", Type: "person", Address: did, Host: identifier_host(did), ID: did}
-	for _, known := range document.AlsoKnownAs {
-		if handle, ok := strings.CutPrefix(known, "at://"); ok {
-			r.Address = "@" + handle
-			r.Username = handle
-			r.URL = "https://bsky.app/profile/" + handle
-			break
-		}
+	r := &resolved{Network: "bluesky", Type: "person", Address: did, Host: identifier_host(did), ID: did, URL: "https://bsky.app/profile/" + did}
+	if handle := resolve_alias(ctx, did, document.AlsoKnownAs, known); handle != "" {
+		r.Address = "@" + handle
+		r.Username = handle
+		r.URL = "https://bsky.app/profile/" + handle
 	}
 	// A data server is reached over https, or over http where a development
 	// instance may reach private addresses, as a reference fleet's is.
@@ -964,9 +1015,14 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		// as a feed's follow and reply controls, looks up under the owner's
 		// policy: the owner's blocks, nothing of the visitor, and the budget
 		// for requests to the host that strangers cause, apart from the one
-		// the server's deliveries and its users draw on.
+		// the server's deliveries and its users draw on, the visitor's
+		// address spending its own share of it.
 		user, _ = principal_storage(t)
-		ctx = network_provoking(ctx)
+		address := ""
+		if action, ok := t.Local("action").(*Action); ok && action.web != nil {
+			address = rate_limit_client_ip(action.web)
+		}
+		ctx = network_stranger(ctx, address)
 	}
 	if user == nil {
 		return sl_error(fn, "no user")

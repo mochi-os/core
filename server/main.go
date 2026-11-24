@@ -310,6 +310,7 @@ func main_serve(ready, pending func()) int {
 	go restore_cleanup_orphans()
 	go users_orphans()
 	go sessions_manager()
+	go tokens_manager()
 	go update_manager()
 	// Register the configured [web] domain (if any) before the web server
 	// starts, so a fresh server can serve HTTPS on first boot.

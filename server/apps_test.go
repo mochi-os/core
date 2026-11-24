@@ -352,7 +352,7 @@ func TestAppActiveFor(t *testing.T) {
 
 	// Create users database for user preference tests
 	db := db_open("db/users.db")
-	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active')")
+	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	db.exec("insert into users (uid, username) values ('u1', 'test@example.com')")
 
 	// Create user directory for user.db
@@ -447,7 +447,7 @@ func create_test_cleanup_env(t *testing.T) {
 
 	// Create users database
 	db := db_open("db/users.db")
-	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active')")
+	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 
 	// Save original apps map
 	orig_apps := apps
@@ -937,7 +937,7 @@ func create_test_routing_env(t *testing.T) {
 
 	// Create users database
 	db := db_open("db/users.db")
-	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active')")
+	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	db.exec("insert into users (uid, username) values ('u1', 'user1@example.com')")
 	db.exec("insert into users (uid, username) values ('u2', 'user2@example.com')")
 
@@ -1348,7 +1348,7 @@ func TestUserPrefNonExistentVersion(t *testing.T) {
 
 	// Create users database
 	db := db_open("db/users.db")
-	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active')")
+	db.exec("create table users (id integer primary key, uid text not null default '', username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	db.exec("insert into users (uid, username) values ('u1', 'test@example.com')")
 	os.MkdirAll(data_dir+"/users/1", 0755)
 
@@ -2642,6 +2642,9 @@ func TestCleanupLeavesAVersionReinstalledInTheGrace(t *testing.T) {
 	if err := os.WriteFile(fresh+"/app.json", []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := app_version_mark(fresh); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(fresh, directory); err != nil {
 		t.Fatal(err)
 	}
@@ -2652,6 +2655,39 @@ func TestCleanupLeavesAVersionReinstalledInTheGrace(t *testing.T) {
 	time.Sleep(time.Second)
 	if _, err := os.Stat(directory + "/app.json"); err != nil {
 		t.Error("THE POINT: the delayed delete removed the directory of a version reinstalled during its grace")
+	}
+}
+
+// A directory another install has marked since it was unregistered is not the
+// one the delete was given, though the filesystem still calls it the same
+// file: a reinstall handed the freed inode looks exactly so to os.SameFile.
+func TestCleanupLeavesADirectoryAnotherInstallMarked(t *testing.T) {
+	create_test_cleanup_env(t)
+	directory := data_dir + "/apps/1dC5uGzWLzjPBZCB1HhBx82XXa2rxNeiBmEn6MbVd2gSLzNQWz/1.0"
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := app_version_mark(directory); err != nil {
+		t.Fatal(err)
+	}
+	information, err := os.Stat(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := []app_version_directory{{path: directory, information: information, mark: app_version_marked(directory)}}
+
+	if err := app_version_mark(directory); err != nil {
+		t.Fatal(err)
+	}
+	apps_versions_delete(dirs)
+	if _, err := os.Stat(directory); err != nil {
+		t.Error("THE POINT: the delete removed a directory holding another install's mark")
+	}
+
+	dirs[0].mark = app_version_marked(directory)
+	apps_versions_delete(dirs)
+	if _, err := os.Stat(directory); !os.IsNotExist(err) {
+		t.Errorf("CONTROL: the directory still holding the mark it was unregistered with was kept: %v", err)
 	}
 }
 

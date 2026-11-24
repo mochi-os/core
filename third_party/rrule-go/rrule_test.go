@@ -3,6 +3,7 @@
 package rrule
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -4126,6 +4127,135 @@ func TestRepeatedValuesKeptOnce(t *testing.T) {
 	}
 	if got := uniqueWeekdays([]Weekday{MO, MO.Nth(2), MO}); len(got) != 2 {
 		t.Errorf("uniqueWeekdays = %v", got)
+	}
+}
+
+// rruleWalk runs a bounded iterator to its end, reporting a panic as an
+// error, and answers the occurrences and the steps left.
+func rruleWalk(t *testing.T, name string, option ROption, steps int) (got []time.Time, left int) {
+	t.Helper()
+	r, err := NewRRule(option)
+	if err != nil {
+		t.Errorf("%s: %v", name, err)
+		return nil, steps
+	}
+	defer func() {
+		if failure := recover(); failure != nil {
+			t.Errorf("THE POINT: %s: %v", name, failure)
+		}
+	}()
+	next := r.Bounded(&steps)
+	for value, ok := next(); ok; value, ok = next() {
+		got = append(got, value)
+	}
+	return got, steps
+}
+
+// Changed for Mochi: a BYDAY ordinal past the weeks of a month marks no day,
+// where it indexed outside the year and panicked, and one within it still
+// marks its day.
+func TestByDayOrdinalOutsideTheMonth(t *testing.T) {
+	january := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	march := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name   string
+		option ROption
+	}{
+		{"the 53rd Monday from the end", ROption{Freq: MONTHLY, Byweekday: []Weekday{MO.Nth(-53)}, Dtstart: march}},
+		{"the sixth Monday from the end of January", ROption{Freq: MONTHLY, Byweekday: []Weekday{MO.Nth(-6)}, Dtstart: january}},
+		{"the 53rd Monday", ROption{Freq: MONTHLY, Byweekday: []Weekday{MO.Nth(53)}, Dtstart: march}},
+		{"the 53rd Monday from the end of January", ROption{Freq: YEARLY, Bymonth: []int{1}, Byweekday: []Weekday{MO.Nth(-53)}, Dtstart: january}},
+		{"the sixth Sunday of December", ROption{Freq: YEARLY, Bymonth: []int{12}, Byweekday: []Weekday{SU.Nth(6)}, Dtstart: january}},
+	} {
+		if got, _ := rruleWalk(t, c.name, c.option, 100000); len(got) != 0 {
+			t.Errorf("%s: %d occurrences, first %v", c.name, len(got), got[0])
+		}
+	}
+	got, _ := rruleWalk(t, "the fifth Monday", ROption{Freq: MONTHLY, Count: 3, Byweekday: []Weekday{MO.Nth(5)}, Dtstart: january}, 100000)
+	want := []time.Time{time.Date(2026, 3, 30, 9, 0, 0, 0, time.UTC), time.Date(2026, 6, 29, 9, 0, 0, 0, time.UTC), time.Date(2026, 8, 31, 9, 0, 0, 0, time.UTC)}
+	if !timesEqual(got, want) {
+		t.Errorf("fifth Mondays = %v, want %v", got, want)
+	}
+	got, _ = rruleWalk(t, "the fifth Monday from the end", ROption{Freq: MONTHLY, Count: 3, Byweekday: []Weekday{MO.Nth(-5)}, Dtstart: january}, 100000)
+	want = []time.Time{time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC), time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC), time.Date(2026, 8, 3, 9, 0, 0, 0, time.UTC)}
+	if !timesEqual(got, want) {
+		t.Errorf("fifth Mondays from the end = %v, want %v", got, want)
+	}
+}
+
+// Changed for Mochi: an interval past every year a rule can reach answers its
+// first occurrence alone and ends, where a monthly one wrapped negative and
+// panicked and the others wrapped into a walk through the past.
+func TestIntervalPastTheYears(t *testing.T) {
+	start := time.Date(2026, 1, 31, 9, 0, 0, 0, time.UTC)
+	for _, freq := range []Frequency{YEARLY, MONTHLY, WEEKLY, DAILY, HOURLY, MINUTELY, SECONDLY} {
+		for _, interval := range []int{1 << 62, 1<<63 - 1} {
+			name := fmt.Sprintf("%v every %d", freq, interval)
+			got, left := rruleWalk(t, name, ROption{Freq: freq, Interval: interval, Dtstart: start}, 100000)
+			if len(got) != 1 || got[0] != start {
+				t.Errorf("%s: occurrences %v, want the start alone", name, got)
+			}
+			if left < 99000 {
+				t.Errorf("%s: %d steps spent", name, 100000-left)
+			}
+		}
+	}
+	// An interval within the years still steps by it.
+	got, _ := rruleWalk(t, "every 100 years", ROption{Freq: YEARLY, Interval: 100, Dtstart: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}, 100000)
+	if len(got) != 3 || got[2].Year() != 2200 {
+		t.Errorf("every 100 years = %v", got)
+	}
+}
+
+// Changed for Mochi: each day a period examines is a step, so a rule whose
+// days all fail its filters spends its steps a day at a time and ends, where
+// a yearly one spent one step a year, and a bounded walk that never matched
+// read every day to the year 9999 on a few thousand steps.
+func TestBoundedCountsDays(t *testing.T) {
+	yeardays := append(rang(1, 181), rang(-366, -185)...)
+	never := ROption{Freq: YEARLY, Bymonth: []int{7, 8, 9, 10, 11, 12}, Byyearday: yeardays, Dtstart: time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)}
+	if got, left := rruleWalk(t, "never", never, 300000); len(got) != 0 || left != 0 {
+		t.Errorf("THE POINT: a yearly rule that never matches answered %d occurrences and left %d of 300,000 steps", len(got), left)
+	}
+	// Each step costs no more for a long BYYEARDAY list.
+	began := time.Now()
+	rruleWalk(t, "never", never, 3000000)
+	if elapsed := time.Since(began); elapsed > 400*time.Millisecond {
+		t.Errorf("3,000,000 steps of a long BYYEARDAY list took %v", elapsed)
+	}
+	if _, left := rruleWalk(t, "yearly", ROption{Freq: YEARLY, Count: 3, Dtstart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, 100000); 100000-left < 3*365 {
+		t.Errorf("three years of a yearly rule spent %d steps, want one a day", 100000-left)
+	}
+}
+
+// Changed for Mochi: a BYEASTER list is read only for the offsets that can
+// mark a day, so a long one costs a period no more than a short one.
+func TestEasterListIsBounded(t *testing.T) {
+	began := time.Now()
+	got, left := rruleWalk(t, "easter", ROption{Freq: MONTHLY, Byeaster: rang(1000, 140000), Dtstart: time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)}, 300000)
+	if len(got) != 0 || left != 0 {
+		t.Errorf("offsets past every year answered %d occurrences and left %d steps", len(got), left)
+	}
+	if elapsed := time.Since(began); elapsed > 500*time.Millisecond {
+		t.Errorf("THE POINT: 300,000 steps of 139,000 offsets took %v", elapsed)
+	}
+	// Offsets that cannot mark a day still mark none: the rule is not read as
+	// though it had no BYEASTER.
+	if got, _ := rruleWalk(t, "far", ROption{Freq: YEARLY, Byeaster: []int{1000, -1000}, Dtstart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, 100000); len(got) != 0 {
+		t.Errorf("offsets that mark no day answered %v", got)
+	}
+}
+
+// Changed for Mochi: a rule starting in the year 0 reads that year's masks,
+// where they were never built and the first period indexed an empty one.
+func TestYearZero(t *testing.T) {
+	start := time.Date(0, 3, 1, 9, 0, 0, 0, time.UTC)
+	for _, freq := range []Frequency{YEARLY, MONTHLY, WEEKLY, DAILY} {
+		name := fmt.Sprintf("%v from the year 0", freq)
+		got, _ := rruleWalk(t, name, ROption{Freq: freq, Count: 2, Dtstart: start}, 100000)
+		if len(got) != 2 || got[0] != start {
+			t.Errorf("%s = %v", name, got)
+		}
 	}
 }
 

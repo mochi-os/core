@@ -124,6 +124,7 @@ func TestStepupGateRefusesAnEmptyAccount(t *testing.T) {
 func TestTotpVerifyReachesTheGate(t *testing.T) {
 	setup_replication_test(t)
 	setup_users_test_schema()
+	setup_sessions_test_schema()
 	stepup_gate_reset(t)
 	thread, _ := totp_user(t)
 

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -606,6 +608,7 @@ func TestPasswords(t *testing.T) {
 		t.Error("the Bluesky account did not open by handle")
 	}
 	db_user(alice, "user").account_set("b1", map[string]any{"data": `{"hosted":true,"handle":"alice","domain":"example.com","did":"did:plc:alice"}`})
+	atproto_register("did:plc:alice", "b1", alice)
 	if user, row, _ := password_check("bluesky", "did:plc:alice", sky); user == nil || row["id"] != "b1" {
 		t.Error("the Bluesky account did not open by DID")
 	}
@@ -633,7 +636,15 @@ func TestPasswords(t *testing.T) {
 		t.Error("SCRAM forms for an unknown address")
 	}
 
-	listed := token_list(alice.UID, "app1", "")
+	// Kept under no app, as a sign-in is: the minting app's own list does not
+	// carry it, and the account's Sessions page lists it by its kind.
+	if row, _ := db_open("db/users.db").row("select app from tokens where hash=?", token_hash(phone)); row == nil || row_string(row, "app") != "" {
+		t.Errorf("THE POINT: a minted password is kept under app %q, not under no app", row_string(row, "app"))
+	}
+	if listed := token_list(alice.UID, "app1", ""); len(listed) != 0 {
+		t.Errorf("the minting app's own token list carries its passwords: %v", listed)
+	}
+	listed := token_list_kind(alice, token_password)
 	if len(listed) != 4 || listed[0]["kind"] != token_password || listed[0]["account"] == nil {
 		t.Errorf("listed = %v", listed)
 	}
@@ -643,11 +654,203 @@ func TestPasswords(t *testing.T) {
 	if held, _ := validate(phone, "Bearer", ""); held != nil {
 		t.Error("a password passes as a sign-in token")
 	}
+	// Belonging to no app, it is revoked under the permission that revokes
+	// sessions, not by the app that minted it.
+	if _, err := api_token_delete(thread, fn, sl.Tuple{sl.String(phone)}, nil); err == nil {
+		t.Error("the minting app revoked a password without user/sessions/write")
+	}
+	permission_grant(alice, "app1", "user/sessions/write")
 	if value, err := api_token_delete(thread, fn, sl.Tuple{sl.String(phone)}, nil); err != nil || value != sl.True {
 		t.Fatalf("delete = %v %v", value, err)
 	}
 	if user, _, _ := password_check("fediverse", "alice@example.com", phone); user != nil {
 		t.Error("a revoked password opened the account")
+	}
+}
+
+// TestSigninTakedown: no AT Protocol client signs in to a hosted Bluesky
+// account the owner has taken down: the consent page does not offer it and
+// cannot approve it, a code given before is not exchanged, and a refresh
+// token renews nothing but waits, so the session goes on once the account is
+// restored.
+func TestSigninTakedown(t *testing.T) {
+	alice := create_signin_test_env(t)
+	f := create_bluesky_client_fake(t)
+	verifier := strings.Repeat("t", 43)
+	form := "client_id=" + url.QueryEscape(f.id) + "&redirect_uri=" + url.QueryEscape(f.server.URL+"/cb") + "&response_type=code&scope=" + url.QueryEscape(bluesky_scope) + "&state=td&code_challenge=" + oauth_challenge(verifier) + "&code_challenge_method=S256"
+	consent := func() string {
+		t.Helper()
+		w, pushed := signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+		if w.Code == 400 && pushed["error"] == "use_dpop_nonce" {
+			bluesky_nonce_set("example.com", w.Header().Get("DPoP-Nonce"))
+			w, pushed = signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+		}
+		if w.Code != 201 {
+			t.Fatalf("push: %d %v", w.Code, pushed)
+		}
+		w, _ = signin_call("GET", "/oauth/authorize?client_id="+url.QueryEscape(f.id)+"&request_uri="+url.QueryEscape(pushed["request_uri"].(string)), "", nil)
+		return consent_id(t, w)
+	}
+	exchange := func(code string) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		return signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape(f.server.URL+"/cb")+"&client_id="+url.QueryEscape(f.id)+"&code_verifier="+verifier, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+	}
+	refresh := func(token string) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		return signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+token+"&client_id="+url.QueryEscape(f.id), map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+	}
+	offered := func(id string) bool {
+		t.Helper()
+		request := decoded(t)(api_oauth_request(login_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String(id)}, nil))
+		accounts, _ := request["accounts"].([]any)
+		for _, account := range accounts {
+			if account.(map[string]any)["id"] == "b1" {
+				return true
+			}
+		}
+		return false
+	}
+	takedown := func(down bool) {
+		atproto_takedown(alice, account_hosted_get(alice, "b1"), down)
+	}
+
+	// A session made while the account is up, and a code given then.
+	id := consent()
+	if !offered(id) {
+		t.Fatal("CONTROL: the account is not offered")
+	}
+	code, _ := approve(t, alice, id, "b1", "")
+	w, token := exchange(code)
+	if w.Code != 200 || token["refresh_token"] == nil {
+		t.Fatalf("CONTROL: token = %d %v", w.Code, token)
+	}
+	code, _ = approve(t, alice, consent(), "b1", "")
+
+	takedown(true)
+	if w, answer := exchange(code); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("THE POINT: a code given before the takedown = %d %v", w.Code, answer)
+	}
+	id = consent()
+	if offered(id) {
+		t.Error("THE POINT: the consent page offers an account taken down")
+	}
+	if _, err := api_oauth_approve(login_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String(id), sl.String("b1")}, nil); err == nil {
+		t.Error("THE POINT: a sign-in to an account taken down was approved")
+	}
+	if w, answer := refresh(token["refresh_token"].(string)); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("THE POINT: a refresh of an account taken down = %d %v", w.Code, answer)
+	}
+
+	takedown(false)
+	if w, answer := refresh(token["refresh_token"].(string)); w.Code != 200 {
+		t.Errorf("restored, the refresh = %d %v", w.Code, answer)
+	}
+}
+
+// TestAccountByDid: a hosted Bluesky account is found by its DID through the
+// registry of the identities the server holds, reading no user's accounts to
+// look: an account whose DID no entry names is not found, nor one an entry
+// names under another DID, nor one of a user not active. A password that is
+// not a minted one is refused before the address is looked for.
+func TestAccountByDid(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	if user, row := account_by_did(did); user == nil || row["id"] != "b1" {
+		t.Fatalf("CONTROL: the registered account = %v %v", user, row)
+	}
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b7', 'bluesky', '', 'seven.example.com', ?, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "seven", "domain": "example.com", "did": "did:plc:sevensevensevensevenseve"}))
+	if user, row := account_by_did("did:plc:sevensevensevensevenseve"); user != nil {
+		t.Errorf("THE POINT: an account no entry names was found by reading the user's accounts: %v", row)
+	}
+	networks_database().exec("insert into identities (did, account, user, created) values ('did:plc:strayedstrayedstrayedstra', 'b1', ?, 1)", alice.UID)
+	if user, _ := account_by_did("did:plc:strayedstrayedstrayedstra"); user != nil {
+		t.Error("an entry naming an account of another DID was taken")
+	}
+	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
+	if user, _ := account_by_did(did); user != nil {
+		t.Error("the account of a user not active was found")
+	}
+	db_open("db/users.db").exec("update users set status='active' where uid=?", alice.UID)
+
+	prefix := filepath.Join(data_dir, "users", alice.UID) + string(os.PathSeparator)
+	opened := func() bool {
+		databases_lock.Lock()
+		defer databases_lock.Unlock()
+		for _, db := range databases {
+			if strings.HasPrefix(db.path, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	db_purge_prefix(filepath.Join("users", alice.UID))
+	if opened() {
+		t.Fatal("CONTROL: the user's databases are still open")
+	}
+	if user, _, _ := password_check("bluesky", did, "not-minted"); user != nil {
+		t.Fatal("a password not minted opened the account")
+	}
+	if opened() {
+		t.Error("THE POINT: a password not minted had the account looked for")
+	}
+	if user, _, _ := password_check("bluesky", did, "mochi-wrong"); user != nil || !opened() {
+		t.Errorf("CONTROL: a password shaped as a minted one = %v, looked for %v", user, opened())
+	}
+}
+
+// TestSigninScopesCheck: what each scope a client holds covers. On the AT
+// Protocol transition:generic covers the account's data, rpc: and repo:
+// scopes, but not the chat service's methods, which transition:chat.bsky
+// covers; an rpc: scope covers the methods and service it names, by name or
+// "*", but never every method of every service; a blob: scope covers the
+// media types it names, an upload of no declared type only under */*; and no
+// scope covers every other.
+func TestSigninScopesCheck(t *testing.T) {
+	timeline := xrpc_rpc("app.bsky.feed.getTimeline", "did:web:api.bsky.app#bsky_appview")
+	messages := xrpc_rpc("chat.bsky.convo.getMessages", "did:web:api.bsky.chat#bsky_chat")
+	for _, c := range []struct {
+		held   string
+		scope  string
+		covers bool
+	}{
+		{"read", "read:statuses", true},
+		{"read", "write:statuses", false},
+		{"urn:matrix:client:api:*", "urn:matrix:client:api:guest", true},
+		{"repo:*", "repo:app.bsky.feed.post", true},
+		{"transition:generic", timeline, true},
+		{"transition:generic", "repo:*", true},
+		{"transition:generic", messages, false},
+		{"transition:chat.bsky", messages, true},
+		{"transition:chat.bsky", timeline, false},
+		{"rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app%23bsky_appview", timeline, true},
+		{"rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app%23bsky_appview", xrpc_rpc("app.bsky.feed.getFeed", "did:web:api.bsky.app#bsky_appview"), false},
+		{"rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app%23bsky_appview", xrpc_rpc("app.bsky.feed.getTimeline", "did:web:evil.example#bsky_appview"), false},
+		{"rpc:*?aud=did:web:api.bsky.app%23bsky_appview", timeline, true},
+		{"rpc:app.bsky.feed.getTimeline?aud=*", timeline, true},
+		{"rpc?lxm=app.bsky.feed.getFeed&lxm=app.bsky.feed.getTimeline&aud=*", timeline, true},
+		{"rpc:*?aud=*", timeline, false},
+		{"rpc:*", timeline, false},
+		{"rpc", timeline, false},
+		{"*", timeline, false},
+		{"*", messages, false},
+		{"transition", "transition:chat.bsky", false},
+		{"transition", "transition:generic", false},
+		{"transition:generic", "blob:image/png", true},
+		{"blob:*/*", "blob:image/png", true},
+		{"blob:*/*", "blob:*/*", true},
+		{"blob:image/*", "blob:image/png", true},
+		{"blob:image/*", "blob:video/mp4", false},
+		{"blob:image/*", "blob:*/*", false},
+		{"blob:image/png", "blob:image/png", true},
+		{"blob:image/png", "blob:image/jpeg", false},
+		{"blob?accept=video/*&accept=image/*", "blob:image/png", true},
+		{"blob?accept=video/*", "blob:image/png", false},
+		{"blob", "blob:image/png", false},
+		{"repo:*", "blob:image/png", false},
+	} {
+		if got := signin_scopes_check(&Token{Scopes: []string{c.held}}, c.scope); got != c.covers {
+			t.Errorf("THE POINT: %q covering %q = %v, want %v", c.held, c.scope, got, c.covers)
+		}
 	}
 }
 

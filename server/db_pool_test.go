@@ -8,9 +8,11 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -531,5 +533,86 @@ func TestAConnectionDoesNotLayAGoneDatabaseAgain(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("THE POINT: a new connection laid the removed database again: %v", err)
+	}
+}
+
+// TestAReadOnlyOpenReadsTheFileItNames: a "file:" name ends its path at a "?"
+// and drops what follows a "#", so a read-only open of a database whose name
+// holds either read another file - one it made, as the mode had gone with the
+// rest of the name - instead (db_source_read): a restore's version check, a
+// snapshot's quick check and its copy.
+func TestAReadOnlyOpenReadsTheFileItNames(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "odd?name#1.db")
+	// A plain name is no URI, so this makes the file as named.
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{"create table notes (body text)", "insert into notes (body) values ('kept')", "pragma user_version=7"} {
+		if _, err := raw.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw.Close()
+	stray := func(why string) {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join(directory, "odd")); !os.IsNotExist(err) {
+			t.Errorf("THE POINT: %s made another file for the name: %v", why, err)
+		}
+	}
+
+	if version, err := restore_db_version(path); err != nil || version != 7 {
+		t.Errorf("THE POINT: the restore's version check read %d (%v), want 7", version, err)
+	}
+	stray("the restore's version check")
+	if result, ran := db_quick_check(path); !ran || result != "ok" {
+		t.Errorf("the quick check answered %q, ran %v", result, ran)
+	}
+	stray("the quick check")
+	copied := filepath.Join(t.TempDir(), "copy.db")
+	if _, err := snapshot_copy_db(path, copied); err != nil {
+		t.Fatalf("THE POINT: the copy failed: %v", err)
+	}
+	stray("the copy")
+	check, err := sql.Open("sqlite3", copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	var body string
+	if err := check.QueryRow("select body from notes").Scan(&body); err != nil || body != "kept" {
+		t.Errorf("THE POINT: the copy holds %q (%v), not the named database", body, err)
+	}
+	if source := db_source_read(path); !strings.HasPrefix(source, "file:") || !strings.HasSuffix(source, "%3fname%231.db?mode=ro") {
+		t.Errorf("db_source_read named the file as %q", source)
+	}
+}
+
+// TestABundlesSchemaCheckReadsTheFileItNames: a restored bundle's file whose
+// name holds "?" or "#" is checked itself. Unescaped, the name ended at the
+// "?", the check opened a fresh empty file, found nothing in its schema and
+// passed, and the real file - a trigger in it - went in place unchecked.
+func TestABundlesSchemaCheckReadsTheFileItNames(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "odd?name#1.db")
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"create table notes (body text)",
+		"create trigger planted after insert on notes begin delete from notes; end",
+	} {
+		if _, err := raw.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw.Close()
+	if err := database_schema_plain(path); err == nil {
+		t.Error("THE POINT: the schema check passed a file holding a trigger")
+	}
+	if _, err := os.Stat(filepath.Join(directory, "odd")); !os.IsNotExist(err) {
+		t.Errorf("the schema check made another file for the name: %v", err)
 	}
 }

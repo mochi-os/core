@@ -5,7 +5,8 @@
 
 // Tests for the two tables the log package keys on caller-supplied strings:
 // log_repeat_state, keyed per format an app may vary, and warn_email_state,
-// which warn_application keys on the app so it is bounded by installed apps.
+// which warn_application_email keys on the app so it is bounded by installed
+// apps.
 
 package main
 
@@ -111,10 +112,10 @@ func TestWarnApplicationKeysOnTheApp(t *testing.T) {
 		t.Fatalf("reading log.go: %v", err)
 	}
 	body := string(source)
-	// The throttle lives in warn_application_email, which warn_application and
-	// sl_log both call. sl_log needs it separately because it formats and
-	// escapes the line itself - the app supplies the values as well as the
-	// format - so it cannot hand text back to something that formats again.
+	// The throttle lives in warn_application_email, which sl_log calls. It is
+	// separate because sl_log formats and escapes the line itself - the app
+	// supplies the values as well as the format - so it cannot hand text back
+	// to something that formats again.
 	start := strings.Index(body, "func warn_application_email(")
 	if start < 0 {
 		t.Fatal("warn_application_email not found in log.go")
@@ -129,9 +130,9 @@ func TestWarnApplicationKeysOnTheApp(t *testing.T) {
 		t.Error("the app warning email does not key its throttle on the app; keyed on the message, an app varying its text sends a mail per call because every fresh key is a first occurrence")
 	}
 
-	// And both entry points must route through it, or one of them regains the
-	// unbounded behaviour on its own.
-	for _, caller := range []string{"func warn_application(", "func sl_log("} {
+	// And the entry point must route through it, or it regains the unbounded
+	// behaviour.
+	for _, caller := range []string{"func sl_log("} {
 		at := strings.Index(body, caller)
 		if at < 0 {
 			t.Fatalf("%s not found in log.go", caller)

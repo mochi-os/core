@@ -827,7 +827,7 @@ func TestWriteStreamMarksABrokenRelay(t *testing.T) {
 	t.Cleanup(stream_bytes_reset)
 	probe, _ := gin.CreateTestContext(httptest.NewRecorder())
 	probe.Request = httptest.NewRequest("GET", "/people/entity/-/avatar", nil)
-	client := "/" + rate_limit_client_ip(probe)
+	client := "/" + rate_limit_client_key(probe)
 	svg := `<svg xmlns="http://www.w3.org/2000/svg"></svg>`
 	closer := func(body string) io.ReadCloser { return &write_stream_closer{Reader: strings.NewReader(body)} }
 	reset := "stream reset: connection closed: read tcp 192.0.2.1:4001->192.0.2.2:4001: read: connection reset by peer"

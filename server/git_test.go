@@ -716,6 +716,87 @@ func TestGitReadAccessControl(t *testing.T) {
 	}
 }
 
+// TestGitWriteCollaboratorReads: the repositories app gives a collaborator a
+// single write allow and counts write as carrying read, so a write grant is a
+// read grant to core's read paths too - a clone or fetch over Smart HTTP, and
+// every mochi.git read behind git_can_read. They asked for read alone, so a
+// write collaborator on a private repository could push and not clone. Write
+// stays write: a reader still cannot push.
+func TestGitWriteCollaboratorReads(t *testing.T) {
+	owner, _ := create_git_test_env(t)
+	db_create()
+	repo := "collaborated"
+
+	writer := &User{UID: "u-writer", Role: "user"}
+	reader := &User{UID: "u-reader", Role: "user"}
+	stranger := &User{UID: "u-stranger", Role: "user"}
+	identities := map[*User]string{
+		owner:    "12OwnerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		writer:   "12WriterBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+		reader:   "12ReaderDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+		stranger: "12NobodyCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+	}
+	users := db_open("db/users.db")
+	for u, identity := range identities {
+		users.exec("insert into users (uid, username, role, status) values (?, ?, 'user', 'active')", u.UID, u.UID+"@example.com")
+		users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'person', ?)", identity, fingerprint(identity), u.UID, u.UID)
+	}
+	if err := git_init(owner, test_app, repo); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+
+	// As the repositories app leaves a private repository with a collaborator
+	// and a reader: the owner holds "*", anyone is denied read.
+	db := db_app_system(owner, test_app)
+	if db == nil {
+		t.Fatal("db_app_system returned nil")
+	}
+	defer db.close()
+	db.access_setup()
+	resource := "repository/" + repo
+	db.access_upsert(identities[owner], resource, "*", 1, identities[owner])
+	db.access_upsert(identities[writer], resource, "write", 1, identities[owner])
+	db.access_upsert(identities[reader], resource, "read", 1, identities[owner])
+	db.access_upsert("*", resource, "read", 0, identities[owner])
+
+	thread := &sl.Thread{}
+	thread.SetLocal("user", writer)
+	thread.SetLocal("owner", owner)
+	thread.SetLocal("app", test_app)
+	if !git_can_read(thread, owner, test_app, repo) {
+		t.Error("THE POINT: git_can_read refused a write collaborator")
+	}
+
+	gin.SetMode(gin.TestMode)
+	refs := func(u *User, service string) int {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("GET", "/x/git/info/refs?service="+service, nil)
+		if !git_http_handler(c, test_app, owner, u, &Entity{ID: repo, Class: "repository"}, "info/refs") {
+			t.Fatal("handler did not handle the request")
+		}
+		return recorder.Code
+	}
+	cases := []struct {
+		name    string
+		user    *User
+		service string
+		want    int
+	}{
+		{"THE POINT: a write collaborator clones", writer, "git-upload-pack", http.StatusOK},
+		{"a write collaborator pushes", writer, "git-receive-pack", http.StatusOK},
+		{"a reader clones", reader, "git-upload-pack", http.StatusOK},
+		{"a reader does not push", reader, "git-receive-pack", http.StatusNotFound},
+		{"a stranger does not clone", stranger, "git-upload-pack", http.StatusNotFound},
+		{"an anonymous caller does not clone", nil, "git-upload-pack", http.StatusUnauthorized},
+	}
+	for _, c := range cases {
+		if got := refs(c.user, c.service); got != c.want {
+			t.Errorf("%s: info/refs for %s answered %d, want %d", c.name, c.service, got, c.want)
+		}
+	}
+}
+
 // The upload-pack negotiation section follows the want section: "have" lines
 // with interleaved flush packets, ended by "done" (final round) or end of body
 // (exploratory round). A pkt-line is "%04x" length-prefixed.

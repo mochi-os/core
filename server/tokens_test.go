@@ -7,6 +7,7 @@
 package main
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -526,5 +527,80 @@ func TestTokenListAndDeleteShareDeviceCredentials(t *testing.T) {
 	}
 	if token_lookup(phone) == nil || token_lookup(ics) == nil {
 		t.Error("the other tokens did not survive")
+	}
+}
+
+// TestTokensSweep: the hourly sweep deletes the sign-ins that have ended,
+// with their records of use: a Bluesky app's session abandoned past what its
+// refresh token lasts, and one with no refresh token once it expired. A
+// session whose refresh token can still renew it stays, as does every
+// sign-in that never expires, an app's own token and a minted password.
+func TestTokensSweep(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	users, sessions := db_open("db/users.db"), db_open("db/sessions.db")
+	abandoned, _ := xrpc_signin(t, alice)
+	renewable, _ := xrpc_signin(t, alice)
+	live, _ := xrpc_signin(t, alice)
+	users.exec("update tokens set created=?, expires=? where hash=?", now()-xrpc_refresh_lifetime-xrpc_access_lifetime-60, now()-xrpc_refresh_lifetime-60, token_hash(abandoned))
+	users.exec("update tokens set expires=? where hash=?", now()-86400, token_hash(renewable))
+	row := func(name string, expires int64, refresh string, kind string) string {
+		hash := token_hash(name)
+		users.exec("insert into tokens (hash, user, app, name, scopes, created, expires, kind, account, network, refresh) values (?, ?, '', ?, '[]', ?, ?, ?, 'b1', 'bluesky', ?)", hash, alice.UID, name, now()-200*86400, expires, kind, refresh)
+		sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?)", hash, alice.UID, now()-200*86400)
+		return hash
+	}
+	expired := row("lemmy-expired", now()-1, "", token_signin)
+	lasting := row("fediverse-lasting", 0, "", token_signin)
+	refreshing := row("matrix-lasting", 0, token_hash("refresh"), token_signin)
+	current := row("lemmy-current", now()+600, "", token_signin)
+	own := row("app-expired", now()-86400, "", "")
+	password := row("password", 0, "", token_password)
+	var made Token
+	users.scan(&made, "select password from tokens where hash=?", token_hash(abandoned))
+
+	tokens_sweep()
+	held := func(hash string) bool {
+		found, _ := users.exists("select 1 from tokens where hash=?", hash)
+		return found
+	}
+	used := func(hash string) bool {
+		found, _ := sessions.exists("select 1 from accesses where hash=?", hash)
+		return found
+	}
+	for name, hash := range map[string]string{"an abandoned session": token_hash(abandoned), "an expired sign-in with no refresh token": expired} {
+		if held(hash) || used(hash) {
+			t.Errorf("THE POINT: %s outlived the sweep (row %v, use %v)", name, held(hash), used(hash))
+		}
+	}
+	for name, hash := range map[string]string{"a session its refresh token can renew": token_hash(renewable), "a live session": token_hash(live), "a sign-in that never expires": lasting, "a sign-in with a refresh token that never expires": refreshing, "an unexpired sign-in": current, "an app's own token": own, "a minted password": password} {
+		if !held(hash) || !used(hash) {
+			t.Errorf("%s was swept (row %v, use %v)", name, held(hash), used(hash))
+		}
+	}
+	if made.Password == "" || !held(made.Password) {
+		t.Errorf("the password an abandoned session was made with went with it: %q", made.Password)
+	}
+}
+
+// TestXrpcDeleteSession: a session an app signs out of goes with its record
+// of use, by its access token or its refresh token.
+func TestXrpcDeleteSession(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	sessions := db_open("db/sessions.db")
+	for _, by := range []string{"access", "refresh"} {
+		access, refresh := xrpc_signin(t, alice)
+		token := access
+		if by == "refresh" {
+			token = refresh
+		}
+		if w, _ := xrpc_call(t, "POST", "com.atproto.server.deleteSession", token, nil, nil); w.Code != http.StatusOK {
+			t.Fatalf("deleteSession = %d", w.Code)
+		}
+		if found, _ := db_open("db/users.db").exists("select 1 from tokens where hash=?", token_hash(access)); found {
+			t.Errorf("deleted by its %s token, the session is held", by)
+		}
+		if found, _ := sessions.exists("select 1 from accesses where hash=?", token_hash(access)); found {
+			t.Errorf("THE POINT: deleted by its %s token, the session's record of use is kept", by)
+		}
 	}
 }

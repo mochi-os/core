@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sl "go.starlark.net/starlark"
@@ -351,7 +352,7 @@ func storage_holder(path string) string {
 // outside every user's.
 func storage_owner(path string) string {
 	users := filepath.Join(data_dir, "users")
-	for _, base := range []string{users, storage_resolved(users)} {
+	for _, base := range []string{users, storage_users(users)} {
 		relative, err := filepath.Rel(base, path)
 		if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 			continue
@@ -362,13 +363,32 @@ func storage_owner(path string) string {
 	return ""
 }
 
-// storage_resolved answers a path with its links resolved, as a repository's
-// filesystem names its root, or the path itself.
-func storage_resolved(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
+// storage_resolution is a data directory's users folder and that folder with
+// its links resolved (storage_users).
+type storage_resolution struct {
+	users    string
+	resolved string
+}
+
+// storage_resolutions holds the last users folder storage_users resolved.
+var storage_resolutions atomic.Pointer[storage_resolution]
+
+// storage_users answers users, the data directory's users folder, with its
+// links resolved, as a repository's filesystem names its root, or users
+// itself. storage_owner is asked for every entry a restore unpacks and every
+// folder a push makes, so the folder is resolved once for each data directory
+// and kept; a folder that does not resolve yet is not kept, and a data
+// directory changed since (a test's) is resolved afresh.
+func storage_users(users string) string {
+	if kept := storage_resolutions.Load(); kept != nil && kept.users == users {
+		return kept.resolved
 	}
-	return path
+	resolved, err := filepath.EvalSymlinks(users)
+	if err != nil {
+		return users
+	}
+	storage_resolutions.Store(&storage_resolution{users: users, resolved: resolved})
+	return resolved
 }
 
 // storage_stat answers a file's information, or nil.

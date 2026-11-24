@@ -113,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 41
+	schema_version = 43
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -335,6 +335,7 @@ func db_create(names ...string) {
 		users.exec("create index if not exists tokens_user on tokens(user)")
 		users.exec("create index if not exists tokens_password on tokens(password)")
 		users.exec("create index if not exists tokens_app on tokens(app)")
+		users.exec("create index if not exists tokens_expires on tokens(expires)")
 
 		// Handles: the names behind hosted accounts on other networks, one
 		// namespace per domain (handles.go). Here beside users and entities because
@@ -601,14 +602,14 @@ func db_count(db *DB) {
 // db_user_steps are the versioned steps of each per-user database, by name. A
 // name with none is a file core keeps no tables in.
 var db_user_steps = map[string][]func(*DB) error{
-	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5},
+	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5, user_upgrade_6},
 	"notifications": {notifications_upgrade_1},
 	"networks":      networks_steps,
 }
 
 // networks_steps are the per-user networks.db's, named apart for
 // user_upgrade_3, which opens that file.
-var networks_steps = []func(*DB) error{networks_upgrade_1, networks_upgrade_2, networks_upgrade_3}
+var networks_steps = []func(*DB) error{networks_upgrade_1, networks_upgrade_2, networks_upgrade_3, networks_upgrade_4}
 
 // user_upgrade_1 lays user.db as it was when it gained a version, and makes
 // once the changes it used to make on every open: the column additions, the
@@ -777,6 +778,142 @@ func user_upgrade_5(db *DB) error {
 	return db.exec_e("create unique index if not exists objects_key on objects(account, key) where key!='' and deleted=0")
 }
 
+// user_upgrade_6 moves the hosted Bluesky repositories, and the answers kept
+// for what each account published under an app's key, out of user.db into the
+// user's networks.db (networks_upgrade_4): each table's rows as they are, a
+// repository's nodes becoming its blocks there, counted across, and the
+// tables dropped. Tables with no rows go with nothing to move, as on a file
+// whose first step laid them empty.
+func user_upgrade_6(db *DB) error {
+	moves := []struct{ from, to string }{{"repositories", "repositories"}, {"nodes", "blocks"}, {"records", "records"}, {"blobs", "blobs"}, {"waiting", "waiting"}, {"requests", "requests"}}
+	var held []string
+	filled := false
+	for _, move := range moves {
+		found, err := db.exists("select 1 from sqlite_master where type='table' and name=?", move.from)
+		if err != nil {
+			return err
+		}
+		if !found {
+			continue
+		}
+		held = append(held, move.from)
+		full, err := db.exists("select 1 from " + move.from + " limit 1")
+		if err != nil {
+			return err
+		}
+		filled = filled || full
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	if filled {
+		if db.user == nil {
+			return fmt.Errorf("user.db holds hosted Bluesky repositories but names no user")
+		}
+		networks := db_user_file(db.user, "networks", networks_steps)
+		if networks == nil {
+			return fmt.Errorf("the user's networks.db could not be opened")
+		}
+		defer networks.close()
+		for _, move := range moves {
+			if !slices.Contains(held, move.from) {
+				continue
+			}
+			if err := user_upgrade_6_copy(db, networks, move.from, move.to); err != nil {
+				return fmt.Errorf("%s: %w", move.from, err)
+			}
+		}
+	}
+	for _, table := range held {
+		if err := db.exec_e("drop table " + table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// user_upgrade_6_copy copies a table's rows from user.db to the user's
+// networks.db with their columns' types, a thousand to a transaction, and
+// checks the count that arrived.
+func user_upgrade_6_copy(db *DB, networks *DB, from string, to string) error {
+	wanted := map[string]bool{}
+	columns, err := networks.rows("select name from pragma_table_info(?)", to)
+	if err != nil {
+		return err
+	}
+	for _, column := range columns {
+		wanted[row_string(column, "name")] = true
+	}
+	held, err := db.rows("select name from pragma_table_info(?)", from)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, column := range held {
+		if name := row_string(column, "name"); wanted[name] {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("no columns in common with %s", to)
+	}
+	count := db.integer("select count(*) from " + from)
+	rows, err := db.internal.Query("select " + strings.Join(names, ", ") + " from " + from + " order by rowid")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	insert := "insert or ignore into " + to + " (" + strings.Join(names, ", ") + ") values (" + strings.TrimSuffix(strings.Repeat("?, ", len(names)), ", ") + ")"
+	var tx *sql.Tx
+	pending := 0
+	finish := func() error {
+		if tx == nil {
+			return nil
+		}
+		err := tx.Commit()
+		tx, pending = nil, 0
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
+	for rows.Next() {
+		values := make([]any, len(names))
+		pointers := make([]any, len(names))
+		for i := range values {
+			pointers[i] = &values[i]
+		}
+		if err := rows.Scan(pointers...); err != nil {
+			return err
+		}
+		if tx == nil {
+			if tx, err = networks.internal.BeginTx(context.Background(), db_transaction_options); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(insert, values...); err != nil {
+			return err
+		}
+		if pending++; pending == 1000 {
+			if err := finish(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := finish(); err != nil {
+		return err
+	}
+	if moved := networks.integer("select count(*) from " + to); moved < count {
+		return fmt.Errorf("%d rows in user.db, %d in networks.db", count, moved)
+	}
+	return nil
+}
+
 // networks_upgrade_1 lays a user's own networks.db: what is theirs on the
 // other networks, written as their accounts and their clients work, so it
 // stays out of user.db and the data there that must never be lost; what is
@@ -852,6 +989,33 @@ func networks_upgrade_3(db *DB) error {
 		"create table if not exists sent (account text not null, key text not null, event text not null, created integer not null, primary key (account, key))",
 		"create index if not exists sent_event on sent(event)",
 		"create table if not exists notices (account text not null primary key, room text not null, created integer not null)",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// networks_upgrade_4 lays the user's hosted Bluesky repositories, which
+// user_upgrade_6 moves here from user.db (repository.go): each repository's
+// row; its blocks - commits, tree nodes and records - by content id; the index
+// of its records, with the records each content id is, for the check that a
+// block is still named; its blobs, with the accounts naming each; the
+// operations waiting for the relay's budget; an import's blocks while they are
+// checked; and what each publish under an app's key answered (atproto.go).
+func networks_upgrade_4(db *DB) error {
+	for _, statement := range []string{
+		"create table if not exists repositories (account text not null primary key, did text not null, root text not null default '', head text not null default '', rev text not null default '', created integer not null, updated integer not null default 0)",
+		"create table if not exists blocks (account text not null, cid text not null, data blob not null, primary key (account, cid))",
+		"create table if not exists records (account text not null, collection text not null, rkey text not null, cid text not null, created integer not null, updated integer not null default 0, primary key (account, collection, rkey))",
+		"create index if not exists records_cid on records(account, cid)",
+		"create table if not exists blobs (account text not null, cid text not null, type text not null default '', size integer not null default 0, created integer not null, primary key (account, cid))",
+		"create index if not exists blobs_cid on blobs(cid)",
+		"create table if not exists waiting (id text not null primary key, account text not null, path text not null, cid text not null default '', sourced integer not null default 0, created integer not null)",
+		"create index if not exists waiting_account on waiting(account, created)",
+		"create table if not exists imports (account text not null, cid text not null, data blob not null, primary key (account, cid))",
+		"create table if not exists requests (account text not null, key text not null, result text not null, created integer not null, primary key (account, key))",
 	} {
 		if err := db.exec_e(statement); err != nil {
 			return err
@@ -1765,6 +1929,17 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 		return db, false, true
 	}
 
+	// Made, opened and cached under the owner's storage lock, and only while
+	// they have an account: an opener that passed the check above before a
+	// purge forgot the user would otherwise cache its handle after the purge's
+	// db_purge_prefix, and the handle's next connection lay -wal and -shm in
+	// the directory being removed. A server-wide database holds nothing.
+	release := storage_hold(owner)
+	defer release()
+	if user_absent(owner) {
+		return db_absent(key, path), false, false
+	}
+
 	created := false
 	if !file_exists(path) {
 		//debug("Database creating %q", path)
@@ -1823,20 +1998,30 @@ func db_open_work(file string, keys ...string) (*DB, bool, bool) {
 // database where it was. db_open_work makes every file first (db_file_make),
 // so nothing else creates one; without this, a pool's lazy first connection
 // for a user whose purge was emptying their directory made the file again
-// and left the directory behind (user_purge_local). The characters a URI
+// and left the directory behind (user_delete). The characters a URI
 // reads as its own are written escaped.
 func db_source(path string) string {
-	escaped := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(path))
-	return "file:" + escaped + "?mode=rw"
+	return "file:" + db_escaped(path) + "?mode=rw"
+}
+
+// db_source_read is db_source for a read-only open of path, escaped the same
+// way: a "?" or "#" in a name otherwise ends the path there, and opens another
+// file or none. A caller adds its own "&_pragma=" parameters.
+func db_source_read(path string) string {
+	return "file:" + db_escaped(path) + "?mode=ro"
+}
+
+// db_escaped is path as a "file:" URI names it, the characters a URI reads as
+// its own written escaped.
+func db_escaped(path string) string {
+	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(filepath.ToSlash(path))
 }
 
 // db_file_make makes a new database's directory and file, answering whether
 // this call made the file. One in a user's storage is made under their
-// storage lock, and refused with error_user_absent when the uid has no account
-// (storage_hold).
+// storage lock, which the caller holds (db_open_work), and refused with
+// error_user_absent when the uid has no account (storage_hold).
 func db_file_make(owner, path string) (bool, error) {
-	release := storage_hold(owner)
-	defer release()
 	if user_absent(owner) {
 		return false, error_user_absent
 	}
@@ -2066,6 +2251,10 @@ func db_upgrade() {
 			db_upgrade_40()
 		case 41:
 			db_upgrade_41()
+		case 42:
+			db_upgrade_42()
+		case 43:
+			db_upgrade_43()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4445,6 +4634,30 @@ func db_upgrade_41() {
 		queue.exec("alter table queue add column sequence integer not null default 0")
 	}
 	queue.exec("create index if not exists queue_stream on queue (from_entity, to_entity, service, priority, sequence)")
+}
+
+// db_upgrade_42 indexes users.db's tokens by when they expire, for the hourly
+// sweep of ended sign-ins (tokens_sweep). db_create lays the same index for
+// new installs.
+func db_upgrade_42() {
+	users := db_open("db/users.db")
+	if found, _ := users.exists("select 1 from sqlite_master where type='table' and name='tokens'"); !found {
+		return
+	}
+	users.exec("create index if not exists tokens_expires on tokens(expires)")
+}
+
+// db_upgrade_43 lays the Bluesky identity operations signed and waiting for
+// the directory, a tombstone above all, which plc_resend sends until the
+// directory takes them, and each identity's head, the last operation the
+// directory took from this server, which a tombstone follows where the
+// directory cannot be read (plc.go). plc_tables lays the same for new
+// installs.
+func db_upgrade_43() {
+	networks := db_open("db/networks.db")
+	networks.exec("create table if not exists operations (did text not null primary key, operation text not null, rotation text not null, endpoint text not null, attempts integer not null default 0, next integer not null, created integer not null)")
+	networks.exec("create index if not exists operations_next on operations(next)")
+	networks.exec("create table if not exists heads (did text not null primary key, cid text not null, updated integer not null)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

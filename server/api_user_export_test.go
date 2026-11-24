@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -658,6 +659,217 @@ func TestExportStatusReadsTheFiles(t *testing.T) {
 	}
 	if got := export_test_status(t, thread); got["file"] != "mochi-export-20261122-000000-abc-000009.zip" {
 		t.Errorf("status after a new build = %v", got)
+	}
+}
+
+// TestDatabaseDirectory: the one rule the snapshot, the backup, the export and
+// the restore share for where databases live.
+func TestDatabaseDirectory(t *testing.T) {
+	for path, want := range map[string]bool{
+		"db":                         true,
+		"users/u1":                   true,
+		"users/u1/feeds":             true,
+		"users/u1/feeds/db":          true,
+		"users/u1/feeds/files":       false,
+		"users/u1/feeds/files/db":    false,
+		"users/u1/feeds/files/x/y":   false,
+		"users/u1/repositories/r1":   false,
+		"users/u1/feeds/db/deeper":   false,
+		"users":                      false,
+		"apps/feeds/1.0":             false,
+		"tmp":                        false,
+		".":                          false,
+		"users/u1/feeds/../../../db": true,
+		// An app's directory is named for the app, and an app may be named
+		// files: its databases are databases like any other app's.
+		"users/u1/files":       true,
+		"users/u1/files/db":    true,
+		"users/u1/files/files": false,
+	} {
+		if got := database_directory(path); got != want {
+			t.Errorf("database_directory(%q) = %v, want %v", path, got, want)
+		}
+	}
+	for path, want := range map[string]bool{".": true, "chat": true, "chat/db": true, "chat/files": false, "chat/files/db": false, "chat/other": false, "files": true, "files/db": true, "files/files": false, "..": false, "../u2": false, "../../db": false, "/db": false, "chat/../../u2/chat": false} {
+		if got := database_user_directory(path); got != want {
+			t.Errorf("database_user_directory(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+// TestExportCopiesFilesTreesVerbatim. Every *.db in an app's tree was taken
+// for a database: one attachment that was not SQLite failed the whole export,
+// and attachments named like sidecars or snapshots were left out of it.
+func TestExportCopiesFilesTreesVerbatim(t *testing.T) {
+	test_data_directory(t)
+	app := filepath.Join(data_dir, "users", "u-tree", "chat")
+	live := filepath.Join(app, "db", "chat.db")
+	if err := os.MkdirAll(filepath.Dir(live), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	database, err := sql.Open("sqlite3", "file:"+live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec("create table t (a); insert into t values (1)"); err != nil {
+		t.Fatal(err)
+	}
+	database.Close()
+	attachments := map[string]string{
+		"files/Thumbs.db":         "not SQLite",
+		"files/1_dump.db.backup":  "a user's dump",
+		"files/2_capture-wal":     "a user's capture",
+		"files/3_notes.db.snap":   "a user's notes",
+		"files/sub/4_archive.db":  "nested",
+		"files/thumbnails/t1.jpg": "cache",
+	}
+	for name, content := range attachments {
+		path := filepath.Join(app, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(live+"-wal", []byte("a log"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	target := filepath.Join(t.TempDir(), "chat")
+	if err := export_copy_subtree(app, target); err != nil {
+		t.Fatalf("THE POINT: a user's Thumbs.db failed the export: %v", err)
+	}
+	for name, content := range attachments {
+		got, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(name)))
+		if name == "files/thumbnails/t1.jpg" {
+			if err == nil {
+				t.Error("CONTROL: generated thumbnails went into the export")
+			}
+			continue
+		}
+		if err != nil || string(got) != content {
+			t.Errorf("THE POINT: the user's %s is %q in the export (%v), want it as it is", name, got, err)
+		}
+	}
+	if file_exists(filepath.Join(target, "db", "chat.db-wal")) {
+		t.Error("CONTROL: the live database's log went into the export")
+	}
+	if !snapshot_integrity_ok(filepath.Join(target, "db", "chat.db")) {
+		t.Error("CONTROL: the app's database was not copied as a database")
+	}
+}
+
+// TestTheExportCarriesNoPushSecretInPlain. networks.db went into the bundle as
+// it was, Web Push keys, pusher keys and gateways and push registration
+// options in the clear beside the user.db whose credentials secrets.age keeps.
+func TestTheExportCarriesNoPushSecretInPlain(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	uid := "u-push"
+	users.exec("insert into users (uid, username) values (?, ?)", uid, "push@example.com")
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := base58_encode(public)
+	users.exec("insert into entities (id, private, fingerprint, user, parent, class, name, privacy, data, published) values (?, ?, ?, ?, '', 'person', 'Push', 'private', '', 0)", id, base58_encode(private), fingerprint(id), uid)
+	secrets := []string{"auth-secret-51f0", "key-secret-9c2e", "pushkey-secret-a17", "pushkey-secret-b28", "gateway-secret-3b9", "gateway-secret-4c0", "options-secret-77d"}
+	networks := db_user(&User{UID: uid}, "networks")
+	networks.exec("insert into subscriptions (token, account, endpoint, auth, key, created) values ('t1', 'a1', 'https://push.example/1', ?, ?, 1)", secrets[0], secrets[1])
+	// Two pushers of one app for one account: the key is part of the row's key.
+	networks.exec("insert into pushers (user, app, key, kind, body, created) values ('@push:example.com', 'app.example', ?, 'http', ?, 1), ('@push:example.com', 'app.example', ?, 'http', ?, 1)",
+		secrets[2], `{"url":"https://gateway.example/`+secrets[4]+`"}`, secrets[3], `{"url":"https://gateway.example/`+secrets[5]+`"}`)
+	networks.exec("insert into pushes (account, service, node, options, created) values ('x1', 'push.example', 'node1', ?, 1)", secrets[6])
+	networks.close()
+
+	passphrase := "correct horse battery staple"
+	rel, err := user_export(uid, "settings", passphrase, "")
+	if err != nil {
+		t.Fatalf("user_export: %v", err)
+	}
+	zip_path := filepath.Join(data_dir, "users", uid, "settings", "files", filepath.FromSlash(rel))
+	reader, err := zip.OpenReader(zip_path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range reader.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, _ := io.ReadAll(rc)
+		rc.Close()
+		for _, secret := range secrets {
+			if bytes.Contains(content, []byte(secret)) {
+				t.Errorf("THE POINT: %s carries %q in plain", f.Name, secret)
+			}
+		}
+	}
+	reader.Close()
+
+	// A restore puts them back on the rows.
+	destination := "u-pull"
+	users.exec("insert into users (uid, username) values (?, ?)", destination, "pull@example.com")
+	other, other_private, _ := ed25519.GenerateKey(rand.Reader)
+	other_id := base58_encode(other)
+	users.exec("insert into entities (id, private, fingerprint, user, parent, class, name, privacy, data, published) values (?, ?, ?, ?, '', 'person', 'Pull', 'private', '', 0)", other_id, base58_encode(other_private), fingerprint(other_id), destination)
+	bundle, err := restore_unzip(zip_path, filepath.Join(data_dir, "users", destination, "restore", "staging"), file_maximum_storage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted, err := restore_decrypt_secrets(filepath.Join(bundle, "secrets.age"), passphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(bundle, "networks.db"), filepath.Join(data_dir, "users", destination, "networks.db")); err != nil {
+		t.Fatal(err)
+	}
+	restore_auth(destination, export_account{}, decrypted)
+	restored := db_user(user_by_uid(destination), "networks")
+	defer restored.close()
+	if row, _ := restored.row("select auth, key from subscriptions where token='t1'"); row == nil || as_string(row["auth"]) != secrets[0] || as_string(row["key"]) != secrets[1] {
+		t.Errorf("the subscription's keys were not restored: %v", row)
+	}
+	pushers, _ := restored.rows("select key, body from pushers where user='@push:example.com' and app='app.example' order by key")
+	if len(pushers) != 2 || as_string(pushers[0]["key"]) != secrets[2] || !strings.Contains(as_string(pushers[0]["body"]), secrets[4]) || as_string(pushers[1]["key"]) != secrets[3] || !strings.Contains(as_string(pushers[1]["body"]), secrets[5]) {
+		t.Errorf("the pushers were not restored: %v", pushers)
+	}
+	if row, _ := restored.row("select options from pushes where account='x1' and service='push.example' and node='node1'"); row == nil || as_string(row["options"]) != secrets[6] {
+		t.Errorf("the push registration's options were not restored: %v", row)
+	}
+}
+
+// TestExportBundlesLastADay. The download deleted the bundle as soon as it had
+// served it, whether a HEAD, a range or a dropped connection; it now stays,
+// for a day from when it was built.
+func TestExportBundlesLastADay(t *testing.T) {
+	test_data_directory(t)
+	thread := export_test_thread("u-lifetime")
+	directory := export_directory("u-lifetime", "settings")
+	age := func(name string, seconds int64) {
+		export_test_bundle(t, "u-lifetime", name)
+		moment := time.Unix(now()-seconds, 0)
+		if err := os.Chtimes(filepath.Join(directory, name), moment, moment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	age("mochi-export-20261121-000000-abc-000001.zip", export_lifetime+3600)
+	if got := export_test_status(t, thread); got["state"] != "none" {
+		t.Errorf("THE POINT: a bundle past its day is offered: %v", got)
+	}
+	age("mochi-export-20261122-000000-abc-000002.zip", 2*3600)
+	if got := export_test_status(t, thread); got["file"] != "mochi-export-20261122-000000-abc-000002.zip" {
+		t.Errorf("CONTROL: a bundle two hours old is not offered: %v", got)
+	}
+
+	export_cleanup_orphans("u-lifetime", "settings")
+	if file_exists(filepath.Join(directory, "mochi-export-20261121-000000-abc-000001.zip")) {
+		t.Error("the next export left a bundle past its day")
+	}
+	if !file_exists(filepath.Join(directory, "mochi-export-20261122-000000-abc-000002.zip")) {
+		t.Error("THE POINT: the next export removed a bundle still within its day")
 	}
 }
 

@@ -548,6 +548,44 @@ func TestPreferenceSetGatesTheKeysCoreReads(t *testing.T) {
 	}
 }
 
+// Deleting a key core reads is gated as writing one is: an app without
+// preferences/write cannot put the user's language or theme back to the
+// default, and may still delete its own keys.
+func TestPreferenceDeleteGatesTheKeysCoreReads(t *testing.T) {
+	user := create_test_user(t)
+	settings := preference_thread(t, user, "settings", true)
+	for name, value := range map[string]string{"language": "de", "theme": "", "diff_view": "split"} {
+		if err := preference_set(t, settings, user, name, value); err != nil {
+			t.Fatalf("CONTROL: the settings app could not set %s: %v", name, err)
+		}
+	}
+	remove := func(thread *sl.Thread, name string) error {
+		t.Helper()
+		fn := sl.NewBuiltin("a.user.preference.delete", nil)
+		_, err := (&UserPreference{user: user}).delete(thread, fn, sl.Tuple{sl.String(name)}, nil)
+		return err
+	}
+
+	stranger := preference_thread(t, user, "stranger", false)
+	for _, name := range []string{"language", "theme"} {
+		if err := remove(stranger, name); err == nil {
+			t.Errorf("THE POINT: an app without preferences/write deleted %s", name)
+		}
+		if _, kept := user.Preferences[name]; !kept {
+			t.Errorf("THE POINT: %s is gone after a refused delete", name)
+		}
+	}
+	if err := remove(stranger, "diff_view"); err != nil {
+		t.Errorf("an app could not delete its own key: %v", err)
+	}
+	if err := remove(settings, "language"); err != nil {
+		t.Errorf("the settings app could not delete the language: %v", err)
+	}
+	if _, kept := user.Preferences["language"]; kept {
+		t.Error("the settings app's delete of the language did not apply")
+	}
+}
+
 // A value core reads is checked whoever writes it: a zone the runtime cannot
 // load, a select outside its options, or a radius outside the theme shape is
 // refused even with the permission.

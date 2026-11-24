@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,10 @@ func recovery_dummy() []byte {
 	})
 	return recovery_dummy_hash
 }
+
+// recovery_compare is the one comparison web_recovery_login makes per code
+// slot. A variable so a test can count what a sign-in attempt spends.
+var recovery_compare = bcrypt.CompareHashAndPassword
 
 var (
 	jwt_expiry = int64(365 * 86400) // 1 year, matching session cookie lifetime
@@ -89,6 +94,14 @@ func web_login_verify(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "missing_code", "errors.missing_code", nil)
 		return
 	}
+	// Before the code is spent: redeeming one signs up a new address, which a
+	// server that has switched email codes off must not do with a code it
+	// sent before the switch.
+	if !auth_method_allowed("email") {
+		audit_login_failed("", rate_limit_client_ip(c), "email_disabled")
+		respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
+		return
+	}
 	user, reason := user_from_code(body.Code)
 	if user == nil {
 		audit_login_failed("", rate_limit_client_ip(c), reason)
@@ -106,7 +119,7 @@ func web_login_verify(c *gin.Context) {
 	// Refuse if the user has turned email codes off as a login factor.
 	// New signups never have email disabled, so this only blocks an
 	// existing account that explicitly disabled it.
-	if user_method_disabled(user, "email") {
+	if !user_method_allowed(user, "email") {
 		audit_login_failed(user.Username, rate_limit_client_ip(c), "email_disabled")
 		respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 		return
@@ -162,7 +175,8 @@ func auth_remaining_methods(user *User, completed string) []string {
 
 // auth_remaining_after returns the required factors still outstanding once
 // every method in completed is done: the user's own required factors plus the
-// system email floor, minus completed, in canonical order.
+// system email floor, minus completed, in canonical order. A factor no
+// verifier would accept is required of no one (user_method_enforced).
 func auth_remaining_after(user *User, completed map[string]bool) []string {
 	required := methods_parse(user.Methods)
 	if auth_method_state("email") == "required" {
@@ -171,11 +185,57 @@ func auth_remaining_after(user *User, completed map[string]bool) []string {
 
 	var remaining []string
 	for _, m := range auth_method_list {
-		if required[m] && !completed[m] {
+		if required[m] && !completed[m] && user_method_enforced(user, m) {
 			remaining = append(remaining, m)
 		}
 	}
 	return remaining
+}
+
+// user_method_enforced reports whether a factor in a required set is asked of
+// the user: the operator allows it, as the operator's switch wins over the
+// user's choice, and its credential can still be verified. Only OAuth's can
+// stop being verifiable while it is required - a passkey or authenticator
+// cannot be removed then (user_factor_removal_blocked) - as a provider stops
+// being offered when the operator removes its client, switches networks off,
+// or Bluesky loses its public address. A sign-in or step-up whose only
+// required factor drops out asks, as one requiring nothing does, for any one
+// usable factor.
+func user_method_enforced(user *User, method string) bool {
+	if !auth_method_allowed(method) {
+		return false
+	}
+	return method != "oauth" || user_method_available(user, "oauth")
+}
+
+// auth_tripped_escalate adds the emailed code to a required set every factor
+// of which can be guessed, once the account has had its run of wrong guesses
+// (account_failures_tripped): a guessable factor then only completes what an
+// unguessable one began, so an account whose only factor is its authenticator
+// is asked for the emailed code as well, not shut out until the count is
+// forgotten. A set that requires nothing, or already holds an unguessable
+// factor, is left as it is, as it is where the user has turned email codes off.
+func auth_tripped_escalate(user *User, required []string) []string {
+	if len(required) == 0 || !user_method_allowed(user, "email") {
+		return required
+	}
+	set := map[string]bool{"email": true}
+	for _, m := range required {
+		if !auth_method_guessable(m) {
+			return required
+		}
+		set[m] = true
+	}
+	if !account_failures_tripped(user.UID) {
+		return required
+	}
+	var out []string
+	for _, m := range auth_method_list {
+		if set[m] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // auth_remaining_oauth returns the factors still required after an OAuth login.
@@ -191,11 +251,9 @@ func auth_establish_session(c *gin.Context, user *User) {
 	if user != nil && user.Identity == nil {
 		user.Identity = user.identity()
 	}
-	// A full login clears the per-IP counter. The per-account throttle is
-	// settled by each guessable factor's own handler (account_gate_settle), so
-	// there is nothing to clear here — and clearing would delete the entry out
-	// from under any concurrent in-flight reservations.
-	rate_limit_login.reset(rate_limit_client_ip(c))
+	// The address's sign-in limit is left as it is: it counts failed requests
+	// only (rate_limit_login_middleware), and a sign-in to an account of the
+	// caller's own must not forgive failures against someone else's.
 	session := login_create(user.UID, c.ClientIP(), c.GetHeader("User-Agent"))
 	web_cookie_set(c, "session", session)
 	db_open("db/sessions.db").exec("replace into logins (user, last) values (?, ?)", user.UID, now())
@@ -221,14 +279,31 @@ func auth_complete_login(c *gin.Context, user *User) {
 	c.JSON(http.StatusOK, response)
 }
 
-// redirect_local returns target only if it is a same-site relative path, else
-// "". The post-login target is client-supplied, so without this it is an open
-// redirect. A single leading "/" that is not "//" or "/\" stays on this origin.
+// redirect_local returns target as a path on this origin, re-encoded, or "" if
+// it is not one. The post-login target is client-supplied, so without this it
+// is an open redirect. A browser strips tabs and newlines from a URL and reads
+// a backslash as a slash, so "/\t/evil.example" and "/\evil.example" both leave
+// the origin: any control character or backslash is refused outright, and what
+// is left must parse with no scheme or host and a path that starts with
+// exactly one slash. The answer is the parsed form, not the caller's string.
 func redirect_local(target string) string {
-	if strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "//") && !strings.HasPrefix(target, "/\\") {
-		return target
+	for i := 0; i < len(target); i++ {
+		if target[i] < 0x20 || target[i] == 0x7f || target[i] == '\\' {
+			return ""
+		}
 	}
-	return ""
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil || parsed.Opaque != "" {
+		return ""
+	}
+	if !strings.HasPrefix(parsed.Path, "/") || strings.HasPrefix(parsed.Path, "//") {
+		return ""
+	}
+	local := parsed.RequestURI()
+	if parsed.Fragment != "" {
+		local += "#" + parsed.EscapedFragment()
+	}
+	return local
 }
 
 // auth_redirect_login creates a full session and redirects the browser - the
@@ -335,16 +410,20 @@ func web_auth_totp(c *gin.Context) {
 		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
 		return
 	}
-	if user.Status == "suspended" {
-		audit_login_failed(input.Email, rate_limit_client_ip(c), "suspended")
-		respond_error(c, http.StatusForbidden, "suspended", "errors.suspended", nil)
+
+	// Refuse if the operator or the user has turned the authenticator off as
+	// a login factor.
+	if !user_method_allowed(user, "totp") {
+		audit_login_failed(input.Email, rate_limit_client_ip(c), "totp_disabled")
+		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
 		return
 	}
 
-	// Refuse if the user has turned the authenticator off as a login factor.
-	if user_method_disabled(user, "totp") {
-		audit_login_failed(input.Email, rate_limit_client_ip(c), "totp_disabled")
-		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
+	// Past its run of wrong guesses the account takes an authenticator code
+	// only to complete a sign-in an unguessable factor began.
+	if account_failures_tripped(user.UID) && !partial_proven(c, user) {
+		audit_login_failed(input.Email, rate_limit_client_ip(c), "totp_tripped")
+		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
 		return
 	}
 
@@ -358,11 +437,20 @@ func web_auth_totp(c *gin.Context) {
 
 	// Verify TOTP code
 	if !totp_verify(user.UID, input.Code) {
+		account_failures_add(user.UID)
 		audit_login_failed(input.Email, rate_limit_client_ip(c), "invalid_totp")
 		respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 		return
 	}
 	verified = true
+
+	// Only once the code was right: a suspension is the account's own
+	// business, not something a stranger with six digits may learn.
+	if user_suspended(user.UID) {
+		audit_login_failed(input.Email, rate_limit_client_ip(c), "suspended")
+		respond_error(c, http.StatusForbidden, "suspended", "errors.suspended", nil)
+		return
+	}
 
 	// Check for remaining MFA methods after TOTP, folding this factor into
 	// any pending partial rather than starting over.
@@ -469,6 +557,7 @@ func jwt_verify_claims(token_string string) (*mochi_claims, error) {
 var api_user_methods = sls.FromStringDict(sl.String("mochi.user.methods"), sl.StringDict{
 	"get":       sl.NewBuiltin("mochi.user.methods.get", api_user_methods_get),
 	"states":    sl.NewBuiltin("mochi.user.methods.states", api_user_methods_states),
+	"required":  sl.NewBuiltin("mochi.user.methods.required", api_user_methods_required),
 	"set":       sl.NewBuiltin("mochi.user.methods.set", api_user_methods_set),
 	"configure": sl.NewBuiltin("mochi.user.methods.configure", api_user_methods_configure),
 	"reset":     sl.NewBuiltin("mochi.user.methods.reset", api_user_methods_reset),
@@ -544,9 +633,24 @@ func user_method_disabled(user *User, method string) bool {
 	return methods_parse(user.Disabled)[method]
 }
 
+// user_method_allowed is the check every verifier makes before it accepts a
+// factor: the operator allows the method and the user has not turned it off.
+func user_method_allowed(user *User, method string) bool {
+	return auth_method_allowed(method) && !user_method_disabled(user, method)
+}
+
+// auth_method_guessable reports whether a factor can be found by guessing: an
+// authenticator code, or a recovery code. Their wrong guesses are counted
+// (account_failures_add), and they never clear the count.
+func auth_method_guessable(method string) bool {
+	return method == "totp" || method == "recovery"
+}
+
 // user_method_state returns the effective state shown in the settings grid.
 // Operator policy wins: disabled server-wide reads "disabled", email required
-// server-wide reads "required". Otherwise the user's own setting applies.
+// server-wide reads "required". Otherwise the user's own setting applies, but
+// a required factor no verifier would accept (user_method_enforced) reads as
+// what it is now, unusable.
 func user_method_state(user *User, method string) string {
 	switch auth_method_state(method) {
 	case "disabled":
@@ -554,7 +658,7 @@ func user_method_state(user *User, method string) string {
 	case "required":
 		return "required"
 	}
-	if methods_parse(user.Methods)[method] {
+	if methods_parse(user.Methods)[method] && user_method_enforced(user, method) {
 		return "required"
 	}
 	if user_method_disabled(user, method) || !user_method_available(user, method) {
@@ -585,7 +689,10 @@ func user_login_factors(user *User) []string {
 
 // user_login_offered returns the factors the login screen offers. When the
 // account requires specific factors only those are offered - anything else
-// would imply an alternative that cannot complete the login. Always non-nil.
+// would imply an alternative that cannot complete the login - and a required
+// factor no verifier would accept requires nothing (user_method_enforced), so
+// an account whose only one drops out is offered every usable factor. Always
+// non-nil.
 func user_login_offered(user *User) []string {
 	usable := user_login_factors(user)
 	required := auth_remaining_methods(user, "")
@@ -616,9 +723,10 @@ func user_has_login_factor(user *User, required, disabled map[string]bool) bool 
 		if disabled[m] || auth_method_state(m) == "disabled" {
 			continue
 		}
-		// A required factor was checked for availability when it was set;
-		// otherwise confirm the credential exists.
-		if required[m] || user_method_available(user, m) {
+		// A required factor was checked for availability when it was set,
+		// and still signs in unless it has since dropped out
+		// (user_method_enforced); otherwise confirm the credential exists.
+		if (required[m] && user_method_enforced(user, m)) || user_method_available(user, m) {
 			return true
 		}
 	}
@@ -704,8 +812,11 @@ func user_method_refusal(user *User, method, state string) string {
 		return "blocked"
 	}
 
-	// Enabling a credential-backed factor needs the credential present.
-	if state != "disabled" && !user_method_available(user, method) {
+	// Enabling a credential-backed factor needs the credential present. A
+	// factor stored as required whose credential this server can no longer
+	// verify may still be stepped down to allowed, or the user could never
+	// let go of it.
+	if state != "disabled" && !user_method_available(user, method) && (state != "allowed" || !methods_parse(user.Methods)[method]) {
 		return "credential"
 	}
 
@@ -793,7 +904,7 @@ func web_auth_mfa(c *gin.Context) {
 				break
 			}
 		}
-		if !found {
+		if !found || !user_method_allowed(user, method) {
 			respond_error(c, http.StatusBadRequest, "invalid_method", "errors.invalid_method", nil)
 			return
 		}
@@ -826,7 +937,9 @@ func web_auth_mfa(c *gin.Context) {
 	defer func() { account_gate_settle(c, user.UID, verified) }()
 
 	// Validate all methods WITHOUT consuming codes first
-	// For email, we need to check without deleting; for TOTP, it's stateless
+	// For email, we need to check without deleting; for TOTP, it's stateless.
+	// A wrong authenticator code counts against the account however the
+	// sign-in began; it is still accepted here, after another factor.
 	for _, method := range methods {
 		code := lookup(method)
 		switch method {
@@ -837,6 +950,7 @@ func web_auth_mfa(c *gin.Context) {
 			}
 		case "totp":
 			if !totp_verify(user.UID, code) {
+				account_failures_add(user.UID)
 				respond_error(c, http.StatusUnauthorized, "invalid_code", "errors.invalid_code", nil)
 				return
 			}
@@ -852,6 +966,9 @@ func web_auth_mfa(c *gin.Context) {
 		code := lookup(method)
 		if method == "email" {
 			email_code_consume(code)
+		}
+		if !auth_method_guessable(method) {
+			account_failures_clear(user.UID)
 		}
 	}
 
@@ -879,10 +996,7 @@ func web_auth_mfa(c *gin.Context) {
 	}
 
 	if len(pending) > 0 {
-		// Still more methods required. Re-emit the full row so peers
-		// observe the partial-state progression and can complete the
-		// flow if the user lands on a different host for the next
-		// factor.
+		// Still more methods required: record what this request completed.
 		pending_string := strings.Join(pending, ",")
 		db.exec("update partial set completed=?, remaining=? where id=?",
 			completed, pending_string, input.Partial)
@@ -945,6 +1059,27 @@ func api_user_methods_states(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		}
 	}
 	return sl_encode(out), nil
+}
+
+// mochi.user.methods.required() -> list: the factors a step-up of the
+// caller must re-verify, as the verify builtins judge it. Empty means any one
+// usable factor satisfies it. The per-method states cannot say this alone: a
+// run of wrong authenticator codes adds the emailed code until it expires.
+func api_user_methods_required(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if err := require_permission(t, fn, "user/authentication/read"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	required := reauthentication_required(user)
+	if required == nil {
+		required = []string{}
+	}
+	return sl_encode(required), nil
 }
 
 // mochi.user.methods.configure(method, state) -> string: set one login
@@ -1244,10 +1379,18 @@ func api_user_totp_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	// setup: validate the code and advance the re-authentication accrual,
 	// returning the step-up result dict, or None on a bad code.
 	if verified == 1 {
-		if user_method_disabled(user, "totp") {
+		if !user_method_allowed(user, "totp") {
+			return sl.None, nil
+		}
+		// A step-up guess counts against the account as a sign-in guess
+		// does, and past the same run of them the authenticator only
+		// completes a step-up the emailed code began, which the required
+		// set then asks for (reauthentication_required).
+		if account_failures_tripped(user.UID) && !reauthentication_proven(user, reauthentication_session(t)) {
 			return sl.None, nil
 		}
 		if !totp_claim(db, user.UID, code, secret) {
+			account_failures_add(user.UID)
 			return sl.None, nil
 		}
 		proven = true
@@ -1335,39 +1478,64 @@ func web_recovery_login(c *gin.Context) {
 	code := strings.ReplaceAll(input.Code, "-", "")
 
 	db := db_open("db/users.db")
-	row, _ := db.row("select uid from users where username=?", email_address(input.Username))
-	if row == nil {
-		// Spend what a known user spends. recovery_code_count comparisons, not one:
-		// the loop below runs once per stored code, and the worst case is what an
-		// attacker times against.
-		for i := 0; i < recovery_code_count; i++ {
-			bcrypt.CompareHashAndPassword(recovery_dummy(), []byte(code))
+	address := email_address(input.Username)
+	row, _ := db.row("select uid from users where username=?", address)
+	user_id := row_string(row, "uid")
+
+	// Past its run of wrong guesses the account takes no recovery code: it
+	// signs in with an unguessable factor, which clears the count.
+	if account_failures_tripped(user_id) {
+		audit_login_failed(input.Username, rate_limit_client_ip(c), "recovery_tripped")
+		respond_error(c, http.StatusForbidden, "email_code_required", "errors.email_code_required", nil)
+		return
+	}
+
+	// Throttle guessing across all source addresses (see account_gate). An
+	// address with no account goes through the same gates, keyed on the
+	// address, which no account's id can be, so a refusal says nothing of
+	// whether it has one.
+	gate := user_id
+	if gate == "" {
+		gate = address
+	}
+	if !account_gate_guard(c, gate) {
+		return
+	}
+	verified := false
+	defer func() { account_gate_settle(c, gate, verified) }()
+
+	// Exactly recovery_code_count comparisons on every path - an unknown
+	// address, an account with no codes, one with a few, a match in the first
+	// place - so how long the answer takes says nothing either. A hash not at
+	// the cost codes are made at is never compared: bcrypt takes its cost from
+	// the hash, and one at the maximum is a day of a processor.
+	var hashes []map[string]any
+	if user_id != "" {
+		hashes, _ = db.rows("select id, hash from recovery where user=? order by id limit ?", user_id, recovery_code_count)
+	}
+	var matched int64 = -1
+	for i := 0; i < recovery_code_count; i++ {
+		hash := recovery_dummy()
+		var id int64 = -1
+		if i < len(hashes) {
+			stored := []byte(row_string(hashes[i], "hash"))
+			if cost, err := bcrypt.Cost(stored); err == nil && cost == bcrypt.DefaultCost {
+				hash = stored
+				id = row_int(hashes[i], "id")
+			}
 		}
+		if recovery_compare(hash, []byte(code)) == nil && id >= 0 && matched < 0 {
+			matched = id
+		}
+	}
+
+	if user_id == "" {
 		audit_login_failed(input.Username, rate_limit_client_ip(c), "user_not_found")
 		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
 		return
 	}
-	user_id, _ := row["uid"].(string)
-
-	// Throttle guessing across all source addresses (see account_gate).
-	if !account_gate_guard(c, user_id) {
-		return
-	}
-	verified := false
-	defer func() { account_gate_settle(c, user_id, verified) }()
-
-	// Check recovery codes
-	rows, _ := db.rows("select id, hash from recovery where user=?", user_id)
-	var matched int64 = -1
-	for _, row := range rows {
-		hash, _ := row["hash"].(string)
-		if bcrypt.CompareHashAndPassword([]byte(hash), []byte(code)) == nil {
-			matched = row["id"].(int64)
-			break
-		}
-	}
-
 	if matched < 0 {
+		account_failures_add(user_id)
 		audit_login_failed(input.Username, rate_limit_client_ip(c), "invalid_recovery_code")
 		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
 		return
@@ -1387,7 +1555,7 @@ func web_recovery_login(c *gin.Context) {
 	}
 
 	// Refuse if the user has turned recovery codes off as a login factor.
-	if user_method_disabled(user, "recovery") {
+	if !user_method_allowed(user, "recovery") {
 		audit_login_failed(input.Username, rate_limit_client_ip(c), "recovery_disabled")
 		respond_error(c, http.StatusUnauthorized, "invalid_credentials", "errors.invalid_credentials", nil)
 		return
@@ -1420,8 +1588,6 @@ func api_user_recovery_generate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 
 	// Delete existing codes
 	db.exec("delete from recovery where user=?", user.UID)
-	// Tell peers to wipe their existing codes too. The hash="*" sentinel
-	// is recognised by the apply path as "delete all for user".
 	audit_authentication_changed(user.Username, "recovery_regenerated")
 
 	// Generate new codes
@@ -1479,17 +1645,13 @@ func partial_delete(sdb *DB, partial string) {
 // session.
 func partial_continue(c *gin.Context, user *User, method string) (string, []string) {
 	sdb := db_open("db/sessions.db")
-	completed := map[string]bool{method: true}
-	partial := ""
-	if cookie, err := c.Cookie("login_partial"); err == nil && cookie != "" {
-		row, _ := sdb.row("select user, completed from partial where id=? and expires>?", cookie, now())
-		if row != nil && row["user"].(string) == user.UID {
-			partial = cookie
-			for m := range methods_parse(row["completed"].(string)) {
-				completed[m] = true
-			}
-		}
+	// An unguessable factor proved: the account's run of wrong guesses at the
+	// guessable ones is over.
+	if !auth_method_guessable(method) {
+		account_failures_clear(user.UID)
 	}
+	partial, completed := partial_held(c, user)
+	completed[method] = true
 
 	remaining := auth_remaining_after(user, completed)
 	if len(remaining) == 0 {
@@ -1509,4 +1671,36 @@ func partial_continue(c *gin.Context, user *User, method string) (string, []stri
 	// Cookie-mirror the partial for /codes recovery (see web_auth_partial).
 	web_cookie_set(c, "login_partial", partial)
 	return partial, remaining
+}
+
+// partial_held returns the live partial the login_partial cookie names for
+// this user, and the factors it has completed; "" and none when there is not
+// one.
+func partial_held(c *gin.Context, user *User) (string, map[string]bool) {
+	completed := map[string]bool{}
+	cookie, err := c.Cookie("login_partial")
+	if err != nil || cookie == "" {
+		return "", completed
+	}
+	row, _ := db_open("db/sessions.db").row("select user, completed from partial where id=? and expires>?", cookie, now())
+	if row == nil || row_string(row, "user") != user.UID {
+		return "", completed
+	}
+	for m := range methods_parse(row_string(row, "completed")) {
+		completed[m] = true
+	}
+	return cookie, completed
+}
+
+// partial_proven reports whether this browser holds a sign-in for the user that
+// an unguessable factor has already advanced, which a guessable one may then
+// complete.
+func partial_proven(c *gin.Context, user *User) bool {
+	_, completed := partial_held(c, user)
+	for m := range completed {
+		if !auth_method_guessable(m) {
+			return true
+		}
+	}
+	return false
 }

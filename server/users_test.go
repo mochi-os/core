@@ -12,12 +12,16 @@ import (
 	sl "go.starlark.net/starlark"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/jmoiron/sqlx"
 	sqlitedrv "github.com/ncruces/go-sqlite3/driver"
 )
@@ -29,7 +33,7 @@ func create_test_users_db(t *testing.T) {
 
 	// Create users table (mirrors db_create — uid is the PK, no integer id).
 	db := db_open("db/users.db")
-	db.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active')")
+	db.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default 'email', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
 	db.exec("create unique index users_username on users (username)")
 
 }
@@ -282,6 +286,7 @@ func create_test_sessions_db(t *testing.T) {
 	db.exec("create table ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	db.exec("create table partial (id text primary key, user text not null, completed text not null default '', remaining text not null, expires integer not null)")
 	db.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
+	db.exec("create table failures (user text primary key, count integer not null default 0, updated integer not null)")
 
 }
 
@@ -677,11 +682,12 @@ func TestUserSearchSort(t *testing.T) {
 
 // TestPurgeTakesNoAccountGoneParameter guards a dead branch staying dead.
 //
-// user_purge_local's account_gone parameter selected between e.delete()
-// (tombstone network-wide) and e.delete_local() (withdraw this host's row
-// only). The second was multi-host replication: a host leaving a user's host
-// set removed its copy without claiming the account was gone. That went in July
-// 2026, and the only caller — user_delete — passed true.
+// The purge's account_gone parameter selected between e.delete() (tombstone
+// network-wide) and e.delete_local() (withdraw this host's row only). The
+// second was multi-host replication: a host leaving a user's host set removed
+// its copy without claiming the account was gone. That went in July 2026, and
+// the only caller passed true; the wrapper that caller was, user_delete, is now
+// the purge itself, so there is one name for removing an account.
 //
 // The delete_local half is gated for free: it had exactly one caller, so
 // removing the branch orphaned it, and staticcheck's U1000 job fails the build
@@ -693,14 +699,17 @@ func TestPurgeTakesNoAccountGoneParameter(t *testing.T) {
 	}
 	text := string(source)
 
-	if !strings.Contains(text, "func user_purge_local(id string) (string, error)") {
-		t.Error("user_purge_local no longer takes exactly the user id; a mode parameter selecting a directory side effect means one of its branches is unreachable, as account_gone's was")
+	if !strings.Contains(text, "func user_delete(id string) (string, error)") {
+		t.Error("user_delete no longer takes exactly the user id; a mode parameter selecting a directory side effect means one of its branches is unreachable, as account_gone's was")
+	}
+	if strings.Contains(text, "user_purge_local") {
+		t.Error("THE POINT: users.go names user_purge_local again; removing an account has one name, user_delete")
 	}
 	if strings.Contains(text, "account_gone") {
 		t.Error("account_gone is back in users.go; no caller can pass false, so its branch cannot run")
 	}
 	if strings.Contains(text, "delete_local(") {
-		t.Error("user_purge_local calls delete_local again; that is the leave-set path, and there is no host set to leave")
+		t.Error("user_delete calls delete_local again; that is the leave-set path, and there is no host set to leave")
 	}
 }
 
@@ -849,7 +858,7 @@ func TestUserFactorRemovalBlocked(t *testing.T) {
 	}
 }
 
-// purge_test_env builds the tables user_purge_local touches and one user with
+// purge_test_env builds the tables user_delete touches and one user with
 // a directory on disk, and returns that directory.
 func purge_test_env(t *testing.T, uid string) string {
 	t.Helper()
@@ -884,8 +893,8 @@ func TestPurgeReportsADirectoryItCouldNotRemove(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(parent, 0o700) })
 	capture := log_captured(t)
 
-	if _, err := user_purge_local("u-stuck"); err != nil {
-		t.Fatalf("user_purge_local: %v", err)
+	if _, err := user_delete("u-stuck"); err != nil {
+		t.Fatalf("user_delete: %v", err)
 	}
 	if _, err := os.Stat(directory); err != nil {
 		t.Fatal("the directory was removed despite the read-only parent: the test proves nothing")
@@ -944,8 +953,12 @@ func removed_test_env(t *testing.T, uid string) (*App, *User) {
 	setup_replication_test(t)
 	db_create()
 	setup_directory_test_schema()
+	// Each apart: a test before this one may have left the semaphore made and
+	// the timeout as it found it, zero, which cancels every call at once.
 	if starlark_semaphore == nil {
 		starlark_semaphore = make(chan struct{}, 32)
+	}
+	if starlark_default_timeout == 0 {
 		starlark_default_timeout = 90 * time.Second
 	}
 	users := db_open("db/users.db")
@@ -1009,7 +1022,7 @@ func removed_absent(t *testing.T, uid, why string) {
 // removed_purge removes the user and checks the purge left nothing.
 func removed_purge(t *testing.T, uid string) {
 	t.Helper()
-	if _, err := user_purge_local(uid); err != nil {
+	if _, err := user_delete(uid); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(data_dir, "users", uid)); !os.IsNotExist(err) {
@@ -1053,7 +1066,7 @@ func TestARemovedUsersCallLaysNoStorage(t *testing.T) {
 // after the purge evicted the user's is not handed out after it.
 func TestACachedHandleOfARemovedUserIsNotHandedOut(t *testing.T) {
 	purge_test_env(t, "u-cached-handle")
-	if _, err := user_purge_local("u-cached-handle"); err != nil {
+	if _, err := user_delete("u-cached-handle"); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(data_dir, "users", "u-cached-handle", "user.db")
@@ -1085,7 +1098,7 @@ func TestACachedHandleOfARemovedUserIsNotHandedOut(t *testing.T) {
 // nothing.
 func TestARemovedUsersDatabaseFileIsNotMade(t *testing.T) {
 	purge_test_env(t, "u-made")
-	if _, err := user_purge_local("u-made"); err != nil {
+	if _, err := user_delete("u-made"); err != nil {
 		t.Fatal(err)
 	}
 	made, err := db_file_make("u-made", filepath.Join(data_dir, "users", "u-made", "notes", "db", "notes.db"))
@@ -1099,7 +1112,7 @@ func TestARemovedUsersDatabaseFileIsNotMade(t *testing.T) {
 // handle shares one refusing pool, which discarding one must not close.
 func TestADiscardedRemovedHandleLeavesTheRefusalOpen(t *testing.T) {
 	purge_test_env(t, "u-discarded")
-	if _, err := user_purge_local("u-discarded"); err != nil {
+	if _, err := user_delete("u-discarded"); err != nil {
 		t.Fatal(err)
 	}
 	u := &User{UID: "u-discarded"}
@@ -1209,7 +1222,7 @@ func TestAPurgeWaitsForStorageBeingMade(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		user_purge_local("u-racing")
+		user_delete("u-racing")
 	}()
 	select {
 	case <-done:
@@ -1259,7 +1272,7 @@ func TestAMakerIsNotKeptWaitingOnThePurgesRemoval(t *testing.T) {
 		}
 		return previous(path)
 	}
-	if _, err := user_purge_local("u-removing"); err != nil {
+	if _, err := user_delete("u-removing"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -1369,6 +1382,206 @@ func TestARemovedUsersRepositoryIsNotLaidAgain(t *testing.T) {
 	removed_absent(t, u.UID, "the refused repository writes")
 }
 
+// removed_forget leaves uid as a purge does between forgetting the account and
+// removing its folders: no users row, nothing remembered, the storage still on
+// disk.
+func removed_forget(t *testing.T, uid string) {
+	t.Helper()
+	if err := db_open("db/users.db").exec_e("delete from users where uid=?", uid); err != nil {
+		t.Fatal(err)
+	}
+	user_forget(uid)
+	if !user_absent(uid) {
+		t.Fatal("CONTROL: the forgotten user is not absent")
+	}
+}
+
+// TestARemovedUsersPushIsNotStaged: a push's objects are written first to a
+// staging folder inside the repository, whose store makes its folders through
+// git_live as the repository's own does, so a push across its owner's purge is
+// refused rather than laying the repository's folders again.
+func TestARemovedUsersPushIsNotStaged(t *testing.T) {
+	a, u := removed_test_env(t, "u-staged")
+	if err := git_init(u, a, "repository"); err != nil {
+		t.Fatal(err)
+	}
+	root := git_repo_path(u, a, "repository")
+	staging, err := git_quarantine(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := (&git_loader{staging: staging}).Load(&transport.Endpoint{Path: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer git_close(store)
+	removed_purge(t, u.UID)
+
+	blob := &plumbing.MemoryObject{}
+	blob.SetType(plumbing.BlobObject)
+	blob.Write([]byte("pushed across the purge"))
+	if _, err := store.SetEncodedObject(blob); !errors.Is(err, error_user_absent) {
+		t.Errorf("THE POINT: an object was staged in the removed user's repository: %v", err)
+	}
+	removed_absent(t, u.UID, "THE POINT: the staged push laid the removed user's repository again")
+}
+
+// TestARemovedUsersRepositoryIsNotRewritten: the HEAD settled after a push and
+// the startup sweep of old placeholder commits write a repository through
+// git_live (git_kept), as a push does, so neither writes into one whose owner
+// was forgotten while its folders are being removed.
+func TestARemovedUsersRepositoryIsNotRewritten(t *testing.T) {
+	a, u := removed_test_env(t, "u-settled")
+
+	// HEAD names main, and the only branch is master: a settle points HEAD at
+	// master.
+	if err := git_init(u, a, "settled"); err != nil {
+		t.Fatal(err)
+	}
+	settled := git_repo_path(u, a, "settled")
+	store := git_kept(settled)
+	master := plumbing.NewHashReference(plumbing.NewBranchReferenceName("master"), plumbing.NewHash("4b825dc642cb6eb9a060e54bf8d69288fbee4904"))
+	if err := store.SetReference(master); err != nil {
+		t.Fatal(err)
+	}
+	git_close(store)
+
+	// The placeholder commit's main, packed: the sweep removes it by
+	// rewriting packed-refs.
+	placeholder := git_repo_path(u, a, "placeholder")
+	sweep_placeholder_repo(t, placeholder)
+	loose := filepath.Join(placeholder, "refs", "heads", "main")
+	hash, err := os.ReadFile(loose)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(placeholder, "packed-refs"), []byte(strings.TrimSpace(string(hash))+" refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(loose); err != nil {
+		t.Fatal(err)
+	}
+
+	removed_forget(t, u.UID)
+
+	git_head_settle(settled)
+	if head, err := os.ReadFile(filepath.Join(settled, "HEAD")); err != nil || string(head) != "ref: refs/heads/main\n" {
+		t.Errorf("THE POINT: the settle rewrote the forgotten user's HEAD to %q (%v)", head, err)
+	}
+	git_placeholder_sweep()
+	if packed, err := os.ReadFile(filepath.Join(placeholder, "packed-refs")); err != nil || !strings.Contains(string(packed), "refs/heads/main") {
+		t.Errorf("THE POINT: the sweep rewrote the forgotten user's packed-refs to %q (%v)", packed, err)
+	}
+}
+
+// TestARemovedUsersRestoreStops: a restore whose account goes while it runs
+// stops at its next step rather than laying the account's folders again: its
+// progress is written in the user's storage (storage_make), and a step that
+// finds the account gone ends the restore there, without going on to fail
+// and purge an account that is not there.
+func TestARemovedUsersRestoreStops(t *testing.T) {
+	uid := "u-restoring"
+	directory := purge_test_env(t, uid)
+	bundle := filepath.Join(directory, "restore", "staging")
+	if err := os.MkdirAll(bundle, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !restore_progress(uid, "validated", 5, "") {
+		t.Fatal("CONTROL: the restore's progress was refused while the account existed")
+	}
+	if _, err := os.Stat(filepath.Join(directory, "restore", "progress.json")); err != nil {
+		t.Fatalf("CONTROL: no progress was written while the account existed: %v", err)
+	}
+	if _, err := user_delete(uid); err != nil {
+		t.Fatal(err)
+	}
+	removed_absent(t, uid, "CONTROL: the purge")
+	capture := log_captured(t)
+
+	restore_apply(uid, bundle, export_manifest{}, export_account{}, nil, nil)
+	removed_absent(t, uid, "THE POINT: the restore laid the removed account's folders again")
+	if text := strings.Join(capture.lines, "\n"); strings.Contains(text, "Restore failed") {
+		t.Errorf("THE POINT: the restore went on past the account's removal and failed: %v", capture.lines)
+	}
+}
+
+// removed_opening reports whether a goroutine of the named test is inside
+// db_open_work, waiting on a lock.
+func removed_opening(test string) bool {
+	buffer := make([]byte, 1<<22)
+	for {
+		n := runtime.Stack(buffer, true)
+		if n < len(buffer) {
+			for _, routine := range strings.Split(string(buffer[:n]), "\n\n") {
+				if strings.Contains(routine, "Mutex") && strings.Contains(routine, ".db_open_work(") && strings.Contains(routine, test) {
+					return true
+				}
+			}
+			return false
+		}
+		buffer = make([]byte, 2*len(buffer))
+	}
+}
+
+// TestAnOpenerAcrossAPurgeCachesNoHandle: an opener that found the user
+// present before a purge forgot them, and reaches the cache after the purge has
+// evicted the user's handles, caches none. Its handle would be handed out for
+// the removed user, and its next connection lay -wal and -shm in the folder
+// being removed.
+func TestAnOpenerAcrossAPurgeCachesNoHandle(t *testing.T) {
+	uid := "u-across"
+	purge_test_env(t, uid)
+	file := filepath.Join("users", uid, "user.db")
+	// The file is there, so the opener makes nothing: it took no lock at all.
+	if db := db_open(file); db == nil || db.absent {
+		t.Fatal("CONTROL: the user's database did not open while they existed")
+	}
+	db_purge_prefix(filepath.Join("users", uid))
+	if user_absent(uid) {
+		t.Fatal("CONTROL: the user is absent before the purge")
+	}
+	users := db_open("db/users.db")
+
+	// The opener passes the check and waits at the cache while the purge
+	// forgets the user; the user's handles are already evicted.
+	databases_lock.Lock()
+	opened := make(chan *DB, 1)
+	go func() {
+		db, _, _ := db_open_work(file)
+		opened <- db
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for !removed_opening(t.Name()) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !removed_opening(t.Name()) {
+		databases_lock.Unlock()
+		t.Fatal("CONTROL: the opener never reached the cache")
+	}
+	if err := users.exec_e("delete from users where uid=?", uid); err != nil {
+		databases_lock.Unlock()
+		t.Fatal(err)
+	}
+	user_forget(uid)
+	databases_lock.Unlock()
+
+	var db *DB
+	select {
+	case db = <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the opener did not finish")
+	}
+	if db == nil || !db.absent {
+		t.Error("THE POINT: the opener answered an ordinary handle for the removed user")
+	}
+	databases_lock.Lock()
+	cached, found := databases[filepath.Join(data_dir, file)]
+	databases_lock.Unlock()
+	if found && !cached.absent {
+		t.Error("THE POINT: the opener cached a handle for the removed user after the purge evicted theirs")
+	}
+}
+
 // TestARemovedUsersHandlerFailureIsNotAFault: a handler the removed user's
 // storage refused is reported at info, not mailed to the administrator.
 func TestARemovedUsersHandlerFailureIsNotAFault(t *testing.T) {
@@ -1447,7 +1660,7 @@ func TestAPurgeRemovesTheUsersCache(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := user_purge_local("u-cached"); err != nil {
+	if _, err := user_delete("u-cached"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(cache_dir, "apps", "u-cached")); !os.IsNotExist(err) {
@@ -1483,7 +1696,7 @@ func TestAPurgeDrainsEveryEntity(t *testing.T) {
 			delivered.Store(true)
 		}
 	}()
-	if _, err := user_purge_local(u.UID); err != nil {
+	if _, err := user_delete(u.UID); err != nil {
 		t.Fatal(err)
 	}
 	<-sent
@@ -1496,7 +1709,7 @@ func TestAPurgeDrainsEveryEntity(t *testing.T) {
 // opens and makes its storage as any account's.
 func TestAUidThatComesBackIsNotRemoved(t *testing.T) {
 	purge_test_env(t, "u-back")
-	if _, err := user_purge_local("u-back"); err != nil {
+	if _, err := user_delete("u-back"); err != nil {
 		t.Fatal(err)
 	}
 	if !user_absent("u-back") {
@@ -1522,7 +1735,7 @@ func TestAUidThatComesBackIsNotRemoved(t *testing.T) {
 // held.
 func TestAUidWithNoAccountGetsNoStorage(t *testing.T) {
 	purge_test_env(t, "u-restarted")
-	if _, err := user_purge_local("u-restarted"); err != nil {
+	if _, err := user_delete("u-restarted"); err != nil {
 		t.Fatal(err)
 	}
 	// What a restart leaves: nothing cached about any account.
@@ -1606,5 +1819,380 @@ func TestASyncSignalForAUidWithNoAccountIsNotSet(t *testing.T) {
 	account_sync_lock.Unlock()
 	if kept {
 		t.Error("a window was kept for a user with no account")
+	}
+}
+
+// suspension_env is a server's databases as db_create lays them.
+func suspension_env(t *testing.T) {
+	t.Helper()
+	setup_replication_test(t)
+	db_create()
+}
+
+// suspension_account adds an account in a place in its life, with the person
+// entity user_by_uid insists on; the entity's id begins with prefix, which
+// each account of a test is given its own.
+func suspension_account(t *testing.T, prefix byte, uid string, role string, status string, purge int64) {
+	t.Helper()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, role, status, purge) values (?, ?, ?, ?, ?)", uid, uid+"@example.com", role, status, purge)
+	person := test_entity_id(prefix)
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'person', ?)", person, fingerprint(person), uid, uid)
+}
+
+// suspension_row is an account's two columns, as stored.
+func suspension_row(uid string) (string, int64) {
+	row, _ := db_open("db/users.db").row("select status, suspended from users where uid=?", uid)
+	return as_string(row["status"]), as_int64(row["suspended"])
+}
+
+// Suspending an account its owner has closed leaves the closure in place, and
+// it is purged on its date while suspended: the deletion the owner asked for
+// happens. Suspended, it is hidden and no sign-in reaches it.
+func TestSuspendingAClosingAccountKeepsItsClosure(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-closing", "user", "closing", now()-1)
+	suspension_account(t, 'q', "u-other", "user", "active", 0)
+
+	user_suspend("u-closing")
+	if status, suspended := suspension_row("u-closing"); status != "closing" || suspended != 1 {
+		t.Fatalf("THE POINT: a suspended closing account is %q with suspended=%d, want closing and suspended", status, suspended)
+	}
+	if !user_suspended("u-closing") || user_active("u-closing") || user_by_uid("u-closing") != nil {
+		t.Error("a suspended account is not hidden from sign-in and service")
+	}
+
+	closure_run_due(now())
+	if found, _ := db_open("db/users.db").exists("select 1 from users where uid='u-closing'"); found {
+		t.Error("THE POINT: a suspended account's closure did not purge it on its date")
+	}
+	if found, _ := db_open("db/users.db").exists("select 1 from users where uid='u-other'"); !found {
+		t.Error("the purge took an account that was not due")
+	}
+}
+
+// Lifting the suspension of an account mid-restore leaves it restoring, so
+// the gates that keep requests off its databases while they are swapped hold;
+// of a closing one, closing, with its purge still due.
+func TestActivatingKeepsTheAccountWhereItWas(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-restoring", "user", "pending-restore", 0)
+	suspension_account(t, 'q', "u-closing", "user", "closing", now()+3600)
+	user_suspend("u-restoring")
+	user_suspend("u-closing")
+
+	user_activate("u-restoring")
+	if status, suspended := suspension_row("u-restoring"); status != "pending-restore" || suspended != 0 {
+		t.Errorf("THE POINT: an activated restoring account is %q with suspended=%d, want pending-restore and not suspended", status, suspended)
+	}
+	if u := user_by_uid("u-restoring"); u == nil || !user_pending(u) {
+		t.Error("THE POINT: an activated restoring account is no longer held back from app actions")
+	}
+	user_activate("u-closing")
+	if status, suspended := suspension_row("u-closing"); status != "closing" || suspended != 0 {
+		t.Errorf("THE POINT: an activated closing account is %q with suspended=%d, want closing", status, suspended)
+	}
+	if user_purge("u-closing") == 0 {
+		t.Error("activating a closing account cleared its purge date")
+	}
+}
+
+// The APIs report a suspended account as "suspended", whatever its life, and
+// as where it is in its life once the suspension is lifted.
+func TestSuspendedAccountIsReportedSuspended(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-admin", "administrator", "active", 0)
+	suspension_account(t, 'q', "u-closing", "user", "closing", now()+3600)
+	user_suspend("u-closing")
+
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", &User{UID: "u-admin", Username: "u-admin@example.com", Role: "administrator"})
+	thread.SetLocal("app", &App{id: "settings", internal: &AppVersion{}})
+	status := func() (string, string) {
+		t.Helper()
+		got, err := api_user_get_id(thread, sl.NewBuiltin("mochi.user.get", nil), sl.Tuple{sl.String("u-closing")}, nil)
+		if err != nil {
+			t.Fatalf("mochi.user.get: %v", err)
+		}
+		single, _, _ := got.(*sl.Dict).Get(sl.String("status"))
+		list, err := api_user_list(thread, sl.NewBuiltin("mochi.user.list", nil), nil, nil)
+		if err != nil {
+			t.Fatalf("mochi.user.list: %v", err)
+		}
+		listed := ""
+		for _, item := range sl_decode(list).([]any) {
+			if row := item.(map[string]any); row["uid"] == "u-closing" {
+				listed, _ = row["status"].(string)
+			}
+		}
+		text, _ := sl.AsString(single)
+		return text, listed
+	}
+	if single, listed := status(); single != "suspended" || listed != "suspended" {
+		t.Errorf("THE POINT: a suspended closing account is reported %q and listed %q, want suspended", single, listed)
+	}
+	user_activate("u-closing")
+	if single, listed := status(); single != "closing" || listed != "closing" {
+		t.Errorf("an activated closing account is reported %q and listed %q, want closing", single, listed)
+	}
+}
+
+// update_thread is an administrator's thread in the settings app, which holds
+// every permission.
+func update_thread(uid string) *sl.Thread {
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", &User{UID: uid, Username: uid + "@example.com", Role: "administrator"})
+	thread.SetLocal("app", &App{id: "settings", internal: &AppVersion{}})
+	return thread
+}
+
+// user_update_call runs mochi.user.update(id, username, role), None for an
+// empty argument.
+func user_update_call(t *testing.T, thread *sl.Thread, id string, username string, role string) sl.Value {
+	t.Helper()
+	argument := func(s string) sl.Value {
+		if s == "" {
+			return sl.None
+		}
+		return sl.String(s)
+	}
+	result, err := api_user_update(thread, sl.NewBuiltin("mochi.user.update", nil), sl.Tuple{sl.String(id), argument(username), argument(role)}, nil)
+	if err != nil {
+		t.Fatalf("mochi.user.update(%q, %q, %q): %v", id, username, role, err)
+	}
+	return result
+}
+
+// The last-administrator guard asks whether another administrator, active
+// and not suspended, remains: one active administrator may demote a suspended
+// one, and demoting the one active administrator is refused with a reason.
+func TestDemotingASuspendedAdministrator(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-a", "administrator", "active", 0)
+	suspension_account(t, 'q', "u-b", "administrator", "active", 0)
+	user_suspend("u-b")
+	thread := update_thread("u-a")
+
+	if result := user_update_call(t, thread, "u-b", "", "user"); result != sl.True {
+		t.Errorf("THE POINT: demoting a suspended administrator beside an active one answered %v, want True", result)
+	}
+	if row, _ := db_open("db/users.db").row("select role from users where uid='u-b'"); as_string(row["role"]) != "user" {
+		t.Errorf("the suspended administrator is still %q", as_string(row["role"]))
+	}
+	// u-b is suspended, so u-a is the only administrator anyone could act as.
+	db_open("db/users.db").exec("update users set role='administrator' where uid='u-b'")
+	if result := user_update_call(t, thread, "u-a", "", "user"); result != sl.String("last") {
+		t.Errorf("THE POINT: demoting the one active administrator answered %v, want \"last\"", result)
+	}
+	if row, _ := db_open("db/users.db").row("select role from users where uid='u-a'"); as_string(row["role"]) != "administrator" {
+		t.Error("the refused demotion was applied")
+	}
+}
+
+// An address another account holds is refused with a reason the caller can
+// translate, not by the unique index aborting the action; the address the
+// account has already is no change.
+func TestUpdateRefusesATakenAddress(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-a", "administrator", "active", 0)
+	suspension_account(t, 'q', "u-c", "user", "active", 0)
+	thread := update_thread("u-a")
+	// The update's own condition refuses, in the statement that writes, so no
+	// check made before it is what holds; without the index nothing else would.
+	db_open("db/users.db").exec("drop index users_username")
+
+	if result := user_update_call(t, thread, "u-c", "u-a@example.com", ""); result != sl.String("taken") {
+		t.Errorf("THE POINT: giving u-c u-a's address answered %v, want \"taken\"", result)
+	}
+	if row, _ := db_open("db/users.db").row("select username from users where uid='u-c'"); as_string(row["username"]) != "u-c@example.com" {
+		t.Errorf("the refused address was applied: %q", as_string(row["username"]))
+	}
+	// The one statement refuses both changes together.
+	if result := user_update_call(t, thread, "u-c", "u-a@example.com", "administrator"); result != sl.String("taken") {
+		t.Errorf("a taken address with a promotion answered %v, want \"taken\"", result)
+	}
+	if row, _ := db_open("db/users.db").row("select role from users where uid='u-c'"); as_string(row["role"]) != "user" {
+		t.Error("THE POINT: the promotion was applied although the address was refused")
+	}
+	if result := user_update_call(t, thread, "u-c", "U-C@Example.com", ""); result != sl.True {
+		t.Errorf("the account's own address, spelled differently, answered %v, want True", result)
+	}
+	if result := user_update_call(t, thread, "u-c", "new@example.com", ""); result != sl.True {
+		t.Errorf("a free address answered %v, want True", result)
+	}
+	if row, _ := db_open("db/users.db").row("select username from users where uid='u-c'"); as_string(row["username"]) != "new@example.com" {
+		t.Errorf("a free address was not applied: %q", as_string(row["username"]))
+	}
+}
+
+// The administrator suspending or reactivating an account is recorded, by
+// name, in both audit trails.
+func TestSuspensionIsAudited(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"func api_user_suspend(", "audit_user_suspended(user.Username, "},
+		{"func api_user_activate(", "audit_user_activated(user.Username, "},
+	} {
+		if body := function_body(t, "users.go", pair[0]); !strings.Contains(body, pair[1]) {
+			t.Errorf("THE POINT: %s does not record %s", pair[0], pair[1])
+		}
+	}
+	for _, file := range []string{"audit_unix.go", "audit_windows.go"} {
+		for _, function := range []string{"audit_user_suspended", "audit_user_activated"} {
+			if line := audit_event_line(t, file, function); !strings.HasPrefix(line, strings.TrimPrefix(function, "audit_")+" admin=%s user=%s") {
+				t.Errorf("%s %s writes %q", file, function, line)
+			}
+		}
+	}
+}
+
+// audit_event_line is the format of the line an audit function writes.
+func audit_event_line(t *testing.T, file string, function string) string {
+	t.Helper()
+	body := function_body(t, file, "func "+function+"(")
+	match := regexp.MustCompile(`Sprintf\("([^"]*)"`).FindStringSubmatch(body)
+	if match == nil {
+		t.Fatalf("%s %s writes no line", file, function)
+	}
+	return match[1]
+}
+
+// A purge the server's databases refuse ends with the error rather than a
+// panic, and the closure pass logs it and goes on to the next account due,
+// which is purged, and records the purge under the account's name.
+func TestClosurePurgeFailureMovesOn(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-refused", "user", "closing", now()-2)
+	suspension_account(t, 'q', "u-due", "user", "closing", now()-1)
+	// The users row of u-refused cannot be deleted, as a damaged file or a full
+	// disk refuses a write.
+	db_open("db/users.db").exec("create trigger refuse before delete on users when old.uid='u-refused' begin select raise(abort, 'refused'); end")
+	captured := log_captured(t)
+
+	func() {
+		defer func() {
+			if fault := recover(); fault != nil {
+				t.Fatalf("THE POINT: a refused purge panicked: %v", fault)
+			}
+		}()
+		if _, err := user_delete("u-refused"); err == nil {
+			t.Error("THE POINT: a refused purge reported success")
+		}
+		closure_run_due(now())
+	}()
+	users := db_open("db/users.db")
+	if found, _ := users.exists("select 1 from users where uid='u-due'"); found {
+		t.Error("THE POINT: the account after the refused one was not purged")
+	}
+	if found, _ := users.exists("select 1 from users where uid='u-refused'"); !found {
+		t.Error("the refused account's row is gone")
+	}
+	if !strings.Contains(strings.Join(captured.lines, "\n"), `Account closure purge failed for "u-refused"`) {
+		t.Errorf("the refused purge was not logged: %v", captured.lines)
+	}
+	body := function_body(t, "closure.go", "func closure_run_due(")
+	if !strings.Contains(body, `audit_user_deleted("closure", target)`) {
+		t.Error(`THE POINT: closure_run_due does not record the purge as the closure's, under the account's name`)
+	}
+}
+
+// The two background managers run each pass under guard, so a panic from a
+// callee costs one pass, not the process.
+func TestBackgroundManagersAreGuarded(t *testing.T) {
+	for _, manager := range []struct{ file, function, pass string }{
+		{"closure.go", "func closure_manager(", "closure_run_due"},
+		{"users.go", "func sessions_manager(", "sessions_cleanup"},
+	} {
+		passes := 0
+		for _, line := range strings.Split(function_body(t, manager.file, manager.function), "\n") {
+			if !strings.Contains(line, manager.pass) {
+				continue
+			}
+			passes++
+			if !strings.Contains(line, "guard(") {
+				t.Errorf("THE POINT: %s runs %s outside guard: %q", manager.function, manager.pass, strings.TrimSpace(line))
+			}
+		}
+		if passes == 0 {
+			t.Errorf("%s no longer runs %s; this test is checking the wrong function", manager.function, manager.pass)
+		}
+	}
+}
+
+// A failed restore's reason is kept for the waiting page until it expires,
+// and swept with the other expired rows after.
+func TestSessionsCleanupSweepsExpiredRestores(t *testing.T) {
+	create_test_sessions_db(t)
+	db := db_open("db/sessions.db")
+	db.exec("create table restores (session text primary key, reason text not null, expires integer not null)")
+	db.exec("insert into restores (session, reason, expires) values ('stale', 'errors.bundle_invalid', ?)", now()-1)
+	db.exec("insert into restores (session, reason, expires) values ('waiting', 'errors.bundle_invalid', ?)", now()+600)
+	sessions_cleanup()
+	if found, _ := db.exists("select 1 from restores where session='stale'"); found {
+		t.Error("THE POINT: an expired restore reason was not swept")
+	}
+	if found, _ := db.exists("select 1 from restores where session='waiting'"); !found {
+		t.Error("CONTROL: a restore reason the waiting page can still read was swept")
+	}
+}
+
+// sessions_cleanup writes in the background form: a table it cannot write
+// is reported, and the other tables are still cleaned.
+func TestSessionsCleanupSurvivesARefusedWrite(t *testing.T) {
+	create_test_sessions_db(t)
+	db := db_open("db/sessions.db")
+	db.exec("drop table reauthentication")
+	db.exec("insert into codes (code, username, expires) values ('stale', 'user@test.com', ?)", now()-100)
+	func() {
+		defer func() {
+			if fault := recover(); fault != nil {
+				t.Fatalf("THE POINT: sessions_cleanup panicked on a table it could not write: %v", fault)
+			}
+		}()
+		sessions_cleanup()
+	}()
+	if found, _ := db.exists("select 1 from codes where code='stale'"); found {
+		t.Error("the expired code was not removed")
+	}
+}
+
+// With email disabled by the operator, no code is mailed however the send
+// was reached; allowed again, it is.
+func TestCodeSendRefusedWhileEmailIsDisabled(t *testing.T) {
+	username_test_setup(t)
+	setup_settings_test_schema()
+	setting_set("auth_email", "disabled")
+	if reason := code_send("alice@example.com", nil); reason != "email_disabled" {
+		t.Errorf("THE POINT: code_send with email disabled answered %q, want email_disabled", reason)
+	}
+	if count := db_open("db/sessions.db").integer("select count(*) from codes"); count != 0 {
+		t.Errorf("THE POINT: %d code(s) written with email disabled", count)
+	}
+	setting_set("auth_email", "allowed")
+	rate_limit_code.reset("alice@example.com")
+	if reason := code_send("alice@example.com", nil); reason != "" {
+		t.Errorf("CONTROL: code_send with email allowed answered %q", reason)
+	}
+}
+
+// A code the mail server refused is reported, and the code goes with it; one
+// for an address suppressed as undeliverable is sent nothing and succeeds.
+func TestCodeSendReportsAFailedSend(t *testing.T) {
+	username_test_setup(t)
+	setup_settings_test_schema()
+	setting_set("signup_enabled", "true")
+	setting_set("email_from", "noreply@mochi-os.org")
+	email_closed_relay(t)
+
+	if reason := code_send("bob@mochi-os.org", nil); reason != "unable_to_send" {
+		t.Errorf("THE POINT: a code the mail server refused answered %q, want unable_to_send", reason)
+	}
+	if count := db_open("db/sessions.db").integer("select count(*) from codes where username='bob@mochi-os.org'"); count != 0 {
+		t.Errorf("THE POINT: %d unsent code(s) kept", count)
+	}
+	if reason := code_send("alice@example.com", nil); reason != "" {
+		t.Errorf("a suppressed address answered %q, want success", reason)
+	}
+	if count := db_open("db/sessions.db").integer("select count(*) from codes where username='alice@example.com'"); count != 1 {
+		t.Errorf("a suppressed address kept %d code(s), want 1", count)
 	}
 }

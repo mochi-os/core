@@ -33,7 +33,7 @@ import (
 func TestMintedPasswordOpensNoAppRoute(t *testing.T) {
 	app, _, victim, _ := web_bearer_two_users(t)
 	user := &User{UID: "bearer-user"}
-	password := password_mint(user, app.id, "account-1", "fediverse", "Phone")
+	password := password_mint(user, "account-1", "fediverse", "Phone")
 	if password == "" {
 		t.Fatal("could not mint a password")
 	}
@@ -80,6 +80,93 @@ func TestMintedPasswordOpensNoAppRoute(t *testing.T) {
 	// The engine that accepts it still reads it.
 	if token_lookup(password) == nil {
 		t.Error("a minted password is no longer a token at all")
+	}
+}
+
+// mochi.token.user, scope and validate answer for the calling app's own
+// token, and for no token of another kind even stored under the app: an app
+// holding a minted password's or a sign-in's plaintext learns nothing of it.
+// Inspecting records no use.
+func TestTokenIntrospectionRefusesOtherKinds(t *testing.T) {
+	app, _, victim, _ := web_bearer_two_users(t)
+	others := map[string]string{"minted password": token_generate(), "sign-in": token_generate()}
+	for name, token := range others {
+		kind := token_password
+		if name == "sign-in" {
+			kind = token_signin
+		}
+		db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires, kind) values (?, 'bearer-user', ?, 'other', '[]', '', '', ?, 0, ?)", token_hash(token), app.id, now(), kind)
+	}
+	thread := &sl.Thread{}
+	thread.SetLocal("app", app)
+	introspect := func(token string) (sl.Value, sl.Value, sl.Value) {
+		t.Helper()
+		user, err := api_token_user(thread, sl.NewBuiltin("mochi.token.user", nil), sl.Tuple{sl.String(token)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope, err := api_token_scope(thread, sl.NewBuiltin("mochi.token.scope", nil), sl.Tuple{sl.String(token), sl.String("anything")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		validate, err := api_token_validate(thread, sl.NewBuiltin("mochi.token.validate", nil), sl.Tuple{sl.String(token)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user, scope, validate
+	}
+
+	if user, scope, validate := introspect(victim["api"]); user != sl.String("bearer-user") || scope != sl.True || validate == sl.None {
+		t.Fatalf("CONTROL: the app's own token introspects as %v, %v, %v", user, scope, validate)
+	}
+	for name, token := range others {
+		if user, scope, validate := introspect(token); user != sl.None || scope != sl.False || validate != sl.None {
+			t.Errorf("THE POINT: a %s stored under the app introspects as %v, %v, %v; want None, False, None", name, user, scope, validate)
+		}
+	}
+	if used := token_useds("bearer-user")[token_hash(victim["api"])]; used != 0 {
+		t.Errorf("inspecting the app's token recorded a use at %d", used)
+	}
+}
+
+// A minted password is kept under no app, as a sign-in is: the minting app's
+// own list does not show it, and the account's Sessions page lists it and
+// revokes it under the permission that revokes sessions.
+func TestMintedPasswordIsKeptUnderNoApp(t *testing.T) {
+	app, _, _, _ := web_bearer_two_users(t)
+	user := &User{UID: "bearer-user"}
+	password := password_mint(user, "account-1", "fediverse", "Phone")
+	hash := token_hash(password)
+	if row, _ := db_open("db/users.db").row("select app from tokens where hash=?", hash); row == nil || as_string(row["app"]) != "" {
+		t.Fatalf("THE POINT: a minted password is stored under app %v, want none", row)
+	}
+	listed := func(rows []map[string]any) bool {
+		for _, row := range rows {
+			if row["hash"] == hash {
+				return true
+			}
+		}
+		return false
+	}
+	if listed(token_list(user.UID, app.id, "")) {
+		t.Error("THE POINT: the password is among the app's own tokens")
+	}
+	if !listed(token_list_kind(user, token_password)) {
+		t.Fatal("THE POINT: the account's Sessions page does not list the password")
+	}
+
+	thread := &sl.Thread{}
+	thread.SetLocal("user", user)
+	thread.SetLocal("app", app)
+	db := db_user(user, "user")
+	db.permissions_setup()
+	db.permissions_upsert(app.id, "user/sessions/write", "", 1)
+	db.close()
+	if deleted, err := api_token_delete(thread, sl.NewBuiltin("mochi.token.delete", nil), sl.Tuple{sl.String(hash)}, nil); err != nil || deleted != sl.True {
+		t.Errorf("THE POINT: the Sessions page could not revoke the password: %v %v", deleted, err)
+	}
+	if found, _ := db_open("db/users.db").exists("select 1 from tokens where hash=?", hash); found {
+		t.Error("the revoked password is still held")
 	}
 }
 

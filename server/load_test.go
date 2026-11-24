@@ -220,7 +220,8 @@ func TestLoadBlueskyBudget(t *testing.T) {
 	if hour != atproto_budget_hour {
 		t.Errorf("THE POINT: %d events in the hour, want the budget's %d", hour, atproto_budget_hour)
 	}
-	if atproto_budget_allows(false) {
+	if release, refused := atproto_budget_reserve(atproto_did(row), 1, false, false); refused == nil {
+		release()
 		t.Error("THE POINT: the budget spent, a write may still go out")
 	}
 	if took > time.Minute {

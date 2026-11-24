@@ -1163,7 +1163,8 @@ func header_to_map(h http.Header) map[string]string {
 // Make an HTTP request, answering {status, headers, body}. status is 0 when
 // the request could not be made or answered; when that is because it was
 // redirected to a host no granted url permission covers, redirect names the
-// host, for mochi.permission.require("url:" + host). maximum caps the body
+// host as it is dialled, an internationalised name in its ASCII form, for
+// mochi.permission.require("url:" + host). maximum caps the body
 // read, in bytes, at most 100 MB: a longer body is not read, and the answer
 // is {status: 413, headers: {}, body: "", large: True}. Without it a body is
 // read up to 100 MB and cut there.
@@ -1258,7 +1259,7 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	if err != nil {
 		failed := map[string]any{"status": 0, "headers": map[string]string{}, "body": ""}
 		var refused *url_redirect_refused
-		if errors.As(err, &refused) {
+		if errors.As(err, &refused) && refused.host != "" {
 			failed["redirect"] = refused.host
 		}
 		return sl_encode(failed), nil
@@ -1272,19 +1273,26 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		read = limit + 1
 	}
 	data, _ := io.ReadAll(io.LimitReader(r.Body, read))
-	if bounded && int64(len(data)) > limit {
-		return sl_encode(large), nil
-	}
-	response := map[string]any{"status": r.StatusCode, "headers": header_to_map(r.Header), "body": string(data)}
+	oversized := bounded && int64(len(data)) > limit
 
 	// Cache the response for future replays with the same key. Only when
 	// the request actually reached the server (StatusCode > 0) — network
-	// errors stay un-cached so the caller can retry.
+	// errors stay un-cached so the caller can retry. A body past the maximum
+	// is recorded as the 413 it is answered with, holding the bytes read,
+	// which a replay under the same maximum answers as large again; one
+	// without it gets the 413, never a 200 holding part of the body.
 	if idempotency_key != "" && app != nil && user != nil && r.StatusCode > 0 {
-		url_idempotency_store(user, app, idempotency_key, r.StatusCode, header_to_map(r.Header), data)
+		if oversized {
+			url_idempotency_store(user, app, idempotency_key, http.StatusRequestEntityTooLarge, map[string]string{}, data)
+		} else {
+			url_idempotency_store(user, app, idempotency_key, r.StatusCode, header_to_map(r.Header), data)
+		}
 	}
 
-	return sl_encode(response), nil
+	if oversized {
+		return sl_encode(large), nil
+	}
+	return sl_encode(map[string]any{"status": r.StatusCode, "headers": header_to_map(r.Header), "body": string(data)}), nil
 }
 
 const url_idempotency_ttl int64 = 3600 // 1 hour

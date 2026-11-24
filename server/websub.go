@@ -405,7 +405,7 @@ func websub_host(callback string) string {
 // publishes, or a new subscription would pass the topic's or the host's
 // maximum; accepted otherwise and checked with the subscriber afterwards.
 func websub_intake(c *gin.Context) {
-	if !rate_limit_websub.allow(c.ClientIP()) {
+	if !rate_limit_websub.allow(rate_limit_client_key(c)) {
 		c.AbortWithStatus(http.StatusTooManyRequests)
 		return
 	}

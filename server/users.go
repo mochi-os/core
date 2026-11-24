@@ -47,6 +47,7 @@ type User struct {
 	Methods         string
 	Disabled        string
 	Status          string
+	Suspended       bool
 	RestoreSource   string `db:"restore_source"`
 	RestorePasskeys bool   `db:"restore_passkeys"`
 	Preferences     map[string]string
@@ -75,6 +76,22 @@ func user_quiet(u *User) bool {
 // user_quiet_statuses are the statuses user_quiet answers true for, for a
 // query that finds quiet users without loading each one.
 var user_quiet_statuses = []string{"pending-restore", "closing"}
+
+// user_status is the status an account is reported with: "suspended" while an
+// administrator has it suspended, and otherwise where it is in its life
+// (active, closing, pending-restore). The two are kept apart (Suspended and
+// Status), so a suspension neither stops a closure falling due nor lets a
+// restore's account be used before its files are in place, and lifting it
+// leaves the account where it was.
+func user_status(u *User) string {
+	if u.Suspended {
+		return "suspended"
+	}
+	return u.Status
+}
+
+// user_status_reported is user_status as a column of a query on users.
+const user_status_reported = "case when suspended=1 then 'suspended' else status end"
 
 var api_user = sls.FromStringDict(sl.String("mochi.user"), sl.StringDict{
 	"activate": sl.NewBuiltin("mochi.user.activate", api_user_activate),
@@ -145,8 +162,9 @@ func (m *user_get_module) CallInternal(thread *sl.Thread, args sl.Tuple, kwargs 
 }
 
 // code_send sends a login code to an email address. Returns "" on success, or a
-// reason: "invalid_email", "signup_disabled", "too_many_codes". The gin.Context
-// resolves the email language when the recipient has no stored preference.
+// reason: "invalid_email", "email_disabled", "signup_disabled",
+// "too_many_codes", "unable_to_send". The gin.Context resolves the email
+// language when the recipient has no stored preference.
 func code_send(email string, c *gin.Context) string {
 	// Canonical from here down: mail.ParseAddress accepts several spellings of one
 	// mailbox, and the code row's username becomes the account's username when the
@@ -154,6 +172,12 @@ func code_send(email string, c *gin.Context) string {
 	address := email_address(email)
 	if address == "" {
 		return "invalid_email"
+	}
+
+	// The operator's setting holds however the send was reached, not only on
+	// the login page that stops offering the factor.
+	if !auth_method_allowed("email") {
+		return "email_disabled"
 	}
 
 	// Keyed on the account, so the limit holds however the send was reached:
@@ -176,7 +200,12 @@ func code_send(email string, c *gin.Context) string {
 	expires := now() + 3600
 	sessions.exec("replace into codes ( code, username, expires ) values ( ?, ?, ? )", code, address, expires)
 	u := user_by_username(address)
-	email_login_code(u, address, code, request_language(c, u))
+	// A code the mail server would not take cannot arrive, so the caller is
+	// told rather than left waiting for it, and the code goes.
+	if err := email_login_code(u, address, code, request_language(c, u)); err != nil {
+		sessions.exec("delete from codes where code=? and username=?", code, address)
+		return "unable_to_send"
+	}
 	return ""
 }
 
@@ -194,22 +223,37 @@ func code_consume(user *User, code string) bool {
 // account, for restore: the passphrase authenticates the bundle, not the person
 // holding it. Delete-and-return in one statement makes it single-use.
 func code_consume_email(email string, code string) bool {
+	return code_take_email(email, code) != nil
+}
+
+// code_take_email consumes the code as code_consume_email does and returns the
+// row it spent, so a caller refused for a reason that is not the code's can put
+// it back with code_return.
+func code_take_email(email string, code string) *Code {
 	email = email_address(email)
 	if email == "" || code == "" {
-		return false
+		return nil
 	}
 	sessions := db_open("db/sessions.db")
 	var c Code
 	if !sessions.scan(&c, "delete from codes where code=? and username=? and expires>=? returning *", code, email, now()) {
-		return false
+		return nil
 	}
-	return true
+	return &c
+}
+
+// code_return restores a code code_take_email spent, with its own expiry.
+func code_return(c *Code) {
+	if c == nil {
+		return
+	}
+	db_open("db/sessions.db").exec_bg("code return", "insert or ignore into codes (code, username, expires) values (?, ?, ?)", c.Code, c.Username, c.Expires)
 }
 
 // api_user_code_send is mochi.user.code.send(): email the calling user a
 // one-time login code. Gated on user/verification/write. Returns "" when sent,
-// or a reason ("too_many_codes", "invalid_email", "signup_disabled") for the
-// caller to translate.
+// or a reason ("too_many_codes", "invalid_email", "email_disabled",
+// "signup_disabled", "unable_to_send") for the caller to translate.
 func api_user_code_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/verification/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -244,9 +288,9 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "code", &code); err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	// A user who turned email off as a login factor cannot use it for
-	// step-up either.
-	if user_method_disabled(user, "email") {
+	// A factor the user or the operator has turned off proves nothing for a
+	// step-up either, and is refused before the code is spent.
+	if !user_method_allowed(user, "email") {
 		return sl.None, nil
 	}
 
@@ -314,22 +358,27 @@ func login_delete(cookie string) {
 	db_open("db/sessions.db").exec("delete from sessions where code=?", session_hash(cookie))
 }
 
-// sessions_manager periodically cleans up expired sessions and related data
+// sessions_manager periodically cleans up expired sessions and related data.
+// Each pass is guarded, so a panic in one costs that pass and not the server.
 func sessions_manager() {
 	for range time.Tick(time.Hour) {
-		sessions_cleanup()
+		guard("sessions cleanup", nil, sessions_cleanup)
 	}
 }
 
-// sessions_cleanup deletes expired sessions, codes, ceremonies, and partial auth sessions
+// sessions_cleanup deletes expired sessions, codes, ceremonies, partial auth
+// sessions, step-up proofs and the failed restores' reasons. Background
+// writes: a statement sessions.db refuses is reported, and the next pass
+// tries again.
 func sessions_cleanup() {
 	db := db_open("db/sessions.db")
 	t := now()
-	db.exec("delete from sessions where expires < ?", t)
-	db.exec("delete from codes where expires < ?", t)
-	db.exec("delete from ceremonies where expires < ?", t)
-	db.exec("delete from partial where expires < ?", t)
-	db.exec("delete from reauthentication where expires < ?", t)
+	db.exec_bg("sessions cleanup", "delete from sessions where expires<?", t)
+	db.exec_bg("sessions cleanup", "delete from codes where expires<?", t)
+	db.exec_bg("sessions cleanup", "delete from ceremonies where expires<?", t)
+	db.exec_bg("sessions cleanup", "delete from partial where expires<?", t)
+	db.exec_bg("sessions cleanup", "delete from reauthentication where expires<?", t)
+	db.exec_bg("sessions cleanup", "delete from restores where expires<?", t)
 }
 
 func user_by_uid(uid string) *User {
@@ -338,11 +387,11 @@ func user_by_uid(uid string) *User {
 	}
 	db := db_open("db/users.db")
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", uid) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", uid) {
 		return nil
 	}
 
-	if u.Status == "suspended" {
+	if u.Suspended {
 		return nil
 	}
 
@@ -355,14 +404,13 @@ func user_by_uid(uid string) *User {
 	return &u
 }
 
-// user_hidden reports whether an account of this status has its entities and
-// domains withheld from everyone else: suspended, or closing within the grace
-// period. Both are reversible - reactivation and a cancelled closure serve
-// them again - so nothing is deleted. A closing owner still signs in
-// (user_by_uid answers for them), since the sign-in is how the closure is
-// cancelled.
-func user_hidden(status string) bool {
-	return status == "suspended" || status == "closing"
+// user_hidden reports whether an account has its entities and domains
+// withheld from everyone else: suspended, or closing within the grace period.
+// Both are reversible - reactivation and a cancelled closure serve them again
+// - so nothing is deleted. A closing owner still signs in (user_by_uid answers
+// for them), since the sign-in is how the closure is cancelled.
+func user_hidden(u *User) bool {
+	return u.Suspended || u.Status == "closing"
 }
 
 // user_active reports whether uid names an account that may still own live
@@ -373,9 +421,8 @@ func user_active(uid string) bool {
 	if uid == "" {
 		return false
 	}
-	db := db_open("db/users.db")
-	row, _ := db.row("select status from users where uid=?", uid)
-	return row != nil && !user_hidden(as_string(row["status"]))
+	var u User
+	return db_open("db/users.db").scan(&u, "select status, suspended from users where uid=?", uid) && !user_hidden(&u)
 }
 
 // user_suspended reports whether uid names a suspended account. user_by_uid
@@ -385,8 +432,8 @@ func user_suspended(uid string) bool {
 	if uid == "" {
 		return false
 	}
-	row, _ := db_open("db/users.db").row("select status from users where uid=?", uid)
-	return row != nil && as_string(row["status"]) == "suspended"
+	suspended, _ := db_open("db/users.db").exists("select 1 from users where uid=? and suspended=1", uid)
+	return suspended
 }
 
 // user_by_username looks up a user by their username (email).
@@ -398,7 +445,7 @@ func user_by_username(username string) *User {
 	}
 	db := db_open("db/users.db")
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where username=?", username) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where username=?", username) {
 		return nil
 	}
 	u.Preferences = user_preferences_load(&u)
@@ -413,7 +460,7 @@ func user_by_identity(id string) *User {
 	}
 
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", i.User) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", i.User) {
 		return nil
 	}
 
@@ -442,12 +489,12 @@ func user_by_login(cookie string) *User {
 
 	users := db_open("db/users.db")
 	var u User
-	if !users.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", s.User) {
+	if !users.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", s.User) {
 		return nil
 	}
 
 	// Block suspended users
-	if u.Status == "suspended" {
+	if u.Suspended {
 		return nil
 	}
 
@@ -469,8 +516,8 @@ func user_from_code(code string) (*User, string) {
 
 	db := db_open("db/users.db")
 	var u User
-	if db.scan(&u, "select uid, username, role, methods, disabled, status from users where username=?", c.Username) {
-		if u.Status == "suspended" {
+	if db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where username=?", c.Username) {
+		if u.Suspended {
 			return nil, "suspended"
 		}
 		u.Preferences = user_preferences_load(&u)
@@ -502,13 +549,16 @@ func user_create(username string) (*User, string) {
 
 	// First administrator decided INSIDE the insert. Reading the table first is a
 	// check-then-act: two concurrent signups both find it empty and both insert an
-	// administrator.
+	// administrator. The test is for an administrator, not for any account: a row
+	// that can vanish (a restore's placeholder, a first signup abandoned before it
+	// chose a name) must not leave later signups as users on a server that then
+	// has no administrator.
 	db.exec(`insert into users (uid, username, role, methods)
-		values (?, ?, case when exists (select 1 from users) then 'user' else 'administrator' end, '')`,
+		values (?, ?, case when exists (select 1 from users where role='administrator' and status!='pending-restore') then 'user' else 'administrator' end, '')`,
 		uid(), username)
 
 	var u User
-	if db.scan(&u, "select uid, username, role, methods, disabled, status from users where username=?", username) {
+	if db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where username=?", username) {
 		u.Preferences = user_preferences_load(&u)
 		return &u, ""
 	}
@@ -536,10 +586,10 @@ func user_owning_entity(id string) *User {
 	}
 
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", i.User) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", i.User) {
 		return nil
 	}
-	if user_hidden(u.Status) {
+	if user_hidden(&u) {
 		return nil
 	}
 
@@ -689,11 +739,11 @@ func api_user_get_id(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	db := db_open("db/users.db")
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", id) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", id) {
 		return sl.None, nil
 	}
 
-	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": u.Status}), nil
+	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": user_status(&u)}), nil
 }
 
 // mochi.user.get.username(username) -> dict | None: Get a user by username (admin only)
@@ -726,11 +776,11 @@ func api_user_get_username(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 
 	db := db_open("db/users.db")
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where username=?", username) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where username=?", username) {
 		return sl.None, nil
 	}
 
-	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": u.Status}), nil
+	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": user_status(&u)}), nil
 }
 
 // mochi.user.get.identity(identity) -> dict | None: Get a user by identity entity ID (admin only)
@@ -769,11 +819,11 @@ func api_user_get_identity(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", user_id) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", user_id) {
 		return sl.None, nil
 	}
 
-	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": u.Status}), nil
+	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": user_status(&u)}), nil
 }
 
 // mochi.user.get.fingerprint(fingerprint) -> dict | None: Get a user by fingerprint (admin only)
@@ -815,11 +865,11 @@ func api_user_get_fingerprint(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	}
 
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where uid=?", user_id) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", user_id) {
 		return sl.None, nil
 	}
 
-	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": u.Status}), nil
+	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": user_status(&u)}), nil
 }
 
 // mochi.user.list(limit, offset, sort, order) -> list: List all users (admin only).
@@ -876,7 +926,7 @@ func api_user_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	// in memory. ATTACH is blocked at the driver level so we can't join across
 	// DBs, and admin user counts are small enough that in-memory is fine.
 	db := db_open("db/users.db")
-	rows, err := db.rows("select uid, username, role, methods, status from users")
+	rows, err := db.rows("select uid, username, role, methods, " + user_status_reported + " as status from users")
 	if err != nil {
 		return sl_error(fn, "database error: %v", err)
 	}
@@ -998,8 +1048,13 @@ func api_user_count(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 			return sl_error(fn, "invalid %s", key)
 		}
 		switch key {
-		case "role", "status":
-			conditions = append(conditions, key+"=?")
+		case "role":
+			conditions = append(conditions, "role=?")
+			values = append(values, value)
+		case "status":
+			// As mochi.user.list reports it: "suspended" for a suspended
+			// account, whatever its life.
+			conditions = append(conditions, user_status_reported+"=?")
 			values = append(values, value)
 		default:
 			return sl_error(fn, "unexpected keyword argument %s", key)
@@ -1113,7 +1168,7 @@ func api_user_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	// blocked, so it cannot be an ORDER BY column, and sorting usernames in SQL
 	// would apply a collation that is locale-wrong and not portable.
 	db := db_open("db/users.db")
-	rows, err := db.rows("select uid, username, role, methods, status from users where username like ?", user_search_pattern(query))
+	rows, err := db.rows("select uid, username, role, methods, "+user_status_reported+" as status from users where username like ?", user_search_pattern(query))
 	if err != nil {
 		return sl_error(fn, "database error: %v", err)
 	}
@@ -1174,15 +1229,18 @@ func api_user_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	db.exec("insert into users (uid, username, role, methods) values (?, ?, ?, '')", uid(), username, role)
 
 	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status from users where username=?", username) {
+	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where username=?", username) {
 		return sl_error(fn, "failed to create user")
 	}
 
 	audit_user_created(user.Username, username, role)
-	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": u.Status}), nil
+	return sl_encode(map[string]any{"uid": u.UID, "username": u.Username, "role": u.Role, "methods": u.Methods, "status": user_status(&u)}), nil
 }
 
-// mochi.user.update(id, username, role) -> bool: Update a user (admin only)
+// mochi.user.update(id, username, role) -> True | string: Update a user (admin
+// only). True once applied, or the reason it was refused, for the caller to
+// translate: "taken" for an address another account holds, "last" for
+// demoting the only active administrator.
 func api_user_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "users/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1206,70 +1264,93 @@ func api_user_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 
 	db := db_open("db/users.db")
-	exists, _ := db.exists("select 1 from users where uid=?", id)
-	if !exists {
+	current, _ := db.row("select username, role from users where uid=?", id)
+	if current == nil {
 		return sl_error(fn, "user not found")
 	}
+	old := struct{ username, role string }{as_string(current["username"]), as_string(current["role"])}
 
+	username := old.username
 	if len(args) > 1 && args[1] != sl.None {
-		username, ok := sl.AsString(args[1])
+		given, ok := sl.AsString(args[1])
 		if !ok {
 			return sl_error(fn, "invalid username")
 		}
-		username = email_address(username)
+		username = email_address(given)
 		if username == "" {
 			return sl_error(fn, "invalid username")
 		}
-		// Get old username for audit
-		row, _ := db.row("select username from users where uid=?", id)
-		old := ""
-		if row != nil {
-			old = row["username"].(string)
-		}
-		db.exec("update users set username=? where uid=?", username, id)
-		if old != username {
-			audit_email_changed(user.Username, id, old, username)
-		}
 	}
 
+	role := old.role
 	if len(args) > 2 && args[2] != sl.None {
-		role, ok := sl.AsString(args[2])
-		if !ok || (role != "user" && role != "administrator") {
+		given, ok := sl.AsString(args[2])
+		if !ok || (given != "user" && given != "administrator") {
 			return sl_error(fn, "invalid role")
 		}
-		// Get old role for audit
-		row, _ := db.row("select role from users where uid=?", id)
-		old := ""
-		if row != nil {
-			old = row["role"].(string)
-		}
-		// Demoting the only administrator leaves nobody able to promote one back, and
-		// the server offers no route out of that.
-		if old == "administrator" && role != "administrator" {
-			administrators, _ := db.row("select count(*) as count from users where role='administrator' and status='active'")
-			if administrators != nil {
-				if count, ok := administrators["count"].(int64); ok && count <= 1 {
-					return sl_error(fn, "cannot demote the last administrator")
-				}
-			}
-		}
-		db.exec("update users set role=? where uid=?", role, id)
-		if old != role {
-			// An administrator's storage is exempt and never measured, so a
-			// figure kept from before a promotion would hold them to the quota.
-			storage_forget(id)
-			if role == "administrator" {
-				audit_admin_escalation(user.Username, id, "promote")
-			} else if old == "administrator" {
-				audit_admin_escalation(user.Username, id, "demote")
-				// Protected role handles are not passed on: they are freed, with
-				// their accounts, for another administrator to reserve afresh.
-				handles_demoted(id)
-			}
+		role = given
+	}
+
+	if username == old.username && role == old.role {
+		return sl.True, nil
+	}
+
+	reason, err := user_update(id, username, role)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	if reason != "" {
+		return sl.String(reason), nil
+	}
+
+	if username != old.username {
+		audit_email_changed(user.Username, id, old.username, username)
+	}
+	if role != old.role {
+		// An administrator's storage is exempt and never measured, so a
+		// figure kept from before a promotion would hold them to the quota.
+		storage_forget(id)
+		if role == "administrator" {
+			audit_admin_escalation(user.Username, id, "promote")
+		} else if old.role == "administrator" {
+			audit_admin_escalation(user.Username, id, "demote")
+			// Protected role handles are not passed on: they are freed, with
+			// their accounts, for another administrator to reserve afresh.
+			handles_demoted(id)
 		}
 	}
 
 	return sl.True, nil
+}
+
+// user_update gives an account its address and role in one statement, which
+// refuses what cannot apply: an address another account holds, which the
+// unique index would otherwise refuse by aborting the action, and a demotion
+// that leaves no other administrator who is active and not suspended, when
+// nobody could promote one back. Checked in the update itself, so two
+// administrators acting at once cannot both pass a check made before it.
+// Answers "" once applied, or "taken" or "last".
+func user_update(id string, username string, role string) (string, error) {
+	db := db_open("db/users.db")
+	// exists, not row: it reports an error met stepping the statement, where
+	// the write happens, rather than answering it as no row.
+	updated, err := db.exists(`update users set username=?, role=? where uid=?
+		and not exists (select 1 from users other where other.username=? and other.uid!=?)
+		and (role!='administrator' or ?='administrator' or exists (select 1 from users other where other.role='administrator' and other.status='active' and other.suspended=0 and other.uid!=?))
+		returning uid`, username, role, id, username, id, role, id)
+	if err != nil {
+		return "", err
+	}
+	if updated {
+		return "", nil
+	}
+	if taken, _ := db.exists("select 1 from users where username=? and uid!=?", username, id); taken {
+		return "taken", nil
+	}
+	if found, _ := db.exists("select 1 from users where uid=?", id); !found {
+		return "", fmt.Errorf("user not found")
+	}
+	return "last", nil
 }
 
 // mochi.user.identity.update(name=..., privacy=...) -> bool: Update the current user's identity entity
@@ -1352,25 +1433,22 @@ func api_user_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	return sl.True, nil
 }
 
-// user_delete removes this host's copy of a user, entities tombstoned — the
-// "account is gone everywhere" form. Thin wrapper over user_purge_local.
-func user_delete(id string) (string, error) {
-	return user_purge_local(id)
-}
-
 // purge_remove deletes a purged user's directory tree; a test replaces it to
 // act while the removal runs.
 var purge_remove = os.RemoveAll
 
-// user_purge_local removes THIS host's copy of a user: entities, sessions,
-// passkeys, totp, recovery, oauth, app DBs and the on-disk tree. Returns the
-// deleted username for audit.
-//
-// Each entity is tombstoned network-wide: this host is the only one that had
-// it, so its removal is unconditional.
-func user_purge_local(id string) (string, error) {
+// user_delete removes a user: entities, each tombstoned network-wide,
+// sessions, passkeys, totp, recovery, oauth, app DBs and the on-disk tree.
+// Returns the deleted username for audit. A write the server's databases
+// refuse ends it with that error rather than a panic, before the users row
+// goes, so a caller on a background loop moves on and the deletion is tried
+// again next time.
+func user_delete(id string) (string, error) {
 	db := db_open("db/users.db")
-	exists, _ := db.exists("select 1 from users where uid=?", id)
+	exists, err := db.exists("select 1 from users where uid=?", id)
+	if err != nil {
+		return "", err
+	}
 	if !exists {
 		return "", fmt.Errorf("user not found")
 	}
@@ -1404,7 +1482,9 @@ func user_purge_local(id string) (string, error) {
 	encryption_drop_user(id)
 
 	var entities []Entity
-	db.scans(&entities, "select * from entities where user=?", id)
+	if err := db.scans(&entities, "select * from entities where user=?", id); err != nil {
+		return "", err
+	}
 
 	// Drain the outbound P2P messages each of the user's entities sent before
 	// the entity rows (and their signing keys) are deleted below — otherwise
@@ -1425,18 +1505,26 @@ func user_purge_local(id string) (string, error) {
 	}
 
 	sdb := db_open("db/sessions.db")
-	sdb.exec("delete from sessions where user=?", id)
-	sdb.exec("delete from ceremonies where user=?", id)
-	sdb.exec("delete from partial where user=?", id)
-	sdb.exec("delete from logins where user=?", id)
-	sdb.exec("delete from accesses where user=?", id)
-	sdb.exec("delete from passkeys where user=?", id)
-	sdb.exec("delete from verifications where user=?", id)
+	for _, query := range []string{
+		"delete from sessions where user=?",
+		"delete from ceremonies where user=?",
+		"delete from partial where user=?",
+		"delete from logins where user=?",
+		"delete from accesses where user=?",
+		"delete from passkeys where user=?",
+		"delete from verifications where user=?",
+	} {
+		if err := sdb.exec_e(query, id); err != nil {
+			return "", err
+		}
+	}
 
 	// Scheduled events live in a shared core database, so db_purge_prefix below
 	// does not reach them. A row left here is re-claimed every interval for the
 	// life of the server and nothing retires it.
-	schedule_db().exec("delete from schedule where user=?", id)
+	if err := schedule_db().exec_e("delete from schedule where user=?", id); err != nil {
+		return "", err
+	}
 
 	// Handles live in the shared registry and are freed for anyone to reserve
 	// again; the hosted accounts on them went with the user's own database.
@@ -1449,25 +1537,37 @@ func user_purge_local(id string) (string, error) {
 	// has no owner, so nothing is stranded by leaving it.
 	// db_create builds both tables at startup, so the existence check only
 	// skips on a server whose domains database was never initialised - where
-	// there are no rows to delete either. Without it exec panics on the missing
-	// table and aborts the purge here, leaving the credentials below in place.
+	// there are no rows to delete either. Without it the missing table would
+	// end the purge here, leaving the credentials below in place.
 	ddb := db_open("db/domains.db")
 	if exists, _ := ddb.exists("select 1 from pragma_table_info('routes')"); exists {
-		ddb.exec("delete from routes where owner=?", id)
+		if err := ddb.exec_e("delete from routes where owner=?", id); err != nil {
+			return "", err
+		}
 	}
 	if exists, _ := ddb.exists("select 1 from pragma_table_info('delegations')"); exists {
-		ddb.exec("delete from delegations where owner=?", id)
+		if err := ddb.exec_e("delete from delegations where owner=?", id); err != nil {
+			return "", err
+		}
 	}
 
-	db.exec("delete from credentials where user=?", id)
-	db.exec("delete from totp where user=?", id)
-	db.exec("delete from recovery where user=?", id)
-	db.exec("delete from oauth where user=?", id)
+	for _, query := range []string{
+		"delete from credentials where user=?",
+		"delete from totp where user=?",
+		"delete from recovery where user=?",
+		"delete from oauth where user=?",
+	} {
+		if err := db.exec_e(query, id); err != nil {
+			return "", err
+		}
+	}
 
 	var target User
 	db.scan(&target, "select username from users where uid=?", id)
 
-	db.exec("delete from users where uid=?", id)
+	if err := db.exec_e("delete from users where uid=?", id); err != nil {
+		return "", err
+	}
 
 	// Forgotten as an account under the user's storage lock, so work still
 	// holding the user - an event a worker resolved before this, a handler or a
@@ -1693,19 +1793,22 @@ func api_user_suspend(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 
 	db := db_open("db/users.db")
-	exists, _ := db.exists("select 1 from users where uid=?", id)
-	if !exists {
+	row, _ := db.row("select username from users where uid=?", id)
+	if row == nil {
 		return sl_error(fn, "user not found")
 	}
 
 	user_suspend(id)
+	audit_user_suspended(user.Username, as_string(row["username"]))
 	return sl.True, nil
 }
 
 // user_suspend suspends a user: their linked accounts' sessions end with them,
 // as they would leave the user's accounts streaming to the apps meanwhile.
+// Where the account is in its life is left as it was, so a closure still
+// falls due and a restore still finishes.
 func user_suspend(id string) {
-	db_open("db/users.db").exec("update users set status='suspended' where uid=?", id)
+	db_open("db/users.db").exec("update users set suspended=1 where uid=?", id)
 	linked_stop_user(id)
 }
 
@@ -1733,23 +1836,32 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 
 	db := db_open("db/users.db")
-	exists, _ := db.exists("select 1 from users where uid=?", id)
-	if !exists {
+	row, _ := db.row("select username from users where uid=?", id)
+	if row == nil {
 		return sl_error(fn, "user not found")
 	}
 
 	user_activate(id)
+	audit_user_activated(user.Username, as_string(row["username"]))
 	return sl.True, nil
 }
 
-// user_activate makes a suspended user active again. A server block made
-// while they were suspended passed them over, as user_by_uid answers no one
-// for a suspended user, so it reaches them now (server_blocked_apply); and
-// their linked accounts' sessions, ended with the suspension, start again.
+// user_activate lifts a user's suspension, leaving the account where it is in
+// its life: a closing account stays closing and a restoring one restoring. A
+// server block made while they were suspended passed them over, as
+// user_by_uid answers no one for a suspended user, so it reaches them now
+// (server_blocked_apply) unless their files are still being restored, when
+// the restore applies it; and their linked accounts' sessions, ended with the
+// suspension, start again if the account is active, as they start for an
+// active account at startup (linked_each).
 func user_activate(id string) {
-	db_open("db/users.db").exec("update users set status='active' where uid=?", id)
-	if user := user_by_uid(id); user != nil {
-		server_blocked_apply(user)
+	db_open("db/users.db").exec("update users set suspended=0 where uid=?", id)
+	user := user_by_uid(id)
+	if user == nil || user_pending(user) {
+		return
+	}
+	server_blocked_apply(user)
+	if user.Status == "active" {
 		linked_resume_user(user)
 	}
 }
@@ -1912,7 +2024,7 @@ func (u *User) Attr(name string) (sl.Value, error) {
 	case "role":
 		return sl.String(u.Role), nil
 	case "status":
-		return sl.String(u.Status), nil
+		return sl.String(user_status(u)), nil
 	case "username":
 		return sl.String(u.Username), nil
 	default:
@@ -2071,6 +2183,13 @@ func (p *UserPreference) delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	name, ok := sl.AsString(args[0])
 	if !ok {
 		return sl_error(fn, "invalid name")
+	}
+	// Gated as set is: deleting a key core reads puts the user's language,
+	// zone or theme back to the default, which is the settings app's to do.
+	if preference_gated(name) {
+		if err := require_permission(t, fn, "preferences/write"); err != nil {
+			return sl_error(fn, "%v", err)
+		}
 	}
 	deleted := user_preference_delete(p.user, name)
 	return sl.Bool(deleted), nil

@@ -8,6 +8,7 @@ package main
 
 import (
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -204,13 +205,25 @@ var (
 		window:  60,
 	}
 
-	// Outbound remote request/stream/ping/peer, per app AND target. Keyed on the
-	// target too, so a flood against one entity cannot exhaust the budget every
-	// other user of that app shares. Sized to clear the apps update sweep, which
-	// costs one call per catalogue app against a single publisher.
-	rate_limit_remote_entity = &rate_limiter{
+	// Outbound remote request/stream/ping/peer, per app, target AND caller
+	// (remote_caller). Keyed on the target, so a flood against one entity cannot
+	// exhaust the budget every other user of that app shares, and on the caller,
+	// so one client - an anonymous visitor driving a public route that proxies
+	// one entity - cannot spend what every other user of the app shares with
+	// that entity. Sized to clear the apps update sweep, which costs one call per
+	// catalogue app against a single publisher.
+	rate_limit_remote_caller = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   600,
+		window:  60,
+	}
+
+	// Same calls per app and target, as a circuit breaker against a flood spread
+	// across many callers: four callers' budgets, and below the app's total
+	// (rate_limit_remote) so one target cannot take all of that.
+	rate_limit_remote_entity = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   2400,
 		window:  60,
 	}
 
@@ -313,10 +326,10 @@ func (r *rate_limiter) retry(key string) int {
 	return int(remaining)
 }
 
-// remote_rate_limit charges one outbound mochi.remote.* call against both the
-// per-target and per-app budgets, returning a *RateLimitError so the caller
-// answers
-// 429. The target is an entity id, or a URL for peer - whatever is about to be dialled.
+// remote_rate_limit charges one outbound mochi.remote.* call against the
+// per-caller, per-target and per-app budgets, returning a *RateLimitError so
+// the caller answers 429. The target is an entity id, or a URL for peer -
+// whatever is about to be dialled.
 func remote_rate_limit(t *sl.Thread, target string) error {
 	app, _ := t.Local("app").(*App)
 	if app == nil {
@@ -325,6 +338,11 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 		return nil
 	}
 	entity_key := app.id + "/" + target
+	caller := entity_key + "\n" + remote_caller(t)
+	if !rate_limit_remote_caller.allow(caller) {
+		return rate_limit_refuse(rate_limit_remote_caller, caller,
+			"remote calls per minute per target and caller")
+	}
 	if !rate_limit_remote_entity.allow(entity_key) {
 		return rate_limit_refuse(rate_limit_remote_entity, entity_key,
 			"remote calls per minute per target")
@@ -333,6 +351,20 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 		return rate_limit_refuse(rate_limit_remote, app.id, "remote calls per minute")
 	}
 	return nil
+}
+
+// remote_caller is who an outbound remote call is charged to: the user the
+// call runs for, else the address of the client whose request it serves - an
+// anonymous visitor to a public route - else "", which every call made for no
+// one (a schedule, a sweep) shares.
+func remote_caller(t *sl.Thread) string {
+	if user := principal_caller(t); user != nil {
+		return "user " + user.UID
+	}
+	if action, ok := t.Local("action").(*Action); ok && action != nil && action.web != nil {
+		return "address " + rate_limit_client_key(action.web)
+	}
+	return ""
 }
 
 // spend charges n units against key's budget, for limiters metering a quantity
@@ -512,9 +544,38 @@ func (r *rate_limiter) cleanup() {
 	}
 }
 
-// Get client IP from the direct connection
+// rate_limit_client_ip is the client's address on the direct connection, as
+// the audit trail and the logs record it. No header moves it. A limiter keys
+// on rate_limit_client_key instead.
 func rate_limit_client_ip(c *gin.Context) string {
 	return c.RemoteIP()
+}
+
+// rate_limit_client_key is the key every per-address limiter charges a
+// request to: the client's address, an IPv6 one cut to its /64.
+func rate_limit_client_key(c *gin.Context) string {
+	return rate_limit_prefix(c.RemoteIP())
+}
+
+// rate_limit_prefix is the part of an address one client is taken to hold: an
+// IPv4 address whole, IPv4-mapped IPv6 as the IPv4 address it maps, and other
+// IPv6 the /64 it lies in, since a client is delegated at least that much and
+// can send each request from another address of it. Anything that does not
+// parse as an address is its own key.
+func rate_limit_prefix(address string) string {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		return address
+	}
+	parsed = parsed.Unmap()
+	if parsed.Is4() {
+		return parsed.String()
+	}
+	prefix, err := parsed.WithZone("").Prefix(64)
+	if err != nil {
+		return address
+	}
+	return prefix.String()
 }
 
 // limits_configure reads [web] requests, the number of requests one address
@@ -530,10 +591,8 @@ func limits_configure() {
 
 // Middleware for general API rate limiting
 func rate_limit_api_middleware(c *gin.Context) {
-	ip := rate_limit_client_ip(c)
-
-	if !rate_limit_api.allow(ip) {
-		audit_rate_limit(ip, "api")
+	if !rate_limit_api.allow(rate_limit_client_key(c)) {
+		audit_rate_limit(rate_limit_client_ip(c), "api")
 		respond_error(c, http.StatusTooManyRequests, "rate_limit_exceeded_please_try_again_later", "errors.rate_limit_exceeded", nil)
 		c.Abort()
 		return
@@ -586,9 +645,9 @@ func rate_limit_flight_middleware(c *gin.Context) {
 		c.Next()
 		return
 	}
-	address := rate_limit_client_ip(c)
+	address := rate_limit_client_key(c)
 	if !rate_limit_flight_take(address, rate_limit_flight_maximum) {
-		audit_rate_limit(address, "flight")
+		audit_rate_limit(rate_limit_client_ip(c), "flight")
 		respond_error(c, http.StatusTooManyRequests, "rate_limit_exceeded_please_try_again_later", "errors.rate_limit_exceeded", nil)
 		c.Abort()
 		return
@@ -612,25 +671,23 @@ type account_gate_entry struct {
 type account_gate struct {
 	lock    sync.Mutex
 	entries map[string]*account_gate_entry
-	// shared marks a gate whose queue is never refused: an attempt past the
-	// window waits the maximum without taking a slot. It is for a key that
-	// strangers share with the account's owner, where a refusal would let
-	// anyone who knows the username lock the owner out.
-	shared bool
 }
 
-// account_login is the refusing gate, keyed on account and source address
+// account_login is the gate keyed on account and source address
 // (account_key): one address guessing at one account is serialised, then
 // refused, without touching the owner's own address.
 var account_login = &account_gate{entries: make(map[string]*account_gate_entry)}
 
 // account_shared spaces attempts on one account across every source address,
-// so rotating addresses does not multiply the guess rate. It delays and never
-// refuses: a stranger's guesses cost the owner a wait of at most
-// account_wait_maximum per attempt, never a 429.
-var account_shared = &account_gate{entries: make(map[string]*account_gate_entry), shared: true}
+// so rotating addresses does not multiply the guess rate, and refuses an
+// attempt it has no slot for, as account_login does: an attempt that waited
+// and then verified anyway would let any number run at once. A stranger's
+// flood can therefore cost the owner a guessable factor for a while, never the
+// emailed code, a passkey or OAuth, which no gate stands in front of.
+var account_shared = &account_gate{entries: make(map[string]*account_gate_entry)}
 
-// account_key is account_login's key: the account and the address guessing at it.
+// account_key is account_login's key: the account and the address guessing at
+// it, as rate_limit_client_key gives it.
 func account_key(uid string, address string) string {
 	return uid + "\n" + address
 }
@@ -690,22 +747,26 @@ func (g *account_gate) reserve(uid string) (int64, bool) {
 	// under sustained load. A front-of-queue attempt always fits.
 	gap := account_gate_spacing(entry.failures)
 	if wait+gap > account_wait_maximum {
-		if !g.shared {
-			return wait, false
-		}
-		// Past the window on a shared key: wait the maximum without taking a
-		// slot, so the queue cannot be pushed out of the owner's reach.
-		entry.pending++
-		return account_wait_maximum, true
+		return wait, false
 	}
 	entry.next = start + gap
 	entry.pending++
 	return wait, true
 }
 
+// cancel gives back a reservation from reserve for an attempt that will not
+// verify, because the other gate refused it. Its outcome counts neither way,
+// and the slot it took stays taken: spacing is only ever widened.
+func (g *account_gate) cancel(uid string) {
+	g.lock.Lock()
+	defer g.lock.Unlock()
+	if entry := g.entries[uid]; entry != nil && entry.pending > 0 {
+		entry.pending--
+	}
+}
+
 // refused reports whether reserve would turn this account away, without
-// mutating the entry. It mirrors reserve's window test exactly; a shared key
-// never refuses there, so it never refuses here.
+// mutating the entry. It mirrors reserve's window test exactly.
 func (g *account_gate) refused(uid string) bool {
 	if uid == "" {
 		return true
@@ -714,9 +775,6 @@ func (g *account_gate) refused(uid string) bool {
 	defer g.lock.Unlock()
 	entry := g.entries[uid]
 	if entry == nil {
-		return false
-	}
-	if g.shared {
 		return false
 	}
 	start := entry.next
@@ -764,19 +822,26 @@ func (g *account_gate) cleanup() {
 }
 
 // account_gate_guard reserves a slot on both gates and waits out the longer
-// delay. False means it already answered 429 and the caller should return.
+// delay. False means it already answered 429 and the caller should return:
+// either gate may refuse, and an attempt neither gives a slot never verifies.
 // Otherwise the caller MUST settle exactly once with account_gate_settle.
 func account_gate_guard(c *gin.Context, uid string) bool {
-	address := rate_limit_client_ip(c)
-	wait, ok := account_login.reserve(account_key(uid, address))
+	key := account_key(uid, rate_limit_client_key(c))
+	wait, ok := account_login.reserve(key)
+	if ok {
+		shared, fits := account_shared.reserve(uid)
+		if !fits {
+			account_login.cancel(key)
+			wait, ok = shared, false
+		} else if shared > wait {
+			wait = shared
+		}
+	}
 	if !ok {
-		audit_rate_limit(address, "account")
-		c.Header("Retry-After", strconv.FormatInt(wait, 10))
+		audit_rate_limit(rate_limit_client_ip(c), "account")
+		c.Header("Retry-After", strconv.FormatInt(max(wait, 1), 10))
 		respond_error(c, http.StatusTooManyRequests, "too_many_login_attempts_please_try_again_later", "errors.too_many_logins", nil)
 		return false
-	}
-	if shared, _ := account_shared.reserve(uid); shared > wait {
-		wait = shared
 	}
 	if wait > 0 {
 		time.Sleep(time.Duration(wait) * time.Second)
@@ -786,37 +851,129 @@ func account_gate_guard(c *gin.Context, uid string) bool {
 
 // account_gate_settle reports the outcome of a guarded attempt to both gates.
 func account_gate_settle(c *gin.Context, uid string, verified bool) {
-	account_login.done(account_key(uid, rate_limit_client_ip(c)), verified)
+	account_login.done(account_key(uid, rate_limit_client_key(c)), verified)
 	account_shared.done(uid, verified)
+}
+
+// The account gates space guesses at a guessable factor - an authenticator
+// code, six digits with three accepted at any moment, or a recovery code - and
+// the failures table in sessions.db bounds them: every wrong one counts against
+// the account, from whatever address, and once account_failures_maximum have
+// been made neither factor opens a sign-in for the account any more. The
+// emailed code, a passkey or OAuth still does, and clears the count; an
+// authenticator code still completes a sign-in one of them began. A count is
+// forgotten account_failures_expiry after its last failure. Variables, not
+// constants, so tests can adjust them.
+var (
+	account_failures_maximum       = 10
+	account_failures_expiry  int64 = 86400 // seconds
+)
+
+// account_failures_tripped reports whether an account has had
+// account_failures_maximum wrong guesses at its guessable factors with none
+// forgotten yet.
+func account_failures_tripped(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	row, _ := db_open("db/sessions.db").row("select count from failures where user=? and updated>=?", uid, now()-account_failures_expiry)
+	return row != nil && row_int(row, "count") >= int64(account_failures_maximum)
+}
+
+// account_failures_add counts one wrong guess at a guessable factor against an
+// account, starting the count again when the last was forgotten.
+func account_failures_add(uid string) {
+	if uid == "" {
+		return
+	}
+	moment := now()
+	db_open("db/sessions.db").exec("insert into failures (user, count, updated) values (?, 1, ?) on conflict(user) do update set count=case when failures.updated<? then 1 else failures.count+1 end, updated=excluded.updated",
+		uid, moment, moment-account_failures_expiry)
+}
+
+// account_failures_clear forgets an account's count, once one of its
+// unguessable factors has signed it in.
+func account_failures_clear(uid string) {
+	if uid == "" {
+		return
+	}
+	db_open("db/sessions.db").exec("delete from failures where user=?", uid)
+}
+
+// account_failures_sweep drops the counts already forgotten.
+func account_failures_sweep() {
+	db_open("db/sessions.db").exec_bg("failures sweep", "delete from failures where updated<?", now()-account_failures_expiry)
 }
 
 // rate_limit_password charges one password tried from a client address to the
 // sign-in limit, which every way of signing in shares, the other networks'
 // protocols with Mochi's own, and audits the address once it has had its
 // tries: false where it has. The caller answers the refusal in its protocol's
-// terms, and lets the address go (rate_limit_login.reset) once a password is
-// right.
+// terms (rate_limit_password_retry), and gives the try back once the password
+// is right (rate_limit_password_refund), so that only wrong ones count, as on
+// Mochi's own sign-in routes.
 func rate_limit_password(ip string, network string) bool {
-	if rate_limit_login.allow(ip) {
+	if rate_limit_login.allow(rate_limit_prefix(ip)) {
 		return true
 	}
 	audit_repeated_failures(ip, rate_limit_login.limit, network)
 	return false
 }
 
-// Middleware for login rate limiting (stricter)
-func rate_limit_login_middleware(c *gin.Context) {
-	ip := rate_limit_client_ip(c)
+// rate_limit_password_refund gives back the try a right password was charged.
+// Only that one: a sign-in to an account of the caller's own forgives nothing
+// of what the address spent on someone else's.
+func rate_limit_password_refund(ip string) {
+	rate_limit_login.refund(rate_limit_prefix(ip))
+}
 
-	if !rate_limit_login.allow(ip) {
-		audit_rate_limit(ip, "login")
-		audit_repeated_failures(ip, rate_limit_login.limit, "login")
-		respond_error(c, http.StatusTooManyRequests, "too_many_login_attempts_please_try_again_later", "errors.too_many_logins", nil)
-		c.Abort()
+// rate_limit_password_retry is how many seconds an address refused a password
+// waits before it may try again, at least one.
+func rate_limit_password_retry(ip string) int {
+	return max(rate_limit_login.retry(rate_limit_prefix(ip)), 1)
+}
+
+// rate_limit_login_middleware bounds the failed requests an address may make
+// to the sign-in routes. A request is charged as it starts, so concurrent ones
+// cannot all slip under the limit, and given back when its answer is not an
+// error: what is counted is wrong codes, unknown accounts and refused
+// ceremonies, and signing in to an account of one's own - which anyone may -
+// buys no more of them.
+func rate_limit_login_middleware(c *gin.Context) {
+	key := rate_limit_client_key(c)
+	if !rate_limit_login_admit(c, key) {
 		return
 	}
 
 	c.Next()
+
+	if c.Writer.Status() < http.StatusBadRequest {
+		rate_limit_login.refund(key)
+	}
+}
+
+// rate_limit_login_charge is rate_limit_login_middleware for the routes whose
+// success is itself what the limit bounds, so it is never given back: the
+// first step answers for any address whether it has an account and which
+// factors it signs in with, and a code request mails the address it names.
+func rate_limit_login_charge(c *gin.Context) {
+	if rate_limit_login_admit(c, rate_limit_client_key(c)) {
+		c.Next()
+	}
+}
+
+// rate_limit_login_admit charges one request to the address's sign-in limit,
+// answering the refusal and auditing the address once it has had its tries.
+func rate_limit_login_admit(c *gin.Context, key string) bool {
+	if rate_limit_login.allow(key) {
+		return true
+	}
+	ip := rate_limit_client_ip(c)
+	audit_rate_limit(ip, "login")
+	audit_repeated_failures(ip, rate_limit_login.limit, "login")
+	respond_error(c, http.StatusTooManyRequests, "too_many_login_attempts_please_try_again_later", "errors.too_many_logins", nil)
+	c.Abort()
+	return false
 }
 
 // Background cleanup goroutine for expired rate limit entries
@@ -828,6 +985,8 @@ func ratelimit_manager() {
 		rate_limit_provoked.cleanup()
 		account_login.cleanup()
 		account_shared.cleanup()
+		account_stepup.cleanup()
+		account_failures_sweep()
 		rate_limit_login.cleanup()
 		rate_limit_code.cleanup()
 		rate_limit_verification.cleanup()
@@ -850,6 +1009,7 @@ func ratelimit_manager() {
 		rate_limit_directory_push.cleanup()
 		rate_limit_profile.cleanup()
 		rate_limit_entity_create.cleanup()
+		rate_limit_remote_caller.cleanup()
 		rate_limit_remote_entity.cleanup()
 		rate_limit_stream_client.cleanup()
 		rate_limit_stream_outbound.cleanup()

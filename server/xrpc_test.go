@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atrepo "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
@@ -116,6 +118,10 @@ func xrpc_call(t *testing.T, method string, name string, token string, body any,
 		c.Request.Header.Set("Authorization", "Bearer "+token)
 	}
 	for key, value := range headers {
+		if key == "Host" {
+			c.Request.Host = value
+			continue
+		}
 		c.Request.Header.Set(key, value)
 	}
 	if !atproto_route(c) {
@@ -129,7 +135,7 @@ func xrpc_call(t *testing.T, method string, name string, token string, body any,
 // xrpc_signin signs alice's account in the old way, with a minted password.
 func xrpc_signin(t *testing.T, alice *User) (string, string) {
 	t.Helper()
-	password := password_mint(alice, "", "b1", "bluesky", "Phone")
+	password := password_mint(alice, "b1", "bluesky", "Phone")
 	w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": password}, nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("createSession = %d %s", w.Code, w.Body.String())
@@ -138,6 +144,18 @@ func xrpc_signin(t *testing.T, alice *User) (string, string) {
 	refresh, _ := answer["refreshJwt"].(string)
 	return access, refresh
 }
+
+// xrpc_grant gives alice's account b1 a sign-in holding scopes: an OAuth
+// client's, where one is named, else one made with no password.
+func xrpc_grant(t *testing.T, alice *User, client string, scopes ...string) string {
+	t.Helper()
+	token := "mochi-" + uid()
+	db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, created, kind, client, account, network) values (?, ?, '', 'Client', ?, ?, ?, ?, 'b1', 'bluesky')", token_hash(token), alice.UID, json_encode(scopes), now(), token_signin, client)
+	return token
+}
+
+// xrpc_client is the OAuth client the grants in these tests are made to.
+const xrpc_client = "https://app.example/client-metadata.json"
 
 // xrpc_claims decodes a JWT's claims.
 func xrpc_claims(t *testing.T, token string) map[string]any {
@@ -163,8 +181,8 @@ func xrpc_claims(t *testing.T, token string) map[string]any {
 // the account's other password goes on.
 func TestXrpcPasswordRevoked(t *testing.T) {
 	alice, _, _, _ := create_xrpc_test_env(t)
-	phone := password_mint(alice, "", "b1", "bluesky", "Phone")
-	tablet := password_mint(alice, "", "b1", "bluesky", "Tablet")
+	phone := password_mint(alice, "b1", "bluesky", "Phone")
+	tablet := password_mint(alice, "b1", "bluesky", "Tablet")
 	session := func(password string) (string, string) {
 		t.Helper()
 		w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": password}, nil)
@@ -208,7 +226,7 @@ func TestXrpcPasswordRevoked(t *testing.T) {
 	}
 
 	// Revoked after the sign-in read the password and before it was written.
-	racing := password_mint(alice, "", "b1", "bluesky", "Racing")
+	racing := password_mint(alice, "b1", "bluesky", "Racing")
 	saved := password_read
 	password_read = func(hash string) { token_delete(hash) }
 	t.Cleanup(func() { password_read = saved })
@@ -321,6 +339,14 @@ func TestXrpcSession(t *testing.T) {
 	if xrpc_claims(t, refresh)["scope"] != "com.atproto.refresh" {
 		t.Error("the refresh token is not one")
 	}
+	// Signed in through another of the server's hosts, the tokens are still
+	// for the account's own data server.
+	other := password_mint(alice, "b1", "bluesky", "Other")
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": other}, map[string]string{"Host": "other.example"}); w.Code != http.StatusOK {
+		t.Errorf("createSession through another host = %d %v", w.Code, answer)
+	} else if aud := xrpc_claims(t, answer["accessJwt"].(string))["aud"]; aud != "did:web:example.com" {
+		t.Errorf("THE POINT: a session made through another host is for %v, want the account's own data server", aud)
+	}
 
 	w, answer := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil)
 	if w.Code != http.StatusOK || answer["did"] != did || answer["handle"] != "alice.example.com" || answer["active"] != true {
@@ -374,7 +400,7 @@ func TestXrpcSession(t *testing.T) {
 	// A handle on a domain the user runs signs in as one on the server's.
 	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('own.example', 'sky', ?, 'handle', 1)", alice.UID)
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b9', 'bluesky', '', 'sky.own.example', ?, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "sky", "domain": "own.example", "did": "did:plc:skyskyskyskyskyskyskysky"}))
-	password := password_mint(alice, "", "b9", "bluesky", "Tablet")
+	password := password_mint(alice, "b9", "bluesky", "Tablet")
 	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "sky.own.example", "password": password}, nil); w.Code != http.StatusOK || answer["did"] != "did:plc:skyskyskyskyskyskyskysky" {
 		t.Errorf("signing in on the user's own domain = %d %v", w.Code, answer)
 	}
@@ -574,6 +600,34 @@ func TestXrpcUpload(t *testing.T) {
 	if data, _ := item["data"].([]byte); item["description"] != "A bird" || item["type"] != "image/png" || !bytes.Equal(data, image) || item["name"] != id+".png" {
 		t.Errorf("media item = %v", item)
 	}
+
+	// An OAuth client uploads under a blob: scope for the type it declares,
+	// never under a repo: scope; one that declares none needs blob:*/*.
+	images := xrpc_grant(t, alice, xrpc_client, "atproto", "blob:image/*")
+	records := xrpc_grant(t, alice, xrpc_client, "atproto", "repo:*")
+	for _, c := range []struct {
+		name    string
+		token   string
+		kind    string
+		allowed bool
+	}{
+		{"an image under blob:image/*", images, "image/png", true},
+		{"a video under blob:image/*", images, "video/mp4", false},
+		{"no declared type under blob:image/*", images, "", false},
+		{"an image under repo:*", records, "image/png", false},
+	} {
+		headers := map[string]string{}
+		if c.kind != "" {
+			headers["Content-Type"] = c.kind
+		}
+		w, answer := xrpc_call(t, "POST", "com.atproto.repo.uploadBlob", c.token, image, headers)
+		if c.allowed && w.Code != http.StatusOK {
+			t.Errorf("%s = %d %v", c.name, w.Code, answer)
+		}
+		if !c.allowed && (w.Code != http.StatusForbidden || answer["error"] != "InsufficientScope") {
+			t.Errorf("THE POINT: %s = %d %v", c.name, w.Code, answer)
+		}
+	}
 }
 
 // TestXrpcForward: the methods of the network an app asks for go to the
@@ -628,9 +682,99 @@ func TestXrpcForward(t *testing.T) {
 	}
 }
 
+// TestXrpcForwardScope: nothing is forwarded as the account on a sign-in
+// alone, read or written; the index's methods go with transition:generic or
+// the rpc: scope naming the method and the service; the chat service's go
+// with transition:chat.bsky only, never with transition:generic; the
+// account's preferences, kept here, are read and written with generic too.
+// What a refused request asked never reaches the service.
+func TestXrpcForwardScope(t *testing.T) {
+	alice, _, view, _ := create_xrpc_test_env(t)
+	signin := xrpc_grant(t, alice, xrpc_client, "atproto")
+	generic := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic")
+	chat := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:chat.bsky")
+	granular := xrpc_grant(t, alice, xrpc_client, "atproto", "rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app%23bsky_appview")
+	// The chat service is the fake index here, reached by its name.
+	direct := map[string]string{"Atproto-Proxy": "did:web:api.bsky.app#bsky_chat"}
+	calls := func() int {
+		view.lock.Lock()
+		defer view.lock.Unlock()
+		return len(view.calls)
+	}
+	for _, c := range []struct {
+		name    string
+		token   string
+		method  string
+		path    string
+		headers map[string]string
+		allowed bool
+	}{
+		{"a read on a sign-in alone", signin, "GET", "app.bsky.feed.getTimeline", nil, false},
+		{"a write on a sign-in alone", signin, "POST", "app.bsky.graph.muteActor", nil, false},
+		{"chat on a sign-in alone", signin, "GET", "chat.bsky.convo.listConvos", direct, false},
+		{"a read with generic", generic, "GET", "app.bsky.feed.getTimeline", nil, true},
+		{"a write with generic", generic, "POST", "app.bsky.graph.muteActor", nil, true},
+		{"chat with generic", generic, "GET", "chat.bsky.convo.listConvos", direct, false},
+		{"chat with chat", chat, "GET", "chat.bsky.convo.listConvos", direct, true},
+		{"the index with chat", chat, "GET", "app.bsky.feed.getTimeline", nil, false},
+		{"the method an rpc: scope names", granular, "GET", "app.bsky.feed.getTimeline", nil, true},
+		{"another method than an rpc: scope names", granular, "GET", "app.bsky.feed.getFeed", nil, false},
+		{"the method an rpc: scope names, at another service", granular, "GET", "app.bsky.feed.getTimeline", map[string]string{"Atproto-Proxy": "did:web:api.bsky.app#other"}, false},
+	} {
+		var body any
+		if c.method == "POST" {
+			body = map[string]any{"actor": "did:plc:bobbobbobbobbobbobbobbob"}
+		}
+		before := calls()
+		w, answer := xrpc_call(t, c.method, c.path, c.token, body, c.headers)
+		forwarded := calls() > before
+		if c.allowed && (w.Code == http.StatusForbidden || !forwarded) {
+			t.Errorf("%s = %d %v, forwarded %v", c.name, w.Code, answer, forwarded)
+		}
+		if !c.allowed && (w.Code != http.StatusForbidden || answer["error"] != "InsufficientScope" || forwarded) {
+			t.Errorf("THE POINT: %s = %d %v, forwarded %v", c.name, w.Code, answer, forwarded)
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		token   string
+		allowed bool
+	}{
+		{"sign-in alone", signin, false},
+		{"generic", generic, true},
+		{"chat", chat, false},
+	} {
+		if w, _ := xrpc_call(t, "GET", "app.bsky.actor.getPreferences", c.token, nil, nil); (w.Code == http.StatusOK) != c.allowed {
+			t.Errorf("THE POINT: getPreferences with %s = %d", c.name, w.Code)
+		}
+		if w, _ := xrpc_call(t, "POST", "app.bsky.actor.putPreferences", c.token, map[string]any{"preferences": []any{}}, nil); (w.Code == http.StatusOK) != c.allowed {
+			t.Errorf("putPreferences with %s = %d", c.name, w.Code)
+		}
+	}
+}
+
+// TestXrpcForwardServed: whatever type the service names for its answer, it
+// is served from this server's origin as bytes that never run here: no
+// sniffing, a sandbox, a download.
+func TestXrpcForwardServed(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	w, _ := xrpc_call(t, "GET", "app.bsky.unspecced.getPage", access, nil, nil)
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("CONTROL: the page = %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") || w.Header().Get("X-Content-Type-Options") != "nosniff" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
+		t.Errorf("THE POINT: a document the service answered is served as %v", w.Header())
+	}
+	if w, _ := xrpc_call(t, "GET", "app.bsky.feed.getTimeline", access, nil, nil); w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("CONTROL: the timeline = %d %q", w.Code, w.Header().Get("Content-Type"))
+	}
+}
+
 // TestXrpcServiceAuth: a token for another service is signed by the
 // account's key, names the account, the service and the method, and lasts
-// a minute or up to an hour where asked; longer is refused.
+// a minute or up to an hour where asked; longer, past or unreadable is
+// refused, as is a token for no method.
 func TestXrpcServiceAuth(t *testing.T) {
 	alice, _, view, _ := create_xrpc_test_env(t)
 	access, _ := xrpc_signin(t, alice)
@@ -643,6 +787,9 @@ func TestXrpcServiceAuth(t *testing.T) {
 	if claims["iss"] != view.did || claims["aud"] != "did:web:other.example" || claims["lxm"] != "com.atproto.server.createAccount" {
 		t.Errorf("claims = %v", claims)
 	}
+	if exp, _ := claims["exp"].(float64); int64(exp) <= now() || int64(exp) > now()+appview_token_lifetime {
+		t.Errorf("a token asked for no time lasts until %v", claims["exp"])
+	}
 	parts := strings.Split(token, ".")
 	signature, _ := base64.RawURLEncoding.DecodeString(parts[2])
 	public, _ := atcrypto.ParsePublicDIDKey(view.key)
@@ -650,15 +797,83 @@ func TestXrpcServiceAuth(t *testing.T) {
 		t.Errorf("the token does not verify: %v", err)
 	}
 	exp := now() + 1800
-	w, answer = xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=did:web:other.example&exp="+strconv.FormatInt(exp, 10), access, nil, nil)
-	if got, _ := xrpc_claims(t, answer["token"].(string))["exp"].(float64); w.Code != http.StatusOK || int64(got) != exp {
-		t.Errorf("a half-hour token = %d exp %v", w.Code, got)
+	w, answer = xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=did:web:other.example&lxm=app.bsky.feed.getTimeline&exp="+strconv.FormatInt(exp, 10), access, nil, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("a half-hour token = %d %s", w.Code, w.Body.String())
 	}
-	if w, answer := xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=did:web:other.example&exp="+strconv.FormatInt(now()+7200, 10), access, nil, nil); w.Code != http.StatusBadRequest || answer["error"] != "BadExpiration" {
-		t.Errorf("a two-hour token = %d %v", w.Code, answer)
+	if claims := xrpc_claims(t, answer["token"].(string)); int64(claims["exp"].(float64)) != exp || claims["lxm"] != "app.bsky.feed.getTimeline" {
+		t.Errorf("a half-hour token = %v", claims)
 	}
-	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=other.example", access, nil, nil); w.Code != http.StatusBadRequest {
+	for _, c := range []struct {
+		name string
+		exp  string
+	}{
+		{"two hours", strconv.FormatInt(now()+7200, 10)},
+		{"in the past", strconv.FormatInt(now()-60, 10)},
+		{"unreadable", "soon"},
+	} {
+		if w, answer := xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=did:web:other.example&lxm=app.bsky.feed.getTimeline&exp="+c.exp, access, nil, nil); w.Code != http.StatusBadRequest || answer["error"] != "BadExpiration" {
+			t.Errorf("THE POINT: an expiry %s = %d %v", c.name, w.Code, answer)
+		}
+	}
+	if w, answer := xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=did:web:other.example", access, nil, nil); w.Code != http.StatusBadRequest || answer["token"] != nil {
+		t.Errorf("THE POINT: a token for no method = %d %v", w.Code, answer)
+	}
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=other.example&lxm=app.bsky.feed.getTimeline", access, nil, nil); w.Code != http.StatusBadRequest {
 		t.Errorf("an audience that is not a DID = %d", w.Code)
+	}
+}
+
+// TestXrpcServiceAuthScope: a token for another service stands for what its
+// holder may then do as the account, so a session gets one only within its
+// own grant: the index's methods with transition:generic or the rpc: scope
+// naming the method and service, the chat service's with
+// transition:chat.bsky, and making an account elsewhere or changing the
+// identity with a session made with a minted password alone, never an OAuth
+// client's whatever it holds. A sign-in alone gets none.
+func TestXrpcServiceAuthScope(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	password, _ := xrpc_signin(t, alice)
+	signin := xrpc_grant(t, alice, xrpc_client, "atproto")
+	generic := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic")
+	chat := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:chat.bsky")
+	everything := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic", "transition:chat.bsky")
+	granular := xrpc_grant(t, alice, xrpc_client, "atproto", "rpc:app.bsky.feed.getTimeline?aud=did:web:api.bsky.app%23bsky_appview")
+	messages := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic", "rpc:chat.bsky.convo.getMessages?aud=did:web:api.bsky.chat")
+	ask := func(token string, audience string, method string) int {
+		t.Helper()
+		w, answer := xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud="+url.QueryEscape(audience)+"&lxm="+method, token, nil, nil)
+		if w.Code == http.StatusOK && answer["token"] == nil {
+			t.Fatalf("answered no token: %v", answer)
+		}
+		return w.Code
+	}
+	for _, c := range []struct {
+		name     string
+		token    string
+		audience string
+		method   string
+		want     int
+	}{
+		{"index, sign-in alone", signin, "did:web:api.bsky.app", "app.bsky.feed.getTimeline", http.StatusForbidden},
+		{"index, generic", generic, "did:web:api.bsky.app", "app.bsky.feed.getTimeline", http.StatusOK},
+		{"index, the rpc: scope naming it", granular, "did:web:api.bsky.app#bsky_appview", "app.bsky.feed.getTimeline", http.StatusOK},
+		{"index, an rpc: scope naming another method", granular, "did:web:api.bsky.app#bsky_appview", "app.bsky.feed.getFeed", http.StatusForbidden},
+		{"chat, generic", generic, "did:web:api.bsky.chat", "chat.bsky.convo.getMessages", http.StatusForbidden},
+		{"the chat service, generic", generic, "did:web:api.bsky.chat", "app.bsky.feed.getTimeline", http.StatusForbidden},
+		{"chat, chat", chat, "did:web:api.bsky.chat", "chat.bsky.convo.getMessages", http.StatusOK},
+		{"index, chat", chat, "did:web:api.bsky.app", "app.bsky.feed.getTimeline", http.StatusForbidden},
+		{"chat, the rpc: scope naming it", messages, "did:web:api.bsky.chat", "chat.bsky.convo.getMessages", http.StatusOK},
+		{"chat, an rpc: scope naming another chat method", messages, "did:web:api.bsky.chat", "chat.bsky.convo.sendMessage", http.StatusForbidden},
+		{"a new account elsewhere, OAuth", everything, "did:web:other.example", "com.atproto.server.createAccount", http.StatusForbidden},
+		{"the identity, OAuth", everything, "did:plc:ewvi7nxzyoun6zhxrhs64oiz", "com.atproto.identity.submitPlcOperation", http.StatusForbidden},
+		{"a new account elsewhere, a minted password", password, "did:web:other.example", "com.atproto.server.createAccount", http.StatusOK},
+		{"the identity, a minted password", password, "did:plc:ewvi7nxzyoun6zhxrhs64oiz", "com.atproto.identity.submitPlcOperation", http.StatusOK},
+		{"chat, a minted password", password, "did:web:api.bsky.chat", "chat.bsky.convo.getMessages", http.StatusOK},
+	} {
+		if got := ask(c.token, c.audience, c.method); got != c.want {
+			t.Errorf("THE POINT: %s = %d, want %d", c.name, got, c.want)
+		}
 	}
 }
 
@@ -753,6 +968,174 @@ func TestXrpcMoveOut(t *testing.T) {
 	}
 }
 
+// TestXrpcIdentityManagement: changing the account's identity - asking for
+// the code, signing a change, sending one to the directory - is the
+// account's own business: a session made with a minted password does it,
+// an OAuth client's does not, whatever it holds, nor one made with no
+// password. Asking for the code again while it lasts sends nothing and keeps
+// the code; one that could not be sent is not kept; once it has expired a
+// new one is sent.
+func TestXrpcIdentityManagement(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	password, _ := xrpc_signin(t, alice)
+	oauth := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic", "transition:chat.bsky")
+	bare := xrpc_grant(t, alice, "", "atproto", "transition:generic", "transition:chat.bsky")
+	var sent []Map
+	failing := false
+	xrpc_notify = func(user *User, args Map) error {
+		if failing {
+			return fmt.Errorf("no destination")
+		}
+		sent = append(sent, args)
+		return nil
+	}
+	for _, token := range []string{oauth, bare} {
+		for _, method := range []string{"com.atproto.identity.requestPlcOperationSignature", "com.atproto.identity.signPlcOperation", "com.atproto.identity.submitPlcOperation"} {
+			if w, answer := xrpc_call(t, "POST", method, token, map[string]any{}, nil); w.Code != http.StatusForbidden || answer["error"] != "InsufficientScope" {
+				t.Errorf("THE POINT: %s by a session not made with a minted password = %d %v", method, w.Code, answer)
+			}
+		}
+	}
+	if len(sent) != 0 {
+		t.Fatalf("THE POINT: refused requests sent %d codes", len(sent))
+	}
+
+	code := func(i int) string {
+		t.Helper()
+		event, _ := sent[i]["event"].(string)
+		return strings.TrimPrefix(event, "identity:")
+	}
+	request := func() int {
+		t.Helper()
+		w, _ := xrpc_call(t, "POST", "com.atproto.identity.requestPlcOperationSignature", password, nil, nil)
+		return w.Code
+	}
+	if status := request(); status != http.StatusOK || len(sent) != 1 {
+		t.Fatalf("CONTROL: the first request = %d, %d sent", status, len(sent))
+	}
+	first := code(0)
+	for range 3 {
+		if status := request(); status != http.StatusOK {
+			t.Errorf("asking again = %d", status)
+		}
+	}
+	if len(sent) != 1 {
+		t.Errorf("THE POINT: asked four times, %d codes were sent", len(sent))
+	}
+	if held := mastodon_snapshot_get(alice, "plc", "b1"); mastodon_string(held, "code") != first {
+		t.Errorf("THE POINT: asking again replaced the code the user was sent: %v", held)
+	}
+
+	// Expired, a new one is sent.
+	mastodon_snapshot(alice, "plc", "b1", map[string]any{"code": first, "expires": now() - 1})
+	if status := request(); status != http.StatusOK || len(sent) != 2 || code(1) == first {
+		t.Errorf("after the code expired = %d, %d sent", status, len(sent))
+	}
+
+	// A code that could not be sent is not kept, so the next request sends.
+	mastodon_snapshot(alice, "plc", "b1", map[string]any{"code": code(1), "expires": now() - 1})
+	failing = true
+	if status := request(); status != http.StatusBadRequest {
+		t.Errorf("a code that could not be sent = %d", status)
+	}
+	failing = false
+	if status := request(); status != http.StatusOK || len(sent) != 3 {
+		t.Errorf("THE POINT: after a code could not be sent = %d, %d sent", status, len(sent))
+	}
+}
+
+// TestXrpcTakedown: an account the owner has taken down is stopped: its
+// apps' sessions are refused, a new one is not made, a refresh renews
+// nothing, and nothing is done as the account - a token minted, a method
+// forwarded, a blob kept, an identity change signed or sent. Restored, the
+// same sessions go on.
+func TestXrpcTakedown(t *testing.T) {
+	alice, _, view, _ := create_xrpc_test_env(t)
+	access, refresh := xrpc_signin(t, alice)
+	password := password_mint(alice, "b1", "bluesky", "Tablet")
+	oauth := xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic")
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("CONTROL: getSession = %d", w.Code)
+	}
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), true)
+	down := func(name string, w *httptest.ResponseRecorder, answer map[string]any) {
+		t.Helper()
+		if w.Code != http.StatusUnauthorized || answer["error"] != "AccountTakedown" {
+			t.Errorf("THE POINT: %s of an account taken down = %d %v", name, w.Code, answer)
+		}
+	}
+	for _, token := range []string{access, oauth} {
+		w, answer := xrpc_call(t, "GET", "com.atproto.server.getSession", token, nil, nil)
+		down("getSession", w, answer)
+	}
+	w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": password}, nil)
+	down("createSession", w, answer)
+	w, answer = xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, nil)
+	down("refreshSession", w, answer)
+	w, answer = xrpc_call(t, "GET", "com.atproto.server.getServiceAuth?aud=did:web:other.example&lxm=app.bsky.feed.getTimeline", access, nil, nil)
+	down("getServiceAuth", w, answer)
+	before := len(view.calls)
+	w, answer = xrpc_call(t, "GET", "app.bsky.feed.getTimeline", access, nil, nil)
+	down("a forward", w, answer)
+	if len(view.calls) != before {
+		t.Error("THE POINT: a forward of an account taken down reached the index")
+	}
+	image := []byte("\x89PNG\r\n\x1a\n taken down")
+	w, answer = xrpc_call(t, "POST", "com.atproto.repo.uploadBlob", access, image, map[string]string{"Content-Type": "image/png"})
+	down("uploadBlob", w, answer)
+	if n := db_user(alice, "user").integer("select count(*) from blobs where account='b1'"); n != 0 {
+		t.Errorf("THE POINT: %d blobs kept for an account taken down", n)
+	}
+	for _, method := range []string{"com.atproto.identity.signPlcOperation", "com.atproto.identity.submitPlcOperation"} {
+		w, answer = xrpc_call(t, "POST", method, access, map[string]any{}, nil)
+		down(method, w, answer)
+	}
+	if n := db_open("db/users.db").integer("select count(*) from tokens where refresh=?", token_hash(refresh)); n != 1 {
+		t.Errorf("the session was ended by the takedown, not stopped: %d rows", n)
+	}
+
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), false)
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil); w.Code != http.StatusOK {
+		t.Errorf("restored, the session = %d", w.Code)
+	}
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, nil); w.Code != http.StatusOK {
+		t.Errorf("restored, the refresh = %d", w.Code)
+	}
+}
+
+// TestXrpcDescribeServer: the identifier this server describes itself by is
+// the one a token for it must name: did:web on a domain of its own the
+// request asks under, else on its own domain, never on a host it does not
+// serve; with the endpoint set for development, the endpoint's host, its
+// port written as did:web writes one.
+func TestXrpcDescribeServer(t *testing.T) {
+	create_xrpc_test_env(t)
+	saved, endpoint := server_domain_name, atproto_endpoint_override
+	server_domain_name = "example.com"
+	t.Cleanup(func() { server_domain_name, atproto_endpoint_override = saved, endpoint })
+	describe := func(host string) map[string]any {
+		t.Helper()
+		var answer map[string]any
+		json.Unmarshal(atproto_request(t, host, "/xrpc/com.atproto.server.describeServer").Body.Bytes(), &answer)
+		return answer
+	}
+	if answer := describe("example.com"); answer["did"] != "did:web:example.com" || answer["did"] != xrpc_server_did("example.com") {
+		t.Errorf("CONTROL: describeServer = %v", answer)
+	}
+	if answer := describe("elsewhere.example"); answer["did"] != "did:web:example.com" {
+		t.Errorf("THE POINT: describeServer under a host this server does not serve = %v", answer)
+	}
+	server_domain_name = ""
+	if answer := describe("elsewhere.example"); answer["did"] != nil || answer["error"] != "InvalidRequest" {
+		t.Errorf("THE POINT: describeServer under a host this server does not serve, with no domain of its own = %v", answer)
+	}
+	server_domain_name = "example.com"
+	atproto_endpoint_override = "http://localhost:8081/"
+	if did := xrpc_server_did("example.com"); did != "did:web:localhost%3A8081" {
+		t.Errorf("the identifier at a development endpoint = %q", did)
+	}
+}
+
 // TestXrpcMoveIn: an account arrives from another server - here root's c1,
 // standing in for it - into alice's account made ready for it: the moving
 // app proves the identity with a token the old server signed, imports the
@@ -787,10 +1170,14 @@ func TestXrpcMoveIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := atproto_request(t, "example.com", "/xrpc/com.atproto.sync.getRepo?did="+did).Body.Bytes()
-	authorization, err := atproto_token(root, old, "did:web:example.com", "com.atproto.server.createAccount")
+	authorization, err := atproto_token(root, old, "did:web:example.com", "com.atproto.server.createAccount", now()+60)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Tokens the old server signed for another service, and for this one
+	// but no method.
+	elsewhere, _ := atproto_token(root, old, "did:web:other.example", "com.atproto.server.createAccount", now()+60)
+	unbound, _ := atproto_token(root, old, "did:web:example.com", "", now()+60)
 	// From here the old server is elsewhere.
 	networks_database().exec("delete from identities where did=?", did)
 
@@ -811,7 +1198,7 @@ func TestXrpcMoveIn(t *testing.T) {
 	if row := account_hosted_get(alice, id); row == nil || atproto_did(row) != "" || !atproto_deactivated(row) {
 		t.Fatalf("the ready account = %v", row)
 	}
-	password := password_mint(alice, "", id, "bluesky", "Moving")
+	password := password_mint(alice, id, "bluesky", "Moving")
 
 	body := map[string]any{"handle": "arrival.example.com", "did": did, "password": password}
 	if w, _ := xrpc_call(t, "POST", "com.atproto.server.createAccount", "", body, nil); w.Code != http.StatusUnauthorized {
@@ -831,8 +1218,19 @@ func TestXrpcMoveIn(t *testing.T) {
 	if w, _ := xrpc_call(t, "POST", "com.atproto.server.createAccount", authorization, map[string]any{"handle": "arrival.example.com", "did": did, "password": "mochi-wrong"}, nil); w.Code != http.StatusBadRequest {
 		t.Errorf("createAccount with a wrong password = %d", w.Code)
 	}
+	// The service a token is for is this server as the account's data
+	// server, whatever host the request names.
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createAccount", elsewhere, body, map[string]string{"Host": "other.example"}); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: createAccount with a token for another service, sent under its host = %d %v", w.Code, answer)
+	}
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createAccount", unbound, body, nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: createAccount with a token for no method = %d %v", w.Code, answer)
+	}
+	if row := account_hosted_get(alice, id); atproto_did(row) != "" {
+		t.Fatalf("a refused token took the identity: %v", row)
+	}
 	// An account not waiting for one keeps its own identity.
-	live := password_mint(alice, "", "b1", "bluesky", "Live")
+	live := password_mint(alice, "b1", "bluesky", "Live")
 	if w, _ := xrpc_call(t, "POST", "com.atproto.server.createAccount", authorization, map[string]any{"handle": "alice.example.com", "did": did, "password": live}, nil); w.Code != http.StatusBadRequest || atproto_did(account_hosted_get(alice, "b1")) == did {
 		t.Errorf("createAccount took over an account not waiting for one: %d", w.Code)
 	}
@@ -848,9 +1246,17 @@ func TestXrpcMoveIn(t *testing.T) {
 		t.Error("the account arrived twice")
 	}
 
-	// The repository, then the blobs it names.
+	// The repository, then the blobs it names; nothing of the import goes
+	// out while the account is deactivated.
+	quiet := len(stream_events(t, 0))
 	if w, _ := xrpc_call(t, "POST", "com.atproto.repo.importRepo", access, archive, map[string]string{"Content-Type": "application/vnd.ipld.car"}); w.Code != http.StatusOK {
 		t.Fatalf("importRepo = %d %s", w.Code, w.Body.String())
+	}
+	if after := len(stream_events(t, 0)); after != quiet {
+		t.Errorf("THE POINT: importing into a deactivated account sent %d events", after-quiet)
+	}
+	if r := repository_get(alice, id); r == nil || r.head == "" {
+		t.Errorf("the import made no commit: %v", r)
 	}
 	if items, _ := repository_records(alice, id, "app.bsky.feed.post", 10, "", false); len(items) != 1 || items[0]["value"].(map[string]any)["text"] != "Before moving" {
 		t.Errorf("the imported posts = %v", items)
@@ -914,16 +1320,78 @@ func TestXrpcMoveIn(t *testing.T) {
 	if atproto_deactivated(row) || atproto_did(row) != did {
 		t.Errorf("the arrived account = %v", row)
 	}
+	// The import went to no relay; activating tells them once, with a #sync
+	// of the commit signed here.
 	all := stream_events(t, 0)
-	if len(all) != events+3 || all[events].RepoIdentity == nil || all[events+1].RepoAccount == nil || !all[events+1].RepoAccount.Active || all[events+2].RepoCommit == nil {
-		t.Errorf("%d events on activating", len(all)-events)
+	if len(all) != events+3 || all[events].RepoIdentity == nil || all[events+1].RepoAccount == nil || !all[events+1].RepoAccount.Active || all[events+2].RepoSync == nil {
+		t.Fatalf("%d events on activating", len(all)-events)
 	}
-	atproto_commit_event(t)
+	synced := all[events+2].RepoSync
+	commit, _, err := atrepo.LoadCommitFromCAR(ctx, bytes.NewReader(synced.Blocks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, _ := atcrypto.ParsePublicDIDKey(signing.Public)
+	if commit.DID != did || commit.Rev != synced.Rev || commit.VerifySignature(public) != nil {
+		t.Errorf("THE POINT: the #sync on activating = %+v", commit)
+	}
+	if r := repository_get(alice, id); r == nil || r.rev != synced.Rev {
+		t.Errorf("the #sync's revision is not the repository's: %v", r)
+	}
 	if _, status := atproto_json(t, "/xrpc/com.atproto.sync.getRepoStatus?did="+did); status["active"] != true {
 		t.Errorf("getRepoStatus = %v", status)
 	}
 	if user, account, _ := atproto_identity(did); user == nil || row_string(account, "id") != id {
 		t.Error("the identity is not registered to the arrived account")
+	}
+
+	// Moved on at the directory itself while this server's copy of the
+	// identity still names it here: activating reads the directory as it
+	// stands, and refuses.
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.deactivateAccount", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("deactivateAccount = %d", w.Code)
+	}
+	if _, _, err := plc_last(ctx, did); err != nil {
+		t.Fatal(err)
+	}
+	plc.set(func(f *plc_fake) {
+		log := f.logs[did]
+		previous, _ := plc_cid(log[len(log)-1])
+		away := map[string]any{}
+		for key, value := range log[len(log)-1] {
+			away[key] = value
+		}
+		away["prev"] = previous
+		away["verificationMethods"] = map[string]any{"atproto": "did:key:zQ3shunBKsXixLxKtC5qeSG9E4J5RkGN57im31pcTzbNQnm5w"}
+		f.logs[did] = append(log, away)
+	})
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.activateAccount", access, nil, nil); w.Code != http.StatusBadRequest || !atproto_deactivated(account_hosted_get(alice, id)) {
+		t.Errorf("THE POINT: activating an account whose identity the directory now names elsewhere = %d %v", w.Code, answer)
+	}
+}
+
+// TestXrpcAccountLevel: taking the account off the network or back on, and
+// importing a repository into it, need the account itself - a session made
+// with a password the user minted - and no OAuth client's grant, however
+// wide; a refused request changes nothing.
+func TestXrpcAccountLevel(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	for name, token := range map[string]string{
+		"transition:generic": xrpc_grant(t, alice, xrpc_client, "atproto", "transition:generic"),
+		"repo:*":             xrpc_grant(t, alice, xrpc_client, "atproto", "repo:*"),
+	} {
+		for _, method := range []string{"com.atproto.server.deactivateAccount", "com.atproto.server.activateAccount", "com.atproto.repo.importRepo"} {
+			if w, answer := xrpc_call(t, "POST", method, token, nil, map[string]string{"Content-Type": "application/vnd.ipld.car"}); w.Code != http.StatusForbidden || answer["error"] != "InsufficientScope" {
+				t.Errorf("THE POINT: %s with a client's %s grant = %d %v", method, name, w.Code, answer)
+			}
+		}
+	}
+	if atproto_deactivated(account_hosted_get(alice, "b1")) {
+		t.Error("THE POINT: a client's grant took the account off the network")
+	}
+	access, _ := xrpc_signin(t, alice)
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.deactivateAccount", access, nil, nil); w.Code != http.StatusOK || !atproto_deactivated(account_hosted_get(alice, "b1")) {
+		t.Errorf("deactivateAccount with the account's own session = %d", w.Code)
 	}
 }
 
@@ -968,14 +1436,15 @@ func TestXrpcHome(t *testing.T) {
 }
 
 // TestXRPCPasswordLimited: a password an app tries, to sign in or to take an
-// account arriving, counts against the sign-in limit per address, as every
-// way of signing in does, and a right one lets the address go.
+// account arriving, counts against the sign-in limit per address when it is
+// wrong, as on every way of signing in, and a right one gives back its own
+// try without forgiving the wrong ones.
 func TestXRPCPasswordLimited(t *testing.T) {
 	alice, _, _, _ := create_xrpc_test_env(t)
 	saved := rate_limit_login
 	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
 	t.Cleanup(func() { rate_limit_login = saved })
-	password := password_mint(alice, "", "b1", "bluesky", "Phone")
+	password := password_mint(alice, "b1", "bluesky", "Phone")
 	for _, c := range []struct {
 		name   string
 		body   func(string) map[string]any
@@ -1010,10 +1479,11 @@ func TestXRPCPasswordLimited(t *testing.T) {
 		if status, answer := try(password); status != c.passed || answer["error"] == "RateLimitExceeded" || answer["error"] == "InvalidInviteCode" {
 			t.Fatalf("CONTROL: %s with the right password = %d %v", c.name, status, answer)
 		}
-		for range 2 {
-			if status, answer := try("mochi-wrong"); status != c.wrong {
-				t.Errorf("THE POINT: a right password to %s did not let the address go: %d %v", c.name, status, answer)
-			}
+		if status, answer := try("mochi-wrong"); status != c.wrong {
+			t.Errorf("THE POINT: a right password to %s was charged as a wrong one: %d %v", c.name, status, answer)
+		}
+		if status, answer := try("mochi-wrong"); status != http.StatusTooManyRequests {
+			t.Errorf("THE POINT: a right password to %s forgave the wrong one before it: %d %v", c.name, status, answer)
 		}
 	}
 }

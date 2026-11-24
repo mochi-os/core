@@ -1943,7 +1943,7 @@ func TestClientsAccount(t *testing.T) {
 	users := db_open("db/users.db")
 	users.exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
 	users.exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'root', 'u-root', 'handle', 1)")
-	password := password_mint(alice, "", "m1", "matrix", "Laptop")
+	password := password_mint(alice, "m1", "matrix", "Laptop")
 	anonymous, _ := mautrix.NewClient("http://example.com", "", "")
 	anonymous.Client = &http.Client{Transport: clients_transport{}}
 	anonymous.DefaultHTTPRetries = 0
@@ -2069,8 +2069,8 @@ func TestClientsPasswordRevoked(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	ctx := t.Context()
 	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
-	laptop := password_mint(alice, "", "m1", "matrix", "Laptop")
-	phone := password_mint(alice, "", "m1", "matrix", "Phone")
+	laptop := password_mint(alice, "m1", "matrix", "Laptop")
+	phone := password_mint(alice, "m1", "matrix", "Phone")
 	anonymous, _ := mautrix.NewClient("http://example.com", "", "")
 	anonymous.Client = &http.Client{Transport: clients_transport{}}
 	anonymous.DefaultHTTPRetries = 0
@@ -2120,7 +2120,7 @@ func TestClientsPasswordRevoked(t *testing.T) {
 	}
 
 	// Revoked after the sign-in read the password and before it was written.
-	racing := password_mint(alice, "", "m1", "matrix", "Racing")
+	racing := password_mint(alice, "m1", "matrix", "Racing")
 	saved := password_read
 	password_read = func(hash string) { token_delete(hash) }
 	t.Cleanup(func() { password_read = saved })
@@ -2283,7 +2283,7 @@ func TestClientsSigningReplaced(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
 	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
-	password := password_mint(alice, "", "m1", "matrix", "Laptop")
+	password := password_mint(alice, "m1", "matrix", "Laptop")
 	upload := func(master *olm_key, auth map[string]any) (int, map[string]any) {
 		t.Helper()
 		body := map[string]any{"master_key": master.signing_key("@alice:example.com", "master")}
@@ -3527,16 +3527,19 @@ func TestClientsPusherTakenFromOtherAccounts(t *testing.T) {
 	// An owner suspended or closing loses the token as anyone does, so their
 	// own file keeps no phone another account now holds when they return.
 	users := db_open("db/users.db")
-	for _, status := range []string{"suspended", "closing"} {
-		users.exec("update users set status='active' where uid=?", alice.UID)
+	for _, state := range []struct{ name, update string }{
+		{"suspended", "update users set suspended=1 where uid=?"},
+		{"closing", "update users set status='closing' where uid=?"},
+	} {
+		users.exec("update users set status='active', suspended=0 where uid=?", alice.UID)
 		set(a, false)
-		users.exec("update users set status=? where uid=?", status, alice.UID)
+		users.exec(state.update, alice.UID)
 		set(r, false)
 		if held(alice, "@alice:example.com") != 0 {
-			t.Errorf("THE POINT: a %s owner kept the token root's phone now holds", status)
+			t.Errorf("THE POINT: a %s owner kept the token root's phone now holds", state.name)
 		}
 	}
-	users.exec("update users set status='active' where uid=?", alice.UID)
+	users.exec("update users set status='active', suspended=0 where uid=?", alice.UID)
 }
 
 // TestClientsRestoredPushersAreKnown: the pushers a restored Matrix account
@@ -4939,14 +4942,16 @@ func TestClientsUploadQuota(t *testing.T) {
 
 // TestClientsPasswordLimited: a password tried on the Matrix client
 // interface, to sign in or for an action that asks for it, counts against the
-// sign-in limit per address, which a right one lets go.
+// sign-in limit per address when it is wrong. A right one gives back its own
+// try and forgives none of the wrong ones: a password of the caller's own
+// account must not buy more guesses at someone else's.
 func TestClientsPasswordLimited(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
 	saved := rate_limit_login
 	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
 	t.Cleanup(func() { rate_limit_login = saved })
-	password := password_mint(alice, "", "m1", "matrix", "Laptop")
+	password := password_mint(alice, "m1", "matrix", "Laptop")
 	login := func(given string) (int, map[string]any) {
 		return clients_request(t, nil, "POST", "/_matrix/client/v3/login", map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "alice"}, "password": given})
 	}
@@ -4965,10 +4970,11 @@ func TestClientsPasswordLimited(t *testing.T) {
 	if status, body := login(password); status != 200 {
 		t.Fatalf("CONTROL: the right password = %d %v", status, body)
 	}
-	for range 2 {
-		if status, _ := login("mochi-wrong"); status != http.StatusForbidden {
-			t.Errorf("THE POINT: a right password did not let the address go: %d", status)
-		}
+	if status, _ := login("mochi-wrong"); status != http.StatusForbidden {
+		t.Errorf("THE POINT: a right password was charged as a wrong one: %d", status)
+	}
+	if status, body := login("mochi-wrong"); status != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a right password forgave the wrong one before it: %d %v", status, body)
 	}
 
 	// An action asking for the password counts against the same limit.
@@ -4991,8 +4997,11 @@ func TestClientsPasswordLimited(t *testing.T) {
 	if status, body := remove(password); status != 200 {
 		t.Fatalf("CONTROL: the right password for an action = %d %v", status, body)
 	}
-	if !rate_limit_login.allow("192.0.2.1") || !rate_limit_login.allow("192.0.2.1") {
-		t.Error("THE POINT: a right password for an action did not let the address go")
+	if !rate_limit_login.allow("192.0.2.1") {
+		t.Error("THE POINT: a right password for an action was charged as a wrong one")
+	}
+	if rate_limit_login.allow("192.0.2.1") {
+		t.Error("THE POINT: a right password for an action forgave the wrong one before it")
 	}
 }
 

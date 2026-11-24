@@ -21,7 +21,8 @@ import (
 )
 
 // body_idle_server serves POST / through web_body_limit, reading the whole
-// body and reporting how the read ended.
+// body and reporting how the read ended, and POST /upload as a route that
+// takes uploads does, on the client's reader under a ceiling of its own.
 func body_idle_server(t *testing.T) (string, chan error) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -30,6 +31,11 @@ func body_idle_server(t *testing.T) (string, chan error) {
 	engine.Use(web_body_limit)
 	engine.POST("/", func(c *gin.Context) {
 		_, err := io.ReadAll(c.Request.Body)
+		ended <- err
+		c.Status(http.StatusOK)
+	})
+	engine.POST("/upload", func(c *gin.Context) {
+		_, err := io.ReadAll(http.MaxBytesReader(c.Writer, web_body_original(c), 1<<30))
 		ended <- err
 		c.Status(http.StatusOK)
 	})

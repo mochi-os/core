@@ -65,6 +65,7 @@ func admin_register_routes(r *gin.Engine) {
 	admin.GET("/identity", admin_identity)
 	admin.GET("/health", admin_health)
 	admin.POST("/migrate", admin_migrate)
+	admin.POST("/administrator", admin_administrator)
 	admin.POST("/snapshot", admin_snapshot)
 	admin.POST("/vacuum", admin_vacuum)
 	admin.GET("/backup", admin_backup)
@@ -104,13 +105,14 @@ func admin_register_routes(r *gin.Engine) {
 // record; anything absent, and not under the profiling prefix, is not audited.
 // Reads belong here too: an export or config dump is what left this server.
 var admin_audited_routes = map[string]string{
-	"POST /_/admin/snapshot": "admin.snapshot",
-	"POST /_/admin/vacuum":   "admin.vacuum",
-	"POST /_/admin/stop":     "admin.stop",
-	"POST /_/admin/restart":  "admin.restart",
-	"POST /_/admin/migrate":  "admin.migrate",
-	"GET /_/admin/backup":    "admin.backup",
-	"GET /_/admin/config":    "admin.config",
+	"POST /_/admin/snapshot":      "admin.snapshot",
+	"POST /_/admin/vacuum":        "admin.vacuum",
+	"POST /_/admin/stop":          "admin.stop",
+	"POST /_/admin/restart":       "admin.restart",
+	"POST /_/admin/migrate":       "admin.migrate",
+	"POST /_/admin/administrator": "admin.administrator",
+	"GET /_/admin/backup":         "admin.backup",
+	"GET /_/admin/config":         "admin.config",
 }
 
 // admin_profiling_prefix is audited by prefix rather than by name: the twelve

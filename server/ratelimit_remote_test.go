@@ -7,10 +7,12 @@
 package main
 
 import (
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
 
@@ -22,10 +24,29 @@ func remote_limit_thread(app string) *sl.Thread {
 	return t
 }
 
-// remote_limit_reset clears both buckets so each test starts from a full budget;
+// remote_limit_visitor is a thread serving an anonymous request from address,
+// as a public action's is.
+func remote_limit_visitor(app, address string) *sl.Thread {
+	t := remote_limit_thread(app)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "/market/-/photo/1photo/thumbnail", nil)
+	c.Request.RemoteAddr = address + ":40000"
+	t.SetLocal("action", &Action{web: c})
+	return t
+}
+
+// remote_limit_user is a thread serving a request signed in as uid, from the
+// address every such thread shares.
+func remote_limit_user(app, uid string) *sl.Thread {
+	t := remote_limit_visitor(app, "198.51.100.1")
+	t.SetLocal("user", &User{UID: uid})
+	return t
+}
+
+// remote_limit_reset clears every bucket so each test starts from a full budget;
 // the limiters are package-level and would otherwise leak state between tests.
 func remote_limit_reset() {
-	for _, limiter := range []*rate_limiter{rate_limit_remote_entity, rate_limit_remote} {
+	for _, limiter := range []*rate_limiter{rate_limit_remote_caller, rate_limit_remote_entity, rate_limit_remote} {
 		limiter.lock.Lock()
 		limiter.entries = make(map[string]*rate_limit_entry)
 		limiter.lock.Unlock()
@@ -34,12 +55,12 @@ func remote_limit_reset() {
 
 // TestRemoteRateLimitPerTarget is the point of the change: a public action that
 // proxies a remote entity's assets can be driven by an anonymous caller, so the
-// per-target budget has to run out.
+// caller's budget for that target has to run out.
 func TestRemoteRateLimitPerTarget(t *testing.T) {
 	remote_limit_reset()
 	thread := remote_limit_thread("people")
 
-	limit := rate_limit_remote_entity.limit
+	limit := rate_limit_remote_caller.limit
 	for i := 0; i < limit; i++ {
 		if reason := remote_rate_limit(thread, "1victim"); reason != nil {
 			t.Fatalf("call %d of %d refused (%v); the limit must clear real use - a profile view is five fetches", i+1, limit, reason)
@@ -50,8 +71,88 @@ func TestRemoteRateLimitPerTarget(t *testing.T) {
 	if reason == nil {
 		t.Fatalf("call %d was allowed; the per-target budget is not enforced", limit+1)
 	}
-	if !strings.Contains(reason.Error(), "per target") {
-		t.Errorf("refusal is %v, want the per-target message - otherwise the aggregate limit tripped first and this test proves nothing about per-target", reason)
+	if !strings.Contains(reason.Error(), "per target and caller") {
+		t.Errorf("refusal is %v, want the per-caller message - otherwise another limit tripped first and this test proves nothing about the caller's", reason)
+	}
+}
+
+// TestRemoteRateLimitIsolatesCallers is #60: market's public routes are each a
+// call to the one Comptroller, and keyed on app and target alone, one anonymous
+// client driving a photo route emptied the budget every user of the server
+// shared, so checkout and every other market action answered 429 for all of
+// them. Each caller now has its own share: an address, or a signed-in user
+// whatever address they come from.
+func TestRemoteRateLimitIsolatesCallers(t *testing.T) {
+	remote_limit_reset()
+	flooding := remote_limit_visitor("market", "203.0.113.9")
+	for i := 0; i < rate_limit_remote_caller.limit+10; i++ {
+		remote_rate_limit(flooding, "1comptroller")
+	}
+	if reason := remote_rate_limit(flooding, "1comptroller"); reason == nil {
+		t.Fatal("CONTROL: the flooding address is not limited, so this test cannot show isolation")
+	}
+
+	// Signed in from the flooding address: keyed on the user, not on where the
+	// request came from.
+	neighbour := remote_limit_visitor("market", "203.0.113.9")
+	neighbour.SetLocal("user", &User{UID: "u-seller"})
+	for _, other := range []struct {
+		name   string
+		thread *sl.Thread
+	}{
+		{"another address", remote_limit_visitor("market", "203.0.113.10")},
+		{"a signed-in user", remote_limit_user("market", "u-buyer")},
+		{"a user signed in at the flooding address", neighbour},
+	} {
+		if reason := remote_rate_limit(other.thread, "1comptroller"); reason != nil {
+			t.Errorf("THE POINT: %s was refused (%v) after one address spent its share", other.name, reason)
+		}
+	}
+
+	// Users are kept apart from each other as addresses are.
+	remote_limit_reset()
+	spender := remote_limit_user("market", "u-spender")
+	for i := 0; i < rate_limit_remote_caller.limit; i++ {
+		remote_rate_limit(spender, "1comptroller")
+	}
+	if reason := remote_rate_limit(spender, "1comptroller"); reason == nil {
+		t.Fatal("CONTROL: the spending user is not limited")
+	}
+	if reason := remote_rate_limit(remote_limit_user("market", "u-other"), "1comptroller"); reason != nil {
+		t.Errorf("THE POINT: another user at the same address was refused (%v)", reason)
+	}
+}
+
+// TestRemoteRateLimitCircuitBreaker keeps the app and target figure as the
+// circuit breaker against a flood spread across many callers: each stays under
+// its own share, and the target's budget still runs out before the app's.
+func TestRemoteRateLimitCircuitBreaker(t *testing.T) {
+	remote_limit_reset()
+	if rate_limit_remote_entity.limit <= rate_limit_remote_caller.limit {
+		t.Fatalf("the breaker (%d) is no higher than one caller's share (%d), so one caller still empties it", rate_limit_remote_entity.limit, rate_limit_remote_caller.limit)
+	}
+	if rate_limit_remote_entity.limit >= rate_limit_remote.limit {
+		t.Fatalf("the breaker (%d) is not below the app's total (%d), so it can never trip", rate_limit_remote_entity.limit, rate_limit_remote.limit)
+	}
+
+	share := rate_limit_remote_caller.limit / 2
+	var refused error
+	calls := 0
+	for caller := 0; refused == nil && calls <= rate_limit_remote_entity.limit; caller++ {
+		thread := remote_limit_visitor("market", "192.0.2."+strconv.Itoa(caller))
+		for i := 0; i < share && refused == nil; i++ {
+			refused = remote_rate_limit(thread, "1comptroller")
+			calls++
+		}
+	}
+	if refused == nil {
+		t.Fatalf("THE POINT: %d calls to one target from callers each under their share were all allowed", calls)
+	}
+	if calls != rate_limit_remote_entity.limit+1 {
+		t.Errorf("the breaker tripped at call %d, want %d", calls, rate_limit_remote_entity.limit+1)
+	}
+	if message := refused.Error(); !strings.Contains(message, "per target") || strings.Contains(message, "caller") {
+		t.Errorf("refusal is %v, want the per-target breaker's", refused)
 	}
 }
 
@@ -65,9 +166,19 @@ func TestRemoteRateLimitReportsTheEnforcedNumber(t *testing.T) {
 		limiter *rate_limiter
 		refuse  func(*sl.Thread) error
 	}{
-		{"per target", rate_limit_remote_entity, func(th *sl.Thread) error {
-			for i := 0; i < rate_limit_remote_entity.limit+1; i++ {
+		{"per caller", rate_limit_remote_caller, func(th *sl.Thread) error {
+			for i := 0; i < rate_limit_remote_caller.limit+1; i++ {
 				if reason := remote_rate_limit(th, "1victim"); reason != nil {
+					return reason
+				}
+			}
+			return nil
+		}},
+		{"per target", rate_limit_remote_entity, func(th *sl.Thread) error {
+			// Spread over callers, each well inside its own share.
+			for i := 0; i < rate_limit_remote_entity.limit+1; i++ {
+				caller := remote_limit_user("people", "u-"+strconv.Itoa(i/100))
+				if reason := remote_rate_limit(caller, "1victim"); reason != nil {
 					return reason
 				}
 			}

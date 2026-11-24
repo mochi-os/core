@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
 
@@ -386,32 +389,69 @@ func TestExportStartAnswersBeforeTheBuildEnds(t *testing.T) {
 	}
 }
 
-// TestExportStartJoinsTheRunningBuild: a second start while one builds starts
-// nothing, so two builds never share the user's staging directory.
-func TestExportStartJoinsTheRunningBuild(t *testing.T) {
+// TestExportStartRefusedWhileBuilding: a second start while one builds is
+// refused, so two builds never share the user's staging directory, and the
+// bundle is never sealed with a passphrase other than the one its caller gave.
+// Joined to the running build, the second caller's passphrase and event were
+// dropped while it was told the export was under way. The refusal reaches the
+// user as a conflict in their language, not a server fault.
+func TestExportStartRefusedWhileBuilding(t *testing.T) {
 	test_data_directory(t)
+	load_core_labels()
+	export_test_schedule(t)
 	release := make(chan struct{})
 	var builds atomic.Int32
+	var sealed atomic.Value
 	export_test_build(t, func(uid, app, passphrase, host string) (string, error) {
 		builds.Add(1)
+		sealed.Store(passphrase)
 		<-release
 		return export_test_bundle(t, uid, "mochi-export-20261122-000000-abc-000002.zip"), nil
 	})
-	thread := export_test_thread("u-join")
+	thread := export_test_thread("u-refused")
 
-	export_test_start(t, thread)
-	job := export_test_job(t, "u-join")
-	second := export_test_start(t, thread)
-	if second["state"] != "building" {
-		t.Errorf("the second start answered %v, want the running build's status", second)
+	export_test_start(t, thread, sl.Tuple{sl.String("event"), sl.String("first_done")})
+	job := export_test_job(t, "u-refused")
+	status, err := export_test_call(t, thread, "start", sl.Tuple{sl.String("another passphrase entirely")}, sl.Tuple{sl.String("event"), sl.String("second_done")})
+	if !refused(err, "errors.export_building", "") {
+		t.Errorf("THE POINT: a second start during a build answered %v, %v, want the export_building refusal", status, err)
 	}
-	if export_test_job(t, "u-join") != job {
-		t.Error("the second start replaced the running job")
+	export_jobs_lock.Lock()
+	current, event := export_jobs["u-refused"], job.event
+	export_jobs_lock.Unlock()
+	if current != job || event != "first_done" {
+		t.Errorf("the refused start changed the running job: event %q", event)
 	}
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/settings/-/user/account/export", nil)
+	web_action_error(c, "settings", "en", fmt.Errorf("settings action failed: %w", err))
+	var body map[string]any
+	json.Unmarshal(recorder.Body.Bytes(), &body)
+	if recorder.Code != http.StatusConflict || body["error"] != "export_building" || body["message"] != core_labels["en"]["errors.export_building"] || body["message"] == "" {
+		t.Errorf("THE POINT: the action answers %d %v, want 409 with the reason in the user's language", recorder.Code, body)
+	}
+
 	close(release)
 	export_test_wait(t, job)
 	if n := builds.Load(); n != 1 {
-		t.Errorf("THE POINT: %d builds ran, want 1", n)
+		t.Errorf("%d builds ran, want 1", n)
+	}
+	if got := sealed.Load(); got != "correct horse battery staple" {
+		t.Errorf("the bundle was sealed with %q, want the first caller's passphrase", got)
+	}
+
+	// Once it has finished, a start builds again with its own passphrase.
+	export_test_build(t, func(uid, app, passphrase, host string) (string, error) {
+		sealed.Store(passphrase)
+		return export_test_bundle(t, uid, "mochi-export-20261122-000000-abc-000012.zip"), nil
+	})
+	if _, err := export_test_call(t, thread, "start", sl.Tuple{sl.String("another passphrase entirely")}, sl.Tuple{sl.String("wait"), sl.MakeInt(10)}); err != nil {
+		t.Fatalf("the start after the build: %v", err)
+	}
+	if got := sealed.Load(); got != "another passphrase entirely" {
+		t.Errorf("CONTROL: the start after the build sealed with %q, want its own passphrase", got)
 	}
 }
 
@@ -552,6 +592,7 @@ func TestExportAnsweredAtOnceQueuesNoEvent(t *testing.T) {
 // shares the one build at a time.
 func TestExportDirectCallRefusedWhileBuilding(t *testing.T) {
 	test_data_directory(t)
+	load_core_labels()
 	release := make(chan struct{})
 	var builds atomic.Int32
 	export_test_build(t, func(uid, app, passphrase, host string) (string, error) {
@@ -578,7 +619,7 @@ func TestExportDirectCallRefusedWhileBuilding(t *testing.T) {
 	}
 	close(release)
 	export_test_wait(t, job)
-	if err == nil || !strings.Contains(err.Error(), "already being built") {
+	if !refused(err, "errors.export_building", "") || !strings.Contains(err.Error(), "already being built") {
 		t.Errorf("THE POINT: the direct call during a build answered %v, want a refusal", err)
 	}
 	if err != nil && !strings.Contains(err.Error(), "mochi.user.export()") {

@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -284,7 +285,7 @@ func api_user_export(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	// is refused rather than queued behind it past the action's time limit.
 	job, claimed := export_claim(caller.user.UID, caller.app, "")
 	if !claimed {
-		return sl_error(fn, "an export is already being built")
+		return sl_error(fn, "%v", export_building)
 	}
 	path, err := export_direct(job, caller, passphrase)
 	if err != nil {
@@ -328,14 +329,19 @@ var (
 // its place.
 var export_build = user_export
 
-// export_claim takes the user's export for a new build. It answers the build
-// already running, and false, when there is one: one build at a time per user,
-// whether it was started in the background or called directly.
+// export_building refuses an export while the user's last one is still being
+// built. The user is told to wait rather than joined to that build, which
+// would seal the bundle with its passphrase and not the one they just gave.
+var export_building = refuse(http.StatusConflict, "errors.export_building", nil)
+
+// export_claim takes the user's export for a new build. It answers false when
+// one is already being built: one build at a time per user, whether it was
+// started in the background or called directly.
 func export_claim(uid, app, event string) (*export_job, bool) {
 	export_jobs_lock.Lock()
 	defer export_jobs_lock.Unlock()
 	if job := export_jobs[uid]; job != nil && job.state == "building" {
-		return job, false
+		return nil, false
 	}
 	job := &export_job{app: app, event: event, state: "building", done: make(chan struct{})}
 	export_jobs[uid] = job
@@ -507,8 +513,8 @@ func export_status(uid, app string) map[string]any {
 }
 
 // mochi.user.export.start(passphrase, event="", wait=0) -> dict: Start building
-// the calling user's bundle in the background, or join the build already
-// running, and answer its status after waiting up to wait seconds for it
+// the calling user's bundle in the background, and answer its status after
+// waiting up to wait seconds for it; refused (409) while a build is under way
 func api_user_export_start(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	caller, err := export_caller_get(t, fn)
 	if err != nil {
@@ -526,6 +532,9 @@ func api_user_export_start(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	wait = max(0, min(wait, export_wait_maximum))
 
 	job, claimed := export_claim(caller.user.UID, caller.app, event)
+	if !claimed {
+		return sl_error(fn, "%v", export_building)
+	}
 	// Counted before the build starts, so one that ends at once is still seen
 	// to have a caller waiting for it.
 	if wait > 0 {
@@ -533,9 +542,7 @@ func api_user_export_start(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		job.waiting++
 		export_jobs_lock.Unlock()
 	}
-	if claimed {
-		go export_run(job, caller, passphrase)
-	}
+	go export_run(job, caller, passphrase)
 
 	if wait > 0 {
 		timer := time.NewTimer(time.Duration(wait) * time.Second)

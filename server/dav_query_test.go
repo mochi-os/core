@@ -23,7 +23,8 @@ import (
 // dav_query_app is the fake app answering dav/objects with the time-range
 // prefilter the calendars app applies, over the columns dav/put was given:
 // an object starting before the range's end, and finishing after its start,
-// or starting in it with no length, or recurring.
+// or starting in it with no length, or open-ended (a finish of 0), or
+// recurring.
 func dav_query_app(fake *dav_fake_app) dav_caller {
 	columns := map[string]Map{}
 	return func(function string, args Map) (any, error) {
@@ -44,7 +45,7 @@ func dav_query_app(fake *dav_fake_app) dav_caller {
 			if until && s >= finish {
 				continue
 			}
-			if from && f <= start && (f != s || s < start) && !dav_bool(c["recurring"]) {
+			if from && f != 0 && f <= start && (f != s || s < start) && !dav_bool(c["recurring"]) {
 				continue
 			}
 			kept = append(kept, row)
@@ -188,6 +189,101 @@ func TestDavQueryReadsFloatingTimesInTheOwnersZone(t *testing.T) {
 	}
 	if got := ical_instances(cal, time.Date(2026, 9, 7, 16, 0, 0, 0, time.UTC), time.Date(2026, 9, 7, 17, 0, 0, 0, time.UTC), angeles, false); len(got) != 1 {
 		t.Errorf("the listing = %v, want the floating hour", got)
+	}
+}
+
+// An object is found by any of its occurrences, not only by its first
+// series' own: the app prefilters by the span the summary gives dav/put, and
+// a span of the series alone left out an occurrence an override moved, an
+// extra date before the start, and a second UID's or kind's event. The
+// overrides here are CalDAV's own, written with their series.
+func TestDavQueryFindsAnObjectByEachOccurrence(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_query_server(t, dav_query_app(fake), time.UTC)
+	for name, text := range map[string]string{
+		"moved": ical_test_object(
+			"BEGIN:VEVENT\r\nUID:moved\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:moved\r\nRECURRENCE-ID:20260901T090000Z\r\nDTSTART:20260905T140000Z\r\nDTEND:20260905T150000Z\r\nEND:VEVENT\r\n"),
+		"early": ical_test_object(
+			"BEGIN:VEVENT\r\nUID:early\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:early\r\nRECURRENCE-ID:20260908T090000Z\r\nDTSTART:20260825T090000Z\r\nDTEND:20260825T100000Z\r\nEND:VEVENT\r\n"),
+		"dated": ical_test_object(
+			"BEGIN:VEVENT\r\nUID:dated\r\nDTSTART:20260910T090000Z\r\nDTEND:20260910T100000Z\r\nRDATE:20260903T090000Z\r\nEND:VEVENT\r\n"),
+		"pair": ical_test_object(
+			"BEGIN:VEVENT\r\nUID:first\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:second\r\nDTSTART:20261001T090000Z\r\nDTEND:20261001T100000Z\r\nEND:VEVENT\r\n"),
+		"mixed": ical_test_object(
+			"BEGIN:VTODO\r\nUID:mixed\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T090000Z\r\nEND:VTODO\r\n",
+			"BEGIN:VEVENT\r\nUID:mixed\r\nDTSTART:20261001T090000Z\r\nDTEND:20261001T100000Z\r\nEND:VEVENT\r\n"),
+		"later": ical_test_object(
+			"BEGIN:VEVENT\r\nUID:once\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:weekly\r\nDTSTART:20260902T090000Z\r\nDTEND:20260902T100000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n"),
+	} {
+		if status := dav_test_put(t, server, name, text); status != http.StatusCreated {
+			t.Fatalf("put %s: %d", name, status)
+		}
+	}
+	for _, c := range []struct {
+		name       string
+		attributes string
+		want       []string
+	}{
+		{"THE POINT: the day an override moved an event to", `start="20260905T000000Z" end="20260906T000000Z"`, []string{"moved"}},
+		{"THE POINT: the day an override moved an occurrence back to, before the series' start", `start="20260825T000000Z" end="20260826T000000Z"`, []string{"early"}},
+		{"THE POINT: an extra date before the start", `start="20260903T000000Z" end="20260904T000000Z"`, []string{"dated"}},
+		{"THE POINT: a second UID's event, and an event after a to-do", `start="20261001T000000Z" end="20261002T000000Z"`, []string{"mixed", "pair"}},
+		{"THE POINT: a second UID's series, the first's event long over", `start="20261014T000000Z" end="20261015T000000Z"`, []string{"later"}},
+		{"a day none of them has anything on", `start="20260920T000000Z" end="20260921T000000Z"`, nil},
+	} {
+		status, names := dav_test_query(t, server, c.attributes)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
+	}
+}
+
+// A to-do with no start and no due time, as RFC 5545 allows, is taken by a
+// PUT, with no times of its own, and found by a to-do range of any day (RFC
+// 4791 9.9), which the app is asked for every object for; one due alone by
+// the range it is due in. A journal entry with no start is taken too, and in
+// no range; an event with no start is still refused.
+func TestDavQueryFindsATodoWithNoTimes(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_query_server(t, dav_query_app(fake), time.UTC)
+	for _, c := range []struct {
+		name   string
+		text   string
+		status int
+	}{
+		{"someday", dav_query_object("VTODO", "SUMMARY:Someday\r\n"), http.StatusCreated},
+		{"due", dav_query_object("VTODO", "DUE:20260910T170000Z\r\n"), http.StatusCreated},
+		{"note", dav_query_object("VJOURNAL", "SUMMARY:Note\r\n"), http.StatusCreated},
+		{"nowhen", dav_query_object("VEVENT", "SUMMARY:Nowhen\r\n"), http.StatusBadRequest},
+	} {
+		if status := dav_test_put(t, server, c.name, c.text); status != c.status {
+			t.Errorf("THE POINT: put %s: %d, want %d", c.name, status, c.status)
+		}
+	}
+	for i, function := range fake.calls {
+		if a := fake.arguments[i]; function == "dav/put" && a["name"] == "someday" && (a["component"] != "VTODO" || a["start"] != int64(0) || a["finish"] != int64(0) || a["recurring"] != false) {
+			t.Errorf("the to-do was put as %v, want a VTODO from 0, open-ended", a)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		filter string
+		want   []string
+	}{
+		{"THE POINT: a to-do range years away", `<C:comp-filter name="VTODO"><C:time-range start="20300101T000000Z" end="20300102T000000Z"/></C:comp-filter>`, []string{"someday"}},
+		{"THE POINT: a to-do range the due time ends", `<C:comp-filter name="VTODO"><C:time-range start="20260910T000000Z" end="20260910T170000Z"/></C:comp-filter>`, []string{"due", "someday"}},
+		{"an event range", `<C:comp-filter name="VEVENT"><C:time-range start="20260910T000000Z" end="20260911T000000Z"/></C:comp-filter>`, nil},
+		{"a journal range", `<C:comp-filter name="VJOURNAL"><C:time-range start="20260910T000000Z" end="20260911T000000Z"/></C:comp-filter>`, nil},
+		{"every to-do", `<C:comp-filter name="VTODO"/>`, []string{"due", "someday"}},
+	} {
+		status, names := dav_query_report(t, server, c.filter)
+		if status != http.StatusMultiStatus || strings.Join(names, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
+		}
 	}
 }
 

@@ -1380,12 +1380,12 @@ func (b *dav_backend) ListCalendarObjects(ctx context.Context, p string, req *ca
 // by, from the columns ical_summary gives it: a range only an object holding
 // an occurrence in it can match. That is a range on an event or journal
 // entry filter directly beneath the VCALENDAR at the top, which every match
-// must pass, and which tests what the columns hold: the start and end of an
-// object's series. A to-do's range reads its due time, which the columns do
-// not hold; an alarm's, its triggers, hours or days from the event; a
-// property's, the property; and a range on a filter beneath another, or
-// asking for what is not there, need not hold at all. With none of the first
-// kind ok is false, and the app is asked for every object.
+// must pass, and which tests what the columns hold: the span of every
+// occurrence the object holds. A to-do's range reads its due time, which the
+// columns do not hold; an alarm's, its triggers, hours or days from the
+// event; a property's, the property; and a range on a filter beneath another,
+// or asking for what is not there, need not hold at all. With none of the
+// first kind ok is false, and the app is asked for every object.
 func dav_query_range(filter *caldav.CompFilter) (start time.Time, finish time.Time, ok bool) {
 	for _, c := range filter.Comps {
 		if c.IsNotDefined || (c.Name != ical.CompEvent && c.Name != "VJOURNAL") {

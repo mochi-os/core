@@ -8,6 +8,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -931,16 +932,19 @@ func TestIcalInstancesCarryEachOccurrencesOwnAlarms(t *testing.T) {
 		t.Fatal(err)
 	}
 	london, _ := time.LoadLocation("Europe/London")
-	series := []any{
-		map[string]any{"related": "start", "offset": int64(-900)},
-		map[string]any{"related": "end", "offset": int64(-300)},
-		map[string]any{"at": time.Date(2026, 9, 1, 7, 0, 0, 0, time.UTC).Unix()},
+	clock := func(day, hour, minute int) int64 { return time.Date(2026, 9, day, hour, minute, 0, 0, london).Unix() }
+	series := func(day int) []any {
+		return []any{
+			map[string]any{"related": "start", "offset": int64(-900), "due": clock(day, 8, 45)},
+			map[string]any{"related": "end", "offset": int64(-300), "due": clock(day, 9, 55)},
+			map[string]any{"at": time.Date(2026, 9, 1, 7, 0, 0, 0, time.UTC).Unix()},
+		}
 	}
 	want := map[string][]any{
-		"09-01 Daily":        series,
-		"09-02 Own reminder": {map[string]any{"related": "start", "offset": int64(-3600)}},
+		"09-01 Daily":        series(1),
+		"09-02 Own reminder": {map[string]any{"related": "start", "offset": int64(-3600), "due": clock(2, 10, 0)}},
 		"09-03 No reminder":  {},
-		"09-04 Daily":        series,
+		"09-04 Daily":        series(4),
 	}
 	instances := ical_instances(cal, time.Time{}, time.Time{}, london, true)
 	if len(instances) != len(want) {
@@ -1499,5 +1503,389 @@ func TestIcalQueryReadsFloatingTimesInTheOwnersZone(t *testing.T) {
 		if matched != c.want || listed != c.want {
 			t.Errorf("THE POINT: %s: matched %v, listed %v, want %v", c.name, matched, listed, c.want)
 		}
+	}
+}
+
+// ical_test_object is a calendar of the given components, each VEVENT
+// stamped.
+func ical_test_object(components ...string) string {
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + strings.ReplaceAll(strings.Join(components, ""), "BEGIN:VEVENT\r\n", "BEGIN:VEVENT\r\nDTSTAMP:20260101T000000Z\r\n") + "END:VCALENDAR\r\n"
+}
+
+// The summary's start and finish span every occurrence the object holds, not
+// its first series' own times, so a range an app prefilters by them never
+// leaves out an object with an occurrence in it: an override moved away from
+// what it replaces, an extra date or an override before the series' start, a
+// second UID or kind of component. finish is 0, open, when any of it recurs
+// or an override's range runs on; recurring still says whether the first
+// series does, which the editors read. A range override's moves are by the
+// clock, so its earliest may fall up to a margin before its own start.
+func TestIcalSummarySpansEveryOccurrence(t *testing.T) {
+	at := func(month time.Month, day, hour int) int64 {
+		return time.Date(2026, month, day, hour, 0, 0, 0, time.UTC).Unix()
+	}
+	margin := int64(ical_margin / time.Second)
+	for _, c := range []struct {
+		name      string
+		text      string
+		start     int64 // the earliest occurrence
+		slack     int64 // how far before it the start may fall
+		finish    int64
+		recurring bool
+	}{
+		{"THE POINT: an event an override moves later", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:m1\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:m1\r\nRECURRENCE-ID:20260901T090000Z\r\nDTSTART:20260905T140000Z\r\nDTEND:20260905T150000Z\r\nEND:VEVENT\r\n"),
+			at(9, 1, 9), 0, at(9, 5, 15), false},
+		{"THE POINT: an event an override moves earlier", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:m2\r\nDTSTART:20260905T090000Z\r\nDTEND:20260905T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:m2\r\nRECURRENCE-ID:20260905T090000Z\r\nDTSTART:20260901T140000Z\r\nDTEND:20260901T150000Z\r\nEND:VEVENT\r\n"),
+			at(9, 1, 14), 0, at(9, 5, 10), false},
+		{"THE POINT: a series with an occurrence moved before its start", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:s1\r\nRECURRENCE-ID:20260908T090000Z\r\nDTSTART:20260825T090000Z\r\nDTEND:20260825T100000Z\r\nEND:VEVENT\r\n"),
+			at(8, 25, 9), 0, 0, true},
+		{"THE POINT: an extra date before the start", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:r1\r\nDTSTART:20260910T090000Z\r\nDTEND:20260910T100000Z\r\nRDATE:20260915T090000Z,20260903T090000Z\r\nEND:VEVENT\r\n"),
+			at(9, 3, 9), 0, 0, true},
+		{"THE POINT: a second event of another UID", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:a1\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:b1\r\nDTSTART:20261001T090000Z\r\nDTEND:20261001T100000Z\r\nEND:VEVENT\r\n"),
+			at(9, 1, 9), 0, at(10, 1, 10), false},
+		{"THE POINT: an event beside a to-do listed first", ical_test_object(
+			"BEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260901T090000Z\r\nEND:VTODO\r\n",
+			"BEGIN:VEVENT\r\nUID:e1\r\nDTSTART:20261001T090000Z\r\nDTEND:20261001T100000Z\r\nEND:VEVENT\r\n"),
+			at(9, 1, 9), 0, at(10, 1, 10), false},
+		{"THE POINT: a second event that recurs", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:a2\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:b2\r\nDTSTART:20260902T090000Z\r\nDTEND:20260902T100000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n"),
+			at(9, 1, 9), 0, 0, false},
+		{"THE POINT: a range override moving the rest of its series earlier", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:f1\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:f1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260908T090000Z\r\nDTSTART:20260820T090000Z\r\nDTEND:20260820T100000Z\r\nEND:VEVENT\r\n"),
+			at(8, 20, 9), margin, 0, true},
+		// An extra date a minute after the occurrence the override names,
+		// written in UTC, moves two weeks back by UTC's clock; the override
+		// itself by New York's, across the change of 8 March, an hour later.
+		{"THE POINT: a range override whose moves fall before its own start", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:f3\r\nDTSTART;TZID=America/New_York:20260312T090000\r\nDTEND;TZID=America/New_York:20260312T091500\r\nRRULE:FREQ=WEEKLY;COUNT=4\r\nRDATE:20260319T130100Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:f3\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20260319T090000\r\nDTSTART;TZID=America/New_York:20260305T090000\r\nDTEND;TZID=America/New_York:20260305T091500\r\nEND:VEVENT\r\n"),
+			time.Date(2026, 3, 5, 13, 1, 0, 0, time.UTC).Unix(), margin, 0, true},
+		{"a range override of an event that does not recur", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:f2\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:f2\r\nRECURRENCE-ID;RANGE=THISANDFUTURE:20260901T090000Z\r\nDTSTART:20260902T090000Z\r\nDTEND:20260902T100000Z\r\nEND:VEVENT\r\n"),
+			at(9, 1, 9), margin, 0, false},
+		{"an override whose start cannot be read adds nothing", ical_test_object(
+			"BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260901T090000Z\r\nDTEND:20260901T100000Z\r\nEND:VEVENT\r\n",
+			"BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260901T090000Z\r\nDTSTART:soon\r\nEND:VEVENT\r\n"),
+			at(9, 1, 9), 0, at(9, 1, 10), false},
+	} {
+		summary := ical_test_summary_start(t, c.text)
+		if summary == nil {
+			t.Errorf("%s: no summary", c.name)
+			continue
+		}
+		start, _ := summary["start"].(int64)
+		if start > c.start || start < c.start-c.slack || summary["finish"] != c.finish || summary["recurring"] != c.recurring {
+			t.Errorf("%s: start %s, finish %v, recurring %v; want start %s (less at most %ds), finish %v, recurring %v", c.name,
+				time.Unix(start, 0).UTC().Format(time.DateTime), summary["finish"], summary["recurring"],
+				time.Unix(c.start, 0).UTC().Format(time.DateTime), c.slack, c.finish, c.recurring)
+		}
+		// Every occurrence the listing finds lies within the span.
+		cal, _ := ical_decode(c.text)
+		for _, item := range ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false) {
+			m := item.(map[string]any)
+			if m["start"].(int64) < start || (c.finish != 0 && m["finish"].(int64) > c.finish) {
+				t.Errorf("%s: an occurrence %s to %s lies outside the span", c.name,
+					time.Unix(m["start"].(int64), 0).UTC().Format(time.DateTime), time.Unix(m["finish"].(int64), 0).UTC().Format(time.DateTime))
+			}
+		}
+	}
+}
+
+// RFC 5545 lets a to-do or journal entry carry no start, and a to-do no due
+// time either: a task for some day, a note of no date. Such an entry is
+// summarised as stored, with no time of its own: it does not recur, and an
+// object holding nothing else starts at 0 and is open-ended, as a to-do with
+// no times overlaps every range (RFC 4791 9.9). Beside an event it leaves the
+// span to the event. An event with no start, or an entry whose start cannot
+// be read, is still refused.
+func TestIcalSummaryTakesAnEntryWithNoStart(t *testing.T) {
+	at := func(month time.Month, day, hour int) int64 {
+		return time.Date(2026, month, day, hour, 0, 0, 0, time.UTC).Unix()
+	}
+	todo := func(uid string, body string) string {
+		return "BEGIN:VTODO\r\nUID:" + uid + "\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Someday\r\n" + body + "END:VTODO\r\n"
+	}
+	for _, c := range []struct {
+		name      string
+		text      string
+		component string
+		start     int64
+		finish    int64
+	}{
+		{"THE POINT: a to-do with neither a start nor a due time", ical_test_object(todo("t1", "")), "VTODO", 0, 0},
+		{"THE POINT: a to-do due alone", ical_test_object(todo("t2", "DUE:20260910T170000Z\r\n")), "VTODO", 0, 0},
+		{"THE POINT: a journal entry with no start", ical_test_object("BEGIN:VJOURNAL\r\nUID:j1\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Someday\r\nEND:VJOURNAL\r\n"), "VJOURNAL", 0, 0},
+		{"THE POINT: a to-do with a rule and no start", ical_test_object(todo("t3", "RRULE:FREQ=DAILY\r\n")), "VTODO", 0, 0},
+		{"THE POINT: a to-do with no start before an event", ical_test_object(todo("t4", ""),
+			"BEGIN:VEVENT\r\nUID:e4\r\nDTSTART:20261001T090000Z\r\nDTEND:20261001T100000Z\r\nEND:VEVENT\r\n"), "VTODO", at(10, 1, 9), at(10, 1, 10)},
+		{"THE POINT: a to-do with no start before a series", ical_test_object(todo("t5", ""),
+			"BEGIN:VEVENT\r\nUID:e5\r\nDTSTART:20261001T090000Z\r\nDTEND:20261001T100000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n"), "VTODO", at(10, 1, 9), 0},
+	} {
+		summary := ical_test_summary_start(t, c.text)
+		if summary == nil {
+			t.Errorf("%s: refused", c.name)
+			continue
+		}
+		if summary["component"] != c.component || summary["summary"] != "Someday" || summary["start"] != c.start || summary["finish"] != c.finish || summary["recurring"] != false || summary["allday"] != false {
+			t.Errorf("%s: %v, want a %s from %d to %d, not recurring", c.name, summary, c.component, c.start, c.finish)
+		}
+		// Every occurrence the listing finds lies within the span.
+		cal, _ := ical_decode(c.text)
+		for _, item := range ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false) {
+			m := item.(map[string]any)
+			if m["start"].(int64) < c.start || (c.finish != 0 && m["finish"].(int64) > c.finish) {
+				t.Errorf("%s: an occurrence %v lies outside the span", c.name, m)
+			}
+		}
+	}
+	for _, c := range []struct {
+		name string
+		text string
+	}{
+		{"an event with no start", ical_test_object("BEGIN:VEVENT\r\nUID:e6\r\nSUMMARY:Nowhen\r\nEND:VEVENT\r\n")},
+		{"an event with no start, before a to-do with none", ical_test_object("BEGIN:VEVENT\r\nUID:e7\r\nEND:VEVENT\r\n", todo("t7", ""))},
+		{"a to-do whose start cannot be read", ical_test_object(todo("t8", "DTSTART:soon\r\n"))},
+		{"a journal entry whose start cannot be read", ical_test_object("BEGIN:VJOURNAL\r\nUID:j9\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:soon\r\nEND:VJOURNAL\r\n")},
+	} {
+		if summary := ical_test_summary_start(t, c.text); summary != nil {
+			t.Errorf("%s: %v, want it refused", c.name, summary)
+		}
+	}
+	// As the app reads it.
+	builtin := sl.NewBuiltin("mochi.ical.summary", api_ical_summary)
+	value, err := api_ical_summary(ical_test_thread(), builtin, sl.Tuple{sl.String(ical_test_object(todo("t1", "")))}, nil)
+	if err != nil || value == sl.None {
+		t.Fatalf("THE POINT: mochi.ical.summary of a to-do with no times = %v, %v", value, err)
+	}
+	if m := sl_decode(value).(map[string]any); m["uid"] != "t1" || m["component"] != "VTODO" || m["start"] != int64(0) || m["finish"] != int64(0) {
+		t.Errorf("mochi.ical.summary of a to-do with no times = %v", m)
+	}
+}
+
+// A DURATION's days, and its weeks, are nominal (RFC 5545 3.3.6): from 09:00
+// the day before the clocks go forward, P1D ends at 09:00 the next day, 23
+// hours later, not 24, and the time part is exact. That holds for each
+// occurrence of a series from its own start, for an extra date's period, a
+// to-do's duration, an override moving the rest of its series, an alarm set
+// off by the end, and an alarm's repeats. In Berlin the clocks go forward at
+// 02:00 on 29 March 2026.
+func TestIcalDurationCountsDaysByTheClock(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := func(day, hour, minute int) time.Time { return time.Date(2026, 3, day, hour, minute, 0, 0, berlin) }
+	// finishes lists each occurrence of an expansion over March and early
+	// April as its start and finish by Berlin's clock.
+	finishes := func(cal *ical.Calendar) []string {
+		var got []string
+		for _, item := range ical_instances(cal, clock(1, 0, 0), clock(1, 0, 0).AddDate(0, 1, 15), berlin, false) {
+			m := item.(map[string]any)
+			got = append(got, time.Unix(m["start"].(int64), 0).In(berlin).Format("01-02 15:04")+"/"+time.Unix(m["finish"].(int64), 0).In(berlin).Format("01-02 15:04"))
+		}
+		return got
+	}
+	matched := func(cal *ical.Calendar, comp *ical.Component, from, until time.Time) bool {
+		steps := ical_budget_object
+		return ical_query_for(cal, &steps, berlin).matches(comp, nil, from, until)
+	}
+
+	for _, c := range []struct {
+		name   string
+		body   string
+		finish time.Time
+	}{
+		{"THE POINT: a day", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDURATION:P1D\r\n", clock(29, 9, 0)},
+		{"THE POINT: a week", "DTSTART;TZID=Europe/Berlin:20260325T090000\r\nDURATION:P1W\r\n", time.Date(2026, 4, 1, 9, 0, 0, 0, berlin)},
+		{"THE POINT: a day and two hours", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDURATION:P1DT2H\r\n", clock(29, 11, 0)},
+		{"hours alone, exact", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDURATION:PT24H\r\n", clock(29, 10, 0)},
+	} {
+		cal := ical_test_component(t, "VEVENT", c.body)
+		start := clock(28, 9, 0)
+		if c.name == "THE POINT: a week" {
+			start = clock(25, 9, 0)
+		}
+		want := []string{start.Format("01-02 15:04") + "/" + c.finish.In(berlin).Format("01-02 15:04")}
+		if got := finishes(cal); strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%s: listed %v, want %v", c.name, got, want)
+		}
+		if summary := ical_summary(cal); summary == nil || summary["finish"] != c.finish.Unix() {
+			t.Errorf("%s: summary %v, want finish %s", c.name, summary, c.finish.In(berlin).Format("01-02 15:04"))
+		}
+		if matched(cal, cal.Children[0], c.finish, c.finish.Add(time.Hour)) || !matched(cal, cal.Children[0], c.finish.Add(-time.Hour), c.finish) {
+			t.Errorf("%s: the query did not end it at %s", c.name, c.finish.In(berlin).Format("01-02 15:04"))
+		}
+	}
+
+	series := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260321T090000\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n")
+	if got, want := finishes(series), []string{"03-21 09:00/03-22 09:00", "03-28 09:00/03-29 09:00", "04-04 09:00/04-05 09:00"}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: a series lasting a day = %v, want %v", got, want)
+	}
+	if matched(series, series.Children[0], clock(29, 9, 30), clock(29, 10, 30)) {
+		t.Error("THE POINT: the query found the series' second occurrence an hour after it ended")
+	}
+
+	period := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260321T090000\r\nDTEND;TZID=Europe/Berlin:20260321T100000\r\nRDATE;VALUE=PERIOD;TZID=Europe/Berlin:20260328T090000/P1D\r\n")
+	if got, want := finishes(period), []string{"03-21 09:00/03-21 10:00", "03-28 09:00/03-29 09:00"}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: an extra date's period of a day = %v, want %v", got, want)
+	}
+	if matched(period, period.Children[0], clock(29, 9, 30), clock(29, 10, 30)) {
+		t.Error("THE POINT: the query found an extra date's period an hour after it ended")
+	}
+
+	todo := ical_test_component(t, "VTODO", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDURATION:P1D\r\n")
+	if matched(todo, todo.Children[0], clock(29, 9, 30), clock(29, 10, 30)) || !matched(todo, todo.Children[0], clock(29, 8, 30), clock(29, 9, 30)) {
+		t.Error("THE POINT: the query did not end a to-do lasting a day at 09:00 the next day")
+	}
+
+	moved, err := ical_decode(ical_test_object(
+		"BEGIN:VEVENT\r\nUID:p1\r\nDTSTART;TZID=Europe/Berlin:20260314T090000\r\nDTEND;TZID=Europe/Berlin:20260314T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\nEND:VEVENT\r\n",
+		"BEGIN:VEVENT\r\nUID:p1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Berlin:20260321T090000\r\nDTSTART;TZID=Europe/Berlin:20260321T090000\r\nDURATION:P1D\r\nEND:VEVENT\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := finishes(moved), []string{"03-14 09:00/03-14 10:00", "03-21 09:00/03-22 09:00", "03-28 09:00/03-29 09:00"}; strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: a range override lasting a day = %v, want %v", got, want)
+	}
+	if matched(moved, moved.Children[1], clock(29, 9, 30), clock(29, 10, 30)) {
+		t.Error("THE POINT: the query found an occurrence a range override moved an hour after it ended")
+	}
+
+	ending := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDURATION:P1D\r\n"+
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:End\r\nTRIGGER;RELATED=END:PT0S\r\nEND:VALARM\r\n")
+	if !matched(ending, ending.Children[0].Children[0], clock(29, 9, 0), clock(29, 9, 1)) {
+		t.Error("THE POINT: an alarm at the end of an event lasting a day did not go off at 09:00 the next day")
+	}
+	repeated := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDTEND;TZID=Europe/Berlin:20260328T100000\r\n"+
+		"BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Daily\r\nTRIGGER:-PT1H\r\nREPEAT:2\r\nDURATION:P1D\r\nEND:VALARM\r\n")
+	for _, day := range []int{28, 29, 30} {
+		if !matched(repeated, repeated.Children[0].Children[0], clock(day, 8, 0), clock(day, 8, 1)) {
+			t.Errorf("THE POINT: an alarm repeating daily did not go off at 08:00 on %d March", day)
+		}
+	}
+	if matched(repeated, repeated.Children[0].Children[0], clock(29, 9, 0), clock(29, 9, 1)) || matched(repeated, repeated.Children[0].Children[0], clock(31, 8, 0), clock(31, 8, 1)) {
+		t.Error("an alarm repeating daily went off an hour late or once too often")
+	}
+}
+
+// A trigger's days and weeks are nominal too: one day before 09:00 on the day
+// the clocks go forward is 09:00 the day before, 23 hours earlier, by the clock
+// of the time it is relative to, the start's zone or the end's, and its time
+// part is exact. Each alarm an expansion lists carries as due the moment it
+// goes off for its occurrence, and the query matches it there; offset stays
+// the seconds it always was, each day 86,400, for the apps that read it, and
+// an alarm at a fixed time is {at} alone, as they compare it. In Berlin the
+// clocks go forward at 02:00 on 29 March 2026 and back at 03:00 on 25
+// October; in New York they went forward on 8 March.
+func TestIcalAlarmsCountDaysByTheClock(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := func(month time.Month, day, hour, minute int) time.Time {
+		return time.Date(2026, month, day, hour, minute, 0, 0, berlin)
+	}
+	alarmed := func(kind string, body string, trigger string) *ical.Calendar {
+		return ical_test_component(t, kind, body+"BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\n"+trigger+"\r\nEND:VALARM\r\n")
+	}
+	matched := func(cal *ical.Calendar, from, until time.Time) bool {
+		steps := ical_budget_object
+		return ical_query_for(cal, &steps, berlin).matches(cal.Children[0].Children[0], nil, from, until)
+	}
+	show := func(t time.Time) string { return t.In(berlin).Format("01-02 15:04") }
+	timed := "DTSTART;TZID=Europe/Berlin:20260329T090000\r\nDTEND;TZID=Europe/Berlin:20260329T100000\r\n"
+	for _, c := range []struct {
+		name    string
+		kind    string
+		body    string
+		trigger string
+		offset  int64
+		due     time.Time
+	}{
+		{"THE POINT: a day before the start", "VEVENT", timed, "TRIGGER:-P1D", -86400, clock(3, 28, 9, 0)},
+		{"THE POINT: a week before the start", "VEVENT", timed, "TRIGGER:-P1W", -604800, clock(3, 22, 9, 0)},
+		{"THE POINT: a day and an hour before the start", "VEVENT", timed, "TRIGGER:-P1DT1H", -90000, clock(3, 28, 8, 0)},
+		{"THE POINT: a day after the start", "VEVENT", "DTSTART;TZID=Europe/Berlin:20260328T090000\r\nDTEND;TZID=Europe/Berlin:20260328T100000\r\n", "TRIGGER:P1D", 86400, clock(3, 29, 9, 0)},
+		{"THE POINT: a day before the end", "VEVENT", timed, "TRIGGER;RELATED=END:-P1D", -86400, clock(3, 28, 10, 0)},
+		{"THE POINT: a day before the end, by the clock of the end's zone", "VEVENT",
+			"DTSTART;TZID=America/New_York:20260329T040000\r\nDTEND;TZID=Europe/Berlin:20260329T110000\r\n", "TRIGGER;RELATED=END:-P1D", -86400, clock(3, 28, 11, 0)},
+		{"THE POINT: a day before a whole day", "VEVENT", "DTSTART;VALUE=DATE:20260330\r\n", "TRIGGER:-P1D", -86400, clock(3, 29, 0, 0)},
+		{"THE POINT: a day before a to-do is due", "VTODO", "DUE;TZID=Europe/Berlin:20260329T090000\r\n", "TRIGGER;RELATED=END:-P1D", -86400, clock(3, 28, 9, 0)},
+		{"THE POINT: a day before a to-do is due, by the clock of its due time's zone", "VTODO",
+			"DTSTART;TZID=America/New_York:20260329T030000\r\nDUE;TZID=Europe/Berlin:20260329T110000\r\n", "TRIGGER;RELATED=END:-P1D", -86400, clock(3, 28, 11, 0)},
+		{"hours alone, exact", "VEVENT", timed, "TRIGGER:-PT24H", -86400, clock(3, 28, 8, 0)},
+	} {
+		cal := alarmed(c.kind, c.body, c.trigger)
+		if c.kind == "VEVENT" {
+			instances := ical_instances(cal, time.Time{}, time.Time{}, berlin, true)
+			want := fmt.Sprint([]any{map[string]any{"due": c.due.Unix(), "offset": c.offset, "related": map[bool]string{true: "end", false: "start"}[strings.Contains(c.trigger, "END")]}})
+			if len(instances) != 1 || fmt.Sprint(instances[0].(map[string]any)["alarms"]) != want {
+				t.Errorf("%s: listed %v, want alarms %s, due %s", c.name, instances, want, show(c.due))
+			}
+		}
+		if !matched(cal, c.due, c.due.Add(time.Minute)) {
+			t.Errorf("%s: the query did not match it at %s", c.name, show(c.due))
+		}
+		if matched(cal, c.due.Add(-61*time.Minute), c.due) || matched(cal, c.due.Add(time.Minute), c.due.Add(61*time.Minute)) {
+			t.Errorf("%s: the query matched it within an hour of %s", c.name, show(c.due))
+		}
+	}
+
+	// Each occurrence of a series from its own start, the clocks going back
+	// between the second and the day before it.
+	series := alarmed("VEVENT", "DTSTART;TZID=Europe/Berlin:20261018T090000\r\nDTEND;TZID=Europe/Berlin:20261018T100000\r\nRRULE:FREQ=WEEKLY;COUNT=3\r\n", "TRIGGER:-P1D")
+	var dues []string
+	for _, item := range ical_instances(series, time.Time{}, time.Time{}, berlin, true) {
+		for _, alarm := range item.(map[string]any)["alarms"].([]any) {
+			due, _ := alarm.(map[string]any)["due"].(int64)
+			dues = append(dues, show(time.Unix(due, 0)))
+		}
+	}
+	if want := []string{"10-17 09:00", "10-24 09:00", "10-31 09:00"}; strings.Join(dues, " ") != strings.Join(want, " ") {
+		t.Errorf("THE POINT: a series' alarms a day before each occurrence fall due at %v, want %v", dues, want)
+	}
+	for _, day := range []int{17, 24, 31} {
+		if !matched(series, clock(10, day, 9, 0), clock(10, day, 9, 1)) {
+			t.Errorf("THE POINT: the query did not match a series' alarm at 09:00 on %d October", day)
+		}
+	}
+	if matched(series, clock(10, 24, 10, 0), clock(10, 24, 10, 1)) {
+		t.Error("the query matched a series' alarm at its length in seconds before an occurrence")
+	}
+
+	fixed := alarmed("VEVENT", timed, "TRIGGER;VALUE=DATE-TIME:20260328T120000Z")
+	instances := ical_instances(fixed, time.Time{}, time.Time{}, berlin, true)
+	if want := fmt.Sprint([]any{map[string]any{"at": time.Date(2026, 3, 28, 12, 0, 0, 0, time.UTC).Unix()}}); len(instances) != 1 || fmt.Sprint(instances[0].(map[string]any)["alarms"]) != want {
+		t.Errorf("an alarm at a fixed time was listed as %v, want %s", instances, want)
+	}
+}
+
+// A duration of hundreds of thousands of days is longer than a time.Duration
+// holds: its length is the longest one either way, not one wrapped round past
+// zero, so a series lasting that long still reaches every range after it
+// starts.
+func TestIcalDurationHoldsALengthPastTheLongest(t *testing.T) {
+	if got := (ical_duration{days: 200000}).length(); got != math.MaxInt64 {
+		t.Errorf("THE POINT: 200,000 days are %v long", got)
+	}
+	if got := (ical_duration{days: -200000, exact: -time.Hour}).length(); got != math.MinInt64 {
+		t.Errorf("THE POINT: 200,000 days back are %v long", got)
+	}
+	series := ical_test_component(t, "VEVENT", "DTSTART:20260101T090000Z\r\nDURATION:P200000D\r\nRRULE:FREQ=YEARLY;COUNT=2\r\n")
+	from := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := ical_instances(series, from, from.AddDate(0, 0, 1), time.UTC, false); len(got) != 2 {
+		t.Errorf("THE POINT: a series lasting 200,000 days listed %d occurrences in 2100, want 2", len(got))
 	}
 }

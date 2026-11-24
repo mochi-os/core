@@ -37,7 +37,8 @@ func retarget_db(t *testing.T) *DB {
 		expires integer not null default 0,
 		status text not null default 'pending', attempts integer not null default 0,
 		next_retry integer not null default 0, created integer not null default 0,
-		claimed integer not null default 0, priority integer not null default 0)`)
+		claimed integer not null default 0, priority integer not null default 0,
+		sequence integer not null default 0)`)
 
 	// entity_local refuses to resolve when its own query fails, so the table
 	// has to exist for the resolver to reach the directory at all.

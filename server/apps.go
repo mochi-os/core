@@ -5247,12 +5247,15 @@ func api_app_asset_contains(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 }
 
 // asset_sorted_contains reports whether the file, whose lines are sorted
-// bytewise, holds target as a whole line. It is a binary search over byte
-// offsets: each probe reads from a midpoint to the next line start and that
-// line alone. Lines end in "\n", the last one optionally; a "\r" before the
-// "\n" is not part of the line.
+// bytewise as stored, holds target as a whole line. Lines end in "\n", the
+// last one optionally; every other byte is part of its line, a "\r" included,
+// so a file sorted with "\r\n" endings holds "apple\r", not "apple". It is a
+// binary search over byte offsets. Each probe scans for the next line start
+// only inside the range still in play, and reads no more of that line than
+// the target's length and one byte, which decides the comparison: one very
+// long line costs about one pass over it, not one per probe.
 func asset_sorted_contains(file io.ReaderAt, size int64, target string) (bool, error) {
-	if strings.ContainsAny(target, "\r\n") {
+	if strings.Contains(target, "\n") {
 		return false, nil
 	}
 	want := []byte(target)
@@ -5264,10 +5267,11 @@ func asset_sorted_contains(file io.ReaderAt, size int64, target string) (bool, e
 	for low < high {
 		middle := low + (high-low)/2
 
-		// The first line starting at or after middle.
+		// The first line starting at or after middle, if one starts before
+		// high.
 		start := middle
 		if middle > 0 {
-			_, newline, err := asset_line(file, middle-1, size)
+			newline, err := asset_newline(file, middle-1, high)
 			if err != nil {
 				return false, err
 			}
@@ -5278,15 +5282,16 @@ func asset_sorted_contains(file io.ReaderAt, size int64, target string) (bool, e
 			continue
 		}
 
-		text, newline, err := asset_line(file, start, size)
+		head, err := asset_head(file, start, size, len(want)+1)
 		if err != nil {
 			return false, err
 		}
-		switch bytes.Compare(bytes.TrimSuffix(text, []byte("\r")), want) {
+		switch bytes.Compare(head, want) {
 		case 0:
 			return true, nil
 		case -1:
-			low = newline + 1
+			// The target sorts after this line, so it starts after it.
+			low = start + 1
 		default:
 			// Nothing starts between middle and this line's start.
 			high = middle
@@ -5295,26 +5300,41 @@ func asset_sorted_contains(file io.ReaderAt, size int64, target string) (bool, e
 	return false, nil
 }
 
-// asset_line reads from offset to the next "\n": the bytes before it, and the
-// newline's offset, or size when the file ends first.
-func asset_line(file io.ReaderAt, offset, size int64) ([]byte, int64, error) {
-	var line []byte
+// asset_newline answers the offset of the first "\n" at or after offset and
+// before limit, or limit when there is none.
+func asset_newline(file io.ReaderAt, offset, limit int64) (int64, error) {
 	chunk := make([]byte, 256)
-	for position := offset; position < size; {
-		length := min(int64(len(chunk)), size-position)
+	for position := offset; position < limit; {
+		length := min(int64(len(chunk)), limit-position)
 		n, err := file.ReadAt(chunk[:length], position)
 		if index := bytes.IndexByte(chunk[:n], '\n'); index >= 0 {
-			return append(line, chunk[:index]...), position + int64(index), nil
+			return position + int64(index), nil
 		}
-		line = append(line, chunk[:n]...)
 		position += int64(n)
 		if err != nil && err != io.EOF {
-			return nil, 0, err
+			return 0, err
 		}
 		if n == 0 {
 			// The file is shorter than its size said: it ends here.
-			return line, position, nil
+			return limit, nil
 		}
 	}
-	return line, size, nil
+	return limit, nil
+}
+
+// asset_head reads the line starting at offset, up to its "\n" or the end of
+// the file, but no more than length bytes of it. A line that long is longer
+// than any target the caller compares it with, so its first length bytes
+// order it as the whole line would.
+func asset_head(file io.ReaderAt, offset, size int64, length int) ([]byte, error) {
+	head := make([]byte, min(int64(length), size-offset))
+	n, err := file.ReadAt(head, offset)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	head = head[:n]
+	if index := bytes.IndexByte(head, '\n'); index >= 0 {
+		head = head[:index]
+	}
+	return head, nil
 }

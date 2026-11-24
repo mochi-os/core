@@ -39,13 +39,14 @@ func TestQueuePriority(t *testing.T) {
 // exists` keeps this safe to call regardless).
 func queue_test_table() *DB {
 	db := db_open("db/queue.db")
-	db.exec("create table if not exists queue ( id text primary key, type text not null default 'direct', target text not null, from_entity text not null, to_entity text not null, service text not null, event text not null, from_app text not null default '', from_services text not null default '', content blob not null default '', data blob not null default '', file text not null default '', expires integer not null default 0, status text not null default 'pending', attempts integer not null default 0, next_retry integer not null, last_error text not null default '', created integer not null, priority integer not null default 20, claimed integer not null default 0 )")
+	db.exec("create table if not exists queue ( id text primary key, type text not null default 'direct', target text not null, from_entity text not null, to_entity text not null, service text not null, event text not null, from_app text not null default '', from_services text not null default '', content blob not null default '', data blob not null default '', file text not null default '', expires integer not null default 0, status text not null default 'pending', attempts integer not null default 0, next_retry integer not null, last_error text not null default '', created integer not null, priority integer not null default 20, claimed integer not null default 0, sequence integer not null default 0 )")
 	// The indexes db_create lays, so the picks run on the plans they run on in
 	// a server.
 	db.exec("create index if not exists queue_status_priority_retry on queue (status, priority, next_retry)")
 	db.exec("create index if not exists queue_target on queue (target)")
 	db.exec("create index if not exists queue_status_target_priority_retry on queue (status, target, priority desc, next_retry)")
 	db.exec("create index if not exists queue_created on queue (created)")
+	db.exec("create index if not exists queue_stream on queue (from_entity, to_entity, service, priority, sequence)")
 	db.exec(delivered_schema)
 	db.exec(delivered_index)
 	return db
@@ -687,7 +688,7 @@ func TestQueueSelectSkipsParkedRows(t *testing.T) {
 func TestQueueHeadsSeekPendingRows(t *testing.T) {
 	setup_replication_test(t)
 	db := queue_test_table()
-	plan, err := db.rows("explain query plan "+queue_heads_query, now())
+	plan, err := db.rows("explain query plan "+queue_heads_query, now(), now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -740,7 +741,7 @@ func TestQueueHeadsAgree(t *testing.T) {
 		t.Fatal("a dozen due rows were too many to read")
 	}
 	var targets []QueueEntry
-	if err := db.scans(&targets, queue_heads_query, now()); err != nil {
+	if err := db.scans(&targets, queue_heads_query, now(), now()); err != nil {
 		t.Fatal(err)
 	}
 	if a, b := fmt.Sprint(best(due)), fmt.Sprint(best(targets)); a != b || len(best(due)) != 4 {

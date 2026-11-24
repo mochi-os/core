@@ -590,14 +590,18 @@ func (l local_reply) fail(reason string) {
 // message_self_loop_dispatch enqueues m onto the local (user, app) worker
 // inbox, bypassing queue.db. Returns false - caller uses the normal queue path
 // - when m.target is not net_id, m has a file payload, the recipient is not
-// local, or the inbox is full. `content` is the caller's already-CBOR-encoded
-// body. May overtake queue.db rows for the same (user, app), which is benign:
-// self-loop messages carry no cross-message ordering.
+// local, the inbox is full, or a row of its stream is still queued for this
+// server (queue_stream_waiting): it would overtake that row, which a worker
+// with no room for it or a transient failure left there. `content` is the
+// caller's already-CBOR-encoded body.
 func message_self_loop_dispatch(m *Message, content []byte) bool {
 	if m.target != net_id || net_id == "" {
 		return false
 	}
 	if m.file != "" {
+		return false
+	}
+	if queue_stream_waiting(m.From, m.To, m.Service, net_id) {
 		return false
 	}
 

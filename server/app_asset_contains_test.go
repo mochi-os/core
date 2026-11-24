@@ -33,20 +33,7 @@ func asset_contains_call(t *testing.T, base, path, line string) (sl.Value, error
 }
 
 func TestAssetContainsFindsWholeLines(t *testing.T) {
-	files := map[string]string{
-		"trailing.txt": "apple\nbanana\ncherry\n",
-		"bare.txt":     "apple\nbanana\ncherry",
-		"crlf.txt":     "apple\r\nbanana\r\ncherry\r\n",
-		"crlfbare.txt": "apple\r\nbanana\r\ncherry",
-	}
-	base := t.TempDir()
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(base, name), []byte(content), 0o644); err != nil {
-			t.Fatalf("writing %s: %v", name, err)
-		}
-	}
-
-	cases := map[string]bool{
+	plain := map[string]bool{
 		"apple":         true,  // first
 		"banana":        true,  // middle
 		"cherry":        true,  // last
@@ -61,8 +48,44 @@ func TestAssetContainsFindsWholeLines(t *testing.T) {
 		"apple\nbanana": false,
 		"apple\r":       false,
 	}
-	for name := range files {
-		for line, want := range cases {
+	// A "\r" is part of its line, so a file with "\r\n" endings holds the
+	// lines with their "\r", as it is sorted.
+	crlf := map[string]bool{
+		"apple\r":  true,
+		"banana\r": true,
+		"cherry\r": true,
+		"apple":    false,
+		"banana":   false,
+		"cherry":   false,
+	}
+	// The order LC_ALL=C sort gives a "\r\n" file: "a\tb\r" before "a\r",
+	// since a tab sorts below a carriage return. Trimming the "\r" before
+	// comparing went the wrong way here and missed "a\tb\r".
+	sorted := map[string]bool{
+		"a\tb\r": true,
+		"a\r":    true,
+		"b\r":    true,
+		"a\tb":   false,
+		"a":      false,
+	}
+	files := map[string]struct {
+		content string
+		cases   map[string]bool
+	}{
+		"trailing.txt": {"apple\nbanana\ncherry\n", plain},
+		"bare.txt":     {"apple\nbanana\ncherry", plain},
+		"crlf.txt":     {"apple\r\nbanana\r\ncherry\r\n", crlf},
+		"sorted.txt":   {"a\tb\r\na\r\nb\r\n", sorted},
+	}
+	base := t.TempDir()
+	for name, file := range files {
+		if err := os.WriteFile(filepath.Join(base, name), []byte(file.content), 0o644); err != nil {
+			t.Fatalf("writing %s: %v", name, err)
+		}
+	}
+
+	for name, file := range files {
+		for line, want := range file.cases {
 			value, err := asset_contains_call(t, base, name, line)
 			if err != nil {
 				t.Fatalf("contains(%q, %q): %v", name, line, err)
@@ -172,6 +195,32 @@ func TestAssetContainsReadsLittleOfTheFile(t *testing.T) {
 		}
 		if counter.read > 32*1024 {
 			t.Errorf("looking up %q read %d of the file's %d bytes", line, counter.read, len(data))
+		}
+	}
+}
+
+// A very long line costs about one pass over it, not one per probe: each
+// probe scans for a line start only inside the range still in play, and reads
+// no more of a candidate line than the target needs.
+func TestAssetContainsReadsALongLineOnce(t *testing.T) {
+	long := strings.Repeat("x", 1<<20)
+	for name, data := range map[string][]byte{
+		"one line":      []byte(long),
+		"between short": []byte("a\nb\n" + long + "\ny\nz\n"),
+	} {
+		for _, line := range []string{"y", "a", "z", "w", long} {
+			counter := &tally{reader: bytes.NewReader(data)}
+			found, err := asset_sorted_contains(counter, int64(len(data)), line)
+			if err != nil {
+				t.Fatalf("%s, %.8q: %v", name, line, err)
+			}
+			want := bytes.Contains(append(append([]byte("\n"), data...), '\n'), []byte("\n"+line+"\n"))
+			if found != want {
+				t.Errorf("%s: contains(%.8q) = %v, want %v", name, line, found, want)
+			}
+			if counter.read > 3*len(data) {
+				t.Errorf("%s: looking up %.8q read %d bytes of a %d-byte file", name, line, counter.read, len(data))
+			}
 		}
 	}
 }

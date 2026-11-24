@@ -113,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 40
+	schema_version = 41
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -459,7 +459,7 @@ func db_create(names ...string) {
 		// Message queue with reliability tracking
 		queue := db_open("db/queue.db")
 		// Outgoing message queue
-		queue.exec("create table if not exists queue ( id text primary key, type text not null default 'direct', target text not null, from_entity text not null, to_entity text not null, service text not null, event text not null, from_app text not null default '', from_services text not null default '', content blob not null default '', data blob not null default '', file text not null default '', expires integer not null default 0, status text not null default 'pending', attempts integer not null default 0, next_retry integer not null, last_error text not null default '', created integer not null, priority integer not null default 20, claimed integer not null default 0 )")
+		queue.exec("create table if not exists queue ( id text primary key, type text not null default 'direct', target text not null, from_entity text not null, to_entity text not null, service text not null, event text not null, from_app text not null default '', from_services text not null default '', content blob not null default '', data blob not null default '', file text not null default '', expires integer not null default 0, status text not null default 'pending', attempts integer not null default 0, next_retry integer not null, last_error text not null default '', created integer not null, priority integer not null default 20, claimed integer not null default 0, sequence integer not null default 0 )")
 		// (status, priority, next_retry) covers both queue_select queries. Without the
 		// priority column the main query sorts the whole ready set and the bulk query
 		// scans it.
@@ -468,6 +468,8 @@ func db_create(names ...string) {
 		queue.exec("create index if not exists queue_status_target_priority_retry on queue (status, target, priority desc, next_retry)")
 		// The hourly cleanup reads aged rows a page at a time along it.
 		queue.exec("create index if not exists queue_created on queue (created)")
+		// A row waits behind an earlier one of its stream along it (queue_earlier).
+		queue.exec("create index if not exists queue_stream on queue (from_entity, to_entity, service, priority, sequence)")
 		// journal_inflight bridges send->ack for the per-peer journal delivery
 		// cursor (#28): one row per shipped journal op, resolved when the
 		// transport ACK lands so journal_delivery can advance. Co-located with
@@ -2062,6 +2064,8 @@ func db_upgrade() {
 			db_upgrade_39()
 		case 40:
 			db_upgrade_40()
+		case 41:
+			db_upgrade_41()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4420,6 +4424,27 @@ func db_upgrade_40() {
 	networks := db_open("db/networks.db")
 	networks.exec("create table if not exists follows (actor text not null, account text not null, user text not null, direction text not null, primary key (actor, account, direction))")
 	networks.exec("create index if not exists follows_user on follows(user, account)")
+}
+
+// db_upgrade_41 gives each queue.db row its message's place in its stream,
+// queue.sequence, and indexes the streams by it: a row waits behind an
+// earlier row of its stream along it (queue_earlier). The rows queued before
+// keep 0, which holds none of them behind another, as before; every row
+// queued from then waits behind them. A queue.db with no queue table is laid
+// at the latest shape by db_create.
+func db_upgrade_41() {
+	queue := db_open("db/queue.db")
+	found, err := queue.exists("select 1 from sqlite_master where type='table' and name='queue'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 41: queue table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if have, _ := queue.exists("select 1 from pragma_table_info('queue') where name='sequence'"); !have {
+		queue.exec("alter table queue add column sequence integer not null default 0")
+	}
+	queue.exec("create index if not exists queue_stream on queue (from_entity, to_entity, service, priority, sequence)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

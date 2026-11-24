@@ -83,6 +83,160 @@ type QueueEntry struct {
 	// never changes, so it cannot answer "how long has a sender held this",
 	// which is the only question the stuck-sending safety net is asking.
 	Claimed int64 `db:"claimed"`
+	// The message's place in its stream (queue_earlier): the row's own rowid
+	// when its message was queued, shared by every row of the message, so a
+	// copy spread or moved to a peer later takes the place its message had.
+	// 0 on a row queued before streams were kept, which waits behind none.
+	Sequence int64 `db:"sequence"`
+}
+
+// A stream is one sender's direct rows to one recipient for one service at one
+// priority, on one target: queue_earlier holds a row while an earlier row of
+// its stream is still to be delivered, so a recipient's handlers see one
+// sender's messages in the order they were sent. Priority is part of it
+// because a lane exists to overtake: broadcast_resync's replies fill a gap
+// that the live rows queued ahead of them may be waiting on at the receiver.
+// A row with no target yet is the exception: its message has not been routed,
+// its copies will take its place on every peer, so it holds the stream on all
+// of them.
+//
+// An earlier row holds the stream while it is pending, due or put off, and
+// while it is being sent: the receiver acknowledges a frame once its handler
+// has run, and a frame sent behind one it then refuses - a full worker inbox,
+// a transient handler error - would be applied first. A row parked, expired,
+// dropped or gone holds nothing, and nor does one that has failed
+// queue_order_attempts times (queue_holds).
+//
+// One parameter: the time now.
+var queue_earlier = `exists (select 1 from queue earlier
+	where earlier.from_entity=queue.from_entity and earlier.to_entity=queue.to_entity
+		and earlier.service=queue.service and earlier.priority=queue.priority
+		and earlier.sequence<queue.sequence and ` + queue_holds + `
+		and earlier.target in (queue.target, ''))`
+
+// queue_order_attempts is how many failed attempts a row makes before it stops
+// holding the rows of its stream behind it: about an hour of retries
+// (retry_delays). A handler error is retried as transient, so a message its
+// receiver fails on every time would otherwise hold its stream until it parked
+// after queue_park_attempts, about two days. Past this the row keeps its
+// retries and the rows behind it go: the stream gives up its order until the
+// row clears, rather than its delivery. A row retargeted starts its attempts
+// again, and holds again.
+const queue_order_attempts = 6
+
+// queue_holds is the condition that the queue row named earlier holds the rows
+// of its stream behind it. One parameter: the time now.
+var queue_holds = `earlier.type='direct' and earlier.status in ('pending', 'sending')
+	and earlier.attempts<` + fmt.Sprint(queue_order_attempts) + ` and (earlier.expires=0 or earlier.expires>?)`
+
+// queue_until is when a row held behind an earlier one of its stream is
+// looked at again: when the earliest of them is next due, and no sooner than
+// queue_wait_interval from now. A held row is let go sooner when the row ahead
+// of it is settled, or fails for the queue_order_attempts time (queue_advance).
+// Two parameters: the time queue_wait_interval from now, then the time now.
+var queue_until = `max(?, coalesce((select earlier.next_retry from queue earlier
+	where earlier.from_entity=queue.from_entity and earlier.to_entity=queue.to_entity
+		and earlier.service=queue.service and earlier.priority=queue.priority
+		and earlier.sequence<queue.sequence and ` + queue_holds + `
+		and earlier.target in (queue.target, '')
+	order by earlier.sequence limit 1), 0))`
+
+// queue_wait_interval is the longest a row held behind an earlier one goes
+// unlooked at while the earlier one is being sent: its acknowledgement lets
+// the row go at once, so this only bounds the wait when that is missed.
+var queue_wait_interval int64 = 300
+
+// queue_wait puts off each of ids that is pending and held behind an earlier
+// row of its stream until queue_until, without counting an attempt: a held row
+// left due would be read, and passed over, by every claim and every pass.
+func queue_wait(db *DB, ids []any) {
+	if db == nil || len(ids) == 0 {
+		return
+	}
+	moment := now()
+	for start := 0; start < len(ids); start += queue_ack_batch {
+		page := ids[start:min(start+queue_ack_batch, len(ids))]
+		args := append([]any{moment + queue_wait_interval, moment}, page...)
+		args = append(args, moment)
+		db.exec_bg("queue wait", "update queue set next_retry="+queue_until+" where id in ("+strings.TrimSuffix(strings.Repeat("?,", len(page)), ",")+") and status='pending' and "+queue_earlier, args...)
+	}
+}
+
+// queue_position is what of a row its stream's next row is found by.
+type queue_position struct {
+	From     string `db:"from_entity"`
+	To       string `db:"to_entity"`
+	Service  string `db:"service"`
+	Priority int    `db:"priority"`
+	Target   string `db:"target"`
+	Sequence int64  `db:"sequence"`
+}
+
+// queue_positions reads the positions of the direct rows among ids, for
+// queue_advance once they are settled.
+func queue_positions(db *DB, ids []any) []queue_position {
+	if db == nil || len(ids) == 0 {
+		return nil
+	}
+	var positions []queue_position
+	if err := db.scans(&positions, "select from_entity, to_entity, service, priority, target, sequence from queue where type='direct' and target!='' and id in ("+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+")", ids...); err != nil {
+		info("Queue unable to read the streams of %d settled rows: %v", len(ids), err)
+		return nil
+	}
+	return positions
+}
+
+// queue_advance lets go the row behind each position whose row holds its stream
+// no longer - settled, parked, or failed queue_order_attempts times - which is
+// the next pending row of its stream, if it is held, and wakes the Sender or
+// self-loop drain that takes it. Without it the next row of a stream would wait
+// for its hold to run out, or for the next tick, after every row ahead of it. A
+// row with no target held its stream on every peer, so behind it every row of
+// the stream held by nothing else is let go.
+func queue_advance(db *DB, positions []queue_position) {
+	if db == nil || len(positions) == 0 {
+		return
+	}
+	moment := now()
+	woken := map[string]bool{}
+	for _, p := range positions {
+		if p.Target == "" {
+			db.exec_bg("queue advance unrouted", "update queue set next_retry=? where from_entity=? and to_entity=? and service=? and priority=? and sequence>? and type='direct' and status='pending' and next_retry>? and not "+queue_earlier,
+				moment, p.From, p.To, p.Service, p.Priority, p.Sequence, moment, moment)
+			queue_wake()
+			continue
+		}
+		db.exec_bg("queue advance", `update queue set next_retry=? where rowid=(
+				select rowid from queue where from_entity=? and to_entity=? and service=? and priority=? and sequence>? and target=? and type='direct' and status='pending'
+				order by sequence limit 1)
+			and next_retry>?`, moment, p.From, p.To, p.Service, p.Priority, p.Sequence, p.Target, moment)
+		if !woken[p.Target] {
+			woken[p.Target] = true
+			queue_wake_target(p.Target)
+		}
+	}
+}
+
+// queue_wake_target nudges whatever drains a target's rows: the self-loop drain
+// for this server, else the target's Sender, if one is open.
+func queue_wake_target(target string) {
+	if target == net_id {
+		select {
+		case self_loop_wake_ch <- struct{}{}:
+		default:
+		}
+		return
+	}
+	senders_lock.Lock()
+	s := senders[target]
+	senders_lock.Unlock()
+	if s == nil {
+		return
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 // queue_age_maximum is the retention floor for every queued message.
@@ -135,31 +289,56 @@ func senders_wake_all() {
 	}
 }
 
-// queue_claim_for_peer atomically claims up to `limit` rows targeting `peer`,
-// marking them 'sending' so queue_process will not double-pick them, and holds
-// them (queue_hold). A row past its expiry is not handed out: nothing on the
-// wire carries the expiry for its receiver to check. File pushes are excluded:
-// they ride /mochi/2/stream, not the Sender's persistent stream.
+// queue_claim_for_peer claims up to `limit` rows targeting `peer`, marking them
+// 'sending' so queue_process will not double-pick them, and holds them
+// (queue_hold). A row held behind an earlier row of its stream (queue_earlier)
+// is not handed out, and is put off (queue_wait) so the next claim does not
+// read it again; at most one row of a stream is claimed. A row past its
+// expiry is not handed out: nothing on the wire carries the expiry for its
+// receiver to check. File pushes are excluded: they ride /mochi/2/stream, not
+// the Sender's persistent stream.
 func queue_claim_for_peer(peer string, limit int) []QueueEntry {
 	if peer == "" || limit <= 0 {
 		return nil
 	}
 	db := db_open("db/queue.db")
-	var rows []QueueEntry
 	moment := now()
+	var due []struct {
+		ID      string `db:"id"`
+		Waiting bool   `db:"waiting"`
+	}
+	if err := db.scans(&due, `select id, `+queue_earlier+` as waiting from queue
+		where target=? and status='pending' and next_retry<=?
+			and (expires=0 or expires>?)
+			and type='direct'
+		order by priority desc, next_retry asc
+		limit ?`, moment, peer, moment, moment, limit+queue_claim_reach); err != nil {
+		info("queue_claim_for_peer error peer=%q: %v", peer, err)
+		return nil
+	}
+	free := []any{}
+	waiting := []any{}
+	for _, d := range due {
+		if d.Waiting {
+			waiting = append(waiting, d.ID)
+		} else if len(free) < limit {
+			free = append(free, d.ID)
+		}
+	}
+	queue_wait(db, waiting)
+	if len(free) == 0 {
+		return nil
+	}
+	// Claimed again only while still pending and at the head of its stream:
+	// another path may have taken a row, or put an earlier one ahead of it,
+	// since it was read.
+	var rows []QueueEntry
 	err := db.scans(&rows, `update queue set status='sending', claimed=?
-		where id in (
-			select id from queue
-			where target=? and status='pending' and next_retry<=?
-				and (expires=0 or expires>?)
-				and type='direct'
-			order by priority desc, next_retry asc
-			limit ?
-		)
+		where id in (`+strings.TrimSuffix(strings.Repeat("?,", len(free)), ",")+`) and status='pending' and not `+queue_earlier+`
 		returning id, type, target, from_entity, to_entity, service, event,
 			from_app, from_services, content, data, file, expires, status,
-			attempts, next_retry, created, priority`,
-		moment, peer, moment, moment, limit)
+			attempts, next_retry, created, priority, sequence`,
+		append(append([]any{moment}, free...), moment)...)
 	if err != nil {
 		info("queue_claim_for_peer error peer=%q: %v", peer, err)
 		return nil
@@ -171,10 +350,16 @@ func queue_claim_for_peer(peer string, limit int) []QueueEntry {
 	return rows
 }
 
+// queue_claim_reach is how many due rows past its limit a claim reads, so that
+// rows held behind earlier ones, which it passes over and puts off, do not
+// leave it short of rows it could have sent.
+const queue_claim_reach = 64
+
 // queue_claim_order sorts claimed rows into the order the claim asked for. An
 // UPDATE's RETURNING comes back in no promised order (in practice the table's),
 // so a replay row claimed with live ones would not go first. Stable, so rows
-// due together keep the order they were queued in.
+// due together keep the order they were queued in. A claim holds at most one
+// row of a stream, so no stream's rows are reordered by it.
 func queue_claim_order(rows []QueueEntry) {
 	sort.SliceStable(rows, func(i, j int) bool {
 		if rows[i].Priority != rows[j].Priority {
@@ -541,7 +726,7 @@ func queue_add_direct(id, target, from_entity, to_entity, service, event, from_a
 // and the caller is better told at once than after the driver's 60 s busy
 // timeout. Most callers run on goroutines no recover covers.
 func queue_add_direct_priority(id, target, from_entity, to_entity, service, event, from_app string, services []string, content, data []byte, file string, expires int64, priority int) error {
-	return queue_insert("replace", id, "direct", target, from_entity, to_entity, service, event, from_app, strings.Join(services, ","), content, data, file, expires, priority)
+	return queue_insert("replace", id, "direct", target, from_entity, to_entity, service, event, from_app, strings.Join(services, ","), content, data, file, expires, priority, queue_fresh)
 }
 
 // queue_add_timeout bounds one queue_add, the wait for a pooled connection
@@ -558,19 +743,36 @@ func queue_add_transient(err error) bool {
 	return db_error_is_transient(err) || errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "interrupted")
 }
 
+// queue_fresh, as a row's sequence, gives it a place of its own after every
+// row queued so far (queue_place).
+const queue_fresh int64 = -1
+
+// queue_place is a fresh row's sequence: the rowid it is written at, one past
+// the highest, a row it replaces under its id included. No row's sequence
+// exceeds its own rowid - a fresh row's is its rowid, and a copy is written
+// after the row it copies - so the place is after every row's.
+const queue_place = "(select coalesce((select max(rowid) from queue), 0) + 1)"
+
 // queue_insert writes one pending row. conflict is "replace" or "ignore", what
-// becomes of a row already queued under the id.
-func queue_insert(conflict, id, kind, target, from_entity, to_entity, service, event, from_app, from_services string, content, data []byte, file string, expires int64, priority int) error {
+// becomes of a row already queued under the id; sequence is the place in its
+// stream of the message it is a row of, or queue_fresh for a new message.
+func queue_insert(conflict, id, kind, target, from_entity, to_entity, service, event, from_app, from_services string, content, data []byte, file string, expires int64, priority int, sequence int64) error {
 	db := db_open("db/queue.db")
 	if db == nil {
 		return error_queue_unavailable
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), queue_add_timeout)
 	defer cancel()
+	place := "?"
+	args := []any{id, kind, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, now(), now(), priority}
+	if sequence == queue_fresh {
+		place = queue_place
+	} else {
+		args = append(args, sequence)
+	}
 	return db.exec_context(ctx, `insert or `+conflict+` into queue
-		(id, type, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, status, attempts, next_retry, created, priority)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`,
-		id, kind, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, now(), now(), priority)
+		(id, type, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, status, attempts, next_retry, created, priority, sequence)
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, `+place+`)`, args...)
 }
 
 // queue_route is one row of a message to queue: its id and the peer it is for.
@@ -580,7 +782,8 @@ type queue_route struct {
 }
 
 // queue_add_routes queues m's rows in one transaction, within timeout, so that
-// either every row lands or none does.
+// either every row lands or none does. They are rows of one message, and take
+// one place in their streams, the first row's.
 func queue_add_routes(timeout time.Duration, m *Message, content []byte, routes []queue_route) error {
 	db := db_open("db/queue.db")
 	if db == nil {
@@ -603,11 +806,16 @@ func queue_add_routes(timeout time.Duration, m *Message, content []byte, routes 
 	}
 	services := strings.Join(m.Services, ",")
 	priority := queue_priority(m.Service, m.Event)
-	for _, route := range routes {
+	for i, route := range routes {
+		place := queue_place
+		args := []any{route.id, route.target, m.From, m.To, m.Service, m.Event, m.FromApp, services, content, m.data, m.file, m.expires, now(), now(), priority}
+		if i > 0 {
+			place = "(select sequence from queue where id=?)"
+			args = append(args, routes[0].id)
+		}
 		if _, err := tx.ExecContext(ctx, `insert or replace into queue
-			(id, type, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, status, attempts, next_retry, created, priority)
-			values (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`,
-			route.id, route.target, m.From, m.To, m.Service, m.Event, m.FromApp, services, content, m.data, m.file, m.expires, now(), now(), priority); err != nil {
+			(id, type, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, status, attempts, next_retry, created, priority, sequence)
+			values (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, `+place+`)`, args...); err != nil {
 			tx.Rollback()
 			return expired(err)
 		}
@@ -617,7 +825,7 @@ func queue_add_routes(timeout time.Duration, m *Message, content []byte, routes 
 
 // Add a broadcast message to the queue
 func queue_add_broadcast(id, from_entity, to_entity, service, event, from_app string, services []string, content, data []byte, expires int64) error {
-	return queue_insert("replace", id, "broadcast", "pubsub", from_entity, to_entity, service, event, from_app, strings.Join(services, ","), content, data, "", expires, queue_priority(service, event))
+	return queue_insert("replace", id, "broadcast", "pubsub", from_entity, to_entity, service, event, from_app, strings.Join(services, ","), content, data, "", expires, queue_priority(service, event), queue_fresh)
 }
 
 // queue_stem is what names a message's copies: a copy's id is its message's
@@ -664,9 +872,11 @@ func queue_sibling(id, peer string) string {
 }
 
 // queue_add_sibling queues q's copy for peer, leaving one already queued as it
-// is: expanding or retargeting the same row again adds nothing twice.
+// is: expanding or retargeting the same row again adds nothing twice. The copy
+// is q's message, in q's lane and at q's place in its stream, so it goes to
+// peer ahead of the messages queued there after it.
 func queue_add_sibling(q *QueueEntry, peer string) error {
-	return queue_insert("ignore", queue_sibling(q.ID, peer), "direct", peer, q.FromEntity, q.ToEntity, q.Service, q.Event, q.FromApp, q.FromServices, q.Content, q.Data, q.File, q.Expires, queue_priority(q.Service, q.Event))
+	return queue_insert("ignore", queue_sibling(q.ID, peer), "direct", peer, q.FromEntity, q.ToEntity, q.Service, q.Event, q.FromApp, q.FromServices, q.Content, q.Data, q.File, q.Expires, q.Priority, q.Sequence)
 }
 
 // Mark a message as acknowledged (remove from queue). A successful delivery
@@ -808,6 +1018,7 @@ func queue_settle(db *DB, ids []string) {
 	for i, id := range ids {
 		args[i] = id
 	}
+	positions := queue_positions(db, args)
 	tx, err := db.internal.Begin()
 	if err != nil {
 		failed("Queue unable to settle %d acknowledged rows: %v", err)
@@ -833,7 +1044,9 @@ func queue_settle(db *DB, ids []string) {
 	}
 	if err := tx.Commit(); err != nil {
 		failed("Queue unable to settle %d acknowledged rows: %v", err)
+		return
 	}
+	queue_advance(db, positions)
 }
 
 // delivered_pairs answers the (stem, peer) deliveries to record for
@@ -916,7 +1129,13 @@ func delivered_drop(q *QueueEntry) bool {
 	queue_release(q.ID)
 	db.exec_bg("queue delivered drop", "delete from queue where id = ?", q.ID)
 	info("Queue dropping %q for peer %q: its message was delivered there already", q.ID, q.Target)
+	queue_advance(db, []queue_position{queue_position_of(q)})
 	return true
+}
+
+// queue_position_of is q's position in its stream.
+func queue_position_of(q *QueueEntry) queue_position {
+	return queue_position{From: q.FromEntity, To: q.ToEntity, Service: q.Service, Priority: q.Priority, Target: q.Target, Sequence: q.Sequence}
 }
 
 // queue_drain_entity waits up to `wait` for every queued message from `entity`
@@ -991,6 +1210,9 @@ func queue_drop(id, reason string) {
 	}
 	db.exec_bg("queue drop on nack", "delete from queue where id = ?", id)
 	debug("Queue dropping message %q on NACK reason %q (no retry)", id, reason)
+	if q.Type == "direct" && q.Target != "" {
+		queue_advance(db, []queue_position{queue_position_of(q)})
+	}
 	// Surface a terminal NACK to the sending app — after the delete, so the
 	// handler never runs while the row is being removed.
 	if reason == fail_unknown_user {
@@ -1116,18 +1338,22 @@ func queue_error_dispatch_real(q *QueueEntry, code, reason string) {
 // another path has claimed already - a Sender's pull_loop takes a new
 // message's row as readily as the inline send does - or that has gone is not
 // claimed, and the caller does not send it: two sends of one row share one
-// in-flight entry and write the frame twice.
+// in-flight entry and write the frame twice. Nor is a row held behind an
+// earlier row of its stream (queue_earlier), which is put off (queue_wait)
+// for the claim that takes it once the earlier one is settled.
 func queue_sending(id string) bool {
 	db := db_open("db/queue.db")
 	if db == nil {
 		return false
 	}
-	result, err := db.internal.Exec("update queue set status='sending', claimed=? where id=? and status='pending'", now(), id)
+	moment := now()
+	result, err := db.internal.Exec("update queue set status='sending', claimed=? where id=? and status='pending' and not "+queue_earlier, moment, id, moment)
 	if err != nil {
 		info("Queue unable to claim %q for sending: %v", id, err)
 		return false
 	}
 	if changed, _ := result.RowsAffected(); changed == 0 {
+		queue_wait(db, []any{id})
 		return false
 	}
 	queue_hold(id)
@@ -1175,21 +1401,43 @@ func queue_defer_target(target string, until int64) {
 }
 
 // queue_resurrect_peer brings every deferred row for a peer back into the ready
-// set, called from peer_connect so a reviving peer's backlog drains at once
-// instead of waiting out the deferred next_retry.
+// set, but the rows held behind earlier ones of their streams, called from
+// peer_connect so a reviving peer's backlog drains at once instead of waiting
+// out the deferred next_retry.
 func queue_resurrect_peer(target string) {
 	if target == "" {
 		return
 	}
 	db := db_open("db/queue.db")
 	t := now()
-	db.exec_bg("queue resurrect peer", "update queue set next_retry = ? where target = ? and status = 'pending' and next_retry > ?", t, target, t)
 	// Parked rows (retry budget spent while the peer was away) revive on
 	// reconnect: the peer coming back is exactly the condition parking
 	// waited for. Attempts stay — if the peer is back but deliveries
-	// still fail, the first failure re-parks instead of re-grinding.
+	// still fail, the first failure re-parks instead of re-grinding. Revived
+	// first, so the rows behind them stay held.
 	db.exec_bg("queue resurrect parked", "update queue set status = 'pending', next_retry = ? where target = ? and status = 'parked'", t, target)
+	// A row held behind an earlier row of its stream stays held: the earlier
+	// one lets it go when it is settled (queue_advance).
+	db.exec_bg("queue resurrect peer", "update queue set next_retry = ? where target = ? and status = 'pending' and next_retry > ? and not "+queue_earlier, t, target, t, t)
 	queue_wake()
+}
+
+// queue_stream_waiting reports whether a direct row from `from` to `to` for
+// service, aimed at target or not yet routed, is still to be delivered, in any
+// lane: a message handed to its recipient outside the queue must not overtake
+// one, unless it holds its stream no longer (queue_holds). A queue.db that will
+// not answer is taken as holding none, as it was before streams were kept.
+func queue_stream_waiting(from, to, service, target string) bool {
+	db := db_open("db/queue.db")
+	if db == nil {
+		return false
+	}
+	found, err := db.exists("select 1 from queue earlier where earlier.from_entity=? and earlier.to_entity=? and earlier.service=? and "+queue_holds+" and earlier.target in (?, '') limit 1", from, to, service, now(), target)
+	if err != nil {
+		info("Queue unable to read whether %q has rows to %q for %q still queued: %v", from, to, service, err)
+		return false
+	}
+	return found
 }
 
 // Mark a message as failed and schedule retry or drop. The first failure waits
@@ -1238,11 +1486,22 @@ func queue_fail(id string, err string) {
 		} else {
 			info("Queue parked a delivery for (target=%q, service=%q) after %d failed attempts (latest: %s); rows keep their data, revive if the peer reconnects, and are reaped after %d days.", q.Target, q.Service, attempts, err, queue_age_maximum/86400)
 		}
+		// A parked row holds its stream no longer: the rows behind it go now,
+		// not when their holds run out.
+		if q.Type == "direct" {
+			queue_advance(db, []queue_position{queue_position_of(&q)})
+		}
 	} else {
 		// Schedule retry, a step up the ladder for each attempt already made.
 		next := queue_next_retry(q.Attempts)
 		db.exec_bg("queue fail retry reschedule", "update queue set status = 'pending', attempts = ?, next_retry = ?, last_error = ? where id = ?", attempts, next, err, id)
 		//debug("Queue message %q scheduled for retry %d at %d: %s", id, attempts, next, err)
+		// The failure that brings a row to queue_order_attempts ends its hold on
+		// its stream, so the rows behind it go now, as its acknowledgement would
+		// have let them.
+		if q.Type == "direct" && q.Attempts < queue_order_attempts && attempts >= queue_order_attempts {
+			queue_advance(db, []queue_position{queue_position_of(&q)})
+		}
 	}
 }
 
@@ -1615,12 +1874,14 @@ const (
 )
 
 // queue_heads_query answers the earliest due row at each priority of each
-// target. The targets holding pending rows, and the priorities each holds, are
-// stepped through with one seek apiece on queue_status_target_priority_retry,
-// and each (target, priority) finds its row with a range seek on next_retry, so
-// no target's due, deferred, sending or parked rows are read. Ranking every due
-// row with one window read the whole backlog, content included, on every tick.
-const queue_heads_query = `with recursive
+// target that no earlier row of its stream holds (queue_earlier). The targets
+// holding pending rows, and the priorities each holds, are stepped through with
+// one seek apiece on queue_status_target_priority_retry, and each (target,
+// priority) finds its row with a range seek on next_retry, so no target's
+// deferred, sending or parked rows are read. Ranking every due row with one
+// window read the whole backlog, content included, on every tick. Two
+// parameters, both the time now.
+var queue_heads_query = `with recursive
 	targets(target) as (
 		select min(target) from queue where status='pending' and target > ''
 		union all
@@ -1631,9 +1892,10 @@ const queue_heads_query = `with recursive
 		union all
 		select target, (select max(priority) from queue where status='pending' and target=levels.target and priority < levels.priority) from levels where priority is not null
 	)
-	select q.id, q.type, q.target, q.from_entity, q.event, q.expires, q.priority, q.next_retry
+	select q.id, q.type, q.target, q.from_entity, q.event, q.expires, q.priority, q.next_retry, q.sequence
 	from levels l join queue q on q.id = (
 		select id from queue where status='pending' and target=l.target and priority=l.priority and type='direct' and next_retry<=?
+			and not ` + queue_earlier + `
 		order by next_retry asc limit 1)
 	where l.priority is not null`
 
@@ -1641,15 +1903,15 @@ const queue_heads_query = `with recursive
 // before it looks target by target instead.
 var queue_heads_due_limit = 10000
 
-// queue_heads answers due direct rows, the earliest at each priority of each
-// target among them, at the cost of the smaller of two things: the due rows,
-// or the targets holding pending rows.
+// queue_heads answers due direct rows that no earlier row of their stream holds,
+// the earliest at each priority of each target among them, at the cost of the
+// smaller of two things: the due rows, or the targets holding pending rows.
 func queue_heads(db *DB, ts int64) []QueueEntry {
 	if heads, ok := queue_heads_due(db, ts); ok {
 		return heads
 	}
 	var found []QueueEntry
-	if err := db.scans(&found, queue_heads_query, ts); err != nil {
+	if err := db.scans(&found, queue_heads_query, ts, ts); err != nil {
 		info("Queue select (direct heads) error: %v", err)
 	}
 	return found
@@ -1658,17 +1920,33 @@ func queue_heads(db *DB, ts int64) []QueueEntry {
 // queue_heads_due reads every due row, priority by priority through
 // queue_status_priority_retry, earliest first, when there are no more than
 // queue_heads_due_limit of them: that costs the due rows alone, however many
-// targets wait deferred. It reports false when there are more.
+// targets wait deferred. It reports false when there are more. A direct row an
+// earlier row of its stream holds is no head, and is put off (queue_wait) among
+// the rows read, whichever is answered, so held rows do not fill the due set
+// pass after pass.
 func queue_heads_due(db *DB, ts int64) ([]QueueEntry, bool) {
-	due := []QueueEntry{}
+	type candidate struct {
+		QueueEntry
+		Waiting bool `db:"waiting"`
+	}
+	due := []candidate{}
+	waiting := []any{}
+	defer func() { queue_wait(db, waiting) }()
 	level, err := db.row("select max(priority) as priority from queue where status='pending'")
 	for err == nil && level != nil && level["priority"] != nil {
 		priority, _ := level["priority"].(int64)
-		var found []QueueEntry
-		if err = db.scans(&found, `select id, type, target, from_entity, event, expires, priority, next_retry from queue
+		var found []candidate
+		if err = db.scans(&found, `select id, type, target, from_entity, event, expires, priority, next_retry, sequence,
+				type='direct' and target!='' and target!='pubsub' and `+queue_earlier+` as waiting
+			from queue
 			where status='pending' and priority=? and next_retry<=?
-			order by next_retry asc limit ?`, priority, ts, queue_heads_due_limit+1-len(due)); err != nil {
+			order by next_retry asc limit ?`, ts, priority, ts, queue_heads_due_limit+1-len(due)); err != nil {
 			break
+		}
+		for _, c := range found {
+			if c.Waiting {
+				waiting = append(waiting, c.ID)
+			}
 		}
 		due = append(due, found...)
 		if len(due) > queue_heads_due_limit {
@@ -1680,10 +1958,10 @@ func queue_heads_due(db *DB, ts int64) ([]QueueEntry, bool) {
 		info("Queue select (due rows) error: %v", err)
 		return nil, false
 	}
-	heads := due[:0]
-	for _, q := range due {
-		if q.Type == "direct" && q.Target != "" && q.Target != "pubsub" {
-			heads = append(heads, q)
+	heads := []QueueEntry{}
+	for _, c := range due {
+		if c.Type == "direct" && c.Target != "" && c.Target != "pubsub" && !c.Waiting {
+			heads = append(heads, c.QueueEntry)
 		}
 	}
 	return heads, true
@@ -1732,7 +2010,7 @@ func queue_select(db *DB) ([]QueueEntry, []QueueEntry) {
 			var found []QueueEntry
 			if err := db.scans(&found, `select id, type, target, from_entity, to_entity, service, event,
 					from_app, from_services, content, data, file, expires,
-					status, attempts, next_retry, last_error, created, priority
+					status, attempts, next_retry, last_error, created, priority, sequence
 				from queue
 				where status='pending' and target=? and priority=? and next_retry<=?
 				order by next_retry asc
@@ -1777,7 +2055,7 @@ func queue_rows(db *DB, ids []any) []QueueEntry {
 	var rows []QueueEntry
 	if err := db.scans(&rows, `select id, type, target, from_entity, to_entity, service, event,
 			from_app, from_services, content, data, file, expires,
-			status, attempts, next_retry, last_error, created, priority
+			status, attempts, next_retry, last_error, created, priority, sequence
 		from queue where id in (`+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+`)`, ids...); err != nil {
 		info("Queue select (rows by id) error: %v", err)
 		return nil

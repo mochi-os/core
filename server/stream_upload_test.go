@@ -1,0 +1,412 @@
+// Mochi server: an upload's receiver may answer before it reads the upload -
+// the Comptroller refuses a seller, a listing or a size first - and the sender
+// reads that answer rather than failing its write. s.write.upload sends a file
+// uploaded to the action as a stream's body without reading it into Starlark.
+//
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the Mochi
+// Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	cbor "github.com/fxamacker/cbor/v2"
+	"github.com/gin-gonic/gin"
+	sl "go.starlark.net/starlark"
+)
+
+// upload_entity hosts one entity for a self-loop's far end to resolve, in a
+// fresh data directory.
+func upload_entity(t *testing.T) string {
+	t.Helper()
+	setup_replication_test(t)
+	setup_users_test_schema()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username) values ('u-uploads', 'uploads@x')")
+	entity := test_entity_id('u')
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'u-uploads', 'person', 'U')", entity, fingerprint(entity))
+	return entity
+}
+
+// upload_refuser answers every upload 403 without reading it, as the
+// Comptroller's upload events answer each refusal, once delay has passed.
+func upload_refuser(t *testing.T, delay time.Duration) {
+	test_service(t, "uploadtest", "upload", func(e *Event) {
+		time.Sleep(delay)
+		e.stream.write(map[string]any{"status": "403", "error": "errors.access_denied"})
+	})
+}
+
+// upload_open opens a metered self-loop to the uploads service and sends its
+// content, as mochi.remote.stream does, with a write timeout long enough that
+// waiting it out shows.
+func upload_open(t *testing.T, entity string) *Stream {
+	t.Helper()
+	s := stream_self_loop("", entity, "uploadtest", "upload", "market", nil)
+	s.meter("market")
+	t.Cleanup(s.close)
+	s.timeout.write = 5
+	if err := s.write(map[string]any{"listing": "1"}); err != nil {
+		t.Fatalf("writing the request: %v", err)
+	}
+	return s
+}
+
+// upload_byte is the byte at offset of every test upload.
+func upload_byte(offset int) byte {
+	return byte(offset % 251)
+}
+
+// upload_digest is the digest of a test upload of size bytes.
+func upload_digest(size int) string {
+	digest := sha256.New()
+	chunk := make([]byte, 64<<10)
+	for written := 0; written < size; {
+		n := min(len(chunk), size-written)
+		for i := range chunk[:n] {
+			chunk[i] = upload_byte(written + i)
+		}
+		digest.Write(chunk[:n])
+		written += n
+	}
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// upload_action is an action whose request carries one file of size bytes in
+// field, parsed as web_action parses it before the action runs: anything past
+// web_multipart_memory spooled to disk. The body is written as it is read, so
+// a large one is never held whole.
+func upload_action(t *testing.T, field string, size int) *Action {
+	t.Helper()
+	body, writer := io.Pipe()
+	form := multipart.NewWriter(writer)
+	go func() {
+		part, err := form.CreateFormFile(field, "album.zip")
+		if err != nil {
+			writer.CloseWithError(err)
+			return
+		}
+		chunk := make([]byte, 64<<10)
+		for written := 0; written < size; {
+			n := min(len(chunk), size-written)
+			for i := range chunk[:n] {
+				chunk[i] = upload_byte(written + i)
+			}
+			if _, err := part.Write(chunk[:n]); err != nil {
+				writer.CloseWithError(err)
+				return
+			}
+			written += n
+		}
+		writer.CloseWithError(form.Close())
+	}()
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/market/-/assets/upload", body)
+	c.Request.Header.Set("Content-Type", form.FormDataContentType())
+	if err := c.Request.ParseMultipartForm(web_multipart_memory); err != nil {
+		t.Fatalf("parsing the upload: %v", err)
+	}
+	t.Cleanup(func() { c.Request.MultipartForm.RemoveAll() })
+	return &Action{web: c}
+}
+
+// upload_thread is the action's thread, as web_action sets it.
+func upload_thread(user *User, app *App, action *Action) *sl.Thread {
+	thread := &sl.Thread{Name: "test"}
+	if user != nil {
+		thread.SetLocal("user", user)
+	}
+	thread.SetLocal("app", app)
+	if action != nil {
+		thread.SetLocal("action", action)
+	}
+	return thread
+}
+
+// upload_answer reads the far end's answer, which must come at once.
+func upload_answer(t *testing.T, s *Stream, wait time.Duration) map[string]any {
+	t.Helper()
+	var answer map[string]any
+	if err := s.read_within(&answer, wait); err != nil {
+		t.Fatalf("THE POINT: the far end's answer could not be read: %v", err)
+	}
+	return answer
+}
+
+// TestSelfLoopRefusedUploadAnswersAtOnce is #118: a handler that answers an
+// upload before reading it waited on the pipe to its sender, who was still
+// writing the upload and reading nothing, until the write timed out, and the
+// seller got a 500 instead of the refusal. The far end now gives way whichever
+// of the two began writing first, and each writer answers False rather than
+// raising, so the sender goes on to read the refusal.
+func TestSelfLoopRefusedUploadAnswersAtOnce(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 4 << 20
+	user := &User{UID: "u-uploads", Role: "administrator"}
+	app := &App{id: "market"}
+	base := api_file_base(user, app)
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "asset.bin"), make([]byte, size), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	action := upload_action(t, "file", size)
+
+	writers := map[string]func(*sl.Thread, *Stream) (sl.Value, error){
+		"write.raw": func(thread *sl.Thread, s *Stream) (sl.Value, error) {
+			return s.sl_write_raw(thread, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(make([]byte, size))}, nil)
+		},
+		"write.file": func(thread *sl.Thread, s *Stream) (sl.Value, error) {
+			return s.sl_write_file(thread, sl.NewBuiltin("write.file", nil), sl.Tuple{sl.String("asset.bin")}, nil)
+		},
+		"write.upload": func(thread *sl.Thread, s *Stream) (sl.Value, error) {
+			return s.sl_write_upload(thread, sl.NewBuiltin("write.upload", nil), sl.Tuple{sl.String("file")}, nil)
+		},
+	}
+	orders := map[string]struct{ answer, write time.Duration }{
+		"answered before the upload began":   {0, 200 * time.Millisecond},
+		"answered while the upload was sent": {200 * time.Millisecond, 0},
+	}
+	for writer, write := range writers {
+		for order, delay := range orders {
+			t.Run(writer+"/"+order, func(t *testing.T) {
+				upload_refuser(t, delay.answer)
+				s := upload_open(t, entity)
+				time.Sleep(delay.write)
+
+				started := time.Now()
+				value, err := write(upload_thread(user, app, action), s)
+				waited := time.Since(started)
+				if err != nil {
+					t.Fatalf("THE POINT: %s raised %v; a refused upload must answer False so the caller reads why", writer, err)
+				}
+				if value != sl.False {
+					t.Errorf("THE POINT: %s answered %v to an upload the far end refused, want False", writer, value)
+				}
+				if waited > time.Second {
+					t.Errorf("THE POINT: %s waited %v for a far end that had answered without reading", writer, waited)
+				}
+				s.close_write()
+				if answer := upload_answer(t, s, time.Second); answer["status"] != "403" {
+					t.Errorf("the far end's answer read %v, want its 403", answer)
+				}
+			})
+		}
+	}
+}
+
+// TestSelfLoopUploadReadThenAnswered keeps the far end from giving way when
+// nothing waits: a handler that reads the whole upload before it answers, and
+// one that answers first and reads after - the go-ahead the attachments push
+// sends before any byte moves - each get every byte.
+func TestSelfLoopUploadReadThenAnswered(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 1 << 20
+	receive := func(e *Event) string {
+		digest := sha256.New()
+		if _, err := io.Copy(digest, e.stream.raw_reader()); err != nil {
+			return err.Error()
+		}
+		return hex.EncodeToString(digest.Sum(nil))
+	}
+	for name, handler := range map[string]func(*Event){
+		"read, then answered": func(e *Event) {
+			e.stream.write(map[string]any{"status": "200", "digest": receive(e)})
+		},
+		"answered, then read": func(e *Event) {
+			e.stream.write(map[string]any{"status": "100"})
+			e.stream.write(map[string]any{"status": "200", "digest": receive(e)})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			test_service(t, "uploadtest", "upload", handler)
+			s := upload_open(t, entity)
+			if name == "answered, then read" {
+				if answer := upload_answer(t, s, time.Second); answer["status"] != "100" {
+					t.Fatalf("the go-ahead read %v", answer)
+				}
+			}
+			body := make([]byte, size)
+			for i := range body {
+				body[i] = upload_byte(i)
+			}
+			value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(body)}, nil)
+			if err != nil || value != sl.True {
+				t.Fatalf("THE POINT: write.raw to a far end reading every byte answered %v, %v; want True", value, err)
+			}
+			s.close_write()
+			if answer := upload_answer(t, s, 5*time.Second); answer["digest"] != upload_digest(size) {
+				t.Errorf("THE POINT: the far end received %v, want the whole upload", answer)
+			}
+		})
+	}
+}
+
+// TestWriteUploadStreamsTheWholePart is #62: market read an upload through
+// a.file, which answers None above file_inline_maximum, so a digital good over
+// 32 MB could not be sold though the Comptroller takes 100 MB. write.upload
+// sends the part from the request's spool, charged to the outbound budget
+// every stream write is.
+func TestWriteUploadStreamsTheWholePart(t *testing.T) {
+	entity := upload_entity(t)
+	size := file_inline_maximum + 1<<20
+	action := upload_action(t, "file", size)
+	test_service(t, "uploadtest", "upload", func(e *Event) {
+		digest := sha256.New()
+		n, err := io.Copy(digest, e.stream.raw_reader())
+		if err != nil {
+			e.stream.write(map[string]any{"status": "500", "error": err.Error()})
+			return
+		}
+		e.stream.write(map[string]any{"status": "200", "size": strconv.FormatInt(n, 10), "digest": hex.EncodeToString(digest.Sum(nil))})
+	})
+	rate_limit_stream_outbound.reset("market")
+	t.Cleanup(func() { rate_limit_stream_outbound.reset("market") })
+
+	s := upload_open(t, entity)
+	value, err := s.sl_write_upload(upload_thread(nil, &App{id: "market"}, action), sl.NewBuiltin("write.upload", nil), sl.Tuple{sl.String("file")}, nil)
+	if err != nil {
+		t.Fatalf("THE POINT: write.upload of a %d-byte part failed: %v", size, err)
+	}
+	if written, ok := value.(sl.Int); !ok || written.String() != strconv.Itoa(size) {
+		t.Errorf("THE POINT: write.upload answered %v, want the %d bytes written", value, size)
+	}
+	answer := upload_answer(t, s, 10*time.Second)
+	if answer["size"] != strconv.Itoa(size) || answer["digest"] != upload_digest(size) {
+		t.Errorf("THE POINT: the far end received %v bytes with digest %v, want the whole %d-byte part", answer["size"], answer["digest"], size)
+	}
+
+	rate_limit_stream_outbound.lock.Lock()
+	charged := 0
+	if entry := rate_limit_stream_outbound.entries["market"]; entry != nil {
+		charged = entry.count
+	}
+	rate_limit_stream_outbound.lock.Unlock()
+	if charged < size/1024 {
+		t.Errorf("THE POINT: the upload charged %d KB to the app's outbound budget, want at least %d", charged, size/1024)
+	}
+}
+
+// TestWriteUploadNeedsAnActionAndItsFile: outside an action there is no upload
+// to send, and a field with no such file is the caller's mistake; each raises,
+// and nothing goes to the far end for it to take as a file.
+func TestWriteUploadNeedsAnActionAndItsFile(t *testing.T) {
+	action := upload_action(t, "file", 1024)
+	for name, c := range map[string]struct {
+		action *Action
+		args   sl.Tuple
+		kwargs []sl.Tuple
+	}{
+		"outside an action":     {nil, sl.Tuple{sl.String("file")}, nil},
+		"a field with no file":  {action, sl.Tuple{sl.String("photo")}, nil},
+		"an index past the end": {action, sl.Tuple{sl.String("file")}, []sl.Tuple{{sl.String("index"), sl.MakeInt(1)}}},
+		"an invalid field":      {action, sl.Tuple{sl.String("../file")}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			destination := &live_writer{}
+			s := &Stream{writer: destination, requester: true}
+			if _, err := s.sl_write_upload(upload_thread(nil, &App{id: "market"}, c.action), sl.NewBuiltin("write.upload", nil), c.args, c.kwargs); err == nil {
+				t.Error("write.upload answered without raising")
+			}
+			if destination.Len() != 0 {
+				t.Errorf("%d bytes went to the far end", destination.Len())
+			}
+		})
+	}
+	// The control: the same call with the file there sends it.
+	destination := &live_writer{}
+	s := &Stream{writer: destination, requester: true}
+	value, err := s.sl_write_upload(upload_thread(nil, &App{id: "market"}, action), sl.NewBuiltin("write.upload", nil), sl.Tuple{sl.String("file")}, nil)
+	if err != nil || value.String() != "1024" || destination.Len() != 1024 {
+		t.Errorf("CONTROL: write.upload of the file answered %v, %v and sent %d bytes", value, err, destination.Len())
+	}
+}
+
+// refusing_stream is a peer's stream whose far end has answered and stopped
+// taking the stream: each write fails with failure, and a read gives the
+// answer until Reset, which as libp2p's does discards what is held unread.
+type refusing_stream struct {
+	answer  io.Reader
+	failure error
+	reset   bool
+}
+
+func (w *refusing_stream) Read(p []byte) (int, error) {
+	if w.reset {
+		return 0, errors.New("stream reset")
+	}
+	return w.answer.Read(p)
+}
+func (w *refusing_stream) Write(p []byte) (int, error) { return 0, w.failure }
+func (w *refusing_stream) Close() error                { return nil }
+func (w *refusing_stream) Reset() error {
+	w.reset = true
+	return nil
+}
+
+// TestRefusedWriteKeepsTheAnswer: over QUIC a far end that closes its read
+// side tells the sender, whose write then fails, and a reset of the sender's
+// stream would discard the answer it already holds - the refusal it should
+// read. A requester whose far end closed keeps its stream; one that timed out
+// is reset still, since a far end that is only slow would take a cleanly ended
+// body for the whole of it; and this side's own refusal to send is no refusal
+// by the far end.
+func TestRefusedWriteKeepsTheAnswer(t *testing.T) {
+	answer, err := cbor.Marshal(map[string]any{"status": "403"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := errors.New("stream reset (remote): code: 0x0")
+	for _, c := range []struct {
+		name      string
+		failure   error
+		requester bool
+		refused   bool // write.raw answers False rather than raising
+		reset     bool
+	}{
+		{"closed under a requester", closed, true, true, false},
+		{"timed out under a requester", os.ErrDeadlineExceeded, true, true, true},
+		{"over the outbound budget", &RateLimitError{detail: "kilobytes written per minute"}, true, false, true},
+		{"closed under a responder", closed, false, false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			peer := &refusing_stream{answer: bytes.NewReader(answer), failure: c.failure}
+			s := &Stream{reader: peer, writer: peer, requester: c.requester}
+			value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes("an upload")}, nil)
+			if refused := err == nil && value == sl.False; refused != c.refused {
+				t.Errorf("THE POINT: write.raw answered %v, %v; want False: %v", value, err, c.refused)
+			}
+			if peer.reset != c.reset {
+				t.Errorf("THE POINT: the stream was reset: %v, want %v", peer.reset, c.reset)
+			}
+			if c.refused && !c.reset {
+				var got map[string]any
+				if err := s.read(&got); err != nil || got["status"] != "403" {
+					t.Errorf("THE POINT: the answer read %v (%v), want the far end's 403", got, err)
+				}
+			}
+		})
+	}
+
+	// The control: a write the far end takes answers True.
+	s := &Stream{writer: &live_writer{}, requester: true}
+	if value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes("an upload")}, nil); err != nil || value != sl.True {
+		t.Errorf("CONTROL: a write the far end took answered %v, %v; want True", value, err)
+	}
+}

@@ -87,12 +87,21 @@
                                 ErrorControl="normal"
                                 Account="LocalSystem"
                                 Vital="yes" />
+                <!-- Windows Installer waits at most 30 s on a control it waits
+                     for. A stop waits, so the new files are never laid while
+                     the old binary runs. A start does not: the first start
+                     after an upgrade locks the data and cache directories
+                     before the server reports running, which can take longer,
+                     and a failed start is in the event log. -->
                 <ServiceControl Id="MochiServiceControl"
                                 Name="mochi-server"
-                                Start="install"
                                 Stop="both"
                                 Remove="uninstall"
                                 Wait="yes" />
+                <ServiceControl Id="MochiServiceStart"
+                                Name="mochi-server"
+                                Start="install"
+                                Wait="no" />
             </Component>
 
             <!-- mochictl admin CLI. BinFolder is already on the system PATH

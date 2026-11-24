@@ -32,7 +32,8 @@ type mochi_service struct{}
 // pattern does. main_serve reports every few seconds while it locks the data
 // and cache directories (directories_pending), each report with a higher
 // CheckPoint. Windows Installer's ServiceControl with Wait set waits 30
-// seconds at most, whatever the service reports.
+// seconds at most, whatever the service reports, so the installer starts the
+// service without waiting (build/msi/mochi.wxs).
 const windows_service_hint = 30 * 1000
 
 // Execute is the SCM control loop. Returns when the service is fully stopped.

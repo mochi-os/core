@@ -86,7 +86,11 @@ func deliver(user *User, account string, network string, inboxes []string, body 
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
-		host := strings.ToLower(u.Hostname())
+		// The host as dialled: a delivery's health is kept under it, so a
+		// spelling that only lowercases to another host's name (a dotted
+		// capital I) must not be counted under that host. host_allowed refuses
+		// one url_host cannot read.
+		host := url_host(u.Hostname())
 		if err := host_allowed(user, network, host); err != nil {
 			debug("Delivery to %s not queued: %v", inbox, err)
 			continue

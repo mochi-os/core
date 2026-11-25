@@ -297,6 +297,14 @@ func TestAPIURLRequestMaximumRecordsALargeAnswer(t *testing.T) {
 	if out := post("order-7"); out["status"] != int64(413) || requests != 1 {
 		t.Errorf("the replay without the maximum = %v after %d requests, want the recorded 413", out, requests)
 	}
+	// The record is the answer given, too large: a replay without the maximum
+	// or with a larger one is not handed a 413 that reads as the remote's own
+	// refusal, holding part of the body.
+	for name, kwargs := range map[string][]sl.Tuple{"without the maximum": nil, "with a larger maximum": {maximum(100)}} {
+		if out := post("order-7", kwargs...); out["large"] != true || out["body"] != "" || requests != 1 {
+			t.Errorf("THE POINT: the replay %s = %v after %d requests, want 413, large and no body", name, out, requests)
+		}
+	}
 }
 
 // Mochi server: api_server_network unit tests

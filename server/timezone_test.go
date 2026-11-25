@@ -132,7 +132,7 @@ func TestIcalInstancesCarryEachEndsZone(t *testing.T) {
 	}
 	want := map[string][2]string{
 		"flight":   {"Europe/London", "America/New_York"},
-		"utc":      {"", ""},
+		"utc":      {"UTC", "UTC"},
 		"lasting":  {"Asia/Tokyo", "Asia/Tokyo"},
 		"floating": {"", ""},
 	}

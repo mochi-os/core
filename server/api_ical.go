@@ -59,15 +59,19 @@ const ical_instances_maximum = 10000
 // range is set by the rule, not the range: a secondly rule from 1970 is two
 // billion steps from today, and one that never matches walks to the year 9999
 // looking for its first. These budgets count steps, not results, across one
-// call: the iterator (rrule-go's Bounded) spends one for each period of a
-// rule, each day it examines within one, each candidate time and each time
-// tried on the way to the next, and the caller one for each occurrence it
-// reads; a query also spends one for each test it answers and for each
-// override and exception date of a series it reads. A step is a fraction of a
-// microsecond: a daily rule spends four an occurrence, a weekly one about ten
-// and a yearly one a year's days. What a budget cuts off is left out of a
-// listing; a query counts it as a match, since a client fetches what it is
-// told matches and reads it itself, and takes one left out as gone.
+// call, each spent before the work it pays for: the iterator (rrule-go's
+// Bounded) spends one for each period of a rule, each day it examines within
+// one, each candidate time and each time tried on the way to the next, each
+// time of day it builds for the rule or for an hourly or minutely period, and
+// each extra and exception date it sorts; the caller spends one for each
+// occurrence it reads, and for each series it reads, each extra and exception
+// date it reads and each extra date it reads as a period. A query also spends
+// one for each test it answers and for each override of a series it reads.
+// A step is a fraction of a microsecond: a daily rule spends four an
+// occurrence, a weekly one about ten and a yearly one a year's days. What a
+// budget cuts off is left out of a listing; a query counts it as a match,
+// since a client fetches what it is told matches and reads it itself, and
+// takes one left out as gone.
 const ical_budget_instances = 3000000
 const ical_budget_query = 6000000
 
@@ -487,7 +491,10 @@ func ical_nominal(prop *ical.Prop) (ical_duration, error) {
 // ical_recurrence builds the recurrence set of a component from its RRULE,
 // RDATE and EXDATE properties, or nil when it does not recur. Unlike the
 // library's own, a component with dates but no rule still recurs, its start
-// the first of its occurrences, as a rule's is.
+// the first of its occurrences, as a rule's is. A rule's series starts at
+// start whatever the rule says: the library reads a DTSTART part inside
+// RRULE, which RFC 5545's grammar has no place for, as the series' start, in
+// UTC, so its occurrences fell before the start the summary gives.
 func ical_recurrence(comp *ical.Component, start time.Time, loc *time.Location) (*rrule.Set, error) {
 	option, err := comp.Props.RecurrenceRule()
 	if err != nil {
@@ -499,6 +506,9 @@ func ical_recurrence(comp *ical.Component, start time.Time, loc *time.Location) 
 	set := &rrule.Set{}
 	set.DTStart(start)
 	if option != nil {
+		// A rule made with its start is not made again when the set takes
+		// it, as one without is.
+		option.Dtstart = start
 		rule, err := rrule.NewRRule(*option)
 		if err != nil {
 			return nil, err
@@ -520,35 +530,70 @@ func ical_recurrence(comp *ical.Component, start time.Time, loc *time.Location) 
 	return set, nil
 }
 
+// ical_count is how many values the properties of comp called names carry,
+// each property a comma list.
+func ical_count(comp *ical.Component, names ...string) int {
+	count := 0
+	for _, name := range names {
+		for _, prop := range comp.Props[name] {
+			count += strings.Count(prop.Value, ",") + 1
+		}
+	}
+	return count
+}
+
 // ical_dates reads a date property that may carry several comma-separated
 // values, as RDATE and EXDATE do. A period is read as its start.
 func ical_dates(prop *ical.Prop, loc *time.Location) []time.Time {
+	reader := ical_read(prop)
 	var out []time.Time
 	for _, value := range strings.Split(prop.Value, ",") {
-		if t, _, err := ical_period(prop, value, loc); err == nil {
+		if t, _, err := reader.read(value, loc); err == nil {
 			out = append(out, t)
 		}
 	}
 	return out
 }
 
-// ical_period reads one value of a date property: a date, a date-time, or a
-// period (RDATE;VALUE=PERIOD, FREEBUSY), a start with its end or its duration,
-// whose days are counted by the clock of the start's zone. length is how long
-// a period lasts, 0 for a value that is not one or whose end cannot be read.
-func ical_period(prop *ical.Prop, value string, loc *time.Location) (start time.Time, length time.Duration, err error) {
-	single := *prop
-	single.Value = strings.TrimSpace(value)
-	head, tail, period := strings.Cut(single.Value, "/")
+// ical_reader reads the values of one date property by the only parts of it
+// a value is read by, its name and its VALUE and TZID parameters, made once
+// for the property: a property may carry a hundred thousand parameters beside
+// thousands of values, and a copy of them all for each value was minutes of
+// map entries.
+type ical_reader struct {
+	single ical.Prop // a value, of the type the property gives it
+	period ical.Prop // each end of a period, read as the date-time it is
+}
+
+// ical_read makes the reader of prop's values.
+func ical_read(prop *ical.Prop) *ical_reader {
+	r := &ical_reader{single: ical.Prop{Name: prop.Name, Params: ical.Params{}}, period: ical.Prop{Name: prop.Name, Params: ical.Params{}}}
+	if kind := prop.Params.Get(ical.ParamValue); kind != "" {
+		r.single.Params.Set(ical.ParamValue, kind)
+	}
+	if zone := prop.Params.Get(ical.ParamTimezoneID); zone != "" {
+		r.single.Params.Set(ical.ParamTimezoneID, zone)
+		r.period.Params.Set(ical.ParamTimezoneID, zone)
+	}
+	r.period.Params.Set(ical.ParamValue, string(ical.ValueDateTime))
+	return r
+}
+
+// read reads one value of the property: a date, a date-time, or a period
+// (RDATE;VALUE=PERIOD, FREEBUSY), a start with its end or its duration, whose
+// days are counted by the clock of the start's zone. length is how long a
+// period lasts, 0 for a value that is not one or whose end cannot be read.
+func (r *ical_reader) read(value string, loc *time.Location) (start time.Time, length time.Duration, err error) {
+	value = strings.TrimSpace(value)
+	head, tail, period := strings.Cut(value, "/")
 	if !period {
+		single := r.single
+		single.Value = value
 		start, err = single.DateTime(loc)
 		return start, 0, err
 	}
-	// Each end is read as the date-time it is, not as a period.
+	single := r.period
 	single.Value = head
-	single.Params = ical.Params{}
-	maps.Copy(single.Params, prop.Params)
-	single.Params.Set(ical.ParamValue, string(ical.ValueDateTime))
 	if start, err = single.DateTime(loc); err != nil {
 		return start, 0, err
 	}
@@ -577,11 +622,12 @@ func ical_period(prop *ical.Prop, value string, loc *time.Location) (start time.
 func ical_periods(comp *ical.Component, loc *time.Location) map[int64]time.Duration {
 	var out map[int64]time.Duration
 	for _, prop := range comp.Props[ical.PropRecurrenceDates] {
+		reader := ical_read(&prop)
 		for _, value := range strings.Split(prop.Value, ",") {
 			if !strings.Contains(value, "/") {
 				continue
 			}
-			if start, length, err := ical_period(&prop, value, loc); err == nil && length > 0 {
+			if start, length, err := reader.read(value, loc); err == nil && length > 0 {
 				if out == nil {
 					out = map[int64]time.Duration{}
 				}
@@ -621,7 +667,7 @@ func ical_text(comp *ical.Component, name string) string {
 // where it now falls.
 type ical_shared struct {
 	fields map[string]any
-	zone   map[string]any // each end's TZID, for a timed occurrence
+	zone   map[string]any // each end's zone (ical_zone), for a timed occurrence
 	alarms []ical_alarm   // its alarms, when asked for
 	ending *time.Location // the zone its occurrences end in, nil for the one they start in
 }
@@ -654,7 +700,7 @@ func ical_share(comp *ical.Component, loc *time.Location, alarms bool) *ical_sha
 		"finish": ical_zone(comp, ical.PropDateTimeEnd),
 	}}
 	if alarms {
-		shared.alarms = ical_alarms(comp, loc)
+		shared.alarms = ical_alarms(comp, loc, nil)
 		shared.ending = ical_ending(comp, loc)
 	}
 	return shared
@@ -719,8 +765,10 @@ type ical_alarm struct {
 }
 
 // ical_alarms is a component's alarms, once each, and at most
-// ical_alarms_maximum of them.
-func ical_alarms(comp *ical.Component, loc *time.Location) []ical_alarm {
+// ical_alarms_maximum of them. Each child read for them is put in read when it
+// is not nil: those holding an alarm up to the last one kept, a repeat of an
+// earlier one among them.
+func ical_alarms(comp *ical.Component, loc *time.Location, read map[*ical.Component]bool) []ical_alarm {
 	out := []ical_alarm{}
 	seen := map[ical_alarm]bool{}
 	for _, child := range comp.Children {
@@ -745,6 +793,9 @@ func ical_alarms(comp *ical.Component, loc *time.Location) []ical_alarm {
 			alarm = ical_alarm{at: at.Unix()}
 		} else {
 			continue
+		}
+		if read != nil {
+			read[child] = true
 		}
 		if !seen[alarm] {
 			seen[alarm] = true
@@ -830,9 +881,11 @@ func ical_alarmed(comp *ical.Component) bool {
 	return false
 }
 
-// ical_zone is the TZID a date-time property names, "" for a UTC or floating
-// value. An event with no DTEND, one with a DURATION or none, ends in the zone
-// it starts in.
+// ical_zone is the zone a date-time property is written in: the TZID it
+// names, "UTC" for a value in UTC form, "" for a floating value. A series
+// stored in UTC recurs on UTC's clock, so a client moving it must know that
+// its start is not floating. An event with no DTEND, one with a DURATION or
+// none, ends in the zone it starts in.
 func ical_zone(comp *ical.Component, name string) string {
 	prop := comp.Props.Get(name)
 	if prop == nil && name == ical.PropDateTimeEnd {
@@ -841,7 +894,13 @@ func ical_zone(comp *ical.Component, name string) string {
 	if prop == nil {
 		return ""
 	}
-	return prop.Params.Get(ical.ParamTimezoneID)
+	if zone := prop.Params.Get(ical.ParamTimezoneID); zone != "" {
+		return zone
+	}
+	if strings.HasSuffix(prop.Value, "Z") {
+		return "UTC"
+	}
+	return ""
 }
 
 // ical_day is the number of a time's date by its own clock, counted in days
@@ -1067,6 +1126,19 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 		if g.master == nil || unreadable != nil {
 			return
 		}
+		// A series that recurs is read only with steps left for it: one for
+		// the series, one for each exception and extra date it reads, and
+		// one for each extra date it reads again as a period. One the steps
+		// do not reach is left out, as is each recurring one after it; an
+		// event that does not recur is still listed.
+		if g.master.Props.Get(ical.PropRecurrenceRule) != nil || g.master.Props.Get(ical.PropRecurrenceDates) != nil {
+			cost := 1 + ical_count(g.master, ical.PropExceptionDates) + 2*ical_count(g.master, ical.PropRecurrenceDates)
+			if steps < cost {
+				steps = 0
+				return
+			}
+			steps -= cost
+		}
 		set, err := ical_recurrence(g.master, start, loc)
 		if err != nil || set == nil {
 			if end := ical_end(start, length, allday); !overridden[start.Unix()] && ical_overlaps(start, end, from, until) {
@@ -1179,17 +1251,19 @@ func (b ical_bounds) reach(t time.Time) bool { return b.until.IsZero() || !b.unt
 // calendar's owner, as the listing reads them. A test the steps run out on is
 // a match: the client fetches the object and reads it itself, where leaving it
 // out tells the client it is gone. A time that cannot be read is no match, and
-// a fault in the recurrence library fails only the test it is met in, so one
-// object never fails a whole query.
+// a fault in the recurrence library is a match for the test it is met in
+// alone, as running out of steps is, so one object never fails a whole query.
 type ical_query struct {
 	parents map[*ical.Component]*ical.Component
 	steps   *int
 	loc     *time.Location
 	// Each component's series, a parent's components of one name grouped at
-	// the first test of one of them, and each component's periods.
+	// the first test of one of them, each component's periods, and the
+	// alarms of each the listing reads.
 	series  map[*ical.Component]*ical_series
 	grouped map[ical_siblings]bool
 	periods map[*ical.Component]map[int64]time.Duration
+	alarms  map[*ical.Component]map[*ical.Component]bool
 }
 
 // ical_siblings names the components of one name beside each other.
@@ -1223,6 +1297,7 @@ func ical_query_for(cal *ical.Calendar, steps *int, loc *time.Location) *ical_qu
 		series:  map[*ical.Component]*ical_series{},
 		grouped: map[ical_siblings]bool{},
 		periods: map[*ical.Component]map[int64]time.Duration{},
+		alarms:  map[*ical.Component]map[*ical.Component]bool{},
 	}
 	var walk func(comp *ical.Component)
 	walk = func(comp *ical.Component) {
@@ -1257,8 +1332,8 @@ func (q *ical_query) spend(count int) bool {
 func (q *ical_query) matches(comp *ical.Component, prop *ical.Prop, from, until time.Time) (matched bool) {
 	defer func() {
 		if failure := recover(); failure != nil {
-			debug("Calendar query test of a %s left out: %v", comp.Name, failure)
-			matched = false
+			debug("Calendar query test of a %s counted as a match: %v", comp.Name, failure)
+			matched = true
 		}
 	}()
 	if !q.spend(1) {
@@ -1302,14 +1377,19 @@ func ical_moment(comp *ical.Component, name string, loc *time.Location) (t time.
 	return t, true, err
 }
 
-// lengths is how long each of comp's periods lasts, read once for the object.
-func (q *ical_query) lengths(comp *ical.Component) map[int64]time.Duration {
-	periods, ok := q.periods[comp]
+// lengths is how long each of comp's periods lasts, read once for the object
+// for a step for each of its extra dates; ok is false when the steps did not
+// suffice.
+func (q *ical_query) lengths(comp *ical.Component) (periods map[int64]time.Duration, ok bool) {
+	periods, ok = q.periods[comp]
 	if !ok {
+		if !q.spend(ical_count(comp, ical.PropRecurrenceDates)) {
+			return nil, false
+		}
 		periods = ical_periods(comp, q.loc)
 		q.periods[comp] = periods
 	}
-	return periods
+	return periods, true
 }
 
 // event: the range starts before an occurrence's end and ends after its
@@ -1335,7 +1415,10 @@ func (q *ical_query) event(comp *ical.Component, b ical_bounds) bool {
 			return false
 		}
 	}
-	periods := q.lengths(comp)
+	periods, ok := q.lengths(comp)
+	if !ok {
+		return true
+	}
 	return q.each(comp, start, b.until, func(s time.Time) bool {
 		if period, ok := periods[s.Unix()]; ok {
 			return b.before(s.Add(period)) && b.after(s)
@@ -1448,8 +1531,9 @@ func (q *ical_query) freebusy(comp *ical.Component, b ical_bounds) bool {
 		if !q.spend(strings.Count(prop.Value, ",") + 1) {
 			return true
 		}
+		reader := ical_read(&prop)
 		for _, value := range strings.Split(prop.Value, ",") {
-			if s, length, err := ical_period(&prop, value, q.loc); err == nil && b.before(s.Add(length)) && b.after(s) {
+			if s, length, err := reader.read(value, q.loc); err == nil && b.before(s.Add(length)) && b.after(s) {
 				return true
 			}
 		}
@@ -1462,11 +1546,12 @@ func (q *ical_query) freebusy(comp *ical.Component, b ical_bounds) bool {
 // to-do holding the alarm, its days by the clock of that time's zone, as the
 // listing counts them; with REPEAT and DURATION it goes off again that many
 // times, that far apart, the duration's days by the clock of the trigger's
-// zone.
+// zone. Only the alarms the listing reads are tested, the first twenty of the
+// component, as the listing lists no other.
 func (q *ical_query) alarm(comp *ical.Component, b ical_bounds) bool {
 	trigger := comp.Props.Get(ical.PropTrigger)
 	parent := q.parents[comp]
-	if trigger == nil || parent == nil || (parent.Name != ical.CompEvent && parent.Name != ical.CompToDo) {
+	if trigger == nil || parent == nil || (parent.Name != ical.CompEvent && parent.Name != ical.CompToDo) || !q.listed(parent, comp) {
 		return false
 	}
 	repeats, interval := int64(0), ical_duration{}
@@ -1513,9 +1598,23 @@ func (q *ical_query) alarm(comp *ical.Component, b ical_bounds) bool {
 	return err == nil && fires(at)
 }
 
+// listed says alarm is one of the alarms of parent the listing reads, its
+// first twenty, a repeat of one of them among them: a query testing each of
+// twelve thousand alarms walked the series for each.
+func (q *ical_query) listed(parent, alarm *ical.Component) bool {
+	read, ok := q.alarms[parent]
+	if !ok {
+		read = map[*ical.Component]bool{}
+		ical_alarms(parent, q.loc, read)
+		q.alarms[parent] = read
+	}
+	return read[alarm]
+}
+
 // relative tests an alarm set off by offset from each occurrence of parent:
 // from its start, or, related to the end, from its end, which for a to-do is
-// when it is due, the offset's days by the clock of that end's zone.
+// when it is due, the offset's days by the clock of that end's zone. An end
+// before the start is read as the start, as the listing reads it.
 func (q *ical_query) relative(parent *ical.Component, offset ical_duration, end bool, b ical_bounds, fires func(time.Time) bool) bool {
 	start, started, err := ical_moment(parent, ical.PropDateTimeStart, q.loc)
 	if err != nil {
@@ -1543,7 +1642,10 @@ func (q *ical_query) relative(parent *ical.Component, offset ical_duration, end 
 				return false
 			}
 			length, date = lasting, allday
-			periods = q.lengths(parent)
+			var ok bool
+			if periods, ok = q.lengths(parent); !ok {
+				return true
+			}
 		}
 	}
 	// Every trigger of an occurrence is at or after its first, so once an
@@ -1552,7 +1654,7 @@ func (q *ical_query) relative(parent *ical.Component, offset ical_duration, end 
 	// later for an end by the calendar, or a duration's or the trigger's days
 	// by the clock. A distance too far back to subtract leaves the walk to
 	// its steps.
-	shortest := length.length()
+	shortest := max(length.length(), 0)
 	for _, period := range periods {
 		shortest = min(shortest, period)
 	}
@@ -1578,7 +1680,7 @@ func (q *ical_query) relative(parent *ical.Component, offset ical_duration, end 
 		if ending != nil {
 			zone = ending
 		}
-		return fires(ical_trigger(length.after(s), offset, zone))
+		return fires(ical_trigger(ical_end(s, length, false), offset, zone))
 	})
 }
 
@@ -1686,23 +1788,20 @@ func (q *ical_query) family(comp *ical.Component) *ical_series {
 	return s
 }
 
-// read reads a series once for the object, a step for each of its overrides
-// and for each exception and extra date of its master, and answers whether
-// the steps sufficed. The futures' moves are by the clock of the master's
-// start, where its occurrences fall.
+// read reads a series once for the object, a step for it, for each of its
+// overrides and for each exception and extra date of its master, and answers
+// whether the steps sufficed: a series is not read once they have run out.
+// The futures' moves are by the clock of the master's start, where its
+// occurrences fall.
 func (q *ical_query) read(s *ical_series) bool {
 	if s.read {
 		return s.ok
 	}
 	s.read = true
 	master := s.group.master
-	cost := len(s.group.overrides)
+	cost := 1 + len(s.group.overrides)
 	if master != nil {
-		for _, name := range []string{ical.PropExceptionDates, ical.PropRecurrenceDates} {
-			for _, prop := range master.Props[name] {
-				cost += strings.Count(prop.Value, ",") + 1
-			}
-		}
+		cost += ical_count(master, ical.PropExceptionDates, ical.PropRecurrenceDates)
 	}
 	if !q.spend(cost) {
 		return false
@@ -1885,9 +1984,10 @@ func api_ical_format(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // [start, finish), Unix seconds, sorted by start. Each is {uid, component,
 // summary, location, description, status, start, finish, allday, date?,
 // zone?, recurring, exception?, occurrence?, alarms?}; zone is {start, finish},
-// the TZID each end of a timed occurrence was written in, "" for UTC and
-// floating values. An override, exception, is listed at its own start, and
-// occurrence is the start of the occurrence it replaces, read as a start is:
+// the TZID each end of a timed occurrence was written in, "UTC" for a value in
+// UTC form, "" for a floating value. An override, exception, is listed at its
+// own start, and occurrence is the start of the occurrence it replaces, read as
+// a start is:
 // for a whole-day one, the midnight of its date. With alarms=True, alarms is
 // the occurrence's own: its override's when it has one, else the event's, the
 // first twenty an event carries, each {related, offset, due} for a trigger

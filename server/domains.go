@@ -494,8 +494,9 @@ func domain_lookup(host string) *domain {
 // domain_normalise writes a host name or a "*." pattern as domains are stored
 // and compared: lowercase, without the one trailing dot a fully qualified name
 // may carry, and an internationalised name in its ASCII form, as it arrives in
-// a request. A name the ASCII conversion refuses is returned lowercased, for
-// domain_name_valid to refuse.
+// a request. A name the ASCII conversion refuses is returned with only its
+// ASCII letters lowercased, for domain_name_valid to refuse: Go lowercases İ
+// and the Kelvin sign to ASCII letters, which would make a valid name of it.
 func domain_normalise(name string) string {
 	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
 	wildcard := strings.HasPrefix(name, "*.")
@@ -508,7 +509,12 @@ func domain_normalise(name string) string {
 	if host := url_host(name); host != "" {
 		name = host
 	} else {
-		name = strings.ToLower(name)
+		name = strings.Map(func(r rune) rune {
+			if 'A' <= r && r <= 'Z' {
+				return r + 'a' - 'A'
+			}
+			return r
+		}, name)
 	}
 	if wildcard {
 		return "*." + name

@@ -216,21 +216,30 @@ func ical_standard(zone *ical.Component) (int, bool) {
 	return ical_seconds(first.Props.Get("TZOFFSETTO").Value)
 }
 
-// ical_loadable reports whether the zone database knows a TZID.
+// ical_loadable reports whether the zone database knows a TZID, answered from
+// the zones the times read have loaded.
 func ical_loadable(name string) bool {
 	if name == "" || name == "Local" {
 		return false
 	}
-	_, err := time.LoadLocation(name)
+	_, err := ical.LoadLocation(name)
 	return err == nil
 }
+
+// ical_zones_maximum bounds the names one reading of a calendar looks up, the
+// first it meets: a calendar names a few zones, and a name not loaded before
+// is looked for in the zone files, tens of microseconds, so an object naming
+// a hundred thousand took seconds a read. A name past them reads as unknown.
+const ical_zones_maximum = 100
 
 // mochi.ical.resolve(text) -> string | None: The text with every zone name the
 // zone database cannot load replaced as the times are read: a Windows zone name
 // by its IANA zone, any other name the text defines by its times in UTC at that
 // zone's standard offset. The text as given when every zone loads; None when it
-// does not parse. For handing a client times it can read: the stored text keeps
-// the names it was written with.
+// does not parse. Only the first 100 names the text holds are looked up, and
+// any after them are read as names the database cannot load. For handing a
+// client times it can read: the stored text keeps the names it was written
+// with.
 func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "text", &text); err != nil {
@@ -256,8 +265,9 @@ func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 // and any other name by the fixed offset the calendar's own VTIMEZONE gives
 // it, its local times written in UTC instead, so the event keeps its place
 // with its daylight-saving shifts approximated. A name with neither is left,
-// and its event is refused as before. The calendar passed in is not changed:
-// when anything needs replacing the answer is a copy, so the text stored and
+// and its event is refused as before. Each name is looked up once, and only
+// the first ical_zones_maximum. The calendar passed in is not changed: when
+// anything needs replacing the answer is a copy, so the text stored and
 // served keeps the names it was written with.
 func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 	if cal == nil || cal.Component == nil {
@@ -274,7 +284,7 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 					continue
 				}
 				if _, seen := known[name]; !seen {
-					known[name] = ical_loadable(name)
+					known[name] = len(known) < ical_zones_maximum && ical_loadable(name)
 				}
 				if !known[name] {
 					unknown = true

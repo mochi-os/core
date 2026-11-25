@@ -132,7 +132,7 @@ func repository_lock(user *User, account string) func() {
 // repository_database opens the user's networks.db, which keeps their
 // repositories. The caller closes it.
 func repository_database(user *User) *DB {
-	return db_user(user, "networks")
+	return db_user(user, "networks") // handle-ok: the caller closes it
 }
 
 // A repository_reader is what a repository is read through: a database's

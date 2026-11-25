@@ -107,8 +107,15 @@ func push_send_pack(t *testing.T, user *User, repo string, pack []byte, commands
 }
 
 // push_report is push_send_pack answering the whole report the client reads,
-// with an account that may store 1MB more.
+// with an account that may store 1MB more, pushed by the account's own user.
 func push_report(t *testing.T, user *User, repo string, pack []byte, commands ...*packp.Command) *packp.ReportStatus {
+	t.Helper()
+	return push_report_by(t, user, user, repo, pack, commands...)
+}
+
+// push_report_by is push_report with the push made by pusher, who need not be
+// the repository's owner.
+func push_report_by(t *testing.T, user *User, pusher *User, repo string, pack []byte, commands ...*packp.Command) *packp.ReportStatus {
 	t.Helper()
 	request := packp.NewReferenceUpdateRequest()
 	request.Capabilities.Set(capability.ReportStatus)
@@ -122,7 +129,7 @@ func push_report(t *testing.T, user *User, repo string, pack []byte, commands ..
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest("POST", "/", nil)
-	git_receive_pack(context, git_repo_path(user, test_app, repo), io.NopCloser(&body), user, 1<<20)
+	git_receive_pack(context, git_repo_path(user, test_app, repo), io.NopCloser(&body), user, pusher, 1<<20)
 
 	report := packp.NewReportStatus()
 	if err := report.Decode(recorder.Body); err != nil {
@@ -797,7 +804,7 @@ func push_route(t *testing.T, user *User, repo string, branch string, body []byt
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest("POST", "/git-receive-pack", &encoded)
-	git_service_rpc(context, git_repo_path(user, test_app, repo), "git-receive-pack", user)
+	git_service_rpc(context, git_repo_path(user, test_app, repo), "git-receive-pack", user, user)
 	report := packp.NewReportStatus()
 	if err := report.Decode(bytes.NewReader(recorder.Body.Bytes())); err != nil {
 		return "refused: " + recorder.Body.String()
@@ -989,7 +996,7 @@ func TestPushStagedDuringAWalkCountedOnce(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest("POST", "/git-receive-pack", body)
-	git_service_rpc(context, git_repo_path(user, test_app, "staged"), "git-receive-pack", user)
+	git_service_rpc(context, git_repo_path(user, test_app, "staged"), "git-receive-pack", user, user)
 	report := packp.NewReportStatus()
 	if err := report.Decode(bytes.NewReader(recorder.Body.Bytes())); err != nil || len(report.CommandStatuses) != 1 || report.CommandStatuses[0].Status != "ok" {
 		t.Fatalf("setup: the push was not stored: %v %q", err, recorder.Body.String())

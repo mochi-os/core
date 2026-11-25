@@ -736,12 +736,21 @@ func TestUrlIsCloudMetadata(t *testing.T) {
 		{"AWS metadata with path", "http://169.254.169.254/latest/api/token", true},
 		{"GCP metadata", "http://metadata.google.internal/computeMetadata/v1/", true},
 		{"GCP metadata https", "https://metadata.google.internal/computeMetadata/v1/", true},
+		// THE POINT: the host as dialled, whatever its spelling.
+		{"GCP metadata upper case", "http://METADATA.Google.Internal/computeMetadata/v1/", true},
+		{"GCP metadata trailing dot", "http://metadata.google.internal./computeMetadata/v1/", true},
+		{"GCP metadata full-width dots", "http://metadata．google．internal/computeMetadata/v1/", true},
+		{"GCP metadata percent-encoded", "http://metadata%EF%BC%8Egoogle%EF%BC%8Einternal/computeMetadata/v1/", true},
+		{"AWS metadata as IPv6", "http://[::ffff:169.254.169.254]/latest/meta-data/", true},
+		{"AWS metadata with a port", "http://169.254.169.254:80/latest/meta-data/", true},
 
 		// Should allow
 		{"normal URL", "https://example.com/api", false},
 		{"localhost", "http://localhost:8080/api", false},
 		{"private IP", "http://192.168.1.1/admin", false},
 		{"similar but different", "http://169.254.169.253/", false},
+		{"named only in the query", "https://example.com/?address=169.254.169.254", false},
+		{"a longer host ending in the name", "https://metadata.google.internal.example.com/", false},
 		{"empty", "", false},
 	}
 

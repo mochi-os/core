@@ -83,6 +83,131 @@ func TestCaldavBuiltinsAnswerDicts(t *testing.T) {
 	}
 }
 
+// TestCaldavRefusalNamesItsPrecondition: a server answers 409, or 403, both
+// for a write to wait out and for an object it refuses for good, and only the
+// body tells them apart, a DAV:error naming the condition (RFC 4791 5.3.2).
+// A put or delete refused with a 4xx whose body names one carries it as
+// precondition: the first element that is a condition code, past what
+// SabreDAV writes of its own before it. A bare answer, one whose body is not
+// XML or not a DAV:error, one past the bound, and a 5xx carry none, each
+// beside a twin that differs only there and carries one, so its absence is
+// not the test's own; a body past the bound is not read whole, and a
+// success's body is read as before.
+func TestCaldavRefusalNamesItsPrecondition(t *testing.T) {
+	private_endpoints_allowed(t)
+	oauth_binding_setup(t)
+	user := user_by_uid("u-link")
+	db := db_user(user, "user")
+	condition := func(inner string) string {
+		return `<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">` + inner + `</D:error>`
+	}
+	uid := condition(`<C:no-uid-conflict><D:href>/cal/other.ics</D:href></C:no-uid-conflict>`)
+	sabre := func(inner string) string {
+		return `<?xml version="1.0" encoding="utf-8"?><d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns"><s:sabredav-version>4.6.0</s:sabredav-version><s:exception>Sabre\DAV\Exception\Conflict</s:exception><s:message>Refused</s:message>` + inner + `</d:error>`
+	}
+	padded := func(size int) string {
+		return condition(`<C:no-uid-conflict/><D:responsedescription>` + strings.Repeat("x", size) + `</D:responsedescription>`)
+	}
+	type answer struct {
+		status int
+		body   string
+	}
+	answers := map[string]answer{
+		"/cal/uid.ics":       {409, uid},
+		"/cal/forbidden.ics": {403, condition(`<C:supported-calendar-data/>`)},
+		"/cal/sabre.ics":     {409, sabre(`<cal:valid-calendar-object-resource xmlns:cal="urn:ietf:params:xml:ns:caldav"/>`)},
+		"/cal/sabrebare.ics": {409, sabre("")},
+		"/cal/bare.ics":      {409, ""},
+		"/cal/text.ics":      {409, "Conflict: try again later"},
+		"/cal/html.ics":      {409, "<html><body><h1>409 Conflict</h1></body></html>"},
+		"/cal/empty.ics":     {409, condition("")},
+		"/cal/described.ics": {409, condition(`<D:responsedescription>Busy</D:responsedescription>`)},
+		"/cal/within.ics":    {409, padded(dav_client_refusal_maximum - 400)},
+		"/cal/past.ics":      {409, padded(dav_client_refusal_maximum)},
+		"/cal/huge.ics":      {409, padded(dav_client_body_maximum + 1024)},
+		"/cal/failed.ics":    {500, uid},
+		"/cal/locked.ics":    {423, ""},
+		"/cal/taken.ics":     {201, strings.Repeat("y", 2*dav_client_refusal_maximum)},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a, ok := answers[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if a.status == 201 {
+			w.Header().Set("ETag", `"taken"`)
+		}
+		if strings.HasPrefix(a.body, "<?xml") {
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		}
+		w.WriteHeader(a.status)
+		w.Write([]byte(a.body))
+	}))
+	defer server.Close()
+	db.exec("insert into accounts (id, type, label, identifier, data, created) values ('c3', 'caldav', '', ?, ?, 1)", server.URL+"/cal/", json_encode(map[string]any{"url": server.URL + "/cal/", "username": "u", "password": "p"}))
+
+	thread := &sl.Thread{}
+	thread.SetLocal("app", &App{id: "internal", internal: &AppVersion{}})
+	thread.SetLocal("user", user)
+	call := func(name string, fn func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error), args ...sl.Value) map[string]any {
+		t.Helper()
+		out, err := fn(thread, sl.NewBuiltin(name, fn), sl.Tuple(args), nil)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return sl_decode(out).(map[string]any)
+	}
+	put := func(path string) map[string]any {
+		t.Helper()
+		return call("mochi.caldav.put", api_caldav_put, sl.String("c3"), sl.String(server.URL+path), sl.String(dav_test_event), sl.String(`"etag-1"`))
+	}
+	remove := func(path string) map[string]any {
+		t.Helper()
+		return call("mochi.caldav.delete", api_caldav_delete, sl.String("c3"), sl.String(server.URL+path), sl.String(`"etag-1"`))
+	}
+	expect := func(what string, out map[string]any, code string, status int, precondition string) {
+		t.Helper()
+		got, has := out["precondition"]
+		if out["error"] != code || out["status"] != int64(status) || (precondition == "" && has) || (precondition != "" && got != precondition) {
+			t.Errorf("%s = %v, want {error: %s, status: %d, precondition: %q}", what, out, code, status, precondition)
+		}
+	}
+
+	// THE POINT: the condition a refusal names reaches the app, for a put and
+	// a delete, a 409 and a 403 alike.
+	expect("a put refused for a clash of UIDs", put("/cal/uid.ics"), "status", 409, "no-uid-conflict")
+	expect("a delete refused so", remove("/cal/uid.ics"), "status", 409, "no-uid-conflict")
+	expect("a put refused as forbidden, naming the data it will not store", put("/cal/forbidden.ics"), "unauthorised", 403, "supported-calendar-data")
+	expect("SabreDAV's refusal, its own elements before the condition", put("/cal/sabre.ics"), "status", 409, "valid-calendar-object-resource")
+
+	// Nothing named, nothing carried: each beside the twin above that names one.
+	expect("SabreDAV's bare conflict, its own elements alone", put("/cal/sabrebare.ics"), "status", 409, "")
+	expect("a bare 409", put("/cal/bare.ics"), "status", 409, "")
+	expect("a bare 409 to a delete", remove("/cal/bare.ics"), "status", 409, "")
+	expect("a 409 whose body is not XML", put("/cal/text.ics"), "status", 409, "")
+	expect("a 409 whose body is XML but no DAV:error", put("/cal/html.ics"), "status", 409, "")
+	expect("a DAV:error naming nothing", put("/cal/empty.ics"), "status", 409, "")
+	expect("a DAV:error holding only a description", put("/cal/described.ics"), "status", 409, "")
+	expect("a 423 with no body", put("/cal/locked.ics"), "status", 423, "")
+	expect("a 5xx whose body names a condition", put("/cal/failed.ics"), "status", 500, "")
+
+	// The bound: a body within it is read; one past it names nothing, and
+	// one past the cap on a whole answer is still the refusal, not large.
+	expect("a precondition within the bound, a description after it", put("/cal/within.ics"), "status", 409, "no-uid-conflict")
+	expect("the same past the bound", put("/cal/past.ics"), "status", 409, "")
+	expect("the same past the cap on a whole answer", put("/cal/huge.ics"), "status", 409, "")
+	expect("and to a delete", remove("/cal/huge.ics"), "status", 409, "")
+
+	// A success is read as before, its body past the bound included.
+	if out := put("/cal/taken.ics"); out["etag"] != `"taken"` || out["error"] != nil {
+		t.Errorf("a put taken with a long body = %v, want its etag", out)
+	}
+	if out := remove("/cal/missing.ics"); len(out) != 0 {
+		t.Errorf("a delete of an object already gone = %v, want {}", out)
+	}
+}
+
 // TestCaldavRecordsTheOriginsDiscoveryFinds: a server may keep an account's
 // calendars on another origin than its own. A collection there is sent the
 // credential once discovery has found the account's calendars on it, which

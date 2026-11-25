@@ -293,9 +293,10 @@ func stream_answer_error(st *Stream, answer map[string]any) {
 // handler running on the far end via stream_dispatch. The handshake is skipped
 // - the same-process boundary is trusted. Target resolution stays on the far
 // end so an unhosted entity fails exactly as it would over the wire. A handler
-// that answers while the request is still being written to it closes its read
-// side (pipe_loop), so the writer fails at once and reads the answer, as the
-// handler's return closes a peer's stream under it.
+// that returns, or whose answer fills the answer window, while the request is
+// still being written to it closes its read side (pipe_loop), so the writer
+// fails at once and reads the answer, as the handler's return closes a peer's
+// stream under it.
 func stream_self_loop(from, to, service, event, from_app string, services []string) *Stream {
 	loop := &pipe_loop{}
 	r1, w1 := io.Pipe()

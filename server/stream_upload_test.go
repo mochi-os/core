@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -258,6 +259,87 @@ func TestSelfLoopUploadReadThenAnswered(t *testing.T) {
 	}
 }
 
+// TestSelfLoopGoAheadBeforeTheBody is #152: a handler that sends a go-ahead and
+// then reads the body works over a peer's stream, whose window holds the
+// go-ahead while the requester, not waiting for it, writes the body. On the
+// loopback the two writes waited on each other, the far end gave way by
+// closing its read side, the handler's read of the body failed, and the
+// requester read the go-ahead as the answer.
+func TestSelfLoopGoAheadBeforeTheBody(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 1 << 20
+	orders := map[string]struct{ answer, write time.Duration }{
+		"go-ahead before the body began":   {0, 200 * time.Millisecond},
+		"go-ahead while the body was sent": {200 * time.Millisecond, 0},
+	}
+	for order, delay := range orders {
+		t.Run(order, func(t *testing.T) {
+			test_service(t, "uploadtest", "upload", func(e *Event) {
+				time.Sleep(delay.answer)
+				e.stream.write(map[string]any{"status": "100"})
+				digest := sha256.New()
+				if _, err := io.Copy(digest, e.stream.raw_reader()); err != nil {
+					e.stream.write(map[string]any{"status": "500", "error": err.Error()})
+					return
+				}
+				e.stream.write(map[string]any{"status": "200", "digest": hex.EncodeToString(digest.Sum(nil))})
+			})
+			s := upload_open(t, entity)
+			time.Sleep(delay.write)
+			body := make([]byte, size)
+			for i := range body {
+				body[i] = upload_byte(i)
+			}
+			value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(body)}, nil)
+			if err != nil || value != sl.True {
+				t.Fatalf("THE POINT: write.raw of a body the far end reads after its go-ahead answered %v, %v; want True", value, err)
+			}
+			s.close_write()
+			if answer := upload_answer(t, s, time.Second); answer["status"] != "100" {
+				t.Fatalf("the go-ahead read %v", answer)
+			}
+			if answer := upload_answer(t, s, 5*time.Second); answer["digest"] != upload_digest(size) {
+				t.Errorf("THE POINT: the far end received %v, want the whole body", answer)
+			}
+		})
+	}
+}
+
+// TestSelfLoopLargeAnswerStillGivesWay: an answer larger than the loopback's
+// window, from a handler that never reads the body the requester is still
+// sending, leaves each end waiting on the other; the far end still gives way,
+// so the requester's write answers False at once and it reads the whole
+// answer.
+func TestSelfLoopLargeAnswerStillGivesWay(t *testing.T) {
+	entity := upload_entity(t)
+	rest := make([]byte, 4*pipe_window)
+	for i := range rest {
+		rest[i] = upload_byte(i)
+	}
+	test_service(t, "uploadtest", "upload", func(e *Event) {
+		e.stream.write(map[string]any{"status": "403"})
+		e.stream.write_raw(rest)
+	})
+	s := upload_open(t, entity)
+
+	started := time.Now()
+	value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(make([]byte, 4<<20))}, nil)
+	if err != nil || value != sl.False {
+		t.Fatalf("THE POINT: write.raw to a far end answering without reading answered %v, %v; want False", value, err)
+	}
+	if waited := time.Since(started); waited > time.Second {
+		t.Errorf("THE POINT: write.raw waited %v for a far end that was answering", waited)
+	}
+	s.close_write()
+	if answer := upload_answer(t, s, time.Second); answer["status"] != "403" {
+		t.Fatalf("the answer read %v, want its 403", answer)
+	}
+	got, err := io.ReadAll(s.raw_reader())
+	if err != nil || !bytes.Equal(got, rest) {
+		t.Errorf("THE POINT: read %d bytes of the answer's %d (%v)", len(got), len(rest), err)
+	}
+}
+
 // TestWriteUploadStreamsTheWholePart is #62: market read an upload through
 // a.file, which answers None above file_inline_maximum, so a digital good over
 // 32 MB could not be sold though the Comptroller takes 100 MB. write.upload
@@ -344,11 +426,11 @@ func TestWriteUploadNeedsAnActionAndItsFile(t *testing.T) {
 type refusing_stream struct {
 	answer  io.Reader
 	failure error
-	reset   bool
+	reset   atomic.Bool
 }
 
 func (w *refusing_stream) Read(p []byte) (int, error) {
-	if w.reset {
+	if w.reset.Load() {
 		return 0, errors.New("stream reset")
 	}
 	return w.answer.Read(p)
@@ -356,7 +438,7 @@ func (w *refusing_stream) Read(p []byte) (int, error) {
 func (w *refusing_stream) Write(p []byte) (int, error) { return 0, w.failure }
 func (w *refusing_stream) Close() error                { return nil }
 func (w *refusing_stream) Reset() error {
-	w.reset = true
+	w.reset.Store(true)
 	return nil
 }
 
@@ -364,9 +446,10 @@ func (w *refusing_stream) Reset() error {
 // side tells the sender, whose write then fails, and a reset of the sender's
 // stream would discard the answer it already holds - the refusal it should
 // read. A requester whose far end closed keeps its stream; one that timed out
-// is reset still, since a far end that is only slow would take a cleanly ended
-// body for the whole of it; and this side's own refusal to send is no refusal
-// by the far end.
+// on a far end that gave no answer raises and is reset, since a far end that
+// is only slow would take a cleanly ended body for the whole of it, and there
+// is no answer to read (#128); and this side's own refusal to send is no
+// refusal by the far end.
 func TestRefusedWriteKeepsTheAnswer(t *testing.T) {
 	answer, err := cbor.Marshal(map[string]any{"status": "403"})
 	if err != nil {
@@ -377,23 +460,30 @@ func TestRefusedWriteKeepsTheAnswer(t *testing.T) {
 		name      string
 		failure   error
 		requester bool
+		silent    bool // the far end has given no answer
 		refused   bool // write.raw answers False rather than raising
 		reset     bool
 	}{
-		{"closed under a requester", closed, true, true, false},
-		{"timed out under a requester", os.ErrDeadlineExceeded, true, true, true},
-		{"over the outbound budget", &RateLimitError{detail: "kilobytes written per minute"}, true, false, true},
-		{"closed under a responder", closed, false, false, true},
+		{"closed under a requester", closed, true, false, true, false},
+		{"timed out under a requester", os.ErrDeadlineExceeded, true, true, false, true},
+		{"over the outbound budget", &RateLimitError{detail: "kilobytes written per minute"}, true, true, false, true},
+		{"closed under a responder", closed, false, false, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			peer := &refusing_stream{answer: bytes.NewReader(answer), failure: c.failure}
+			var given io.Reader = bytes.NewReader(answer)
+			if c.silent {
+				quiet, waiting := io.Pipe()
+				t.Cleanup(func() { waiting.Close() })
+				given = quiet
+			}
+			peer := &refusing_stream{answer: given, failure: c.failure}
 			s := &Stream{reader: peer, writer: peer, requester: c.requester}
 			value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes("an upload")}, nil)
 			if refused := err == nil && value == sl.False; refused != c.refused {
 				t.Errorf("THE POINT: write.raw answered %v, %v; want False: %v", value, err, c.refused)
 			}
-			if peer.reset != c.reset {
-				t.Errorf("THE POINT: the stream was reset: %v, want %v", peer.reset, c.reset)
+			if peer.reset.Load() != c.reset {
+				t.Errorf("THE POINT: the stream was reset: %v, want %v", peer.reset.Load(), c.reset)
 			}
 			if c.refused && !c.reset {
 				var got map[string]any
@@ -408,5 +498,134 @@ func TestRefusedWriteKeepsTheAnswer(t *testing.T) {
 	s := &Stream{writer: &live_writer{}, requester: true}
 	if value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes("an upload")}, nil); err != nil || value != sl.True {
 		t.Errorf("CONTROL: a write the far end took answered %v, %v; want True", value, err)
+	}
+}
+
+// ending_writer is a peer's stream that records how its write side was ended:
+// "closed", which the far end reads as the end of the body, or "reset", which
+// it reads as an error.
+type ending_writer struct {
+	bytes.Buffer
+	ended string
+}
+
+func (w *ending_writer) CloseWrite() error {
+	w.ended = "closed"
+	return nil
+}
+func (w *ending_writer) Close() error {
+	if w.ended == "" {
+		w.ended = "closed"
+	}
+	return nil
+}
+func (w *ending_writer) Reset() error {
+	w.ended = "reset"
+	return nil
+}
+
+// TestWriteFailingBeforeSendingResets is #151: each stream file writer closed
+// its write side whenever it returned, so one that raised before sending a
+// byte - a bad argument, a missing file or upload - ended the body cleanly,
+// the far end took it as a whole empty file, and the Comptroller recorded a
+// 0-byte asset and answered 200. Each now resets the stream instead.
+func TestWriteFailingBeforeSendingResets(t *testing.T) {
+	thread, _ := read_file_thread(t)
+	user := principal_caller(thread)
+	app := principal_app(thread)
+	base := api_file_base(user, app)
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "photo.bin"), []byte("photo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	action := upload_action(t, "file", 1024)
+	uploading := upload_thread(user, app, action)
+
+	type call func(*Stream) (sl.Value, error)
+	file := func(args sl.Tuple, kwargs []sl.Tuple) call {
+		return func(s *Stream) (sl.Value, error) {
+			return s.sl_write_file(thread, sl.NewBuiltin("write.file", nil), args, kwargs)
+		}
+	}
+	upload := func(th *sl.Thread, args sl.Tuple, kwargs []sl.Tuple) call {
+		return func(s *Stream) (sl.Value, error) {
+			return s.sl_write_upload(th, sl.NewBuiltin("write.upload", nil), args, kwargs)
+		}
+	}
+	for name, c := range map[string]call{
+		"write.file of an invalid name":         file(sl.Tuple{sl.String("../photo.bin")}, nil),
+		"write.file of a missing file":          file(sl.Tuple{sl.String("absent.bin")}, nil),
+		"write.file from a negative offset":     file(sl.Tuple{sl.String("photo.bin")}, []sl.Tuple{{sl.String("offset"), sl.MakeInt(-1)}}),
+		"write.file from past the end":          file(sl.Tuple{sl.String("photo.bin")}, []sl.Tuple{{sl.String("offset"), sl.MakeInt(6)}}),
+		"write.upload outside an action":        upload(upload_thread(user, app, nil), sl.Tuple{sl.String("file")}, nil),
+		"write.upload of a field with no file":  upload(uploading, sl.Tuple{sl.String("photo")}, nil),
+		"write.upload of an index past the end": upload(uploading, sl.Tuple{sl.String("file")}, []sl.Tuple{{sl.String("index"), sl.MakeInt(1)}}),
+		"write.asset of a missing asset": func(s *Stream) (sl.Value, error) {
+			return s.sl_write_asset(thread, sl.NewBuiltin("write.asset", nil), sl.Tuple{sl.String("absent.png")}, nil)
+		},
+		"write.cache of a missing entry": func(s *Stream) (sl.Value, error) {
+			return s.sl_write_cache(thread, sl.NewBuiltin("write.cache", nil), sl.Tuple{sl.String("absent")}, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			destination := &ending_writer{}
+			s := &Stream{writer: destination, requester: true}
+			value, err := c(s)
+			if err == nil && value != sl.None {
+				t.Fatalf("CONTROL: the call answered %v without failing", value)
+			}
+			if destination.Len() != 0 {
+				t.Errorf("CONTROL: %d bytes went to the far end", destination.Len())
+			}
+			if destination.ended != "reset" {
+				t.Errorf("THE POINT: the stream was %q after the call sent nothing, so the far end reads an empty body; want reset", destination.ended)
+			}
+		})
+	}
+
+	// The control: a write that sends its body ends it cleanly, empty or not.
+	for name, c := range map[string]call{
+		"write.file":   file(sl.Tuple{sl.String("photo.bin")}, nil),
+		"write.upload": upload(uploading, sl.Tuple{sl.String("file")}, nil),
+	} {
+		destination := &ending_writer{}
+		s := &Stream{writer: destination, requester: true}
+		if value, err := c(s); err != nil || destination.Len() == 0 || destination.ended != "closed" {
+			t.Errorf("CONTROL: %s answered %v, %v, sent %d bytes and left the stream %q; want it closed", name, value, err, destination.Len(), destination.ended)
+		}
+	}
+}
+
+// TestSelfLoopFailedUploadLeavesNoFile is #151 end to end: market's upload of
+// a field with no file reached the Comptroller as a clean end of an empty
+// body, and its read.file stored an empty file. The far end now reads an error,
+// and read.file keeps nothing of a transfer that broke.
+func TestSelfLoopFailedUploadLeavesNoFile(t *testing.T) {
+	entity := upload_entity(t)
+	receiver := &User{UID: "u-uploads", Role: "administrator"}
+	stored := make(chan error, 1)
+	test_service(t, "uploadtest", "upload", func(e *Event) {
+		thread := upload_thread(receiver, &App{id: "uploadtest"}, nil)
+		_, err := e.stream.sl_read_file(thread, sl.NewBuiltin("read.file", nil), sl.Tuple{sl.String("asset.bin")}, nil)
+		stored <- err
+	})
+
+	s := upload_open(t, entity)
+	action := upload_action(t, "file", 1024)
+	if _, err := s.sl_write_upload(upload_thread(nil, &App{id: "market"}, action), sl.NewBuiltin("write.upload", nil), sl.Tuple{sl.String("photo")}, nil); err == nil {
+		t.Fatal("CONTROL: write.upload of a field with no file did not raise")
+	}
+	select {
+	case err := <-stored:
+		if err == nil {
+			t.Error("THE POINT: the far end's read.file took a body the sender never sent as a whole empty file")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the far end's read.file is still waiting 5s after the sender gave up")
+	}
+	if _, err := os.Stat(filepath.Join(api_file_base(receiver, &App{id: "uploadtest"}), "asset.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("THE POINT: the far end kept a file for a transfer that broke (%v)", err)
 	}
 }

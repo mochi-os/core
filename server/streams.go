@@ -278,6 +278,9 @@ type Stream struct {
 	requester bool
 	answered  atomic.Bool
 	settled   atomic.Bool
+	// severed records that this side has reset the stream (reset), so a write
+	// the reset breaks is not taken for the far end's refusal (refusal).
+	severed atomic.Bool
 }
 
 // stream_destination wraps the remote end of a copy so that a failure there
@@ -292,14 +295,29 @@ type stream_destination struct {
 	writer io.Writer
 	idle   time.Duration
 	failed error
+	// halted records that the far end's answer ended while the body was going
+	// (halt), and settled that the transfer is over, after which a halt does
+	// nothing. lock orders a halt against each piece's own deadline, which
+	// would otherwise put back the wait the halt cut short.
+	lock    sync.Mutex
+	halted  bool
+	settled bool
 }
 
 // stream_piece is how much of a write waits under one deadline.
 const stream_piece = 32 << 10
 
+// error_stream_answered is the failure of a write a halt stopped
+// (stream_destination.halt).
+var error_stream_answered = errors.New("the far end answered and ended before taking the whole body")
+
 func (d *stream_destination) Write(p []byte) (int, error) {
 	deadline, _ := d.writer.(interface{ SetWriteDeadline(time.Time) error })
 	if d.idle <= 0 || deadline == nil {
+		if d.stopped() {
+			d.failed = error_stream_answered
+			return 0, d.failed
+		}
 		n, err := d.writer.Write(p)
 		if err != nil {
 			d.failed = err
@@ -308,7 +326,16 @@ func (d *stream_destination) Write(p []byte) (int, error) {
 	}
 	written := 0
 	for written < len(p) {
-		_ = deadline.SetWriteDeadline(time.Now().Add(d.idle))
+		d.lock.Lock()
+		halted := d.halted
+		if !halted {
+			_ = deadline.SetWriteDeadline(time.Now().Add(d.idle))
+		}
+		d.lock.Unlock()
+		if halted {
+			d.failed = error_stream_answered
+			return written, d.failed
+		}
 		n, err := d.writer.Write(p[written:min(written+stream_piece, len(p))])
 		written += n
 		if err != nil {
@@ -317,6 +344,35 @@ func (d *stream_destination) Write(p []byte) (int, error) {
 		}
 	}
 	return written, nil
+}
+
+// halt stops the transfer at once: the far end's answer has ended, so it takes
+// no more of the body (stream_answer). A write waiting for the far end's credit
+// is woken by a deadline already past, and nothing after it is sent.
+func (d *stream_destination) halt() {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	if d.settled || d.halted {
+		return
+	}
+	d.halted = true
+	if w, ok := d.writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = w.SetWriteDeadline(time.Now())
+	}
+}
+
+func (d *stream_destination) stopped() bool {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	return d.halted
+}
+
+// settle ends the transfer for halt, reporting whether one stopped it.
+func (d *stream_destination) settle() bool {
+	d.lock.Lock()
+	defer d.lock.Unlock()
+	d.settled = true
+	return d.halted
 }
 
 // send copies source to the remote, marking the stream abandoned if it was the
@@ -335,30 +391,41 @@ func (d *stream_destination) Write(p []byte) (int, error) {
 // browser that is still reading. The call bounds the transfer instead
 // (stream_bound). An upload is sent with idle (write_raw).
 //
-// A failure the far end caused wraps error_stream_refused. A requester whose
-// far end closed or reset its side is not reset: that end takes no more, so it
+// A requester's body is sent with its read side watched (watch): a far end
+// that refuses the body before reading it answers and closes, and over yamux -
+// TCP, the WebSocket fallback, relays - that close tells the writer nothing,
+// since data for a closed stream is dropped without credit, so the write would
+// wait out its deadline. The end of the far end's answer says it instead, and
+// stops the write at once (halt), the answer held for the caller to read.
+//
+// A failure the far end caused wraps error_stream_refused (refusal). A
+// requester whose far end refused is not reset: that end takes no more, so it
 // cannot take part of the body for the whole of it, and the requester's read
-// side holds the answer it may have given first - a refusal of the upload. A
-// reset would discard it.
+// side holds the answer it gave - a refusal of the upload. A reset would
+// discard what of it has not arrived. Any other failure resets the stream,
+// and its caller raises: there is no answer to read.
 func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 	if s == nil || s.writer == nil {
 		return 0, fmt.Errorf("stream not open for writing")
 	}
 	s.answered.Store(false) // what is written now is the far end's to read (abandon)
 	destination := &stream_destination{writer: s.writer, idle: idle}
-	if idle > 0 {
-		defer stream_deadline_clear(s.writer)
-	}
+	answer := s.watch(destination.halt)
 	n, err := io.Copy(destination, source)
+	answer.arm(nil)
+	halted := destination.settle()
+	if idle > 0 || halted {
+		stream_deadline_clear(s.writer)
+	}
 	if err != nil {
 		if destination.failed != nil {
 			s.abandoned = true
 		}
-		refused := stream_refusal(destination.failed)
+		refused := s.refusal(destination.failed, halted)
 		if refused {
 			err = fmt.Errorf("%w: %w", error_stream_refused, err)
 		}
-		if !s.requester || !refused || deadline_exceeded(destination.failed) {
+		if !s.requester || !refused {
 			s.reset()
 		}
 	}
@@ -366,15 +433,25 @@ func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 }
 
 // error_stream_refused marks a transfer the far end stopped taking before it
-// had everything: it closed or reset its side, or stopped reading.
+// had everything: it answered and ended, or closed or reset its side.
 var error_stream_refused = errors.New("the far end stopped taking the stream")
 
-// stream_refusal reports whether failed, what a write to the far end answered,
-// is the far end's doing rather than this side's own refusal to send (the
-// outbound budget, which stream_writer answers before writing).
-func stream_refusal(failed error) bool {
+// refusal reports whether a transfer whose write to the far end failed with
+// failed was refused by the far end: its answer ended while the body was still
+// going (halted), or it closed or reset its side. Not refused: this side's
+// refusal to send (the outbound budget, which stream_writer answers before
+// writing), its own reset (stream_bound, at the call's limit), and a write that
+// waited out its deadline, on a far end that stopped reading without a word.
+// None of those leaves an answer to read.
+func (s *Stream) refusal(failed error, halted bool) bool {
 	var limited *RateLimitError
-	return failed != nil && !errors.As(failed, &limited)
+	if failed == nil || errors.As(failed, &limited) {
+		return false
+	}
+	if halted {
+		return true
+	}
+	return !s.severed.Load() && !deadline_exceeded(failed)
 }
 
 // refused reports whether a transfer this side asked for failed because the
@@ -401,6 +478,7 @@ var error_stream_reset = errors.New("stream reset")
 // unblocks.
 func (s *Stream) reset() {
 	if s != nil && s.writer != nil {
+		s.severed.Store(true)
 		stream_reset(s.writer)
 	}
 }
@@ -429,6 +507,201 @@ func stream_reset(writer io.Writer) {
 func stream_bound(t *sl.Thread, s *Stream) func() bool {
 	starlark_transfer_set(t)
 	return context.AfterFunc(starlark_context(t), s.reset)
+}
+
+// stream_window is how much of the far end's answer a requester holds unread
+// once it has sent a body (stream_answer): a peer's first receive window, room
+// for any answer given before a body is read, a refusal or a go-ahead.
+const stream_window = 256 << 10
+
+// stream_answer is a requester's read side once it has sent a body: a reader
+// of its own (pump) takes the far end's answer as it arrives, up to
+// stream_window of it unread, and the stream's reads take what it holds. So an
+// answer given while the body is still going is seen then, and its end - the
+// far end has finished, and over yamux has closed, dropping the rest of the
+// body unread - stops the write (arm). Only the end does: a far end may give a
+// go-ahead while the body goes and read it after. The pump reads with no
+// deadline and keeps what it reads, so a read the stream's own deadline cuts
+// short loses nothing, whatever the transport: the wait is this reader's.
+type stream_answer struct {
+	inner    io.ReadCloser
+	lock     sync.Mutex
+	held     []byte        // read from the far end, not yet by the stream
+	failed   error         // what ended the far end's sending, io.EOF its end; read once held is taken
+	closed   bool          // this side closed the read side
+	deadline time.Time     // the stream's read deadline, which bounds a wait for the pump
+	changed  chan struct{} // closed, and replaced, whenever any of the above changes
+	halt     func()        // what the answer's end calls while a body is sent
+}
+
+// watch has the far end's answer read as it arrives while this side sends a
+// body, calling halt if the answer ends first (stream_answer); the caller
+// disarms it, arm(nil), once the body is done. A requester's only: a
+// responder's far end reads its answer once it has sent its request.
+func (s *Stream) watch(halt func()) *stream_answer {
+	if s == nil || !s.requester || s.reader == nil {
+		return nil
+	}
+	answer, ok := s.reader.(*stream_answer)
+	if !ok {
+		answer = stream_answer_start(s.reader)
+		s.reader = answer
+		if s.segments != nil {
+			s.segments.reader = answer
+		}
+	}
+	answer.arm(halt)
+	return answer
+}
+
+// stream_answer_start begins reading inner's answer as it arrives.
+func stream_answer_start(inner io.ReadCloser) *stream_answer {
+	// The pump waits as long as the answer takes; the stream's deadlines bound
+	// the waits for what it reads instead.
+	if r, ok := inner.(interface{ SetReadDeadline(time.Time) error }); ok {
+		_ = r.SetReadDeadline(time.Time{})
+	}
+	r := &stream_answer{inner: inner, changed: make(chan struct{})}
+	go guard("stream_answer", func() { r.arrive(nil, io.ErrUnexpectedEOF) }, r.pump)
+	return r
+}
+
+// arm sets what the end of the answer calls while a body is sent, nil once it
+// is done. An answer that has already ended calls it at once.
+func (r *stream_answer) arm(halt func()) {
+	if r == nil {
+		return
+	}
+	r.lock.Lock()
+	r.halt = halt
+	ended := errors.Is(r.failed, io.EOF)
+	r.lock.Unlock()
+	if halt != nil && ended {
+		halt()
+	}
+}
+
+// pump reads the far end's answer as it arrives, while what is held has room
+// and the read side is open, until the far end ends.
+func (r *stream_answer) pump() {
+	buffer := make([]byte, stream_piece)
+	for {
+		r.lock.Lock()
+		for len(r.held) >= stream_window && !r.closed {
+			changed := r.changed
+			r.lock.Unlock()
+			<-changed
+			r.lock.Lock()
+		}
+		closed := r.closed
+		r.lock.Unlock()
+		if closed {
+			return
+		}
+		n, err := r.inner.Read(buffer)
+		r.arrive(buffer[:n], err)
+		if err != nil {
+			return
+		}
+	}
+}
+
+// arrive takes what a read of the far end gave: bytes to hold, and the error
+// that ended its sending, which calls halt when it is the answer's end.
+func (r *stream_answer) arrive(data []byte, err error) {
+	r.lock.Lock()
+	if !r.closed {
+		r.held = append(r.held, data...)
+	}
+	var halt func()
+	if err != nil && r.failed == nil {
+		r.failed = err
+		if errors.Is(err, io.EOF) {
+			halt = r.halt
+		}
+	}
+	r.signal()
+	r.lock.Unlock()
+	if halt != nil {
+		halt()
+	}
+}
+
+// signal wakes everyone waiting on a change. Called with the lock held.
+func (r *stream_answer) signal() {
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+// Read takes what the pump holds, waiting for it until the read deadline.
+func (r *stream_answer) Read(p []byte) (int, error) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	for {
+		switch {
+		case r.closed:
+			return 0, io.ErrClosedPipe
+		case len(p) == 0:
+			return 0, nil
+		case len(r.held) > 0:
+			n := copy(p, r.held)
+			r.held = r.held[n:]
+			if len(r.held) == 0 {
+				r.held = nil
+			}
+			r.signal() // room for the pump
+			return n, nil
+		case r.failed != nil:
+			return 0, r.failed
+		}
+		if !r.deadline.IsZero() && !time.Now().Before(r.deadline) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		changed, deadline := r.changed, r.deadline
+		r.lock.Unlock()
+		if deadline.IsZero() {
+			<-changed
+		} else {
+			timer := time.NewTimer(time.Until(deadline))
+			select {
+			case <-changed:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+		r.lock.Lock()
+	}
+}
+
+func (r *stream_answer) SetReadDeadline(t time.Time) error {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.deadline = t
+	r.signal()
+	return nil
+}
+
+// CloseRead closes the read side: what is held is dropped, as a transport
+// drops what it holds unread.
+func (r *stream_answer) CloseRead() error {
+	r.shut()
+	if c, ok := r.inner.(interface{ CloseRead() error }); ok {
+		return c.CloseRead()
+	}
+	return r.inner.Close()
+}
+
+func (r *stream_answer) Close() error {
+	r.shut()
+	return r.inner.Close()
+}
+
+func (r *stream_answer) shut() {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.closed = true
+	r.held = nil
+	r.signal()
 }
 
 var (
@@ -568,6 +841,20 @@ func (s *Stream) close_write() {
 		cw.CloseWrite()
 	} else {
 		s.writer.Close()
+	}
+}
+
+// finish ends the write side once a write builtin is done with it: closed, so
+// the far end reads the end of the body, once the builtin has begun sending it;
+// reset, so the far end reads an error, when the builtin gave up before sending
+// any of it - a bad argument, a missing file, an upload that would not open. A
+// clean end there told the far end the body was whole and empty, and an
+// upload's receiver stored an empty file.
+func (s *Stream) finish(sending bool) {
+	if sending {
+		s.close_write()
+	} else {
+		s.reset()
 	}
 }
 
@@ -827,9 +1114,9 @@ func (s *Stream) write_file(path string) (int64, error) {
 // digital asset in one write.raw), which one write deadline cut off while it was
 // still moving. Each piece waits at most the stream's write timeout. An upload's
 // receiver writes it to storage, handing credit back as fast as bytes arrive,
-// so a piece that waits that long means the receiver has stopped - as one that
-// answers before reading does: over yamux its close drops the rest unread
-// without telling the sender, who would otherwise wait out the whole call.
+// so a piece that waits that long means the receiver has stopped without a
+// word, and the write fails. One that answers before reading ends its answer
+// as it closes, which stops the write at once (send).
 func (s *Stream) write_raw(data []byte) error {
 	if s == nil || s.writer == nil {
 		return fmt.Errorf("stream not open for writing")
@@ -1080,8 +1367,12 @@ func (s *Stream) sl_read_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 		storage_remove(root, user.UID, file)
 		return sl_error(fn, "storage limit exceeded")
 	}
+	// Nor is what arrived of a transfer that broke kept: it is not the file,
+	// nothing resumes it, and a sender that reset before sending would leave
+	// an empty one.
 	if err != nil {
 		s.close_read()
+		storage_remove(root, user.UID, file)
 		return sl_error(fn, "unable to save file %q", file)
 	}
 
@@ -1104,7 +1395,8 @@ func (s *Stream) sl_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 
 // s.write.raw(data) -> bool: Send raw bytes without CBOR encoding. False when
 // the far end closed or refused the stream before taking them all, so the
-// caller reads its answer next
+// caller reads its answer next; raises when the transfer failed otherwise, as
+// against a far end that stopped reading without answering
 func (s *Stream) sl_write_raw(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <data: bytes>")
@@ -1132,9 +1424,11 @@ func (s *Stream) sl_write_raw(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 // writers. Sends per-user data file contents as raw bytes; returns bytes written.
 // s.write.file(file, offset=0) -> int | False: False when the far end closed or
 // refused the stream before taking the file, so the caller reads its answer
-// next. e.write.file, which answers a request, raises as before.
+// next; raises when the transfer failed otherwise. e.write.file, which answers
+// a request, raises as before.
 func (s *Stream) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	defer s.close_write()
+	sending := false
+	defer func() { s.finish(sending) }()
 	var file string
 	var offset int64
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "file", &file, "offset?", &offset); err != nil {
@@ -1195,6 +1489,7 @@ func (s *Stream) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 	stop := stream_bound(t, s)
 	defer stop()
 
+	sending = true
 	n, err := s.send(f, 0)
 	if s.refused(err) {
 		return sl.False, nil
@@ -1215,10 +1510,12 @@ func (s *Stream) sl_write_file(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwar
 // written, or False when the far end closed or refused the stream before taking
 // them all, so the caller reads its answer next. a.files(field) gives each
 // file's name, content type and size. Charged to the app's outbound stream
-// budget, as every stream write is. Raises outside an action, or for a field
-// with no such file
+// budget, as every stream write is. Raises outside an action, for a field with
+// no such file, or when the transfer failed otherwise, as against a far end
+// that stopped reading without answering
 func (s *Stream) sl_write_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	defer s.close_write()
+	sending := false
+	defer func() { s.finish(sending) }()
 	var field string
 	var index int
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "field", &field, "index?", &index); err != nil {
@@ -1251,6 +1548,7 @@ func (s *Stream) sl_write_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 	if timeout <= 0 {
 		timeout = 30
 	}
+	sending = true
 	n, err := s.send(source, time.Duration(timeout)*time.Second)
 	if s.refused(err) {
 		return sl.False, nil
@@ -1262,10 +1560,12 @@ func (s *Stream) sl_write_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 }
 
 // s.write.cache(name) -> int or None: Send a cache entry's bytes over the
-// stream, returning None on a cache miss so a responder can fill and retry.
+// stream, then close the write side; returns None on a cache miss, with the
+// stream reset so the far end does not take an empty body for the entry.
 // Used by byte-pull responders that keep a local cached copy.
 func (s *Stream) sl_write_cache(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	defer s.close_write()
+	sending := false
+	defer func() { s.finish(sending) }()
 	var name string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "name", &name); err != nil {
 		return sl_error(fn, "syntax: write.cache(name)")
@@ -1285,6 +1585,7 @@ func (s *Stream) sl_write_cache(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	stop := stream_bound(t, s) // bulk bytes, not computation - see sl_write_file
 	defer stop()
 
+	sending = true
 	n, err := s.send(f, 0)
 	if err != nil {
 		return sl_error(fn, "unable to send cache entry: %v", err)
@@ -1295,7 +1596,8 @@ func (s *Stream) sl_write_cache(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 // s.write.asset(path) -> int: Send the contents of a bundled app asset as raw
 // bytes, returns bytes written. Reads from the same filesystem as mochi.app.asset.*.
 func (s *Stream) sl_write_asset(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	defer s.close_write()
+	sending := false
+	defer func() { s.finish(sending) }()
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <path: string>")
 	}
@@ -1319,10 +1621,13 @@ func (s *Stream) sl_write_asset(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	stop := stream_bound(t, s) // bulk bytes, not computation - see sl_write_file
 	defer stop()
 
+	// Ended cleanly only once the file has gone: one that would not open sent
+	// nothing.
 	n, err := s.write_file(file)
 	if err != nil {
 		return sl_error(fn, "unable to send file")
 	}
+	sending = true
 
 	return sl.MakeInt64(n), nil
 }

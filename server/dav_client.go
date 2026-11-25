@@ -37,6 +37,10 @@ import (
 // so the object changed elsewhere), missing (no such object), large (an object
 // past the size cap), transport (the server could not be reached) and status
 // (an answer this client does not understand, with the status beside it).
+// A put or delete the server refuses with a 4xx whose body names a condition
+// code (RFC 4918 16, RFC 4791 5.3.2) carries it as precondition beside the
+// code, so an app can tell an object refused for good, a clash of UIDs or
+// data the server will not store, from a 409 to wait out.
 //
 // Every href the functions return is absolute, since a server may name its
 // collections on another host than the one the account addresses (iCloud
@@ -67,6 +71,10 @@ var api_caldav = sls.FromStringDict(sl.String("mochi.caldav"), sl.StringDict{
 // its own is capped at dav_client_object_maximum, the app's own ceiling.
 const dav_client_body_maximum = 16 << 20
 const dav_client_object_maximum = 1 << 20
+
+// dav_client_refusal_maximum bounds what is read of an answer of 400 or more,
+// read only for the condition code it names; a longer body names none.
+const dav_client_refusal_maximum = 4096
 
 // dav_client_multiget_maximum bounds the objects one multiget asks for.
 const dav_client_multiget_maximum = 100
@@ -116,10 +124,12 @@ type dav_client struct {
 	discovered  bool
 }
 
-// dav_client_error is a failure named by one of the codes above.
+// dav_client_error is a failure named by one of the codes above, with the
+// condition code a refusal's body named, if any.
 type dav_client_error struct {
-	code   string
-	status int
+	code         string
+	status       int
+	precondition string
 }
 
 func (e *dav_client_error) Error() string {
@@ -141,9 +151,53 @@ func dav_client_result(err error) map[string]any {
 		if failure.status != 0 {
 			out["status"] = failure.status
 		}
+		if failure.precondition != "" {
+			out["precondition"] = failure.precondition
+		}
 		return out
 	}
 	return map[string]any{"error": "transport"}
+}
+
+// dav_client_conditions are the namespaces whose elements in a DAV:error
+// body are condition codes: WebDAV's own, CalDAV's and CardDAV's. A server
+// may write its own elements there too: SabreDAV, behind Nextcloud and
+// Baikal, writes its version, exception class and message before any code.
+var dav_client_conditions = []string{"DAV:", "urn:ietf:params:xml:ns:caldav", "urn:ietf:params:xml:ns:carddav"}
+
+// dav_client_precondition is the condition code a refusal's body names: the
+// local name of the first element in a DAV:error document that is one,
+// no-uid-conflict for <C:no-uid-conflict/>. "" for any other body, for one
+// that is not well formed, and for one past dav_client_refusal_maximum.
+func dav_client_precondition(body []byte) string {
+	if len(body) == 0 || len(body) > dav_client_refusal_maximum {
+		return ""
+	}
+	var document struct {
+		XMLName  xml.Name `xml:"DAV: error"`
+		Children []struct {
+			XMLName xml.Name
+		} `xml:",any"`
+	}
+	if xml.Unmarshal(body, &document) != nil {
+		return ""
+	}
+	for _, child := range document.Children {
+		if slices.Contains(dav_client_conditions, child.XMLName.Space) && child.XMLName != (xml.Name{Space: "DAV:", Local: "responsedescription"}) {
+			return child.XMLName.Local
+		}
+	}
+	return ""
+}
+
+// dav_client_refusal gives a failure of a 4xx answer the condition code its
+// body names.
+func dav_client_refusal(err error, status int, body []byte) error {
+	var failure *dav_client_error
+	if status >= 400 && status < 500 && errors.As(err, &failure) {
+		failure.precondition = dav_client_precondition(body)
+	}
+	return err
 }
 
 // dav_client_for opens the client an account row describes. The row carries
@@ -338,7 +392,8 @@ func dav_client_same(a string, b string) bool {
 }
 
 // request issues one request, following redirects with the credential and
-// reading the answer up to limit bytes. Every hop must be one of the
+// reading the answer up to limit bytes, one of 400 or more up to
+// dav_client_refusal_maximum and no further. Every hop must be one of the
 // account's origins, and none after an https hop may be http; any other is
 // refused before it is made. An http hop whose https form is the account's
 // is made over https (upgrade). During discovery a redirect to another https
@@ -383,12 +438,18 @@ func (c *dav_client) request(ctx context.Context, method string, target string, 
 			current = next
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+		// An answer of 400 or more is read only for the condition code it
+		// names, past which its body names none, rather than failing large.
+		bound := limit
+		if response.StatusCode >= 400 {
+			bound = min(limit, dav_client_refusal_maximum)
+		}
+		data, err := io.ReadAll(io.LimitReader(response.Body, bound+1))
 		response.Body.Close()
 		if err != nil {
 			return 0, nil, nil, nil, dav_client_fail("transport", 0)
 		}
-		if int64(len(data)) > limit {
+		if int64(len(data)) > bound && response.StatusCode < 400 {
 			return 0, nil, nil, nil, dav_client_fail("large", 0)
 		}
 		return response.StatusCode, response.Header, data, current, nil
@@ -817,15 +878,15 @@ func (c *dav_client) put(ctx context.Context, href string, ics string, etag stri
 	} else {
 		headers["If-None-Match"] = "*"
 	}
-	status, header, _, _, err := c.request(ctx, "PUT", href, headers, ics, dav_client_body_maximum)
+	status, header, data, _, err := c.request(ctx, "PUT", href, headers, ics, dav_client_body_maximum)
 	if err != nil {
 		return "", err
 	}
 	if err := dav_client_status(status); err != nil {
-		return "", err
+		return "", dav_client_refusal(err, status, data)
 	}
 	if status < 200 || status >= 300 {
-		return "", dav_client_fail("status", status)
+		return "", dav_client_refusal(dav_client_fail("status", status), status, data)
 	}
 	if got := strings.TrimSpace(header.Get("ETag")); got != "" {
 		return got, nil
@@ -840,7 +901,7 @@ func (c *dav_client) delete(ctx context.Context, href string, etag string) error
 	if etag != "" {
 		headers["If-Match"] = etag
 	}
-	status, _, _, _, err := c.request(ctx, "DELETE", href, headers, "", 65536)
+	status, _, data, _, err := c.request(ctx, "DELETE", href, headers, "", 65536)
 	if err != nil {
 		return err
 	}
@@ -848,10 +909,10 @@ func (c *dav_client) delete(ctx context.Context, href string, etag string) error
 		return nil
 	}
 	if err := dav_client_status(status); err != nil {
-		return err
+		return dav_client_refusal(err, status, data)
 	}
 	if status < 200 || status >= 300 {
-		return dav_client_fail("status", status)
+		return dav_client_refusal(dav_client_fail("status", status), status, data)
 	}
 	return nil
 }
@@ -1097,7 +1158,7 @@ func api_caldav_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	return sl_encode(map[string]any{"objects": objects}), nil
 }
 
-// mochi.caldav.put(account, href, ics, etag="") -> dict: Write an object, over the version etag names or as a new one, answering {etag}, or {error}
+// mochi.caldav.put(account, href, ics, etag="") -> dict: Write an object, over the version etag names or as a new one, answering {etag}, or {error}, with precondition beside it when a 4xx answer's body names a condition code, such as no-uid-conflict
 func api_caldav_put(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	client, answer, err := caldav_account(t, fn, args)
 	if err != nil {
@@ -1117,7 +1178,7 @@ func api_caldav_put(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	return sl_encode(map[string]any{"etag": got}), nil
 }
 
-// mochi.caldav.delete(account, href, etag="") -> dict: Delete an object, the version etag names when given, answering {} or {error}
+// mochi.caldav.delete(account, href, etag="") -> dict: Delete an object, the version etag names when given, answering {} or {error}, with precondition beside it when a 4xx answer's body names a condition code
 func api_caldav_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	client, answer, err := caldav_account(t, fn, args)
 	if err != nil {

@@ -55,6 +55,9 @@ func setup_replication_test(t *testing.T) {
 	queue_returned_lock.Lock()
 	clear(queue_returned)
 	queue_returned_lock.Unlock()
+	local_dispatched_lock.Lock()
+	clear(local_releases)
+	local_dispatched_lock.Unlock()
 
 	// Registered after the data_dir restore so it runs before it: any
 	// /mochi/2 self-loop worker this test spawned has to be drained while the

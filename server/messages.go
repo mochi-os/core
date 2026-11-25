@@ -7,7 +7,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	sl "go.starlark.net/starlark"
@@ -341,18 +343,13 @@ func (m *Message) publish(allow_queue bool) {
 // send_later. Only the inline send to the primary peer, and the queue's
 // wake-up, run in the background.
 func (m *Message) send(bound time.Duration) error {
-	content := m.prepare()
+	w := &message_waiting{message: m, content: m.prepare(), attempt: message_attempt_send}
 	// Behind messages of its stream still waiting to be queued, it waits with
 	// them: queued now, it would take its place ahead of theirs.
-	if message_line_join(m, content) {
-		return nil
-	}
-	primary, wake, err := m.queue(content, bound)
-	if err != nil {
+	if joined, err := message_line_wait(w, bound); joined {
 		return err
 	}
-	m.release(message_attempt_send, primary, wake, content)
-	return nil
+	return w.write(bound)
 }
 
 // send_later queues a completed outgoing message in the background: for a
@@ -365,15 +362,17 @@ func (m *Message) send(bound time.Duration) error {
 // reported to the administrator. Its stream's messages are queued in the
 // order they were handed over (message_lines).
 func (m *Message) send_later() {
-	content := m.prepare()
-	message_line_add(&message_waiting{message: m, content: content, attempt: message_attempt_send}, true)
+	message_line_add(&message_waiting{message: m, content: m.prepare(), attempt: message_attempt_send}, true)
 }
 
 // message_lines holds, per stream (one sender to one recipient for one
 // service), the messages handed to send_later and not yet queued, in the order
-// they were handed over. One goroutine a stream queues them in that order, so
-// each takes its place in the stream (queue_place) after the ones handed over
-// before it, not in whatever order goroutines of their own would run.
+// they were handed over, and every message of the stream sent meanwhile, which
+// joins them rather than going ahead. One goroutine a stream queues them in
+// that order, so each takes its place in the stream (queue_place) after the
+// ones handed over before it, not in whatever order goroutines of their own
+// would run. A line holds the default lane alone (queue_priority): a message in
+// a lane of its own is a stream of its own.
 var (
 	message_lines      = map[string][]*message_waiting{}
 	message_lines_lock sync.Mutex
@@ -384,8 +383,29 @@ var (
 type message_waiting struct {
 	message *Message
 	content []byte
+	// attempt is the inline send to the primary peer a send or send_later
+	// makes once the message is queued, taken when it is handed over.
 	attempt func(*Message, string, []byte)
+	// fanout marks a broadcast's row, which makes no inline send: the queue is
+	// woken for it and its peer's Sender opened instead.
+	fanout bool
+	// deadline and done are a caller's, waiting for the message to be queued
+	// (message_line_wait): its write is bounded by the deadline, and how it
+	// ended is answered on done. A message queued in the background has
+	// neither, and waits out message_send_patience.
+	deadline time.Time
+	done     chan error
+	// taken is set, under message_lines_lock, once the line's runner has
+	// started on it.
+	taken bool
 }
+
+// error_message_waiting is a message whose caller stopped waiting for it before
+// its stream's line reached it: it was taken out of the line, unqueued.
+var error_message_waiting = errors.New("messages of its stream sent before it are still waiting to be queued")
+
+// error_message_fault is a message whose write faulted (guard).
+var error_message_fault = errors.New("fault while queueing")
 
 func message_line_key(m *Message) string {
 	return m.From + "\x00" + m.To + "\x00" + m.Service
@@ -409,15 +429,45 @@ func message_line_add(w *message_waiting, always bool) bool {
 	return true
 }
 
-// message_line_join puts m in its stream's line if the stream has one, for a
-// caller that would otherwise queue it at once.
-func message_line_join(m *Message, content []byte) bool {
-	return message_line_add(&message_waiting{message: m, content: content, attempt: message_attempt_send}, false)
+// message_line_wait puts w in its stream's line, if the stream has one, for a
+// caller that must not return before w is queued, and reports whether it did
+// and how the write ended. The caller waits for the line to queue w until bound
+// has passed: a message the line has not started on by then is taken out of
+// it, unqueued, with error_message_waiting, and one it has is waited for, its
+// write bounded by the same deadline.
+func message_line_wait(w *message_waiting, bound time.Duration) (bool, error) {
+	w.deadline = time.Now().Add(bound)
+	w.done = make(chan error, 1)
+	if !message_line_add(w, false) {
+		return false, nil
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case err := <-w.done:
+		return true, err
+	case <-timer.C:
+	}
+	key := message_line_key(w.message)
+	message_lines_lock.Lock()
+	if !w.taken {
+		line := message_lines[key]
+		if i := slices.Index(line, w); i >= 0 {
+			message_lines[key] = slices.Delete(line, i, i+1)
+		}
+		message_lines_lock.Unlock()
+		return true, error_message_waiting
+	}
+	message_lines_lock.Unlock()
+	return true, <-w.done
 }
 
 // message_line_run queues a stream's line, first to last, until it is empty. A
 // line stays registered while its last message is being queued, so a message
 // handed over meanwhile joins it rather than starting a second line beside it.
+// A message a caller waits for is answered how its write ended; one queued in
+// the background that queue.db still refuses after message_send_patience is
+// reported to the administrator.
 func message_line_run(key string) {
 	for {
 		message_lines_lock.Lock()
@@ -428,20 +478,65 @@ func message_line_run(key string) {
 			return
 		}
 		w := line[0]
+		w.taken = true
 		message_lines_lock.Unlock()
+		bound := message_send_patience
+		if w.done != nil {
+			bound = time.Until(w.deadline)
+		}
+		var err error
+		faulted := true
 		guard("message send", nil, func() {
-			m := w.message
-			primary, wake, err := m.queue(w.content, message_send_patience)
-			if err != nil {
-				warn("Messages unable to queue %s/%s %q from %q to %q: %v", m.Service, m.Event, m.ID, m.From, m.To, err)
-				return
-			}
-			m.release(w.attempt, primary, wake, w.content)
+			err = w.write(bound)
+			faulted = false
 		})
+		if faulted {
+			err = error_message_fault
+		}
+		if w.done != nil {
+			w.done <- err
+		} else if err != nil && !faulted {
+			m := w.message
+			warn("Messages unable to queue %s/%s %q from %q to %q: %v", m.Service, m.Event, m.ID, m.From, m.To, err)
+		}
 		message_lines_lock.Lock()
 		message_lines[key] = message_lines[key][1:]
 		message_lines_lock.Unlock()
 	}
+}
+
+// write queues the waiting message within bound - to its pinned peer, or to the
+// peers hosting its recipient (Message.queue) - and starts what follows it: the
+// inline send to the primary peer, or, for a pinned or fan-out row, which make
+// none, the queue's wake-up, and for a fan-out row its peer's Sender.
+func (w *message_waiting) write(bound time.Duration) error {
+	m := w.message
+	if m.target == "" {
+		primary, wake, err := m.queue(w.content, bound)
+		if err != nil {
+			return err
+		}
+		if !w.fanout {
+			m.release(w.attempt, primary, wake, w.content)
+			return nil
+		}
+		queue_wake()
+		if primary != "" {
+			messages_fanout_warm(primary)
+		}
+		return nil
+	}
+	if message_self_loop_dispatch(m, w.content, queue_priority(m.Service, m.Event)) {
+		return nil
+	}
+	if err := m.queue_routes([]queue_route{{id: m.ID, target: m.target}}, w.content, bound); err != nil {
+		return err
+	}
+	queue_wake()
+	if w.fanout && m.target != net_id {
+		messages_fanout_warm(m.target)
+	}
+	return nil
 }
 
 // prepare gives m its id and answers its encoded content.
@@ -505,7 +600,7 @@ func (m *Message) queue(content []byte, bound time.Duration) (string, bool, erro
 		local := *m
 		local.ID = uid()
 		local.target = net_id
-		if message_self_loop_dispatch(&local, content) {
+		if message_self_loop_dispatch(&local, content, queue_priority(m.Service, m.Event)) {
 			return "", false, nil
 		}
 		return "", true, m.queue_routes([]queue_route{{id: uid(), target: net_id}}, content, bound)
@@ -563,32 +658,28 @@ func (m *Message) queue_routes(routes []queue_route, content []byte, bound time.
 // open N streams to one peer and trip its rate limit. Latency is one tick (1s).
 // An error is the queue.db write's: nothing was queued.
 func (m *Message) send_peer(peer string) error {
-	m.target = peer
-	if m.ID == "" {
-		m.ID = uid()
-	}
-	content := cbor_encode(m.content)
-	if message_self_loop_dispatch(m, content) {
-		return nil
-	}
-	if err := queue_add_direct(m.ID, m.target, m.From, m.To, m.Service, m.Event, m.FromApp, m.Services, content, m.data, m.file, m.expires); err != nil {
-		return err
-	}
-	queue_wake()
-	return nil
+	return m.send_peer_priority(peer, queue_priority(m.Service, m.Event))
 }
 
 // send_peer_priority is send_peer with an explicit queue priority
 // override. Used by broadcast_resync to ship replay messages in the
 // priority_replay lane so they overtake live broadcast traffic in
-// the outbound queue.
+// the outbound queue. A message in the default lane, behind messages of its
+// stream still waiting in send_later's line, joins them, as send does, and is
+// queued once the line reaches it, within queue_add_timeout: queued now, it
+// would take its place ahead of theirs.
 func (m *Message) send_peer_priority(peer string, priority int) error {
 	m.target = peer
 	if m.ID == "" {
 		m.ID = uid()
 	}
 	content := cbor_encode(m.content)
-	if message_self_loop_dispatch(m, content) {
+	if priority == queue_priority(m.Service, m.Event) {
+		if joined, err := message_line_wait(&message_waiting{message: m, content: content}, queue_add_timeout); joined {
+			return err
+		}
+	}
+	if message_self_loop_dispatch(m, content, priority) {
 		return nil
 	}
 	if err := queue_add_direct_priority(m.ID, m.target, m.From, m.To, m.Service, m.Event, m.FromApp, m.Services, content, m.data, m.file, m.expires, priority); err != nil {
@@ -600,6 +691,22 @@ func (m *Message) send_peer_priority(peer string, priority int) error {
 
 // messages_fanout_open opens a Sender for a peer a fan-out has queued rows for.
 var messages_fanout_open = sender_start
+
+// messages_fanout_warm opens a Sender for a peer a fan-out has queued rows for,
+// in the background, unless it has one, one is opening, or the peer is known
+// silent or stalled: with none open the rows would wait for the queue manager,
+// which opens a batch of peers at a time and waits for the slowest.
+func messages_fanout_warm(peer string) {
+	if senders_has(peer) || senders_opening_has(peer) || peer_is_silent(peer) || peer_is_stalled(peer) {
+		return
+	}
+	open := messages_fanout_open
+	go guard("fan-out sender open", nil, func() {
+		if _, err := open(peer); err != nil {
+			debug("Fan-out: no Sender for peer %q: %v", peer, err)
+		}
+	})
+}
 
 // messages_fanout queues messages sharing one content, encoded once by the
 // caller, recipient after recipient: each to its pinned peer, or else to every
@@ -632,13 +739,15 @@ fanout:
 		if m.ID == "" {
 			m.ID = uid()
 		}
-		// Behind messages of its stream waiting in send_later's line, it joins
-		// them, so it is not queued ahead of them; still with no inline send.
-		if m.target == "" && message_line_add(&message_waiting{message: m, content: content, attempt: func(*Message, string, []byte) {}}, false) {
+		priority := queue_priority(m.Service, m.Event)
+		// Behind messages of its stream waiting in send_later's line, pinned or
+		// not, it joins them, so it is not queued ahead of them; still with no
+		// inline send, and the line wakes the queue for it.
+		if message_line_add(&message_waiting{message: m, content: content, fanout: true}, false) {
 			continue
 		}
 		if m.target != "" {
-			if !message_self_loop_dispatch(m, content) {
+			if !message_self_loop_dispatch(m, content, priority) {
 				if !add(m, m.ID, m.target) {
 					break
 				}
@@ -665,7 +774,7 @@ fanout:
 				local := *m
 				local.ID = uid()
 				local.target = peer
-				if !message_self_loop_dispatch(&local, content) && !add(m, uid(), peer) {
+				if !message_self_loop_dispatch(&local, content, priority) && !add(m, uid(), peer) {
 					break fanout
 				}
 				continue
@@ -686,18 +795,10 @@ fanout:
 	}
 	queue_wake()
 
-	// A peer with no Sender open would wait for the queue manager, which opens a
-	// batch of peers at a time and waits for the slowest. Open each here, in
-	// parallel as the inline sends did, so its pull_loop takes the rows at once.
+	// Each peer's Sender opened here, in parallel as the inline sends did, so
+	// its pull_loop takes the rows at once.
 	for peer := range cold {
-		if senders_has(peer) || senders_opening_has(peer) || peer_is_silent(peer) || peer_is_stalled(peer) {
-			continue
-		}
-		go guard("fan-out sender open", nil, func() {
-			if _, err := messages_fanout_open(peer); err != nil {
-				debug("Fan-out: no Sender for peer %q: %v", peer, err)
-			}
-		})
+		messages_fanout_warm(peer)
 	}
 }
 

@@ -277,7 +277,10 @@ replace github.com/emersion/go-webdav => ./third_party/go-webdav
 // marked "Changed for Mochi:" in third_party/rrule-go: an iterator that takes
 // at most a given number of steps (Bounded, rrule.go and rruleset.go), each day
 // a period examines one of them, so a rule that never matches cannot walk to
-// the year 9999 in one call; each BYxxx value kept once, BYYEARDAY looked up
+// the year 9999 in one call, and each time of day built for a rule or a period
+// and each date a set sorts one too, the rule's times built at its first walk
+// and a set's dates sorted once, its exception dates found by a search; each
+// BYxxx value kept once, BYYEARDAY looked up
 // and only the BYEASTER offsets that can mark a day read; and a BYEASTER
 // offset outside the year, a BYDAY ordinal past the weeks of a month, an
 // interval long enough to wrap and a start in the year 0 each read as the
@@ -289,5 +292,7 @@ replace github.com/teambition/rrule-go => ./third_party/rrule-go
 // "Changed for Mochi:" in third_party/go-ical: a parameter value is read in
 // one slice of its line rather than a byte at a time, each byte copying the
 // value so far (decoder.go); and a zone a date-time names is loaded from the
-// zone database once rather than at every value read (ical.go).
+// zone database once rather than at every value read, a full cache making
+// room for a new name, and the cache answers callers outside the package
+// (LoadLocation, ical.go).
 replace github.com/emersion/go-ical => ./third_party/go-ical

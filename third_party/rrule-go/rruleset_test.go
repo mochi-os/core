@@ -381,3 +381,61 @@ func TestRuleSetChangeDTStartTimezoneRespected(t *testing.T) {
 		}
 	}
 }
+
+// Changed for Mochi: a set sorts its dates once, a step each, not at every
+// walk, and a walk finds the exception dates at or after each occurrence by a
+// search: a query walks a series for each component and alarm it tests, and
+// each walk sorted 25,000 exception dates and stepped past every one before
+// the first occurrence, a millisecond for a few steps.
+func TestBoundedSetSortsItsDatesOnce(t *testing.T) {
+	start := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	r, err := NewRRule(ROption{Freq: DAILY, Count: 1, Dtstart: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := Set{}
+	set.RRule(r)
+	for i := 0; i < 25000; i++ {
+		set.ExDate(time.Date(1900, 1, 1, 9, 0, 0, 0, time.UTC).AddDate(0, 0, 25000-i))
+	}
+	steps := 1000000
+	began := time.Now()
+	for i := 0; i < 2000; i++ {
+		if value, ok := set.Bounded(&steps)(); !ok || value != start {
+			t.Fatalf("walk %d answered %v, %v", i, value, ok)
+		}
+	}
+	if elapsed := time.Since(began); elapsed > 300*time.Millisecond {
+		t.Errorf("THE POINT: 2,000 walks of a set of 25,000 exception dates took %v", elapsed)
+	}
+	if spent := 1000000 - steps; spent < 25000 || spent > 25000+2000*10 {
+		t.Errorf("THE POINT: 2,000 walks spent %d steps, want the dates charged once as they are sorted", spent)
+	}
+	// Too few steps to sort the dates answers nothing, and spends them.
+	fresh := Set{}
+	fresh.RRule(r)
+	fresh.SetExDates(set.GetExDate())
+	steps = 1000
+	if value, ok := fresh.Bounded(&steps)(); ok || steps != 0 {
+		t.Errorf("a set of 25,000 dates answered %v from 1,000 steps, %d left", value, steps)
+	}
+	// A date added after a walk is read by the next, and extra dates are
+	// each read once, those that are exception dates not at all.
+	set.ExDate(start)
+	if got := set.All(); len(got) != 0 {
+		t.Errorf("an exception date added after a walk: %v", got)
+	}
+	set.RDate(start.AddDate(0, 0, 3))
+	set.RDate(start.AddDate(0, 0, 2))
+	set.RDate(start.AddDate(0, 0, 3))
+	set.RDate(start)
+	set.RDate(time.Date(1900, 1, 2, 9, 0, 0, 0, time.UTC))
+	want := []time.Time{start.AddDate(0, 0, 2), start.AddDate(0, 0, 3)}
+	steps = 1000000
+	if got := all(set.Bounded(&steps)); !timesEqual(got, want) {
+		t.Errorf("extra dates = %v, want %v", got, want)
+	}
+	if got := set.All(); !timesEqual(got, want) {
+		t.Errorf("extra dates unbounded = %v, want %v", got, want)
+	}
+}

@@ -4052,13 +4052,14 @@ func TestBoundedEndsARuleThatNeverMatches(t *testing.T) {
 
 // Changed for Mochi: a period of millions of candidates, every second of
 // every day of a year, is cut off by its candidates rather than generated
-// whole before the first answer.
+// whole before the first answer, given steps for its 86,400 times of day and
+// a thousand more.
 func TestBoundedCountsCandidates(t *testing.T) {
 	r, err := NewRRule(ROption{Freq: YEARLY, Byhour: rang(0, 24), Byminute: rang(0, 60), Bysecond: rang(0, 60), Byyearday: rang(1, 367), Dtstart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	steps := 1000
+	steps := 86400 + 1000
 	next := r.Bounded(&steps)
 	if _, ok := next(); !ok {
 		t.Fatal("no first occurrence")
@@ -4268,5 +4269,111 @@ func TestEasterOutsideTheYear(t *testing.T) {
 	got := r.All()
 	if len(got) != 2 || got[0] != time.Date(2026, 4, 5, 0, 0, 0, 0, time.UTC) {
 		t.Errorf("easter = %v", got)
+	}
+}
+
+// shuffled is the values from 0 up to count in an order that is not sorted,
+// each once: stride and count share no factor.
+func shuffled(count, stride int) []int {
+	values := make([]int, count)
+	for i := range values {
+		values[i] = i * stride % count
+	}
+	return values
+}
+
+// Changed for Mochi: the times an hourly or minutely period holds are built
+// before any of its days is tested, so their building is charged a step a
+// time, before it is done. A rule whose days were all filtered out built and
+// sorted 3,600 times a day for three steps, in a zone whose year 1 makes each
+// time a scan of its transitions: minutes of one core for a budget of steps.
+func TestBoundedChargesEachPeriodsTimes(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	never := ROption{Freq: HOURLY, Bymonth: []int{2}, Bymonthday: []int{30}, Byminute: shuffled(60, 37), Bysecond: shuffled(60, 37), Dtstart: time.Date(1, 1, 1, 0, 0, 0, 0, berlin)}
+	began := time.Now()
+	if got, left := rruleWalk(t, "never", never, 30000); len(got) != 0 || left != 0 {
+		t.Errorf("an hourly rule that never matches answered %d occurrences and left %d of 30,000 steps", len(got), left)
+	}
+	if elapsed := time.Since(began); elapsed > 500*time.Millisecond {
+		t.Errorf("THE POINT: 30,000 steps of an hourly rule of 3,600 times a period took %v", elapsed)
+	}
+	// The first period's times are charged when they are built, and the
+	// next period's before its days are tested: reading the first period
+	// spends a step for each of its times twice over, and its candidates.
+	for _, c := range []struct {
+		name   string
+		option ROption
+		times  int
+	}{
+		{"hourly", ROption{Freq: HOURLY, Byminute: rang(0, 60), Bysecond: rang(0, 60)}, 3600},
+		{"minutely", ROption{Freq: MINUTELY, Bysecond: rang(0, 60)}, 60},
+	} {
+		c.option.Dtstart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		r, err := NewRRule(c.option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps := 1000000
+		next := r.Bounded(&steps)
+		for i := 0; i < c.times; i++ {
+			if value, ok := next(); !ok || value != c.option.Dtstart.Add(time.Duration(i)*time.Second) {
+				t.Fatalf("%s: occurrence %d = %v", c.name, i, value)
+			}
+		}
+		if spent := 1000000 - steps; spent < 3*c.times {
+			t.Errorf("THE POINT: %s: the first period of %d times spent %d steps, want its times charged as they are built", c.name, c.times, spent)
+		}
+	}
+}
+
+// Changed for Mochi: a rule's times of day are built at its first walk, a step
+// each, and once: when the rule was made they were built and sorted for no
+// step, 86,400 of them for a rule of every second, and again when the set
+// gave the rule its start, so an object of two thousand such rules took a
+// minute however small the budget.
+func TestBoundedChargesARulesTimes(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, berlin)
+	option := ROption{Freq: DAILY, Count: 1, Byhour: shuffled(24, 7), Byminute: shuffled(60, 37), Bysecond: shuffled(60, 37)}
+	began := time.Now()
+	for i := 0; i < 50; i++ {
+		r, err := NewRRule(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.DTStart(start)
+	}
+	if elapsed := time.Since(began); elapsed > 200*time.Millisecond {
+		t.Errorf("THE POINT: making 50 rules of 86,400 times took %v", elapsed)
+	}
+	option.Dtstart = start
+	r, err := NewRRule(option)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := 1000
+	if value, ok := r.Bounded(&steps)(); ok || steps != 0 {
+		t.Errorf("THE POINT: a rule of 86,400 times answered %v from 1,000 steps, %d left", value, steps)
+	}
+	steps = 100000
+	if value, ok := r.Bounded(&steps)(); !ok || value != start {
+		t.Errorf("a rule given steps for its times answered %v, want %v", value, start)
+	}
+	if spent := 100000 - steps; spent < 86400 {
+		t.Errorf("THE POINT: building 86,400 times spent %d steps", spent)
+	}
+	steps = 100000
+	r.Bounded(&steps)()
+	if spent := 100000 - steps; spent >= 86400 {
+		t.Errorf("a second walk spent %d steps, want the times built once", spent)
+	}
+	if got := r.All(); len(got) != 1 || got[0] != start {
+		t.Errorf("the rule's occurrences = %v", got)
 	}
 }

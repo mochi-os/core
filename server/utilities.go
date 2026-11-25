@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -429,10 +430,21 @@ func unzip(file string, destination string, maximum int64) error {
 	return nil
 }
 
-// Check if URL targets cloud metadata service (SSRF protection)
-func url_is_cloud_metadata(url string) bool {
-	return strings.Contains(url, "169.254.169.254") ||
-		strings.Contains(url, "metadata.google.internal")
+// url_is_cloud_metadata reports whether address names a cloud metadata
+// service (SSRF protection), by its host as dialled: in any case, with a
+// trailing dot, full-width dots or percent-encoding, and the IPv4 address in
+// IPv6 form too. One that cannot be parsed is judged by its text.
+func url_is_cloud_metadata(address string) bool {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		text := strings.ToLower(address)
+		return strings.Contains(text, "169.254.169.254") || strings.Contains(text, "metadata.google.internal")
+	}
+	host := url_host(parsed.Hostname())
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.Equal(net.IPv4(169, 254, 169, 254))
+	}
+	return host == "metadata.google.internal"
 }
 
 // url_allow_private permits outbound requests to loopback, private and

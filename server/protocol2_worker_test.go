@@ -329,7 +329,7 @@ func TestWorkerSelfLoopSharesTheRemoteKey(t *testing.T) {
 	// The local paths name the app by another of its services.
 	install_queue_dispatch_row(t, "loop-1", net_id, "", nil)
 	queue_send_self_loop_fast(&QueueEntry{ID: "loop-1", Target: net_id, ToEntity: recipient, Service: "loopalias", Event: "arrive"})
-	message_self_loop_dispatch(&Message{ID: "loop-2", To: recipient, Service: "loopalias", Event: "arrive", target: net_id}, nil)
+	message_self_loop_dispatch(&Message{ID: "loop-2", To: recipient, Service: "loopalias", Event: "arrive", target: net_id}, nil, priority_interactive)
 	r := &Receiver{peer: "12D3KooWLoop", replies: make(chan *Frame, 4), claimed: map[string]bool{}}
 	r.dispatch_message(&Frame{Type: frame_type_message, ID: "loop-3", To: recipient, Service: "loopapp", Event: "arrive"})
 

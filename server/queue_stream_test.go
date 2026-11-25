@@ -7,12 +7,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ncruces/go-sqlite3"
 )
 
 // The stream the tests queue on: one sender's messages to one recipient for one
@@ -340,6 +344,62 @@ func TestStreamResurrectKeepsHeldRowsHeld(t *testing.T) {
 	}
 }
 
+// TestStreamDeferAndResurrectGoInBatches: a silent peer's deferral and its
+// resurrection on reconnect were one UPDATE each over every pending row of the
+// target, holding queue.db's write lock while a large backlog was walked and
+// rewritten. Each now goes lane by lane, a batch at a time, and still reaches
+// every row: a run of held rows longer than a batch is read past, not again.
+func TestStreamDeferAndResurrectGoInBatches(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	saved := queue_batch
+	queue_batch = 2
+	t.Cleanup(func() { queue_batch = saved })
+
+	// One stream of five, its head and four held behind it; three streams of
+	// one, parked; and in another lane a stream of two and one of one.
+	for _, id := range []string{"a1", "a2", "a3", "a4", "a5"} {
+		stream_test_add_to(t, id, stream_test_peer, "a", "games", priority_interactive)
+	}
+	for _, id := range []string{"b1", "c1", "d1"} {
+		stream_test_add_to(t, id, stream_test_peer, id, "games", priority_interactive)
+	}
+	db.exec("update queue set status='parked' where id in ('b1', 'c1', 'd1')")
+	for _, id := range []string{"e1", "e2"} {
+		stream_test_add_to(t, id, stream_test_peer, "e", "games", priority_replay)
+	}
+	stream_test_add_to(t, "f1", stream_test_peer, "f", "games", priority_replay)
+	pending := []string{"a1", "a2", "a3", "a4", "a5", "e1", "e2", "f1"}
+
+	defers := stream_test_statements(t, db, queue_defer_query)
+	until := now() + 3600
+	queue_defer_target(stream_test_peer, until)
+	for _, id := range pending {
+		if row := stream_test_row(t, db, id); row.NextRetry < until {
+			t.Errorf("THE POINT: %s was not put off: due at %d, want %d", id, row.NextRetry, until)
+		}
+	}
+	if count := defers(); count < 4 {
+		t.Errorf("THE POINT: the deferral of eight rows in batches of two ran %d statements, want one per batch", count)
+	}
+
+	reads := stream_test_statements(t, db, queue_resurrect_batch_query)
+	queue_resurrect_peer(stream_test_peer)
+	for _, id := range []string{"a1", "b1", "c1", "d1", "e1", "f1"} {
+		if row := stream_test_row(t, db, id); row.Status != "pending" || row.NextRetry > now() {
+			t.Errorf("THE POINT: %s was not brought forward: %s, due at %d", id, row.Status, row.NextRetry)
+		}
+	}
+	for _, id := range []string{"a2", "a3", "a4", "a5", "e2"} {
+		if row := stream_test_row(t, db, id); row.NextRetry <= now() {
+			t.Errorf("%s, held behind its stream's head, was brought forward with it", id)
+		}
+	}
+	if count := reads(); count < 4 {
+		t.Errorf("THE POINT: the resurrection read the lanes in %d batches, want one per batch", count)
+	}
+}
+
 // TestSelfLoopDispatchWaitsBehindAQueuedRow: a message to a recipient of this
 // server's own goes to its worker directly, but not past a row of its stream
 // still queued here - one the worker had no room for, or one being retried -
@@ -357,11 +417,11 @@ func TestSelfLoopDispatchWaitsBehindAQueuedRow(t *testing.T) {
 	if err := queue_add_direct("queued", net_id, "", recipient, "streamapp", "arrive", "", nil, []byte{}, nil, "", 0); err != nil {
 		t.Fatal(err)
 	}
-	if message_self_loop_dispatch(&Message{ID: "direct", To: recipient, Service: "streamapp", Event: "arrive", target: net_id}, nil) {
+	if message_self_loop_dispatch(&Message{ID: "direct", To: recipient, Service: "streamapp", Event: "arrive", target: net_id}, nil, priority_interactive) {
 		t.Error("THE POINT: the message went to its worker ahead of the row of its stream still queued")
 	}
 	db_open("db/queue.db").exec("update queue set attempts=? where id='queued'", queue_order_attempts)
-	if !message_self_loop_dispatch(&Message{ID: "direct-2", To: recipient, Service: "streamapp", Event: "arrive", target: net_id}, nil) {
+	if !message_self_loop_dispatch(&Message{ID: "direct-2", To: recipient, Service: "streamapp", Event: "arrive", target: net_id}, nil, priority_interactive) {
 		t.Errorf("THE POINT: a row failed %d times, which holds its stream no longer, still kept the message from its worker", queue_order_attempts)
 	}
 }
@@ -481,20 +541,28 @@ func TestStreamStatementsSeekTheirRows(t *testing.T) {
 		values  []any
 		key     bool
 		holders int
+		// bound, for a read of due rows, is the range its seek must be bounded
+		// by: a seek on its leading columns alone reads every row past the due
+		// ones, the put-off rows behind each lane's due ones included.
+		bound string
 	}{
-		{"claim", queue_claim_query(3), append([]any{now()}, ids...), true, 2},
-		{"put off", queue_wait_query(3), ids, true, 4},
-		{"positions", queue_positions_query(3), ids, true, 0},
-		{"inline send", queue_sending_query, []any{now(), "a"}, true, 2},
-		{"next holder", queue_advance_query, []any{"f", "t", "s", 20, "p", 1}, false, 3},
-		{"next holders, no target", queue_advance_unrouted_query, []any{"f", "t", "s", 20, 1}, false, 3},
-		{"released stream", queue_release_query, []any{"f", "t", "s", "p"}, false, 3},
-		{"claim's due rows", queue_claim_due_query, []any{"p", now(), now(), 10}, false, 2},
-		{"due rows", queue_due_query, []any{20, now(), 10}, false, 2},
-		{"due count", queue_due_count, []any{20, now(), 10}, false, 0},
-		{"due held", queue_due_held, []any{20, now(), 10}, false, 2},
-		{"resurrect", queue_resurrect_query, []any{now(), "p", now()}, false, 2},
-		{"direct dispatch", queue_stream_waiting_query, []any{"f", "t", "s", "p"}, false, 1},
+		{"claim", queue_claim_query(3), append([]any{now()}, ids...), true, 2, ""},
+		{"put off", queue_wait_query(3), ids, true, 4, ""},
+		{"positions", queue_positions_query(3), ids, true, 0, ""},
+		{"inline send", queue_sending_query, []any{now(), "a"}, true, 2, ""},
+		{"next holder", queue_advance_query, []any{"f", "t", "s", 20, "p", 1}, false, 3, ""},
+		{"next holders, no target", queue_advance_unrouted_query, []any{"f", "t", "s", 20, 1}, false, 3, ""},
+		{"released stream", queue_release_query, []any{"f", "t", "s", "p"}, false, 3, ""},
+		{"claim's lanes", queue_claim_lane_query, []any{"p", 30}, false, 0, "priority<"},
+		{"claim's due rows", queue_claim_due_query, []any{"p", 20, now(), now(), 10}, false, 2, "next_retry<"},
+		{"due rows", queue_due_query, []any{20, now(), 10}, false, 2, "next_retry<"},
+		{"due count", queue_due_count, []any{20, now(), 10}, false, 0, "next_retry<"},
+		{"due held", queue_due_held, []any{20, now(), 10}, false, 2, "next_retry<"},
+		{"defer", queue_defer_query, []any{now(), "p", 20, now(), 10}, false, 0, "next_retry<"},
+		{"revive parked", queue_revive_query, []any{now(), "p", 10}, false, 0, "target=?"},
+		{"resurrect's batch", queue_resurrect_batch_query, []any{"p", 20, now(), 0, 10}, false, 0, "(next_retry,rowid)>"},
+		{"resurrect", queue_resurrect_query(3), append(append([]any{now()}, ids...), now()), true, 2, ""},
+		{"direct dispatch", queue_stream_waiting_query, []any{"f", "t", "s", "p"}, false, 1, ""},
 	} {
 		details := stream_test_plan(t, db, c.query, c.values...)
 		t.Logf("%s: %q", c.name, details)
@@ -513,6 +581,11 @@ func TestStreamStatementsSeekTheirRows(t *testing.T) {
 		}
 		if holders < c.holders {
 			t.Errorf("THE POINT: %s seeks queue_holders %d times, want %d: %v", c.name, holders, c.holders, details)
+		}
+		if c.bound != "" && !slices.ContainsFunc(details, func(detail string) bool {
+			return strings.HasPrefix(detail, "SEARCH queue ") && strings.Contains(detail, c.bound)
+		}) {
+			t.Errorf("THE POINT: %s does not bound its seek by %q: %v", c.name, c.bound, details)
 		}
 	}
 }
@@ -623,19 +696,27 @@ func TestStreamSendLaterKeepsCallOrder(t *testing.T) {
 		t.Errorf("THE POINT: in %d of 100 runs the second message sent took the earlier place", reversed)
 	}
 
-	// A send made behind a message still waiting in the line joins it.
-	message_lines_lock.Lock()
-	message_lines[message_line_key(&Message{From: stream_test_sender, To: stream_test_recipient, Service: "games"})] = []*message_waiting{}
-	message_lines_lock.Unlock()
+	// A send made behind a message still waiting in the line joins it, and
+	// returns once the line has queued it.
+	key, waited := stream_test_line(t)
 	waiting := message(stream_test_sender, stream_test_recipient, "games", "new")
 	waiting.ID = "waiting"
 	waiting.send_later()
 	direct := message(stream_test_sender, stream_test_recipient, "games", "move")
 	direct.ID = "direct"
-	if err := direct.send(time.Second); err != nil {
+	result := make(chan error, 1)
+	go func() { result <- direct.send(5 * time.Second) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for waited() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the send did not join the line")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go message_line_run(key)
+	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	go message_line_run(message_line_key(direct))
 	settled("waiting", "direct")
 	if place("direct") < place("waiting") {
 		t.Error("THE POINT: a send made while an earlier message of its stream waited to be queued went ahead of it")
@@ -765,10 +846,10 @@ func TestStreamLocalDispatchKeepsOrder(t *testing.T) {
 	send := func(id string) *Message {
 		return &Message{ID: id, From: stream_test_sender, To: recipient, Service: "orderapp", Event: "arrive", target: net_id}
 	}
-	if !message_self_loop_dispatch(send("first"), nil) {
+	if !message_self_loop_dispatch(send("first"), nil, priority_interactive) {
 		t.Fatal("CONTROL: the first message did not go to its worker directly")
 	}
-	if message_self_loop_dispatch(send("second"), nil) {
+	if message_self_loop_dispatch(send("second"), nil, priority_interactive) {
 		t.Fatal("THE POINT: the second message went to the worker behind the first, unanswered")
 	}
 	if err := queue_add_direct("second", net_id, stream_test_sender, recipient, "orderapp", "arrive", "", nil, []byte{}, nil, "", 0); err != nil {
@@ -1079,5 +1160,459 @@ func TestStreamSpentRowsAreHeldByNothing(t *testing.T) {
 	slices.Sort(claimed)
 	if fmt.Sprint(claimed) != "[b c]" {
 		t.Errorf("THE POINT: the claim took %v; want both revived rows past their attempts", claimed)
+	}
+}
+
+// stream_test_statements counts the statements db runs whose text is query,
+// from now to the end of the test: db's pool is cut to one connection, which a
+// trace watches.
+func stream_test_statements(t *testing.T, db *DB, query string) func() int {
+	t.Helper()
+	limit := db_connections["db/queue.db"]
+	db.internal.SetMaxOpenConns(1)
+	db.internal.SetMaxIdleConns(1)
+	var count atomic.Int64
+	watch := func(callback func(sqlite3.TraceEvent, any, any) error) {
+		conn, err := db.internal.Conn(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.Raw(func(driver any) error {
+			raw := driver.(interface{ Raw() *sqlite3.Conn }).Raw()
+			if callback == nil {
+				return raw.Trace(0, nil)
+			}
+			return raw.Trace(sqlite3.TRACE_STMT, callback)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	watch(func(_ sqlite3.TraceEvent, _ any, text any) error {
+		if text, _ := text.(string); text == query {
+			count.Add(1)
+		}
+		return nil
+	})
+	t.Cleanup(func() {
+		watch(nil)
+		db.internal.SetMaxOpenConns(limit)
+		db.internal.SetMaxIdleConns(limit)
+	})
+	return func() int { return int(count.Load()) }
+}
+
+// stream_test_queued waits for each of ids to be queued.
+func stream_test_queued(t *testing.T, db *DB, ids ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for db.integer("select count(*) from queue where id in ("+queue_marks(len(ids))+")", queue_any(ids)...) != len(ids) {
+		if time.Now().After(deadline) {
+			t.Fatalf("CONTROL: %v were not all queued", ids)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// stream_test_place is a queued row's place in its stream.
+func stream_test_place(db *DB, id string) int {
+	return db.integer("select sequence from queue where id=?", id)
+}
+
+// stream_test_line gives the stream's sender, recipient and service a line
+// with no runner, as one still queueing its first message has, and answers its
+// key and a count of the messages in it.
+func stream_test_line(t *testing.T) (string, func() int) {
+	t.Helper()
+	key := message_line_key(&Message{From: stream_test_sender, To: stream_test_recipient, Service: "games"})
+	message_lines_lock.Lock()
+	message_lines[key] = []*message_waiting{}
+	message_lines_lock.Unlock()
+	t.Cleanup(func() {
+		message_lines_lock.Lock()
+		delete(message_lines, key)
+		message_lines_lock.Unlock()
+	})
+	return key, func() int {
+		message_lines_lock.Lock()
+		defer message_lines_lock.Unlock()
+		return len(message_lines[key])
+	}
+}
+
+// stream_test_stub_sends stands in for the inline send and the fan-out's
+// Sender open, answering the peers opened.
+func stream_test_stub_sends(t *testing.T) chan string {
+	opened := make(chan string, 16)
+	attempt, open := message_attempt_send, messages_fanout_open
+	message_attempt_send = func(*Message, string, []byte) {}
+	messages_fanout_open = func(peer string) (*Sender, error) {
+		select {
+		case opened <- peer:
+		default:
+		}
+		return nil, error_sender_unreachable
+	}
+	t.Cleanup(func() { message_attempt_send, messages_fanout_open = attempt, open })
+	return opened
+}
+
+// TestStreamLocalAnswerReleasesOnlyWhatWasPutOff: a message handed to its
+// worker here ran a release of its stream on queue.db when it was answered,
+// on the worker goroutine that runs every handler of its user and app, whether
+// or not anything waited behind it: in the common case, a message alone in its
+// stream, a write transaction for every local delivery, waiting on queue.db's
+// write lock. Only an answer the self-loop drain put a row off for releases,
+// on the drain's next pass, which takes that row.
+func TestStreamLocalAnswerReleasesOnlyWhatWasPutOff(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	reset_workers(t)
+	defer reset_workers(t)
+	proceed := make(chan struct{})
+	defer close(proceed)
+	test_service(t, "answerapp", "arrive", func(*Event) { <-proceed })
+	recipient, _ := new_entity_keys(t)
+	db := queue_test_table()
+	releases := stream_test_statements(t, db, queue_release_query)
+	send := func(id string) *Message {
+		return &Message{ID: id, From: stream_test_sender, To: recipient, Service: "answerapp", Event: "arrive", target: net_id}
+	}
+	answer := func() {
+		t.Helper()
+		proceed <- struct{}{}
+		workers_drain_test(5 * time.Second)
+		if local_outstanding(stream_test_sender, recipient, "answerapp") {
+			t.Fatal("CONTROL: the message was not answered")
+		}
+	}
+
+	if !message_self_loop_dispatch(send("alone"), nil, priority_interactive) {
+		t.Fatal("CONTROL: the message did not go to its worker directly")
+	}
+	answer()
+	self_loop_pass()
+	if n := releases(); n != 0 {
+		t.Errorf("THE POINT: the answer to a message nothing waited behind ran %d releases of its stream", n)
+	}
+
+	if !message_self_loop_dispatch(send("first"), nil, priority_interactive) {
+		t.Fatal("CONTROL: the first message did not go to its worker directly")
+	}
+	if err := queue_add_direct("second", net_id, stream_test_sender, recipient, "answerapp", "arrive", "", nil, []byte{}, nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	self_loop_pass()
+	if second := stream_test_row(t, db, "second"); second.NextRetry <= now() {
+		t.Fatal("CONTROL: the self-loop drain did not put the second message off")
+	}
+	answer()
+	if n := releases(); n != 0 {
+		t.Errorf("THE POINT: the worker ran %d releases of its stream itself", n)
+	}
+	if claimed := self_loop_pass(); claimed != 1 || stream_test_row(t, db, "second").Status != "sending" {
+		t.Errorf("THE POINT: the drain's pass after the answer claimed %d rows; want the row it put off behind the message", claimed)
+	}
+	if n := releases(); n != 1 {
+		t.Errorf("the drain ran %d releases of the stream, want 1", n)
+	}
+}
+
+// TestStreamLocalFailureKeepsItsLane: a message for a recipient here sent in a
+// lane of its own, as a broadcast resync's request and replies are, goes to its
+// worker directly, and a transient failure there queued it again in the
+// default lane, ahead of the app's events and no longer ahead of its own
+// lane's rows. It is queued again in its own lane.
+func TestStreamLocalFailureKeepsItsLane(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	reset_workers(t)
+	defer reset_workers(t)
+	proceed := make(chan struct{})
+	defer close(proceed)
+	test_service(t, "laneapp", "arrive", func(*Event) {
+		<-proceed
+		panic("handler failure")
+	})
+	recipient, _ := new_entity_keys(t)
+	db := queue_test_table()
+	m := message(stream_test_sender, recipient, "laneapp", "arrive")
+	m.ID = "control"
+	if err := m.send_peer_priority(net_id, priority_control); err != nil {
+		t.Fatal(err)
+	}
+	if db.integer("select count(*) from queue where id='control'") != 0 {
+		t.Fatal("CONTROL: the message was queued, not handed to its worker")
+	}
+	proceed <- struct{}{}
+	stream_test_queued(t, db, "control")
+	if priority := db.integer("select priority from queue where id='control'"); priority != priority_control {
+		t.Errorf("THE POINT: the message sent in lane %d failed and was queued again in lane %d", priority_control, priority)
+	}
+}
+
+// TestStreamAdvanceKeepsAFailedRowsBackoff: a row of a stream that ends -
+// acknowledged, dropped, screened - let go the next row of its stream however
+// that row came to wait, so a head waiting out the backoff of its own failure
+// was made due at once and spent its attempts towards the cut faster than
+// retry_delays means to. The row ahead here held nothing - spent past
+// queue_order_attempts, or expired - so the head was never waiting on it. A
+// stream's release, after a local answer, keeps the backoff too.
+func TestStreamAdvanceKeepsAFailedRowsBackoff(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		ahead   string
+		head    string
+		expires int64
+		end     func(t *testing.T, db *DB)
+	}{
+		{"spent acknowledged", stream_test_peer, stream_test_peer, 0, func(t *testing.T, db *DB) {
+			db.exec("update queue set status='sending', attempts=? where id='ahead'", queue_order_attempts)
+			queue_settle(db, []string{"ahead"})
+		}},
+		{"spent dropped", stream_test_peer, stream_test_peer, 0, func(t *testing.T, db *DB) {
+			db.exec("update queue set status='sending', attempts=? where id='ahead'", queue_order_attempts)
+			queue_drop("ahead", fail_unsupported)
+		}},
+		{"expired screened", stream_test_peer, stream_test_peer, now() - 1, func(t *testing.T, db *DB) {
+			ahead := stream_test_row(t, db, "ahead")
+			queue_screen(db, db_open("db/users.db"), &ahead)
+		}},
+		{"unrouted expired screened", "", stream_test_peer, now() - 1, func(t *testing.T, db *DB) {
+			ahead := stream_test_row(t, db, "ahead")
+			queue_screen(db, db_open("db/users.db"), &ahead)
+		}},
+		{"released", "", "self", 0, func(t *testing.T, db *DB) {
+			db.exec("delete from queue where id='ahead'")
+			queue_release_stream(stream_test_sender, stream_test_recipient, "games", "self")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setup_replication_test(t)
+			db := queue_test_table()
+			if err := queue_add_direct_priority("ahead", c.ahead, stream_test_sender, stream_test_recipient, "games", "move", "", nil, []byte("move"), nil, "", c.expires, priority_interactive); err != nil {
+				t.Fatal(err)
+			}
+			stream_test_add(t, "head", c.head, priority_interactive)
+			queue_fail("head", "refused")
+			before := stream_test_row(t, db, "head")
+			if before.Attempts != 1 || before.NextRetry <= now() {
+				t.Fatalf("CONTROL: the head has %d attempts, due in %d s; want one and its backoff", before.Attempts, before.NextRetry-now())
+			}
+			c.end(t, db)
+			if head := stream_test_row(t, db, "head"); head.NextRetry != before.NextRetry {
+				t.Errorf("THE POINT: once the row ahead was %s the head waiting out its own failure is due in %d s, not %d", c.name, head.NextRetry-now(), before.NextRetry-now())
+			}
+		})
+	}
+}
+
+// TestStreamSendPeerJoinsTheLine: mochi.message.send.peer queued its message
+// at once, ahead of a message of its stream still waiting in send_later's line
+// to be queued, so the one sent second was delivered first. It joins the line,
+// and returns once it is queued.
+func TestStreamSendPeerJoinsTheLine(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_route(stream_test_peer)
+	stream_test_stub_sends(t)
+	key, waiting := stream_test_line(t)
+	first := message(stream_test_sender, stream_test_recipient, "games", "new")
+	first.ID = "first"
+	first.send_later()
+	pinned := message(stream_test_sender, stream_test_recipient, "games", "move")
+	pinned.ID = "pinned"
+	result := make(chan error, 1)
+	go func() { result <- pinned.send_peer(stream_test_peer) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for waiting() < 2 && db.integer("select count(*) from queue where id='pinned'") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the pinned message was neither queued nor put in the line")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go message_line_run(key)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("the pinned send failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pinned send did not return")
+	}
+	if db.integer("select count(*) from queue where id='pinned'") == 0 {
+		t.Error("THE POINT: the pinned send reported its message queued before it was")
+	}
+	stream_test_queued(t, db, "first", "pinned")
+	if stream_test_place(db, "pinned") < stream_test_place(db, "first") {
+		t.Error("THE POINT: a message sent to a peer took a place ahead of the message of its stream sent before it, still in its line")
+	}
+}
+
+// TestStreamPinnedFanoutJoinsTheLine: a broadcast's recipient pinned to a peer
+// was queued at once, ahead of a message of its stream still waiting in
+// send_later's line. It joins the line.
+func TestStreamPinnedFanoutJoinsTheLine(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_route(stream_test_peer)
+	stream_test_stub_sends(t)
+	key, _ := stream_test_line(t)
+	first := message(stream_test_sender, stream_test_recipient, "games", "new")
+	first.ID = "first"
+	first.send_later()
+	pinned := message(stream_test_sender, stream_test_recipient, "games", "post")
+	pinned.ID = "pinned"
+	pinned.target = stream_test_peer
+	messages_fanout([]*Message{pinned}, cbor_encode(map[string]any{}))
+	go message_line_run(key)
+	stream_test_queued(t, db, "first", "pinned")
+	if stream_test_place(db, "pinned") < stream_test_place(db, "first") {
+		t.Error("THE POINT: a pinned fan-out row took a place ahead of the message of its stream sent before it, still in its line")
+	}
+}
+
+// TestStreamLineWakesWhatItQueues: a fan-out row that joined its stream's line
+// was queued there with nothing woken: no wake-up for the Senders and no
+// Sender opened for its peer, so it waited for the next tick, and for the queue
+// manager to open one. The line wakes the queue and opens the peer's Sender.
+func TestStreamLineWakesWhatItQueues(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_route(stream_test_peer)
+	opened := stream_test_stub_sends(t)
+	key, _ := stream_test_line(t)
+	joined := message(stream_test_sender, stream_test_recipient, "games", "post")
+	joined.ID = "joined"
+	messages_fanout([]*Message{joined}, cbor_encode(map[string]any{}))
+	select {
+	case <-queue_wake_ch:
+	default:
+	}
+	select {
+	case peer := <-opened:
+		t.Fatalf("CONTROL: the fan-out opened %q for a row it left to the line", peer)
+	default:
+	}
+	go message_line_run(key)
+	stream_test_queued(t, db, "joined")
+	select {
+	case peer := <-opened:
+		if peer != stream_test_peer {
+			t.Errorf("the line opened a Sender for %q, want %q", peer, stream_test_peer)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("THE POINT: no Sender was opened for the peer of the row the line queued")
+	}
+	select {
+	case <-queue_wake_ch:
+	case <-time.After(2 * time.Second):
+		t.Error("THE POINT: the queue was not woken for the row the line queued")
+	}
+}
+
+// TestStreamSendInALineIsQueuedWhenItReturns: an action's send is queued
+// before it returns, so the message is held once the request ends. One that
+// joined its stream's line returned at once, with the message held only in
+// memory: lost with the process, or dropped by the line after
+// message_send_patience, the action told it had gone. It returns once the
+// message is queued; when the line does not reach it in time, an error, with
+// the message taken out of the line for the caller's send_later.
+func TestStreamSendInALineIsQueuedWhenItReturns(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_route(stream_test_peer)
+	stream_test_stub_sends(t)
+	key, _ := stream_test_line(t)
+	first := message(stream_test_sender, stream_test_recipient, "games", "new")
+	first.ID = "first"
+	first.send_later()
+
+	late := message(stream_test_sender, stream_test_recipient, "games", "move")
+	late.ID = "late"
+	err := late.send(200 * time.Millisecond)
+	if err == nil && db.integer("select count(*) from queue where id='late'") == 0 {
+		t.Error("THE POINT: send reported its message queued while it waited in its stream's line")
+	}
+	if err != nil {
+		message_lines_lock.Lock()
+		for _, w := range message_lines[key] {
+			if w.message.ID == "late" {
+				t.Error("THE POINT: the message send gave up on is still in its line, for the caller's send_later to queue a second time")
+			}
+		}
+		message_lines_lock.Unlock()
+	}
+
+	moving := message(stream_test_sender, stream_test_recipient, "games", "move")
+	moving.ID = "moving"
+	result := make(chan error, 1)
+	go func() { result <- moving.send(5 * time.Second) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		message_lines_lock.Lock()
+		joined := slices.ContainsFunc(message_lines[key], func(w *message_waiting) bool { return w.message.ID == "moving" })
+		message_lines_lock.Unlock()
+		if joined || db.integer("select count(*) from queue where id='moving'") == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the message was neither queued nor put in the line")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go message_line_run(key)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Errorf("THE POINT: with its line moving, send failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("send did not return")
+	}
+	if db.integer("select count(*) from queue where id='moving'") == 0 {
+		t.Error("THE POINT: send returned before its message was queued")
+	}
+	stream_test_queued(t, db, "first", "moving")
+	if stream_test_place(db, "moving") < stream_test_place(db, "first") {
+		t.Error("a send that joined its line took a place ahead of the message before it")
+	}
+}
+
+// TestStreamCleanupAdvancesEachStreamOnce: the hourly cleanup let go the row
+// behind each aged row with a write of its own, a thousand to a page, though
+// the aged rows of one stream all lead to the same next row: a week's backlog
+// aging out together after downtime cost a write transaction a row. Each
+// stream is advanced once, from its earliest aged row, which still lets go a
+// younger row at a place among the aged ones - a copy keeps its message's
+// place - and not the row held behind that one.
+func TestStreamCleanupAdvancesEachStreamOnce(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	insert := func(id string, sequence int, created int64) {
+		t.Helper()
+		db.exec("insert into queue (id, type, target, from_entity, to_entity, service, event, next_retry, created, priority, sequence) values (?, 'direct', ?, ?, ?, 'games', 'move', ?, ?, ?, ?)",
+			id, stream_test_peer, stream_test_sender, stream_test_recipient, now(), created, priority_interactive, sequence)
+	}
+	for i := range 20 {
+		insert(fmt.Sprintf("aged-%02d", i), 10*(i+1), now()-queue_age_maximum-10)
+	}
+	insert("young", 15, now())
+	insert("held", 1000, now())
+	stream_test_held(t, db, "young")
+	stream_test_held(t, db, "held")
+	advances := stream_test_statements(t, db, queue_advance_query)
+	queue_cleanup()
+	if n := db.integer("select count(*) from queue where id like 'aged-%'"); n != 0 {
+		t.Fatalf("CONTROL: %d aged rows are left", n)
+	}
+	if young := stream_test_row(t, db, "young"); young.NextRetry > now() {
+		t.Errorf("THE POINT: the young row at a place among the aged ones is still put off for %d s", young.NextRetry-now())
+	}
+	if held := stream_test_row(t, db, "held"); held.NextRetry <= now() {
+		t.Error("the row held behind the young one was let go")
+	}
+	if n := advances(); n != 1 {
+		t.Errorf("THE POINT: the cleanup of one stream's aged rows ran %d advances, want 1", n)
 	}
 }

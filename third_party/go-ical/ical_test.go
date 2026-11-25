@@ -3,6 +3,7 @@ package ical
 import (
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -454,5 +455,44 @@ func TestRecurrenceRuleRoundTrip(t *testing.T) {
 		t.Errorf("Props.RecurrenceRule() = %v", err)
 	} else if !reflect.DeepEqual(roption, recurrenceRule) {
 		t.Errorf("Props.RecurrenceRule() = %v, want %v", roption, recurrenceRule)
+	}
+}
+
+// Changed for Mochi: a full zone cache still admits a name, dropping another,
+// so text naming thousands of zones that do not exist cannot fill it for
+// good: every zone first met after that was loaded again at each value naming
+// it, until a restart.
+func TestZonesAdmitANameOnceFull(t *testing.T) {
+	empty := func() {
+		zones.Lock()
+		for name := range zones.loaded {
+			delete(zones.loaded, name)
+		}
+		zones.Unlock()
+	}
+	empty()
+	t.Cleanup(empty)
+	for i := 0; i < zonesMaximum; i++ {
+		if _, err := loadLocation("Nowhere/Junk" + strconv.Itoa(i)); err == nil {
+			t.Fatal("a zone the database does not hold loaded")
+		}
+	}
+	location, err := loadLocation("America/Lima")
+	if err != nil || location.String() != "America/Lima" {
+		t.Fatalf("loadLocation(America/Lima) = %v, %v", location, err)
+	}
+	zones.RLock()
+	_, cached := zones.loaded["America/Lima"]
+	size := len(zones.loaded)
+	zones.RUnlock()
+	if !cached {
+		t.Error("THE POINT: a zone met once the cache was full of names that do not exist was not kept")
+	}
+	if size > zonesMaximum {
+		t.Errorf("the cache holds %d names, more than %d", size, zonesMaximum)
+	}
+	// A caller reading zone names itself is answered from the same cache.
+	if again, err := LoadLocation("America/Lima"); err != nil || again != location {
+		t.Errorf("LoadLocation(America/Lima) = %p, %v, want the location kept, %p", again, err, location)
 	}
 }

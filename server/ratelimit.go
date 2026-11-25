@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -227,6 +228,29 @@ var (
 		window:  60,
 	}
 
+	// Same calls per app and target again, from strangers alone (remote_payer):
+	// one pool every anonymous visitor and event sender draws on, inside the
+	// breaker above. Addresses are cheap - an IPv6 /62 is four of the /64s an
+	// address is keyed on - so with a share each, four of them filled the
+	// breaker and every signed-in user of the app was refused that target, a
+	// marketplace's checkout with them. Drawn from here, strangers fill at most
+	// half of it. Two callers' shares, so one address cannot refuse every other
+	// visitor.
+	rate_limit_remote_stranger = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   1200,
+		window:  60,
+	}
+
+	// Strangers' calls per app across every target, below the app's total
+	// (rate_limit_remote) for the same reason: a public route that names its
+	// target lets one address fan out across five and fill that.
+	rate_limit_remote_strangers = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   1500,
+		window:  60,
+	}
+
 	// Bytes relayed out of a.write.stream, per app and CLIENT, 2GB per minute. In
 	// kilobytes: rate_limit_entry.count is an int and a byte count would overflow
 	// it. Keyed on the client, not the target, so it does not meter popularity.
@@ -327,9 +351,12 @@ func (r *rate_limiter) retry(key string) int {
 }
 
 // remote_rate_limit charges one outbound mochi.remote.* call against the
-// per-caller, per-target and per-app budgets, returning a *RateLimitError so
-// the caller answers 429. The target is an entity id, or a URL for peer -
-// whatever is about to be dialled.
+// per-caller, per-target and per-app budgets, and a stranger's against the
+// strangers' pools too, returning a *RateLimitError so the caller answers 429.
+// The target is an entity id or fingerprint, or a URL for peer - whatever is
+// about to be dialled. A call one budget refuses is given back to those it was
+// charged to first, so a caller retrying while the breaker is open does not
+// spend its own share on calls never made.
 func remote_rate_limit(t *sl.Thread, target string) error {
 	app, _ := t.Local("app").(*App)
 	if app == nil {
@@ -337,34 +364,81 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 		// no budget to charge and no untrusted caller to bound.
 		return nil
 	}
-	entity_key := app.id + "/" + target
-	caller := entity_key + "\n" + remote_caller(t)
-	if !rate_limit_remote_caller.allow(caller) {
-		return rate_limit_refuse(rate_limit_remote_caller, caller,
-			"remote calls per minute per target and caller")
+	entity_key := app.id + "/" + remote_target(target)
+	payer := remote_caller(t)
+	type charge struct {
+		limiter *rate_limiter
+		key     string
+		what    string
 	}
-	if !rate_limit_remote_entity.allow(entity_key) {
-		return rate_limit_refuse(rate_limit_remote_entity, entity_key,
-			"remote calls per minute per target")
+	charges := []charge{{rate_limit_remote_caller, entity_key + "\n" + payer.key, "remote calls per minute per target and caller"}}
+	if payer.stranger {
+		charges = append(charges,
+			charge{rate_limit_remote_stranger, entity_key, "remote calls per minute per target from strangers"},
+			charge{rate_limit_remote_strangers, app.id, "remote calls per minute from strangers"})
 	}
-	if !rate_limit_remote.allow(app.id) {
-		return rate_limit_refuse(rate_limit_remote, app.id, "remote calls per minute")
+	charges = append(charges,
+		charge{rate_limit_remote_entity, entity_key, "remote calls per minute per target"},
+		charge{rate_limit_remote, app.id, "remote calls per minute"})
+	for i, c := range charges {
+		if !c.limiter.allow(c.key) {
+			for _, charged := range charges[:i] {
+				charged.limiter.refund(charged.key)
+			}
+			return rate_limit_refuse(c.limiter, c.key, c.what)
+		}
 	}
 	return nil
 }
 
-// remote_caller is who an outbound remote call is charged to: the user the
-// call runs for, else the address of the client whose request it serves - an
-// anonymous visitor to a public route - else "", which every call made for no
-// one (a schedule, a sweep) shares.
-func remote_caller(t *sl.Thread) string {
+// remote_target is the key a call's target is charged under: one per entity
+// however the call spells it, since an entity id and its fingerprint dial the
+// same entity, so an id is keyed on its fingerprint; and one per server for a
+// URL, whose scheme, port and path mochi.remote.peer drops or defaults.
+func remote_target(target string) string {
+	if valid(target, "entity") {
+		return fingerprint(target)
+	}
+	if strings.HasPrefix(target, "p2p/") || valid(target, "fingerprint") {
+		return target
+	}
+	if host, err := domain_extract(remote_https(target)); err == nil {
+		return "https://" + host
+	}
+	return target
+}
+
+// remote_payer is who an outbound remote call is charged to. key names one
+// caller's share: "user <uid>", "address <prefix>", "sender <entity>", or ""
+// for calls made for no one (a schedule, a sweep), which share one. A
+// stranger is a caller this server holds no account for - an anonymous
+// visitor, or the sender of an event a handler answers - and draws on the
+// strangers' pools as well as its own share.
+type remote_payer struct {
+	key      string
+	stranger bool
+}
+
+// remote_caller is the payer for a call: the one carried into a service call
+// from the thread that made it, which the nested thread cannot tell; else an
+// event's sender, since a handler runs as the recipient and the calls a
+// stranger provokes would refuse the recipient's own; else the user the call
+// runs for; else the address of the client whose request it serves; else no
+// one.
+func remote_caller(t *sl.Thread) remote_payer {
+	if payer, ok := t.Local("payer").(remote_payer); ok {
+		return payer
+	}
+	if e, ok := t.Local("event").(*Event); ok && e != nil {
+		return remote_payer{key: "sender " + e.from, stranger: true}
+	}
 	if user := principal_caller(t); user != nil {
-		return "user " + user.UID
+		return remote_payer{key: "user " + user.UID}
 	}
 	if action, ok := t.Local("action").(*Action); ok && action != nil && action.web != nil {
-		return "address " + rate_limit_client_key(action.web)
+		return remote_payer{key: "address " + rate_limit_client_key(action.web), stranger: true}
 	}
-	return ""
+	return remote_payer{}
 }
 
 // spend charges n units against key's budget, for limiters metering a quantity
@@ -1011,6 +1085,7 @@ func ratelimit_manager() {
 		rate_limit_entity_create.cleanup()
 		rate_limit_remote_caller.cleanup()
 		rate_limit_remote_entity.cleanup()
+		rate_limit_remote_stranger.cleanup()
 		rate_limit_stream_client.cleanup()
 		rate_limit_stream_outbound.cleanup()
 		// Keyed on an app id, so bounded by what is installed. Swept anyway:
@@ -1018,6 +1093,7 @@ func ratelimit_manager() {
 		// each omission was deliberate.
 		rate_limit_refusal_log.cleanup()
 		rate_limit_remote.cleanup()
+		rate_limit_remote_strangers.cleanup()
 		rate_limit_stream_app.cleanup()
 	}
 }

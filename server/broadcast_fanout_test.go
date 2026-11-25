@@ -336,6 +336,21 @@ func TestBroadcastFanoutSurvivesAPanic(t *testing.T) {
 	broadcast_fanout("fanout-panic", []*Message{nil}, []byte("x"))
 	m := &Message{From: withdraw_test_entity(t), To: recipient, Service: "feeds", Event: "post/create", target: fanout_test_peer}
 	broadcast_fanout("fanout-panic", []*Message{m}, []byte("x"))
+	// The fan-out goes on past the row it queues, reading the server's peer
+	// id, which the test's cleanup resets: it is waited for first.
+	broadcast_fanouts_lock.Lock()
+	done := broadcast_fanouts["fanout-panic"]
+	broadcast_fanouts_lock.Unlock()
+	t.Cleanup(func() {
+		if done == nil {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the fan-out never finished")
+		}
+	})
 
 	queue := db_open("db/queue.db")
 	deadline := time.Now().Add(10 * time.Second)

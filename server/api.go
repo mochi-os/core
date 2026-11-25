@@ -438,6 +438,10 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if storage != nil {
 		s.set("storage", storage)
 	}
+	// Who the function's remote calls are charged to: the nested thread has no
+	// action to find an anonymous visitor's address in, nor the event whose
+	// sender provoked the call.
+	s.set("payer", remote_caller(t))
 	// The request's language, which a label resolves in for an anonymous caller.
 	if language, ok := t.Local("language").(string); ok && language != "" {
 		s.set("language", language)
@@ -1247,6 +1251,9 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	user, _ := principal_storage(t)
 	if idempotency_key != "" && app != nil && user != nil {
 		if cached := url_idempotency_lookup(user, app, idempotency_key); cached != nil {
+			if recorded, _ := cached["headers"].(map[string]string); recorded[url_idempotency_large] != "" {
+				return sl_encode(large), nil
+			}
 			if text, _ := cached["body"].(string); bounded && int64(len(text)) > limit {
 				return sl_encode(large), nil
 			}
@@ -1278,12 +1285,12 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	// Cache the response for future replays with the same key. Only when
 	// the request actually reached the server (StatusCode > 0) — network
 	// errors stay un-cached so the caller can retry. A body past the maximum
-	// is recorded as the 413 it is answered with, holding the bytes read,
-	// which a replay under the same maximum answers as large again; one
-	// without it gets the 413, never a 200 holding part of the body.
+	// is recorded as the answer it was given, too large, which every replay
+	// answers again whatever its maximum: never a 200 holding part of the
+	// body, nor a 413 that reads as the remote's own refusal.
 	if idempotency_key != "" && app != nil && user != nil && r.StatusCode > 0 {
 		if oversized {
-			url_idempotency_store(user, app, idempotency_key, http.StatusRequestEntityTooLarge, map[string]string{}, data)
+			url_idempotency_store(user, app, idempotency_key, http.StatusRequestEntityTooLarge, map[string]string{url_idempotency_large: "true"}, nil)
 		} else {
 			url_idempotency_store(user, app, idempotency_key, r.StatusCode, header_to_map(r.Header), data)
 		}
@@ -1296,6 +1303,11 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 }
 
 const url_idempotency_ttl int64 = 3600 // 1 hour
+
+// url_idempotency_large is the header an answer refused as too large is
+// recorded under in the idempotency cache. No HTTP header name holds a space,
+// so no remote answer can carry it.
+const url_idempotency_large = " large"
 
 // idempotency_setup lays the per-app `idempotency` cache table in the app
 // system DB (app.db), part of system_upgrade_1.

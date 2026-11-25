@@ -37,34 +37,71 @@ const (
 	pipe_answer  = 1
 )
 
-// pipe_loop is what the two pipes of a self-loop know of each other: the bytes
-// each direction's writer has offered that its reader has not taken. A pipe
-// holds nothing, so a write waits until its reader takes every byte, and two
-// ends each writing to the other wait on each other until a write deadline: a
-// handler answering a request whose body is still being sent to it, as an
-// upload's receiver answers a refusal before reading the upload. Over a peer's
-// stream the answer waits in the stream's window and the handler's return
-// closes the stream under the sender. Here, once both directions hold bytes
-// the far end gives way: refuse closes its read side, the near end's write
-// fails at once, and the answer goes through. Each end runs one script or
-// handler, which either reads or writes, so two writes outstanding at once can
-// only be that wait.
+// pipe_window is how much of its answer a self-loop's handler may write that
+// the requester has not read, as a peer's stream window holds it: room for any
+// answer a handler gives before it reads a request's body, a refusal or a
+// go-ahead.
+const pipe_window = 256 << 10
+
+// pipe_loop is what the two pipes of a self-loop know of each other. A pipe
+// holds nothing, so a handler writing to a requester still writing a body to
+// it would wait for the requester to read, and the requester for the handler,
+// until a write deadline. Over a peer's stream the answer waits in the
+// stream's window and the handler goes on: to read the body after a go-ahead,
+// or to return after a refusal, which closes the stream under the requester,
+// whose write fails and who reads the answer. The answer direction here has a
+// window too (pipe_window): the handler's writes go into it at once, and a
+// pump passes them to the pipe as the requester reads. Only an answer that
+// fills the window while the requester is writing leaves each end waiting on
+// the other, and then the far end gives way: refuse closes its read side, the
+// requester's write fails at once, and the answer goes through.
 type pipe_loop struct {
-	lock    sync.Mutex
+	lock sync.Mutex
+	// The bytes each direction's writer has offered that its reader has not
+	// taken: for the answer, what is in the window or the pipe.
 	held    [2]int64
 	refuse  func()
 	refused bool
+	// The window: what the pump has still to pass on, whether a write waits
+	// for room, and how it ended - closed by the handler, passed on before
+	// the pipe closes, or failed, by a reset or a requester that stopped
+	// reading. order keeps the handler's writes whole and in turn.
+	queue   [][]byte
+	waiting bool
+	closed  bool
+	failed  error
+	pumping bool
+	wake    chan struct{}
+	room    chan struct{}
+	order   sync.Mutex
 }
 
-// offer records a write of n bytes starting in direction, giving way when the
-// other direction already holds bytes.
+// pipe_signal wakes whoever waits on c, without waiting itself.
+func pipe_signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+// prepare makes the window's signals, which a loop made as a literal lacks.
+// Called with the lock held.
+func (l *pipe_loop) prepare() {
+	if l.wake == nil {
+		l.wake = make(chan struct{}, 1)
+		l.room = make(chan struct{}, 1)
+	}
+}
+
+// offer records a request write of n bytes starting, giving way when the
+// handler's answer waits for room in the window.
 func (l *pipe_loop) offer(direction int, n int64) {
 	if l == nil {
 		return
 	}
 	l.lock.Lock()
 	l.held[direction] += n
-	stuck := !l.refused && l.held[pipe_request] > 0 && l.held[pipe_answer] > 0
+	stuck := !l.refused && l.held[pipe_request] > 0 && l.waiting
 	if stuck {
 		l.refused = true
 	}
@@ -75,14 +112,159 @@ func (l *pipe_loop) offer(direction int, n int64) {
 }
 
 // take records n bytes of direction that a read took, or that a write gave up
-// on.
+// on; for the answer, room in the window.
 func (l *pipe_loop) take(direction int, n int64) {
 	if l == nil || n <= 0 {
 		return
 	}
 	l.lock.Lock()
 	l.held[direction] -= n
+	l.prepare()
+	room := l.room
 	l.lock.Unlock()
+	if direction == pipe_answer {
+		pipe_signal(room)
+	}
+}
+
+// send puts the handler's write into the window for the pump to pass on,
+// waiting while the window is full, as long as the write's deadline allows.
+func (l *pipe_loop) send(w *pipe_writer, p []byte) (int, error) {
+	l.order.Lock()
+	defer l.order.Unlock()
+	w.mu.Lock()
+	deadline := w.deadline
+	w.mu.Unlock()
+
+	written := 0
+	for {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return written, os.ErrDeadlineExceeded
+		}
+		l.lock.Lock()
+		l.prepare()
+		if l.failed != nil || l.closed {
+			failed := l.failed
+			l.lock.Unlock()
+			if failed == nil {
+				failed = io.ErrClosedPipe
+			}
+			return written, failed
+		}
+		if written == len(p) {
+			l.lock.Unlock()
+			return written, nil
+		}
+		if room := pipe_window - l.held[pipe_answer]; room > 0 {
+			n := int(min(room, int64(len(p)-written)))
+			l.queue = append(l.queue, append([]byte(nil), p[written:written+n]...))
+			l.held[pipe_answer] += int64(n)
+			written += n
+			if !l.pumping {
+				l.pumping = true
+				go l.pump(w.PipeWriter)
+			}
+			wake := l.wake
+			l.lock.Unlock()
+			pipe_signal(wake)
+			continue
+		}
+
+		// Full: the requester is not reading. Writing, it never will.
+		l.waiting = true
+		stuck := !l.refused && l.held[pipe_request] > 0
+		if stuck {
+			l.refused = true
+		}
+		room := l.room
+		l.lock.Unlock()
+		if stuck && l.refuse != nil {
+			l.refuse()
+		}
+		var timer *time.Timer
+		var expiry <-chan time.Time
+		if !deadline.IsZero() {
+			timer = time.NewTimer(time.Until(deadline))
+			expiry = timer.C
+		}
+		select {
+		case <-room:
+		case <-expiry:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		l.lock.Lock()
+		l.waiting = false
+		l.lock.Unlock()
+	}
+}
+
+// pump passes the window to the pipe as the requester reads it, and closes the
+// pipe once the handler has closed its side and everything has gone.
+func (l *pipe_loop) pump(writer *io.PipeWriter) {
+	for {
+		l.lock.Lock()
+		for len(l.queue) == 0 && !l.closed && l.failed == nil {
+			wake := l.wake
+			l.lock.Unlock()
+			<-wake
+			l.lock.Lock()
+		}
+		if l.failed != nil || len(l.queue) == 0 {
+			drained := l.failed == nil
+			l.pumping = false
+			l.lock.Unlock()
+			if drained {
+				writer.Close()
+			}
+			return
+		}
+		chunk := l.queue[0]
+		l.queue[0] = nil
+		l.queue = l.queue[1:]
+		l.lock.Unlock()
+
+		if _, err := writer.Write(chunk); err != nil {
+			l.lock.Lock()
+			if l.failed == nil {
+				l.failed = err
+			}
+			l.queue = nil
+			l.pumping = false
+			room := l.room
+			l.lock.Unlock()
+			pipe_signal(room)
+			return
+		}
+	}
+}
+
+// end closes the handler's side of the window: cleanly once the pump has passed
+// on what it holds, as a peer's stream delivers what was sent before its end;
+// with failure, a reset, at once, discarding it.
+func (l *pipe_loop) end(writer *io.PipeWriter, failure error) error {
+	l.lock.Lock()
+	l.prepare()
+	l.closed = true
+	if failure != nil {
+		if l.failed == nil {
+			l.failed = io.ErrClosedPipe
+		}
+		l.queue = nil
+	}
+	pumping := l.pumping
+	wake, room := l.wake, l.room
+	l.lock.Unlock()
+	pipe_signal(wake)
+	pipe_signal(room)
+	if failure != nil {
+		return writer.CloseWithError(failure)
+	}
+	if !pumping {
+		return writer.Close()
+	}
+	return nil
 }
 
 func (r *pipe_reader) SetReadDeadline(t time.Time) error {
@@ -138,7 +320,34 @@ func (r *pipe_reader) Read(p []byte) (int, error) {
 	}
 }
 
+// window reports whether w writes a self-loop's answer, which goes through the
+// loop's window (pipe_window).
+func (w *pipe_writer) window() bool {
+	return w.loop != nil && w.direction == pipe_answer
+}
+
+// Close ends the write side; an answer's once what its window holds has gone.
+func (w *pipe_writer) Close() error {
+	if w.window() {
+		return w.loop.end(w.PipeWriter, nil)
+	}
+	return w.PipeWriter.Close()
+}
+
+// CloseWithError ends the write side so the reader reads err, as a reset does,
+// discarding what an answer's window holds.
+func (w *pipe_writer) CloseWithError(err error) error {
+	if w.window() {
+		return w.loop.end(w.PipeWriter, err)
+	}
+	return w.PipeWriter.CloseWithError(err)
+}
+
 func (w *pipe_writer) Write(p []byte) (int, error) {
+	if w.window() {
+		return w.loop.send(w, p)
+	}
+
 	w.mu.Lock()
 	d := w.deadline
 	w.mu.Unlock()

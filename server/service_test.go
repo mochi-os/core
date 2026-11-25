@@ -36,6 +36,9 @@ def function_name(context):
 
 def function_revoke(context):
     return mochi.token.delete("mochi-absent")
+
+def function_ping(context):
+    return mochi.remote.ping("Comptroll")
 `
 
 // service_test_apps registers a providing app with one function of each kind
@@ -61,6 +64,7 @@ func service_test_apps(t *testing.T) (provider *App, caller *App) {
 		"mark":   {Function: "function_mark", Open: true},
 		"name":   {Function: "function_name", Open: true},
 		"revoke": {Function: "function_revoke", Open: true},
+		"ping":   {Function: "function_ping", Open: true},
 	}}
 	av.Architecture.Engine = "starlark"
 	av.Architecture.Version = 4
@@ -207,6 +211,48 @@ func TestServiceCallCarriesTheLanguage(t *testing.T) {
 	got, err := service_test_call(thread, "name")
 	if err != nil || got != sl.String(want) {
 		t.Errorf("THE POINT: the function named the permission %v, %v; want %q in the caller's language", got, err, want)
+	}
+}
+
+// TestServiceCallChargesTheCallersRemoteCalls is #150: a service function's
+// thread has no action and no event, so a remote call an anonymous visitor
+// reached through one was charged to the share every schedule and sweep of the
+// app uses, and one an event's sender provoked to the recipient. Who pays is
+// carried across the call.
+func TestServiceCallChargesTheCallersRemoteCalls(t *testing.T) {
+	_, caller := service_test_apps(t)
+	recipient := create_permission_test_user(t, "u-recipient")
+	remote_limit_reset()
+	t.Cleanup(remote_limit_reset)
+
+	visitor := remote_limit_visitor(caller.id, "203.0.113.9")
+	handler := create_test_thread(recipient, caller)
+	handler.SetLocal("event", &Event{from: "1stranger"})
+	for name, c := range map[string]struct {
+		thread *sl.Thread
+		payer  string
+	}{
+		"an anonymous visitor": {visitor, "address 203.0.113.9"},
+		"an event's sender":    {handler, "sender 1stranger"},
+		"a signed-in user":     {create_test_thread(recipient, caller), "user u-recipient"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := service_test_call(c.thread, "ping"); err != nil {
+				t.Fatalf("the call failed: %v", err)
+			}
+			rate_limit_remote_caller.lock.Lock()
+			_, charged := rate_limit_remote_caller.entries["provider/Comptroll\n"+c.payer]
+			rate_limit_remote_caller.lock.Unlock()
+			if !charged {
+				t.Errorf("THE POINT: the function's remote call was not charged to %q", c.payer)
+			}
+		})
+	}
+	rate_limit_remote_caller.lock.Lock()
+	_, shared := rate_limit_remote_caller.entries["provider/Comptroll\n"]
+	rate_limit_remote_caller.lock.Unlock()
+	if shared {
+		t.Error("THE POINT: a call was charged to the share calls made for no one use")
 	}
 }
 

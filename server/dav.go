@@ -1425,10 +1425,11 @@ func dav_query_filters(filter *caldav.CompFilter) int {
 // times and dates in the owner's zone, and walks each rule within a budget, an
 // object's share and the query's in all. The columns read floating times in
 // UTC, so for an owner in any other zone the range the app is asked for is a
-// day wider each way, more than any zone's offset. An object it cannot read
-// is left out of the answer rather than failing the query; one whose tests
-// the budget runs out on is in it, since the client then fetches and reads it,
-// where one left out would be taken as gone.
+// day wider each way, more than any zone's offset, and for one in UTC a second
+// wider each way. An object it cannot read is left out of the answer rather
+// than failing the query; one whose tests the budget runs out on is in it,
+// since the client then fetches and reads it, where one left out would be
+// taken as gone.
 func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query *caldav.CalendarQuery) ([]caldav.CalendarObject, error) {
 	kind, collection, _, err := b.parse(p)
 	if err != nil {
@@ -1446,7 +1447,11 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 	}
 	extra := Map{}
 	if start, finish, ok := dav_query_range(&query.CompFilter); ok {
-		widen := time.Duration(0)
+		// A second at least: the calendars app shipped as 2.8 keeps an
+		// object only when it finishes after the start it is given, so one
+		// with no length at the range's start, which matches, never reached
+		// the query.
+		widen := time.Second
 		if loc != time.UTC {
 			widen = ical_margin
 		}

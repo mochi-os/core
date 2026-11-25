@@ -4687,13 +4687,21 @@ func db_upgrade_44() {
 	queue.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<7")
 }
 
+// schedule_sequence_floor is where db_upgrade_45 starts the schedule table's
+// ids.
+const schedule_sequence_floor = 1 << 32
+
 // db_upgrade_45 rebuilds schedule.db's schedule table with AUTOINCREMENT. An
 // integer primary key alone hands the highest id out again once its row is
 // gone, and a job leaves the table when it fires, so the next job scheduled
 // anywhere on the server took the id of the one that had just run: an app
 // keeping a job's id to check or cancel it later could reach another job. The
-// rows keep their ids. A schedule.db with no schedule table is laid at the
-// latest shape by db_create, and one already rebuilt is left as it is.
+// rows keep their ids, and the sequence starts past every id the old table can
+// have handed out, which the surviving rows do not show: each new id was one
+// past the highest then present, so none exceeds the jobs ever scheduled, and
+// schedule_sequence_floor is more than a server schedules in its life. A
+// schedule.db with no schedule table has nothing to rebuild, and one already
+// rebuilt is left as it is.
 func db_upgrade_45() {
 	schedule := db_open("db/schedule.db")
 	shape, err := schedule.row("select sql from sqlite_master where type='table' and name='schedule'")
@@ -4719,6 +4727,8 @@ func db_upgrade_45() {
 	step("insert into rebuilt (id, user, app, due, event, data, interval, created) select id, user, app, due, event, data, interval, created from schedule")
 	step("drop table schedule")
 	step("alter table rebuilt rename to schedule")
+	step(fmt.Sprintf("delete from sqlite_sequence where name='schedule' and seq<%d", schedule_sequence_floor))
+	step(fmt.Sprintf("insert into sqlite_sequence (name, seq) select 'schedule', %d where not exists (select 1 from sqlite_sequence where name='schedule')", schedule_sequence_floor))
 	step("create index if not exists schedule_due on schedule(due)")
 	step("create index if not exists schedule_app_event on schedule(app, event)")
 	if err := tx.Commit(); err != nil {

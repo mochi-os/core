@@ -542,7 +542,8 @@ func (q queue_reply) fail(reason string) {
 // fail() re-enqueues those through queue.db instead of losing them, ahead of
 // the rows of its stream queued while it was with the worker. The message
 // fields below are what queue_add_ahead needs to do that; recipient is the
-// recipient as the message named it, which its stream's rows carry.
+// recipient as the message named it, which its stream's rows carry, and
+// priority the lane it was sent in, which it goes back to.
 type local_reply struct {
 	message   string
 	service   string
@@ -555,6 +556,7 @@ type local_reply struct {
 	content   []byte
 	data      []byte
 	expires   int64
+	priority  int
 }
 
 // ack has no queue row to delete, but an in-process delivery is still a
@@ -583,7 +585,7 @@ func (l local_reply) fail(reason string) {
 			recipient = l.to
 		}
 		if err := queue_add_ahead(l.message, l.from, recipient, l.service, l.event,
-			l.app, l.services, l.content, l.data, l.expires); err != nil {
+			l.app, l.services, l.content, l.data, l.expires, l.priority); err != nil {
 			warn("Self-loop direct dispatch: %s/%s id=%q failed: %s - unable to requeue: %v",
 				l.service, l.event, l.message, reason, err)
 			return
@@ -607,11 +609,13 @@ var (
 	local_dispatched_lock sync.Mutex
 )
 
-// local_dispatch is a stream's unanswered messages and when the last was
-// handed over.
+// local_dispatch is a stream's unanswered messages, when the last was handed
+// over, and whether the self-loop drain put a row of the stream off for their
+// answers (local_hold), which the drain lets go once the last is answered.
 type local_dispatch struct {
 	count int
 	last  int64
+	held  bool
 }
 
 // local_dispatch_timeout is how long after the last of a stream's messages was
@@ -629,15 +633,41 @@ func local_stream(from, to, service string) string {
 func local_outstanding(from, to, service string) bool {
 	local_dispatched_lock.Lock()
 	defer local_dispatched_lock.Unlock()
-	d := local_dispatched[local_stream(from, to, service)]
+	return local_unanswered(from, to, service) != nil
+}
+
+// local_hold is local_outstanding for the self-loop drain about to put a row of
+// the stream off for the answer, which it records: the answer then has the
+// drain let the row go (local_end), and an answer nothing was put off for
+// writes nothing.
+func local_hold(from, to, service string) bool {
+	local_dispatched_lock.Lock()
+	defer local_dispatched_lock.Unlock()
+	d := local_unanswered(from, to, service)
 	if d == nil {
 		return false
 	}
-	if now()-d.last > local_dispatch_timeout {
-		delete(local_dispatched, local_stream(from, to, service))
-		return false
+	d.held = true
+	return true
+}
+
+// local_unanswered is the stream's record while a message of it is with a
+// worker here, unanswered, and nil otherwise. Called with local_dispatched_lock
+// held.
+func local_unanswered(from, to, service string) *local_dispatch {
+	key := local_stream(from, to, service)
+	d := local_dispatched[key]
+	if d == nil {
+		return nil
 	}
-	return d.count > 0
+	if now()-d.last > local_dispatch_timeout {
+		delete(local_dispatched, key)
+		return nil
+	}
+	if d.count <= 0 {
+		return nil
+	}
+	return d
 }
 
 // local_begin records a message of the stream handed to its worker.
@@ -655,7 +685,11 @@ func local_begin(from, to, service string) {
 }
 
 // local_end records a message answered, and once none of its stream is with
-// the worker lets go the rows of the stream the self-loop drain put off.
+// the worker has the self-loop drain let go the rows of the stream it put off
+// for it, if it put any off (local_released). The release is a queue.db write,
+// which the worker, running every handler of its user and app, does not wait
+// on; queued again ahead of those rows already, a message that failed still
+// goes first.
 func local_end(l local_reply) {
 	if l.service == "" {
 		return
@@ -667,18 +701,49 @@ func local_end(l local_reply) {
 	key := local_stream(l.from, recipient, l.service)
 	local_dispatched_lock.Lock()
 	d := local_dispatched[key]
-	idle := false
+	release := false
 	if d != nil {
 		d.count--
 		if d.count <= 0 {
 			delete(local_dispatched, key)
-			idle = true
+			if d.held {
+				local_releases[local_release{from: l.from, to: recipient, service: l.service}] = true
+				release = true
+			}
 		}
 	}
 	local_dispatched_lock.Unlock()
-	if idle {
-		queue_release_stream(l.from, recipient, l.service, net_id)
+	if release {
+		select {
+		case self_loop_wake_ch <- struct{}{}:
+		default:
+		}
 	}
+}
+
+// local_release is a stream whose rows the self-loop drain put off for a
+// message with its worker, answered since.
+type local_release struct {
+	from    string
+	to      string
+	service string
+}
+
+// local_releases holds the streams answered with rows put off, for the
+// self-loop drain to let go before its next claim (local_released). Under
+// local_dispatched_lock.
+var local_releases = map[local_release]bool{}
+
+// local_released takes the streams answered with rows put off.
+func local_released() []local_release {
+	local_dispatched_lock.Lock()
+	defer local_dispatched_lock.Unlock()
+	streams := make([]local_release, 0, len(local_releases))
+	for stream := range local_releases {
+		streams = append(streams, stream)
+	}
+	clear(local_releases)
+	return streams
 }
 
 // message_self_loop_dispatch enqueues m onto the local (user, app) worker
@@ -688,8 +753,9 @@ func local_end(l local_reply) {
 // server (queue_stream_waiting) - it would overtake that row, which a worker
 // with no room for it or a transient failure left there - or an earlier
 // message of its stream is with the worker unanswered (local_outstanding).
-// `content` is the caller's already-CBOR-encoded body.
-func message_self_loop_dispatch(m *Message, content []byte) bool {
+// `content` is the caller's already-CBOR-encoded body, and priority the lane m
+// is sent in, which a transient failure queues it again in (local_reply).
+func message_self_loop_dispatch(m *Message, content []byte, priority int) bool {
 	if m.target != net_id || net_id == "" {
 		return false
 	}
@@ -743,7 +809,7 @@ func message_self_loop_dispatch(m *Message, content []byte) bool {
 		reply: local_reply{
 			message: m.ID, service: m.Service, event: m.Event, to: to,
 			recipient: m.To, from: m.From, app: m.FromApp, services: m.Services,
-			content: content, data: m.data, expires: m.expires,
+			content: content, data: m.data, expires: m.expires, priority: priority,
 		},
 	}
 

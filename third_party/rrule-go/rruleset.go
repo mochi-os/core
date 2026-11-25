@@ -14,6 +14,11 @@ type Set struct {
 	rrule   *RRule
 	rdate   []time.Time
 	exdate  []time.Time
+	// Changed for Mochi: the dates as a walk reads them, made once for
+	// every walk after the lists last changed. See prepare.
+	prepared   bool
+	dates      []time.Time
+	exceptions []time.Time
 }
 
 // Recurrence returns a slice of all the recurrence rules for a set
@@ -74,6 +79,8 @@ func (set *Set) GetRRule() *RRule {
 // It will be truncated to second precision.
 func (set *Set) RDate(rdate time.Time) {
 	set.rdate = append(set.rdate, rdate.Truncate(time.Second))
+	// Changed for Mochi: the next walk prepares the dates again.
+	set.prepared = false
 }
 
 // SetRDates sets explicitly added dates (rdates) in the set.
@@ -83,6 +90,8 @@ func (set *Set) SetRDates(rdates []time.Time) {
 	for _, rdate := range rdates {
 		set.rdate = append(set.rdate, rdate.Truncate(time.Second))
 	}
+	// Changed for Mochi: the next walk prepares the dates again.
+	set.prepared = false
 }
 
 // GetRDate returns explicitly added dates (rdates) in the set
@@ -96,6 +105,8 @@ func (set *Set) GetRDate() []time.Time {
 // It will be truncated to second precision.
 func (set *Set) ExDate(exdate time.Time) {
 	set.exdate = append(set.exdate, exdate.Truncate(time.Second))
+	// Changed for Mochi: the next walk prepares the dates again.
+	set.prepared = false
 }
 
 // SetExDates sets explicitly excluded dates (exdates) in the set.
@@ -105,6 +116,8 @@ func (set *Set) SetExDates(exdates []time.Time) {
 	for _, exdate := range exdates {
 		set.exdate = append(set.exdate, exdate.Truncate(time.Second))
 	}
+	// Changed for Mochi: the next walk prepares the dates again.
+	set.prepared = false
 }
 
 // GetExDate returns explicitly excluded dates (exdates) in the set
@@ -137,25 +150,81 @@ func (set *Set) Iterator() (next func() (time.Time, bool)) {
 
 // Changed for Mochi: Bounded returns an iterator for the set whose rule takes
 // at most *steps steps, as RRule.Bounded describes; the first is taken here,
-// since the set reads the rule's first occurrence before it answers.
+// since the set reads the rule's first occurrence before it answers. Its
+// first walk after its dates change spends a step for each of them too.
 func (set *Set) Bounded(steps *int) Next {
 	return set.iterator(steps)
 }
 
-func (set *Set) iterator(steps *int) Next {
-	rlist := []genItem{}
-	exlist := []genItem{}
+// Changed for Mochi: sorted returns the times in order, each instant once, the
+// first written of those at the same instant kept.
+func sorted(times []time.Time) []time.Time {
+	out := append([]time.Time{}, times...)
+	sort.Stable(timeSlice(out))
+	kept := out[:0]
+	for _, t := range out {
+		if len(kept) == 0 || !kept[len(kept)-1].Equal(t) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
 
-	sort.Sort(timeSlice(set.rdate))
-	addGenList(&rlist, timeSliceIterator(set.rdate))
+// Changed for Mochi: prepare makes the dates a walk reads, once for every walk
+// after the lists last changed, charging a step for each date before it does:
+// the exception dates in order, and the extra dates in order, each once and
+// none an exception date, which the walk would pass over. A query walks a
+// series once for each component and alarm it tests, and each walk sorted
+// both lists and stepped past every exception date before the first
+// occurrence. It reports whether the steps sufficed, spending them all when
+// they did not.
+func (set *Set) prepare(steps *int) bool {
+	if set.prepared {
+		return true
+	}
+	if steps != nil {
+		count := len(set.rdate) + len(set.exdate)
+		if *steps < count {
+			*steps = 0
+			return false
+		}
+		*steps -= count
+	}
+	exceptions := sorted(set.exdate)
+	var dates []time.Time
+	for _, date := range sorted(set.rdate) {
+		if !excepted(exceptions, date) {
+			dates = append(dates, date)
+		}
+	}
+	set.dates, set.exceptions, set.prepared = dates, exceptions, true
+	return true
+}
+
+// Changed for Mochi: excepted reports whether the exception dates in order
+// hold the instant dt, found by a search.
+func excepted(exceptions []time.Time, dt time.Time) bool {
+	i := sort.Search(len(exceptions), func(i int) bool { return !exceptions[i].Before(dt) })
+	return i < len(exceptions) && exceptions[i].Equal(dt)
+}
+
+func (set *Set) iterator(steps *int) Next {
+	// Changed for Mochi: the dates are prepared once; see prepare. A walk
+	// without the steps for them answers nothing.
+	if !set.prepare(steps) {
+		return func() (time.Time, bool) { return time.Time{}, false }
+	}
+	rlist := []genItem{}
+
+	addGenList(&rlist, timeSliceIterator(set.dates))
 	if set.rrule != nil {
 		addGenList(&rlist, set.rrule.iterator(steps))
 	}
 	sort.Sort(genItemSlice(rlist))
 
-	sort.Sort(timeSlice(set.exdate))
-	addGenList(&exlist, timeSliceIterator(set.exdate))
-	sort.Sort(genItemSlice(exlist))
+	// Changed for Mochi: the exception dates at or after the last time read,
+	// where the next is searched for.
+	exceptions := set.exceptions
 
 	lastdt := time.Time{}
 	return func() (time.Time, bool) {
@@ -168,15 +237,13 @@ func (set *Set) iterator(steps *int) Next {
 			}
 			sort.Sort(genItemSlice(rlist))
 			if lastdt.IsZero() || !lastdt.Equal(dt) {
-				for len(exlist) != 0 && exlist[0].dt.Before(dt) {
-					exlist[0].dt, ok = exlist[0].gen()
-					if !ok {
-						exlist = exlist[1:]
-					}
-					sort.Sort(genItemSlice(exlist))
-				}
+				// Changed for Mochi: the times read only move on, so the
+				// exception dates before this one are passed by a search,
+				// not one by one.
+				i := sort.Search(len(exceptions), func(i int) bool { return !exceptions[i].Before(dt) })
+				exceptions = exceptions[i:]
 				lastdt = dt
-				if len(exlist) == 0 || !dt.Equal(exlist[0].dt) {
+				if len(exceptions) == 0 || !dt.Equal(exceptions[0]) {
 					return dt, true
 				}
 			}

@@ -673,18 +673,29 @@ func entity_key_matches(id string, private string) bool {
 	return base58_encode(public) == id
 }
 
+// restore_schedule_maximum caps the scheduled events one bundle restores. The
+// schedule table is server-wide and outside every quota, and the uploader is
+// unauthenticated, so without it one restore could fill the table with jobs
+// that sort ahead of every user's.
+const restore_schedule_maximum = 100_000
+
 // restore_schedule re-inserts the bundle's durable scheduled events under
 // the destination uid. Absolute due times are preserved. Each goes through
-// schedule_create, which holds it to the bounds every other writer meets - the
-// rows per app, the repeat's floor - after the payload size test
-// schedule_data_encode applies; an event for an app not installed here, or
-// one past a bound, is skipped.
+// schedule_create, which holds it to the repeat's floor, after the payload
+// size test schedule_data_encode applies; an event for an app not installed
+// here, one past a bound, and every one past restore_schedule_maximum are
+// skipped.
 func restore_schedule(uid, bundle string) {
 	var events []export_schedule
 	if err := restore_read_json(filepath.Join(bundle, "schedule.json"), &events); err != nil {
 		return
 	}
+	total := len(events)
 	skipped := 0
+	if total > restore_schedule_maximum {
+		skipped = len(events) - restore_schedule_maximum
+		events = events[:restore_schedule_maximum]
+	}
 	for _, s := range events {
 		if s.Event == "" || app_by_id(s.App) == nil || len(s.Data) > schedule_data_maximum || !json.Valid([]byte(s.Data)) {
 			skipped++
@@ -695,7 +706,7 @@ func restore_schedule(uid, bundle string) {
 		}
 	}
 	if skipped > 0 {
-		info("Restore %s: %d of %d scheduled events not restored", uid, skipped, len(events))
+		info("Restore %s: %d of %d scheduled events not restored", uid, skipped, total)
 	}
 }
 

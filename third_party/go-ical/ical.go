@@ -165,8 +165,9 @@ func (prop *Prop) DateTime(loc *time.Location) (time.Time, error) {
 // gave, a location or an error. time.LoadLocation reads and parses the zone's
 // file at every call, tens of microseconds, and a calendar names the same few
 // zones in every value it holds. At most zonesMaximum names are kept, so text
-// naming a million different ones cannot grow it without bound; a name beyond
-// them is loaded at each value, as before.
+// naming a million different ones cannot grow it without bound; once it is
+// full, a name loaded takes the place of one kept, so names that do not exist
+// cannot fill it for good.
 var zones = struct {
 	sync.RWMutex
 	loaded map[string]zone
@@ -190,11 +191,23 @@ func loadLocation(name string) (*time.Location, error) {
 	}
 	location, err := time.LoadLocation(name)
 	zones.Lock()
-	if len(zones.loaded) < zonesMaximum {
-		zones.loaded[name] = zone{location: location, err: err}
+	if _, ok := zones.loaded[name]; !ok && len(zones.loaded) >= zonesMaximum {
+		// One kept name goes: the first a map's range meets, which Go
+		// chooses at random.
+		for kept := range zones.loaded {
+			delete(zones.loaded, kept)
+			break
+		}
 	}
+	zones.loaded[name] = zone{location: location, err: err}
 	zones.Unlock()
 	return location, err
+}
+
+// Changed for Mochi: LoadLocation is time.LoadLocation answered from the zones
+// the date-times read have loaded, for a caller reading zone names itself.
+func LoadLocation(name string) (*time.Location, error) {
+	return loadLocation(name)
 }
 
 func (prop *Prop) SetDate(t time.Time) {

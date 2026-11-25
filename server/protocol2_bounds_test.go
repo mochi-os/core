@@ -286,7 +286,7 @@ func TestSelfLoopTransientRequeuesForRetry(t *testing.T) {
 
 	transient := local_reply{
 		message: "self-loop-transient", service: "feeds", event: "post/create",
-		to: "to-entity", from: "from-entity",
+		to: "to-entity", from: "from-entity", priority: priority_interactive,
 	}
 	transient.fail(fail_transient)
 	if !queued(transient.message) {
@@ -297,7 +297,7 @@ func TestSelfLoopTransientRequeuesForRetry(t *testing.T) {
 	// succeed cycles the queue until it expires.
 	permanent := local_reply{
 		message: "self-loop-permanent", service: "feeds", event: "post/create",
-		to: "to-entity", from: "from-entity",
+		to: "to-entity", from: "from-entity", priority: priority_interactive,
 	}
 	permanent.fail(fail_unknown_user)
 	if queued(permanent.message) {

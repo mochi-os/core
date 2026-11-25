@@ -985,3 +985,19 @@ func TestDeliveryFullPlacesSkipTheScan(t *testing.T) {
 	delivery_waiting = false
 	delivery_running_lock.Unlock()
 }
+
+// TestDeliveryHostAsDialled: a delivery's host is the one its send dials. An
+// inbox whose host only lowercases to another's name (a dotted capital I) was
+// counted under that host, so its failures parked every delivery to the real
+// one.
+func TestDeliveryHostAsDialled(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	deliver(alice, "f1", "fediverse", []string{"https://example.socİal/inbox"}, []byte(`{}`))
+	rows := delivery_rows(t)
+	if len(rows) != 1 {
+		t.Fatalf("queued %d deliveries, want 1: %v", len(rows), rows)
+	}
+	if host := row_string(rows[0], "host"); host != url_host("example.socİal") || host == "example.social" {
+		t.Errorf("THE POINT: the delivery is kept under host %q, want the host as dialled, %q", host, url_host("example.socİal"))
+	}
+}

@@ -1460,8 +1460,8 @@ func TestDavCalendarQueryOpenRange(t *testing.T) {
 		if c.attributes == `start="20260921T000000Z"` {
 			for i, function := range fake.calls {
 				args := fake.arguments[i]
-				if _, found := args["finish"]; function == "dav/objects" && (found || args["start"] != time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC).Unix()) {
-					t.Errorf("the app was asked for %v, want the start alone", args)
+				if _, found := args["finish"]; function == "dav/objects" && (found || args["start"] != time.Date(2026, 9, 20, 23, 59, 59, 0, time.UTC).Unix()) {
+					t.Errorf("the app was asked for %v, want the start alone, a second earlier", args)
 				}
 			}
 		}

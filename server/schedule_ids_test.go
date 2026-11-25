@@ -78,3 +78,33 @@ func TestSchema45KeepsJobsAndNeverReusesAnId(t *testing.T) {
 		t.Errorf("THE POINT: after schema 45 job %d fired and the next job was handed its id", first)
 	}
 }
+
+// TestSchema45StartsPastEveryIdHandedOut: an id the old table handed out to a
+// job since gone, above every surviving one or in a table now empty, is not
+// handed out again after the rebuild.
+func TestSchema45StartsPastEveryIdHandedOut(t *testing.T) {
+	for name, surviving := range map[string]bool{"above the surviving jobs": true, "in an emptied table": false} {
+		t.Run(name, func(t *testing.T) {
+			test_bare_directory(t)
+			schedule := schedule_ids_old()
+			if surviving {
+				schedule.exec("insert into schedule (id, user, app, due, event, data, interval, created) values (7, 'u', 'calendars', 100, 'schedule_reminder', '{}', 0, 1)")
+			}
+			// Job 12 was scheduled, its id kept by an app, and it fired.
+			schedule.exec("insert into schedule (id, user, app, due, event, data, interval, created) values (12, 'u', 'calendars', 100, 'schedule_reminder', '{}', 0, 1)")
+			schedule_delete(12)
+
+			db_upgrade_45()
+
+			for range 6 {
+				id, err := schedule_create("u", "calendars", now()+60, "schedule_reminder", "{}", 0)
+				if err != nil {
+					t.Fatalf("schedule_create: %v", err)
+				}
+				if id <= 12 {
+					t.Fatalf("THE POINT: after schema 45 a new job was handed id %d, at or below job 12's, which an app may still hold", id)
+				}
+			}
+		})
+	}
+}

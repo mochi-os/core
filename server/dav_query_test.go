@@ -26,6 +26,21 @@ import (
 // or starting in it with no length, or open-ended (a finish of 0), or
 // recurring.
 func dav_query_app(fake *dav_fake_app) dav_caller {
+	return dav_query_filtered(fake, func(s, f, start int64) bool { return f > start || (f == s && s >= start) })
+}
+
+// dav_query_shipped is the fake app with the prefilter the calendars app
+// shipped as 2.8, which keeps an object starting in the range with no length
+// only when its start is after the range's.
+func dav_query_shipped(fake *dav_fake_app) dav_caller {
+	return dav_query_filtered(fake, func(s, f, start int64) bool { return f > start })
+}
+
+// dav_query_filtered is the fake app answering dav/objects with a time-range
+// prefilter: an object starting before the range's end, and open-ended,
+// recurring, or kept by after, given its start and finish columns and the
+// range's start.
+func dav_query_filtered(fake *dav_fake_app, after func(s, f, start int64) bool) dav_caller {
 	columns := map[string]Map{}
 	return func(function string, args Map) (any, error) {
 		if function == "dav/put" {
@@ -45,7 +60,7 @@ func dav_query_app(fake *dav_fake_app) dav_caller {
 			if until && s >= finish {
 				continue
 			}
-			if from && f != 0 && f <= start && (f != s || s < start) && !dav_bool(c["recurring"]) {
+			if from && f != 0 && !after(s, f, start) && !dav_bool(c["recurring"]) {
 				continue
 			}
 			kept = append(kept, row)
@@ -134,9 +149,10 @@ func TestDavQueryAsksForARangeOnlyFromTheEventsOwn(t *testing.T) {
 			t.Errorf("%s: %d %v, want %v", c.name, status, names, c.want)
 		}
 	}
-	// The event's own range is the one the app is asked for.
+	// The event's own range is the one the app is asked for, a second wider
+	// each way.
 	for i, function := range fake.calls {
-		if function == "dav/objects" && (fake.arguments[i]["start"] != time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC).Unix() || fake.arguments[i]["finish"] != time.Date(2026, 9, 9, 0, 0, 0, 0, time.UTC).Unix()) {
+		if function == "dav/objects" && (fake.arguments[i]["start"] != time.Date(2026, 9, 7, 23, 59, 59, 0, time.UTC).Unix() || fake.arguments[i]["finish"] != time.Date(2026, 9, 9, 0, 0, 1, 0, time.UTC).Unix()) {
 			t.Errorf("the app was asked for %v, want the event's range", fake.arguments[i])
 		}
 	}
@@ -319,5 +335,33 @@ func TestDavQueryBoundsItsFilters(t *testing.T) {
 	}
 	if spent := ical_budget_query - budget; spent < 5000 {
 		t.Errorf("THE POINT: 5,000 tests of an event that does not recur spent %d steps", spent)
+	}
+}
+
+// The app is asked for a range at least a second wider each way than the
+// query's, for an owner in UTC too: the calendars app shipped as 2.8 keeps an
+// object only when it finishes after the range's start, so an event with no
+// length at that start, which the query matches, never reached it.
+func TestDavQueryWidensTheRangeItAsksFor(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	server := dav_query_server(t, dav_query_shipped(fake), time.UTC)
+	for name, text := range map[string]string{
+		"instant":  dav_query_object("VEVENT", "DTSTART:20261201T000000Z\r\n"),
+		"touching": dav_query_object("VEVENT", "DTSTART:20261201T000000Z\r\nDTEND:20261201T000000Z\r\n"),
+		"before":   dav_query_object("VEVENT", "DTSTART:20261130T230000Z\r\nDTEND:20261201T000000Z\r\n"),
+	} {
+		if status := dav_test_put(t, server, name, text); status != http.StatusCreated {
+			t.Fatalf("put %s: %d", name, status)
+		}
+	}
+	fake.calls, fake.arguments = nil, nil
+	status, names := dav_test_query(t, server, `start="20261201T000000Z" end="20261202T000000Z"`)
+	if status != http.StatusMultiStatus || strings.Join(names, " ") != "instant touching" {
+		t.Errorf("THE POINT: %d %v, want the events with no length at the range's start", status, names)
+	}
+	for i, function := range fake.calls {
+		if function == "dav/objects" && (fake.arguments[i]["start"] != time.Date(2026, 11, 30, 23, 59, 59, 0, time.UTC).Unix() || fake.arguments[i]["finish"] != time.Date(2026, 12, 2, 0, 0, 1, 0, time.UTC).Unix()) {
+			t.Errorf("the app was asked for %v, want the range a second wider each way", fake.arguments[i])
+		}
 	}
 }

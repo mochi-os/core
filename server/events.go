@@ -621,8 +621,8 @@ func (ew *EventWrite) AttrNames() []string {
 
 func (ew *EventWrite) Attr(name string) (sl.Value, error) {
 	// Each builtin below binds to ew.event.stream, nil for any frame with no
-	// packed segments. All three open with `defer s.close_write()`, so a nil
-	// receiver panics before the arguments are even checked.
+	// packed segments, and none of the three can send on or end the write side
+	// of a nil stream.
 	switch name {
 	case "asset", "cache", "file":
 		if ew.event.stream == nil {

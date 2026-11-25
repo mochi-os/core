@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	rd "runtime/debug"
 	"slices"
@@ -229,16 +230,37 @@ func queue_positions_query(n int) string {
 // given up its place and is held by nothing either, so it is not waiting on the
 // position. Without it the next row of a stream would wait for its hold to run
 // out after every row ahead of it. A row with no target held its stream on
-// every peer, so behind it the next holder on each is let go.
+// every peer, so behind it the next holder on each is let go. A row that has
+// failed is not let go (queue_released).
+//
+// Of a stream's positions on one target only the earliest is advanced: the
+// rows at the others ended with it and hold nothing, so the next holder after
+// the earliest is the one row any of them could let go - a later holder is
+// held by it - and an aged backlog of thousands costs one statement a stream,
+// not one a row.
 func queue_advance(db *DB, positions []queue_position) {
 	if db == nil || len(positions) == 0 {
 		return
 	}
-	woken := map[string]bool{}
+	earliest := map[queue_position]int64{}
+	streams := []queue_position{}
 	for _, p := range positions {
+		stream := p
+		stream.Sequence = 0
+		if sequence, found := earliest[stream]; !found {
+			streams = append(streams, stream)
+			earliest[stream] = p.Sequence
+		} else if p.Sequence < sequence {
+			earliest[stream] = p.Sequence
+		}
+	}
+	woken := map[string]bool{}
+	unrouted := false
+	for _, p := range streams {
+		p.Sequence = earliest[p]
 		if p.Target == "" {
 			db.exec_bg("queue advance unrouted", queue_advance_unrouted_query, p.From, p.To, p.Service, p.Priority, p.Sequence)
-			queue_wake()
+			unrouted = true
 			continue
 		}
 		db.exec_bg("queue advance", queue_advance_query, p.From, p.To, p.Service, p.Priority, p.Target, p.Sequence)
@@ -247,21 +269,35 @@ func queue_advance(db *DB, positions []queue_position) {
 			queue_wake_target(p.Target)
 		}
 	}
+	if unrouted {
+		queue_wake()
+	}
 }
 
+// queue_released is the condition on a row an advance or a release lets go:
+// pending, put off, held by nothing, and never failed. A row that has failed
+// waits out the backoff of its failure (queue_fail) whatever was ahead of it,
+// and its next_retry cannot tell that backoff from a wait behind its stream, so
+// it is left to it; brought forward, it would spend its attempts towards the
+// cut faster than retry_delays means to. A failed row that a holder was then
+// moved or copied ahead of is the one left waiting longer than it must: its
+// hold runs out, at most queue_wait_interval, rather than ending with the
+// holder.
+var queue_released = `+status='pending' and next_retry>unixepoch() and attempts=0 and not ` + queue_earlier
+
 // queue_advance_query lets go the next holder of a stream on a target after a
-// place, if nothing else holds it. Parameters: the stream's sender, recipient,
-// service and priority, the target, and the place.
+// place (queue_released). Parameters: the stream's sender, recipient, service
+// and priority, the target, and the place.
 var queue_advance_query = `update queue set next_retry=unixepoch() where rowid=(
 		select earlier.rowid from queue earlier where earlier.from_entity=? and earlier.to_entity=? and earlier.service=? and earlier.priority=? and earlier.target=? and earlier.sequence>? and ` + queue_holds + `
 		order by earlier.sequence limit 1)
-	and +status='pending' and next_retry>unixepoch() and not ` + queue_earlier
+	and ` + queue_released
 
 // queue_advance_unrouted_query is queue_advance_query for a row with no target:
-// every holder after the place, on any target, that nothing else holds.
+// every holder after the place, on any target (queue_released).
 var queue_advance_unrouted_query = `update queue set next_retry=unixepoch() where rowid in (
 		select earlier.rowid from queue earlier where earlier.from_entity=? and earlier.to_entity=? and earlier.service=? and earlier.priority=? and earlier.sequence>? and ` + queue_holds + `)
-	and +status='pending' and next_retry>unixepoch() and not ` + queue_earlier
+	and ` + queue_released
 
 // queue_advance_rows is queue_advance for the direct rows among entries, by
 // what was read of them before they were deleted or moved.
@@ -276,8 +312,9 @@ func queue_advance_rows(db *DB, entries ...*QueueEntry) {
 }
 
 // queue_release_stream lets go every row of a stream to target, in any lane,
-// that is put off and held by nothing: rows the self-loop drain put off while a
-// message of the stream was with its worker outside the queue.
+// that is put off and held by nothing (queue_released): rows the self-loop
+// drain put off while a message of the stream was with its worker outside the
+// queue.
 func queue_release_stream(from, to, service, target string) {
 	db := db_open("db/queue.db")
 	if db == nil {
@@ -291,7 +328,7 @@ func queue_release_stream(from, to, service, target string) {
 // stream's sender, recipient and service, and the target.
 var queue_release_query = `update queue set next_retry=unixepoch() where rowid in (
 		select earlier.rowid from queue earlier where earlier.from_entity=? and earlier.to_entity=? and earlier.service=? and earlier.target=? and ` + queue_holds + `)
-	and +status='pending' and next_retry>unixepoch() and not ` + queue_earlier
+	and ` + queue_released
 
 // queue_wake_target nudges whatever drains a target's rows: the self-loop drain
 // for this server, else the target's Sender, if one is open.
@@ -372,31 +409,48 @@ func senders_wake_all() {
 // limit, takes the free ones among them and puts off (queue_wait) every held
 // one, so rows whose put-off ran out together cannot crowd out the row let go
 // behind them or another stream's past the next claim, and no claim reads more
-// than its window however many are held. At most one row of a stream is
-// claimed. A row past its expiry is not handed out: nothing on the wire
-// carries the expiry for its receiver to check. File pushes are excluded: they
-// ride /mochi/2/stream, not the Sender's persistent stream.
+// than its window however many are held. The window is read lane by lane, most
+// urgent first, each a seek on its due rows alone: one read across the lanes
+// could not bound itself by next_retry, and walked every put-off row of the
+// target to find the few due. At most one row of a stream is claimed. A row
+// past its expiry is not handed out: nothing on the wire carries the expiry
+// for its receiver to check. File pushes are excluded: they ride
+// /mochi/2/stream, not the Sender's persistent stream.
 func queue_claim_for_peer(peer string, limit int) []QueueEntry {
 	if peer == "" || limit <= 0 {
 		return nil
 	}
 	db := db_open("db/queue.db")
 	moment := now()
-	var due []struct {
-		ID      string `db:"id"`
-		Waiting bool   `db:"waiting"`
-	}
-	if err := db.scans(&due, queue_claim_due_query, peer, moment, moment, limit+queue_claim_reach); err != nil {
-		info("queue_claim_for_peer error peer=%q: %v", peer, err)
-		return nil
-	}
 	free := []any{}
 	held := []any{}
-	for _, d := range due {
-		if d.Waiting {
-			held = append(held, d.ID)
-		} else if len(free) < limit {
-			free = append(free, d.ID)
+	read := 0
+	lane := int64(math.MaxInt64)
+	for read < limit+queue_claim_reach {
+		level, err := db.row(queue_claim_lane_query, peer, lane)
+		if err != nil {
+			info("queue_claim_for_peer error peer=%q: %v", peer, err)
+			return nil
+		}
+		if level == nil || level["priority"] == nil {
+			break
+		}
+		lane, _ = level["priority"].(int64)
+		var due []struct {
+			ID      string `db:"id"`
+			Waiting bool   `db:"waiting"`
+		}
+		if err := db.scans(&due, queue_claim_due_query, peer, lane, moment, moment, limit+queue_claim_reach-read); err != nil {
+			info("queue_claim_for_peer error peer=%q: %v", peer, err)
+			return nil
+		}
+		read += len(due)
+		for _, d := range due {
+			if d.Waiting {
+				held = append(held, d.ID)
+			} else if len(free) < limit {
+				free = append(free, d.ID)
+			}
 		}
 	}
 	queue_wait(db, held)
@@ -416,14 +470,19 @@ func queue_claim_for_peer(peer string, limit int) []QueueEntry {
 	return rows
 }
 
-// queue_claim_due_query reads the due rows of a target, most urgent first, each
-// with whether an earlier row of its stream holds it. Parameters: the target,
-// the time now twice, how many rows to read.
+// queue_claim_lane_query answers the most urgent lane below a priority that
+// holds pending rows of a target. Parameters: the target, the priority.
+const queue_claim_lane_query = "select max(priority) as priority from queue where status='pending' and target=? and priority<?"
+
+// queue_claim_due_query reads the due rows of one lane of a target, longest
+// due first, each with whether an earlier row of its stream holds it.
+// Parameters: the target, the priority, the time now twice, how many rows to
+// read.
 var queue_claim_due_query = `select id, ` + queue_earlier + ` as waiting from queue
-	where target=? and status='pending' and next_retry<=?
+	where status='pending' and target=? and priority=? and next_retry<=?
 		and (expires=0 or expires>?)
 		and type='direct'
-	order by priority desc, next_retry asc
+	order by next_retry asc
 	limit ?`
 
 // queue_claim_query claims n rows by id, again only while each is pending and at
@@ -826,18 +885,18 @@ func queue_add_direct_priority(id, target, from_entity, to_entity, service, even
 }
 
 // queue_add_ahead queues for this server a message its worker had outside the
-// queue and failed, ahead of the rows of its stream queued while the worker
-// had it: one place before the earliest of them that holds the stream, or a
-// place of its own when there are none. None was queued before it was handed
-// over (message_self_loop_dispatch), so it goes back to where it was sent.
-func queue_add_ahead(id, from_entity, to_entity, service, event, from_app string, services []string, content, data []byte, expires int64) error {
+// queue and failed, in the lane it was sent in, ahead of the rows of its
+// stream queued while the worker had it: one place before the earliest of them
+// that holds the stream, or a place of its own when there are none. None was
+// queued before it was handed over (message_self_loop_dispatch), so it goes
+// back to where it was sent.
+func queue_add_ahead(id, from_entity, to_entity, service, event, from_app string, services []string, content, data []byte, expires int64, priority int) error {
 	db := db_open("db/queue.db")
 	if db == nil {
 		return error_queue_unavailable
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), queue_add_timeout)
 	defer cancel()
-	priority := queue_priority(service, event)
 	return db.exec_context(ctx, `insert or replace into queue
 		(id, type, target, from_entity, to_entity, service, event, from_app, from_services, content, data, file, expires, status, attempts, next_retry, created, priority, sequence)
 		values (?, 'direct', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'pending', 0, ?, ?, ?,
@@ -1575,16 +1634,67 @@ func queue_defer(id string, delay int64) {
 	db.exec_bg("queue defer", "update queue set status='pending', next_retry=? where id=?", now()+delay, id)
 }
 
-// queue_defer_target pushes every pending row for a target forward in one
-// UPDATE, so queue_select stops re-scanning a silent peer's backlog. Row-by-row
-// deferral walks the whole backlog once per tick. Idempotent; only rows due
-// before `until`.
+// queue_batch is how many rows one statement of a target's deferral or
+// resurrection changes. Each statement takes queue.db's write lock, so a target
+// holding a large backlog lets other writers in between batches rather than
+// holding them all off while every one of its rows is walked and rewritten. A
+// variable so tests can lower it.
+var queue_batch int64 = 1000
+
+// queue_batch_exec runs one batch's statement, failing as exec_bg does, and
+// answers how many rows it changed: none after a failure, which ends the
+// caller's batches.
+func queue_batch_exec(db *DB, context, query string, values ...any) int64 {
+	if db == nil || db.absent || db_quarantined(db.path) {
+		return 0
+	}
+	result, err := db.internal.Exec(query, values...)
+	if err != nil {
+		if db_error_is_corruption(err) {
+			db_quarantine(db.path, context, err)
+		} else {
+			warn("Background DB write failed (%s) on %q: %v", context, db.path, err)
+		}
+		return 0
+	}
+	changed, _ := result.RowsAffected()
+	return changed
+}
+
+// queue_lanes answers the lanes a target's pending rows are in, highest first,
+// stepped as the claim steps them (queue_claim_lane_query), so each lane's rows
+// can be sought by their retry time.
+func queue_lanes(db *DB, target string) []int64 {
+	var lanes []int64
+	lane := int64(math.MaxInt64)
+	for {
+		level, err := db.row(queue_claim_lane_query, target, lane)
+		if err != nil || level == nil || level["priority"] == nil {
+			return lanes
+		}
+		lane, _ = level["priority"].(int64)
+		lanes = append(lanes, lane)
+	}
+}
+
+// queue_defer_query puts off a batch of one lane of a target's pending rows due
+// before a time. Parameters: the time, the target, the priority, the time
+// again, the batch. A row it changes leaves the range it seeks.
+const queue_defer_query = "update queue set next_retry=? where rowid in (select rowid from queue where status='pending' and target=? and priority=? and next_retry<? limit ?)"
+
+// queue_defer_target pushes every pending row for a target forward, so
+// queue_select stops re-scanning a silent peer's backlog. Row-by-row deferral
+// walks the whole backlog once per tick. Idempotent; only rows due before
+// `until`. Lane by lane, in batches (queue_batch).
 func queue_defer_target(target string, until int64) {
 	if target == "" {
 		return
 	}
 	db := db_open("db/queue.db")
-	db.exec_bg("queue defer target", "update queue set next_retry = ? where target = ? and status = 'pending' and next_retry < ?", until, target, until)
+	for _, lane := range queue_lanes(db, target) {
+		for queue_batch_exec(db, "queue defer target", queue_defer_query, until, target, lane, until, queue_batch) == queue_batch {
+		}
+	}
 }
 
 // queue_resurrect_peer brings every deferred row for a peer back into the ready
@@ -1602,16 +1712,58 @@ func queue_resurrect_peer(target string) {
 	// waited for. Attempts stay — if the peer is back but deliveries
 	// still fail, the first failure re-parks instead of re-grinding. Revived
 	// first, so the rows behind them stay held.
-	db.exec_bg("queue resurrect parked", "update queue set status = 'pending', next_retry = ? where target = ? and status = 'parked'", t, target)
+	for queue_batch_exec(db, "queue resurrect parked", queue_revive_query, t, target, queue_batch) == queue_batch {
+	}
 	// A row held behind an earlier row of its stream stays held: the earlier
-	// one lets it go when it is settled (queue_advance).
-	db.exec_bg("queue resurrect peer", queue_resurrect_query, t, target, t)
+	// one lets it go when it is settled (queue_advance). A held row stays in
+	// the range a batch reads, so each lane is read on from where the last
+	// batch ended, not from its start again.
+	for _, lane := range queue_lanes(db, target) {
+		retry, row := t, int64(math.MaxInt64)
+		for {
+			var batch []struct {
+				ID    string `db:"id"`
+				Row   int64  `db:"row"`
+				Retry int64  `db:"retry"`
+			}
+			if err := db.scans(&batch, queue_resurrect_batch_query, target, lane, retry, row, queue_batch); err != nil {
+				warn("Queue unable to read %q's put-off rows: %v", target, err)
+				break
+			}
+			if len(batch) == 0 {
+				break
+			}
+			values := []any{t}
+			for _, b := range batch {
+				values = append(values, b.ID)
+			}
+			queue_batch_exec(db, "queue resurrect peer", queue_resurrect_query(len(batch)), append(values, t)...)
+			if int64(len(batch)) < queue_batch {
+				break
+			}
+			retry, row = batch[len(batch)-1].Retry, batch[len(batch)-1].Row
+		}
+	}
 	queue_wake()
 }
 
-// queue_resurrect_query brings a target's put-off rows forward but those held.
-// Parameters: the time now, the target, the time now.
-var queue_resurrect_query = "update queue set next_retry = ? where target = ? and status = 'pending' and next_retry > ? and not " + queue_earlier
+// queue_revive_query brings a batch of a target's parked rows back to pending.
+// Parameters: the time now, the target, the batch. A row it changes leaves the
+// range it seeks.
+const queue_revive_query = "update queue set status='pending', next_retry=? where rowid in (select rowid from queue where status='parked' and target=? limit ?)"
+
+// queue_resurrect_batch_query reads a batch of one lane of a target's put-off
+// rows, in the order of their retry time and then rowid, from a place in that
+// order on. Parameters: the target, the priority, the place's retry time and
+// rowid, the batch.
+const queue_resurrect_batch_query = "select id, rowid as row, next_retry as retry from queue where status='pending' and target=? and priority=? and (next_retry, rowid)>(?, ?) order by next_retry, rowid limit ?"
+
+// queue_resurrect_query brings a batch of n put-off rows forward but those held,
+// found by id: a status or retry time the planner could seek instead would read
+// every pending row. Parameters: the time now, the ids, the time now.
+func queue_resurrect_query(n int) string {
+	return "update queue set next_retry=? where id in (" + queue_marks(n) + ") and +status='pending' and +next_retry>? and not " + queue_earlier
+}
 
 // queue_stream_waiting reports whether a direct row from `from` to `to` for
 // service, aimed at target or not yet routed, is still to be delivered, in any
@@ -2690,7 +2842,12 @@ func self_loop_drain() {
 // how many it claimed. A row whose worker's inbox is full is put off rather
 // than waited on, and the rest of its recipient's rows for that service with
 // it, in the batch and in queue.db: one slow handler holds back only its own.
+// A row put off behind a message of its stream with its worker is let go here,
+// by the pass after the message's answer (local_end), not by the worker.
 func self_loop_pass() int {
+	for _, stream := range local_released() {
+		queue_release_stream(stream.from, stream.to, stream.service, net_id)
+	}
 	rows := queue_claim_for_self(self_loop_batch)
 	busy := map[string]bool{}
 	for i := range rows {
@@ -2701,9 +2858,10 @@ func self_loop_pass() int {
 			continue
 		}
 		// A message of the row's stream is with its worker outside the queue
-		// (message_self_loop_dispatch): the row waits for its answer, which lets
-		// it go (local_reply), so that one failing is queued again ahead of it.
-		if local_outstanding(q.FromEntity, q.ToEntity, q.Service) {
+		// (message_self_loop_dispatch): the row waits for its answer, which has
+		// the next pass let it go, after this put-off however soon it comes, so
+		// that one failing is queued again ahead of it.
+		if local_hold(q.FromEntity, q.ToEntity, q.Service) {
 			queue_defer(q.ID, queue_busy_defer)
 			continue
 		}

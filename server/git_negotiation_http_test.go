@@ -35,10 +35,10 @@ func git_negotiation_server(t *testing.T, repo_path string) *httptest.Server {
 		git_info_refs(c, repo_path, git_service_name(c.Query("service")))
 	})
 	engine.POST("/git-upload-pack", func(c *gin.Context) {
-		git_service_rpc(c, repo_path, "git-upload-pack", &User{UID: "u1"})
+		git_service_rpc(c, repo_path, "git-upload-pack", &User{UID: "u1"}, &User{UID: "u1"})
 	})
 	engine.POST("/git-receive-pack", func(c *gin.Context) {
-		git_service_rpc(c, repo_path, "git-receive-pack", &User{UID: "u1"})
+		git_service_rpc(c, repo_path, "git-receive-pack", &User{UID: "u1"}, &User{UID: "u1"})
 	})
 	server := httptest.NewServer(engine)
 	t.Cleanup(server.Close)

@@ -778,6 +778,27 @@ func TestRestoreScheduleGoesThroughScheduleCreate(t *testing.T) {
 	}
 }
 
+// TestRestoreScheduleIsBounded. The schedule table is server-wide and outside
+// every quota, and a restore's uploader is unauthenticated: one bundle may not
+// put more than restore_schedule_maximum jobs in it.
+func TestRestoreScheduleIsBounded(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	restore_test_apps(t, "chat")
+	bundle := t.TempDir()
+	events := make([]export_schedule, restore_schedule_maximum+3)
+	for i := range events {
+		events[i] = export_schedule{App: "chat", Due: 1, Event: "flood", Data: "{}", Created: 1}
+	}
+	restore_test_json(t, bundle, "schedule.json", events)
+
+	restore_schedule("u-flood", bundle)
+
+	if held := schedule_db().integer("select count(*) from schedule where user='u-flood'"); held != restore_schedule_maximum {
+		t.Errorf("THE POINT: one restore put %d jobs in the schedule table, want at most %d", held, restore_schedule_maximum)
+	}
+}
+
 // TestRestoreSwapCarriesOnlyAnAccountsEntries. Every top-level entry of the
 // bundle was renamed into the account's directory, whatever it was: a
 // database core keeps beside the account's, a sidecar, or "restore", which

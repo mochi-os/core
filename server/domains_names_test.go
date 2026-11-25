@@ -97,6 +97,16 @@ func TestDomainNormalise(t *testing.T) {
 			t.Errorf("domain_normalise(%q) = %q, want %q", tt.given, got, tt.want)
 		}
 	}
+	// A name IDNA refuses is refused, not lowercased into a valid one: Go
+	// lowercases İ to i and the Kelvin sign to k.
+	for _, given := range []string{"ab--İ.example", "ab--K.example", "*.ab--İ.example"} {
+		if got := domain_normalise(given); domain_name_valid(got) {
+			t.Errorf("THE POINT: domain_normalise(%q) = %q, which domain_name_valid accepts", given, got)
+		}
+	}
+	if got := domain_normalise("AB--İ.Example"); got != "ab--İ.example" {
+		t.Errorf("domain_normalise lowercases a refused name's ASCII letters to %q, want %q", got, "ab--İ.example")
+	}
 	for name, want := range map[string]bool{
 		"example.org": true, "*.example.org": true, "a-b.example": true, "localhost": true,
 		"": false, "*.": false, "exa mple.org": false, "example.org:8080": false, "https://example.org": false,

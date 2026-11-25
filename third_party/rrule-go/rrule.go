@@ -293,22 +293,35 @@ func buildRRule(arg ROption) RRule {
 	}
 
 	// Reset the timeset value
+	// Changed for Mochi: the times are built at the rule's first walk; see
+	// times.
 	r.timeset = nil
-
-	if r.freq < HOURLY {
-		r.timeset = make([]time.Time, 0, len(r.byhour)*len(r.byminute)*len(r.bysecond))
-		for _, hour := range r.byhour {
-			for _, minute := range r.byminute {
-				for _, second := range r.bysecond {
-					r.timeset = append(r.timeset, time.Date(1, 1, 1, hour, minute, second, 0, r.dtstart.Location()))
-				}
-			}
-		}
-		sort.Sort(timeSlice(r.timeset))
-	}
 
 	r.Options = arg
 	return r
+}
+
+// Changed for Mochi: times is how many times of day a period of a rule of a
+// frequency below hourly holds, the time set the rule's first walk builds:
+// 86,400 for a rule of every second. They were built and sorted whenever the
+// rule was made, before any walk could charge them, and again when a set gave
+// the rule its start.
+func (r *RRule) times() int {
+	return len(r.byhour) * len(r.byminute) * len(r.bysecond)
+}
+
+// Changed for Mochi: build makes the rule's time set, as buildRRule did. A
+// rule is walked by one goroutine at a time.
+func (r *RRule) build() {
+	r.timeset = make([]time.Time, 0, r.times())
+	for _, hour := range r.byhour {
+		for _, minute := range r.byminute {
+			for _, second := range r.bysecond {
+				r.timeset = append(r.timeset, time.Date(1, 1, 1, hour, minute, second, 0, r.dtstart.Location()))
+			}
+		}
+	}
+	sort.Sort(timeSlice(r.timeset))
 }
 
 // validateBounds checks the RRule's options are within the boundaries defined
@@ -672,6 +685,44 @@ func (iterator *rIterator) spend() bool {
 	return true
 }
 
+// Changed for Mochi: charge takes count steps from the iterator's allowance
+// before work of that size, and reports whether there were so many left,
+// finishing the iterator with none left when there were not.
+func (iterator *rIterator) charge(count int) bool {
+	if iterator.steps == nil {
+		return true
+	}
+	if *iterator.steps < count {
+		*iterator.steps = 0
+		iterator.finished = true
+		return false
+	}
+	*iterator.steps -= count
+	return true
+}
+
+// Changed for Mochi: fill builds the time set of the period the iterator has
+// moved to, a step for each time an hourly or minutely one holds, charged
+// before they are built: the set is built before any day of the period is
+// tested, so a rule whose days were all filtered out built and sorted 3,600
+// times a day for the three steps of its period, day and hour. It reports
+// whether the steps sufficed.
+func (iterator *rIterator) fill() bool {
+	r := iterator.ii.rrule
+	count := 0
+	switch r.freq {
+	case HOURLY:
+		count = len(r.byminute) * len(r.bysecond)
+	case MINUTELY:
+		count = len(r.bysecond)
+	}
+	if !iterator.charge(count) {
+		return false
+	}
+	iterator.ii.fillTimeSet(&iterator.timeset, r.freq, iterator.hour, iterator.minute, iterator.second)
+	return true
+}
+
 func (iterator *rIterator) generate() {
 	if iterator.finished {
 		return
@@ -872,7 +923,10 @@ func (iterator *rIterator) generate() {
 					break
 				}
 			}
-			iterator.ii.fillTimeSet(&iterator.timeset, r.freq, iterator.hour, iterator.minute, iterator.second)
+			// Changed for Mochi: the period's times are charged; see fill.
+			if !iterator.fill() {
+				return
+			}
 		} else if r.freq == MINUTELY {
 			if filtered {
 				// Jump to one iteration before next day
@@ -900,7 +954,10 @@ func (iterator *rIterator) generate() {
 					break
 				}
 			}
-			iterator.ii.fillTimeSet(&iterator.timeset, r.freq, iterator.hour, iterator.minute, iterator.second)
+			// Changed for Mochi: the period's times are charged; see fill.
+			if !iterator.fill() {
+				return
+			}
 		} else if r.freq == SECONDLY {
 			if filtered {
 				// Jump to one iteration before next day
@@ -1018,10 +1075,11 @@ func (r *RRule) Iterator() Next {
 
 // Changed for Mochi: Bounded returns an iterator for the rule that takes at
 // most *steps steps, spending them from *steps: a step is a period of the
-// rule's frequency, a candidate occurrence within one, or a time tried while
-// moving to the next. Once they are spent the iterator ends, as if the rule
-// had, and *steps is 0. The cost of reaching an occurrence is then bounded
-// however rarely, or never, the rule matches.
+// rule's frequency, a day examined within one, a position of BYSETPOS, a
+// candidate occurrence, a time tried while moving to the next, or a time of
+// day built for the rule or for a period. Once they are spent the iterator
+// ends, as if the rule had, and *steps is 0. The cost of reaching an
+// occurrence is then bounded however rarely, or never, the rule matches.
 func (r *RRule) Bounded(steps *int) Next {
 	return r.iterator(steps)
 }
@@ -1034,19 +1092,30 @@ func (r *RRule) iterator(steps *int) Next {
 
 	iterator.ii = iterInfo{rrule: r}
 	iterator.ii.rebuild(iterator.year, iterator.month)
+	iterator.count = r.count
 
 	if r.freq < HOURLY {
+		// Changed for Mochi: the rule's times are built at its first walk,
+		// charged a step each before they are built, and kept for its later
+		// walks. A walk without the steps for them answers nothing.
+		if r.timeset == nil {
+			if !iterator.charge(r.times()) {
+				return iterator.next
+			}
+			r.build()
+		}
 		iterator.timeset = r.timeset
 	} else {
 		if r.freq >= HOURLY && len(r.byhour) != 0 && !contains(r.byhour, iterator.hour) ||
 			r.freq >= MINUTELY && len(r.byminute) != 0 && !contains(r.byminute, iterator.minute) ||
 			r.freq >= SECONDLY && len(r.bysecond) != 0 && !contains(r.bysecond, iterator.second) {
 			iterator.timeset = nil
-		} else {
-			iterator.ii.fillTimeSet(&iterator.timeset, r.freq, iterator.hour, iterator.minute, iterator.second)
+		} else if !iterator.fill() {
+			// Changed for Mochi: the first period's times are charged; see
+			// fill.
+			return iterator.next
 		}
 	}
-	iterator.count = r.count
 	return iterator.next
 }
 

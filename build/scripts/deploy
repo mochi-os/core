@@ -56,7 +56,14 @@ verify() {
 deploy() {
 	local host="$1" role="$2"
 	echo "=== Deploying mochi-server to $host ($role) ==="
-	ssh "root@$host" "apt update && apt install -y $flags mochi-server=$version"
+	# --force-confold: keep the operator's edited /etc/mochi/mochi.conf. Without
+	# it, a changed packaged mochi.conf makes dpkg prompt on the non-interactive
+	# ssh, fail on EOF, and leave the package half-configured with the service
+	# stopped (prerm runs before the prompt, postinst never runs). Keeping the
+	# installed file is dpkg's own default at that prompt, and a key the kept
+	# file lacks reads its default; if a release ever needs a new value, the
+	# check in verify catches the refusal to start.
+	ssh "root@$host" "DEBIAN_FRONTEND=noninteractive apt update && DEBIAN_FRONTEND=noninteractive apt install -y -o Dpkg::Options::=--force-confold $flags mochi-server=$version"
 	verify "$host"
 }
 

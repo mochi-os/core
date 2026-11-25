@@ -59,6 +59,11 @@ JOBS ?= $(shell nproc)
 # can be a symlink someone else planted.
 timing = local/release-timing.txt
 
+# The release key that signs every versions.json, kept outside the checkout so
+# that no build script run in the build sandbox, which binds the checkout, can
+# read it. `make release key=<path>` names another.
+key = $(HOME)/.config/mochi/update-signing.key
+
 # Release staging root. Every package is built under one private directory
 # made for this invocation, never under a fixed name in /tmp, where any local
 # account could pre-create the name and plant files that dpkg-deb would pack
@@ -514,22 +519,32 @@ docker-scan: docker-local
 	    --timeout 15m \
 	    --ignorefile /.trivyignore
 
-# Multi-arch build + push to GHCR, tagged X.Y.Z, X.Y, latest and production
-# (matching the versions.json track names). Requires a multi-arch buildx builder
-# and docker login ghcr.io with a PAT scoped to write:packages.
+# Multi-arch build + push to GHCR under the release's own tags, X.Y.Z and X.Y
+# (one tag for a two-part production version). Nothing follows those until the
+# release is published, so a build pushes no other tag: latest and production,
+# which users pull, move in release-publish-docker once the publish has
+# finished. Requires a multi-arch buildx builder and docker login ghcr.io with a
+# PAT scoped to write:packages.
 docker: docker-stage
 	@t=$$(date +%s); docker buildx build \
 	    --platform linux/amd64,linux/arm64 \
 	    --sbom=false --provenance=false \
 	    --tag $(docker_image):$(version) \
 	    --tag $(docker_image):$(docker_minor) \
-	    --tag $(docker_image):latest \
-	    --tag $(docker_image):production \
 	    --push \
 	    . && echo ">>> docker build+push: $$(($$(date +%s)-t))s" | tee -a $(timing)
 	@# The containerd image store keeps a local copy of every pushed image, one
 	@# per release, and nothing here runs it: GHCR holds the release.
-	@-docker image rm $(sort $(addprefix $(docker_image):,$(version) $(docker_minor) latest production)) > /dev/null
+	@-docker image rm $(sort $(addprefix $(docker_image):,$(version) $(docker_minor))) > /dev/null
+
+# Point latest and production at the image the build pushed, in the registry
+# and without rebuilding it. The last step of a published production release,
+# so a release that fails or is never published moves neither tag.
+release-publish-docker:
+	@t=$$(date +%s); docker buildx imagetools create \
+	    --tag $(docker_image):latest \
+	    --tag $(docker_image):production \
+	    $(docker_image):$(version) && echo ">>> docker tags latest, production -> $(version): $$(($$(date +%s)-t))s" | tee -a $(timing)
 
 # Reclaim disk from repeated image builds: release tags an interrupted `docker`
 # target left behind (GHCR holds those), dangling :dev images and the build
@@ -611,8 +626,9 @@ release-build: $(release_build)
 
 # Publish on the release track: the shared trees checked against the server,
 # the apt suites, then, for a production release, every other platform, then
-# the signatures and the upload.
-release-publish: release-publish-check release-publish-apt $(if $(filter production both,$(track)),release-publish-platforms) release-publish-sign release-publish-rsync
+# the signatures and the upload, and last, for a production release, the
+# docker tags users pull.
+release-publish: release-publish-check release-publish-apt $(if $(filter production both,$(track)),release-publish-platforms) release-publish-sign release-publish-rsync $(if $(filter production both,$(track)),release-publish-docker)
 
 # The package server's tree. A variable so the tests can point the check below
 # at a local directory.
@@ -728,7 +744,7 @@ release-publish-sign:
 	# none is ever published unsigned; the script checks each signature against
 	# that pinned key before it replaces the old one. The Android manifest is not
 	# core's: the Android release signs it through this script.
-	./build/scripts/sign-manifest local/update-signing.key $(foreach platform,apt rpm windows macos docker,../packages/$(platform)/versions.json)
+	./build/scripts/sign-manifest $(key) $(foreach platform,apt rpm windows macos docker,../packages/$(platform)/versions.json)
 
 # Publish to yuzu by name, not the packages.mochi-os.org alias, so the target
 # is deterministic. rsync creates the stable-name symlinks in its generator

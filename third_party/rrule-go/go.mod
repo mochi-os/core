@@ -1,3 +1,4 @@
 module github.com/teambition/rrule-go
 
-go 1.16
+// Changed for Mochi: 1.21 for the min builtin; see intervalMaximum.
+go 1.21

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -1057,6 +1059,164 @@ func TestIcalInstancesNameUTCForATimeStoredInUTC(t *testing.T) {
 		if zone["start"] != expected[0] || zone["finish"] != expected[1] {
 			t.Errorf("%v: zone = %v, want start %q and finish %q", instance["uid"], zone, expected[0], expected[1])
 		}
+	}
+}
+
+// ical_test_events is a calendar of events, each the lines given after its
+// UID and DTSTAMP.
+func ical_test_events(events ...string) string {
+	text := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n"
+	for _, event := range events {
+		text += "BEGIN:VEVENT\r\n" + event + "\r\nDTSTAMP:20240101T000000Z\r\nEND:VEVENT\r\n"
+	}
+	return text + "END:VCALENDAR\r\n"
+}
+
+// ical_test_listed lists text's occurrences in March 2024, floating times read
+// in loc, as "uid start reading date" lines, start in UTC.
+func ical_test_listed(t *testing.T, text string, loc *time.Location) []string {
+	t.Helper()
+	cal, err := ical_decode(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), loc, false) {
+		instance := value.(map[string]any)
+		reading, _ := instance["reading"].(string)
+		date, _ := instance["date"].(string)
+		out = append(out, fmt.Sprintf("%s %s %s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), reading, date))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A series whose start is written at a reading its zone skips is expanded
+// from that reading: New York's 02:30 on 10 March 2024, which the clocks skip,
+// keeps 02:30 every week after, where it fell at 01:30, and Havana's skipped
+// midnight keeps its Sunday, where it fell on Saturday at 23:30.
+func TestIcalInstancesExpandASkippedStartFromItsReading(t *testing.T) {
+	newyork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ical_test_events(
+		"UID:ny\r\nDTSTART;TZID=America/New_York:20240310T023000\r\nDTEND;TZID=America/New_York:20240310T033000\r\nRRULE:FREQ=WEEKLY;COUNT=3",
+		"UID:havana\r\nDTSTART;TZID=America/Havana:20240310T003000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=2",
+	)
+	want := []string{
+		"havana 2024-03-10T04:30:00Z 20240310T003000 ",
+		"havana 2024-03-17T04:30:00Z  ",
+		"ny 2024-03-10T06:30:00Z 20240310T023000 ",
+		"ny 2024-03-17T06:30:00Z  ",
+		"ny 2024-03-24T06:30:00Z  ",
+	}
+	if got := ical_test_listed(t, text, newyork); !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Each occurrence written at a reading its zone skips is listed with that
+// reading, so an app places it from what is written before it reads the
+// event: the series' own, an extra date's and an override's. A future
+// override moves the occurrences after it from their readings, both when it
+// names a skipped one and when it moves one onto a skipped reading. Every
+// other occurrence reads as written and is not marked, and a whole-day
+// occurrence whose midnight the zone skips keeps its date.
+func TestIcalInstancesCarryTheReadingASkippedOccurrenceIsWrittenAt(t *testing.T) {
+	newyork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	daily := func(uid, clock string) string {
+		return "UID:" + uid + "\r\nDTSTART;TZID=America/New_York:20240308T" + clock + "\r\nDURATION:PT30M\r\nRRULE:FREQ=DAILY;COUNT=4"
+	}
+	text := ical_test_events(
+		daily("rule", "023000"),
+		daily("extra", "090000")+"\r\nRDATE;TZID=America/New_York:20240310T024500",
+		daily("override", "090000"),
+		"UID:override\r\nRECURRENCE-ID;TZID=America/New_York:20240309T090000\r\nDTSTART;TZID=America/New_York:20240310T021500\r\nDURATION:PT30M",
+		daily("following", "023000"),
+		"UID:following\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240309T023000\r\nDTSTART;TZID=America/New_York:20240309T033000\r\nDURATION:PT30M",
+		daily("onto", "013000"),
+		"UID:onto\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240309T013000\r\nDTSTART;TZID=America/New_York:20240309T023000\r\nDURATION:PT30M",
+		daily("named", "023000"),
+		"UID:named\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240310T023000\r\nDTSTART;TZID=America/New_York:20240310T033000\r\nDURATION:PT30M",
+		"UID:london\r\nDTSTART;TZID=Europe/London:20240330T013000\r\nDURATION:PT30M\r\nRRULE:FREQ=DAILY;COUNT=2",
+	)
+	got := ical_test_listed(t, text, newyork)
+	want := map[string]string{
+		// The rule's own occurrence on the skipped day.
+		"rule 2024-03-10T06:30:00Z": "20240310T023000 ",
+		// An extra date and an override written at skipped readings.
+		"extra 2024-03-10T06:45:00Z":    "20240310T024500 ",
+		"override 2024-03-10T06:15:00Z": "20240310T021500 ",
+		// Moved an hour on from 02:30 as written, to 03:30, which exists.
+		"following 2024-03-10T07:30:00Z": " ",
+		// Moved an hour on from 01:30 onto the skipped 02:30.
+		"onto 2024-03-10T06:30:00Z": "20240310T023000 ",
+		// Named at the skipped 02:30 and moved to 03:30: an hour, not two.
+		"named 2024-03-10T07:30:00Z": " ",
+		"named 2024-03-11T07:30:00Z": " ",
+		// London's 31 March skips 01:00-02:00, and its 01:30 resolves
+		// forward, to 02:30 summer time.
+		"london 2024-03-31T01:30:00Z": "20240331T013000 ",
+	}
+	for key, value := range want {
+		line := key + " " + value
+		if !slices.Contains(got, line) {
+			t.Errorf("THE POINT: no occurrence %q in\n%s", line, strings.Join(got, "\n"))
+		}
+	}
+	for _, line := range got {
+		fields := strings.SplitN(line, " ", 3)
+		if _, listed := want[fields[0]+" "+fields[1]]; !listed && strings.TrimSpace(fields[2]) != "" {
+			t.Errorf("THE POINT: %q is marked, though it reads as written", line)
+		}
+	}
+
+	havana, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	days := ical_test_listed(t, ical_test_events("UID:days\r\nDTSTART;VALUE=DATE:20240308\r\nRRULE:FREQ=DAILY;COUNT=4", "UID:single\r\nDTSTART;VALUE=DATE:20240310"), havana)
+	var dates []string
+	for _, line := range days {
+		fields := strings.Fields(line)
+		dates = append(dates, fields[0]+" "+fields[2])
+	}
+	if want := []string{"days 2024-03-08", "days 2024-03-09", "days 2024-03-10", "days 2024-03-11", "single 2024-03-10"}; !slices.Equal(dates, want) {
+		t.Errorf("THE POINT: whole days in Havana fall on %v, want %v", dates, want)
+	}
+
+	// A time-range query moves the occurrences after a future override the
+	// same way: named at the skipped 02:30 and moved to 03:30, 11 March falls
+	// at 03:30, 07:30 in UTC, and not at 04:30.
+	cal, err := ical_decode(ical_test_events(daily("named", "023000"),
+		"UID:named\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240310T023000\r\nDTSTART;TZID=America/New_York:20240310T033000\r\nDURATION:PT30M"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	override := cal.Children[1]
+	if !ical_test_match(cal, override, nil, time.Date(2024, 3, 11, 7, 30, 0, 0, time.UTC), time.Date(2024, 3, 11, 7, 45, 0, 0, time.UTC)) {
+		t.Error("THE POINT: the override's 11 March occurrence is not found at 03:30")
+	}
+	if ical_test_match(cal, override, nil, time.Date(2024, 3, 11, 8, 30, 0, 0, time.UTC), time.Date(2024, 3, 11, 8, 45, 0, 0, time.UTC)) {
+		t.Error("the override's 11 March occurrence is found at 04:30")
+	}
+	// And moves the skipped 10 March occurrence from its 02:30 an hour on, to
+	// 03:30, 07:30 in UTC, not from 01:30 to the skipped 02:30 again.
+	cal, err = ical_decode(ical_test_events(daily("following", "023000"),
+		"UID:following\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240309T023000\r\nDTSTART;TZID=America/New_York:20240309T033000\r\nDURATION:PT30M"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	override = cal.Children[1]
+	if !ical_test_match(cal, override, nil, time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC), time.Date(2024, 3, 10, 7, 45, 0, 0, time.UTC)) {
+		t.Error("THE POINT: the override's 10 March occurrence is not found at 03:30")
+	}
+	if ical_test_match(cal, override, nil, time.Date(2024, 3, 10, 6, 30, 0, 0, time.UTC), time.Date(2024, 3, 10, 6, 45, 0, 0, time.UTC)) {
+		t.Error("THE POINT: the override's 10 March occurrence is found at the skipped 02:30")
 	}
 }
 
@@ -2128,10 +2288,78 @@ func TestIcalQueryBoundsItsAlarms(t *testing.T) {
 	}
 }
 
-// ical_resolve looks a name up once a call, from the zone cache, and only so
-// many names: an object naming 100,000 zones that do not exist, on
-// properties no date is read from, looked each up in the zone files, two
-// seconds a read.
+// Every alarm counts toward the cap, a repeat of an earlier one too, so the
+// first twenty a component carries are read and no more: counting only the
+// distinct ones read all of twenty thousand copies.
+func TestIcalAlarmsCountEveryAlarmTowardTheCap(t *testing.T) {
+	alarm := func(minutes int) string {
+		return fmt.Sprintf("BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\nTRIGGER:-PT%dM\r\nEND:VALARM\r\n", minutes)
+	}
+	cal := ical_test_component(t, "VEVENT", "DTSTART:20260907T090000Z\r\nDTEND:20260907T100000Z\r\n"+strings.Repeat(alarm(1), 25)+alarm(5))
+	read := map[*ical.Component]bool{}
+	alarms := ical_alarms(cal.Children[0], time.UTC, read)
+	if len(alarms) != 1 || len(read) != ical_alarms_maximum {
+		t.Errorf("THE POINT: %d alarms listed and %d read from 25 copies and one more, want 1 and %d", len(alarms), len(read), ical_alarms_maximum)
+	}
+}
+
+// A listing holds an object's overrides to the cap its series walk is held
+// to: 150,000 of them were all listed, 951 MB in one call.
+func TestIcalInstancesHoldOverridesToTheCap(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n")
+	first := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	for i := 0; i < ical_instances_maximum+50; i++ {
+		at := first.Add(time.Duration(i) * time.Hour).Format(ical_time_format)
+		fmt.Fprintf(&b, "BEGIN:VEVENT\r\nUID:x\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:%s\r\nDTSTART:%s\r\nDURATION:PT30M\r\nEND:VEVENT\r\n", at, at)
+	}
+	b.WriteString("END:VCALENDAR\r\n")
+	cal, err := ical_decode(b.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listed := ical_instances(cal, first, first.AddDate(5, 0, 0), time.UTC, false); len(listed) != ical_instances_maximum {
+		t.Errorf("THE POINT: %d overrides listed, want the cap, %d", len(listed), ical_instances_maximum)
+	}
+}
+
+// A rule's UNTIL without Z is a time in the series' zone, as its start is,
+// and a date runs to the end of its day: read in UTC, as the library reads
+// it, a weekly series in New York ending on 26 January 2026 lost the 26th.
+func TestIcalUntilIsReadInTheSeriesZone(t *testing.T) {
+	newyork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ical_test_events(
+		"UID:days\r\nDTSTART;VALUE=DATE:20260105\r\nRRULE:FREQ=WEEKLY;UNTIL=20260126",
+		"UID:floating\r\nDTSTART:20260105T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;UNTIL=20260126T090000",
+		"UID:zoned\r\nDTSTART;TZID=America/New_York:20260105T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;UNTIL=20260126",
+		"UID:utc\r\nDTSTART:20260105T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;UNTIL=20260126T090000Z",
+	)
+	cal, err := ical_decode(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, value := range ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC), newyork, false) {
+		counts[value.(map[string]any)["uid"].(string)]++
+	}
+	for _, uid := range []string{"days", "floating", "zoned", "utc"} {
+		if counts[uid] != 4 {
+			t.Errorf("THE POINT: %s: %d occurrences, want 4, the 26th included", uid, counts[uid])
+		}
+	}
+	steps := ical_budget_object
+	if !ical_query_for(cal, &steps, newyork).matches(cal.Children[0], nil, time.Date(2026, 1, 26, 5, 0, 0, 0, time.UTC), time.Date(2026, 1, 27, 5, 0, 0, 0, time.UTC)) {
+		t.Error("THE POINT: a query of the 26th does not find the all-day series' last day")
+	}
+}
+
+// ical_resolve looks a name up once a call, from the zone cache, and a name no
+// zone source holds without the zone files: an object naming 100,000 zones
+// that do not exist, on properties no date is read from, looked each up in
+// the zone files, two seconds a read.
 func TestIcalResolveBoundsItsLookups(t *testing.T) {
 	var b strings.Builder
 	prefix := fmt.Sprintf("Junk%d", time.Now().UnixNano())

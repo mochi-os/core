@@ -180,8 +180,10 @@ var ErrBroadcastPendingFull = errors.New("broadcast pending buffer full")
 //
 // Sender side:
 //
-//	mochi.broadcast.send(key, [subscriber, ...], event, data) -> int
+//	mochi.broadcast.send(from, key, subscribers, service, event, data, exclude=None) -> int
 //	  allocates seq, writes log row, fans out to subscribers.
+//	handle.broadcast(...) on a mochi.db.transaction() handle
+//	  the same, when the transaction commits; nothing if it rolls back.
 //	mochi.broadcast.replay(key, peer, after, limit) -> [{sequence, event, data}, ...]
 //	  reads the log for a (key, peer) stream starting after `after`.
 //
@@ -741,8 +743,58 @@ func api_broadcast_advance(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 // Allocates a sequence for (key, this_host), logs the event, and fans out one
 // mochi.message.send per subscriber carrying _key and _sequence. A subscriber
 // is an entity id, or {"id": entity, "peer": peer} to pin delivery when the
-// recipient is a private entity the directory cannot resolve.
+// recipient is a private entity the directory cannot resolve. It sends at
+// once, so a change a transaction broadcasts this way and then rolls back has
+// already reached the subscribers: inside mochi.db.transaction(), broadcast
+// with the handle's broadcast, which sends when the transaction commits.
 func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	broadcast, err := broadcast_prepare(t, fn, args, kwargs)
+	if err != nil {
+		return sl.None, err
+	}
+
+	db := db_app_system(broadcast.user, broadcast.app)
+	defer db.close()
+	if db == nil {
+		return sl_error(fn, "no system database")
+	}
+	return sl.MakeInt64(broadcast.send(db)), nil
+}
+
+// broadcast_prepared is a broadcast whose arguments are checked and whose rate
+// limit is spent, not yet logged or sent: mochi.broadcast.send sends it at
+// once, a transaction's broadcast when the transaction commits.
+type broadcast_prepared struct {
+	user       *User
+	app        *App
+	from       string
+	key        string
+	service    string
+	event      string
+	stream     string
+	payload    map[string]any
+	body       []byte
+	recipients []broadcast_recipient
+	recorded   []string
+}
+
+// broadcast_recipient is a subscriber a broadcast is sent to, and the peer its
+// delivery is pinned to, if any.
+type broadcast_recipient struct {
+	id   string
+	peer string
+}
+
+// broadcast_prepare does everything a broadcast does before its log append:
+// reads and checks the arguments of mochi.broadcast.send, checks the caller
+// owns from, spends the rate limit, encodes the payload and reads the
+// subscriber list. A refusal is returned before anything is logged or sent.
+func broadcast_prepare(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (*broadcast_prepared, error) {
+	refuse := func(reason any, values ...any) (*broadcast_prepared, error) {
+		_, err := sl_error(fn, reason, values...)
+		return nil, err
+	}
+
 	var from, key, service, event, exclude string
 	var subscribers *sl.List
 	var data sl.Value
@@ -758,28 +810,28 @@ func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		return nil, err
 	}
 	if !valid(from, "entity") {
-		return sl_error(fn, "invalid from %q", from)
+		return refuse("invalid from %q", from)
 	}
 	if key == "" {
-		return sl_error(fn, "key must be non-empty")
+		return refuse("key must be non-empty")
 	}
 	if !valid(service, "constant") {
-		return sl_error(fn, "invalid service %q", service)
+		return refuse("invalid service %q", service)
 	}
 	if !valid(event, "constant") {
-		return sl_error(fn, "invalid event %q", event)
+		return refuse("invalid event %q", event)
 	}
 
 	user := principal_caller(t)
 	app, _ := t.Local("app").(*App)
 	if user == nil || app == nil {
-		return sl_error(fn, "no user/app context")
+		return refuse("no user/app context")
 	}
 
 	udb := db_open("db/users.db")
 	owned, err := udb.exists("select id from entities where id=? and user=?", from, user.UID)
 	if err != nil || !owned {
-		return sl_error(fn, "from %q not owned by caller", from)
+		return refuse("from %q not owned by caller", from)
 	}
 
 	// Cost is the recipient count: this is the only send API that amplifies.
@@ -788,16 +840,10 @@ func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// would replay to the rest as though delivery had happened.
 	recipients := subscribers.Len()
 	if recipients > broadcast_recipients_maximum {
-		return sl_error(fn, "too many subscribers: %d exceeds %d", recipients, broadcast_recipients_maximum)
+		return refuse("too many subscribers: %d exceeds %d", recipients, broadcast_recipients_maximum)
 	}
 	if !rate_limit_broadcast.spend(app.id, recipients) {
-		return sl_error(fn, rate_limit_refuse(rate_limit_broadcast, app.id, "broadcast recipients per minute"))
-	}
-
-	db := db_app_system(user, app)
-	defer db.close()
-	if db == nil {
-		return sl_error(fn, "no system database")
+		return refuse(rate_limit_refuse(rate_limit_broadcast, app.id, "broadcast recipients per minute"))
 	}
 
 	payload, _ := sl_decode(data).(map[string]any)
@@ -813,41 +859,23 @@ func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return sl_error(fn, "payload not JSON-encodable: %v", err)
+		return refuse("payload not JSON-encodable: %v", err)
 	}
 
-	// One broadcast of a stream at a time, from taking its sequence to its
-	// fan-out's place in line, so the stream's rows are queued in sequence order
-	// even when two of its broadcasts are sent at once. App code, which may
-	// broadcast in turn, runs only once the lock is released.
-	stream := from + "\x00" + key
-	lock := broadcast_stream_lock(stream)
-	lock.Lock()
-	locked := true
-	defer func() {
-		if locked {
-			lock.Unlock()
-		}
-	}()
-
-	sequence := broadcast_log_append(db, key, net_id, event, body)
-
-	// Attach broadcast metadata to outbound content. _peer is implicit
-	// via the originating libp2p host (peer header on the receiver
-	// side) and doesn't need to ride in content.
-	content := map[string]any{}
-	for k, v := range payload {
-		content[k] = v
+	broadcast := &broadcast_prepared{
+		user:    user,
+		app:     app,
+		from:    from,
+		key:     key,
+		service: service,
+		event:   event,
+		stream:  from + "\x00" + key,
+		payload: payload,
+		body:    body,
 	}
-	content[broadcast_content_key] = key
-	content[broadcast_content_sequence] = sequence
-
-	type target struct{ id, peer string }
-	targets := []target{}
 	// Who this stream fans out to, for the resync gate. Taken from the whole list,
 	// not the delivery loop, which skips self-owned and health-suspended
 	// recipients - both are still entitled to replay.
-	recorded := []string{}
 	iter := subscribers.Iterate()
 	defer iter.Done()
 	var item sl.Value
@@ -875,30 +903,77 @@ func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		if sub == "" {
 			continue
 		}
-		recorded = append(recorded, sub)
-		targets = append(targets, target{sub, peer})
+		broadcast.recorded = append(broadcast.recorded, sub)
+		broadcast.recipients = append(broadcast.recipients, broadcast_recipient{id: sub, peer: peer})
 	}
+	return broadcast, nil
+}
+
+// send logs the broadcast in the system database db and queues its fan-out,
+// under its stream's lock, and answers the sequence it was logged at.
+func (b *broadcast_prepared) send(db *DB) int64 {
+	// One broadcast of a stream at a time, from taking its sequence to its
+	// fan-out's place in line, so the stream's rows are queued in sequence order
+	// even when two of its broadcasts are sent at once. App code, which may
+	// broadcast in turn, runs only once the lock is released.
+	lock := broadcast_stream_lock(b.stream)
+	lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			lock.Unlock()
+		}
+	}()
+
+	sequence, evictions := b.deliver(db)
+	lock.Unlock()
+	locked = false
+
+	b.evict(evictions)
+	return sequence
+}
+
+// deliver logs the broadcast in the system database db and queues its
+// fan-out, with its stream's lock already held by the caller. It answers the
+// sequence it was logged at and the subscribers past the eviction age, whose
+// dispatch the caller makes (evict) once it has released the lock: each runs
+// app code, which may broadcast in turn. Nothing here writes the app's own
+// database, which is why a transaction can hold the lock across its commit
+// (broadcast_commit).
+func (b *broadcast_prepared) deliver(db *DB) (int64, []string) {
+	sequence := broadcast_log_append(db, b.key, net_id, b.event, b.body)
+
+	// Attach broadcast metadata to outbound content. _peer is implicit
+	// via the originating libp2p host (peer header on the receiver
+	// side) and doesn't need to ride in content.
+	content := map[string]any{}
+	for k, v := range b.payload {
+		content[k] = v
+	}
+	content[broadcast_content_key] = b.key
+	content[broadcast_content_sequence] = sequence
 
 	// Recorded before delivery, not after: the health gate below can dispatch an
 	// eviction whose app handler revokes the subscriber synchronously, and a
 	// record written afterwards would restore what the app just removed.
-	broadcast_subscribed_record(db, key, net_id, recorded)
+	broadcast_subscribed_record(db, b.key, net_id, b.recorded)
 
 	// The fan-out is queued from one goroutine, recipient after recipient, with
 	// the content encoded once: one goroutine per recipient contended for
 	// queue.db and churned its connections, so a 1,000-recipient post took up
 	// to 17 s to queue. A recipient pinned to a peer is queued before the call
-	// returns, as send_peer always queued it.
-	services := app_services(app, user)
+	// returns, as send_peer queues it, unless messages of its stream wait in
+	// send_later's line, which it joins (messages_fanout).
+	services := app_services(b.app, b.user)
 	encoded := cbor_encode(content)
 	var pinned, resolved []*Message
 	evictions := []string{}
-	for _, recipient := range targets {
+	for _, recipient := range b.recipients {
 		// Never enqueue to a recipient owned by the sending user: their DB is the
 		// canonical copy, so delivery is at best a no-op and at worst destructive.
 		// The excluded actor IS still sent to when remote - the delivery advances
 		// their watermark and the receive wrapper skips their handler.
-		if owner := user_owning_entity(recipient.id); owner != nil && owner.UID == user.UID {
+		if owner := user_owning_entity(recipient.id); owner != nil && owner.UID == b.user.UID {
 			continue
 		}
 		// Recipient health gate: a suspended subscriber gets no fan-out rows beyond
@@ -912,8 +987,8 @@ func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		if skip {
 			continue
 		}
-		m := message(from, recipient.id, service, event)
-		m.FromApp = app.id
+		m := message(b.from, recipient.id, b.service, b.event)
+		m.FromApp = b.app.id
 		m.Services = services
 		m.content = content
 		m.target = recipient.peer
@@ -925,15 +1000,17 @@ func api_broadcast_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 	messages_fanout(pinned, encoded)
 	if len(resolved) > 0 {
-		broadcast_fanout(stream, resolved, encoded)
+		broadcast_fanout(b.stream, resolved, encoded)
 	}
-	lock.Unlock()
-	locked = false
+	return sequence, evictions
+}
 
-	for _, recipient := range evictions {
-		health_evict_dispatch(user, app, service, recipient)
+// evict tells the app about each subscriber deliver found past the eviction
+// age. It runs app code, so never under a stream's lock.
+func (b *broadcast_prepared) evict(recipients []string) {
+	for _, recipient := range recipients {
+		health_evict_dispatch(b.user, b.app, b.service, recipient)
 	}
-	return sl.MakeInt64(sequence), nil
 }
 
 // mochi.broadcast.replay(key, peer, after, limit=100) -> [{sequence, event, data}, ...]
@@ -1481,11 +1558,99 @@ func broadcast_manager() {
 // do not grow with the number of streams.
 var broadcast_streams [64]sync.Mutex
 
-// broadcast_stream_lock is the lock a stream's broadcasts take.
-func broadcast_stream_lock(stream string) *sync.Mutex {
+// broadcast_stream_stripe is the index in broadcast_streams of the lock a
+// stream's broadcasts take.
+func broadcast_stream_stripe(stream string) int {
 	hash := fnv.New32a()
 	hash.Write([]byte(stream))
-	return &broadcast_streams[hash.Sum32()%uint32(len(broadcast_streams))]
+	return int(hash.Sum32() % uint32(len(broadcast_streams)))
+}
+
+// broadcast_stream_lock is the lock a stream's broadcasts take.
+func broadcast_stream_lock(stream string) *sync.Mutex {
+	return &broadcast_streams[broadcast_stream_stripe(stream)]
+}
+
+// broadcast_streams_hold takes the locks of every stream given and answers the
+// function that releases them, which does nothing after its first call. Streams
+// share locks, so each lock is taken once, and in index order, so two holders of
+// overlapping sets cannot each wait on the other.
+func broadcast_streams_hold(streams []string) func() {
+	var held [len(broadcast_streams)]bool
+	for _, stream := range streams {
+		held[broadcast_stream_stripe(stream)] = true
+	}
+	for i := range held {
+		if held[i] {
+			broadcast_streams[i].Lock()
+		}
+	}
+	released := false
+	return func() {
+		if released {
+			return
+		}
+		released = true
+		for i := len(held) - 1; i >= 0; i-- {
+			if held[i] {
+				broadcast_streams[i].Unlock()
+			}
+		}
+	}
+}
+
+// broadcast_commit commits a transaction through commit and then sends the
+// broadcasts queued on it, in the order they were queued; a failed commit sends
+// nothing. The locks of their streams are taken before the commit and released
+// once every one is logged, so a stream's order is the order its transactions
+// committed in: the next transaction broadcasting on one of these streams can
+// neither commit before this one releases its database's write lock nor log
+// before this one's broadcasts are logged. Delivery writes only the app's
+// system database, never the database being committed, and the evictions it
+// finds run app code, so they are dispatched after the locks are released.
+func broadcast_commit(commit func() error, broadcasts []*broadcast_prepared) error {
+	if len(broadcasts) == 0 {
+		return commit()
+	}
+
+	// Opened before the locks are taken, so that they are held only for the
+	// commit and the deliveries.
+	databases := make([]*DB, len(broadcasts))
+	streams := make([]string, len(broadcasts))
+	for i, broadcast := range broadcasts {
+		databases[i] = db_app_system(broadcast.user, broadcast.app)
+		streams[i] = broadcast.stream
+	}
+	defer func() {
+		for _, db := range databases {
+			db.close()
+		}
+	}()
+
+	release := broadcast_streams_hold(streams)
+	defer release()
+	if err := commit(); err != nil {
+		return err
+	}
+
+	// The transaction has committed, so a broadcast that fails here cannot fail
+	// it: it is reported, and the rest are still sent.
+	evictions := make([][]string, len(broadcasts))
+	for i, broadcast := range broadcasts {
+		if databases[i] == nil {
+			warn("Broadcast %s/%s on key %q not sent after its transaction committed: no system database", broadcast.service, broadcast.event, broadcast.key)
+			continue
+		}
+		guard("broadcast delivery", nil, func() {
+			_, evictions[i] = broadcast.deliver(databases[i])
+		})
+	}
+	release()
+
+	for i, broadcast := range broadcasts {
+		broadcast.evict(evictions[i])
+	}
+	return nil
 }
 
 // broadcast_fanouts holds the latest fan-out started for each stream, which the

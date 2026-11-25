@@ -2917,18 +2917,10 @@ func api_db_query(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		}
 	}
 
-	as := sl_decode(args[1:]).([]any)
-
-	// Flatten nested lists/tuples so Starlark can pass variable-length parameter lists.
-	flat := make([]any, 0, len(as))
-	for _, a := range as {
-		if list, ok := a.([]any); ok {
-			flat = append(flat, list...)
-		} else {
-			flat = append(flat, a)
-		}
+	as, err := db_parameters(args[1:])
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
-	as = flat
 
 	// Inside a database lifecycle function, statements run on the dedicated
 	// lifecycle connection so they join its transaction (and don't re-enter
@@ -3113,12 +3105,13 @@ func db_starlark_sql_blocked(query string) string {
 var db_transaction_options = &sql.TxOptions{Isolation: sql.LevelSerializable}
 
 // TransactionHandle is the value mochi.db.transaction() returns: execute/exists/row/
-// rows routed through the SQL transaction, plus commit and rollback. Forgetting
-// commit is safe - starlark.go's cleanup hook rolls back any uncommitted
-// handle.
+// rows routed through the SQL transaction, broadcast held until it commits,
+// plus commit and rollback. Forgetting commit is safe - starlark.go's cleanup
+// hook rolls back any uncommitted handle and drops its broadcasts unsent.
 type TransactionHandle struct {
-	tx     *sqlx.Tx
-	closed bool
+	tx         *sqlx.Tx
+	closed     bool
+	broadcasts []*broadcast_prepared
 }
 
 func (h *TransactionHandle) String() string { return "mochi.db.transaction" }
@@ -3130,11 +3123,13 @@ func (h *TransactionHandle) Hash() (uint32, error) {
 }
 
 func (h *TransactionHandle) AttrNames() []string {
-	return []string{"commit", "execute", "exists", "rollback", "row", "rows"}
+	return []string{"broadcast", "commit", "execute", "exists", "rollback", "row", "rows"}
 }
 
 func (h *TransactionHandle) Attr(name string) (sl.Value, error) {
 	switch name {
+	case "broadcast":
+		return sl.NewBuiltin("transaction.broadcast", h.sl_broadcast), nil
 	case "commit":
 		return sl.NewBuiltin("transaction.commit", h.sl_commit), nil
 	case "execute":
@@ -3161,6 +3156,7 @@ func transaction_close(t *sl.Thread) {
 		if !h.closed {
 			h.tx.Rollback()
 			h.closed = true
+			h.broadcasts = nil
 		}
 	}
 	t.SetLocal("transactions", nil)
@@ -3178,16 +3174,39 @@ func transaction_args(fn *sl.Builtin, args sl.Tuple) (string, []any, error) {
 	if reason := db_starlark_sql_blocked(query); reason != "" {
 		return "", nil, fmt.Errorf("%s", reason)
 	}
-	as := sl_decode(args[1:]).([]any)
-	flat := make([]any, 0, len(as))
-	for _, a := range as {
-		if list, ok := a.([]any); ok {
-			flat = append(flat, list...)
-		} else {
-			flat = append(flat, a)
+	parameters, err := db_parameters(args[1:])
+	if err != nil {
+		return "", nil, err
+	}
+	return query, parameters, nil
+}
+
+// db_parameters turns the values a database call was given after its
+// statement into the statement's parameters. A list or tuple given alone is
+// the parameter list. Beside other values, a list the caller built is spread
+// into place, and a tuple is refused: an array a peer sent arrives as a
+// tuple, and spread where the app expected one value it would push every
+// later parameter into the next column, which an empty tuple elsewhere can
+// keep in count, so the write lands under another row's key.
+func db_parameters(values sl.Tuple) ([]any, error) {
+	if len(values) == 1 {
+		switch values[0].(type) {
+		case *sl.List, sl.Tuple:
+			return sl_decode(values[0]).([]any), nil
 		}
 	}
-	return query, flat, nil
+	parameters := make([]any, 0, len(values))
+	for i, value := range values {
+		switch value.(type) {
+		case sl.Tuple:
+			return nil, fmt.Errorf("parameter %d is a tuple: pass one value, or the parameters as a list", i+1)
+		case *sl.List:
+			parameters = append(parameters, sl_decode(value).([]any)...)
+		default:
+			parameters = append(parameters, sl_decode(value))
+		}
+	}
+	return parameters, nil
 }
 
 func (h *TransactionHandle) sl_execute(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -3281,12 +3300,45 @@ func (h *TransactionHandle) sl_rows(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	return sl_encode(results), nil
 }
 
+// handle.broadcast(from, key, subscribers, service, event, data, exclude=None) -> None:
+// Broadcast as mochi.broadcast.send does, with the same arguments, when the
+// transaction commits. The arguments are checked and the broadcast rate limit
+// spent when it is called, so a refusal is raised inside the transaction,
+// before anything is logged or sent. The budget is not given back, so a
+// transaction that then rolls back has spent budget it never uses. A
+// rollback, a failed commit, or a call that ends without committing sends
+// nothing. At commit, the transaction's broadcasts are logged in the order
+// they were called, and a stream's broadcasts in the order their transactions
+// committed.
+func (h *TransactionHandle) sl_broadcast(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if h.closed {
+		return sl_error(fn, "transaction is closed")
+	}
+	broadcast, err := broadcast_prepare(t, fn, args, kwargs)
+	if err != nil {
+		return sl.None, err
+	}
+	// Checked here as mochi.broadcast.send checks it, so this refusal too is
+	// raised before the commit, which can no longer refuse.
+	system := db_app_system(broadcast.user, broadcast.app)
+	system.close()
+	if system == nil {
+		return sl_error(fn, "no system database")
+	}
+	h.broadcasts = append(h.broadcasts, broadcast)
+	return sl.None, nil
+}
+
 func (h *TransactionHandle) sl_commit(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if h.closed {
 		return sl_error(fn, "transaction is closed")
 	}
 
-	if err := h.tx.Commit(); err != nil {
+	// The handle's broadcasts are sent only once the commit has succeeded
+	// (broadcast_commit).
+	broadcasts := h.broadcasts
+	h.broadcasts = nil
+	if err := broadcast_commit(h.tx.Commit, broadcasts); err != nil {
 		h.closed = true
 		return sl_error(fn, "commit failed: %v", err)
 	}
@@ -3300,6 +3352,7 @@ func (h *TransactionHandle) sl_rollback(t *sl.Thread, fn *sl.Builtin, args sl.Tu
 	}
 	h.tx.Rollback()
 	h.closed = true
+	h.broadcasts = nil
 	return sl.None, nil
 }
 
@@ -3308,7 +3361,9 @@ func (h *TransactionHandle) sl_rollback(t *sl.Thread, fn *sl.Builtin, args sl.Tu
 // for any other writer to finish, so what it reads stays current until it
 // commits. Call .commit() to persist or .rollback() to discard; a thread that
 // tears down without commit rolls back. Nested transactions error - SQLite has
-// no real nesting.
+// no real nesting. Broadcast a change the transaction writes with its
+// .broadcast(), which sends when it commits and not at all if it does not;
+// mochi.broadcast.send sends at once, whatever the transaction then does.
 func api_db_transaction(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 0 {
 		return sl_error(fn, "syntax: mochi.db.transaction()")
@@ -4689,7 +4744,7 @@ func db_upgrade_44() {
 
 // schedule_sequence_floor is where db_upgrade_45 starts the schedule table's
 // ids.
-const schedule_sequence_floor = 1 << 32
+const schedule_sequence_floor int64 = 1 << 32
 
 // db_upgrade_45 rebuilds schedule.db's schedule table with AUTOINCREMENT. An
 // integer primary key alone hands the highest id out again once its row is

@@ -4,6 +4,7 @@ package rrule
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 )
@@ -4188,9 +4189,13 @@ func TestByDayOrdinalOutsideTheMonth(t *testing.T) {
 // first occurrence alone and ends, where a monthly one wrapped negative and
 // panicked and the others wrapped into a walk through the past.
 func TestIntervalPastTheYears(t *testing.T) {
+	// An int on a 32-bit build holds no interval past the years.
+	if math.MaxInt < 1<<40 {
+		t.Skip("no int is an interval past the years on a 32-bit build")
+	}
 	start := time.Date(2026, 1, 31, 9, 0, 0, 0, time.UTC)
 	for _, freq := range []Frequency{YEARLY, MONTHLY, WEEKLY, DAILY, HOURLY, MINUTELY, SECONDLY} {
-		for _, interval := range []int{1 << 62, 1<<63 - 1} {
+		for _, interval := range []int{math.MaxInt >> 1, math.MaxInt} {
 			name := fmt.Sprintf("%v every %d", freq, interval)
 			got, left := rruleWalk(t, name, ROption{Freq: freq, Interval: interval, Dtstart: start}, 100000)
 			if len(got) != 1 || got[0] != start {
@@ -4375,5 +4380,145 @@ func TestBoundedChargesARulesTimes(t *testing.T) {
 	}
 	if got := r.All(); len(got) != 1 || got[0] != start {
 		t.Errorf("the rule's occurrences = %v", got)
+	}
+}
+
+// Changed for Mochi: a day whose midnight the zone skips is still a day of
+// the rule. Its date was read from local midnight, which resolves to the day
+// before there, so Havana's 10 March 2024 was built as a second 9 March.
+func TestDailyRuleKeepsADayWhoseMidnightIsSkipped(t *testing.T) {
+	havana, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRRule(ROption{Freq: DAILY, Count: 4, Dtstart: time.Date(2024, 3, 8, 12, 0, 0, 0, havana)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var days []int
+	for _, occurrence := range r.All() {
+		days = append(days, occurrence.Day())
+	}
+	if fmt.Sprint(days) != "[8 9 10 11]" {
+		t.Errorf("THE POINT: a daily rule from 8 March in Havana falls on days %v, want [8 9 10 11]", days)
+	}
+}
+
+// Changed for Mochi: an occurrence built at a reading its zone skips resolves
+// to a time that reads otherwise, and the rule keeps the reading it built it
+// at; one the clocks repeat, or that exists, reads as built and is not kept.
+func TestReadingKeepsASkippedReading(t *testing.T) {
+	cases := []struct {
+		zone     string
+		start    time.Time // the series' first reading, in UTC
+		skipped  time.Time // the reading the zone skips, in UTC
+		repeated time.Time // a reading it repeats, in UTC, or zero
+		setpos   bool      // the second Sunday of each month, by BYSETPOS
+		days     int
+	}{
+		// New York skips 02:00-03:00 on 10 March 2024.
+		{zone: "America/New_York", start: time.Date(2024, 3, 8, 2, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC), days: 4},
+		// Havana skips midnight on 10 March 2024, so the reading resolves to the day before.
+		{zone: "America/Havana", start: time.Date(2024, 3, 8, 0, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 10, 0, 30, 0, 0, time.UTC), days: 4},
+		// London repeats 01:00-02:00 on 27 October 2024 and skips 01:00-02:00 on 31 March.
+		{zone: "Europe/London", start: time.Date(2024, 3, 30, 1, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 31, 1, 30, 0, 0, time.UTC), repeated: time.Date(2024, 10, 27, 1, 30, 0, 0, time.UTC), days: 220},
+		// A position of BYSETPOS builds its occurrences apart: the second
+		// Sunday of March 2024 is the 10th.
+		{zone: "America/New_York", start: time.Date(2024, 1, 14, 2, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC), setpos: true, days: 3},
+	}
+	for _, c := range cases {
+		zone, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := func(reading time.Time) time.Time {
+			return time.Date(reading.Year(), reading.Month(), reading.Day(), reading.Hour(), reading.Minute(), reading.Second(), 0, zone)
+		}
+		option := ROption{Freq: DAILY, Count: c.days, Dtstart: in(c.start)}
+		if c.setpos {
+			option = ROption{Freq: MONTHLY, Count: c.days, Byweekday: []Weekday{SU}, Bysetpos: []int{2}, Dtstart: in(c.start)}
+		}
+		r, err := NewRRule(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := 0
+		for _, occurrence := range r.All() {
+			reading, ok := r.Reading(occurrence)
+			at := in(c.skipped)
+			if occurrence.Equal(at) {
+				if !ok || !reading.Equal(c.skipped) {
+					t.Errorf("THE POINT: %s: the occurrence at %v has reading %v, %v; want %v", c.zone, occurrence, reading, ok, c.skipped)
+				}
+				if occurrence.Hour() == c.skipped.Hour() && occurrence.Day() == c.skipped.Day() {
+					t.Errorf("%s: %v reads as the skipped %v, so the zone does not skip it", c.zone, occurrence, c.skipped)
+				}
+				kept++
+				continue
+			}
+			if ok {
+				t.Errorf("THE POINT: %s: the occurrence at %v, which reads as built, has a kept reading %v", c.zone, occurrence, reading)
+			}
+		}
+		if kept != 1 {
+			t.Errorf("%s: %d occurrences fell at the skipped reading's time, want 1", c.zone, kept)
+		}
+		if !c.repeated.IsZero() {
+			if _, ok := r.Reading(in(c.repeated)); ok {
+				t.Errorf("THE POINT: %s: a repeated reading was kept", c.zone)
+			}
+		}
+	}
+}
+
+// Changed for Mochi: a rule whose start is written at a reading its zone
+// skips takes its times of day, weekday and days from that reading, not from
+// the time it resolved to: New York's 02:30 on 10 March 2024 resolves to 01:30,
+// and Havana's Sunday 00:30 to Saturday 23:30.
+func TestRuleStartsFromItsWrittenReading(t *testing.T) {
+	cases := []struct {
+		zone    string
+		reading time.Time // the start as written, in UTC
+		option  ROption
+		want    []time.Time // the occurrences' readings, in UTC
+	}{
+		{"America/New_York", time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC), ROption{Freq: WEEKLY, Count: 3},
+			[]time.Time{time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC), time.Date(2024, 3, 17, 2, 30, 0, 0, time.UTC), time.Date(2024, 3, 24, 2, 30, 0, 0, time.UTC)}},
+		{"America/Havana", time.Date(2024, 3, 10, 0, 30, 0, 0, time.UTC), ROption{Freq: WEEKLY, Count: 2},
+			[]time.Time{time.Date(2024, 3, 10, 0, 30, 0, 0, time.UTC), time.Date(2024, 3, 17, 0, 30, 0, 0, time.UTC)}},
+		{"America/Havana", time.Date(2024, 3, 10, 0, 30, 0, 0, time.UTC), ROption{Freq: MONTHLY, Count: 2},
+			[]time.Time{time.Date(2024, 3, 10, 0, 30, 0, 0, time.UTC), time.Date(2024, 4, 10, 0, 30, 0, 0, time.UTC)}},
+		// Apia skipped 30 December 2011, and its noon resolves forward to
+		// the 31st's: a walk begun there passed the Friday it starts on.
+		{"Pacific/Apia", time.Date(2011, 12, 30, 12, 0, 0, 0, time.UTC), ROption{Freq: WEEKLY, Count: 2},
+			[]time.Time{time.Date(2011, 12, 30, 12, 0, 0, 0, time.UTC), time.Date(2012, 1, 6, 12, 0, 0, 0, time.UTC)}},
+	}
+	for _, c := range cases {
+		zone, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := func(reading time.Time) time.Time {
+			return time.Date(reading.Year(), reading.Month(), reading.Day(), reading.Hour(), reading.Minute(), reading.Second(), 0, zone)
+		}
+		option := c.option
+		option.Dtstart = in(c.reading)
+		option.Reading = c.reading
+		r, err := NewRRule(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []time.Time
+		for _, reading := range c.want {
+			want = append(want, in(reading))
+		}
+		if got := r.All(); !timesEqual(got, want) {
+			t.Errorf("THE POINT: %s %v from %v: occurrences %v, want %v", c.zone, c.option.Freq, c.reading, got, want)
+		}
+		// A new start drops the reading the old one was written at.
+		r.DTStart(time.Date(2024, 6, 1, 9, 0, 0, 0, zone))
+		if got := r.All(); len(got) == 0 || got[0].Hour() != 9 {
+			t.Errorf("%s: after a new start the rule falls at %v", c.zone, got)
+		}
 	}
 }

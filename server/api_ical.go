@@ -507,8 +507,29 @@ func ical_recurrence(comp *ical.Component, start time.Time, loc *time.Location) 
 	set.DTStart(start)
 	if option != nil {
 		// A rule made with its start is not made again when the set takes
-		// it, as one without is.
+		// it, as one without is. A start written at a reading its zone
+		// skips builds the rule from that reading, its times of day and
+		// days, not from the time it resolved to.
 		option.Dtstart = start
+		if dtstart := comp.Props.Get(ical.PropDateTimeStart); dtstart != nil {
+			if reading, skipped := ical_skipped(dtstart.Value, start); skipped {
+				option.Reading = reading
+			}
+		}
+		// An UNTIL without Z is a time in the series' zone, as its start
+		// is (RFC 5545 3.3.10), and a date runs to the end of its day. The
+		// library reads both in UTC, so an all-day series ending on a
+		// date lost its last day for a zone west of UTC.
+		if value := comp.Props.Get(ical.PropRecurrenceRule).Value; ical_rule_part(value, "UNTIL") != "" {
+			if located, err := rrule.StrToROptionInLocation(value, start.Location()); err == nil && !located.Until.IsZero() {
+				option.Until = located.Until
+				// The date as written: its midnight can be one the zone skips,
+				// which resolves to the day before.
+				if date, err := time.Parse("20060102", ical_rule_part(value, "UNTIL")); err == nil {
+					option.Until = time.Date(date.Year(), date.Month(), date.Day(), 23, 59, 59, 0, start.Location())
+				}
+			}
+		}
 		rule, err := rrule.NewRRule(*option)
 		if err != nil {
 			return nil, err
@@ -528,6 +549,122 @@ func ical_recurrence(comp *ical.Component, start time.Time, loc *time.Location) 
 		}
 	}
 	return set, nil
+}
+
+// ical_rule_part is the value of the part called name in an RRULE's text,
+// or "" when it has none.
+func ical_rule_part(rule, name string) string {
+	for _, part := range strings.Split(rule, ";") {
+		if key, value, ok := strings.Cut(part, "="); ok && strings.EqualFold(strings.TrimSpace(key), name) {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// ical_wall is the clock reading of t, as a time in UTC that reads it.
+func ical_wall(t time.Time) time.Time {
+	year, month, day := t.Date()
+	hour, minute, second := t.Clock()
+	return time.Date(year, month, day, hour, minute, second, t.Nanosecond(), time.UTC)
+}
+
+// ical_skipped is the clock reading value, a date-time as written, names,
+// as a time in UTC that reads it, when t, the time it was read as, reads
+// otherwise: a reading t's zone skips, its clocks going forward over it. A
+// value in UTC form, a date, or one that reads as written answers false. A
+// period is read by its start.
+func ical_skipped(value string, t time.Time) (time.Time, bool) {
+	value, _, _ = strings.Cut(strings.TrimSpace(value), "/")
+	reading, err := time.ParseInLocation("20060102T150405", value, time.UTC)
+	if err != nil {
+		// A date is read at its midnight, which a zone that skips
+		// midnight resolves to the day before.
+		reading, err = time.ParseInLocation("20060102", value, time.UTC)
+	}
+	if err != nil || ical_wall(t).Equal(reading) {
+		return time.Time{}, false
+	}
+	return reading, true
+}
+
+// ical_reading_format is how an occurrence's written reading is given to
+// apps, as the date-time of its iCalendar text reads.
+const ical_reading_format = "20060102T150405"
+
+// ical_written marks an occurrence listed at a reading its zone skips with
+// what it is written at: a timed one's reading, and a whole-day one's date,
+// which its start, the day's midnight resolved, reads as the day before.
+func ical_written(instance map[string]any, reading time.Time, skipped bool) {
+	if !skipped {
+		return
+	}
+	if instance["allday"] == true {
+		instance["date"] = reading.Format(time.DateOnly)
+		return
+	}
+	instance["reading"] = reading.Format(ical_reading_format)
+}
+
+// ical_readings finds the clock reading each occurrence of a series is
+// written at where its zone skips it: the reading the series' rule built it
+// at, else the one its start or an extra date is written at, those read once
+// and only when first needed, charged to steps a step a date.
+type ical_readings struct {
+	master *ical.Component
+	rule   *rrule.RRule
+	loc    *time.Location
+	steps  *int
+	dates  map[int64]time.Time // nil until read
+}
+
+// reading is the reading occurrence is written at, when its zone skips it.
+func (r *ical_readings) reading(occurrence time.Time) (time.Time, bool) {
+	if r == nil {
+		return time.Time{}, false
+	}
+	if r.rule != nil {
+		if reading, ok := r.rule.Reading(occurrence); ok {
+			return reading, true
+		}
+	}
+	if r.dates == nil {
+		r.dates = map[int64]time.Time{}
+		if dtstart := r.master.Props.Get(ical.PropDateTimeStart); dtstart != nil {
+			if t, err := dtstart.DateTime(r.loc); err == nil {
+				if reading, ok := ical_skipped(dtstart.Value, t); ok {
+					r.dates[t.Unix()] = reading
+				}
+			}
+		}
+		count := ical_count(r.master, ical.PropRecurrenceDates)
+		if r.steps == nil || *r.steps >= count {
+			if r.steps != nil {
+				*r.steps -= count
+			}
+			for _, prop := range r.master.Props[ical.PropRecurrenceDates] {
+				reader := ical_read(&prop)
+				for _, value := range strings.Split(prop.Value, ",") {
+					if t, _, err := reader.read(value, r.loc); err == nil {
+						if reading, ok := ical_skipped(value, t); ok {
+							r.dates[t.Unix()] = reading
+						}
+					}
+				}
+			}
+		}
+	}
+	reading, ok := r.dates[occurrence.Unix()]
+	return reading, ok
+}
+
+// clock is the reading occurrence is written at: the one its zone skips, or
+// the one it reads at.
+func (r *ical_readings) clock(occurrence time.Time) time.Time {
+	if reading, ok := r.reading(occurrence); ok {
+		return reading
+	}
+	return ical_wall(occurrence)
 }
 
 // ical_count is how many values the properties of comp called names carry,
@@ -771,13 +908,17 @@ type ical_alarm struct {
 func ical_alarms(comp *ical.Component, loc *time.Location, read map[*ical.Component]bool) []ical_alarm {
 	out := []ical_alarm{}
 	seen := map[ical_alarm]bool{}
+	// Every alarm counts toward the cap, a repeat of an earlier one too:
+	// counting only the distinct ones read all of twenty thousand copies.
+	taken := 0
 	for _, child := range comp.Children {
-		if len(out) >= ical_alarms_maximum {
+		if taken >= ical_alarms_maximum {
 			break
 		}
 		if child.Name != ical.CompAlarm {
 			continue
 		}
+		taken++
 		trigger := child.Props.Get(ical.PropTrigger)
 		if trigger == nil {
 			continue
@@ -983,11 +1124,18 @@ type ical_future struct {
 	allday   bool
 }
 
-// move is where the override puts an occurrence of its series.
-func (f *ical_future) move(occurrence time.Time) time.Time {
-	year, month, day := occurrence.Date()
-	hour, minute, second := occurrence.Clock()
-	return time.Date(year, month, day+f.days, hour, minute, second+f.clock, occurrence.Nanosecond(), occurrence.Location())
+// move is where the override puts an occurrence of its series, written at
+// reading (ical_readings.clock), and the reading it puts it at, as a time in
+// UTC that reads it. The move is from the reading, not from the time it
+// resolved to: an occurrence written at a reading its zone skips reads an
+// hour off it.
+func (f *ical_future) move(occurrence, reading time.Time) (time.Time, time.Time) {
+	year, month, day := reading.Date()
+	hour, minute, second := reading.Clock()
+	moved := time.Date(year, month, day+f.days, hour, minute, second+f.clock, reading.Nanosecond(), time.UTC)
+	year, month, day = moved.Date()
+	hour, minute, second = moved.Clock()
+	return time.Date(year, month, day, hour, minute, second, moved.Nanosecond(), occurrence.Location()), moved
 }
 
 // ical_overrides sorts a series' overrides, their times read in loc: single
@@ -1011,7 +1159,20 @@ func ical_overrides(overrides []*ical.Component, loc, zone *time.Location) (sing
 		if err != nil {
 			continue
 		}
-		named, moved := at.In(zone), start.In(zone)
+		// The move is read between the readings the two are written at,
+		// where each is written in the series' zone: one its zone skips
+		// reads an hour off.
+		named, moved := ical_wall(at.In(zone)), ical_wall(start.In(zone))
+		if at.Location().String() == zone.String() {
+			if reading, skipped := ical_skipped(rid.Value, at); skipped {
+				named = reading
+			}
+		}
+		if dtstart := o.Props.Get(ical.PropDateTimeStart); dtstart != nil && start.Location().String() == zone.String() {
+			if reading, skipped := ical_skipped(dtstart.Value, start); skipped {
+				moved = reading
+			}
+		}
 		futures = append(futures, ical_future{
 			comp:     o,
 			at:       at,
@@ -1115,12 +1276,18 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 		}
 		overridden, futures := ical_overrides(g.overrides, loc, zone)
 		for _, o := range g.overrides {
+			// The overrides are held to the cap the walk below is: an object
+			// of 150,000 of them listed them all.
+			if len(out) >= ical_instances_maximum {
+				return
+			}
 			s, l, a, err := ical_span(o, loc)
 			if err != nil {
 				continue
 			}
 			if end := ical_end(s, l, a); ical_overlaps(s, end, from, until) {
-				emit(o, s, end, a, true, false)
+				reading, skipped := ical_skipped(o.Props.Get(ical.PropDateTimeStart).Value, s)
+				ical_written(emit(o, s, end, a, true, false), reading, skipped)
 			}
 		}
 		if g.master == nil || unreadable != nil {
@@ -1142,10 +1309,12 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 		set, err := ical_recurrence(g.master, start, loc)
 		if err != nil || set == nil {
 			if end := ical_end(start, length, allday); !overridden[start.Unix()] && ical_overlaps(start, end, from, until) {
-				emit(g.master, start, end, allday, false, false)
+				reading, skipped := ical_skipped(g.master.Props.Get(ical.PropDateTimeStart).Value, start)
+				ical_written(emit(g.master, start, end, allday, false, false), reading, skipped)
 			}
 			return
 		}
+		readings := &ical_readings{master: g.master, rule: set.GetRRule(), loc: loc, steps: &steps}
 		periods := ical_periods(g.master, loc)
 		// An occurrence that started before the range can still reach into
 		// it, so the window opens one duration early, the longest period's
@@ -1186,9 +1355,11 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 				continue
 			}
 			if f := ical_governing(futures, occurrence); f != nil {
-				moved := f.move(occurrence)
+				moved, reading := f.move(occurrence, readings.clock(occurrence))
 				if end := ical_end(moved, f.duration, f.allday); ical_overlaps(moved, end, from, until) {
-					emit(f.comp, moved, end, f.allday, true, false)["occurrence"] = occurrence.Unix()
+					instance := emit(f.comp, moved, end, f.allday, true, false)
+					instance["occurrence"] = occurrence.Unix()
+					ical_written(instance, reading, !ical_wall(moved).Equal(reading))
 				}
 				continue
 			}
@@ -1198,7 +1369,8 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 				lasting = ical_exact(period)
 			}
 			if end := ical_end(occurrence, lasting, allday); ical_overlaps(occurrence, end, from, until) {
-				emit(g.master, occurrence, end, allday, true, dated)
+				reading, skipped := readings.reading(occurrence)
+				ical_written(emit(g.master, occurrence, end, allday, true, dated), reading, skipped)
 			}
 		}
 	}
@@ -1285,6 +1457,9 @@ type ical_series struct {
 	started bool // whether the master's start could be read
 	start   time.Time
 	set     *rrule.Set // nil for a master that does not recur, or whose rule cannot be read
+	// The readings its occurrences are written at where their zone skips
+	// them, which a future override moves them from; nil without set.
+	readings *ical_readings
 }
 
 // ical_query_for prepares the tests of a calendar object, floating times and
@@ -1704,7 +1879,7 @@ func (q *ical_query) each(comp *ical.Component, start, limit time.Time, visit fu
 			return false
 		}
 		return q.walk(s, func(occurrence time.Time) (bool, bool) {
-			moved := own.move(occurrence)
+			moved, _ := own.move(occurrence, s.readings.clock(occurrence))
 			if ical_governing(s.futures, occurrence) != own || (!limit.IsZero() && moved.After(limit)) {
 				return false, !occurrence.After(own.at)
 			}
@@ -1811,8 +1986,9 @@ func (q *ical_query) read(s *ical_series) bool {
 		if start, present, err := ical_moment(master, ical.PropDateTimeStart, q.loc); present && err == nil {
 			s.started, s.start, zone = true, start, start.Location()
 			// A rule the library cannot read leaves set nil.
-			if set, err := ical_recurrence(master, start, q.loc); err == nil {
+			if set, err := ical_recurrence(master, start, q.loc); err == nil && set != nil {
 				s.set = set
+				s.readings = &ical_readings{master: master, rule: set.GetRRule(), loc: q.loc, steps: q.steps}
 			}
 		}
 	}
@@ -1983,12 +2159,19 @@ func api_ical_format(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // Expand the events in iCalendar text into the occurrences overlapping
 // [start, finish), Unix seconds, sorted by start. Each is {uid, component,
 // summary, location, description, status, start, finish, allday, date?,
-// zone?, recurring, exception?, occurrence?, alarms?}; zone is {start, finish},
-// the TZID each end of a timed occurrence was written in, "UTC" for a value in
-// UTC form, "" for a floating value. An override, exception, is listed at its
-// own start, and occurrence is the start of the occurrence it replaces, read as
-// a start is:
-// for a whole-day one, the midnight of its date. With alarms=True, alarms is
+// zone?, reading?, recurring, exception?, occurrence?, alarms?}; zone is
+// {start, finish}, the TZID each end of a timed occurrence was written in,
+// "UTC" for a value in UTC form, "" for a floating value. reading is the clock
+// reading, YYYYMMDDTHHMMSS, a timed occurrence's start is written at when its
+// zone skips that reading, so that start reads otherwise there (New York's
+// 02:30 on 10 March 2024 is listed at 01:30 with reading 20240310T023000);
+// it is absent for every other occurrence. A whole-day occurrence's date is
+// the one it is written at, where its zone skips that midnight too. A series
+// is expanded from the readings it is written at, and an override for this
+// and future occurrences moves each later one from its reading. An override,
+// exception, is listed at its own start, and occurrence is the start of the
+// occurrence it replaces, read as a start is: for a whole-day one, the
+// midnight of its date. With alarms=True, alarms is
 // the occurrence's own: its override's when it has one, else the event's, the
 // first twenty an event carries, each {related, offset, due} for a trigger
 // relative to the start or end, or {at} for a fixed time. offset is the

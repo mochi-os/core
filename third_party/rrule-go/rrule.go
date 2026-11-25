@@ -5,6 +5,7 @@ package rrule
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"time"
 )
@@ -108,6 +109,14 @@ type ROption struct {
 	Byminute   []int
 	Bysecond   []int
 	Byeaster   []int
+	// Changed for Mochi: the clock reading the rule's start is written at,
+	// as a time in UTC that reads it, where Dtstart's zone skips it, so
+	// that Dtstart, the time it resolved to, reads otherwise; zero for a
+	// start that reads as written. The rule's first day, and the month, day,
+	// weekday and time of day its occurrences take when it names none, are
+	// read from it: a weekly 02:30 begun on a day the clocks skip 02:00-03:00
+	// was built at 01:30 every week after.
+	Reading time.Time
 }
 
 // RRule offers a small, complete, and very fast, implementation of the recurrence rules
@@ -138,11 +147,50 @@ type RRule struct {
 	// and the BYEASTER offsets that can mark a day. See buildRRule.
 	yeardays []bool
 	easter   []int
+	// Changed for Mochi: the clock reading of each occurrence a walk built at
+	// a time its zone skips, by the Unix time it resolved to. See Reading.
+	readings map[int64]time.Time
+	// Changed for Mochi: the reading the rule starts from: ROption.Reading,
+	// or Dtstart's own. See start.
+	reading time.Time
+}
+
+// Changed for Mochi: start is the reading the rule starts from, as a time in
+// UTC that reads it.
+func (r *RRule) start() time.Time {
+	return r.reading
+}
+
+// Changed for Mochi: Reading answers the clock reading the rule built an
+// occurrence at, as a time in UTC that reads it, when the occurrence's zone
+// skips that reading (the clocks go forward over it), so that the occurrence
+// reads otherwise there; ok is false for any other occurrence. Only the
+// occurrences a walk has built are known.
+func (r *RRule) Reading(occurrence time.Time) (reading time.Time, ok bool) {
+	reading, ok = r.readings[occurrence.Unix()]
+	return reading, ok
+}
+
+// Changed for Mochi: built records the reading an occurrence was built at
+// when the time it resolved to reads otherwise. A reading that exists, or
+// that the clocks repeat, reads as it was built and is not kept.
+func (r *RRule) built(occurrence time.Time, year int, month time.Month, day, hour, minute, second, nanosecond int) {
+	y, m, d := occurrence.Date()
+	h, mi, s := occurrence.Clock()
+	if y == year && m == month && d == day && h == hour && mi == minute && s == second {
+		return
+	}
+	if r.readings == nil {
+		r.readings = map[int64]time.Time{}
+	}
+	r.readings[occurrence.Unix()] = time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC)
 }
 
 // Changed for Mochi: intervalMaximum is longer than the seconds from the year
-// 0 to the year 9999, the most periods of any frequency between them.
-const intervalMaximum = 1 << 40
+// 0 to the year 9999, the most periods of any frequency between them. On a
+// 32-bit build an int holds no such interval, and it is an eighth of the
+// largest one there, so that seven times it added to a day still fits.
+const intervalMaximum = min(1<<40, math.MaxInt/8)
 
 // Changed for Mochi: yearday reports whether day, counted from the start of
 // the year or, negative, back from its end, is one of BYYEARDAY's.
@@ -205,6 +253,17 @@ func buildRRule(arg ROption) RRule {
 	}
 	arg.Dtstart = arg.Dtstart.Truncate(time.Second)
 	r.dtstart = arg.Dtstart
+	// Changed for Mochi: the start's reading, as written where its zone
+	// skips it; see ROption.Reading.
+	if arg.Reading.IsZero() {
+		year, month, day := r.dtstart.Date()
+		hour, minute, second := r.dtstart.Clock()
+		r.reading = time.Date(year, month, day, hour, minute, second, 0, time.UTC)
+	} else {
+		arg.Reading = arg.Reading.Truncate(time.Second)
+		r.reading = arg.Reading
+	}
+	start := r.start()
 
 	// UNTIL
 	if arg.Until.IsZero() {
@@ -223,15 +282,17 @@ func buildRRule(arg ROption) RRule {
 		len(arg.Bymonthday) == 0 &&
 		len(arg.Byweekday) == 0 &&
 		len(arg.Byeaster) == 0 {
+		// Changed for Mochi: read from the start's reading; see
+		// ROption.Reading.
 		if r.freq == YEARLY {
 			if len(arg.Bymonth) == 0 {
-				arg.Bymonth = []int{int(r.dtstart.Month())}
+				arg.Bymonth = []int{int(start.Month())}
 			}
-			arg.Bymonthday = []int{r.dtstart.Day()}
+			arg.Bymonthday = []int{start.Day()}
 		} else if r.freq == MONTHLY {
-			arg.Bymonthday = []int{r.dtstart.Day()}
+			arg.Bymonthday = []int{start.Day()}
 		} else if r.freq == WEEKLY {
-			arg.Byweekday = []Weekday{{weekday: toPyWeekday(r.dtstart.Weekday())}}
+			arg.Byweekday = []Weekday{{weekday: toPyWeekday(start.Weekday())}}
 		}
 	}
 	r.bymonth = arg.Bymonth
@@ -270,23 +331,25 @@ func buildRRule(arg ROption) RRule {
 			r.bynweekday = append(r.bynweekday, wday)
 		}
 	}
+	// Changed for Mochi: the times of day are read from the start's reading
+	// too.
 	if len(arg.Byhour) == 0 {
 		if r.freq < HOURLY {
-			r.byhour = []int{r.dtstart.Hour()}
+			r.byhour = []int{start.Hour()}
 		}
 	} else {
 		r.byhour = arg.Byhour
 	}
 	if len(arg.Byminute) == 0 {
 		if r.freq < MINUTELY {
-			r.byminute = []int{r.dtstart.Minute()}
+			r.byminute = []int{start.Minute()}
 		}
 	} else {
 		r.byminute = arg.Byminute
 	}
 	if len(arg.Bysecond) == 0 {
 		if r.freq < SECONDLY {
-			r.bysecond = []int{r.dtstart.Second()}
+			r.bysecond = []int{start.Second()}
 		}
 	} else {
 		r.bysecond = arg.Bysecond
@@ -407,9 +470,12 @@ func (info *iterInfo) rebuild(year int, month time.Month) {
 	if !info.built || year != info.lastyear {
 		info.yearlen = 365 + isLeap(year)
 		info.nextyearlen = 365 + isLeap(year+1)
-		info.firstyday = time.Date(
-			year, time.January, 1, 0, 0, 0, 0,
-			info.rrule.dtstart.Location())
+		// Changed for Mochi: the year's first day is a date, counted in UTC.
+		// Each day of the period is read from it by adding days, and in a
+		// zone whose clocks skip midnight that midnight resolved to the day
+		// before: Havana's 10 March 2024 read as 9 March, so a daily rule
+		// built the 9th twice and never the 10th.
+		info.firstyday = time.Date(year, time.January, 1, 0, 0, 0, 0, time.UTC)
 		info.yearweekday = toPyWeekday(info.firstyday.Weekday())
 		info.wdaymask = WDAYMASK[info.yearweekday:]
 		if info.yearlen == 365 {
@@ -492,9 +558,9 @@ func (info *iterInfo) rebuild(year int, month time.Month) {
 				// this year.
 				var lnumweeks int
 				if !contains(info.rrule.byweekno, -1) {
-					lyearweekday := toPyWeekday(time.Date(
-						year-1, 1, 1, 0, 0, 0, 0,
-						info.rrule.dtstart.Location()).Weekday())
+					// Changed for Mochi: a date's weekday, read in UTC, as
+					// the year's first day is.
+					lyearweekday := toPyWeekday(time.Date(year-1, 1, 1, 0, 0, 0, 0, time.UTC).Weekday())
 					lno1wkst := pymod(7-lyearweekday+info.rrule.wkst, 7)
 					lyearlen := 365 + isLeap(year-1)
 					if lno1wkst >= 4 {
@@ -803,6 +869,9 @@ func (iterator *rIterator) generate() {
 				res := time.Date(dateYear, dateMonth, dateDay,
 					tempHour, tempMinute, tempSecond,
 					timeTemp.Nanosecond(), timeTemp.Location())
+				// Changed for Mochi: a reading the zone skips is kept; see
+				// Reading.
+				r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
 				if !timeContains(poslist, res) {
 					poslist = append(poslist, res)
 				}
@@ -843,6 +912,9 @@ func (iterator *rIterator) generate() {
 					res := time.Date(dateYear, dateMonth, dateDay,
 						tempHour, tempMinute, tempSecond,
 						timeTemp.Nanosecond(), timeTemp.Location())
+					// Changed for Mochi: a reading the zone skips is kept;
+					// see Reading.
+					r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
 					if !r.until.IsZero() && res.After(r.until) {
 						r.len = iterator.total
 						iterator.finished = true
@@ -1086,9 +1158,12 @@ func (r *RRule) Bounded(steps *int) Next {
 
 func (r *RRule) iterator(steps *int) Next {
 	iterator := rIterator{steps: steps}
-	iterator.year, iterator.month, iterator.day = r.dtstart.Date()
-	iterator.hour, iterator.minute, iterator.second = r.dtstart.Clock()
-	iterator.weekday = toPyWeekday(r.dtstart.Weekday())
+	// Changed for Mochi: the walk begins at the start's reading; see
+	// ROption.Reading.
+	start := r.start()
+	iterator.year, iterator.month, iterator.day = start.Date()
+	iterator.hour, iterator.minute, iterator.second = start.Clock()
+	iterator.weekday = toPyWeekday(start.Weekday())
 
 	iterator.ii = iterInfo{rrule: r}
 	iterator.ii.rebuild(iterator.year, iterator.month)
@@ -1156,6 +1231,8 @@ func (r *RRule) After(dt time.Time, inc bool) time.Time {
 // Default to `time.Now().UTC().Truncate(time.Second)`.
 func (r *RRule) DTStart(dt time.Time) {
 	r.OrigOptions.Dtstart = dt.Truncate(time.Second)
+	// Changed for Mochi: a new start is not written at the old one's reading.
+	r.OrigOptions.Reading = time.Time{}
 	*r = buildRRule(r.OrigOptions)
 }
 

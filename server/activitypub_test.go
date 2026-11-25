@@ -895,6 +895,136 @@ func TestActivityPubKeyUnavailable(t *testing.T) {
 	}
 }
 
+// TestActivityPubSenderBurst: a large server's burst of new people, each
+// read once from the server's own address, is held by the host's budget
+// alone, however many come past a stranger's share; a sender at one address
+// whose signatures do not verify is held back from the host once refused its
+// share of times, the next new person they name answered as one to send
+// again.
+func TestActivityPubSenderBurst(t *testing.T) {
+	// The people's server is a real one, read through the limiters as any
+	// other server is, not the stand-in fetch the environment installs.
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved := resolve_fetch
+	people := map[string]*remote_person{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := people[r.URL.Path]
+		if p == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + p.id + `","type":"Person","preferredUsername":"` + strings.TrimPrefix(r.URL.Path, "/u/") + `","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	person := func(name string) *remote_person {
+		t.Helper()
+		public, private, err := key_generate(key_rsa)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := server.URL + "/u/" + name
+		p := &remote_person{id: id, key_id: id + "#main-key", inbox: id + "/inbox", public: public, private: private}
+		people["/u/"+name] = p
+		return p
+	}
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	quiet := func() {
+		signature_keys_lock.Lock()
+		signature_hosts = map[string]signature_host_entry{}
+		signature_keys_lock.Unlock()
+	}
+
+	burst := network_share + 3
+	var first *remote_person
+	for i := range burst {
+		p := person(fmt.Sprintf("new%d", i))
+		if first == nil {
+			first = p
+		}
+		if w := signed_post(t, p, "/~f1/inbox", follow_activity(p, fmt.Sprintf("%s/follows/new%d", server.URL, i)), nil); w.Code != http.StatusAccepted {
+			t.Fatalf("THE POINT: new person %d of %d from the server's own address: %d, want taken", i+1, burst, w.Code)
+		}
+	}
+
+	// Forgeries from the same address, each refused; the memory of the
+	// re-read each makes is let pass, so only what was refused holds the
+	// address back.
+	forger := *first
+	forger.private = activitypub_server_private()
+	for i := range network_failures.limit {
+		if w := signed_post(t, &forger, "/~f1/inbox", follow_activity(&forger, fmt.Sprintf("%s/follows/forged%d", server.URL, i)), nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("forgery %d: %d, want refused", i, w.Code)
+		}
+		quiet()
+	}
+	late := person("late")
+	if w := signed_post(t, late, "/~f1/inbox", follow_activity(late, server.URL+"/follows/late"), nil); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a new person named from an address refused its share of times: %d with Retry-After %q, want 429", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+// TestActivityPubFollowReadsDocumentOnce: a new person's Follow asks their
+// server for their actor document once, whether their key is published in
+// it, as Mastodon does, or in a document of its own the actor's lists, as
+// GoToSocial does: the document read for the key is the person the Follow
+// resolves, so a burst of new people from one server costs that server's
+// budget one request each, not two.
+func TestActivityPubFollowReadsDocumentOnce(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	saved := resolve_fetch
+	var lock sync.Mutex
+	asked := map[string]int{}
+	documents := map[string]string{}
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		asked[address]++
+		if document, found := documents[address]; found {
+			return []byte(document), nil
+		}
+		return nil, &resolve_refusal{Status: 404}
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+
+	for _, apart := range []bool{false, true} {
+		public, private, err := key_generate(key_rsa)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("https://social.example/u/new%t", apart)
+		p := &remote_person{id: id, key_id: id + "#main-key", inbox: id + "/inbox", public: public, private: private}
+		if apart {
+			p.key_id = id + "/main-key"
+			documents[p.key_id] = `{"id":"` + p.key_id + `","owner":"` + id + `","publicKeyPem":` + json_encode(public) + `}`
+		}
+		documents[id] = `{"id":"` + id + `","type":"Person","preferredUsername":"new","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.key_id + `","owner":"` + id + `","publicKeyPem":` + json_encode(public) + `}}`
+
+		if w := signed_post(t, p, "/~f1/inbox", follow_activity(p, id+"/follows/1"), nil); w.Code != http.StatusAccepted {
+			t.Fatalf("key apart %t: the Follow: %d, want 202", apart, w.Code)
+		}
+		row, _ := db_user(alice, "user").row("select inbox from followers where account='f1' and actor=?", id)
+		if row_string(row, "inbox") != p.inbox {
+			t.Errorf("key apart %t: the follower is recorded with inbox %q, want the document's %q", apart, row_string(row, "inbox"), p.inbox)
+		}
+		lock.Lock()
+		if asked[id] != 1 {
+			t.Errorf("THE POINT: key apart %t: the actor document was asked for %d times, want once", apart, asked[id])
+		}
+		if apart && asked[p.key_id] != 1 {
+			t.Errorf("key apart %t: the key's own document was asked for %d times, want once", apart, asked[p.key_id])
+		}
+		lock.Unlock()
+	}
+}
+
 // TestRestoreFediverseMove: restored onto another domain while the old server
 // still serves the old address with the key the bundle holds, a fediverse
 // account takes the same name here under its id and key, names the old

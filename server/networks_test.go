@@ -595,6 +595,60 @@ func TestNetworkStrangerShare(t *testing.T) {
 	}
 }
 
+// TestNetworkSenderShare: a sender - an inbox POST or a signed GET - is held
+// to their share by what was refused, not by every lookup: one whose lookups
+// all verify spends the host's budget for strangers alone, one refused their
+// share of times is held back from the host, and another address is not.
+func TestNetworkSenderShare(t *testing.T) {
+	create_activitypub_test_env(t)
+	saved, saved_failures, saved_share := rate_limit_provoked, network_failures, network_share
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	network_failures = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	network_share = 2
+	t.Cleanup(func() { rate_limit_provoked, network_failures, network_share = saved, saved_failures, saved_share })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(server.Close)
+	host := url_host(strings.Split(strings.TrimPrefix(server.URL, "http://"), ":")[0])
+	send := func(ctx context.Context) error {
+		t.Helper()
+		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL, nil)
+		response, err := network_request(ctx, nil, "", request, 0)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	var limited *RateLimitError
+	one := network_sender(context.Background(), "198.51.100.1")
+	for i := range 4 {
+		if err := send(one); err != nil {
+			t.Fatalf("THE POINT: lookup %d of a sender whose lookups verify: %v, want only the host's budget to hold them", i, err)
+		}
+	}
+	if err := send(one); !errors.As(err, &limited) || strings.Contains(err.Error(), "198.51.100.1") {
+		t.Errorf("past the host's budget for strangers: %v, want the host's refusal", err)
+	}
+
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	two := network_sender(context.Background(), "198.51.100.2")
+	network_failed(two, host)
+	if err := send(two); err != nil {
+		t.Errorf("a sender refused once, under their share: %v", err)
+	}
+	network_failed(two, host)
+	if err := send(two); !errors.As(err, &limited) || !strings.Contains(err.Error(), "198.51.100.2") {
+		t.Errorf("THE POINT: a sender refused their share of times: %v, want held back", err)
+	}
+	if err := send(network_sender(context.Background(), "198.51.100.3")); err != nil {
+		t.Errorf("another address after one was held back: %v", err)
+	}
+	network_failed(network_stranger(context.Background(), "198.51.100.4"), host)
+	network_failed(network_stranger(context.Background(), "198.51.100.4"), host)
+	if network_failures.exhausted(host + "|198.51.100.4") {
+		t.Error("a visitor's lookup was charged as a sender's refusal")
+	}
+}
+
 // TestNetworkProvokedBudget: requests to a host that a stranger caused draw on
 // a smaller budget of their own, so spending it leaves the server's own
 // requests to the host theirs; the inbox's fetches and a lookup by a public

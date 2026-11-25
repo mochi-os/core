@@ -529,14 +529,36 @@ var rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry),
 var rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 20, window: 60}
 
 // network_share is how many of rate_limit_provoked's requests to one host a
-// minute one address can make this server send: 5, so a stranger at one
-// address cannot spend what the host's genuine server needs for its first
-// delivery's key. The address is what tells them apart: the actor an inbox
-// POST claims is read before it is verified, so an allowance for hosts with
-// follows here would be anyone's to spend. An IPv6 address counts by its /64.
-// Kept in rate_limit_provoked's own entries, under the host's key and the
-// address. A variable so tests can lower it.
+// minute a visitor at one address can make this server send: 5, so a
+// stranger at one address cannot spend what the host's genuine server needs
+// for its first delivery's key. An IPv6 address counts by its /64. Kept in
+// rate_limit_provoked's own entries, under the host's key and the address. A
+// variable so tests can lower it.
+//
+// A sender - an inbox POST or a signed GET, whose requests are checked
+// against what they fetch - is held to it by what was refused instead
+// (network_failures): the host's own server, delivering a burst of new
+// people from its own address, has every lookup verify and is held only by
+// the host's budget, while a stranger whose keys are not there or whose
+// signatures do not verify stops at the same share.
 var network_share = 5
+
+// network_failures counts, per host and sending address, the requests of a
+// sender refused for a key that was not the actor's or a signature that did
+// not verify (network_failed), with network_share their limit. A variable so
+// tests can lower it.
+var network_failures = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: network_share, window: 60}
+
+// network_failed charges a sender's refused request to its share of the
+// stranger budget for host (network_failures). Nothing for a context that is
+// no sender's.
+func network_failed(ctx context.Context, host string) {
+	address, provoked := network_provoked_by(ctx)
+	if !provoked || address == "" || !network_sending(ctx) || url_host(host) == "" {
+		return
+	}
+	network_failures.spend(url_host(host)+"|"+address, 1)
+}
 
 type network_provoked_key struct{}
 
@@ -553,19 +575,40 @@ func network_provoking(ctx context.Context) context.Context {
 // share of the host's budget as well (network_share). Empty is a stranger of
 // no known address, charged to the host's budget alone.
 func network_stranger(ctx context.Context, address string) context.Context {
+	return network_provoker_context(ctx, address, false)
+}
+
+// network_sender is network_stranger for a sender whose requests are checked
+// against what they fetch, an inbox POST or a signed GET: their share is
+// spent by what is refused, not by every lookup (network_failures).
+func network_sender(ctx context.Context, address string) context.Context {
+	return network_provoker_context(ctx, address, true)
+}
+
+func network_provoker_context(ctx context.Context, address string, sender bool) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
 		address = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 	}
-	return context.WithValue(ctx, network_provoked_key{}, network_provoker{address: address})
+	return context.WithValue(ctx, network_provoked_key{}, network_provoker{address: address, sender: sender})
 }
 
 // A network_provoker is who caused a context's requests: a stranger, at an
-// address where it is known.
+// address where it is known, and whether a sender.
 type network_provoker struct {
 	address string
+	sender  bool
+}
+
+// network_sending says whether a context's requests are a sender's.
+func network_sending(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	provoker, _ := ctx.Value(network_provoked_key{}).(network_provoker)
+	return provoker.sender
 }
 
 // network_provoked says whether a context's requests are a stranger's doing.
@@ -782,7 +825,13 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 	// A stranger at a known address spends their own share first, so one
 	// refused there leaves the host's budget as it was.
 	if !domain_served(host) {
-		if share := key + "|" + address; provoked && address != "" && !limiter.admit(share, network_share) {
+		switch share := key + "|" + address; {
+		case !provoked || address == "":
+		case network_sending(ctx):
+			if refused := host + "|" + address; network_failures.exhausted(refused) {
+				return nil, &RateLimitError{Retry: network_failures.retry(refused), detail: strconv.Itoa(network_failures.limit) + " refused requests per minute from " + address + " to " + host}
+			}
+		case !limiter.admit(share, network_share):
 			return nil, &RateLimitError{Retry: limiter.retry(share), detail: strconv.Itoa(network_share) + " requests per minute " + address + " caused to " + host}
 		}
 		if !limiter.allow(key) {

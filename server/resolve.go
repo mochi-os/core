@@ -457,6 +457,32 @@ func author_resolve(ctx context.Context, identifier string) (*resolved, error) {
 	return value, err
 }
 
+// resolve_remember keeps a person read from their actor document, fetched at
+// its id to read the key a signature names, as a lookup of the id would keep
+// them: a new person's Follow resolves them next, and their server, sending
+// a burst of new people, is not asked for each document twice. A document
+// that is no person's is left for a lookup to judge.
+func resolve_remember(ctx context.Context, actor string, body []byte) {
+	actor = strings.TrimSpace(actor)
+	if author_network(actor) != "fediverse" {
+		return
+	}
+	value, err := resolve_document(actor, body)
+	if err != nil {
+		return
+	}
+	var stamp time.Time
+	if resolve_signed_by(ctx) != nil {
+		stamp = time.Now()
+	}
+	resolve_lock.Lock()
+	defer resolve_lock.Unlock()
+	if len(resolve_cache) >= resolve_cache_maximum {
+		resolve_cache = map[string]resolve_entry{}
+	}
+	resolve_cache[actor] = resolve_entry{value: value, expires: time.Now().Add(resolve_cache_success), signed: stamp}
+}
+
 // resolve_network fetches what the identifier's network publishes about the
 // person.
 func resolve_network(ctx context.Context, identifier string) (*resolved, error) {
@@ -791,6 +817,15 @@ var resolve_actor_types = map[string]bool{"person": true, "group": true, "servic
 // resolve_activitypub reads an actor document: the person's preferred username,
 // display name and icon.
 func resolve_activitypub(ctx context.Context, actor string) (*resolved, error) {
+	body, err := resolve_fetch(ctx, actor, "application/activity+json, application/ld+json")
+	if err != nil {
+		return nil, err
+	}
+	return resolve_document(actor, body)
+}
+
+// resolve_document reads the person from an actor document fetched at actor.
+func resolve_document(actor string, body []byte) (*resolved, error) {
 	var document struct {
 		ID                string `json:"id"`
 		Type              string `json:"type"`
@@ -810,7 +845,7 @@ func resolve_activitypub(ctx context.Context, actor string) (*resolved, error) {
 		Summary                   string `json:"summary"`
 		Sensitive                 bool   `json:"sensitive"`
 	}
-	if err := resolve_json(ctx, actor, "application/activity+json, application/ld+json", &document); err != nil {
+	if err := json.Unmarshal(body, &document); err != nil {
 		return nil, err
 	}
 	kind := strings.ToLower(document.Type)

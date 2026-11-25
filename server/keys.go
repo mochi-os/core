@@ -1333,6 +1333,7 @@ func signature_key_listed(ctx context.Context, actor string, key_id string, publ
 		pem, _ := key["publicKeyPem"].(string)
 		owner, _ := key["owner"].(string)
 		if id == key_id && key_same(pem, public) && (owner == "" || owner == actor) {
+			resolve_remember(ctx, actor, body)
 			return true, nil
 		}
 	}
@@ -1385,7 +1386,8 @@ func signature_key_document(ctx context.Context, key_id string) (map[string]any,
 // key's owner is confirmed by the document: it is the owner's own, served at
 // the id it names, and lists the key. A key's own document confirms nothing,
 // nor does an actor's document fetched at another address than its id, as
-// GoToSocial serves one at the key's.
+// GoToSocial serves one at the key's. A document that confirms its key keeps
+// the person it describes as well (resolve_remember).
 func signature_key_lookup(ctx context.Context, key_id string) (map[string]any, bool, error) {
 	if !strings.HasPrefix(key_id, "https://") && !(url_allow_private && strings.HasPrefix(key_id, "http://")) {
 		return nil, false, fmt.Errorf("keyId is not an https URL")
@@ -1423,7 +1425,11 @@ func signature_key_lookup(ctx context.Context, key_id string) (map[string]any, b
 				if _, set := key["owner"]; !set {
 					key["owner"] = document.ID
 				}
-				return key, own && key["owner"] == document.ID, nil
+				confirmed := own && key["owner"] == document.ID
+				if confirmed {
+					resolve_remember(ctx, document.ID, body)
+				}
+				return key, confirmed, nil
 			}
 		}
 	}

@@ -1126,20 +1126,29 @@ func activitypub_requester(c *gin.Context) string {
 	if c.GetHeader("Signature") == "" && len(c.Request.Header.Values("Signature-Input")) == 0 {
 		return ""
 	}
-	ctx := network_stranger(c.Request.Context(), rate_limit_client_ip(c))
+	ctx := network_sender(c.Request.Context(), rate_limit_client_ip(c))
 	if domain_ours(activitypub_host(c)) {
 		ctx = activitypub_server_signing(ctx, activitypub_host(c))
 	}
 	verified := map[string]string{}
+	asked := ""
 	fetch := func(ctx context.Context, key_id string, fresh bool) (string, error) {
+		asked = key_id
 		public, err := signature_key_fetch(ctx, key_id, fresh)
 		if err == nil {
 			verified[key_id] = public
 		}
 		return public, err
 	}
+	// A request refused for its key or its signature is charged to the
+	// sender's share of the stranger budget (network_failed); one that could
+	// not be checked for now is not.
 	key_id, err := signature_verify(ctx, c.Request, nil, fetch)
 	if err != nil {
+		var limited *RateLimitError
+		if asked != "" && !errors.As(err, &limited) && !resolve_transient(err) {
+			network_failed(ctx, activitypub_host_of(asked))
+		}
 		debug("ActivityPub request for %s not signed as anyone: %v", c.Request.URL.Path, err)
 		return ""
 	}
@@ -1153,6 +1162,7 @@ func activitypub_requester(c *gin.Context) string {
 		return ""
 	}
 	if owned, _ := activitypub_key_owner(ctx, key_id, public, requester); !owned {
+		network_failed(ctx, activitypub_host_of(key_id))
 		return ""
 	}
 	return requester
@@ -1397,9 +1407,9 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// account on the domain signs them. An activity for nobody here is checked
 	// all the same, so the answer says nothing of who follows whom. Whatever
 	// the inbox fetches, anyone may have asked for: it is charged to a budget
-	// of its own for the host, and each asking address has its share of it
-	// (network_stranger).
-	base := network_stranger(c.Request.Context(), rate_limit_client_ip(c))
+	// of its own for the host, and each sending address has its share of it,
+	// spent by what is refused (network_sender).
+	base := network_sender(c.Request.Context(), rate_limit_client_ip(c))
 	targets, followers := []*actor{}, []*actor{}
 	if a != nil {
 		targets = append(targets, a)
@@ -1487,6 +1497,7 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	if err != nil {
 		debug("ActivityPub inbox refused %s from %s: %v", kind, remote, err)
 		if !activitypub_deferred(c, err) {
+			network_failed(base, host)
 			respond_error(c, http.StatusUnauthorized, "signature", "errors.signature_invalid", nil)
 		}
 		return
@@ -1511,6 +1522,7 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	}
 	if !owned {
 		debug("ActivityPub inbox refused %s: key %s is not %s's", kind, key_id, remote)
+		network_failed(base, host)
 		respond_error(c, http.StatusUnauthorized, "signature", "errors.signature_invalid", nil)
 		return
 	}

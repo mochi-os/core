@@ -54,13 +54,14 @@ func create_delivery_test_env(t *testing.T) *User {
 		t.Fatal("fediverse is off in the test environment")
 	}
 
-	saved_private, saved_limiter, saved_provoked, saved_cache, saved_handles := url_allow_private, rate_limit_host, rate_limit_provoked, resolve_cache, resolve_handles
+	saved_private, saved_limiter, saved_provoked, saved_failures, saved_cache, saved_handles := url_allow_private, rate_limit_host, rate_limit_provoked, network_failures, resolve_cache, resolve_handles
 	url_allow_private = true
 	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: saved_provoked.limit, window: saved_provoked.window}
+	network_failures = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: saved_failures.limit, window: saved_failures.window}
 	resolve_cache, resolve_handles = map[string]resolve_entry{}, map[string]resolve_entry{}
 	t.Cleanup(func() {
-		url_allow_private, rate_limit_host, rate_limit_provoked, resolve_cache, resolve_handles = saved_private, saved_limiter, saved_provoked, saved_cache, saved_handles
+		url_allow_private, rate_limit_host, rate_limit_provoked, network_failures, resolve_cache, resolve_handles = saved_private, saved_limiter, saved_provoked, saved_failures, saved_cache, saved_handles
 	})
 	return alice
 }

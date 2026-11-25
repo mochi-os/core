@@ -1855,10 +1855,15 @@ func queue_fail(id string, err string) {
 // target is spread over the peers entity_peers now finds, one copy each
 // (queue_spread), and then dropped, since the copies carry its message. A
 // spread cut short by queue.db leaves the row for its next turn, which queues
-// only the copies still missing.
+// only the copies still missing. With no peer found it asks the network where
+// the recipient is (entity_request), at most once a minute an entity, rather
+// than wait for its host's next announcement or the five-minute directory sync.
 func queue_expand_empty_target(q *QueueEntry) {
 	peers := entity_peers_for(q.FromEntity, q.ToEntity)
 	if len(peers) == 0 {
+		if q.ToEntity != "" && rate_limit_entity_request.allow(q.ToEntity) {
+			entity_request(q.ToEntity)
+		}
 		return
 	}
 	db := db_open("db/queue.db")

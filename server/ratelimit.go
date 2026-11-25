@@ -180,6 +180,16 @@ var (
 		window:  3600,
 	}
 
+	// Directory requests for a queued row's recipient: 1 per minute per
+	// entity. A request is a broadcast, and every pass of the queue retries a
+	// row with no known host; once a minute asks again after a lost answer
+	// without flooding the network for a recipient nobody hosts.
+	rate_limit_entity_request = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   1,
+		window:  60,
+	}
+
 	// AI calls, keyed on the account whose provider key is spent: 60 per hour.
 	// URL request rate limiter: 100 requests per minute per app, unless the
 	// app's app.json declares its own budget (url_budget)
@@ -1073,6 +1083,7 @@ func ratelimit_manager() {
 		rate_limit_record_relay.cleanup()
 		rate_limit_relay_probe.cleanup()
 		rate_limit_entry_withdraw.cleanup()
+		rate_limit_entity_request.cleanup()
 		rate_limit_url.cleanup()
 		rate_limit_net_send.cleanup()
 		rate_limit_broadcast.cleanup()

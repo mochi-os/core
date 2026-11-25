@@ -249,10 +249,18 @@ func entity_peer(id string) string {
 	}
 
 	// Not found. Send a directory request and return failure.
+	entity_request(id)
+	return ""
+}
+
+// entity_request asks the network where an entity is held. The host holding it,
+// if it is public, answers with its directory row (directory_request_event);
+// entry_store takes the row and makes the rows queued for the entity due
+// (queue_check_entity). A var so tests can see the request.
+var entity_request = func(id string) {
 	m := message("", "", "directory", "request")
 	m.set("entity", id)
 	m.publish(false)
-	return ""
 }
 
 // entity_local reports whether `id` is owned by a user on this host, ok=false

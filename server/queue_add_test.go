@@ -332,6 +332,62 @@ func TestQueueSpreadQueuesEachPeerOnce(t *testing.T) {
 	}
 }
 
+// A row whose recipient no directory row places asks the network where the
+// recipient is, once a minute: the answer makes the row due, where without the
+// ask it waits for the host's next announcement or the five-minute directory
+// sync. Once a host is known the row goes to it and nothing is asked.
+func TestQueueAsksWhereAnUnplacedRecipientIs(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	db := db_open("db/queue.db")
+	recipient := test_entity_id('u')
+	asked := 0
+	saved := entity_request
+	entity_request = func(id string) {
+		if id == recipient {
+			asked++
+		}
+	}
+	rate_limit_entity_request.reset(recipient)
+	t.Cleanup(func() {
+		entity_request = saved
+		rate_limit_entity_request.reset(recipient)
+	})
+
+	root := uid()
+	if err := queue_add_direct(root, "", "from", recipient, "s", "e", "", nil, nil, nil, "", 0); err != nil {
+		t.Fatalf("queue_add_direct: %v", err)
+	}
+	q, held := queue_test_load(db, root)
+	if !held || q.Target != "" {
+		t.Fatalf("setup: the row is not queued with no target (held %v, target %q)", held, q.Target)
+	}
+
+	queue_expand_empty_target(&q)
+	if asked != 1 {
+		t.Fatalf("a row whose recipient no host is known for asked %d times where it is, want 1", asked)
+	}
+	queue_expand_empty_target(&q)
+	if asked != 1 {
+		t.Errorf("the row asked again within the minute: %d requests, want 1", asked)
+	}
+	if !queue_test_held(db, root) {
+		t.Fatal("the row went although no host was found")
+	}
+
+	// The answer places the recipient: the next turn sends the row to its host
+	// and asks nothing more.
+	add_directory_location(t, recipient, "peer-a", now())
+	rate_limit_entity_request.reset(recipient)
+	queue_expand_empty_target(&q)
+	if asked != 1 {
+		t.Errorf("a row whose recipient's host is known asked where it is: %d requests, want 1", asked)
+	}
+	if n := db.integer("select count(*) from queue where target='peer-a' and to_entity=?", recipient); n != 1 {
+		t.Errorf("%d rows queued for the recipient's host, want 1", n)
+	}
+}
+
 // Retargeting a row whose message already has a copy at a live peer queues
 // every live peer the message once, through a spread cut short and retried.
 func TestQueueRetargetQueuesEachPeerOnce(t *testing.T) {

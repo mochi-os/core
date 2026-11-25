@@ -1,0 +1,602 @@
+// Mochi server: who may write to a repository's branches and tags.
+//
+// A collaborator holds repository write. With the default writers setting,
+// "access", that moves any reference; with "creator", a branch, a tag or any
+// other reference moves only for the collaborator who created it and for the
+// owner, however the move is asked for: a push, a merge, or a branch created
+// or deleted. The default branch, and every reference with no recorded
+// creator, is the owner's.
+//
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the
+// Mochi Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
+	sl "go.starlark.net/starlark"
+)
+
+// writers_alice and writers_bob are two collaborators' identities: each holds
+// repository write and nothing more.
+var (
+	writers_alice = read_id("writersalice")
+	writers_bob   = read_id("writersbob")
+)
+
+// writers_env is read_env with two collaborators granted write, and a thread
+// for each that calls the git builtins as that collaborator against the
+// owner's repository.
+func writers_env(t *testing.T, label string) (string, *User, *sl.Thread, *sl.Thread, *sl.Thread) {
+	t.Helper()
+	id, owner, _, thread := read_env(t, label)
+	db := db_app_system(owner, test_app)
+	if db == nil {
+		t.Fatal("db_app_system returned nil")
+	}
+	defer db.close()
+	collaborator := func(uid string, identity string) *sl.Thread {
+		db.exec("insert into access ( subject, resource, operation, grant, granter, created ) values ( ?, ?, ?, ?, ?, ? )",
+			identity, "repository/"+id, "write", 1, read_identity, now())
+		as := &sl.Thread{}
+		as.SetLocal("user", &User{UID: uid, Identity: &Entity{ID: identity}})
+		as.SetLocal("owner", owner)
+		as.SetLocal("app", test_app)
+		return as
+	}
+	return id, owner, thread, collaborator("u2", writers_alice), collaborator("u3", writers_bob)
+}
+
+// writers_string answers a builtin's string result.
+func writers_string(t *testing.T, thread *sl.Thread, fn func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error), args ...sl.Value) string {
+	t.Helper()
+	value, err := read_call(t, thread, fn, args...)
+	if err != nil {
+		t.Fatalf("call: %v", err)
+	}
+	return string(value.(sl.String))
+}
+
+// writers_writable answers mochi.git.branch.writable.
+func writers_writable(t *testing.T, thread *sl.Thread, args ...sl.Value) bool {
+	t.Helper()
+	value, err := read_call(t, thread, api_git_branch_writable, args...)
+	if err != nil {
+		t.Fatalf("branch.writable: %v", err)
+	}
+	return bool(value.(sl.Bool))
+}
+
+// writers_statuses answers a push report's status per reference.
+func writers_statuses(report *packp.ReportStatus) map[string]string {
+	found := map[string]string{}
+	for _, status := range report.CommandStatuses {
+		found[status.ReferenceName.String()] = status.Status
+	}
+	return found
+}
+
+// writers_creator reads a reference's creator record from the repository on
+// disk.
+func writers_creator(t *testing.T, user *User, repo string, reference plumbing.ReferenceName) string {
+	t.Helper()
+	store := git_kept(git_repo_path(user, test_app, repo))
+	defer git_close(store)
+	settings, err := store.Config()
+	if err != nil {
+		t.Fatalf("read the config: %v", err)
+	}
+	return git_creator(settings, reference)
+}
+
+// writers_mode sets a repository's writers setting straight on disk.
+func writers_mode(t *testing.T, user *User, repo string, writers string) {
+	t.Helper()
+	store := git_kept(git_repo_path(user, test_app, repo))
+	defer git_close(store)
+	if err := git_writers_save(store, writers); err != nil {
+		t.Fatalf("save writers: %v", err)
+	}
+}
+
+// TestWritersSetIsTheOwnersAndValidated. The setting decides who may move
+// another's branch, so only the owner may change it, and only to a value it
+// names.
+func TestWritersSetIsTheOwnersAndValidated(t *testing.T) {
+	id, _, thread, alice, _ := writers_env(t, "writersset")
+	if got := writers_string(t, thread, api_git_writers_get, sl.String(id)); got != "access" {
+		t.Fatalf("a new repository's writers read %q, want access", got)
+	}
+	if _, err := read_call(t, alice, api_git_writers_set, sl.String(id), sl.String("creator")); err == nil {
+		t.Error("a collaborator changed who writes to the branches")
+	}
+	if got := writers_string(t, thread, api_git_writers_get, sl.String(id)); got != "access" {
+		t.Errorf("the refused change left writers as %q", got)
+	}
+	for _, bad := range []sl.Value{sl.String(""), sl.String("everyone"), sl.String("Creator"), sl.MakeInt(1)} {
+		if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), bad); err == nil {
+			t.Errorf("writers.set accepted %v", bad)
+		}
+	}
+	if got := writers_string(t, thread, api_git_writers_set, sl.String(id), sl.String("creator")); got != "creator" {
+		t.Errorf("writers.set answered %q", got)
+	}
+	if got := writers_string(t, alice, api_git_writers_get, sl.String(id)); got != "creator" {
+		t.Errorf("writers read back as %q, want creator", got)
+	}
+	if got := writers_string(t, thread, api_git_writers_set, sl.String(id), sl.String("access")); got != "access" {
+		t.Errorf("writers.set back to access answered %q", got)
+	}
+	if got := writers_string(t, thread, api_git_writers_get, sl.String(id)); got != "access" {
+		t.Errorf("writers read back as %q, want access", got)
+	}
+}
+
+// TestWritersBranchAPIs. With "creator", branch create and delete and a merge
+// into a branch are each a way to change what a branch holds, so each is
+// refused on another's branch, the default branch and an unrecorded one, and
+// allowed on the caller's own. With "access" every one is allowed.
+func TestWritersBranchAPIs(t *testing.T) {
+	id, owner, thread, alice, bob := writers_env(t, "writersapis")
+	repo, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	defer git_close(repo.Storer)
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	work := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"a": read_text("b")}), "work")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "feature", work)
+	read_branch(t, repo, "old", base)
+
+	merge := func(as *sl.Thread, target string) error {
+		_, err := read_call(t, as, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String(target),
+			sl.String("merge"), sl.String("Name"), sl.String(""), sl.String("merge"))
+		return err
+	}
+	create := func(as *sl.Thread, name string) error {
+		_, err := read_call(t, as, api_git_branch_create, sl.String(id), sl.String(name), sl.String("main"))
+		return err
+	}
+	remove := func(as *sl.Thread, name string) error {
+		_, err := read_call(t, as, api_git_branch_delete, sl.String(id), sl.String(name))
+		return err
+	}
+	creator := func(name string) string {
+		return writers_creator(t, owner, id, plumbing.NewBranchReferenceName(name))
+	}
+
+	// With the default, anyone with write may move any branch.
+	if err := create(alice, "shared"); err != nil {
+		t.Fatalf("a collaborator could not create a branch: %v", err)
+	}
+	if got := creator("shared"); got != writers_alice {
+		t.Errorf("the creator of a collaborator's branch was recorded as %q", got)
+	}
+	if err := merge(bob, "shared"); err != nil {
+		t.Errorf("with access writers a collaborator could not merge into another's branch: %v", err)
+	}
+	if err := merge(bob, "main"); err != nil {
+		t.Errorf("with access writers a collaborator could not merge into the default branch: %v", err)
+	}
+	if err := remove(bob, "shared"); err != nil {
+		t.Errorf("with access writers a collaborator could not delete another's branch: %v", err)
+	}
+	if got := creator("shared"); got != "" {
+		t.Errorf("a deleted branch kept its creator record %q", got)
+	}
+
+	if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), sl.String("creator")); err != nil {
+		t.Fatalf("writers.set: %v", err)
+	}
+	read_branch(t, repo, "main", base)
+	if err := create(alice, "topic"); err != nil {
+		t.Fatalf("a collaborator could not create a new branch: %v", err)
+	}
+	if got := writers_string(t, bob, api_git_branch_creator, sl.String(id), sl.String("topic")); got != writers_alice {
+		t.Errorf("branch.creator answered %q, want the collaborator who made it", got)
+	}
+
+	if err := merge(bob, "topic"); err == nil {
+		t.Error("a collaborator merged into another's branch")
+	}
+	if tip := read_resolve(t, repo, "topic"); *tip != base {
+		t.Error("the refused merge moved the branch")
+	}
+	if err := create(bob, "topic"); err == nil {
+		t.Error("a collaborator replaced another's branch by creating it again")
+	}
+	if err := remove(bob, "topic"); err == nil {
+		t.Error("a collaborator deleted another's branch")
+	}
+	if err := merge(bob, "main"); err == nil {
+		t.Error("a collaborator merged into the default branch")
+	}
+	if err := merge(alice, "old"); err == nil {
+		t.Error("a collaborator merged into a branch with no recorded creator")
+	}
+	if err := create(alice, "main"); err == nil {
+		t.Error("a collaborator replaced the default branch")
+	}
+	if _, err := read_call(t, alice, api_git_branch_default_set, sl.String(id), sl.String("topic")); err == nil {
+		t.Error("a collaborator moved the default branch")
+	}
+
+	// The creator keeps their own branch, and the owner every branch.
+	if err := merge(alice, "topic"); err != nil {
+		t.Errorf("a collaborator could not merge into their own branch: %v", err)
+	}
+	if err := merge(thread, "old"); err != nil {
+		t.Errorf("the owner could not merge into an unrecorded branch: %v", err)
+	}
+	if err := create(thread, "owned"); err != nil {
+		t.Errorf("the owner could not create a branch: %v", err)
+	}
+	if got := creator("owned"); got != "" {
+		t.Errorf("the owner's branch was recorded as %q's", got)
+	}
+	if err := merge(alice, "owned"); err == nil {
+		t.Error("a collaborator merged into the owner's branch")
+	}
+
+	// The default branch is the owner's, whoever made it.
+	if _, err := read_call(t, thread, api_git_branch_default_set, sl.String(id), sl.String("topic")); err != nil {
+		t.Fatalf("branch.default.set: %v", err)
+	}
+	if err := merge(alice, "topic"); err == nil {
+		t.Error("a collaborator merged into the default branch they had created")
+	}
+	if _, err := read_call(t, thread, api_git_branch_default_set, sl.String(id), sl.String("main")); err != nil {
+		t.Fatalf("branch.default.set: %v", err)
+	}
+
+	// A deleted branch forgets its creator, so whoever makes it next holds it.
+	if err := remove(alice, "topic"); err != nil {
+		t.Errorf("a collaborator could not delete their own branch: %v", err)
+	}
+	if got := creator("topic"); got != "" {
+		t.Errorf("a deleted branch kept its creator record %q", got)
+	}
+	if err := create(bob, "topic"); err != nil {
+		t.Errorf("a collaborator could not create a branch another had deleted: %v", err)
+	}
+	if got := creator("topic"); got != writers_bob {
+		t.Errorf("the recreated branch was recorded as %q's", got)
+	}
+	if err := merge(alice, "topic"); err == nil {
+		t.Error("the branch's first creator could still write to it after another recreated it")
+	}
+}
+
+// TestWritersWritable. mochi.git.branch.writable answers the rule for the
+// caller, or for an identity an app names on a remote requester's behalf: the
+// owner's own identities write everywhere.
+func TestWritersWritable(t *testing.T) {
+	id, owner, thread, alice, bob := writers_env(t, "writerscheck")
+	repo, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	defer git_close(repo.Storer)
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	read_branch(t, repo, "main", base)
+	if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), sl.String("creator")); err != nil {
+		t.Fatalf("writers.set: %v", err)
+	}
+	if _, err := read_call(t, alice, api_git_branch_create, sl.String(id), sl.String("topic"), sl.String("main")); err != nil {
+		t.Fatalf("branch.create: %v", err)
+	}
+
+	for _, test := range []struct {
+		as       *sl.Thread
+		branch   string
+		identity string
+		want     bool
+	}{
+		{alice, "topic", "", true},
+		{bob, "topic", "", false},
+		{bob, "main", "", false},
+		{bob, "fresh", "", true},
+		{thread, "topic", "", true},
+		{thread, "topic", writers_alice, true},
+		{thread, "topic", writers_bob, false},
+		{thread, "main", writers_alice, false},
+		{thread, "fresh", writers_bob, true},
+		{thread, "topic", "", true},
+	} {
+		args := []sl.Value{sl.String(id), sl.String(test.branch)}
+		if test.identity != "" {
+			args = append(args, sl.String(test.identity))
+		}
+		if got := writers_writable(t, test.as, args...); got != test.want {
+			t.Errorf("branch.writable %s as %q = %v, want %v", test.branch, test.identity, got, test.want)
+		}
+	}
+	if _, err := read_call(t, thread, api_git_branch_writable, sl.String(id), sl.String("topic"), sl.String("not an entity")); err == nil {
+		t.Error("branch.writable accepted an identity that is not an entity id")
+	}
+	if !git_writable(repo.Storer, owner, read_identity, plumbing.NewBranchReferenceName("main")) || !git_writable(repo.Storer, owner, read_identity, plumbing.NewBranchReferenceName("topic")) {
+		t.Error("the owner's own identity was refused a branch")
+	}
+
+	// With "access" the branch rule passes everyone; write access is checked
+	// apart.
+	if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), sl.String("access")); err != nil {
+		t.Fatalf("writers.set: %v", err)
+	}
+	if !writers_writable(t, bob, sl.String(id), sl.String("topic")) || !writers_writable(t, bob, sl.String(id), sl.String("main")) {
+		t.Error("with access writers branch.writable refused a collaborator")
+	}
+}
+
+// TestWritersPush. A push is the plainest way to move a branch or a tag, and
+// a force-push or a delete the most destructive: with "creator" each is
+// refused on another's branch or tag and on the default branch, alongside an
+// accepted command for the pusher's own in the same push. A tag, and any other
+// reference, follows the rule a branch does.
+func TestWritersPush(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "pushed"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	alice := &User{UID: "u2", Identity: &Entity{ID: writers_alice}}
+	bob := &User{UID: "u3", Identity: &Entity{ID: writers_bob}}
+	main := plumbing.NewBranchReferenceName("main")
+	topic := plumbing.NewBranchReferenceName("topic")
+	fresh := plumbing.NewBranchReferenceName("fresh")
+	tag := plumbing.NewTagReferenceName("v1")
+	first := push_object(t, user, "pushed", []byte("first"))
+	second := push_object(t, user, "pushed", []byte("second"))
+	push_send(t, user, "pushed", &packp.Command{Name: main, Old: plumbing.ZeroHash, New: first})
+	tip := func(name plumbing.ReferenceName) plumbing.Hash {
+		reference, err := push_store(t, user, "pushed").Reference(name)
+		if err != nil {
+			return plumbing.ZeroHash
+		}
+		return reference.Hash()
+	}
+
+	// With the default, a collaborator moves another's branch and the default.
+	got := writers_statuses(push_report_by(t, user, alice, "pushed", push_pack(t), &packp.Command{Name: topic, Old: plumbing.ZeroHash, New: first}))
+	if got[topic.String()] != "ok" {
+		t.Fatalf("a collaborator's new branch was answered %q", got[topic.String()])
+	}
+	if creator := writers_creator(t, user, "pushed", topic); creator != writers_alice {
+		t.Errorf("a pushed branch's creator was recorded as %q", creator)
+	}
+	got = writers_statuses(push_report_by(t, user, bob, "pushed", push_pack(t),
+		&packp.Command{Name: topic, Old: first, New: second},
+		&packp.Command{Name: main, Old: first, New: second}))
+	if got[topic.String()] != "ok" || got[main.String()] != "ok" {
+		t.Errorf("with access writers a collaborator's updates were answered %q", got)
+	}
+
+	writers_mode(t, user, "pushed", git_writers_creator)
+	got = writers_statuses(push_report_by(t, user, bob, "pushed", push_pack(t),
+		&packp.Command{Name: topic, Old: second, New: first},
+		&packp.Command{Name: main, Old: second, New: first},
+		&packp.Command{Name: fresh, Old: plumbing.ZeroHash, New: first},
+		&packp.Command{Name: tag, Old: plumbing.ZeroHash, New: first}))
+	if got[topic.String()] != "protected branch" {
+		t.Errorf("a collaborator's update of another's branch was answered %q", got[topic.String()])
+	}
+	if got[main.String()] != "protected branch" {
+		t.Errorf("a collaborator's update of the default branch was answered %q", got[main.String()])
+	}
+	if got[fresh.String()] != "ok" {
+		t.Errorf("a collaborator's new branch beside them was answered %q", got[fresh.String()])
+	}
+	if got[tag.String()] != "ok" {
+		t.Errorf("a collaborator's new tag beside them was answered %q", got[tag.String()])
+	}
+	if tip(topic) != second || tip(main) != second {
+		t.Error("the refused push moved a branch")
+	}
+	if creator := writers_creator(t, user, "pushed", fresh); creator != writers_bob {
+		t.Errorf("the new branch's creator was recorded as %q", creator)
+	}
+
+	// A tag is its creator's as a branch is.
+	if creator := writers_creator(t, user, "pushed", tag); creator != writers_bob {
+		t.Errorf("the new tag's creator was recorded as %q", creator)
+	}
+	got = writers_statuses(push_report_by(t, user, alice, "pushed", push_pack(t), &packp.Command{Name: tag, Old: first, New: second}))
+	if got[tag.String()] != "protected tag" {
+		t.Errorf("a collaborator's move of another's tag was answered %q", got[tag.String()])
+	}
+	got = writers_statuses(push_report_by(t, user, alice, "pushed", nil, &packp.Command{Name: tag, Old: first, New: plumbing.ZeroHash}))
+	if got[tag.String()] != "protected tag" {
+		t.Errorf("a collaborator's delete of another's tag was answered %q", got[tag.String()])
+	}
+	if tip(tag) != first {
+		t.Error("a refused push moved or removed the tag")
+	}
+	if got := writers_statuses(push_report_by(t, user, bob, "pushed", push_pack(t), &packp.Command{Name: tag, Old: first, New: second})); got[tag.String()] != "ok" {
+		t.Errorf("a collaborator's move of their own tag was answered %q", got[tag.String()])
+	}
+
+	// The owner's tags, and every other reference with no recorded creator,
+	// are the owner's.
+	owned := plumbing.NewTagReferenceName("v0")
+	notes := plumbing.ReferenceName("refs/notes/commits")
+	got = writers_statuses(push_report_by(t, user, user, "pushed", push_pack(t),
+		&packp.Command{Name: owned, Old: plumbing.ZeroHash, New: first},
+		&packp.Command{Name: notes, Old: plumbing.ZeroHash, New: first}))
+	if got[owned.String()] != "ok" || got[notes.String()] != "ok" {
+		t.Fatalf("the owner's new tag and note were answered %q", got)
+	}
+	if creator := writers_creator(t, user, "pushed", owned); creator != "" {
+		t.Errorf("the owner's tag was recorded as %q's", creator)
+	}
+	got = writers_statuses(push_report_by(t, user, alice, "pushed", push_pack(t),
+		&packp.Command{Name: owned, Old: first, New: second},
+		&packp.Command{Name: notes, Old: first, New: second}))
+	if got[owned.String()] != "protected tag" {
+		t.Errorf("a collaborator's move of the owner's tag was answered %q", got[owned.String()])
+	}
+	if got[notes.String()] != "protected reference" {
+		t.Errorf("a collaborator's move of the owner's note was answered %q", got[notes.String()])
+	}
+	if tip(owned) != first || tip(notes) != first {
+		t.Error("a refused push moved the owner's tag or note")
+	}
+
+	// The owner moves a collaborator's tag, and its creator deletes it, which
+	// forgets the record.
+	if got := writers_statuses(push_report_by(t, user, user, "pushed", push_pack(t), &packp.Command{Name: tag, Old: second, New: first})); got[tag.String()] != "ok" {
+		t.Errorf("the owner's move of a collaborator's tag was answered %q", got[tag.String()])
+	}
+	if got := writers_statuses(push_report_by(t, user, bob, "pushed", nil, &packp.Command{Name: tag, Old: first, New: plumbing.ZeroHash})); got[tag.String()] != "ok" {
+		t.Errorf("a collaborator's delete of their own tag was answered %q", got[tag.String()])
+	}
+	if creator := writers_creator(t, user, "pushed", tag); creator != "" {
+		t.Errorf("a deleted tag kept its creator record %q", creator)
+	}
+
+	got = writers_statuses(push_report_by(t, user, bob, "pushed", nil, &packp.Command{Name: topic, Old: second, New: plumbing.ZeroHash}))
+	if got[topic.String()] != "protected branch" {
+		t.Errorf("a collaborator's delete of another's branch was answered %q", got[topic.String()])
+	}
+	if tip(topic) != second {
+		t.Error("the refused delete removed the branch")
+	}
+
+	// The creator and the owner move it as before.
+	if got := writers_statuses(push_report_by(t, user, alice, "pushed", push_pack(t), &packp.Command{Name: topic, Old: second, New: first})); got[topic.String()] != "ok" {
+		t.Errorf("a collaborator's update of their own branch was answered %q", got[topic.String()])
+	}
+	if got := writers_statuses(push_report_by(t, user, user, "pushed", push_pack(t), &packp.Command{Name: fresh, Old: first, New: second})); got[fresh.String()] != "ok" {
+		t.Errorf("the owner's update of a collaborator's branch was answered %q", got[fresh.String()])
+	}
+	if got := writers_statuses(push_report_by(t, user, alice, "pushed", nil, &packp.Command{Name: topic, Old: first, New: plumbing.ZeroHash})); got[topic.String()] != "ok" {
+		t.Errorf("a collaborator's delete of their own branch was answered %q", got[topic.String()])
+	}
+	if creator := writers_creator(t, user, "pushed", topic); creator != "" {
+		t.Errorf("a deleted branch kept its creator record %q", creator)
+	}
+
+	// Nor may a collaborator make the default branch of an empty repository.
+	if err := git_init(user, test_app, "unborn"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	writers_mode(t, user, "unborn", git_writers_creator)
+	hash := push_object(t, user, "unborn", []byte("first"))
+	if got := writers_statuses(push_report_by(t, user, alice, "unborn", push_pack(t), &packp.Command{Name: main, Old: plumbing.ZeroHash, New: hash})); got[main.String()] != "protected branch" {
+		t.Errorf("a collaborator's creation of the default branch was answered %q", got[main.String()])
+	}
+}
+
+// TestWritersFailClosed. A push reads the setting from a store it never opens
+// as a repository, so a config that cannot be parsed reaches the rule itself:
+// it refuses everyone but the owner, holding a collaborator's push for the
+// owner rather than letting it through unguarded.
+func TestWritersFailClosed(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "closed"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	main := plumbing.NewBranchReferenceName("main")
+	topic := plumbing.NewBranchReferenceName("topic")
+	first := push_object(t, user, "closed", []byte("first"))
+	push_send(t, user, "closed", &packp.Command{Name: main, Old: plumbing.ZeroHash, New: first})
+	if err := os.WriteFile(filepath.Join(git_repo_path(user, test_app, "closed"), "config"), []byte("[core]\n\tbare = true\n[unclosed"), 0644); err != nil {
+		t.Fatalf("write the config: %v", err)
+	}
+	alice := &User{UID: "u2", Identity: &Entity{ID: writers_alice}}
+	report := push_report_by(t, user, alice, "closed", push_pack(t), &packp.Command{Name: topic, Old: plumbing.ZeroHash, New: first})
+	if got := writers_statuses(report); got[topic.String()] != "protected branch" {
+		t.Errorf("a collaborator's push with the settings unreadable was answered %q", got[topic.String()])
+	}
+	if len(report.CommandStatuses) != 1 {
+		t.Errorf("the push was answered with %d statuses, want 1", len(report.CommandStatuses))
+	}
+}
+
+// TestWritersCreatorRecords. A record is `<identity> <full name>` in the
+// config, which go-git quotes and escapes, so any name a reference can hold
+// reads back whole; a branch and a tag of one short name are told apart, and
+// changing one reference's record leaves the others.
+func TestWritersCreatorRecords(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "records"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	odd := plumbing.NewBranchReferenceName(`fix#1;"quoted"\path`)
+	plain := plumbing.NewBranchReferenceName("plain")
+	owned := plumbing.NewBranchReferenceName("owned")
+	release := plumbing.NewTagReferenceName("plain")
+	store := git_kept(git_repo_path(user, test_app, "records"))
+	if err := git_creators_record(store, map[plumbing.ReferenceName]string{odd: writers_alice, plain: writers_bob, owned: "", release: writers_alice}); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	git_close(store)
+	if got := writers_creator(t, user, "records", odd); got != writers_alice {
+		t.Errorf("an odd branch name read back as %q's", got)
+	}
+	if got := writers_creator(t, user, "records", plain); got != writers_bob {
+		t.Errorf("a plain branch read back as %q's", got)
+	}
+	if got := writers_creator(t, user, "records", release); got != writers_alice {
+		t.Errorf("a tag sharing a branch's short name read back as %q's", got)
+	}
+	if got := writers_creator(t, user, "records", owned); got != "" {
+		t.Errorf("a branch recorded for the owner read back as %q's", got)
+	}
+	if got := writers_creator(t, user, "records", plumbing.NewBranchReferenceName("fix#1")); got != "" {
+		t.Errorf("a name's prefix read back as %q's", got)
+	}
+
+	store = git_kept(git_repo_path(user, test_app, "records"))
+	if err := git_creators_record(store, map[plumbing.ReferenceName]string{odd: "", release: ""}); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	git_close(store)
+	if got := writers_creator(t, user, "records", odd); got != "" {
+		t.Errorf("a forgotten branch read back as %q's", got)
+	}
+	if got := writers_creator(t, user, "records", release); got != "" {
+		t.Errorf("a forgotten tag read back as %q's", got)
+	}
+	if got := writers_creator(t, user, "records", plain); got != writers_bob {
+		t.Errorf("forgetting a tag lost the branch of its short name: %q", got)
+	}
+}
+
+// TestWritersHeadSettle. The branch an empty repository's HEAD settles on
+// becomes its default branch. With "access" any writer's first push may settle
+// it, as before the setting existed; with "creator" the default branch is the
+// owner's, so a collaborator's push must not choose it.
+func TestWritersHeadSettle(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	alice := &User{UID: "u2", Identity: &Entity{ID: writers_alice}}
+	topic := plumbing.NewBranchReferenceName("topic")
+	for _, test := range []struct {
+		repo    string
+		writers string
+		want    plumbing.ReferenceName
+	}{
+		{"settled", git_writers_access, topic},
+		{"unsettled", git_writers_creator, plumbing.NewBranchReferenceName("main")},
+	} {
+		if err := git_init(user, test_app, test.repo); err != nil {
+			t.Fatalf("git_init: %v", err)
+		}
+		writers_mode(t, user, test.repo, test.writers)
+		hash := push_object(t, user, test.repo, []byte("topic"))
+		push_report_by(t, user, alice, test.repo, push_pack(t), &packp.Command{Name: topic, Old: plumbing.ZeroHash, New: hash})
+		head, err := push_store(t, user, test.repo).Reference(plumbing.HEAD)
+		if err != nil {
+			t.Fatalf("read HEAD: %v", err)
+		}
+		if head.Target() != test.want {
+			t.Errorf("with %s writers a collaborator's first push left HEAD on %s, want %s", test.writers, head.Target(), test.want)
+		}
+	}
+}

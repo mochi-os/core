@@ -41,6 +41,7 @@ import (
 	"github.com/go-git/go-billy/v5"
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
@@ -74,12 +75,18 @@ var api_git = sls.FromStringDict(sl.String("mochi.git"), sl.StringDict{
 	"tree":     sl.NewBuiltin("mochi.git.tree", api_git_tree),
 	"archive":  sl.NewBuiltin("mochi.git.archive", api_git_archive),
 	"branch": sls.FromStringDict(sl.String("mochi.git.branch"), sl.StringDict{
-		"create": sl.NewBuiltin("mochi.git.branch.create", api_git_branch_create),
-		"delete": sl.NewBuiltin("mochi.git.branch.delete", api_git_branch_delete),
+		"create":   sl.NewBuiltin("mochi.git.branch.create", api_git_branch_create),
+		"creator":  sl.NewBuiltin("mochi.git.branch.creator", api_git_branch_creator),
+		"delete":   sl.NewBuiltin("mochi.git.branch.delete", api_git_branch_delete),
+		"writable": sl.NewBuiltin("mochi.git.branch.writable", api_git_branch_writable),
 		"default": sls.FromStringDict(sl.String("mochi.git.branch.default"), sl.StringDict{
 			"get": sl.NewBuiltin("mochi.git.branch.default.get", api_git_branch_default_get),
 			"set": sl.NewBuiltin("mochi.git.branch.default.set", api_git_branch_default_set),
 		}),
+	}),
+	"writers": sls.FromStringDict(sl.String("mochi.git.writers"), sl.StringDict{
+		"get": sl.NewBuiltin("mochi.git.writers.get", api_git_writers_get),
+		"set": sl.NewBuiltin("mochi.git.writers.set", api_git_writers_set),
 	}),
 	"commit": sls.FromStringDict(sl.String("mochi.git.commit"), sl.StringDict{
 		"list":    sl.NewBuiltin("mochi.git.commit.list", api_git_commit_list),
@@ -811,6 +818,164 @@ func git_update_branch(repo *git.Repository, branch string, expected plumbing.Ha
 	return err
 }
 
+// Who may write to a repository's references - its branches, its tags and any
+// other - kept as `writers` in the `[mochi]` section of its config: anyone the
+// access list allows to write (the default, and what any other value reads
+// as), or a reference's creator and the repository's owner alone.
+const (
+	git_writers_access  = "access"
+	git_writers_creator = "creator"
+)
+
+// git_writers answers a repository's writers setting.
+func git_writers(settings *config.Config) string {
+	if settings.Raw.HasSection("mochi") && settings.Raw.Section("mochi").Option("writers") == git_writers_creator {
+		return git_writers_creator
+	}
+	return git_writers_access
+}
+
+// git_writers_save stores a repository's writers setting.
+func git_writers_save(store storage.Storer, writers string) error {
+	settings, err := store.Config()
+	if err != nil {
+		return err
+	}
+	settings.Raw.Section("mochi").SetOption("writers", writers)
+	return git_config_save(store, settings)
+}
+
+// git_creator answers the identity that created reference, a full name such
+// as refs/heads/topic or refs/tags/v1, as the `[mochi "creators"]` records of a
+// repository's config hold it: each `reference = <identity> <full name>`. A
+// reference with no record, the owner's own and every one made before records
+// were kept, answers "": it is the owner's.
+func git_creator(settings *config.Config, reference plumbing.ReferenceName) string {
+	if !settings.Raw.HasSection("mochi") || !settings.Raw.Section("mochi").HasSubsection("creators") {
+		return ""
+	}
+	for _, value := range settings.Raw.Section("mochi").Subsection("creators").OptionAll("reference") {
+		identity, name, ok := strings.Cut(value, " ")
+		if ok && name == reference.String() {
+			return identity
+		}
+	}
+	return ""
+}
+
+// git_creators_record applies created and deleted references to a repository's
+// creator records: creators maps a full reference name to the identity that
+// created it, or to "" for a reference deleted or made by the owner, which
+// keeps no record.
+func git_creators_record(store storage.Storer, creators map[plumbing.ReferenceName]string) error {
+	if len(creators) == 0 {
+		return nil
+	}
+	settings, err := store.Config()
+	if err != nil {
+		return err
+	}
+	records := settings.Raw.Section("mochi").Subsection("creators")
+	kept := []string{}
+	for _, value := range records.OptionAll("reference") {
+		_, name, _ := strings.Cut(value, " ")
+		if _, changed := creators[plumbing.ReferenceName(name)]; !changed {
+			kept = append(kept, value)
+		}
+	}
+	names := make([]string, 0, len(creators))
+	for name, identity := range creators {
+		if identity != "" {
+			names = append(names, name.String())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		kept = append(kept, creators[plumbing.ReferenceName(name)]+" "+name)
+	}
+	records.RemoveOption("reference")
+	for _, value := range kept {
+		records.AddOption("reference", value)
+	}
+	if len(kept) == 0 {
+		settings.Raw.Section("mochi").RemoveSubsection("creators")
+	}
+	return git_config_save(store, settings)
+}
+
+// git_person answers the identity a user acts as: the one an action, service or
+// remote request names, or else the account's person entity, as git_can_write
+// resolves it. "" for a user with neither.
+func git_person(user *User) string {
+	if user == nil {
+		return ""
+	}
+	if user.Identity != nil {
+		return user.Identity.ID
+	}
+	if identity := user.identity(); identity != nil {
+		return identity.ID
+	}
+	return ""
+}
+
+// git_identity_owned reports whether identity, an entity id or fingerprint, is
+// one of the owner's own entities.
+func git_identity_owned(owner *User, identity string) bool {
+	if owner == nil || identity == "" {
+		return false
+	}
+	if owner.Identity != nil && (owner.Identity.ID == identity || owner.Identity.Fingerprint == identity) {
+		return true
+	}
+	entity := entity_by_any(identity)
+	return entity != nil && entity.User == owner.UID
+}
+
+// git_writable reports whether identity may create, move or delete reference,
+// a full name such as refs/heads/topic or refs/tags/v1, in a repository whose
+// owner is owner, once its write access is settled. The owner may write to
+// every reference, and with the default writers setting so may anyone with
+// write access. With "creator", a branch, a tag or any other reference is its
+// creator's and the owner's: anyone with write access may make a new one, but
+// the default branch, a reference with no recorded creator and another
+// person's are refused. A config that cannot be read refuses everyone but the
+// owner, so the change waits for them rather than going through unguarded.
+func git_writable(store storage.Storer, owner *User, identity string, reference plumbing.ReferenceName) bool {
+	if git_identity_owned(owner, identity) {
+		return true
+	}
+	settings, err := store.Config()
+	if err != nil {
+		info("git_writable: unable to read the repository's settings: %v", err)
+		return false
+	}
+	if git_writers(settings) != git_writers_creator {
+		return true
+	}
+	if identity == "" {
+		return false
+	}
+	if head, err := store.Reference(plumbing.HEAD); err == nil && head.Type() == plumbing.SymbolicReference && head.Target() == reference {
+		return false
+	}
+	if _, err := store.Reference(reference); errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return true
+	} else if err != nil {
+		info("git_writable: unable to read %q: %v", reference, err)
+		return false
+	}
+	return git_creator(settings, reference) == identity
+}
+
+// git_owning reports whether the thread's caller is the owner of the
+// repository it addresses. A P2P event runs as the owner, so an app acting on
+// a remote request checks the request's verified sender itself.
+func git_owning(t *sl.Thread, owner *User) bool {
+	caller := principal_caller(t)
+	return caller != nil && owner != nil && caller.UID == owner.UID
+}
+
 // Resolve a reference string to a commit hash
 func git_resolve_ref(repo *git.Repository, ref string) (*plumbing.Hash, error) {
 	if ref == "" || ref == "HEAD" {
@@ -1310,25 +1475,49 @@ func api_git_branch_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "permission denied: repository write required to create a branch")
 	}
 
+	branch_ref, err := git_branch_reference(name)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	// Under the owner's push lock, as a push records creators: the branch and
+	// its record change together.
+	lock := git_push_lock(owner.UID)
+	lock.Lock()
+	defer lock.Unlock()
+
 	repo, err := git_open(owner, app, entity)
 	if err != nil {
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
 
+	owning := git_owning(t, owner)
+	person := git_person(principal_caller(t))
+	if !owning && !git_writable(repo.Storer, owner, person, branch_ref) {
+		return sl_error(fn, "permission denied: only the creator of %q or the repository's owner may write to it", name)
+	}
+
 	hash, err := git_resolve_ref(repo, ref)
 	if err != nil {
 		return sl_error(fn, "failed to resolve ref: %v", err)
 	}
 
-	branch_ref, err := git_branch_reference(name)
-	if err != nil {
-		return sl_error(fn, "%v", err)
-	}
+	_, err = repo.Storer.Reference(branch_ref)
+	created := errors.Is(err, plumbing.ErrReferenceNotFound)
 	new_reference := plumbing.NewHashReference(branch_ref, *hash)
 	err = repo.Storer.SetReference(new_reference)
 	if err != nil {
 		return sl_error(fn, "failed to create branch: %v", err)
+	}
+	if created {
+		creator := person
+		if owning {
+			creator = ""
+		}
+		if err := git_creators_record(repo.Storer, map[plumbing.ReferenceName]string{branch_ref: creator}); err != nil {
+			warn("git: unable to record the creator of branch %q: %v", name, err)
+		}
 	}
 
 	return sl.True, nil
@@ -1363,19 +1552,31 @@ func api_git_branch_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "permission denied: repository write required to delete a branch")
 	}
 
+	branch_ref, err := git_branch_reference(name)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+
+	lock := git_push_lock(owner.UID)
+	lock.Lock()
+	defer lock.Unlock()
+
 	repo, err := git_open(owner, app, entity)
 	if err != nil {
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
 
-	branch_ref, err := git_branch_reference(name)
-	if err != nil {
-		return sl_error(fn, "%v", err)
+	if !git_owning(t, owner) && !git_writable(repo.Storer, owner, git_person(principal_caller(t)), branch_ref) {
+		return sl_error(fn, "permission denied: only the creator of %q or the repository's owner may write to it", name)
 	}
+
 	err = repo.Storer.RemoveReference(branch_ref)
 	if err != nil {
 		return sl_error(fn, "failed to delete branch: %v", err)
+	}
+	if err := git_creators_record(repo.Storer, map[plumbing.ReferenceName]string{branch_ref: ""}); err != nil {
+		warn("git: unable to forget the creator of branch %q: %v", name, err)
 	}
 
 	return sl.True, nil
@@ -1445,8 +1646,10 @@ func api_git_branch_default_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 		return sl_error(fn, "no app")
 	}
 
-	if !git_can_write(t, owner, app, entity) {
-		return sl_error(fn, "permission denied: repository write required to set the default branch")
+	// Which branch is the default is the owner's to decide, as the writers
+	// setting is: with "creator" the default branch is the owner's alone.
+	if !git_owning(t, owner) {
+		return sl_error(fn, "permission denied: only the repository's owner may set the default branch")
 	}
 
 	repo, err := git_open(owner, app, entity)
@@ -1473,6 +1676,127 @@ func api_git_branch_default_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	}
 
 	return sl.True, nil
+}
+
+// git_settings_open opens the repository a writers or creator call names, its
+// first argument, once the caller is found to hold read access to it.
+func git_settings_open(t *sl.Thread, args sl.Tuple) (*git.Repository, *User, error) {
+	entity, ok := sl.AsString(args[0])
+	if !ok || !valid(entity, "entity") {
+		return nil, nil, fmt.Errorf("invalid entity")
+	}
+	owner := principal_owner(t)
+	app := principal_app(t)
+	if owner == nil {
+		return nil, nil, fmt.Errorf("no owner")
+	}
+	if app == nil {
+		return nil, nil, fmt.Errorf("no app")
+	}
+	if !git_can_read(t, owner, app, entity) {
+		return nil, nil, fmt.Errorf("permission denied: repository read required")
+	}
+	repo, err := git_open(owner, app, entity)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open repository: %v", err)
+	}
+	return repo, owner, nil
+}
+
+// mochi.git.writers.get(entity) -> string: Who may write to the repository's branches and tags: "access", anyone the access list allows to write, or "creator", a branch's or tag's creator and the owner
+func api_git_writers_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 1 {
+		return sl_error(fn, "syntax: <entity: string>")
+	}
+	repo, _, err := git_settings_open(t, args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	defer git_close(repo.Storer)
+	settings, err := repo.Storer.Config()
+	if err != nil {
+		return sl_error(fn, "failed to read the repository's settings: %v", err)
+	}
+	return sl.String(git_writers(settings)), nil
+}
+
+// mochi.git.writers.set(entity, writers) -> string: Set who may write to the repository's branches and tags, "access" or "creator"; owner only
+func api_git_writers_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 2 {
+		return sl_error(fn, "syntax: <entity: string>, <writers: string>")
+	}
+	writers, ok := sl.AsString(args[1])
+	if !ok || (writers != git_writers_access && writers != git_writers_creator) {
+		return sl_error(fn, "invalid writers: %q or %q", git_writers_access, git_writers_creator)
+	}
+	repo, owner, err := git_settings_open(t, args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	defer git_close(repo.Storer)
+	if !git_owning(t, owner) {
+		return sl_error(fn, "permission denied: only the repository's owner may set who writes to its branches")
+	}
+	lock := git_push_lock(owner.UID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := git_writers_save(repo.Storer, writers); err != nil {
+		return sl_error(fn, "failed to save the repository's settings: %v", err)
+	}
+	return sl.String(writers), nil
+}
+
+// mochi.git.branch.creator(entity, name) -> string: The identity that created the branch, or "" for a branch that is the owner's
+func api_git_branch_creator(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 2 {
+		return sl_error(fn, "syntax: <entity: string>, <name: string>")
+	}
+	name, ok := sl.AsString(args[1])
+	if !ok || name == "" {
+		return sl_error(fn, "invalid branch name")
+	}
+	reference, err := git_branch_reference(name)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	repo, _, err := git_settings_open(t, args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	defer git_close(repo.Storer)
+	settings, err := repo.Storer.Config()
+	if err != nil {
+		return sl_error(fn, "failed to read the repository's settings: %v", err)
+	}
+	return sl.String(git_creator(settings, reference)), nil
+}
+
+// mochi.git.branch.writable(entity, name, identity?) -> bool: Whether the identity, by default the caller's, may create, move or delete the branch under the repository's writers setting; write access is checked apart
+func api_git_branch_writable(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) < 2 || len(args) > 3 {
+		return sl_error(fn, "syntax: <entity: string>, <name: string>, [identity: string]")
+	}
+	name, ok := sl.AsString(args[1])
+	if !ok || name == "" {
+		return sl_error(fn, "invalid branch name")
+	}
+	identity := git_person(principal_caller(t))
+	if len(args) == 3 {
+		identity, ok = sl.AsString(args[2])
+		if !ok || (identity != "" && !valid(identity, "entity")) {
+			return sl_error(fn, "invalid identity")
+		}
+	}
+	reference, err := git_branch_reference(name)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	repo, owner, err := git_settings_open(t, args)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	defer git_close(repo.Storer)
+	return sl.Bool(git_writable(repo.Storer, owner, identity, reference)), nil
 }
 
 // git_page validates a commit listing's limit and offset in place. Both come
@@ -3608,6 +3932,16 @@ func api_git_merge_perform(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 	defer git_close(repo.Storer)
 
+	if !git_owning(t, owner) {
+		target_ref, err := git_branch_reference(target)
+		if err != nil {
+			return sl_error(fn, "%v", err)
+		}
+		if !git_writable(repo.Storer, owner, git_person(principal_caller(t)), target_ref) {
+			return sl_error(fn, "permission denied: only the creator of %q or the repository's owner may write to it", target)
+		}
+	}
+
 	source_hash, err := git_resolve_ref(repo, source)
 	if err != nil {
 		return sl_error(fn, "failed to resolve source: %v", err)
@@ -4467,9 +4801,9 @@ func git_http_handler(c *gin.Context, a *App, owner *User, user *User, e *Entity
 	if path == "info/refs" {
 		return git_info_refs(c, repo_path, service)
 	} else if path == "git-upload-pack" {
-		return git_service_rpc(c, repo_path, "git-upload-pack", owner)
+		return git_service_rpc(c, repo_path, "git-upload-pack", owner, user)
 	} else if path == "git-receive-pack" {
-		return git_service_rpc(c, repo_path, "git-receive-pack", owner)
+		return git_service_rpc(c, repo_path, "git-receive-pack", owner, user)
 	}
 
 	c.String(http.StatusNotFound, "Not found") // i18n-ok: git protocol, read by the client not a person
@@ -5078,8 +5412,9 @@ func git_request_maximum(service string, budget int64) int64 {
 	return budget
 }
 
-// git_service_rpc handles POST /git-upload-pack and /git-receive-pack
-func git_service_rpc(c *gin.Context, repo_path string, service string, owner *User) bool {
+// git_service_rpc handles POST /git-upload-pack and /git-receive-pack. owner
+// holds the repository; pusher is who authenticated, nil for nobody.
+func git_service_rpc(c *gin.Context, repo_path string, service string, owner *User, pusher *User) bool {
 	// Bound the request body. A pushed pack takes more than web_body_limit's
 	// general cap, so this replaces it on the client's own reader; the gzip
 	// expansion is bounded below, or any client allowed to fetch could send a
@@ -5132,7 +5467,7 @@ func git_service_rpc(c *gin.Context, repo_path string, service string, owner *Us
 		}
 		return git_upload_pack(c, repo_path, reader)
 	}
-	return git_receive_pack(c, repo_path, reader, owner, budget)
+	return git_receive_pack(c, repo_path, reader, owner, pusher, budget)
 }
 
 // Protocol version 2 ---------------------------------------------------------
@@ -7455,17 +7790,22 @@ func git_searched(storage storage.Storer) bool {
 	return settings.Raw.Section("mochi").Option("deltas") == "paths"
 }
 
-// git_searched_mark records that git_searched holds for a repository. The
-// config is written whole to a new file and renamed over the old one, as git
-// writes it: go-git's SetConfig empties the live file and then writes into it,
-// so a crash between the two left it empty, and one partway through the write
-// left a config no open of the repository could read.
+// git_searched_mark records that git_searched holds for a repository.
 func git_searched_mark(storage storage.Storer) error {
 	settings, err := storage.Config()
 	if err != nil {
 		return err
 	}
 	settings.Raw.Section("mochi").SetOption("deltas", "paths")
+	return git_config_save(storage, settings)
+}
+
+// git_config_save writes a repository's config whole to a new file and renames
+// it over the old one, as git writes it: go-git's SetConfig empties the live
+// file and then writes into it, so a crash between the two left it empty, and
+// one partway through the write left a config no open of the repository could
+// read.
+func git_config_save(storage storage.Storer, settings *config.Config) error {
 	if err := settings.Validate(); err != nil {
 		return err
 	}
@@ -9103,12 +9443,13 @@ func git_push_refused(ep *transport.Endpoint, staging string, index *idxfile.Mem
 	return refused, err
 }
 
-// git_commands_refused reports the commands refused names as refused for
-// reason, and answers the rest, which go ahead.
-func git_commands_refused(commands []*packp.Command, status *packp.ReportStatus, refused map[plumbing.ReferenceName]bool, reason string) []*packp.Command {
+// git_commands_refused reports each command refused names as refused for the
+// reason it maps to, and answers the rest, which go ahead.
+func git_commands_refused(commands []*packp.Command, status *packp.ReportStatus, refused map[plumbing.ReferenceName]string) []*packp.Command {
 	var rest []*packp.Command
 	for _, command := range commands {
-		if !refused[command.Name] {
+		reason, found := refused[command.Name]
+		if !found {
 			rest = append(rest, command)
 			continue
 		}
@@ -9211,6 +9552,74 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 	return statuses
 }
 
+// git_unwritable_commands answers the commands of a push by identity that name
+// a reference of the repository at repo_path it may not write to
+// (git_writable), each with the reason it is refused, for refusal when the
+// pusher is not the owner. A creation, an update and a deletion are judged
+// alike: each moves the reference. Branches, tags and every other reference
+// are judged by the same rule.
+func git_unwritable_commands(repo_path string, owner *User, identity string, commands []*packp.Command) map[plumbing.ReferenceName]string {
+	refused := map[plumbing.ReferenceName]string{}
+	store := git_kept(repo_path)
+	defer git_close(store)
+	for _, command := range commands {
+		if git_writable(store, owner, identity, command.Name) {
+			continue
+		}
+		switch {
+		case command.Name.IsBranch():
+			refused[command.Name] = "protected branch"
+		case command.Name.IsTag():
+			refused[command.Name] = "protected tag"
+		default:
+			refused[command.Name] = "protected reference"
+		}
+	}
+	return refused
+}
+
+// git_creator_mode reports whether the repository at repo_path keeps each
+// reference to its creator. A config that cannot be read answers true, the
+// stricter reading.
+func git_creator_mode(repo_path string) bool {
+	store := git_kept(repo_path)
+	defer git_close(store)
+	settings, err := store.Config()
+	if err != nil {
+		return true
+	}
+	return git_writers(settings) == git_writers_creator
+}
+
+// git_push_creators answers the creator records a push's applied commands
+// change: a reference it created is the pusher's, or the owner's with no
+// record when the owner pushed, and a reference it deleted keeps no record.
+func git_push_creators(commands []*packp.Command, applied []*packp.CommandStatus, identity string, owning bool) map[plumbing.ReferenceName]string {
+	ok := map[plumbing.ReferenceName]bool{}
+	for _, status := range applied {
+		if status.Status == "ok" {
+			ok[status.ReferenceName] = true
+		}
+	}
+	creators := map[plumbing.ReferenceName]string{}
+	for _, command := range commands {
+		if !ok[command.Name] {
+			continue
+		}
+		switch command.Action() {
+		case packp.Create:
+			if owning {
+				creators[command.Name] = ""
+			} else {
+				creators[command.Name] = identity
+			}
+		case packp.Delete:
+			creators[command.Name] = ""
+		}
+	}
+	return creators
+}
+
 // git_deletes_only reports whether every command a push carries removes a
 // reference, which is exactly when git sends no packfile. Reading it from the
 // commands rather than by looking at the body is git's own rule: send-pack asks
@@ -9229,8 +9638,12 @@ func git_deletes_only(commands []*packp.Command) bool {
 }
 
 // git_receive_pack handles the git-receive-pack service (push). budget is the
-// decoded object bytes the owner may still store.
-func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, owner *User, budget int64) bool {
+// decoded object bytes the owner may still store. pusher is who pushed: anyone
+// but the owner writes only to the references the repository's writers
+// setting leaves them (git_writable).
+func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, owner *User, pusher *User, budget int64) bool {
+	owning := owner != nil && pusher != nil && pusher.UID == owner.UID
+	person := git_person(pusher)
 	ep := &transport.Endpoint{Path: repo_path}
 	ctx := context.Background()
 
@@ -9341,7 +9754,14 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		for name := range refused {
 			info("git_receive_pack: %s: %s names an object neither the push nor the repository holds", repo_path, name)
 		}
-		commands = git_commands_refused(commands, status, refused, "missing necessary objects")
+		missing := map[plumbing.ReferenceName]string{}
+		for name := range refused {
+			missing[name] = "missing necessary objects"
+		}
+		commands = git_commands_refused(commands, status, missing)
+		if !owning {
+			commands = git_commands_refused(commands, status, git_unwritable_commands(repo_path, owner, person, commands))
+		}
 		// A push whose every update was refused stores nothing.
 		storing := false
 		for _, command := range commands {
@@ -9367,11 +9787,23 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		if status != nil {
 			status.CommandStatuses = append(status.CommandStatuses, applied...)
 		}
+		if creators := git_push_creators(commands, applied, person, owning); len(creators) > 0 {
+			kept := git_kept(repo_path)
+			if err := git_creators_record(kept, creators); err != nil {
+				warn("git_receive_pack: %s: unable to record reference creators: %v", repo_path, err)
+			}
+			git_close(kept)
+		}
 		// The references are settled, so what a repack would pack is settled
 		// too. It runs in the background: the pusher waits for nothing.
 		git_repack_consider(repo_path)
 	}
-	git_head_settle(repo_path)
+	// Which branch an empty repository's HEAD settles on becomes its default
+	// branch, which with "creator" writers is the owner's alone: there only the
+	// owner's push settles it.
+	if owning || !git_creator_mode(repo_path) {
+		git_head_settle(repo_path)
+	}
 
 	// Always send the report status back to the client if available,
 	// even on error — the git protocol requires it

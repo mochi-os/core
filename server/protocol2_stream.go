@@ -259,6 +259,7 @@ func stream_dispatch(st *Stream, open *Frame, user *User, to, peer string) {
 		content:         content,
 		stream:          st,
 		user:            user,
+		payer:           st.payer,
 	}
 
 	if err := e.route(); err != nil {
@@ -296,12 +297,14 @@ func stream_answer_error(st *Stream, answer map[string]any) {
 // that returns, or whose answer fills the answer window, while the request is
 // still being written to it closes its read side (pipe_loop), so the writer
 // fails at once and reads the answer, as the handler's return closes a peer's
-// stream under it.
-func stream_self_loop(from, to, service, event, from_app string, services []string) *Stream {
+// stream under it. payer is the caller on this server whose request it is,
+// which the far end's handler charges its own remote calls to; nil for none.
+func stream_self_loop(from, to, service, event, from_app string, services []string, payer *remote_payer) *Stream {
 	loop := &pipe_loop{}
 	r1, w1 := io.Pipe()
 	r2, w2 := io.Pipe()
 	far := stream_rw(&pipe_reader{PipeReader: r1, loop: loop, direction: pipe_request}, &pipe_writer{PipeWriter: w2, loop: loop, direction: pipe_answer})
+	far.payer = payer
 	near := stream_rw(&pipe_reader{PipeReader: r2, loop: loop, direction: pipe_answer}, &pipe_writer{PipeWriter: w1, loop: loop, direction: pipe_request})
 	loop.refuse = far.close_read
 	near.requester = true
@@ -614,7 +617,11 @@ func stream_open_or_self(ctx context.Context, peer, from, to, service, event, fr
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		s := stream_self_loop(from, to, service, event, from_app, services)
+		var payer *remote_payer
+		if p, ok := ctx.Value(remote_payer_context{}).(remote_payer); ok {
+			payer = &p
+		}
+		s := stream_self_loop(from, to, service, event, from_app, services, payer)
 		s.meter(from_app)
 		if content != nil {
 			if err := s.write(content); err != nil {

@@ -178,8 +178,8 @@ func TestRemoteRateLimitStrangersLeaveUsersTheBreaker(t *testing.T) {
 		}
 	}
 	refused := remote_rate_limit(remote_limit_visitor("market", "192.0.2.1"), "1comptroller")
-	if refused == nil || !strings.Contains(refused.Error(), "per target from strangers") {
-		t.Errorf("a fifth address was answered %v, want the strangers' pool's refusal", refused)
+	if refused == nil || !strings.Contains(refused.Error(), "per target from visitors") {
+		t.Errorf("a fifth address was answered %v, want the visitors' pool's refusal", refused)
 	}
 
 	room := rate_limit_remote_entity.limit - rate_limit_remote_stranger.limit
@@ -472,5 +472,86 @@ func TestRemoteRateLimitClearsUpdateSweep(t *testing.T) {
 			t.Fatalf("the update sweep was refused at app %d of %d (%v); a cold-cache sweep of a %d-app catalogue must complete, and a refusal here aborts the whole action rather than skipping one app",
 				i+1, catalogue, reason, catalogue)
 		}
+	}
+}
+
+// remote_limit_handler is a thread running an event handler for a signed-in
+// recipient, the event from entity from (none for an anonymous sender) and
+// peer peer.
+func remote_limit_handler(app, from, peer string) *sl.Thread {
+	t := remote_limit_thread(app)
+	t.SetLocal("user", &User{UID: "u-recipient"})
+	t.SetLocal("event", &Event{from: from, peer: peer})
+	return t
+}
+
+// TestRemoteRateLimitAnonymousSendersShareNoShare is #175: an anonymous event
+// carries no sender entity, so every anonymous sender from every peer was
+// charged to one share, and one peer spending it refused every other
+// anonymous event's calls to that target. An anonymous sender's share is its
+// peer's.
+func TestRemoteRateLimitAnonymousSendersShareNoShare(t *testing.T) {
+	remote_limit_reset()
+	t.Cleanup(remote_limit_reset)
+	spender := remote_limit_handler("market", "", "12D3KooWspender")
+	for i := 0; i < rate_limit_remote_caller.limit; i++ {
+		if reason := remote_rate_limit(spender, "1comptroller"); reason != nil {
+			t.Fatalf("CONTROL: call %d of the share refused: %v", i+1, reason)
+		}
+	}
+	if reason := remote_rate_limit(spender, "1comptroller"); reason == nil || !strings.Contains(reason.Error(), "per target and caller") {
+		t.Fatalf("CONTROL: the peer's call past its share was answered %v, want its share's refusal", reason)
+	}
+	if reason := remote_rate_limit(remote_limit_handler("market", "", "12D3KooWother"), "1comptroller"); reason != nil {
+		t.Errorf("THE POINT: another peer's anonymous event was refused by the first peer's spent share: %v", reason)
+	}
+}
+
+// TestRemoteRateLimitLoopbackCarriesTheCaller is #175 too: an event the
+// loopback raises for a request on this server is charged as that request's
+// caller, so local visitors, who all arrive from this server's own peer, keep
+// their own shares.
+func TestRemoteRateLimitLoopbackCarriesTheCaller(t *testing.T) {
+	remote_limit_reset()
+	t.Cleanup(remote_limit_reset)
+	handler := func(address string) *sl.Thread {
+		t := remote_limit_handler("people", "", "12D3KooWself")
+		t.Local("event").(*Event).payer = &remote_payer{key: "address " + address, pool: "visitors"}
+		return t
+	}
+	first := handler("203.0.113.9")
+	for i := 0; i < rate_limit_remote_caller.limit; i++ {
+		if reason := remote_rate_limit(first, "1person"); reason != nil {
+			t.Fatalf("CONTROL: call %d of the share refused: %v", i+1, reason)
+		}
+	}
+	if reason := remote_rate_limit(handler("198.51.100.7"), "1person"); reason != nil {
+		t.Errorf("THE POINT: a second local visitor's event was refused by the first visitor's spent share: %v", reason)
+	}
+	if payer := remote_caller(first); payer.key != "address 203.0.113.9" || payer.pool != "visitors" {
+		t.Errorf("THE POINT: the loopback event was charged to %+v, not the visitor whose request it is", payer)
+	}
+}
+
+// TestRemoteRateLimitVisitorsLeaveSendersTheirPool is #176: event senders
+// and anonymous visitors drew on one strangers' pool, so one address spending
+// its share on three targets filled the strangers' total for the app, and
+// every event handler's remote call in it - subscriptions, fan-out - was
+// refused for the rest of the minute. Each kind of stranger has its own.
+func TestRemoteRateLimitVisitorsLeaveSendersTheirPool(t *testing.T) {
+	remote_limit_reset()
+	t.Cleanup(remote_limit_reset)
+	for target := 0; target < 3; target++ {
+		visitor := remote_limit_visitor("feeds", "203.0.113.9")
+		for i := 0; i < rate_limit_remote_caller.limit; i++ {
+			remote_rate_limit(visitor, "1target"+strconv.Itoa(target))
+		}
+	}
+	if reason := remote_rate_limit(remote_limit_visitor("feeds", "198.51.100.7"), "1target3"); reason == nil || !strings.Contains(reason.Error(), "from visitors") {
+		t.Fatalf("CONTROL: another visitor was answered %v, want the visitors' total's refusal", reason)
+	}
+	handler := remote_limit_handler("feeds", test_entity_id('f'), "12D3KooWfeed")
+	if reason := remote_rate_limit(handler, test_entity_id('f')); reason != nil {
+		t.Errorf("THE POINT: a subscribed feed's event handler was refused after one visitor filled the visitors' pool: %v", reason)
 	}
 }

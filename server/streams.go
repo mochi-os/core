@@ -281,6 +281,10 @@ type Stream struct {
 	// severed records that this side has reset the stream (reset), so a write
 	// the reset breaks is not taken for the far end's refusal (refusal).
 	severed atomic.Bool
+	// payer is, on the far end of a loopback, the caller on this server whose
+	// request opened it, which the event's handler charges its own remote
+	// calls to (remote_caller); nil elsewhere.
+	payer *remote_payer
 }
 
 // stream_destination wraps the remote end of a copy so that a failure there
@@ -399,11 +403,16 @@ func (d *stream_destination) settle() bool {
 // stops the write at once (halt), the answer held for the caller to read.
 //
 // A failure the far end caused wraps error_stream_refused (refusal). A
-// requester whose far end refused is not reset: that end takes no more, so it
-// cannot take part of the body for the whole of it, and the requester's read
-// side holds the answer it gave - a refusal of the upload. A reset would
-// discard what of it has not arrived. Any other failure resets the stream,
-// and its caller raises: there is no answer to read.
+// requester whose far end closed or reset its side is not reset: that end
+// takes no more, so it cannot take part of the body for the whole of it, and
+// the requester's read side holds the answer it gave - a refusal of the
+// upload. A reset would discard what of it has not arrived. One a halt
+// stopped is reset all the same: the end of an answer says only that the far
+// end has finished writing, not that it has stopped reading, and one still
+// reading would otherwise take what had arrived, cleanly ended, for the whole
+// body. Its answer is held to the end already (stream_answer), and a reset
+// touches only the writer. Any other failure resets the stream, and its
+// caller raises: there is no answer to read.
 func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 	if s == nil || s.writer == nil {
 		return 0, fmt.Errorf("stream not open for writing")
@@ -425,7 +434,7 @@ func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 		if refused {
 			err = fmt.Errorf("%w: %w", error_stream_refused, err)
 		}
-		if !s.requester || !refused {
+		if !s.requester || !refused || halted {
 			s.reset()
 		}
 	}

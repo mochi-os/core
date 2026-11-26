@@ -329,23 +329,25 @@ var (
 		window:  60,
 	}
 
-	// Same calls per app and target again, from strangers alone (remote_payer):
-	// one pool every anonymous visitor and event sender draws on, inside the
-	// breaker above. Addresses are cheap - an IPv6 /62 is four of the /64s an
-	// address is keyed on - so with a share each, four of them filled the
-	// breaker and every signed-in user of the app was refused that target, a
-	// marketplace's checkout with them. Drawn from here, strangers fill at most
-	// half of it. Two callers' shares, so one address cannot refuse every other
-	// visitor.
+	// Same calls per app and target again, from strangers alone (remote_payer),
+	// inside the breaker above: one pool for anonymous visitors and another for
+	// event senders, keyed on the pool, so a visitor cannot stop the remote
+	// calls of the event handlers that carry subscriptions and fan-out, nor a
+	// sender lock visitors out. Addresses are cheap - an IPv6 /62 is four of the
+	// /64s an address is keyed on - so with a share each, four of them filled
+	// the breaker and every signed-in user of the app was refused that target, a
+	// marketplace's checkout with them. Drawn from here, one kind of stranger
+	// fills at most half of it. Two callers' shares, so one address or sender
+	// cannot refuse every other of its kind.
 	rate_limit_remote_stranger = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1200,
 		window:  60,
 	}
 
-	// Strangers' calls per app across every target, below the app's total
-	// (rate_limit_remote) for the same reason: a public route that names its
-	// target lets one address fan out across five and fill that.
+	// Strangers' calls per app across every target, per pool, below the app's
+	// total (rate_limit_remote) for the same reason: a public route that names
+	// its target lets one address fan out across five and fill that.
 	rate_limit_remote_strangers = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1500,
@@ -473,10 +475,10 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 		what    string
 	}
 	charges := []charge{{rate_limit_remote_caller, entity_key + "\n" + payer.key, "remote calls per minute per target and caller"}}
-	if payer.stranger {
+	if payer.pool != "" {
 		charges = append(charges,
-			charge{rate_limit_remote_stranger, entity_key, "remote calls per minute per target from strangers"},
-			charge{rate_limit_remote_strangers, app.id, "remote calls per minute from strangers"})
+			charge{rate_limit_remote_stranger, entity_key + "\n" + payer.pool, "remote calls per minute per target from " + payer.pool},
+			charge{rate_limit_remote_strangers, app.id + "\n" + payer.pool, "remote calls per minute from " + payer.pool})
 	}
 	charges = append(charges,
 		charge{rate_limit_remote_entity, entity_key, "remote calls per minute per target"},
@@ -510,34 +512,47 @@ func remote_target(target string) string {
 }
 
 // remote_payer is who an outbound remote call is charged to. key names one
-// caller's share: "user <uid>", "address <prefix>", "sender <entity>", or ""
-// for calls made for no one (a schedule, a sweep), which share one. A
-// stranger is a caller this server holds no account for - an anonymous
-// visitor, or the sender of an event a handler answers - and draws on the
-// strangers' pools as well as its own share.
+// caller's share: "user <uid>", "address <prefix>", "sender <entity>", "peer
+// <id>" for an anonymous sender, or "" for calls made for no one (a schedule,
+// a sweep), which share one. A stranger is a caller this server holds no
+// account for, and draws on the strangers' pool its kind names as well as its
+// own share: "visitors" for an anonymous visitor, "senders" for the sender of
+// an event a handler answers; "" for anyone else.
 type remote_payer struct {
-	key      string
-	stranger bool
+	key  string
+	pool string
 }
 
+// remote_payer_context is the context key a remote open carries its caller's
+// payer under, for the loopback to hand to the event it raises (Event.payer).
+type remote_payer_context struct{}
+
 // remote_caller is the payer for a call: the one carried into a service call
-// from the thread that made it, which the nested thread cannot tell; else an
-// event's sender, since a handler runs as the recipient and the calls a
-// stranger provokes would refuse the recipient's own; else the user the call
-// runs for; else the address of the client whose request it serves; else no
-// one.
+// from the thread that made it, which the nested thread cannot tell; else, in
+// an event handler, the caller on this server whose request raised the event,
+// or else its sender, since a handler runs as the recipient and the calls a
+// stranger provokes would refuse the recipient's own - one with no entity
+// keyed on the peer it came from, so anonymous senders do not share one share;
+// else the user the call runs for; else the address of the client whose
+// request it serves; else no one.
 func remote_caller(t *sl.Thread) remote_payer {
 	if payer, ok := t.Local("payer").(remote_payer); ok {
 		return payer
 	}
 	if e, ok := t.Local("event").(*Event); ok && e != nil {
-		return remote_payer{key: "sender " + e.from, stranger: true}
+		if e.payer != nil {
+			return *e.payer
+		}
+		if e.from == "" {
+			return remote_payer{key: "peer " + e.peer, pool: "senders"}
+		}
+		return remote_payer{key: "sender " + e.from, pool: "senders"}
 	}
 	if user := principal_caller(t); user != nil {
 		return remote_payer{key: "user " + user.UID}
 	}
 	if action, ok := t.Local("action").(*Action); ok && action != nil && action.web != nil {
-		return remote_payer{key: "address " + rate_limit_client_key(action.web), stranger: true}
+		return remote_payer{key: "address " + rate_limit_client_key(action.web), pool: "visitors"}
 	}
 	return remote_payer{}
 }

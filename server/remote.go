@@ -401,7 +401,7 @@ func api_remote_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		caller = user.Identity.ID
 	}
 
-	s, err := remote_open(context.Background(), caller, entity_id, peer, service, event, from_app, services, sl_decode(payload), false)
+	s, err := remote_open(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), caller, entity_id, peer, service, event, from_app, services, sl_decode(payload), false)
 	if err != nil {
 		return sl.None, nil
 	}
@@ -552,7 +552,7 @@ func remote_together(t *sl.Thread, asks []remote_ask, limit time.Duration, use f
 		caller = user.Identity.ID
 	}
 
-	ctx, cancel := context.WithCancel(thread_context(t))
+	ctx, cancel := context.WithCancel(context.WithValue(thread_context(t), remote_payer_context{}, remote_caller(t)))
 	defer cancel()
 	var lock sync.Mutex
 	results := make([]any, len(asks))

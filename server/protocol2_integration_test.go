@@ -611,7 +611,7 @@ func TestStreamSelfLoopAnswersErrors(t *testing.T) {
 	setup_users_test_schema()
 
 	// Unknown user: in-band unknown_user, not EOF.
-	s := stream_self_loop("", "no-such-entity", "feeds", "view", "", nil)
+	s := stream_self_loop("", "no-such-entity", "feeds", "view", "", nil, nil)
 	var response map[string]any
 	if err := s.read(&response); err != nil {
 		t.Fatalf("unknown-user loopback must answer in-band, got read error: %v", err)
@@ -627,7 +627,7 @@ func TestStreamSelfLoopAnswersErrors(t *testing.T) {
 	users.exec("insert into users (uid, username) values ('u-stream', 'stream@x')")
 	entity := test_entity_id('s')
 	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'u-stream', 'person', 'S')", entity, fingerprint(entity))
-	s = stream_self_loop("", entity, "no-such-service", "view", "", nil)
+	s = stream_self_loop("", entity, "no-such-service", "view", "", nil, nil)
 	if err := s.read(&response); err != nil {
 		t.Fatalf("unsupported loopback must answer in-band, got read error: %v", err)
 	}
@@ -638,7 +638,7 @@ func TestStreamSelfLoopAnswersErrors(t *testing.T) {
 
 	// A request written all the same is not read: the write fails at once
 	// rather than waiting out the answer behind it.
-	s = stream_self_loop("", entity, "no-such-service", "view", "", nil)
+	s = stream_self_loop("", entity, "no-such-service", "view", "", nil, nil)
 	started := time.Now()
 	if err := s.write(map[string]any{"n": 1}); err == nil {
 		t.Error("a request to a refused loopback was taken")
@@ -650,7 +650,7 @@ func TestStreamSelfLoopAnswersErrors(t *testing.T) {
 
 	// Handler failure: a generic in-band error with no internal detail.
 	test_service(t, "selfloopfail", "view", func(e *Event) { panic("handler failure") })
-	s = stream_self_loop("", entity, "selfloopfail", "view", "", nil)
+	s = stream_self_loop("", entity, "selfloopfail", "view", "", nil, nil)
 	if err := s.write(map[string]any{}); err != nil {
 		t.Fatalf("payload write: %v", err)
 	}

@@ -110,6 +110,25 @@ func TestResourceGuardSandboxesARedirect(t *testing.T) {
 	}
 }
 
+// TestResourceGuardLetsARedirectPageSubmitAForm (#178): a page an app's
+// redirector answers - the Comptroller's Stripe consent page - confirms with a
+// form, so that no link can, and a bare sandbox drops the submission. A
+// /-/redirect page is sandboxed with forms allowed; scripts stay blocked and
+// the origin opaque. Every other resource path keeps the bare sandbox.
+func TestResourceGuardLetsARedirectPageSubmitAForm(t *testing.T) {
+	page := `<form method="post" action="redirect/confirm"><button>Connect</button></form>`
+	w := resource_guard_response("/comptroller/-/redirect", "text/html; charset=utf-8", page)
+	if policy := w.Header().Get("Content-Security-Policy"); policy != "sandbox allow-forms" {
+		t.Errorf("THE POINT: a /-/redirect page was answered with Content-Security-Policy %q, want %q: its form could not be submitted", policy, "sandbox allow-forms")
+	}
+	for _, path := range []string{"/evil/git/page", "/evil/-/attachments/page"} {
+		w := resource_guard_response(path, "text/html", page)
+		if policy := w.Header().Get("Content-Security-Policy"); policy != shell_resource_policy {
+			t.Errorf("CONTROL: %s was answered with Content-Security-Policy %q, want %q", path, policy, shell_resource_policy)
+		}
+	}
+}
+
 // TestResourceGuardIsRegistered checks web.go's r.Use call: the tests above
 // build their own router, and web_start binds its ports as it builds the
 // engine, so there is no engine a test could exercise instead.

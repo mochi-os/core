@@ -57,7 +57,7 @@ func upload_refuser(t *testing.T, delay time.Duration) {
 // waiting it out shows.
 func upload_open(t *testing.T, entity string) *Stream {
 	t.Helper()
-	s := stream_self_loop("", entity, "uploadtest", "upload", "market", nil)
+	s := stream_self_loop("", entity, "uploadtest", "upload", "market", nil, nil)
 	s.meter("market")
 	t.Cleanup(s.close)
 	s.timeout.write = 5

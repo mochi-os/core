@@ -25,6 +25,7 @@ import (
 	p2p_host "github.com/libp2p/go-libp2p/core/host"
 	p2p_network "github.com/libp2p/go-libp2p/core/network"
 	p2p_peer "github.com/libp2p/go-libp2p/core/peer"
+	p2p_protocol "github.com/libp2p/go-libp2p/core/protocol"
 )
 
 // challenge_conn is a connection known only by its two peers and its ID.
@@ -171,6 +172,19 @@ type connection_pair struct {
 	peer   string
 	lock   sync.Mutex
 	script func(p2p_network.Stream)
+	// handlers counts b's stream handlers still running: they read the
+	// server's own host and id, which the pair puts back only once both
+	// hosts are closed and every handler has returned.
+	handlers sync.WaitGroup
+}
+
+// handle has b answer protocol with handler, counted in p.handlers.
+func (p *connection_pair) handle(protocol p2p_protocol.ID, handler func(p2p_network.Stream)) {
+	p.b.SetStreamHandler(protocol, func(s p2p_network.Stream) {
+		p.handlers.Add(1)
+		defer p.handlers.Done()
+		handler(s)
+	})
 }
 
 func connection_pair_start(t *testing.T) *connection_pair {
@@ -179,6 +193,13 @@ func connection_pair_start(t *testing.T) *connection_pair {
 	setup_users_test_schema()
 	// b's receiver admits an open only for an app that takes it.
 	test_service(t, "test", "test", test_answer)
+	// Cleanups run last first: the server's host and id are put back after
+	// the hosts are closed and b's handlers have returned, so no handler
+	// still reading them races the restore.
+	p := &connection_pair{}
+	saved_me, saved_id := net_me, net_id
+	t.Cleanup(func() { net_me, net_id = saved_me, saved_id })
+	t.Cleanup(p.handlers.Wait)
 	host := func() p2p_host.Host {
 		h, err := p2p.New(p2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 		if err != nil {
@@ -187,15 +208,13 @@ func connection_pair_start(t *testing.T) *connection_pair {
 		t.Cleanup(func() { h.Close() })
 		return h
 	}
-	p := &connection_pair{a: host(), b: host()}
+	p.a, p.b = host(), host()
 	p.peer = p.b.ID().String()
 
-	saved_me, saved_id := net_me, net_id
 	net_me, net_id = p.a, p.a.ID().String()
-	t.Cleanup(func() { net_me, net_id = saved_me, saved_id })
 	net_watch_connections(p.a.Network())
 
-	p.b.SetStreamHandler(protocol_stream, func(s p2p_network.Stream) {
+	p.handle(protocol_stream, func(s p2p_network.Stream) {
 		p.lock.Lock()
 		script := p.script
 		p.lock.Unlock()
@@ -570,7 +589,7 @@ func TestConnectionRecordGoesWithItsConnection(t *testing.T) {
 // first /mochi/2/stream open waits for no hello either.
 func TestStreamOpenUsesTheChallengeAMessagesHelloGave(t *testing.T) {
 	p := connection_pair_start(t)
-	p.b.SetStreamHandler(protocol_messages, receive_messages)
+	p.handle(protocol_messages, receive_messages)
 	sender, err := sender_open(p.peer)
 	if err != nil {
 		t.Fatalf("sender_open: %v", err)

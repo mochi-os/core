@@ -25,6 +25,23 @@ import (
 // withholds, which is what the exemption skipped.
 const shell_resource_policy = "sandbox"
 
+// shell_redirect_policy is the sandbox a page on a /-/redirect path gets: the
+// same, but a form may be submitted. A redirector that asks before it sends
+// the browser on, as the Comptroller's Stripe consent page does, confirms
+// with a POST so that no link can do it, and a bare sandbox drops the
+// submission silently. Without script a form only goes when someone presses
+// it, as a link does, and from the opaque origin it posts cross-site, so no
+// SameSite cookie goes with it.
+const shell_redirect_policy = "sandbox allow-forms"
+
+// shell_resource_policy_for is the sandbox a resource path's documents get.
+func shell_resource_policy_for(path string) string {
+	if strings.HasSuffix(path, "/-/redirect") {
+		return shell_redirect_policy
+	}
+	return shell_resource_policy
+}
+
 // shell_resource_path reports whether a path takes the resource exemption. Used
 // by both shell_wrap_candidate and the guard below, so the exemption and its
 // mitigation cannot drift apart.
@@ -62,7 +79,7 @@ func web_resource_guard(c *gin.Context) {
 		c.Next()
 		return
 	}
-	c.Writer = &resource_writer{ResponseWriter: c.Writer}
+	c.Writer = &resource_writer{ResponseWriter: c.Writer, policy: shell_resource_policy_for(c.Request.URL.Path)}
 	c.Next()
 }
 
@@ -73,6 +90,7 @@ func web_resource_guard(c *gin.Context) {
 type resource_writer struct {
 	gin.ResponseWriter
 	applied bool
+	policy  string
 }
 
 // Unwrap hands the ResponseController the writer underneath - see the same
@@ -102,7 +120,11 @@ func (w *resource_writer) apply(data []byte) {
 		header.Set("Content-Type", http.DetectContentType(data))
 	}
 	if !shell_resource_inert(header) {
-		header.Add("Content-Security-Policy", shell_resource_policy)
+		policy := w.policy
+		if policy == "" {
+			policy = shell_resource_policy
+		}
+		header.Add("Content-Security-Policy", policy)
 	}
 }
 

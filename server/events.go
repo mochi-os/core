@@ -34,6 +34,7 @@ type Event struct {
 	app             *App
 	db              *DB
 	stream          *Stream
+	payer           *remote_payer // loopback only: the caller on this server whose request this is (remote_caller)
 }
 
 var (

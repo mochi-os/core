@@ -261,3 +261,44 @@ func TestYamuxFailedUploadIsNoRefusal(t *testing.T) {
 		})
 	}
 }
+
+// TestHaltedWriteResetsAFarEndStillReading (#174): the end of an answer says
+// the far end has finished writing, not that it has stopped reading. A far end
+// that ends its answer - its write side closed - and then reads the body,
+// before the body starts or part way through it, must never read a part of
+// it, cleanly ended, as the whole: the write the halt stopped resets the
+// stream, so its read fails.
+func TestHaltedWriteResetsAFarEndStillReading(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 4 << 20
+	type outcome struct {
+		n   int64
+		err error
+	}
+	for name, delay := range map[string]struct{ answer, write time.Duration }{
+		"answer ended before the body": {0, 200 * time.Millisecond},
+		"answer ended during the body": {300 * time.Millisecond, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			received := make(chan outcome, 1)
+			test_service(t, "uploadtest", "upload", func(e *Event) {
+				time.Sleep(delay.answer)
+				e.stream.write(map[string]any{"status": "100"})
+				e.stream.close_write()
+				n, err := io.Copy(io.Discard, e.stream.raw_reader())
+				received <- outcome{n, err}
+			})
+			s := yamux_upload(t, entity)
+			time.Sleep(delay.write)
+			_, _ = yamux_writers(t, size, 10*time.Second)["write.file"](s)
+			select {
+			case r := <-received:
+				if r.err == nil && r.n < size {
+					t.Errorf("THE POINT: the far end read %d of %d bytes, cleanly ended, as the whole body", r.n, size)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("CONTROL: the far end never finished reading")
+			}
+		})
+	}
+}

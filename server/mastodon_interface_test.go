@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -724,9 +725,12 @@ func TestMastodonNotificationGet(t *testing.T) {
 
 // TestMastodonSnapshotsPrune: a post, a boost and a message are not kept as
 // shown, a comment only for who wrote it; the prune lets go of Notes,
-// comments and people unshown for the period, and of statuses kept before by
-// other keys at once, but keeps the people the user's accounts follow, are
-// followed by, block or mute, and what else the interface keeps.
+// comments, people and conversations unshown for the period, and of statuses
+// kept before by other keys at once, but keeps the people the user's accounts
+// follow, are followed by, block or mute, and what else the interface keeps.
+// A conversation's mark taking it off the list goes once the conversation was
+// shown newer than the mark, even where that conversation goes too, and never
+// while it still hides the conversation, however old.
 func TestMastodonSnapshotsPrune(t *testing.T) {
 	alice, fake := create_mastodon_test_env(t)
 	token := mastodon_token(t, alice, "read write")
@@ -763,6 +767,21 @@ func TestMastodonSnapshotsPrune(t *testing.T) {
 	keep("account", "https://remote.example/users/fresh", now())
 	keep("upload", "u1", old)
 	keep("lemmy", "replies/f1", old)
+	// A conversation as last shown, by when it was updated, and a mark
+	// taking one off the list, by when it was taken.
+	hold := func(kind string, key string, document map[string]any, updated int64) {
+		networks.exec("insert into snapshots (kind, key, document, created, updated) values (?, ?, ?, ?, ?)", kind, key, json_encode(document), updated, updated)
+	}
+	marked := now() - 2*mastodon_snapshot_age
+	hold("conversation", "chat-old", map[string]any{"updated": marked}, old)
+	hold("conversation", "chat-fresh", map[string]any{"updated": marked}, now())
+	hold("hidden", "chat-live", map[string]any{"at": marked}, marked)
+	hold("conversation", "chat-live", map[string]any{"updated": marked - 60}, old)
+	hold("hidden", "chat-unshown", map[string]any{"at": marked}, marked)
+	hold("hidden", "chat-moved", map[string]any{"at": marked}, marked)
+	hold("conversation", "chat-moved", map[string]any{"updated": marked + 60}, now())
+	hold("hidden", "chat-moved-long", map[string]any{"at": marked}, marked)
+	hold("conversation", "chat-moved-long", map[string]any{"updated": marked + 60}, old)
 	user := db_user(alice, "user")
 	user.exec("insert into followers (account, actor, inbox, created) values ('f1', 'https://remote.example/users/follower', 'https://remote.example/inbox', 1)")
 	user.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/users/followed', 'https://remote.example/inbox', 'x', 1, 1)")
@@ -786,6 +805,15 @@ func TestMastodonSnapshotsPrune(t *testing.T) {
 		{"account", "https://remote.example/users/fresh", true},
 		{"upload", "u1", true},
 		{"lemmy", "replies/f1", true},
+		{"conversation", "chat-old", false},
+		{"conversation", "chat-fresh", true},
+		{"hidden", "chat-live", true},
+		{"conversation", "chat-live", false},
+		{"hidden", "chat-unshown", true},
+		{"hidden", "chat-moved", false},
+		{"conversation", "chat-moved", true},
+		{"hidden", "chat-moved-long", false},
+		{"conversation", "chat-moved-long", false},
 	} {
 		if kept := count(c.kind, c.key) == 1; kept != c.kept {
 			t.Errorf("THE POINT: the %s %s kept %v, want %v", c.kind, c.key, kept, c.kept)
@@ -1021,5 +1049,355 @@ func TestLemmyProfileOwned(t *testing.T) {
 	actor = server.URL + "/u/alice"
 	if profile, err := lemmy_profile(t.Context(), l); err != nil || profile.ID != actor {
 		t.Errorf("CONTROL: the server's own person = %v %v", profile, err)
+	}
+}
+
+// mastodon_media_request sends a Mastodon app's upload with a body read
+// through the reader given, as a server reads it, answering the recorder.
+func mastodon_media_request(t *testing.T, token string, body io.Reader, length int64, kind string, limit int64) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequest("POST", "http://example.com/api/v2/media", body)
+	request.ContentLength = length
+	request.Header.Set("Content-Type", kind)
+	request.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = request
+	if limit > 0 {
+		// As web_body_limit caps the body at the engine's maximum.
+		c.Request.Body = http.MaxBytesReader(w, c.Request.Body, limit)
+	}
+	mastodon_route(c)
+	return w
+}
+
+// TestMastodonUploadSpooled: a file a Mastodon app uploads is parsed as an
+// app action's upload is: a part past web_multipart_memory is written to a
+// temporary file as it is read rather than held in memory, and the file is
+// gone once the request is answered; a body past the cap on it is answered
+// as too large.
+func TestMastodonUploadSpooled(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	token := mastodon_token(t, alice, "read write")
+	spool := t.TempDir()
+	t.Setenv("TMPDIR", spool)
+	content := mastodon_png(web_multipart_memory + 48<<10)
+	form := func() (*bytes.Buffer, string) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		part, _ := writer.CreateFormFile("file", "cat.png")
+		part.Write(content)
+		writer.Close()
+		return &body, writer.FormDataContentType()
+	}
+
+	body, kind := form()
+	length := int64(body.Len())
+	probe := &spool_probe{reader: body, dir: spool}
+	if w := mastodon_media_request(t, token, probe, length, kind, 0); w.Code != http.StatusOK {
+		t.Fatalf("CONTROL: the upload = %d %.200s", w.Code, w.Body.String())
+	}
+	if probe.spooled == 0 {
+		t.Errorf("THE POINT: a %d-byte upload was held in memory through the parse; want it written to a temporary file", len(content))
+	}
+	if left, _ := filepath.Glob(filepath.Join(spool, "multipart-*")); len(left) != 0 {
+		t.Errorf("THE POINT: the upload's temporary files stayed once it was answered: %v", left)
+	}
+	kept := mastodon_uploads(alice)
+	if len(kept) != 1 {
+		t.Fatalf("uploads kept = %v", kept)
+	}
+	if data, err := os.ReadFile(mastodon_upload_path(alice, kept[0])); err != nil || !bytes.Equal(data, content) {
+		t.Errorf("CONTROL: the upload kept %d of %d bytes: %v", len(data), len(content), err)
+	}
+
+	body, kind = form()
+	if w := mastodon_media_request(t, token, body, int64(body.Len()), kind, web_multipart_memory); w.Code != http.StatusRequestEntityTooLarge || !strings.Contains(w.Body.String(), "too large") {
+		t.Errorf("THE POINT: an upload past the cap = %d %s", w.Code, w.Body.String())
+	}
+	if kept := mastodon_uploads(alice); len(kept) != 1 {
+		t.Errorf("the upload past the cap was kept: %v", kept)
+	}
+}
+
+// TestMastodonCredentialsSource: a client sending a default visibility,
+// sensitivity or language for posts, or hiding the account's lists of
+// people, none of which Mochi keeps, has the change refused by form or by
+// JSON, and nothing it asks is changed; one sending them as the account
+// answers them, as clients send a whole form, is answered.
+func TestMastodonCredentialsSource(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	token := mastodon_token(t, alice, "read write")
+	changing, settle := mastodon_changes(t, alice)
+	label := func() string { return row_string(account_hosted_get(alice, "f1"), "label") }
+	path := "/api/v1/accounts/update_credentials"
+	if w, answer := mastodon_request(t, token, "PATCH", path, url.Values{"display_name": {"Alice Two"}}); w.Code != http.StatusOK {
+		t.Fatalf("CONTROL: the name = %d %v", w.Code, answer)
+	}
+	settle()
+
+	for what, body := range map[string]any{
+		"the form as it stands": url.Values{"display_name": {"Alice Two"}, "source[privacy]": {"public"}, "source[sensitive]": {"false"}, "source[language]": {""}, "hide_collections": {"false"}},
+		"the JSON as it stands": map[string]any{"display_name": "Alice Two", "source": map[string]any{"privacy": "public", "sensitive": false, "language": ""}, "hide_collections": false},
+	} {
+		if w, answer := mastodon_request(t, token, "PATCH", path, body); w.Code != http.StatusOK {
+			t.Errorf("THE POINT: %s = %d %v", what, w.Code, answer)
+		}
+	}
+
+	for _, c := range []struct {
+		what string
+		body any
+		says string
+	}{
+		{"a default visibility", url.Values{"display_name": {"Alice Three"}, "source[privacy]": {"private"}}, "visibility"},
+		{"a default visibility by JSON", map[string]any{"display_name": "Alice Three", "source": map[string]any{"privacy": "unlisted"}}, "visibility"},
+		{"posts sensitive by default", url.Values{"display_name": {"Alice Three"}, "source[sensitive]": {"true"}}, "sensitive"},
+		{"posts sensitive by default by JSON", map[string]any{"display_name": "Alice Three", "source": map[string]any{"sensitive": true}}, "sensitive"},
+		{"a default language", url.Values{"display_name": {"Alice Three"}, "source[language]": {"de"}}, "language"},
+		{"a default language by JSON", map[string]any{"display_name": "Alice Three", "source": map[string]any{"language": "fr"}}, "language"},
+		{"hidden lists of people", url.Values{"display_name": {"Alice Three"}, "hide_collections": {"true"}}, "follows"},
+		{"hidden lists of people by JSON", map[string]any{"display_name": "Alice Three", "hide_collections": true}, "follows"},
+	} {
+		w, answer := mastodon_request(t, token, "PATCH", path, c.body)
+		if failure := fmt.Sprint(mastodon_map(answer)["error"]); w.Code != http.StatusUnprocessableEntity || !strings.Contains(failure, c.says) || !strings.Contains(failure, "Mochi") {
+			t.Errorf("THE POINT: a change to %s = %d %v", c.what, w.Code, answer)
+		}
+		if label() != "Alice Two" || changing() {
+			t.Errorf("THE POINT: a refused change to %s changed the name to %q", c.what, label())
+			// The name put back, so the next change starts as this one did.
+			mastodon_request(t, token, "PATCH", path, url.Values{"display_name": {"Alice Two"}})
+			settle()
+		}
+	}
+}
+
+// TestMastodonUploadPrevious: an upload made before uploads were held to the
+// quota, attached by a status after, is read from where it waited then, and
+// goes from there once the status takes it.
+func TestMastodonUploadPrevious(t *testing.T) {
+	alice, fake := create_mastodon_test_env(t)
+	token := mastodon_token(t, alice, "read write")
+	id := "a0000000000000000000000000000002"
+	picture := mastodon_png(64)
+	previous := filepath.Join(user_storage_dir(alice), "uploads", id)
+	if err := os.MkdirAll(filepath.Dir(previous), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(previous, picture, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mastodon_snapshot(alice, "upload", id, map[string]any{"id": id, "name": "cat.png", "type": "image/png", "size": len(picture), "description": ""})
+	number := mastodon_number(alice, "media", id, now())
+	if w, posted := mastodon_request(t, token, "POST", "/api/v1/statuses", map[string]any{"status": "an older cat", "media_ids": []string{number}}); w.Code != http.StatusOK {
+		t.Fatalf("THE POINT: a status with an upload where uploads waited before = %d %v", w.Code, posted)
+	}
+	media, _ := fake.sent("mastodon/create")["media"].([]any)
+	if len(media) != 1 || !bytes.Equal(mastodon_map(media[0])["data"].([]byte), picture) {
+		t.Errorf("THE POINT: the feeds app was sent the files %v", media)
+	}
+	if _, err := os.Stat(previous); !os.IsNotExist(err) {
+		t.Errorf("the upload the status took is still where it waited: %v", err)
+	}
+}
+
+// mastodon_comment_add puts a comment on a post into the fake, by the person
+// given, answering the comment given; it answers when it was made.
+func mastodon_comment_add(fake *mastodon_feeds, id string, post string, parent string, person string, name string) int64 {
+	fake.lock.Lock()
+	defer fake.lock.Unlock()
+	created := now() + 100 + int64(len(fake.comments))
+	fake.comments = append(fake.comments, map[string]any{"id": id, "post": post, "parent": parent, "subscriber": person, "name": name, "body": "Words of " + name, "format": "text", "created": created, "edited": int64(0), "remote": "", "mine": false, "reaction": "", "likes": int64(0), "replies": int64(0)})
+	return created
+}
+
+// TestMastodonThreadRepliesName: a reply in a thread names who wrote what it
+// answers the first time it is shown, with nothing kept from before: each
+// ancestor of a comment, the comments answering the comment asked for, and a
+// reply just posted to a comment never shown; and a chain of comments that
+// comes back on itself is answered, not followed for ever.
+func TestMastodonThreadRepliesName(t *testing.T) {
+	alice, fake := create_mastodon_test_env(t)
+	token := mastodon_token(t, alice, "read write")
+	_, posted := mastodon_request(t, token, "POST", "/api/v1/statuses", map[string]any{"status": "a post"})
+	post := fake.posts[0]["id"].(string)
+	bob, carol := "https://remote.example/users/bob", "https://remote.example/users/carol"
+	// Named apart from the fake's own comments, c and its count.
+	mastodon_comment_add(fake, "x1", post, "", bob, "Bob")
+	mastodon_comment_add(fake, "x2", post, "x1", carol, "Carol")
+	mastodon_comment_add(fake, "x3", post, "x2", bob, "Bob")
+	forget := func() { db_user(alice, "networks").exec("delete from snapshots where kind='status'") }
+	number := func(id string) string { return mastodon_number(alice, "status", "comment:"+id, 0) }
+	thread := func(id string) map[string]any {
+		t.Helper()
+		w, answer := mastodon_request(t, token, "GET", "/api/v1/statuses/"+number(id)+"/context", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("CONTROL: the thread of %s = %d %v", id, w.Code, answer)
+		}
+		return mastodon_map(answer)
+	}
+	writer := func(status map[string]any) any { return mastodon_map(status["account"])["id"] }
+
+	forget()
+	ancestors := mastodon_items(thread("x3")["ancestors"])
+	if len(ancestors) != 3 || ancestors[0]["id"] != mastodon_map(posted)["id"] || ancestors[1]["id"] != number("x1") || ancestors[2]["id"] != number("x2") {
+		t.Fatalf("CONTROL: the ancestors of x3 = %v", ancestors)
+	}
+	if ancestors[1]["in_reply_to_account_id"] != writer(ancestors[0]) || ancestors[2]["in_reply_to_account_id"] != writer(ancestors[1]) || writer(ancestors[1]) == nil {
+		t.Errorf("THE POINT: the ancestors answer %v and %v, want %v and %v", ancestors[1]["in_reply_to_account_id"], ancestors[2]["in_reply_to_account_id"], writer(ancestors[0]), writer(ancestors[1]))
+	}
+	bobs := writer(ancestors[1])
+
+	forget()
+	descendants := mastodon_items(thread("x1")["descendants"])
+	if len(descendants) != 2 || descendants[0]["id"] != number("x2") || descendants[1]["id"] != number("x3") {
+		t.Fatalf("CONTROL: the descendants of x1 = %v", descendants)
+	}
+	if descendants[0]["in_reply_to_account_id"] != bobs || descendants[1]["in_reply_to_account_id"] != writer(descendants[0]) {
+		t.Errorf("THE POINT: the descendants of x1 answer %v and %v, want %v and %v", descendants[0]["in_reply_to_account_id"], descendants[1]["in_reply_to_account_id"], bobs, writer(descendants[0]))
+	}
+
+	forget()
+	if w, reply := mastodon_request(t, token, "POST", "/api/v1/statuses", map[string]any{"status": "an answer", "in_reply_to_id": number("x3")}); w.Code != http.StatusOK || mastodon_map(reply)["in_reply_to_id"] != number("x3") || mastodon_map(reply)["in_reply_to_account_id"] != bobs {
+		t.Errorf("THE POINT: a reply to a comment never shown = %d %v, want it to answer %v", w.Code, reply, bobs)
+	}
+
+	// A reply the app lists before what it answers, as one dated by another
+	// server's clock may be.
+	mastodon_comment_add(fake, "x0", post, "x3", carol, "Carol")
+	fake.lock.Lock()
+	last := len(fake.comments) - 1
+	fake.comments = append([]map[string]any{fake.comments[last]}, fake.comments[:last]...)
+	fake.lock.Unlock()
+	forget()
+	found := false
+	for _, status := range mastodon_items(thread("x1")["descendants"]) {
+		if status["id"] == number("x0") {
+			found = true
+			if status["in_reply_to_account_id"] != bobs {
+				t.Errorf("THE POINT: a reply listed before what it answers answers %v, want %v", status["in_reply_to_account_id"], bobs)
+			}
+		}
+	}
+	if !found {
+		t.Error("THE POINT: a reply listed before what it answers is left out of the descendants")
+	}
+
+	mastodon_comment_add(fake, "x8", post, "x9", bob, "Bob")
+	mastodon_comment_add(fake, "x9", post, "x8", carol, "Carol")
+	answered := make(chan map[string]any, 1)
+	go func() {
+		_, answer := mastodon_request(t, token, "GET", "/api/v1/statuses/"+number("x8")+"/context", nil)
+		answered <- mastodon_map(answer)
+	}()
+	select {
+	case answer := <-answered:
+		if ancestors := mastodon_items(answer["ancestors"]); len(ancestors) != 2 || ancestors[1]["id"] != number("x9") {
+			t.Errorf("CONTROL: the ancestors of a comment in a loop = %v", ancestors)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("THE POINT: the thread of a comment in a loop of comments was not answered")
+	}
+}
+
+// TestMastodonStreamDelete: a deleted post is told only on the timelines'
+// streams a connection follows, never on its notifications' or its
+// conversations', and not at all to a token that does not read statuses.
+func TestMastodonStreamDelete(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	number := mastodon_number(alice, "status", "post:p9", now())
+	connection := func(scope string, names ...string) *mastodon_stream {
+		st := &mastodon_stream{session: &mastodon_session{token: token_lookup(mastodon_token(t, alice, scope)), user: alice, account: "f1"}, streams: map[string]bool{}, events: make(chan []byte, 8), ended: make(chan struct{})}
+		for _, name := range names {
+			st.streams[name] = true
+		}
+		return st
+	}
+	told := func(st *mastodon_stream) []map[string]any {
+		var out []map[string]any
+		for {
+			select {
+			case message := <-st.events:
+				var event map[string]any
+				json.Unmarshal(message, &event)
+				out = append(out, event)
+			default:
+				return out
+			}
+		}
+	}
+	statuses := connection("read:statuses read:notifications", "user", "public", "list:feed1", "hashtag:cats", "direct", "user:notification")
+	notifications := connection("read:notifications", "user:notification")
+	// A timeline's stream held by a token that does not read statuses, which
+	// following it refuses.
+	unread := connection("read:notifications", "user")
+	mastodon_heard_post([]*mastodon_stream{statuses, notifications, unread}, "post/delete", "p9")
+
+	events := told(statuses)
+	if len(events) != 1 || events[0]["event"] != "delete" || events[0]["payload"] != number {
+		t.Fatalf("CONTROL: the timelines were told %v", events)
+	}
+	streams := map[string]bool{}
+	for _, name := range events[0]["stream"].([]any) {
+		streams[name.(string)] = true
+	}
+	if len(streams) != 4 || !streams["user"] || !streams["public"] || !streams["list:feed1"] || !streams["hashtag:cats"] {
+		t.Errorf("THE POINT: the delete went on %v, want the timelines' streams alone", events[0]["stream"])
+	}
+	if events := told(notifications); len(events) != 0 {
+		t.Errorf("THE POINT: the notifications' stream was told %v", events)
+	}
+	if events := told(unread); len(events) != 0 {
+		t.Errorf("THE POINT: a token not reading statuses was told %v", events)
+	}
+}
+
+// TestMastodonDirectFiles: a direct status lists its message's files where
+// the account serves them, which a client loads with no token, by the type
+// and description the account keeps of each; an address the account serves
+// no file at, or one elsewhere, is left out, and a message whose app names
+// no files, as an older chat or a conversation in Mochi alone, has none.
+func TestMastodonDirectFiles(t *testing.T) {
+	alice, fake := create_mastodon_test_env(t)
+	token := mastodon_token(t, alice, "read write")
+	s := mastodon_session_for(alice, account_hosted_get(alice, "f1"))
+	stored, err := media_store(alice, account_hosted_get(alice, "f1"), mastodon_png(64), "image/png", "cat.png", "A cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address, _ := stored["url"].(string)
+	if address != s.actor+"/media/"+stored["id"].(string) {
+		t.Fatalf("CONTROL: the file is served at %q", address)
+	}
+	fake.lock.Lock()
+	fake.chats = map[string][]any{"chat1": {map[string]any{"id": "https://remote.example/users/bob", "name": "Bob"}}}
+	fake.read = map[string]int64{}
+	created := now() - 100
+	fake.messages = append(fake.messages,
+		map[string]any{"id": "m5", "chat": "chat1", "member": "e-alice", "name": "Alice", "body": "Look", "created": created, "edited": int64(0), "remote": s.actor + "/n5", "mine": true, "files": []any{
+			map[string]any{"url": address},
+			map[string]any{"url": "https://elsewhere.example/~f1/media/" + stored["id"].(string)},
+			map[string]any{"url": s.actor + "/media/a0000000000000000000000000000009"},
+		}},
+		map[string]any{"id": "m6", "chat": "chat1", "member": "e-alice", "name": "Alice", "body": "Words", "created": created + 1, "edited": int64(0), "remote": "", "mine": true})
+	fake.lock.Unlock()
+	shown := func(id string, created int64) []map[string]any {
+		t.Helper()
+		w, status := mastodon_request(t, token, "GET", "/api/v1/statuses/"+mastodon_number(alice, "status", "message:"+id, created), nil)
+		if w.Code != http.StatusOK || mastodon_map(status)["visibility"] != "direct" {
+			t.Fatalf("CONTROL: the direct status %s = %d %v", id, w.Code, status)
+		}
+		return mastodon_items(mastodon_map(status)["media_attachments"])
+	}
+
+	media := shown("m5", created)
+	if len(media) != 1 {
+		t.Fatalf("THE POINT: the message's files are listed as %v, want the one the account serves", media)
+	}
+	if media[0]["url"] != address || media[0]["preview_url"] != address || media[0]["type"] != "image" || media[0]["description"] != "A cat" {
+		t.Errorf("THE POINT: the file is listed as %v", media[0])
+	}
+	if media := shown("m6", created+1); len(media) != 0 {
+		t.Errorf("CONTROL: a message with no files named lists %v", media)
 	}
 }

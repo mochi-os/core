@@ -2313,3 +2313,223 @@ func TestActivityPubOutboxPagesWithinASecond(t *testing.T) {
 		t.Errorf("THE POINT: %d of the %d objects published in one second were listed", len(listed), activitypub_page+5)
 	}
 }
+
+// TestActivityPubOnlyOnItsDomain: an account's document, collections, media
+// and inbox are answered on its own domain, with or without a port, and not
+// found on another domain the server serves; its tombstone is gone on its
+// own domain alone; the paths with no account are not the account's.
+func TestActivityPubOnlyOnItsDomain(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	upload := decoded(t)(api_account_upload(create_acting_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f1"), sl.Bytes("a picture"), sl.String("image/png")}, nil))
+	media, _ := upload["url"].(string)
+	media = strings.TrimPrefix(media, "https://example.com")
+	get := func(host string, path string) int {
+		t.Helper()
+		r := httptest.NewRequest("GET", "https://"+host+path, nil)
+		r.Header.Set("Accept", activitypub_type)
+		return activitypub_request(t, r).Code
+	}
+	post := func(host string) int {
+		t.Helper()
+		body := []byte(json_encode(follow_activity(bob, bob.id+"#follows/"+host)))
+		r := httptest.NewRequest("POST", "https://"+host+"/~f1/inbox", bytes.NewReader(body))
+		r.Header.Set("Content-Type", activitypub_type)
+		if err := signature_sign(r, bob.key_id, bob.private, body); err != nil {
+			t.Fatal(err)
+		}
+		return activitypub_request(t, r).Code
+	}
+	for _, path := range []string{"/~f1", "/~f1/outbox", "/~f1/followers", "/~f1/featured", media} {
+		if code := get("example.com", path); code != http.StatusOK {
+			t.Fatalf("CONTROL: %s on the account's domain: %d", path, code)
+		}
+		if code := get("example.com:8443", path); code != http.StatusOK {
+			t.Errorf("%s on the account's domain at a port: %d", path, code)
+		}
+		if code := get("other.example", path); code != http.StatusNotFound {
+			t.Errorf("THE POINT: %s on another domain: %d, want 404", path, code)
+		}
+	}
+	if code := post("other.example"); code != http.StatusNotFound {
+		t.Errorf("THE POINT: the inbox on another domain: %d, want 404", code)
+	}
+	db := db_user(alice, "user")
+	if found, _ := db.exists("select 1 from followers where actor=?", bob.id); found {
+		t.Error("THE POINT: a Follow to the inbox on another domain was taken")
+	}
+	if code := post("example.com"); code != http.StatusAccepted {
+		t.Errorf("CONTROL: the inbox on the account's domain: %d", code)
+	}
+	if code := get("other.example", "/~/authorize?uri=https://remote.example/u/bob"); code != http.StatusFound {
+		t.Errorf("the subscribe landing on another domain: %d", code)
+	}
+
+	// A domain kept with a port, as a development server's may be, is the
+	// same domain on a request without one.
+	networks_database().exec("update actors set domain='example.com:8443' where id='f1'")
+	if code := get("example.com", "/~f1"); code != http.StatusOK {
+		t.Errorf("THE POINT: the account on a domain kept with a port: %d", code)
+	}
+	networks_database().exec("update actors set domain='example.com' where id='f1'")
+
+	actor_remove(alice, "f1")
+	if code := get("example.com", "/~f1"); code != http.StatusGone {
+		t.Errorf("CONTROL: the tombstone on the account's domain: %d", code)
+	}
+	if code := get("other.example", "/~f1"); code != http.StatusNotFound {
+		t.Errorf("THE POINT: the tombstone on another domain: %d, want 404", code)
+	}
+}
+
+// activitypub_addressed_env gives alice's account f1 a post for everyone (p1),
+// one for her followers (p2) and one to carol alone (p3), with bob her
+// follower, served by a feeds app that pins all three; and a signed GET as a
+// person, or unsigned for nil, answering the status and the document.
+func activitypub_addressed_env(t *testing.T) (*User, *remote_person, *remote_person, func(*remote_person, string) (int, map[string]any)) {
+	t.Helper()
+	alice, bob := create_activitypub_test_env(t)
+	carol := activitypub_test_person(t, "carol")
+	db := db_user(alice, "user")
+	followers := "https://example.com/~f1/followers"
+	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", bob.id, bob.inbox)
+	for id, addressing := range map[string]map[string]any{
+		"p1": {"to": []string{activitystreams_public}, "cc": []string{followers}},
+		"p2": {"to": []string{followers}, "cc": []string{}},
+		"p3": {"to": []string{carol.id}, "cc": []string{}},
+	} {
+		db.exec("insert into objects (id, account, app, type, addressing, created) values (?, 'f1', 'feeds', 'Note', ?, 1000)", id, json_encode(addressing))
+	}
+	saved_call := activitypub_call
+	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
+		if function == "activitypub/featured" {
+			return []any{"https://example.com/~f1/p1", "https://example.com/~f1/p2", "https://example.com/~f1/p3"}, nil
+		}
+		id, _ := args["id"].(string)
+		return map[string]any{"type": "Note", "content": "<p>" + id + "</p>"}, nil
+	}
+	t.Cleanup(func() { activitypub_call = saved_call })
+	apps_lock.Lock()
+	saved_apps := apps
+	apps = map[string]*App{"feeds": {id: "feeds", internal: &AppVersion{}}}
+	apps_lock.Unlock()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		apps = saved_apps
+		apps_lock.Unlock()
+	})
+	get := func(p *remote_person, path string) (int, map[string]any) {
+		t.Helper()
+		r := httptest.NewRequest("GET", "https://example.com"+path, nil)
+		r.Header.Set("Accept", activitypub_type)
+		if p != nil {
+			if err := signature_sign(r, p.key_id, p.private, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := activitypub_request(t, r)
+		var document map[string]any
+		json.Unmarshal(w.Body.Bytes(), &document)
+		return w.Code, document
+	}
+	return alice, bob, carol, get
+}
+
+// TestActivityPubFeaturedVisible: the featured collection lists a pinned post
+// only to a request that may see it as a post of its own: one for everyone to
+// anyone, one for followers to a follower who signs, one to a person to that
+// person; and a signature refused for its key is charged once for the
+// collection, not once for each post it would have shown.
+func TestActivityPubFeaturedVisible(t *testing.T) {
+	_, bob, carol, get := activitypub_addressed_env(t)
+	listed := func(p *remote_person) []string {
+		t.Helper()
+		code, featured := get(p, "/~f1/featured")
+		if code != http.StatusOK {
+			t.Fatalf("featured: %d", code)
+		}
+		ids := []string{}
+		items, _ := featured["orderedItems"].([]any)
+		for _, item := range items {
+			object, _ := item.(map[string]any)
+			id, _ := object["id"].(string)
+			ids = append(ids, strings.TrimPrefix(id, "https://example.com/~f1/"))
+		}
+		slices.Sort(ids)
+		if featured["totalItems"] != float64(len(ids)) {
+			t.Errorf("featured counts %v for %d items", featured["totalItems"], len(ids))
+		}
+		return ids
+	}
+	for _, c := range []struct {
+		who  *remote_person
+		name string
+		want string
+	}{
+		{nil, "anyone", "p1"},
+		{bob, "bob, a follower", "p1 p2"},
+		{carol, "carol, named", "p1 p3"},
+	} {
+		if got := strings.Join(listed(c.who), " "); got != c.want {
+			t.Errorf("THE POINT: %s is shown the pins %q, want %q", c.name, got, c.want)
+		}
+	}
+
+	mallory := activitypub_test_person(t, "mallory")
+	upload := "https://remote.example/u/mallory/media/1"
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == upload {
+			return []byte(`{"id":"` + upload + `","owner":"` + bob.id + `","publicKeyPem":` + json_encode(mallory.public) + `}`), nil
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	if got := strings.Join(listed(&remote_person{id: bob.id, key_id: upload + "#key", private: mallory.private}), " "); got != "p1" {
+		t.Errorf("CONTROL: mallory's key as bob is shown the pins %q", got)
+	}
+	charged := 0
+	network_failures.lock.Lock()
+	for key, entry := range network_failures.entries {
+		if strings.HasPrefix(key, "remote.example|") {
+			charged += entry.count
+		}
+	}
+	network_failures.lock.Unlock()
+	if charged != 1 {
+		t.Errorf("THE POINT: a refused signature was charged %d times for one collection", charged)
+	}
+}
+
+// TestActivityPubObjectBlockedRequester: a post addressed to a person, or to
+// the followers they are among, is not given to them once the user blocks
+// them or their domain: someone blocked is named by nothing. A post for
+// everyone still is.
+func TestActivityPubObjectBlockedRequester(t *testing.T) {
+	alice, bob, carol, get := activitypub_addressed_env(t)
+	if code, _ := get(carol, "/~f1/p3"); code != http.StatusOK {
+		t.Fatalf("CONTROL: carol, named, asking for p3: %d", code)
+	}
+	if code, _ := get(bob, "/~f1/p2"); code != http.StatusOK {
+		t.Fatalf("CONTROL: bob, a follower, asking for p2: %d", code)
+	}
+	user := db_user(alice, "user")
+	user.exec("insert into blocked (actor, created) values (?, 1)", carol.id)
+	if code, _ := get(carol, "/~f1/p3"); code != http.StatusNotFound {
+		t.Errorf("THE POINT: carol, named and blocked, asking for p3: %d, want 404", code)
+	}
+	if code, _ := get(carol, "/~f1/p3/activity"); code != http.StatusNotFound {
+		t.Errorf("THE POINT: carol, named and blocked, asking for p3's activity: %d, want 404", code)
+	}
+	if code, _ := get(bob, "/~f1/p2"); code != http.StatusOK {
+		t.Errorf("CONTROL: bob, a follower not blocked, asking for p2: %d", code)
+	}
+	if err := block_add(user, "remote.example"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := get(bob, "/~f1/p2"); code != http.StatusNotFound {
+		t.Errorf("THE POINT: bob, a follower on a blocked domain, asking for p2: %d, want 404", code)
+	}
+	if code, _ := get(nil, "/~f1/p1"); code != http.StatusOK {
+		t.Errorf("a post for everyone: %d", code)
+	}
+}

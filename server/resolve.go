@@ -1043,22 +1043,7 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <identifier: string>")
 	}
-	user := principal_caller(t)
-	ctx := thread_context(t)
-	if user == nil {
-		// A public action a visitor reaches with no user of their own, such
-		// as a feed's follow and reply controls, looks up under the owner's
-		// policy: the owner's blocks, nothing of the visitor, and the budget
-		// for requests to the host that strangers cause, apart from the one
-		// the server's deliveries and its users draw on, the visitor's
-		// address spending its own share of it.
-		user, _ = principal_storage(t)
-		address := ""
-		if action, ok := t.Local("action").(*Action); ok && action.web != nil {
-			address = rate_limit_client_ip(action.web)
-		}
-		ctx = network_stranger(ctx, address)
-	}
+	user, ctx := resolve_caller(t)
 	if user == nil {
 		return sl_error(fn, "no user")
 	}
@@ -1070,20 +1055,141 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	if resolve_allowed(user, identifier) != nil {
 		return sl.None, nil
 	}
-	// A user with a hosted fediverse account looks up as it, signed: a
-	// server that gives its documents to signed requests only (Mastodon's
-	// secure mode, GoToSocial) then answers with the person's name and
-	// avatar rather than refusing.
-	for _, row := range accounts_hosted(user, "fediverse") {
-		if id, _ := row["id"].(string); id != "" && account_actor(user, id) != "" {
-			ctx = activitypub_signing(ctx, user, id)
-			break
-		}
-	}
-	r, err := author_resolve(ctx, identifier)
+	r, err := author_resolve(resolve_hosted(ctx, user), identifier)
 	if err != nil {
 		return sl.None, nil
 	}
+	return resolve_present(r), nil
+}
+
+// mochi.account.known(identifier) -> dict | None: What mochi.account.resolve
+// answers for a person, as far as the lookup cache already holds them,
+// without a request, so a page listing many people is never held up by their
+// servers. None where the cache holds nothing current for the person, holds a
+// lookup that failed, or the policy refuses the lookup. Where the cache holds
+// nothing, a lookup starts in the background, once however often it is
+// asked, so the next call knows the person.
+func api_account_known(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 1 {
+		return sl_error(fn, "syntax: <identifier: string>")
+	}
+	user, ctx := resolve_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+	identifier, ok := sl.AsString(args[0])
+	if !ok {
+		return sl_error(fn, "invalid identifier")
+	}
+	identifier = strings.TrimSpace(identifier)
+	if resolve_allowed(user, identifier) != nil {
+		return sl.None, nil
+	}
+	r, found := resolve_known(identifier)
+	if !found {
+		resolve_later(resolve_hosted(ctx, user), identifier)
+	}
+	if r == nil {
+		return sl.None, nil
+	}
+	return resolve_present(r), nil
+}
+
+// resolve_caller is the user a thread's lookup is made for and the context it
+// is made in: the caller's own. A public action a visitor reaches with no
+// user of their own, such as a feed's follow and reply controls, looks up
+// under the owner's policy: the owner's blocks, nothing of the visitor, and
+// the budget for requests to the host that strangers cause, apart from the
+// one the server's deliveries and its users draw on, the visitor's address
+// spending its own share of it.
+func resolve_caller(t *sl.Thread) (*User, context.Context) {
+	user := principal_caller(t)
+	ctx := thread_context(t)
+	if user == nil {
+		user, _ = principal_storage(t)
+		address := ""
+		if action, ok := t.Local("action").(*Action); ok && action.web != nil {
+			address = rate_limit_client_ip(action.web)
+		}
+		ctx = network_stranger(ctx, address)
+	}
+	return user, ctx
+}
+
+// resolve_hosted is a context whose lookups are signed as the user's hosted
+// fediverse account, where they have one: a server that gives its documents
+// to signed requests only (Mastodon's secure mode, GoToSocial) then answers
+// with the person's name and avatar rather than refusing. The context itself
+// for a user with none.
+func resolve_hosted(ctx context.Context, user *User) context.Context {
+	for _, row := range accounts_hosted(user, "fediverse") {
+		if id, _ := row["id"].(string); id != "" && account_actor(user, id) != "" {
+			return activitypub_signing(ctx, user, id)
+		}
+	}
+	return ctx
+}
+
+// resolve_known is what the cache holds for an identifier, with no request:
+// the person, or nil for a lookup that failed and is kept; found is false
+// where it holds nothing current.
+func resolve_known(identifier string) (value *resolved, found bool) {
+	resolve_lock.Lock()
+	defer resolve_lock.Unlock()
+	entry, ok := resolve_cache[identifier]
+	if !ok || !time.Now().Before(entry.expires) {
+		return nil, false
+	}
+	return entry.value, true
+}
+
+// The lookups mochi.account.known starts in the background: at most
+// resolve_later_maximum waiting or running at once, resolve_later_running of
+// them running, each for resolve_later_timeout. A miss while the queue is
+// full starts nothing, and the next miss asks again.
+const resolve_later_maximum = 256
+const resolve_later_running = 4
+const resolve_later_timeout = 30 * time.Second
+
+// resolve_pending is the identifiers being looked up in the background,
+// guarded by resolve_lock; resolve_slots holds a place for each running.
+var resolve_pending = map[string]bool{}
+var resolve_slots = make(chan struct{}, resolve_later_running)
+
+// resolve_later looks an identifier up in the background, so the cache holds
+// the person for the next resolve_known: once however often it is asked
+// while the lookup waits or runs. The lookup keeps the values of ctx - the
+// signer, the stranger whose budget it spends - but not its end, since the
+// request that asked is over before it is.
+func resolve_later(ctx context.Context, identifier string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resolve_lock.Lock()
+	if resolve_pending[identifier] || len(resolve_pending) >= resolve_later_maximum {
+		resolve_lock.Unlock()
+		return
+	}
+	resolve_pending[identifier] = true
+	resolve_lock.Unlock()
+	go func() {
+		defer func() {
+			resolve_lock.Lock()
+			delete(resolve_pending, identifier)
+			resolve_lock.Unlock()
+		}()
+		resolve_slots <- struct{}{}
+		defer func() { <-resolve_slots }()
+		guard("account lookup", nil, func() {
+			bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), resolve_later_timeout)
+			defer cancel()
+			_, _ = author_resolve(bounded, identifier)
+		})
+	}()
+}
+
+// resolve_present is a person as mochi.account.resolve and known answer them.
+func resolve_present(r *resolved) sl.Value {
 	return sl_encode(map[string]any{
 		"network":   r.Network,
 		"type":      r.Type,
@@ -1101,7 +1207,7 @@ func api_account_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		"outbox":    r.Outbox,
 		"summary":   r.Summary,
 		"sensitive": r.Sensitive,
-	}), nil
+	})
 }
 
 // fediverse_public_posts reads the first page of a fediverse account's

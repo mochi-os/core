@@ -329,6 +329,7 @@ var api_account = sls.FromStringDict(sl.String("mochi.account"), sl.StringDict{
 	"get":           sl.NewBuiltin("mochi.account.get", api_account_get),
 	"grant":         sl.NewBuiltin("mochi.account.grant", api_account_grant),
 	"key":           api_account_key,
+	"known":         sl.NewBuiltin("mochi.account.known", api_account_known),
 	"link":          sl.NewBuiltin("mochi.account.link", api_account_link),
 	"list":          sl.NewBuiltin("mochi.account.list", api_account_list),
 	"download":      sl.NewBuiltin("mochi.account.download", api_account_download),

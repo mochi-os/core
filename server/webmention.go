@@ -500,8 +500,9 @@ func webmention_links(document *html.Node, base *url.URL, target string) bool {
 // === Entries ===
 
 // webmention_classed is the first element at or below n with a class, not
-// looking inside another item (an element with an h-* class) below n.
-func webmention_classed(n *html.Node, class string) *html.Node {
+// looking inside another item (an element with an h-* class) below n, nor
+// inside one below n with any of the classes given to stop at.
+func webmention_classed(n *html.Node, class string, stops ...string) *html.Node {
 	var walk func(n *html.Node, top bool) *html.Node
 	walk = func(n *html.Node, top bool) *html.Node {
 		if n.Type == html.ElementNode {
@@ -511,6 +512,11 @@ func webmention_classed(n *html.Node, class string) *html.Node {
 			}
 			if !top && webmention_item(classes) {
 				return nil
+			}
+			for _, stop := range stops {
+				if !top && webmention_has(classes, stop) {
+					return nil
+				}
 			}
 		}
 		for child := n.FirstChild; child != nil; child = child.NextSibling {
@@ -625,15 +631,17 @@ func webmention_entry(document *html.Node, base *url.URL, source string, target 
 				}
 			}
 		}
+		// The entry's own text and address, not its author's, which a plain
+		// p-author, being no item of its own, would otherwise give the entry.
 		for _, property := range []string{"e-content", "p-summary", "p-name"} {
-			if n := webmention_classed(entry, property); n != nil {
+			if n := webmention_classed(entry, property, "p-author"); n != nil {
 				if text := webmention_text(n); text != "" {
 					out["content"] = text
 					break
 				}
 			}
 		}
-		if u := webmention_classed(entry, "u-url"); u != nil && !webmention_inside(u, "p-author") {
+		if u := webmention_classed(entry, "u-url", "p-author"); u != nil {
 			if page := webmention_web(webmention_url(u, base)); page != "" {
 				out["url"] = page
 			}
@@ -665,16 +673,6 @@ func webmention_entry(document *html.Node, base *url.URL, source string, target 
 	}
 	out["author"] = author
 	return out
-}
-
-// webmention_inside reports whether an element lies within one with a class.
-func webmention_inside(n *html.Node, class string) bool {
-	for p := n.Parent; p != nil; p = p.Parent {
-		if p.Type == html.ElementNode && webmention_has(webmention_attribute(p, "class"), class) {
-			return true
-		}
-	}
-	return false
 }
 
 // webmention_names reports whether an entry gives a property the target: an

@@ -14,8 +14,11 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	sl "go.starlark.net/starlark"
 )
 
 // TestAuthorNetwork: each network's identifier form is recognised, a Mochi
@@ -870,5 +873,172 @@ func TestAuthorResolveCallerGivesUp(t *testing.T) {
 		resolve_lock.Lock()
 		resolve_cache = map[string]resolve_entry{}
 		resolve_lock.Unlock()
+	}
+}
+
+// TestAccountKnown: mochi.account.known answers a person the cache holds with
+// no fetch; a miss answers None and starts one lookup in the background,
+// after which the person is known; misses asked together while it runs start
+// no other; a lookup that failed answers None without asking again; and a
+// person the user's policy refuses starts nothing.
+func TestAccountKnown(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	thread := create_test_thread(alice, create_external_app("known"))
+	cached, missed, together, gone, refused := "https://one.example/u/bob", "https://two.example/u/bob", "https://three.example/u/bob", "https://four.example/u/bob", "https://five.example/u/bob"
+
+	var lock sync.Mutex
+	fetches := map[string]int{}
+	gate := make(chan struct{})
+	var opened sync.Once
+	open := func() { opened.Do(func() { close(gate) }) }
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		lock.Lock()
+		fetches[address]++
+		lock.Unlock()
+		switch address {
+		case together:
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case gone:
+			return nil, &resolve_refusal{Status: 404}
+		}
+		return []byte(`{"id":"` + address + `","type":"Person","preferredUsername":"bob","name":"Bob","inbox":"` + address + `/inbox"}`), nil
+	}
+	// The background lookups end before the environment's cache is put back.
+	idle := func() bool {
+		resolve_lock.Lock()
+		defer resolve_lock.Unlock()
+		return len(resolve_pending) == 0
+	}
+	t.Cleanup(func() {
+		open()
+		for deadline := time.Now().Add(10 * time.Second); !idle() && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		resolve_fetch = saved
+	})
+
+	count := func(address string) int {
+		lock.Lock()
+		defer lock.Unlock()
+		return fetches[address]
+	}
+	known := func(identifier string) (map[string]any, error) {
+		value, err := api_account_known(thread, fn, sl.Tuple{sl.String(identifier)}, nil)
+		if err != nil {
+			return nil, err
+		}
+		found, _ := sl_decode(value).(map[string]any)
+		return found, nil
+	}
+	name := func(identifier string) any {
+		t.Helper()
+		found, err := known(identifier)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found == nil {
+			return nil
+		}
+		return found["name"]
+	}
+	settled := func(identifier string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			resolve_lock.Lock()
+			pending := resolve_pending[identifier]
+			resolve_lock.Unlock()
+			if !pending {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the lookup of %s did not end", identifier)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	// A person the cache holds.
+	if _, err := author_resolve(context.Background(), cached); err != nil || count(cached) != 1 {
+		t.Fatalf("the lookup to fill the cache = %v after %d fetches", err, count(cached))
+	}
+	if got := name(cached); got != "Bob" || count(cached) != 1 {
+		t.Errorf("THE POINT: a person the cache holds = %v after %d fetches, want Bob from none", got, count(cached)-1)
+	}
+	settled(cached)
+	if count(cached) != 1 {
+		t.Errorf("a person the cache holds started a lookup: %d fetches", count(cached))
+	}
+
+	// A miss.
+	if got := name(missed); got != nil {
+		t.Errorf("THE POINT: a miss = %v, want None with no request waited on", got)
+	}
+	settled(missed)
+	if got := name(missed); got != "Bob" || count(missed) != 1 {
+		t.Errorf("THE POINT: after the background lookup, the person = %v from %d fetches, want Bob from one", got, count(missed))
+	}
+
+	// Misses asked together while the lookup runs.
+	var group sync.WaitGroup
+	answers := make(chan string, 8)
+	for range 8 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			found, err := known(together)
+			switch {
+			case err != nil:
+				answers <- err.Error()
+			case found != nil:
+				answers <- fmt.Sprint(found)
+			default:
+				answers <- ""
+			}
+		}()
+	}
+	group.Wait()
+	close(answers)
+	for answer := range answers {
+		if answer != "" {
+			t.Errorf("a miss asked together = %s, want None", answer)
+		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); count(together) == 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	open()
+	settled(together)
+	if got := name(together); got != "Bob" || count(together) != 1 {
+		t.Errorf("THE POINT: misses asked together = %v from %d fetches, want Bob from one lookup", got, count(together))
+	}
+
+	// A lookup that failed.
+	if got := name(gone); got != nil {
+		t.Errorf("a person no server has = %v", got)
+	}
+	settled(gone)
+	if got := name(gone); got != nil {
+		t.Errorf("a person whose lookup failed = %v", got)
+	}
+	settled(gone)
+	if count(gone) != 1 {
+		t.Errorf("THE POINT: a failed lookup kept was asked again: %d fetches, want one", count(gone))
+	}
+
+	// A person the user's policy refuses.
+	block_add(db_user(alice, "user"), "five.example")
+	if got := name(refused); got != nil {
+		t.Errorf("a person on a blocked domain = %v", got)
+	}
+	settled(refused)
+	block_remove(db_user(alice, "user"), "five.example")
+	if count(refused) != 0 {
+		t.Errorf("THE POINT: a person the policy refuses was looked up: %d fetches", count(refused))
 	}
 }

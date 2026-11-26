@@ -497,18 +497,103 @@ func TestServerBlockPassesOverARestoringUser(t *testing.T) {
 
 // A server block passes over a suspended user, whom user_by_uid answers as no
 // one, so a blocked person stayed among their followers once they were made
-// active again.
+// active again. Reaching them then, it tells the person's server the follow
+// has ended, as it would have told it at the block, and forgets what the
+// client interface kept of them.
 func TestServerBlockReachesAUserReactivated(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	followers := db_user(alice, "user")
 	followers.exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
+	db_user_brief(alice, "networks").exec("insert into snapshots (kind, key, document, created, updated) values ('account', ?, '{}', 1, 1)", bob.id)
 	db_open("db/users.db").exec("update users set suspended=1 where uid=?", alice.UID)
 	if err := server_blocked_add(bob.id); err != nil {
 		t.Fatal(err)
 	}
+	if rows := delivery_rows(t); len(rows) != 0 {
+		t.Fatalf("CONTROL: a suspended user's follower was told at the block: %v", rows)
+	}
 	user_activate(alice.UID)
 	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); found {
 		t.Error("THE POINT: a person the server blocked while the user was suspended still follows them once active")
+	}
+	if inbox, activity := delivery_body(t); inbox != bob.inbox || activity["type"] != "Reject" || activity["actor"] != "https://example.com/~f1" {
+		t.Errorf("THE POINT: the blocked person's server was not told the follow ended: %s %v", inbox, activity)
+	}
+	if found, _ := db_user_brief(alice, "networks").exists("select 1 from snapshots where kind='account' and key=?", bob.id); found {
+		t.Error("THE POINT: what the client interface kept of the blocked person was not forgotten")
+	}
+}
+
+// TestServerBlockEndsFollowsAtTheirServer: a server block sends the person's
+// server the Undo of each Follow an account here sent them and a Reject of
+// theirs, as a user's own block does; forgets what the client interface kept
+// of them; and drops the copies every account here took of what they sent,
+// as their Deletes are dropped from then on. Another person's copies stay.
+func TestServerBlockEndsFollowsAtTheirServer(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	db := db_user(alice, "user")
+	follow := "https://example.com/~f1/follows/x1"
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, ?, 1, 1)", bob.id, bob.inbox, follow)
+	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", bob.id, bob.inbox)
+	db_user_brief(alice, "networks").exec("insert into snapshots (kind, key, document, created, updated) values ('account', ?, '{}', 1, 1)", bob.id)
+	carol := "https://remote.example/u/carol"
+	copies := networks_database()
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", bob.id+"/notes/1", bob.id, now())
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'g1', ?, ?)", bob.id+"/notes/2", bob.id, now())
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", carol+"/notes/1", carol, now())
+
+	if err := server_blocked_add(bob.id); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, _ := networks_database().rows("select account, inbox, body from deliveries order by rowid")
+	sent := map[string]map[string]any{}
+	for _, row := range rows {
+		var activity map[string]any
+		json.Unmarshal([]byte(row_string(row, "body")), &activity)
+		if row_string(row, "account") != "f1" || row_string(row, "inbox") != bob.inbox {
+			t.Errorf("THE POINT: %v sent as %s to %s", activity["type"], row_string(row, "account"), row_string(row, "inbox"))
+		}
+		sent[row_string(activity, "type")] = activity
+	}
+	undone, _ := sent["Undo"]["object"].(map[string]any)
+	if len(rows) != 2 || undone["id"] != follow || sent["Reject"]["actor"] != "https://example.com/~f1" {
+		t.Errorf("THE POINT: sent %v, want the Undo of the follow and a Reject of theirs", sent)
+	}
+	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", bob.id, bob.id); found {
+		t.Error("CONTROL: the blocked person stayed followed or a follower")
+	}
+	if found, _ := db_user_brief(alice, "networks").exists("select 1 from snapshots where kind='account' and key=?", bob.id); found {
+		t.Error("THE POINT: what the client interface kept of the blocked person was not forgotten")
+	}
+	if found, _ := copies.exists("select 1 from copies where actor=?", bob.id); found {
+		t.Error("THE POINT: a copy of what the blocked person sent an account here was kept")
+	}
+	if found, _ := copies.exists("select 1 from copies where actor=?", carol); !found {
+		t.Error("a copy of another person's was dropped")
+	}
+}
+
+// TestServerBlockRestoreTellsNoOne: the blocks applied to a user.db a restore
+// brought leave out the blocked people, and tell their servers nothing, as
+// the follows are still the old server's accounts' until the restore makes
+// them this server's.
+func TestServerBlockRestoreTellsNoOne(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	if err := server_blocked_add(bob.id); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user(alice, "user")
+	db.exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, 'https://example.com/~f1/follows/x1', 1, 1)", bob.id, bob.inbox)
+
+	server_blocked_apply(alice, false)
+
+	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", bob.id, bob.id); found {
+		t.Error("CONTROL: the blocked person stayed followed or a follower")
+	}
+	if rows := delivery_rows(t); len(rows) != 0 {
+		t.Errorf("THE POINT: a restore's first pass told the blocked person's server: %d deliveries", len(rows))
 	}
 }
 

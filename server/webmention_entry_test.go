@@ -62,3 +62,36 @@ func TestWebmentionEntryKeepsWebAddresses(t *testing.T) {
 		t.Errorf("THE POINT: a plain author's href gave the author %q", author["url"])
 	}
 }
+
+// TestWebmentionEntryOwnProperties: the entry's address and text are its
+// own, read past what a plain author (no h-card) holds before them: the
+// author's u-url is not the entry's address, nor does it hide the entry's own
+// that follows, and the author's p-name is not the entry's text.
+func TestWebmentionEntryOwnProperties(t *testing.T) {
+	source := "https://source.example/post"
+	base, _ := url.Parse(source)
+	entry := func(page string) Map {
+		t.Helper()
+		document, err := xhtml.Parse(strings.NewReader(page))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return webmention_entry(document, base, source, "https://example.com/target")
+	}
+
+	out := entry(`<div class="h-entry"><span class="p-author h-card"><a class="u-url p-name" href="/alice">Alice</a></span><span class="p-name">Liked it</span><a class="u-url" href="/post#two">here</a></div>`)
+	if out["url"] != "https://source.example/post#two" || out["content"] != "Liked it" {
+		t.Fatalf("CONTROL: an entry with an h-card author = %v", out)
+	}
+
+	out = entry(`<div class="h-entry"><span class="p-author"><a class="u-url p-name" href="/alice">Alice</a></span><span class="p-name">Liked it</span><a class="u-url" href="/post#two">here</a></div>`)
+	if out["url"] != "https://source.example/post#two" {
+		t.Errorf("THE POINT: the entry's address behind a plain author's = %q", out["url"])
+	}
+	if out["content"] != "Liked it" {
+		t.Errorf("THE POINT: the entry's text behind a plain author's name = %q", out["content"])
+	}
+	if author, _ := out["author"].(map[string]any); author["name"] != "Alice" {
+		t.Errorf("the plain author = %v", author)
+	}
+}

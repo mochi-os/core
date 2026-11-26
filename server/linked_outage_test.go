@@ -218,11 +218,12 @@ func TestMastodonLimitsKeptBySession(t *testing.T) {
 	for _, id := range []string{"d1", "d2"} {
 		wait(t, "the stream of "+id, func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
 	}
-	wait(t, "the old limits read", func() bool { return old_reads.Load() >= 1 })
-	limits, _ := linked_get(alice, "d1").value("limits").(map[string]any)
-	if as_int64(limits["characters"]) != 777 {
-		t.Errorf("THE POINT: the limits read at connect were not kept: %v", limits)
-	}
+	// The stub counts a read as it answers, before the session has the
+	// answer, so what is waited for is the limits as the account keeps them.
+	wait(t, "THE POINT: the limits read at connect, kept", func() bool {
+		limits, _ := linked_get(alice, "d1").value("limits").(map[string]any)
+		return as_int64(limits["characters"]) == 777
+	})
 	time.Sleep(300 * time.Millisecond)
 	if n := recent_reads.Load(); n != 0 {
 		t.Errorf("THE POINT: limits read a moment ago were read again at connect (%d reads)", n)

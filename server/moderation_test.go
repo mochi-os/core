@@ -351,3 +351,68 @@ func TestBlockEndsFollowsAtTheirServer(t *testing.T) {
 		t.Error("THE POINT: what the client interface kept of a blocked person was not forgotten")
 	}
 }
+
+// TestBlockRemoveReadsAsAddKeeps: unblocking a person kept in a form
+// actor_target refuses, as a block a client interface made may be, removes
+// them as given, as unmuting does; a domain is still unblocked by name.
+func TestBlockRemoveReadsAsAddKeeps(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	app := create_external_app("app4")
+	thread := create_test_thread(alice, app)
+	permission_grant(alice, app.id, "accounts/write")
+	db := db_user(alice, "user")
+	saved := url_allow_private
+	url_allow_private = false
+	defer func() { url_allow_private = saved }()
+
+	db.exec("insert into blocked (actor, created) values ('http://plain.example/u/dave', 1)")
+	if _, ok := actor_target("http://plain.example/u/dave"); ok {
+		t.Fatal("CONTROL: actor_target takes the http id")
+	}
+	if _, err := api_account_block_remove(thread, fn, sl.Tuple{sl.String(" http://plain.example/u/dave ")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if actor_blocked(alice, "http://plain.example/u/dave") {
+		t.Error("THE POINT: a block kept in a form actor_target refuses was not removed")
+	}
+
+	if _, err := api_account_block_add(thread, fn, sl.Tuple{sl.String("spam.example")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api_account_block_remove(thread, fn, sl.Tuple{sl.String("Spam.Example")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if found, _ := db.exists("select 1 from blocks where domain='spam.example'"); found {
+		t.Error("a domain was no longer unblocked")
+	}
+}
+
+// TestBlockDropsCopies: blocking a person drops the copies the user's
+// accounts took of what they sent, since their Deletes are dropped from then
+// on and would never remove them; another person's copies, and another
+// user's copies of the same person, stay.
+func TestBlockDropsCopies(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	carol := "https://remote.example/u/carol"
+	copies := networks_database()
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", bob.id+"/notes/1", bob.id, now())
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", carol+"/notes/1", carol, now())
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'g1', ?, ?)", bob.id+"/notes/2", bob.id, now())
+	kept := func(object string, account string) bool {
+		found, _ := copies.exists("select 1 from copies where object=? and account=?", object, account)
+		return found
+	}
+
+	blocked_add(alice, bob.id)
+
+	if kept(bob.id+"/notes/1", "f1") {
+		t.Error("THE POINT: a copy of what a blocked person sent the user's account was kept")
+	}
+	if !kept(carol+"/notes/1", "f1") {
+		t.Error("a copy of another person's was dropped")
+	}
+	if !kept(bob.id+"/notes/2", "g1") {
+		t.Error("another user's copy of the blocked person's was dropped")
+	}
+}

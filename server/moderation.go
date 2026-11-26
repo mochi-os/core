@@ -72,8 +72,10 @@ func actor_list(db *DB, table string) []map[string]any {
 
 // blocked_add blocks a person for the user: they are forgotten as a follower
 // of every account of the user's, and as someone followed, and on the
-// fediverse their server is told each follow has ended; a person on Bluesky
-// is blocked by a record of each of the user's accounts there.
+// fediverse their server is told each follow has ended; the copies of what
+// they sent the user's accounts go too, as their Deletes are dropped from now
+// on and would never remove them; a person on Bluesky is blocked by a record
+// of each of the user's accounts there.
 func blocked_add(user *User, actor string) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -82,6 +84,9 @@ func blocked_add(user *User, actor string) {
 	db.exec("delete from followers where actor=?", actor)
 	db.exec("delete from following where actor=?", actor)
 	follows_index(user, "", actor)
+	for _, row := range accounts_hosted(user, "fediverse") {
+		networks_database().exec("delete from copies where account=? and actor=?", row_string(row, "id"), actor)
+	}
 	mastodon_forget(user, actor)
 	if strings.HasPrefix(actor, "did:") {
 		atproto_block(context.Background(), user, actor, true)

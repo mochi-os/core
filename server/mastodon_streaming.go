@@ -174,7 +174,7 @@ func mastodon_alert(c *gin.Context, s *mastodon_session, row map[string]any) map
 		status = mastodon_direct_status(c, s, message)
 	} else if comment, ok := answer["comment"].(map[string]any); ok {
 		post, _ := comment["post"].(map[string]any)
-		status = mastodon_comment(s, comment, post)
+		status = mastodon_comment(s, comment, post, nil)
 	} else if post, ok := answer["post"].(map[string]any); ok {
 		status = mastodon_post(s, post)
 	} else if remote := mastodon_string(answer, "remote"); remote != "" {
@@ -1797,16 +1797,25 @@ func mastodon_heard_notification(user *User, id string) {
 // mastodon_heard_post tells streaming connections of a post made, changed or
 // deleted in a feed the user follows: on the streams of the home timeline
 // and the lists unless a filter hides it at home, and on the public and
-// hashtag streams unless one hides it in public.
+// hashtag streams unless one hides it in public. A deleted post is no longer
+// there to say which of those showed it, so it goes to every timeline's
+// stream the connection follows, never the notifications' or the
+// conversations', and only where the token reads statuses, as the timelines'
+// routes need.
 func mastodon_heard_post(streams []*mastodon_stream, kind string, id string) {
 	for _, st := range streams {
 		s := st.session
 		if kind == "post/delete" {
+			if !mastodon_scoped(s.token, "read:statuses") {
+				continue
+			}
 			if number := mastodon_known(s.user, "status", "post:"+id); number != "" {
 				st.lock.Lock()
 				var names []string
 				for name := range st.streams {
-					names = append(names, name)
+					if name == "user" || name == "public" || strings.HasPrefix(name, "list:") || strings.HasPrefix(name, "hashtag:") {
+						names = append(names, name)
+					}
 				}
 				st.lock.Unlock()
 				st.send(names, "delete", number)

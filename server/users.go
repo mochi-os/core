@@ -1849,8 +1849,9 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // user_activate lifts a user's suspension, leaving the account where it is in
 // its life: a closing account stays closing and a restoring one restoring. A
 // server block made while they were suspended passed them over, as
-// user_by_uid answers no one for a suspended user, so it reaches them now
-// (server_blocked_apply) unless their files are still being restored, when
+// user_by_uid answers no one for a suspended user, so it reaches them now,
+// telling the blocked people's servers as it would have told them then
+// (server_blocked_apply), unless their files are still being restored, when
 // the restore applies it; and their linked accounts' sessions, ended with the
 // suspension, start again if the account is active, as they start for an
 // active account at startup (linked_each).
@@ -1860,7 +1861,7 @@ func user_activate(id string) {
 	if user == nil || user_pending(user) {
 		return
 	}
-	server_blocked_apply(user)
+	server_blocked_apply(user, true)
 	if user.Status == "active" {
 		linked_resume_user(user)
 	}

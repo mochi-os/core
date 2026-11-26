@@ -329,6 +329,18 @@ func activitypub_host(c *gin.Context) string {
 	return host
 }
 
+// activitypub_arrived says whether a request arrived on an account's own
+// domain, the one its id is on, each compared without a port as the
+// transport writes it (url_host).
+func activitypub_arrived(c *gin.Context, a *actor) bool {
+	domain := a.Domain
+	if host, _, err := net.SplitHostPort(domain); err == nil {
+		domain = host
+	}
+	domain = url_host(domain)
+	return domain != "" && domain == url_host(activitypub_host(c))
+}
+
 // activitypub_base is the https address of the host a request arrived on, as
 // the links a document carries are built from it.
 func activitypub_base(c *gin.Context) string {
@@ -731,7 +743,8 @@ func activitypub_browser_url(user *User, row map[string]any) string {
 
 // activitypub_actor_route answers everything under /~: the shared inbox and
 // the subscribe landing under /~/, and an actor's document, inbox, outbox,
-// collections and objects under /~<id>/.
+// collections and objects under /~<id>/, on the account's own domain only,
+// its tombstone too; another domain this server serves answers not found.
 func activitypub_actor_route(c *gin.Context) {
 	rest := strings.TrimPrefix(c.Request.URL.Path, "/~")
 	id, tail, _ := strings.Cut(rest, "/")
@@ -752,7 +765,7 @@ func activitypub_actor_route(c *gin.Context) {
 		return
 	}
 	a := actor_get(id)
-	if a == nil || a.Network != "fediverse" {
+	if a == nil || a.Network != "fediverse" || !activitypub_arrived(c, a) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return
 	}
@@ -831,7 +844,7 @@ func activitypub_create(c *gin.Context, user *User, a *actor, row map[string]any
 	db := db_user(user, "user")
 	defer db.close()
 	object_row, _ := db.row("select id, app, type, addressing, created, updated, deleted from objects where id=? and account=?", id, a.ID)
-	if object_row == nil || row_int(object_row, "deleted") != 0 || object_activity(object_row) != nil || row_string(object_row, "type") == "Announce" || !activitypub_visible(c, db, a, object_row) {
+	if object_row == nil || row_int(object_row, "deleted") != 0 || object_activity(object_row) != nil || row_string(object_row, "type") == "Announce" || !activitypub_visible(c, db, user, a, object_row) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return
 	}
@@ -1060,7 +1073,7 @@ func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any
 		activitypub_json(c, http.StatusGone, map[string]any{"@context": activitystreams, "id": remote, "type": "Tombstone", "formerType": row_string(object_row, "type"), "deleted": time.Unix(row_int(object_row, "deleted"), 0).UTC().Format(time.RFC3339)})
 		return
 	}
-	if !activitypub_visible(c, db, a, object_row) {
+	if !activitypub_visible(c, db, user, a, object_row) {
 		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 		return
 	}
@@ -1095,8 +1108,9 @@ func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any
 // addressing it was published with, may be given to a request: one addressed
 // to the public to anyone, as the outbox lists it; any other only to the
 // actor who signed the request (activitypub_requester), where it names them,
-// or names the account's followers and they follow it.
-func activitypub_visible(c *gin.Context, db *DB, a *actor, object_row map[string]any) bool {
+// or names the account's followers and they follow it. Someone the user has
+// blocked since, or whose domain they block, is named by nothing.
+func activitypub_visible(c *gin.Context, db *DB, user *User, a *actor, object_row map[string]any) bool {
 	to, cc := object_stored_addressing(object_row)
 	addresses := append(append([]string{}, to...), cc...)
 	if activitypub_public(addresses) {
@@ -1104,6 +1118,9 @@ func activitypub_visible(c *gin.Context, db *DB, a *actor, object_row map[string
 	}
 	requester := activitypub_requester(c)
 	if requester == "" {
+		return false
+	}
+	if actor_blocked(user, requester) || host_allowed(user, "fediverse", activitypub_host_of(requester)) != nil {
 		return false
 	}
 	if slices.Contains(addresses, requester) {
@@ -1121,8 +1138,21 @@ func activitypub_visible(c *gin.Context, db *DB, a *actor, object_row map[string
 // activity's actor to: the signature verifies against the key its keyId
 // names, and the key is the actor's both ways (activitypub_key_owner), the
 // actor on the key's host. Empty for a request unsigned or not so signed.
-// What is fetched to tell is charged as a stranger's doing.
+// What is fetched to tell is charged as a stranger's doing. The answer is kept
+// on the request, so a collection of several objects checks the signature,
+// and charges a refused one, once.
 func activitypub_requester(c *gin.Context) string {
+	if kept, checked := c.Get("activitypub_requester"); checked {
+		requester, _ := kept.(string)
+		return requester
+	}
+	requester := activitypub_signer(c)
+	c.Set("activitypub_requester", requester)
+	return requester
+}
+
+// activitypub_signer checks a request's signature for activitypub_requester.
+func activitypub_signer(c *gin.Context) string {
 	if c.GetHeader("Signature") == "" && len(c.Request.Header.Values("Signature-Input")) == 0 {
 		return ""
 	}
@@ -1171,7 +1201,8 @@ func activitypub_requester(c *gin.Context) string {
 // activitypub_featured answers the account's pinned posts, which servers ask
 // for on meeting an account: the objects each app that published for the
 // account names through activitypub/featured, in the order the apps give
-// them.
+// them, each only where the request may see it (activitypub_visible), as a
+// post for followers may be pinned too.
 func activitypub_featured(c *gin.Context, user *User, a *actor, row map[string]any) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1198,7 +1229,7 @@ func activitypub_featured(c *gin.Context, user *User, a *actor, row map[string]a
 				}
 				continue
 			}
-			if object_row["deleted"].(int64) != 0 {
+			if object_row["deleted"].(int64) != 0 || !activitypub_visible(c, db, user, a, object_row) {
 				continue
 			}
 			object_row["app"] = app.id

@@ -971,6 +971,10 @@ func api_account_block_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 		blocked_remove(user, actor)
 		return sl.None, nil
 	}
+	// A block of a person kept in a form actor_target refuses, as one a
+	// client interface made may be, is removed as given; the target may
+	// still be a domain.
+	blocked_remove(user, strings.TrimSpace(target))
 	block_remove(db, target)
 	return sl.None, nil
 }

@@ -380,8 +380,8 @@ func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 }
 
 // mastodon_comment is a comment on a post as a status: a reply to the post,
-// or to the comment it answers.
-func mastodon_comment(s *mastodon_session, comment map[string]any, post map[string]any) map[string]any {
+// or to the comment it answers, parent, where the caller holds that, else nil.
+func mastodon_comment(s *mastodon_session, comment map[string]any, post map[string]any, parent map[string]any) map[string]any {
 	key := "comment:" + mastodon_string(comment, "id")
 	created := mastodon_integer(comment, "created")
 	content, mentions, tags := mastodon_content(s, mastodon_string(comment, "body"), mastodon_string(comment, "format"), "")
@@ -426,12 +426,19 @@ func mastodon_comment(s *mastodon_session, comment map[string]any, post map[stri
 	if edited := mastodon_integer(comment, "edited"); edited > 0 {
 		status["edited_at"] = mastodon_time(edited)
 	}
-	if parent := mastodon_string(comment, "parent"); parent != "" {
-		status["in_reply_to_id"] = mastodon_number(s.user, "status", "comment:"+parent, 0)
-		if held := mastodon_snapshot_get(s.user, "status", "comment:"+parent); held != nil {
+	if answered := mastodon_string(comment, "parent"); answered != "" {
+		status["in_reply_to_id"] = mastodon_number(s.user, "status", "comment:"+answered, 0)
+		// Who wrote the comment answered, as kept when it was shown, else from
+		// the comment itself where it is at hand.
+		if held := mastodon_snapshot_get(s.user, "status", "comment:"+answered); held != nil {
 			if by, ok := held["account"].(map[string]any); ok {
 				status["in_reply_to_account_id"] = by["id"]
 			}
+		}
+		if status["in_reply_to_account_id"] == nil && parent != nil && mastodon_string(parent, "id") == answered {
+			by := mastodon_account(s, mastodon_person_of(s, parent))["id"]
+			status["in_reply_to_account_id"] = by
+			mastodon_snapshot(s.user, "status", "comment:"+answered, map[string]any{"account": map[string]any{"id": by}})
 		}
 	} else if post != nil {
 		status["in_reply_to_id"] = mastodon_number(s.user, "status", "post:"+mastodon_string(post, "id"), mastodon_integer(post, "created"))
@@ -639,7 +646,7 @@ func mastodon_render(c *gin.Context, s *mastodon_session, item *mastodon_item) m
 	case item.message != nil:
 		return mastodon_direct_status(c, s, item.message)
 	case item.comment != nil:
-		return mastodon_comment(s, item.comment, item.post)
+		return mastodon_comment(s, item.comment, item.post, nil)
 	case item.post != nil:
 		return mastodon_post(s, item.post)
 	case strings.HasPrefix(item.key, "note:"):
@@ -1038,31 +1045,53 @@ func mastodon_thread(c *gin.Context, s *mastodon_session, item *mastodon_item) {
 	for _, comment := range comments {
 		byid[mastodon_string(comment, "id")] = comment
 	}
+	// Each comment is shown with the comment it answers, which names who that
+	// was written by.
+	render := func(comment map[string]any) map[string]any {
+		return mastodon_comment(s, comment, item.post, byid[mastodon_string(comment, "parent")])
+	}
 	if item.comment == nil {
 		for _, comment := range comments {
-			descendants = append(descendants, mastodon_comment(s, comment, item.post))
+			descendants = append(descendants, render(comment))
 		}
 		answer()
 		return
 	}
-	// A comment's ancestors are the post and the comments it answers; its
-	// descendants those answering it, however deep.
+	// A comment's ancestors are the post and the comments it answers, shown
+	// from the first, each before the comment answering it; its descendants
+	// those answering it, however deep. A copy of another server's feed holds
+	// comments as their events named their parents and dated them, so a chain
+	// that comes back to a comment already in it ends there, and a reply may
+	// come before what it answers.
+	id := mastodon_string(item.comment, "id")
 	ancestors = append(ancestors, mastodon_post(s, item.post))
-	var chain []any
-	for parent := mastodon_string(item.comment, "parent"); parent != ""; {
+	var chain []map[string]any
+	seen := map[string]bool{id: true}
+	for parent := mastodon_string(item.comment, "parent"); parent != "" && !seen[parent]; {
 		comment := byid[parent]
 		if comment == nil {
 			break
 		}
-		chain = append([]any{mastodon_comment(s, comment, item.post)}, chain...)
+		seen[parent] = true
+		chain = append(chain, comment)
 		parent = mastodon_string(comment, "parent")
 	}
-	ancestors = append(ancestors, chain...)
-	below := map[string]bool{mastodon_string(item.comment, "id"): true}
+	for i := len(chain) - 1; i >= 0; i-- {
+		ancestors = append(ancestors, render(chain[i]))
+	}
+	below := map[string]bool{id: true}
+	for grown := true; grown; {
+		grown = false
+		for _, comment := range comments {
+			if key := mastodon_string(comment, "id"); !below[key] && below[mastodon_string(comment, "parent")] {
+				below[key] = true
+				grown = true
+			}
+		}
+	}
 	for _, comment := range comments {
-		if below[mastodon_string(comment, "parent")] {
-			below[mastodon_string(comment, "id")] = true
-			descendants = append(descendants, mastodon_comment(s, comment, item.post))
+		if key := mastodon_string(comment, "id"); key != id && below[key] {
+			descendants = append(descendants, render(comment))
 		}
 	}
 	answer()
@@ -1233,6 +1262,8 @@ func mastodon_status_create(c *gin.Context, s *mastodon_session) {
 		mastodon_direct_create(c, s, text, in.text("in_reply_to_id"), key, media, in.list("media_ids"))
 		return
 	}
+	// The comment a reply answers, for the reply to name who wrote it.
+	var answered map[string]any
 	if reply := in.text("in_reply_to_id"); reply != "" {
 		item := mastodon_find(c, s, reply)
 		if item == nil {
@@ -1242,6 +1273,7 @@ func mastodon_status_create(c *gin.Context, s *mastodon_session) {
 		switch {
 		case item.comment != nil:
 			args["reply"] = "c:" + mastodon_string(item.comment, "id")
+			answered = item.comment
 		case item.post != nil:
 			args["reply"] = mastodon_string(item.post, "id")
 		default:
@@ -1275,7 +1307,7 @@ func mastodon_status_create(c *gin.Context, s *mastodon_session) {
 	var status map[string]any
 	if comment, ok := answer["comment"].(map[string]any); ok {
 		post, _ := comment["post"].(map[string]any)
-		status = mastodon_comment(s, comment, post)
+		status = mastodon_comment(s, comment, post, answered)
 	} else if post, ok := answer["post"].(map[string]any); ok {
 		status = mastodon_post(s, post)
 	}
@@ -1370,7 +1402,7 @@ func mastodon_direct_status(c *gin.Context, s *mastodon_session, message map[str
 		"reblog":                 nil,
 		"application":            nil,
 		"account":                account,
-		"media_attachments":      []any{},
+		"media_attachments":      mastodon_direct_files(s, message),
 		"mentions":               mentions,
 		"tags":                   []any{},
 		"emojis":                 []any{},
@@ -1384,6 +1416,30 @@ func mastodon_direct_status(c *gin.Context, s *mastodon_session, message map[str
 		status["edited_at"] = mastodon_time(edited)
 	}
 	return status
+}
+
+// mastodon_direct_files are a message's files as Mastodon's media, where
+// anyone may load them, as a client loads media with no token: the copies the
+// account serves of the files it sent (media_store), which the app keeping
+// the conversations names by their addresses. Only an address the account
+// serves a file at is listed, with that file's type and description; a
+// conversation in Mochi alone has none, and an app older than naming them
+// names none.
+func mastodon_direct_files(s *mastodon_session, message map[string]any) []any {
+	prefix := s.actor + "/media/"
+	var attachments []any
+	for _, file := range mastodon_list(message["files"]) {
+		id, found := strings.CutPrefix(mastodon_string(file, "url"), prefix)
+		if !found || id == "" || strings.ContainsAny(id, "/\\.?#") {
+			continue
+		}
+		row, _ := db_user_brief(s.user, "user").row("select type, description, created from media where id=? and account=?", id, s.account)
+		if row == nil {
+			continue
+		}
+		attachments = append(attachments, map[string]any{"id": id, "url": prefix + id, "type": row_string(row, "type"), "description": row_string(row, "description"), "created": row_int(row, "created")})
+	}
+	return mastodon_attachments(s, map[string]any{"attachments": attachments})
 }
 
 // mastodon_direct_action is what a client does to a direct status: read,
@@ -1551,6 +1607,12 @@ func mastodon_upload_path(user *User, id string) string {
 	return media_path(user, filepath.Base(id))
 }
 
+// mastodon_upload_previous is where an upload waited before uploads were held
+// to the quota, as one made then may still wait.
+func mastodon_upload_previous(user *User, id string) string {
+	return filepath.Join(user_storage_dir(user), "uploads", filepath.Base(id))
+}
+
 // mastodon_upload_remove lets an upload go, and returns its bytes to the
 // user's storage. A file is removed only for an upload's record, so no other
 // file kept among the media goes by an upload's number.
@@ -1570,8 +1632,7 @@ func mastodon_upload_remove(user *User, id string) {
 		storage_remove(root, user.UID, id)
 		root.Close()
 	}
-	// Where uploads waited before they were held to the quota.
-	os.Remove(filepath.Join(user_storage_dir(user), "uploads", id))
+	os.Remove(mastodon_upload_previous(user, id))
 }
 
 // mastodon_upload_json is an upload as clients see media.
@@ -1636,6 +1697,11 @@ func mastodon_media_inputs(c *gin.Context, s *mastodon_session, in *mastodon_inp
 			return nil, false
 		}
 		data, err := os.ReadFile(mastodon_upload_path(s.user, id))
+		if errors.Is(err, os.ErrNotExist) {
+			// An upload made before uploads were held to the quota, and
+			// attached since, waits where they waited then.
+			data, err = os.ReadFile(mastodon_upload_previous(s.user, id))
+		}
 		if err != nil {
 			mastodon_error(c, http.StatusUnprocessableEntity, "Validation failed: The file is gone")
 			return nil, false

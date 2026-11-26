@@ -529,10 +529,12 @@ func restore_apply(uid, bundle string, manifest export_manifest, account export_
 	restore_activate(uid)
 	db_purge_prefix(filepath.Join("users", uid))
 	// A block made while the user was restoring passed them over; now active,
-	// any later block reaches them itself (server_blocked_add). Their linked
-	// accounts' sessions start, as an active user's do at start.
+	// any later block reaches them itself (server_blocked_add). Their accounts
+	// are this server's by now, so the blocked people's servers are told the
+	// follows have ended. Their linked accounts' sessions start, as an active
+	// user's do at start.
 	if user := user_by_uid(uid); user != nil {
-		server_blocked_apply(user)
+		server_blocked_apply(user, true)
 		linked_resume_user(user)
 	}
 
@@ -739,9 +741,10 @@ func restore_finish_account(uid string, manifest export_manifest, bundle string)
 	}
 	// The people this server blocks leave what the user brought before
 	// anything is sent to those it holds: restore_hosted follows again
-	// whoever the restored accounts follow.
+	// whoever the restored accounts follow. Their servers are not told: the
+	// follows are still the old server's accounts'.
 	if user := user_by_uid(uid); user != nil {
-		server_blocked_apply(user)
+		server_blocked_apply(user, false)
 	}
 	restore_handles(uid, bundle)
 	restore_hosted(uid)

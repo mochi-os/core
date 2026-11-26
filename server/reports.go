@@ -341,8 +341,11 @@ func server_blocked(actor string) bool {
 }
 
 // server_blocked_add blocks a person for the whole server: they are no longer
-// a follower of any account here, nor followed by one. A person of this
-// server's own is not blocked but suspended.
+// a follower of any account here, nor followed by one, and on the fediverse
+// their server is told each follow has ended, as a user's own block tells it
+// (blocked_add); the copies of what they sent any account here go too, as
+// their Deletes are dropped from now on and would never remove them. A person
+// of this server's own is not blocked but suspended.
 //
 // A user mid-restore is passed over: their user.db is being swapped for the
 // one they brought, and opening it then spans the rename. The restore applies
@@ -355,6 +358,7 @@ func server_blocked_add(actor string) error {
 		return fmt.Errorf("a person on this server is suspended, not blocked")
 	}
 	networks_database().exec("insert or ignore into blocked (actor, created) values (?, ?)", actor, now())
+	networks_database().exec("delete from copies where actor=?", actor)
 	rows, _ := db_open("db/users.db").rows("select uid from users where status!='pending-restore'")
 	for _, row := range rows {
 		user := user_by_uid(row_string(row, "uid"))
@@ -362,10 +366,12 @@ func server_blocked_add(actor string) error {
 			continue
 		}
 		db := db_user(user, "user")
+		blocked_unfollow(user, db, actor)
 		db.exec("delete from followers where actor=?", actor)
 		db.exec("delete from following where actor=?", actor)
 		db.close()
 		follows_index(user, "", actor)
+		mastodon_forget(user, actor)
 	}
 	return nil
 }
@@ -373,8 +379,13 @@ func server_blocked_add(actor string) error {
 // server_blocked_apply removes every person the owner blocks from a user's
 // followers and following, for a user.db that never saw the blocks: one a
 // restore brought from another server, or a user's coming back from a
-// suspension. The index of follows then learns the user's rows.
-func server_blocked_apply(user *User) {
+// suspension. With tell, the follows are this server's accounts' and each
+// person's server is told they have ended, as server_blocked_add tells it for
+// the users it reaches; a restore's first pass, before its accounts are this
+// server's, tells no one, since the old server still serves the old addresses
+// and the follows are its own (restore_fediverse). The index of follows then
+// learns the user's rows.
+func server_blocked_apply(user *User, tell bool) {
 	defer follows_index(user, "", "")
 	rows, _ := networks_database().rows("select actor from blocked")
 	if len(rows) == 0 {
@@ -384,8 +395,15 @@ func server_blocked_apply(user *User) {
 	defer db.close()
 	for _, row := range rows {
 		actor := row_string(row, "actor")
+		if found, _ := db.exists("select 1 from followers where actor=? union all select 1 from following where actor=?", actor, actor); !found {
+			continue
+		}
+		if tell {
+			blocked_unfollow(user, db, actor)
+		}
 		db.exec("delete from followers where actor=?", actor)
 		db.exec("delete from following where actor=?", actor)
+		mastodon_forget(user, actor)
 	}
 }
 

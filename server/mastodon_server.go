@@ -22,6 +22,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"maps"
@@ -202,8 +203,8 @@ func mastodon_snapshot_get(user *User, kind string, key string) map[string]any {
 	return document
 }
 
-// mastodon_snapshot_age is how long a status or a person clients were shown
-// is kept unshown.
+// mastodon_snapshot_age is how long a status, a person or a conversation
+// clients were shown is kept unshown.
 const mastodon_snapshot_age = 30 * 86400
 
 // mastodon_snapshots_prune lets go of what the user's clients were shown and
@@ -212,11 +213,20 @@ const mastodon_snapshot_age = 30 * 86400
 // accounts follow, are followed by, block or mute, whom their lists show from
 // what is kept. Statuses of other keys are read from their apps each time
 // and kept no more, so those kept before go at once.
+//
+// A conversation is kept as it was last shown, for a page to start below it,
+// and goes as the others do. A conversation taken off the list stays off it
+// until it has a new message, however long that is, so its mark goes only
+// once the conversation was last shown with a message newer than the mark,
+// which it no longer hides; that is read before the conversations go, as a
+// conversation not shown for the period may be what shows it.
 func mastodon_snapshots_prune(user *User) {
 	cutoff := now() - mastodon_snapshot_age
 	networks := db_user(user, "networks")
 	defer networks.close()
 	networks.exec("delete from snapshots where kind='status' and (updated<? or (key not like 'note:%' and key not like 'comment:%'))", cutoff)
+	networks.exec("delete from snapshots where kind='hidden' and exists (select 1 from snapshots as shown where shown.kind='conversation' and shown.key=snapshots.key and json_extract(shown.document, '$.updated')>json_extract(snapshots.document, '$.at'))")
+	networks.exec("delete from snapshots where kind='conversation' and updated<?", cutoff)
 	rows, _ := networks.rows("select key from snapshots where kind='account' and updated<?", cutoff)
 	if len(rows) == 0 {
 		return
@@ -307,10 +317,41 @@ func mastodon_dispatch(c *gin.Context, version string, parts []string) {
 	if s == nil {
 		return
 	}
+	// The parsed form's files are removed here, not left to net/http: an
+	// aborted response skips the clean-up it does when a handler returns.
+	defer func() {
+		if c.Request.MultipartForm != nil {
+			_ = c.Request.MultipartForm.RemoveAll()
+		}
+	}()
+	if !mastodon_multipart(c) {
+		return
+	}
 	if mastodon_accounts_dispatch(c, s, version, parts) || mastodon_statuses_dispatch(c, s, version, parts) || mastodon_other_dispatch(c, s, version, parts) {
 		return
 	}
 	mastodon_error(c, http.StatusNotFound, "Record not found")
+}
+
+// mastodon_multipart parses a multipart request's form once its token is
+// known, as an app action's is: a file part past web_multipart_memory is
+// written to a temporary file as it is read rather than held in memory, and
+// the engine's cap on the body still bounds the whole. A body past that cap is
+// answered as too large, and false returned; any other failure is left for the
+// handler, which finds the fields it reads missing.
+func mastodon_multipart(c *gin.Context) bool {
+	if !strings.HasPrefix(c.ContentType(), "multipart/form-data") {
+		return true
+	}
+	if err := c.Request.ParseMultipartForm(web_multipart_memory); err != nil {
+		var exceeded *http.MaxBytesError
+		if errors.As(err, &exceeded) {
+			mastodon_error(c, http.StatusRequestEntityTooLarge, "File is too large")
+			return false
+		}
+		debug("Mastodon multipart parse: %v", err)
+	}
+	return true
 }
 
 // mastodon_scope is the scope a request needs, as Mastodon's granular
@@ -419,9 +460,8 @@ func mastodon_read(c *gin.Context) *mastodon_input {
 		json.Unmarshal(raw, &in.json)
 		return in
 	}
-	if strings.HasPrefix(c.ContentType(), "multipart/form-data") {
-		c.Request.ParseMultipartForm(clients_upload_maximum())
-	} else {
+	// A multipart form was parsed as the request came in (mastodon_multipart).
+	if !strings.HasPrefix(c.ContentType(), "multipart/form-data") {
 		c.Request.ParseForm()
 	}
 	if c.Request.PostForm != nil {
@@ -1074,9 +1114,10 @@ func mastodon_accounts_dispatch(c *gin.Context, s *mastodon_session, version str
 // mastodon_update_credentials changes what a client may change of the
 // account: its name, and whether it is marked a bot. Its description, links,
 // picture and banner are the profile's and whether it is listed the user's,
-// set in Mochi, and it takes every follower: a request changing one of those
-// is refused, and nothing it asks is changed; one sending them as they stand,
-// as clients send a whole form, is not.
+// set in Mochi, and it takes every follower; a default for posts' visibility,
+// sensitivity or language and hiding its lists of people are not kept at all:
+// a request changing one of those is refused, and nothing it asks is changed;
+// one sending them as they stand, as clients send a whole form, is not.
 func mastodon_update_credentials(c *gin.Context, s *mastodon_session) {
 	in := mastodon_read(c)
 	var name *string
@@ -1127,6 +1168,29 @@ func mastodon_credentials_refused(c *gin.Context, in *mastodon_input, current ma
 		if in.has(field) && in.flag(field) != (current[field] == true) {
 			return "Whether the account is listed is set in Mochi"
 		}
+	}
+	// What a post is by default and whether the account's lists of people are
+	// hidden have no setting in Mochi: the account answers them as they stand,
+	// and a request may send them so, as JSON's source object or the form's
+	// source[name] fields.
+	given := in.object("source")
+	text := func(value any) string {
+		if value == nil {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSpace(fmt.Sprint(value)))
+	}
+	if privacy := text(given["privacy"]); privacy != "" && privacy != text(source["privacy"]) {
+		return "A default visibility for posts is not used in Mochi"
+	}
+	if sensitive, found := given["sensitive"]; found && slices.Contains([]string{"true", "1", "on"}, text(sensitive)) != (source["sensitive"] == true) {
+		return "Marking posts sensitive by default is not used in Mochi"
+	}
+	if language := text(given["language"]); language != "" && language != text(source["language"]) {
+		return "A default language for posts is not used in Mochi"
+	}
+	if in.has("hide_collections") && in.flag("hide_collections") != (current["hide_collections"] == true) {
+		return "Hiding who the account follows and who follows it is not used in Mochi"
 	}
 	return ""
 }

@@ -92,6 +92,20 @@ func TestResourceGuardSandboxesUnknownTypes(t *testing.T) {
 	}
 }
 
+// TestResourceGuardSandboxesAListOfTypes: a browser takes the last valid type
+// of a list, so a list led by an inert type is judged as the page ending it.
+func TestResourceGuardSandboxesAListOfTypes(t *testing.T) {
+	for _, kind := range []string{"image/png, text/html", "image/png;x, text/html", "application/octet-stream, text/html", "application/octet-stream;x, text/html", "application/x-git-upload-pack-result, text/html", "application/x-git-upload-pack-result;x, text/html"} {
+		sent := resource_guard_sent(t, "/evil/git/page", func(c *gin.Context) {
+			c.Header("Content-Type", kind)
+			c.Writer.WriteString("<html><script>fetch('/_/token',{method:'POST'})</script></html>")
+		})
+		if policy := sent.Get("Content-Security-Policy"); policy != shell_resource_policy {
+			t.Errorf("%s: Content-Security-Policy = %q, want %q", kind, policy, shell_resource_policy)
+		}
+	}
+}
+
 // TestResourceGuardSandboxesAnUntypedEncodedBody: an encoded body cannot be
 // sniffed, and a browser sniffs it once decoded, so it stays untyped and is
 // sandboxed.

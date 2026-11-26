@@ -633,17 +633,21 @@ func account_follow(user *User, account string, actor string, r *resolved) strin
 // they have moved, once the new identity names the old one among its own
 // (alsoKnownAs): the old row goes, the new one is pending as any follow is.
 // False when the account did not follow the person or the move does not
-// check out.
-func following_move(ctx context.Context, user *User, account string, from string, to string) bool {
+// check out; the error is why the new identity could not be read for now, so
+// the Move is put off rather than dropped.
+func following_move(ctx context.Context, user *User, account string, from string, to string) (bool, error) {
 	db := db_user(user, "user")
 	defer db.close()
 	if found, _ := db.exists("select 1 from following where account=? and actor=?", account, from); !found {
-		return false
+		return false, nil
 	}
 	r, err := author_resolve(ctx, to)
 	if err != nil || r.Network != "fediverse" || r.ID == "" || r.Inbox == "" {
 		debug("ActivityPub move of %s to %s not resolved: %v", from, to, err)
-		return false
+		if resolve_transient(err) {
+			return false, err
+		}
+		return false, nil
 	}
 	named := false
 	for _, alias := range r.Aliases {
@@ -653,15 +657,15 @@ func following_move(ctx context.Context, user *User, account string, from string
 	}
 	if !named {
 		debug("ActivityPub move of %s to %s refused: %s does not name %s", from, to, r.ID, from)
-		return false
+		return false, nil
 	}
 	if err := host_allowed(user, "fediverse", identifier_host(r.ID)); err != nil {
-		return false
+		return false, nil
 	}
 	db.exec("delete from following where account=? and actor=?", account, from)
 	follows_index(user, account, from)
 	account_follow(user, account, account_actor(user, account), r)
-	return true
+	return true, nil
 }
 
 // mochi.account.move(account, address) -> None: Move a hosted account to an
@@ -713,12 +717,11 @@ func api_account_move(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if !named {
 		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.move_not_named", map[string]any{"address": r.Address}))
 	}
-	data := account_data(row)
-	data["moved"] = r.ID
-	encoded, _ := json.Marshal(data)
 	db := db_user(user, "user")
 	defer db.close()
-	db.account_set(account, map[string]any{"data": string(encoded)})
+	if err := db.account_data_set(account, map[string]any{"moved": r.ID}); err != nil {
+		return sl_error(fn, "%v", err)
+	}
 
 	inboxes := []string{}
 	seen := map[string]bool{}

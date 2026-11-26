@@ -336,18 +336,20 @@ var (
 	// sender lock visitors out. Addresses are cheap - an IPv6 /62 is four of the
 	// /64s an address is keyed on - so with a share each, four of them filled
 	// the breaker and every signed-in user of the app was refused that target, a
-	// marketplace's checkout with them. Drawn from here, one kind of stranger
-	// fills at most half of it. Two callers' shares, so one address or sender
-	// cannot refuse every other of its kind.
+	// marketplace's checkout with them. Each pool is a quarter of the breaker,
+	// so the two together fill at most half of it and signed-in users keep the
+	// rest. Two strangers' shares (remote_stranger_share), so one address or
+	// sender cannot refuse every other of its kind.
 	rate_limit_remote_stranger = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1200,
 		window:  60,
 	}
 
-	// Strangers' calls per app across every target, per pool, below the app's
-	// total (rate_limit_remote) for the same reason: a public route that names
-	// its target lets one address fan out across five and fill that.
+	// Strangers' calls per app across every target, per pool, a quarter of the
+	// app's total (rate_limit_remote) for the same reason: a public route that
+	// names its target lets one address fan out across targets and fill that,
+	// and the two pools together leave users half of it.
 	rate_limit_remote_strangers = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1500,
@@ -472,27 +474,37 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 	type charge struct {
 		limiter *rate_limiter
 		key     string
+		limit   int
 		what    string
 	}
-	charges := []charge{{rate_limit_remote_caller, entity_key + "\n" + payer.key, "remote calls per minute per target and caller"}}
+	share := rate_limit_remote_caller.limit
+	if payer.pool != "" {
+		share = remote_stranger_share
+	}
+	charges := []charge{{rate_limit_remote_caller, entity_key + "\n" + payer.key, share, "remote calls per minute per target and caller"}}
 	if payer.pool != "" {
 		charges = append(charges,
-			charge{rate_limit_remote_stranger, entity_key + "\n" + payer.pool, "remote calls per minute per target from " + payer.pool},
-			charge{rate_limit_remote_strangers, app.id + "\n" + payer.pool, "remote calls per minute from " + payer.pool})
+			charge{rate_limit_remote_stranger, entity_key + "\n" + payer.pool, rate_limit_remote_stranger.limit, "remote calls per minute per target from " + payer.pool},
+			charge{rate_limit_remote_strangers, app.id + "\n" + payer.pool, rate_limit_remote_strangers.limit, "remote calls per minute from " + payer.pool})
 	}
 	charges = append(charges,
-		charge{rate_limit_remote_entity, entity_key, "remote calls per minute per target"},
-		charge{rate_limit_remote, app.id, "remote calls per minute"})
+		charge{rate_limit_remote_entity, entity_key, rate_limit_remote_entity.limit, "remote calls per minute per target"},
+		charge{rate_limit_remote, app.id, rate_limit_remote.limit, "remote calls per minute"})
 	for i, c := range charges {
-		if !c.limiter.allow(c.key) {
+		if !c.limiter.admit(c.key, c.limit) {
 			for _, charged := range charges[:i] {
 				charged.limiter.refund(charged.key)
 			}
-			return rate_limit_refuse(c.limiter, c.key, c.what)
+			return &RateLimitError{Retry: c.limiter.retry(c.key), detail: strconv.Itoa(c.limit) + " " + c.what}
 		}
 	}
 	return nil
 }
+
+// remote_stranger_share is a stranger's share of rate_limit_remote_caller: half
+// a signed-in caller's, so each strangers' pool (rate_limit_remote_stranger)
+// holds two of them while the two pools together stay within half the breaker.
+const remote_stranger_share = 600
 
 // remote_target is the key a call's target is charged under: one per entity
 // however the call spells it, since an entity id and its fingerprint dial the
@@ -1197,58 +1209,71 @@ func rate_limit_login_admit(c *gin.Context, key string) bool {
 // Background cleanup goroutine for expired rate limit entries
 func ratelimit_manager() {
 	for range time.Tick(time.Minute) {
-		rate_limit_api.cleanup()
-		rate_limit_static.cleanup()
-		rate_limit_host.cleanup()
-		rate_limit_provoked.cleanup()
-		account_login.cleanup()
-		account_shared.cleanup()
-		account_stepup.cleanup()
-		account_failures_sweep()
-		rate_limit_login.cleanup()
-		rate_limit_code.cleanup()
-		rate_limit_verification.cleanup()
-		rate_limit_verification_sender.cleanup()
-		rate_limit_p2p.cleanup()
-		rate_limit_pubsub_in.cleanup()
-		rate_limit_pubsub_host.cleanup()
-		rate_limit_pubsub_control.cleanup()
-		rate_limit_peer_request.cleanup()
-		rate_limit_record_relay.cleanup()
-		rate_limit_relay_probe.cleanup()
-		rate_limit_entry_withdraw.cleanup()
-		rate_limit_entity_request.cleanup()
-		rate_limit_entity_lookup.cleanup()
-		rate_limit_directory_request.cleanup()
-		rate_limit_directory_burst.cleanup()
-		rate_limit_directory_queue.cleanup()
-		rate_limit_directory_callers.cleanup()
-		rate_limit_directory_caller.cleanup()
-		rate_limit_directory_answer.cleanup()
-		rate_limit_directory_answers.cleanup()
-		rate_limit_url.cleanup()
-		rate_limit_net_send.cleanup()
-		rate_limit_broadcast.cleanup()
-		// Keyed on values a caller chooses, so the map grows from remote
-		// input until swept. rate_limit_stream_client is keyed on the app
-		// AND the client address, so its ceiling is the address space.
-		rate_limit_directory_sync.cleanup()
-		rate_limit_directory_push.cleanup()
-		rate_limit_profile.cleanup()
-		rate_limit_entity_create.cleanup()
-		rate_limit_remote_caller.cleanup()
-		rate_limit_remote_entity.cleanup()
-		rate_limit_remote_stranger.cleanup()
-		rate_limit_stream_client.cleanup()
-		rate_limit_stream_outbound.cleanup()
-		// Keyed on an app id, so bounded by what is installed. Swept anyway:
-		// a list that covers most limiters invites the next reader to assume
-		// each omission was deliberate.
-		rate_limit_refusal_log.cleanup()
-		rate_limit_remote.cleanup()
-		rate_limit_remote_strangers.cleanup()
-		rate_limit_stream_app.cleanup()
+		ratelimit_sweep()
 	}
+}
+
+// ratelimit_sweep drops every limiter's expired entries, once a minute.
+func ratelimit_sweep() {
+	rate_limit_api.cleanup()
+	rate_limit_static.cleanup()
+	rate_limit_host.cleanup()
+	rate_limit_provoked.cleanup()
+	// Keyed on a host and an address a sender names, on a client's address
+	// or on a peer's, so each grows from remote input until swept.
+	network_unverified.cleanup()
+	rate_limit_webmention.cleanup()
+	rate_limit_websub.cleanup()
+	rate_limit_world_publish.cleanup()
+	rate_limit_world_gossip.cleanup()
+	rate_limit_world_inbound.cleanup()
+	account_login.cleanup()
+	account_shared.cleanup()
+	account_stepup.cleanup()
+	account_failures_sweep()
+	rate_limit_login.cleanup()
+	rate_limit_code.cleanup()
+	rate_limit_verification.cleanup()
+	rate_limit_verification_sender.cleanup()
+	rate_limit_p2p.cleanup()
+	rate_limit_pubsub_in.cleanup()
+	rate_limit_pubsub_host.cleanup()
+	rate_limit_pubsub_control.cleanup()
+	rate_limit_peer_request.cleanup()
+	rate_limit_record_relay.cleanup()
+	rate_limit_relay_probe.cleanup()
+	rate_limit_entry_withdraw.cleanup()
+	rate_limit_entity_request.cleanup()
+	rate_limit_entity_lookup.cleanup()
+	rate_limit_directory_request.cleanup()
+	rate_limit_directory_burst.cleanup()
+	rate_limit_directory_queue.cleanup()
+	rate_limit_directory_callers.cleanup()
+	rate_limit_directory_caller.cleanup()
+	rate_limit_directory_answer.cleanup()
+	rate_limit_directory_answers.cleanup()
+	rate_limit_url.cleanup()
+	rate_limit_net_send.cleanup()
+	rate_limit_broadcast.cleanup()
+	// Keyed on values a caller chooses, so the map grows from remote
+	// input until swept. rate_limit_stream_client is keyed on the app
+	// AND the client address, so its ceiling is the address space.
+	rate_limit_directory_sync.cleanup()
+	rate_limit_directory_push.cleanup()
+	rate_limit_profile.cleanup()
+	rate_limit_entity_create.cleanup()
+	rate_limit_remote_caller.cleanup()
+	rate_limit_remote_entity.cleanup()
+	rate_limit_remote_stranger.cleanup()
+	rate_limit_stream_client.cleanup()
+	rate_limit_stream_outbound.cleanup()
+	// Keyed on an app id, so bounded by what is installed. Swept anyway:
+	// a list that covers most limiters invites the next reader to assume
+	// each omission was deliberate.
+	rate_limit_refusal_log.cleanup()
+	rate_limit_remote.cleanup()
+	rate_limit_remote_strangers.cleanup()
+	rate_limit_stream_app.cleanup()
 }
 
 // account_stepup is the guessing gate for step-up re-authentication, keyed on

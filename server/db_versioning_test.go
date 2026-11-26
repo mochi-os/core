@@ -901,6 +901,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	jobs := schedule_ids_old()
 	db_upgrade_45()
 	check("db_upgrade_45.schedule", versioning_schema(jobs))
+	db_upgrade_46()
+	check("db_upgrade_46.sessions", versioning_schema(sessions))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],

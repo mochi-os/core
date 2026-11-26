@@ -113,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 45
+	schema_version = 46
 )
 
 // health_schema is the current shape of queue.db's health table, shared by
@@ -2262,6 +2262,8 @@ func db_upgrade() {
 			db_upgrade_44()
 		case 45:
 			db_upgrade_45()
+		case 46:
+			db_upgrade_46()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4790,6 +4792,27 @@ func db_upgrade_45() {
 		panic(fmt.Sprintf("Schema upgrade 45: %v", err))
 	}
 	schedule.stmts_close()
+}
+
+// db_upgrade_46 ends every session sessions.db holds, and the step-ups bound
+// to them. A token signed before db_upgrade_33 names its session by the cookie
+// itself in its readable `kid` header, and that step kept each such cookie
+// signing in, so the token, in an image address or a log, hands over a cookie
+// good until its session expires. When the step ran is kept nowhere, so the
+// sessions made before it cannot be told from those made since: every session
+// ends, and each person signs in once more. It runs before the server answers
+// any request, so a start cut short and run again ends no session made since.
+func db_upgrade_46() {
+	sessions := db_open("db/sessions.db")
+	for _, table := range []string{"sessions", "reauthentication"} {
+		found, err := sessions.exists("select 1 from sqlite_master where type='table' and name=?", table)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 46: %s lookup: %v", table, err))
+		}
+		if found {
+			sessions.exec("delete from " + table)
+		}
+	}
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

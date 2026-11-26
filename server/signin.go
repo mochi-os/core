@@ -1082,13 +1082,13 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	if signin_down(row) {
 		return sl_error(fn, "the account has been taken down")
 	}
-	data := account_data(row)
 	if feed != "" {
 		if !valid(feed, "entity") {
 			return sl_error(fn, "invalid feed")
 		}
-		data["home"] = feed
-		db_user_brief(user, "user").account_set(account, map[string]any{"data": json_encode(data)})
+		if err := db_user_brief(user, "user").account_data_set(account, map[string]any{"home": feed}); err != nil {
+			return sl_error(fn, "%v", err)
+		}
 	}
 	request_take("signin_consent", id)
 	code := &signin_request{ID: random_alphanumeric(40), Client: r.Client, Redirect: r.Redirect, Scope: r.Scope, State: r.State, Challenge: r.Challenge, Network: r.Network, Issuer: r.Issuer, Key: r.Key, Nonce: r.Nonce, Hint: user.UID + "/" + account}

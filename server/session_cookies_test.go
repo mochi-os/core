@@ -119,6 +119,47 @@ func TestSessionUpgradeKeepsCookiesSignedIn(t *testing.T) {
 	}
 }
 
+// A token minted before cookies were hashed names its session by the cookie
+// in its readable kid, and the hashing step kept that cookie signing in: the
+// next step ends every session and the step-ups bound to them, and a session
+// made after it signs in.
+func TestSessionUpgradeEndsTheSessionsTokensDisclosed(t *testing.T) {
+	app, _, _ := web_bearer_env(t)
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
+	cookie := random_alphanumeric(20)
+	sessions.exec("insert into sessions (user, code, secret, expires, created) values ('bearer-user', ?, 'upgrade-secret-01234567890123456', ?, ?)", cookie, now()+86400, now())
+	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values ('proof', 'bearer-user', ?, 'email', ?)", cookie, now()+300)
+	token := auth_create_app_token("bearer-user", cookie, app.id)
+	if token == "" {
+		t.Fatal("could not mint a token under the old session")
+	}
+	db_upgrade_33()
+	if kid := jwt_session(token); kid != cookie {
+		t.Fatalf("CONTROL: the old token's kid is %q, want the cookie", kid)
+	}
+	if user := user_by_login(jwt_session(token)); user == nil || user.UID != "bearer-user" {
+		t.Fatalf("CONTROL: after the hashing step the old token's kid signs in %v, want bearer-user", user)
+	}
+
+	db_upgrade_46()
+	if user := user_by_login(jwt_session(token)); user != nil {
+		t.Errorf("THE POINT: after the step the cookie an old token discloses signs in %s", user.UID)
+	}
+	if found, _ := sessions.exists("select 1 from reauthentication where id='proof'"); found {
+		t.Error("THE POINT: a step-up bound to an ended session survived the step")
+	}
+	later := login_create("bearer-user", "", "")
+	if user := user_by_login(later); user == nil || user.UID != "bearer-user" {
+		t.Errorf("a session made after the step signs in %v, want bearer-user", user)
+	}
+
+	// A sessions.db with neither table, as a bare install has, is left alone.
+	test_bare_directory(t)
+	db_upgrade_46()
+	db_upgrade_46()
+}
+
 // session_request_env serves the bearer tests' Starlark app at its own path
 // with a page and a script of its own, counting each lookup of a session
 // cookie (each writes sessions.accessed), for a signed-in user whose language

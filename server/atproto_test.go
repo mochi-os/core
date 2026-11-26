@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -2060,5 +2061,315 @@ func TestAtprotoSubscribeRepairs(t *testing.T) {
 	}
 	if strings.Join(kinds, " ") != "#identity #account #sync" {
 		t.Errorf("events = %v", kinds)
+	}
+}
+
+// TestAtprotoTakedownUnderTheWriter: a takedown waits for the repository's
+// writer, which an activation holds from reading the account to telling the
+// relays, so the two reach the stream in the order they were made.
+func TestAtprotoTakedownUnderTheWriter(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	events := len(stream_events(t, 0))
+	release := repository_lock(alice, "b1")
+	done := make(chan struct{})
+	go func() {
+		atproto_takedown(alice, account_hosted_get(alice, "b1"), true)
+		close(done)
+	}()
+	select {
+	case <-done:
+		release()
+		t.Fatal("THE POINT: the takedown was made while the repository's writer was held")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if atproto_down(account_hosted_get(alice, "b1")) || len(stream_events(t, 0)) != events {
+		release()
+		t.Fatal("THE POINT: the takedown changed the account or told the relays while the writer was held")
+	}
+	release()
+	<-done
+	if !atproto_down(account_hosted_get(alice, "b1")) {
+		t.Error("the takedown was not made once the writer was free")
+	}
+}
+
+// TestAtprotoTakedownStanding: a takedown changes the account's status alone,
+// whatever the row it is given held, so a deactivation made since stands; and
+// the relays are told the account's standing after it: restored while
+// deactivated, it is still not active.
+func TestAtprotoTakedownStanding(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	stale := account_hosted_get(alice, "b1")
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	atproto_takedown(alice, stale, true)
+	if row := account_hosted_get(alice, "b1"); !atproto_down(row) || !atproto_deactivated(row) {
+		t.Errorf("THE POINT: taken down from an earlier row, the account is down %v and deactivated %v", atproto_down(row), atproto_deactivated(row))
+	}
+	atproto_takedown(alice, stale, false)
+	if row := account_hosted_get(alice, "b1"); atproto_down(row) || !atproto_deactivated(row) {
+		t.Errorf("THE POINT: restored from an earlier row, the account is down %v and deactivated %v", atproto_down(row), atproto_deactivated(row))
+	}
+	if standing := xrpc_test_standing(t); standing == nil || standing.Active || standing.Status == nil || *standing.Status != "deactivated" {
+		t.Errorf("THE POINT: restored while deactivated, the relays are told %+v", standing)
+	}
+}
+
+// TestAtprotoAnnounceTakenDown: an account the repair listed as active and
+// that was taken down before its turn is not announced as active after the
+// takedown's event.
+func TestAtprotoAnnounceTakenDown(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	held := atproto_active()
+	if len(held) != 1 {
+		t.Fatalf("CONTROL: %d accounts active", len(held))
+	}
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), true)
+	events := len(stream_events(t, 0))
+	atproto_announce(held[0])
+	if n := len(stream_events(t, 0)) - events; n != 0 {
+		t.Errorf("THE POINT: an account taken down was announced after its takedown: %d events", n)
+	}
+}
+
+// TestAtprotoKeysAtOnce: a second replacement of the signing key waits for
+// the first to keep its key before naming one to the directory, so the key
+// the server keeps is the one the identity names.
+func TestAtprotoKeysAtOnce(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	held := keypair_get(alice, "b1", key_signing).Public
+	named := func() any {
+		methods, _ := plc.last(did)["verificationMethods"].(map[string]any)
+		return methods["atproto"]
+	}
+	// The writer held, the first replacement names its key and waits to
+	// keep it.
+	release := repository_lock(alice, "b1")
+	results := make(chan error, 2)
+	go func() { results <- atproto_keys_replaced(ctx, alice, "b1") }()
+	for deadline := time.Now().Add(10 * time.Second); named() == held; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("CONTROL: the first replacement did not reach the directory")
+		}
+	}
+	first := named()
+	go func() { results <- atproto_keys_replaced(ctx, alice, "b1") }()
+	time.Sleep(300 * time.Millisecond)
+	if second := named(); second != first {
+		release()
+		<-results
+		<-results
+		t.Fatalf("THE POINT: a second replacement named its key to the directory while the first's was not yet kept")
+	}
+	release()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if kept := keypair_get(alice, "b1", key_signing).Public; kept != named() || kept == first {
+		t.Errorf("THE POINT: the server keeps %s, the identity names %v, the first replacement named %v", kept, named(), first)
+	}
+}
+
+// TestAtprotoRecoveryAnswerLost: a recovery key the directory took but
+// answered as failed is kept all the same, since the identity lists it, and
+// its private half is given to the user: the identity no longer lists the key
+// kept before, so throwing the new one away would leave the user none.
+func TestAtprotoRecoveryAnswerLost(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	if _, err := api_account_key_recovery(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	plc.set(func(f *plc_fake) { f.lossy = true })
+	made, err := api_account_key_recovery(thread, fn, sl.Tuple{sl.String("b1")}, nil)
+	plc.set(func(f *plc_fake) { f.lossy = false })
+	if err != nil {
+		t.Fatalf("THE POINT: a recovery key the directory took, its answer lost: %v", err)
+	}
+	given := sl_decode_map(made)
+	public, _ := given["public"].(string)
+	if private, _ := given["private"].(string); private == "" {
+		t.Error("THE POINT: the private half was not given")
+	}
+	if kept := keypair_get(alice, "b1", key_recovery); kept == nil || kept.Public != public {
+		t.Errorf("THE POINT: the key kept = %+v, want %s", kept, public)
+	}
+	listed := false
+	for _, key := range object_strings(plc.last(did)["rotationKeys"]) {
+		listed = listed || key == public
+	}
+	if !listed {
+		t.Errorf("CONTROL: the identity does not list the new key: %v", plc.last(did)["rotationKeys"])
+	}
+}
+
+// TestAtprotoSyncReposPassedBy: a page of listRepos whose every row is passed
+// by - an identity registered with no repository - still answers, with a
+// cursor past it from which the next page goes on.
+func TestAtprotoSyncReposPassedBy(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	// The least identifier there can be, so it sorts first.
+	ghost := "did:plc:222222222222222222222222"
+	atproto_register(ghost, "ghost", alice)
+	w, page := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1")
+	if repos, _ := page["repos"].([]any); w.Code != http.StatusOK || page["cursor"] != ghost || len(repos) != 0 {
+		t.Errorf("THE POINT: a page passed by whole = %d %v", w.Code, page)
+	}
+	_, next := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost)
+	if repos, _ := next["repos"].([]any); len(repos) != 1 || repos[0].(map[string]any)["did"] != did {
+		t.Errorf("the page after = %v", next)
+	}
+}
+
+// TestAtprotoSyncRepoIdle: an archive to a client that stops reading gives up
+// once a write has waited git_idle, giving back its place among the
+// repository's readers and the read it holds open.
+func TestAtprotoSyncRepoIdle(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	// Some 8 MB of records, each its own, far past what the connection's
+	// buffers hold.
+	var ops []repository_operation
+	for i := range 4000 {
+		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3idle%04d", i), fmt.Sprintf("%04d %s", i, strings.Repeat("x", 2000))))
+	}
+	if _, err := repository_test_commit(alice, "b1", ops); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{}, 1)
+	server := git_band_serve(t, func(c *gin.Context) {
+		atproto_sync_repo(c)
+		done <- struct{}{}
+	})
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.(*net.TCPConn).SetReadBuffer(32 << 10)
+	if _, err := conn.Write([]byte("GET /pack?did=" + did + " HTTP/1.1\r\nHost: test\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	// The archive begins, and the client reads nothing more.
+	status := make([]byte, 12)
+	if _, err := io.ReadFull(conn, status); err != nil || string(status) != "HTTP/1.1 200" {
+		t.Fatalf("CONTROL: getRepo began %q %v", status, err)
+	}
+	started := time.Now()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("THE POINT: getRepo is still writing 15s after a 1s git_idle to a client that stopped reading")
+	}
+	if waited := time.Since(started); waited < 500*time.Millisecond {
+		t.Errorf("CONTROL: the archive ended %v after the client stopped reading, before any write waited", waited)
+	}
+	repository_readers_lock.Lock()
+	readers := repository_readers[repository_tree_key(alice, "b1")]
+	repository_readers_lock.Unlock()
+	if readers != 0 {
+		t.Errorf("THE POINT: %d places among the readers still taken", readers)
+	}
+}
+
+// TestRestoreBlueskyWaits: a Bluesky account restored onto this server's
+// domain while the directory cannot take the move keeps its keys, waiting
+// deactivated, and moves once the directory takes it; one whose answer was
+// lost moves at once; one the directory refuses for good is given up.
+func TestRestoreBlueskyWaits(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	ctx := context.Background()
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	// The account as it stood on a domain this server does not serve, its
+	// identity naming that domain's server, and none of her handles here.
+	away := func() {
+		t.Helper()
+		if err := plc_update(ctx, alice, "b1", did, func(op map[string]any) {
+			op["alsoKnownAs"] = []any{"at://alice.old.example"}
+			op["services"] = map[string]any{"atproto_pds": map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": atproto_endpoint("old.example")}}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"domain": "old.example"}); err != nil {
+			t.Fatal(err)
+		}
+		db_open("db/users.db").exec("delete from handles where user=?", alice.UID)
+		networks_database().exec("delete from actors")
+		networks_database().exec("delete from identities")
+	}
+	moved := func() bool {
+		row := account_hosted_get(alice, "b1")
+		services, _ := plc.last(did)["services"].(map[string]any)
+		pds, _ := services["atproto_pds"].(map[string]any)
+		user, _, _ := atproto_identity(did)
+		return row != nil && !atproto_deactivated(row) && account_data(row)["domain"] == "example.com" && row_string(row, "identifier") == "alice.example.com" && pds["endpoint"] == atproto_endpoint("example.com") && user != nil
+	}
+	due := func() {
+		networks_database().exec("update operations set next=0")
+		plc_resend(ctx)
+	}
+
+	away()
+	plc.set(func(f *plc_fake) { f.down = true })
+	restore_hosted(alice.UID)
+	row := account_hosted_get(alice, "b1")
+	if row == nil || !atproto_deactivated(row) || keypair_get(alice, "b1", key_rotation) == nil || account_data(row)["domain"] != "old.example" {
+		t.Fatalf("THE POINT: an account whose move the directory could not take = %v", row)
+	}
+	due()
+	if row := account_hosted_get(alice, "b1"); row == nil || !atproto_deactivated(row) {
+		t.Fatalf("THE POINT: tried again with the directory still failing, the account = %v", row)
+	}
+	plc.set(func(f *plc_fake) { f.down = false })
+	due()
+	if !moved() {
+		t.Errorf("THE POINT: once the directory took the move, the account = %v", account_hosted_get(alice, "b1"))
+	}
+	if n := networks_database().integer("select count(*) from operations where did=?", did); n != 0 {
+		t.Errorf("%d operations kept after the move", n)
+	}
+
+	away()
+	plc.set(func(f *plc_fake) { f.lossy = true })
+	restore_hosted(alice.UID)
+	plc.set(func(f *plc_fake) { f.lossy = false })
+	if !moved() {
+		t.Errorf("THE POINT: the move the directory took, its answer lost, left the account = %v", account_hosted_get(alice, "b1"))
+	}
+
+	away()
+	bluesky_plc = plc_refusing(t, plc).URL
+	restore_hosted(alice.UID)
+	if account_hosted_get(alice, "b1") != nil || keypair_get(alice, "b1", key_rotation) != nil {
+		t.Error("an account whose move the directory refused was kept")
 	}
 }

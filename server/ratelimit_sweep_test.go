@@ -8,6 +8,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -53,43 +54,80 @@ func TestCleanupRemovesExpiredEntries(t *testing.T) {
 }
 
 // TestEveryRateLimiterIsSwept: an unswept limiter decides exactly as a swept
-// one does and only its map grows, silently, so nothing else detects one. Reads
-// the source, since package variables cannot be enumerated at runtime.
+// one does and only its map grows, silently, so nothing else detects one.
+// Reads the source, since package variables cannot be enumerated at runtime:
+// a limiter declared in any file is swept by ratelimit_sweep, or by another
+// manager of its own.
 func TestEveryRateLimiterIsSwept(t *testing.T) {
-	source, err := os.ReadFile("ratelimit.go")
+	files, err := filepath.Glob("*.go")
 	if err != nil {
-		t.Fatalf("read ratelimit.go: %v", err)
+		t.Fatal(err)
 	}
-	text := string(source)
-
-	declared := regexp.MustCompile(`(?m)^\s*([a-z_0-9]+)\s*=\s*&rate_limiter\{`)
-	names := []string{}
-	for _, m := range declared.FindAllStringSubmatch(text, -1) {
-		names = append(names, m[1])
+	declared := regexp.MustCompile(`(?m)^\s*(?:var\s+)?([a-z_0-9]+)\s*=\s*&rate_limiter\{`)
+	names := map[string]string{}
+	sources := map[string]string{}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		sources[file] = string(source)
+		for _, m := range declared.FindAllStringSubmatch(string(source), -1) {
+			names[m[1]] = file
+		}
 	}
-	if len(names) < 10 {
+	if len(names) < 30 {
 		t.Fatalf("found only %d limiter declarations; the pattern has stopped matching", len(names))
 	}
 
-	start := strings.Index(text, "func ratelimit_manager()")
+	text := sources["ratelimit.go"]
+	start := strings.Index(text, "func ratelimit_sweep()")
 	if start < 0 {
-		t.Fatal("ratelimit_manager not found")
+		t.Fatal("ratelimit_sweep not found")
 	}
 	end := strings.Index(text[start:], "\n}")
 	if end < 0 {
-		t.Fatal("could not find the end of ratelimit_manager")
+		t.Fatal("could not find the end of ratelimit_sweep")
 	}
-	manager := text[start : start+end]
+	sweep := text[start : start+end]
 
+	elsewhere := ""
+	for file, source := range sources {
+		if file != "ratelimit.go" {
+			elsewhere += source
+		}
+	}
 	missing := []string{}
-	for _, name := range names {
-		if !strings.Contains(manager, name+".cleanup()") {
-			missing = append(missing, name)
+	for name, file := range names {
+		if !strings.Contains(sweep, name+".cleanup()") && !strings.Contains(elsewhere, name+".cleanup()") {
+			missing = append(missing, name+" ("+file+")")
 		}
 	}
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		t.Errorf("declared but never swept, so these maps grow until the process restarts: %s",
 			strings.Join(missing, ", "))
+	}
+}
+
+// TestNetworkUnverifiedSwept: a sender's share of a host, which a request
+// naming a key on a host made up for it adds, is dropped once its window has
+// passed, by the sweep the limiters' manager makes each minute.
+func TestNetworkUnverifiedSwept(t *testing.T) {
+	saved := network_unverified
+	network_unverified = &rate_limiter{entries: map[string]*rate_limit_entry{}, limit: 5, window: 60}
+	t.Cleanup(func() { network_unverified = saved })
+	network_unverified.allow("made-up.example|198.51.100.7")
+	network_unverified.allow("other.example|198.51.100.7")
+	network_unverified.entries["made-up.example|198.51.100.7"].reset = now() - 1
+	ratelimit_sweep()
+	if _, kept := network_unverified.entries["made-up.example|198.51.100.7"]; kept {
+		t.Error("THE POINT: a sender's share past its window survived the sweep")
+	}
+	if _, kept := network_unverified.entries["other.example|198.51.100.7"]; !kept {
+		t.Error("a share within its window was swept")
 	}
 }

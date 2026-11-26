@@ -1291,9 +1291,10 @@ func clients_profile_set(c *gin.Context, s *clients_session, person string, fiel
 			clients_error(c, http.StatusBadRequest, "M_INVALID_PARAM", "The picture must be an mxc address")
 			return
 		}
-		data := account_data(account_hosted_get(s.user, s.h.id))
-		data["avatar"] = value
-		db_user_brief(s.user, "user").account_set(s.h.id, map[string]any{"data": json_encode(data)})
+		if err := db_user_brief(s.user, "user").account_data_set(s.h.id, map[string]any{"avatar": value}); err != nil {
+			clients_error(c, http.StatusInternalServerError, "M_UNKNOWN", "The picture could not be kept")
+			return
+		}
 	default:
 		clients_error(c, http.StatusNotFound, "M_NOT_FOUND", "No such field")
 		return

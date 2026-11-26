@@ -1213,3 +1213,147 @@ func TestPushTrustsOnlyWhatReferencesReach(t *testing.T) {
 		t.Errorf("CONTROL: a branch on a commit the references reach was answered %q, want ok", status[again.String()])
 	}
 }
+
+// TestPushRefusesAFunnyReference: a push names references under refs/ alone,
+// and well-formed, as git's receive-pack requires. Anything else is a file
+// beside the repository's own, and CONFIG is the repository's config on a
+// case-insensitive filesystem. A name one level under refs/ may only be
+// deleted.
+func TestPushRefusesAFunnyReference(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "funny"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	push_default(t, user, "funny")
+	hash := push_object(t, user, "funny", []byte("funny"))
+	path := git_repo_path(user, test_app, "funny")
+	config, err := os.ReadFile(filepath.Join(path, "config"))
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+
+	fine := plumbing.NewBranchReferenceName("fine")
+	funny := []plumbing.ReferenceName{"CONFIG", "info/refs", "refs/funny", "refs/heads/a..b"}
+	commands := []*packp.Command{{Name: fine, Old: plumbing.ZeroHash, New: hash}}
+	for _, name := range funny {
+		commands = append(commands, &packp.Command{Name: name, Old: plumbing.ZeroHash, New: hash})
+	}
+	status := push_send(t, user, "funny", commands...)
+	if status[fine.String()] != "ok" {
+		t.Fatalf("CONTROL: a well-formed branch beside them was answered %q, want ok", status[fine.String()])
+	}
+	for _, name := range funny {
+		if status[name.String()] != "funny refname" {
+			t.Errorf("THE POINT: creating %s was answered %q, want funny refname", name, status[name.String()])
+		}
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		t.Fatalf("read the repository: %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Name() == "CONFIG" {
+			t.Error("THE POINT: the push wrote a file called CONFIG beside the repository's config")
+		}
+	}
+	if after, _ := os.ReadFile(filepath.Join(path, "config")); !bytes.Equal(after, config) {
+		t.Errorf("the push changed the repository's config:\n%s", after)
+	}
+
+	// As git allows, a one-level name is deleted, here one not present.
+	status = push_send_pack(t, user, "funny", nil, &packp.Command{Name: "refs/funny", Old: hash, New: plumbing.ZeroHash})
+	if status["refs/funny"] != "reference does not exist" {
+		t.Errorf("deleting refs/funny was answered %q, want reference does not exist", status["refs/funny"])
+	}
+}
+
+// TestPushRefusesACreateTakingAnotherReferencesPlace: a create whose name
+// differs from a reference's only in case is that reference's file on a
+// case-insensitive filesystem, where a collaborator's loose tag then stands in
+// for the owner's packed one and is theirs; and a reference whose name is a
+// folder of another's cannot be stored beside it, here or by a client fetching
+// both. Each is refused as git refuses it, whether the other is packed, is
+// loose or comes in the same push, and a name the push frees goes.
+func TestPushRefusesACreateTakingAnotherReferencesPlace(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "taken"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	push_default(t, user, "taken")
+	first := push_object(t, user, "taken", []byte("first"))
+	second := push_object(t, user, "taken", []byte("second"))
+	path := git_repo_path(user, test_app, "taken")
+	// The owner's tags as git_tags_pack leaves them: packed, no loose file.
+	packed := "# pack-refs with: peeled fully-peeled sorted \n" +
+		first.String() + " refs/tags/café\n" +
+		first.String() + " refs/tags/v1.0\n" +
+		first.String() + " refs/tags/w/x\n"
+	if err := os.WriteFile(filepath.Join(path, "packed-refs"), []byte(packed), 0644); err != nil {
+		t.Fatalf("write packed-refs: %v", err)
+	}
+	loose := plumbing.NewBranchReferenceName("topic")
+	if status := push_send(t, user, "taken", &packp.Command{Name: loose, Old: plumbing.ZeroHash, New: first}); status[loose.String()] != "ok" {
+		t.Fatalf("CONTROL: the owner's branch was answered %q, want ok", status[loose.String()])
+	}
+	writers_mode(t, user, "taken", git_writers_creator)
+	alice := &User{UID: "u2", Identity: &Entity{ID: writers_alice}}
+
+	for _, test := range []struct {
+		name  plumbing.ReferenceName
+		other string
+	}{
+		{"refs/tags/V1.0", "refs/tags/v1.0"},
+		{"refs/tags/café", "refs/tags/café"},
+		{"refs/tags/v1.0/x", "refs/tags/v1.0"},
+		{"refs/tags/V1.0/x", "refs/tags/v1.0"},
+		{"refs/tags/w", "refs/tags/w/x"},
+		{"refs/heads/Topic", "refs/heads/topic"},
+		{"refs/heads/topic/x", "refs/heads/topic"},
+	} {
+		want := "'" + test.other + "' exists; cannot create '" + test.name.String() + "'"
+		status := writers_statuses(push_report_by(t, user, alice, "taken", push_pack(t), &packp.Command{Name: test.name, Old: plumbing.ZeroHash, New: second}))
+		if status[test.name.String()] != want {
+			t.Errorf("THE POINT: a collaborator's create of %s was answered %q, want %q", test.name, status[test.name.String()], want)
+		}
+		if creator := writers_creator(t, user, "taken", test.name); creator != "" {
+			t.Errorf("the refused create of %s recorded %q as its creator", test.name, creator)
+		}
+	}
+	reference, err := push_store(t, user, "taken").Reference(plumbing.NewTagReferenceName("v1.0"))
+	if err != nil || reference.Hash() != first {
+		t.Errorf("the owner's packed tag after the refused creates: %v %v", reference, err)
+	}
+
+	// Beside the owner's references, a name in another case's folder goes.
+	beside := plumbing.ReferenceName("refs/tags/W/y")
+	if status := writers_statuses(push_report_by(t, user, alice, "taken", push_pack(t), &packp.Command{Name: beside, Old: plumbing.ZeroHash, New: second})); status[beside.String()] != "ok" {
+		t.Errorf("CONTROL: a collaborator's create of %s was answered %q, want ok", beside, status[beside.String()])
+	}
+
+	// The push's own creates count.
+	status := push_send(t, user, "taken",
+		&packp.Command{Name: "refs/tags/a", Old: plumbing.ZeroHash, New: first},
+		&packp.Command{Name: "refs/tags/a/b", Old: plumbing.ZeroHash, New: first},
+		&packp.Command{Name: "refs/tags/B", Old: plumbing.ZeroHash, New: first},
+		&packp.Command{Name: "refs/tags/b", Old: plumbing.ZeroHash, New: first})
+	if status["refs/tags/a"] != "ok" || status["refs/tags/B"] != "ok" {
+		t.Fatalf("CONTROL: the push's first creates were answered %q", status)
+	}
+	if want := "'refs/tags/a' exists; cannot create 'refs/tags/a/b'"; status["refs/tags/a/b"] != want {
+		t.Errorf("THE POINT: a create under a reference the same push made was answered %q, want %q", status["refs/tags/a/b"], want)
+	}
+	if want := "'refs/tags/B' exists; cannot create 'refs/tags/b'"; status["refs/tags/b"] != want {
+		t.Errorf("THE POINT: a create differing in case from one the same push made was answered %q, want %q", status["refs/tags/b"], want)
+	}
+
+	// And its deletes free a name, the delete coming after a create.
+	status = push_send(t, user, "taken",
+		&packp.Command{Name: "refs/tags/c", Old: plumbing.ZeroHash, New: first},
+		&packp.Command{Name: "refs/tags/v1.0", Old: first, New: plumbing.ZeroHash},
+		&packp.Command{Name: "refs/tags/v1.0/x", Old: plumbing.ZeroHash, New: first})
+	for _, name := range []string{"refs/tags/c", "refs/tags/v1.0", "refs/tags/v1.0/x"} {
+		if status[name] != "ok" {
+			t.Errorf("THE POINT: %s in a push freeing refs/tags/v1.0 was answered %q, want ok", name, status[name])
+		}
+	}
+}

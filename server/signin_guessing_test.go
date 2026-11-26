@@ -180,10 +180,10 @@ func TestFailuresAreForgotten(t *testing.T) {
 // failures table are swept with the login gates, so a penalty decays and the
 // map does not keep every account that ever mistyped a code.
 func TestRatelimitManagerSweepsEveryAccountGate(t *testing.T) {
-	body := function_body(t, "ratelimit.go", "func ratelimit_manager(")
+	body := function_body(t, "ratelimit.go", "func ratelimit_sweep(")
 	for _, call := range []string{"account_login.cleanup()", "account_shared.cleanup()", "account_stepup.cleanup()", "account_failures_sweep()"} {
 		if !strings.Contains(body, call) {
-			t.Errorf("THE POINT: ratelimit_manager does not call %s", call)
+			t.Errorf("THE POINT: ratelimit_sweep does not call %s", call)
 		}
 	}
 }

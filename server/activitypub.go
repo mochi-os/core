@@ -1139,8 +1139,8 @@ func activitypub_visible(c *gin.Context, db *DB, user *User, a *actor, object_ro
 // names, and the key is the actor's both ways (activitypub_key_owner), the
 // actor on the key's host. Empty for a request unsigned or not so signed.
 // What is fetched to tell is charged as a stranger's doing. The answer is kept
-// on the request, so a collection of several objects checks the signature,
-// and charges a refused one, once.
+// on the request, so a collection of several objects checks the signature
+// once.
 func activitypub_requester(c *gin.Context) string {
 	if kept, checked := c.Get("activitypub_requester"); checked {
 		requester, _ := kept.(string)
@@ -1157,31 +1157,27 @@ func activitypub_signer(c *gin.Context) string {
 		return ""
 	}
 	ctx := network_sender(c.Request.Context(), rate_limit_client_ip(c))
+	defer network_settled(ctx)
 	if domain_ours(activitypub_host(c)) {
 		ctx = activitypub_server_signing(ctx, activitypub_host(c))
 	}
 	verified := map[string]string{}
-	asked := ""
 	fetch := func(ctx context.Context, key_id string, fresh bool) (string, error) {
-		asked = key_id
 		public, err := signature_key_fetch(ctx, key_id, fresh)
 		if err == nil {
 			verified[key_id] = public
 		}
 		return public, err
 	}
-	// A request refused for its key or its signature is charged to the
-	// sender's share of the stranger budget (network_failed); one that could
-	// not be checked for now is not.
+	// Each request the check makes takes a unit of the sender's share of the
+	// stranger budget for its host (network_unverified), given back for the
+	// host of the key the signature verifies with, before its owner is read.
 	key_id, err := signature_verify(ctx, c.Request, nil, fetch)
 	if err != nil {
-		var limited *RateLimitError
-		if asked != "" && !errors.As(err, &limited) && !resolve_transient(err) {
-			network_failed(ctx, activitypub_host_of(asked))
-		}
 		debug("ActivityPub request for %s not signed as anyone: %v", c.Request.URL.Path, err)
 		return ""
 	}
+	network_verified(ctx, activitypub_host_of(key_id))
 	public := verified[key_id]
 	owner, claimed, err := signature_key_owner(ctx, key_id, public)
 	requester := owner
@@ -1192,7 +1188,6 @@ func activitypub_signer(c *gin.Context) string {
 		return ""
 	}
 	if owned, _ := activitypub_key_owner(ctx, key_id, public, requester); !owned {
-		network_failed(ctx, activitypub_host_of(key_id))
 		return ""
 	}
 	return requester
@@ -1439,8 +1434,13 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// all the same, so the answer says nothing of who follows whom. Whatever
 	// the inbox fetches, anyone may have asked for: it is charged to a budget
 	// of its own for the host, and each sending address has its share of it,
-	// spent by what is refused (network_sender).
+	// each request taking a unit given back once the activity verifies as the
+	// host's own (network_sender), so what does not verify spends it. A
+	// signature that verifies with a key the host serves is the host's own
+	// doing, whoever it names, so the units come back then, before the key's
+	// owner is read.
 	base := network_sender(c.Request.Context(), rate_limit_client_ip(c))
+	defer network_settled(base)
 	targets, followers := []*actor{}, []*actor{}
 	if a != nil {
 		targets = append(targets, a)
@@ -1483,7 +1483,9 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// everyone, is proof enough to forget them, though not to hand the apps
 	// what they sent. Unchecked, it is taken and dropped either way, as one
 	// for an actor nobody here knows is, so the answer says nothing of who
-	// follows whom.
+	// follows whom. The asking is the sender's doing, and takes its unit of
+	// their share as any of their requests does; one that could not be asked
+	// for now is put off, as a key that could not be read is.
 	departed := kind == "Delete" && activitypub_actor_of(activity["object"]) == remote
 	unchecked := func(err error) {
 		if activitypub_deferred(c, err) {
@@ -1493,7 +1495,11 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 		if domain_ours(activitypub_host(c)) {
 			asking = activitypub_server_signing(asking, activitypub_host(c))
 		}
-		if activitypub_gone(asking, remote) {
+		gone, failure := activitypub_gone(asking, remote)
+		if failure != nil && activitypub_deferred(c, failure) {
+			return
+		}
+		if gone {
 			for _, target := range append(targets, followers...) {
 				if target_user, _ := actor_account(target.ID); target_user != nil {
 					activitypub_forget(target_user, target.ID, remote)
@@ -1506,6 +1512,9 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 		c.AbortWithStatus(http.StatusAccepted)
 	}
 	key_id, err := signature_verify(ctx, c.Request, body, fetch)
+	if err == nil && activitypub_host_of(key_id) == host {
+		network_verified(base, host)
+	}
 	if err != nil && departed {
 		unchecked(err)
 		return
@@ -1528,7 +1537,6 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	if err != nil {
 		debug("ActivityPub inbox refused %s from %s: %v", kind, remote, err)
 		if !activitypub_deferred(c, err) {
-			network_failed(base, host)
 			respond_error(c, http.StatusUnauthorized, "signature", "errors.signature_invalid", nil)
 		}
 		return
@@ -1553,7 +1561,6 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	}
 	if !owned {
 		debug("ActivityPub inbox refused %s: key %s is not %s's", kind, key_id, remote)
-		network_failed(base, host)
 		respond_error(c, http.StatusUnauthorized, "signature", "errors.signature_invalid", nil)
 		return
 	}
@@ -2049,12 +2056,18 @@ func activitypub_dispatch(ctx context.Context, user *User, a *actor, remote stri
 	case "Move":
 		// A person the account follows has moved: the follow goes to where
 		// they went, once their new identity names the old one as its own,
-		// and the apps hear of it to follow suit.
+		// and the apps hear of it to follow suit. One whose new identity
+		// could not be read for now is put off, as their server sends it
+		// once.
 		target := activitypub_actor_of(activity["target"])
 		if activitypub_actor_of(activity["object"]) != remote || target == "" || target == remote {
 			return nil
 		}
-		if following_move(ctx, user, a.ID, remote, target) {
+		moved, err := following_move(ctx, user, a.ID, remote, target)
+		if err != nil {
+			return err
+		}
+		if moved {
 			inbound_add(user, a.ID, remote, kind, body)
 		}
 	case "Flag":
@@ -2121,11 +2134,18 @@ func activitypub_forget(user *User, account string, remote string) {
 
 // activitypub_gone says whether a remote actor's server answers that the
 // actor is gone (410). A 404 is not taken for it: a live server answers one
-// in passing, behind a restart or a moved host.
-func activitypub_gone(ctx context.Context, remote string) bool {
+// in passing, behind a restart or a moved host. The error is why the server
+// could not be asked, or answer, for now.
+func activitypub_gone(ctx context.Context, remote string) (bool, error) {
 	_, err := resolve_fetch(ctx, remote, "application/activity+json, application/ld+json")
 	var refusal *resolve_refusal
-	return errors.As(err, &refusal) && refusal.Status == http.StatusGone
+	if errors.As(err, &refusal) && refusal.Status == http.StatusGone {
+		return true, nil
+	}
+	if err != nil && resolve_transient(err) {
+		return false, err
+	}
+	return false, nil
 }
 
 // activitypub_community_flagged says whether a Flag is addressed to a

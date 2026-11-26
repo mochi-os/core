@@ -7,6 +7,7 @@
 package main
 
 import (
+	"mime"
 	"net/url"
 	"regexp"
 	"slices"
@@ -82,13 +83,50 @@ func content_headers(c *gin.Context, kind string, name string, inline []string) 
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Content-Security-Policy", content_policy)
 	c.Header("Content-Disposition", disposition)
+	// The type it goes as, set before the body's writer, which keeps a type
+	// already set: never an ActivityPub document's (media_served), so bytes a
+	// user stored cannot pass as an actor or a key on the host serving them.
+	c.Header("Content-Type", media_served(kind))
 }
 
 // content_type_base strips parameters and casing from a content type, so
-// "IMAGE/SVG+XML; charset=utf-8" compares equal to "image/svg+xml".
+// "IMAGE/SVG+XML; charset=utf-8" compares equal to "image/svg+xml". A value a
+// browser may read as some other type answers "", which no list admits: one
+// holding a comma, which a browser splits into several types and takes the
+// last valid one of, one that does not parse, and one whose type or subtype is
+// not an HTTP token, which a browser discards and then sniffs the body.
 func content_type_base(content_type string) string {
+	if strings.Contains(content_type, ",") {
+		return ""
+	}
+	if _, _, err := mime.ParseMediaType(content_type); err != nil {
+		return ""
+	}
 	base, _, _ := strings.Cut(content_type, ";")
-	return strings.ToLower(strings.TrimSpace(base))
+	base = strings.Trim(base, " \t\r\n")
+	kind, subtype, found := strings.Cut(base, "/")
+	if !found || !content_type_token(kind) || !content_type_token(subtype) {
+		return ""
+	}
+	return strings.ToLower(base)
+}
+
+// content_type_token reports whether value is an HTTP token: one or more
+// letters, digits and the symbols RFC 9110 allows in one.
+func content_type_token(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		character := value[i]
+		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' {
+			continue
+		}
+		if !strings.ContainsRune("!#$%&'*+-.^_`|~", rune(character)) {
+			return false
+		}
+	}
+	return true
 }
 
 // svg_sanitize removes dangerous elements and attributes from SVG content.

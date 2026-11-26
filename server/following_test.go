@@ -406,6 +406,43 @@ func TestActivityPubFollowing(t *testing.T) {
 	}
 }
 
+// TestActivityPubMovePutOff: a Move whose new identity cannot be read for now
+// is put off, the follow where it was, rather than dropped, as the person's
+// server sends it once; sent again once it can be read, it is acted on.
+func TestActivityPubMovePutOff(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	following_documents(t, bob)
+	db := db_user(alice, "user")
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, ?, 'https://example.com/~f1/follows/x', 1, 1)", bob.id, bob.inbox)
+	follows_index(alice, "", "")
+	answered := resolve_fetch
+	down := true
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == "https://remote.example/u/carol" && down {
+			return nil, &resolve_refusal{Status: http.StatusServiceUnavailable}
+		}
+		return answered(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = answered })
+	move := map[string]any{"@context": activitystreams, "id": "https://remote.example/moves/3", "type": "Move", "actor": bob.id, "object": bob.id, "target": "https://remote.example/u/carol"}
+	if w := signed_post(t, bob, "/~/inbox", move, nil); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a Move whose new identity could not be read for now: %d, want put off", w.Code)
+	}
+	if found, _ := db.exists("select 1 from following where account='f1' and actor=?", bob.id); !found {
+		t.Error("a Move put off moved the follow")
+	}
+	down = false
+	resolve_lock.Lock()
+	resolve_cache = map[string]resolve_entry{}
+	resolve_lock.Unlock()
+	if w := signed_post(t, bob, "/~/inbox", move, nil); w.Code != http.StatusAccepted {
+		t.Errorf("the Move sent again: %d", w.Code)
+	}
+	if found, _ := db.exists("select 1 from following where account='f1' and actor='https://remote.example/u/carol'"); !found {
+		t.Error("THE POINT: the Move sent again once its new identity could be read was not acted on")
+	}
+}
+
 // TestActivityPubFeatured: the featured collection holds the objects the apps
 // name as pinned, as documents, and nothing an app does not name.
 func TestActivityPubFeatured(t *testing.T) {

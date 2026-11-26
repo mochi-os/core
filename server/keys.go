@@ -1534,6 +1534,5 @@ func api_account_key_recovery(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	if err := atproto_recovery_added(thread_context(t), user, row["id"].(string), public); err != nil {
 		return sl_error(fn, "%v", refuse(http.StatusBadGateway, "errors.recovery_not_listed", map[string]any{"reason": refusal_reason(err)}))
 	}
-	keypair_recovery_keep(user, row["id"].(string), public)
 	return sl_encode(map[string]any{"public": public, "private": private}), nil
 }

@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -47,6 +48,7 @@ import (
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
+	"golang.org/x/net/publicsuffix"
 )
 
 // websub_lease is the life, in seconds, core asks for and grants a
@@ -67,9 +69,18 @@ var websub_retries = []time.Duration{30 * time.Second, 5 * time.Minute}
 
 // websub_poll is how often the hub's queue is looked at unprompted, for the
 // deliveries waiting to be tried again; websub_workers is how many deliveries
-// are made at once, one to a host at a time.
+// are made at once, one to a host at a time, and websub_topic_workers how
+// many of them may be one topic's, so the subscribers of a topic that are slow
+// to answer leave the other workers to every other topic.
 var websub_poll = 30 * time.Second
 var websub_workers = 4
+var websub_topic_workers = 2
+
+// websub_timeout bounds a request to a hub, or to a subscriber checking its
+// intent; websub_delivery_timeout a delivery, which a callback slow to
+// answer holds a worker for.
+var websub_timeout = 30 * time.Second
+var websub_delivery_timeout = 10 * time.Second
 
 // websub_topic_maximum is the most subscribers a topic takes, and
 // websub_host_maximum the most of them whose callbacks are at one host.
@@ -177,9 +188,9 @@ func websub_declares(user *User, a *App, functions ...string) bool {
 }
 
 // websub_send makes one request on the protocol's behalf, through the host
-// policy, and answers its status and the start of its body.
-func websub_send(user *User, method string, target string, kind string, body []byte, headers map[string]string) (int, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// policy, within a time, and answers its status and the start of its body.
+func websub_send(user *User, timeout time.Duration, method string, target string, kind string, body []byte, headers map[string]string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var reader io.Reader
 	if body != nil {
@@ -222,7 +233,7 @@ func websub_ask(row map[string]any, mode string) error {
 		form.Set("hub.secret", row_string(row, "secret"))
 		form.Set("hub.lease_seconds", strconv.Itoa(websub_lease))
 	}
-	status, answer, err := websub_send(user, http.MethodPost, row_string(row, "hub"), "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+	status, answer, err := websub_send(user, websub_timeout, http.MethodPost, row_string(row, "hub"), "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
 	if err != nil {
 		return err
 	}
@@ -390,14 +401,23 @@ func websub_room_values(topic string, callback string, host string) []any {
 	return []any{topic, callback, topic, t, websub_topic_maximum, topic, host, t, websub_host_maximum}
 }
 
-// websub_host is a callback's host, in lower case, as subscribers are counted
-// by.
+// websub_host is the host subscribers are counted by, and one delivery at a
+// time is made to: the name a callback's host is registered under, as the
+// transport writes it (url_host), so the names under one domain count as
+// one; a host that is an address, or itself a public suffix, as it is.
 func websub_host(callback string) string {
 	u, err := url.Parse(callback)
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Hostname())
+	host := url_host(u.Hostname())
+	if host == "" || net.ParseIP(host) != nil {
+		return host
+	}
+	if registered, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil {
+		return registered
+	}
+	return host
 }
 
 // websub_intake takes a request to subscribe to, or unsubscribe from, a topic
@@ -466,7 +486,7 @@ func websub_intent(user *User, mode string, topic string, callback string, secre
 		query.Set("hub.lease_seconds", strconv.FormatInt(lease, 10))
 	}
 	u.RawQuery = query.Encode()
-	status, answer, err := websub_send(user, http.MethodGet, u.String(), "", nil, nil)
+	status, answer, err := websub_send(user, websub_timeout, http.MethodGet, u.String(), "", nil, nil)
 	if err != nil || status < 200 || status >= 300 || answer != challenge {
 		debug("WebSub subscriber %s did not confirm %s of %s", callback, mode, topic)
 		return
@@ -507,7 +527,9 @@ func websub_announce(topic string) {
 
 // websub_distribute asks the app for a topic's document, keeps it once as an
 // edition, and queues it for each subscriber whose lease runs in place of an
-// edition still waiting for them, so each is sent the feed as it now is.
+// edition still waiting for them, so each is sent the feed as it now is. A
+// delivery already failing keeps its attempts, its wait and its age, so a
+// publish does not begin a callback's retries again.
 func websub_distribute(topic string) {
 	db := networks_database()
 	row, _ := db.row("select * from topics where topic=?", topic)
@@ -536,7 +558,7 @@ func websub_distribute(topic string) {
 	}
 	edition, t := uid(), now()
 	db.exec("insert into editions (id, topic, type, content, created) values (?, ?, ?, ?, ?)", edition, topic, kind, content, t)
-	db.exec("insert into dispatches (topic, callback, host, edition, next, created) select topic, callback, host, ?, ?, ? from subscribers where topic=? and expires>? on conflict(topic, callback) do update set host=excluded.host, edition=excluded.edition, attempts=0, next=excluded.next, created=excluded.created", edition, t, t, topic, t)
+	db.exec("insert into dispatches (topic, callback, host, edition, next, created) select topic, callback, host, ?, ?, ? from subscribers where topic=? and expires>? on conflict(topic, callback) do update set host=excluded.host, edition=excluded.edition, next=case when dispatches.attempts=0 then excluded.next else dispatches.next end, created=case when dispatches.attempts=0 then excluded.created else dispatches.created end", edition, t, t, topic, t)
 	db.exec("delete from editions where topic=? and id!=? and not exists (select 1 from dispatches where edition=editions.id)", topic, edition)
 	websub_wake()
 }
@@ -569,9 +591,9 @@ const websub_claim_time = 600
 
 var websub_working sync.Mutex
 
-// websub_work sends the hub's due deliveries, websub_workers at once and one
-// to a host at a time, until none is left that may be sent now, and answers
-// once all are made.
+// websub_work sends the hub's due deliveries, websub_workers at once, one to
+// a host at a time and websub_topic_workers of a topic at a time, until none
+// is left that may be sent now, and answers once all are made.
 func websub_work() {
 	if !networks_development {
 		return
@@ -579,7 +601,8 @@ func websub_work() {
 	websub_working.Lock()
 	defer websub_working.Unlock()
 	var lock sync.Mutex
-	busy := map[string]bool{}
+	hosts := map[string]bool{}
+	topics := map[string]int{}
 	var wait sync.WaitGroup
 	for range websub_workers {
 		wait.Add(1)
@@ -587,9 +610,10 @@ func websub_work() {
 			defer wait.Done()
 			for {
 				lock.Lock()
-				d := websub_claim(busy)
+				d := websub_claim(hosts, topics)
 				if d != nil {
-					busy[d.host] = true
+					hosts[d.host] = true
+					topics[d.topic]++
 				}
 				lock.Unlock()
 				if d == nil {
@@ -597,7 +621,11 @@ func websub_work() {
 				}
 				websub_deliver(d)
 				lock.Lock()
-				delete(busy, d.host)
+				delete(hosts, d.host)
+				topics[d.topic]--
+				if topics[d.topic] <= 0 {
+					delete(topics, d.topic)
+				}
 				lock.Unlock()
 			}
 		}()
@@ -606,24 +634,29 @@ func websub_work() {
 }
 
 // websub_claim takes the earliest due delivery to a host not being sent to,
-// moving it on by websub_claim_time, or answers nil when there is none.
-func websub_claim(busy map[string]bool) *websub_dispatch {
-	db := networks_database()
+// of a topic not sending websub_topic_workers already, moving it on by
+// websub_claim_time, or answers nil when there is none. The queue is read in
+// the order of when each is due, from the first that may be sent, so a claim
+// reads past only the deliveries of the hosts and topics being sent to.
+func websub_claim(hosts map[string]bool, topics map[string]int) *websub_dispatch {
 	t := now()
-	hosts, _ := db.rows("select host from dispatches where next<=? group by host order by min(next) limit ?", t, len(busy)+1)
-	for _, h := range hosts {
-		host := row_string(h, "host")
-		if busy[host] {
-			continue
-		}
-		claimed := t + websub_claim_time
-		row, _ := db.row("update dispatches set next=? where rowid=(select rowid from dispatches where host=? and next<=? order by next limit 1) returning topic, callback, edition, attempts", claimed, host, t)
-		if row == nil {
-			continue
-		}
-		return &websub_dispatch{topic: row_string(row, "topic"), callback: row_string(row, "callback"), host: host, edition: row_string(row, "edition"), attempts: int(row_int(row, "attempts")), claimed: claimed}
+	claimed := t + websub_claim_time
+	query, values := "select rowid from dispatches where next<=?", []any{t}
+	for host := range hosts {
+		query += " and host!=?"
+		values = append(values, host)
 	}
-	return nil
+	for topic, sending := range topics {
+		if sending >= websub_topic_workers {
+			query += " and topic!=?"
+			values = append(values, topic)
+		}
+	}
+	row, _ := networks_database().row("update dispatches set next=? where rowid=("+query+" order by next limit 1) returning topic, callback, host, edition, attempts", append([]any{claimed}, values...)...)
+	if row == nil {
+		return nil
+	}
+	return &websub_dispatch{topic: row_string(row, "topic"), callback: row_string(row, "callback"), host: row_string(row, "host"), edition: row_string(row, "edition"), attempts: int(row_int(row, "attempts")), claimed: claimed}
 }
 
 // websub_deliver sends a subscriber the edition queued for them, signed with
@@ -631,13 +664,13 @@ func websub_claim(busy map[string]bool) *websub_dispatch {
 // client error; the subscriber dropped too when they answer gone; tried again
 // after each of websub_retries on any other failure, or later without an
 // attempt counted when the host's budget is spent. A delivery a later publish
-// queued again meanwhile is left for the newer edition. An edition no
+// queued again meanwhile, with a newer edition, is left for it. An edition no
 // delivery waits for any more is let go.
 func websub_deliver(d *websub_dispatch) {
 	db := networks_database()
-	match := []any{d.topic, d.callback, d.claimed}
+	match := []any{d.topic, d.callback, d.claimed, d.edition}
 	done := func() {
-		db.exec("delete from dispatches where topic=? and callback=? and next=?", match...)
+		db.exec("delete from dispatches where topic=? and callback=? and next=? and edition=?", match...)
 	}
 	defer db.exec("delete from editions where id=? and not exists (select 1 from dispatches where edition=?)", d.edition, d.edition)
 	subscriber, _ := db.row("select secret from subscribers where topic=? and callback=? and expires>?", d.topic, d.callback, now())
@@ -658,7 +691,7 @@ func websub_deliver(d *websub_dispatch) {
 		mac.Write(body)
 		headers["X-Hub-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	status, _, err := websub_send(user, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
+	status, _, err := websub_send(user, websub_delivery_timeout, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
 	var limited *RateLimitError
 	var refusal *host_refusal
 	switch {
@@ -670,30 +703,54 @@ func websub_deliver(d *websub_dispatch) {
 	case err == nil && status >= 400 && status < 500 && status != http.StatusTooManyRequests:
 		done()
 	case errors.As(err, &limited):
-		db.exec("update dispatches set next=? where topic=? and callback=? and next=?", append([]any{now() + int64(limited.Retry) + 1}, match...)...)
+		db.exec("update dispatches set next=? where topic=? and callback=? and next=? and edition=?", append([]any{now() + int64(limited.Retry) + 1}, match...)...)
 	case errors.As(err, &refusal):
 		done()
 	case d.attempts >= len(websub_retries):
 		debug("WebSub delivery of %s to %s abandoned: %d %v", d.topic, d.callback, status, err)
 		done()
 	default:
-		db.exec("update dispatches set attempts=?, next=? where topic=? and callback=? and next=?", append([]any{d.attempts + 1, now() + int64(websub_retries[d.attempts]/time.Second)}, match...)...)
+		db.exec("update dispatches set attempts=?, next=? where topic=? and callback=? and next=? and edition=?", append([]any{d.attempts + 1, now() + int64(websub_retries[d.attempts]/time.Second)}, match...)...)
 	}
 }
 
 // === Upkeep ===
 
+// websub_tending is how often websub_tend's round is made.
+var websub_tending = time.Hour
+
 // websub_manager sends the hub's deliveries as they are queued and every
-// websub_poll, and hourly renews the subscriptions here before their leases
-// end, asks again of hubs that never checked, and lets go of what has
-// lapsed.
+// websub_poll, and every websub_tending, on a round of its own that no
+// delivery holds up, renews the subscriptions here before their leases end,
+// asks again of hubs that never checked, and lets go of what has lapsed.
 func websub_manager() {
+	websub_run(context.Background())
+}
+
+// websub_run is websub_manager's work, until ctx ends and both its rounds
+// have stopped.
+func websub_run(ctx context.Context) {
+	tending := make(chan struct{})
+	defer func() { <-tending }()
+	go func() {
+		defer close(tending)
+		tend := time.NewTicker(websub_tending)
+		defer tend.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tend.C:
+				websub_tend()
+			}
+		}
+	}()
 	poll := time.NewTicker(websub_poll)
-	tend := time.NewTicker(time.Hour)
+	defer poll.Stop()
 	for {
 		select {
-		case <-tend.C:
-			websub_tend()
+		case <-ctx.Done():
+			return
 		case <-poll.C:
 		case <-websub_wakeup:
 		}
@@ -702,7 +759,8 @@ func websub_manager() {
 }
 
 // websub_tend is the hourly round of websub_manager. A delivery queued a day
-// ago is given up, as is an edition no delivery has waited for since an hour.
+// ago is given up, as is an edition no delivery has waited for since an hour;
+// a failing one a publish queued again keeps the day of its first.
 func websub_tend() {
 	if !networks_development {
 		return

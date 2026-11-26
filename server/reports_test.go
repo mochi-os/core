@@ -574,6 +574,42 @@ func TestServerBlockEndsFollowsAtTheirServer(t *testing.T) {
 	}
 }
 
+// TestServerBlockCopiesByKey: a server block finds the person's copies
+// through the copies' key, among the objects on their host however its
+// address goes on (a port, another scheme), not by reading every copy: a copy
+// of theirs of an object on another host, which the inbox never keeps, is
+// not among those read; another person's copies on the same host stay.
+func TestServerBlockCopiesByKey(t *testing.T) {
+	_, bob := create_activitypub_test_env(t)
+	carol := "https://remote.example/u/carol"
+	copies := networks_database()
+	for _, object := range []string{bob.id + "/notes/1", "https://remote.example:8443/notes/2", "http://remote.example/notes/3", "https://elsewhere.example/notes/4"} {
+		copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", object, bob.id, now())
+	}
+	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", carol+"/notes/1", carol, now())
+	if err := server_blocked_add(bob.id); err != nil {
+		t.Fatal(err)
+	}
+	rows, _ := copies.rows("select object from copies where actor=?", bob.id)
+	if len(rows) != 1 || row_string(rows[0], "object") != "https://elsewhere.example/notes/4" {
+		t.Errorf("THE POINT: the blocked person's copies left %v, want only the one no host range holds", rows)
+	}
+	if found, _ := copies.exists("select 1 from copies where actor=?", carol); !found {
+		t.Error("a copy of another person's on the same host was dropped")
+	}
+	plan, err := copies.rows("explain query plan "+copies_delete, "https://remote.example", "https://remote.examplf", bob.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ""
+	for _, row := range plan {
+		text += row_string(row, "detail") + "\n"
+	}
+	if !strings.Contains(text, "USING INDEX sqlite_autoindex_copies_1") || strings.Contains(text, "SCAN copies") {
+		t.Errorf("THE POINT: a person's copies are found by %s", text)
+	}
+}
+
 // TestServerBlockRestoreTellsNoOne: the blocks applied to a user.db a restore
 // brought leave out the blocked people, and tell their servers nothing, as
 // the follows are still the old server's accounts' until the restore makes

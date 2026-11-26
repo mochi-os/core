@@ -1997,16 +1997,13 @@ func xmpp_hosted_share(a *xmpp_account, shared bool) {
 	db := db_user(a.user, "user")
 	defer db.close()
 	if row := account_hosted_get(a.user, a.id); row != nil {
-		data, _ := row["data"].(map[string]any)
-		if data == nil {
-			data = map[string]any{}
+		var hidden any
+		if !shared {
+			hidden = true
 		}
-		if shared {
-			delete(data, "hidden")
-		} else {
-			data["hidden"] = true
+		if err := db.account_data_set(a.id, map[string]any{"hidden": hidden}); err != nil {
+			warn("XMPP account %s: presence sharing not kept: %v", a.id, err)
 		}
-		db.account_set(a.id, map[string]any{"data": json_encode(data)})
 	}
 	xmpp_mochi_update(a.user.UID)
 }

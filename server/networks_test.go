@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -596,16 +597,21 @@ func TestNetworkStrangerShare(t *testing.T) {
 }
 
 // TestNetworkSenderShare: a sender - an inbox POST or a signed GET - is held
-// to their share by what was refused, not by every lookup: one whose lookups
-// all verify spends the host's budget for strangers alone, one refused their
-// share of times is held back from the host, and another address is not.
+// to their share by what does not verify, not by every lookup: each request a
+// sender's request makes takes a unit of the share before it is made, and the
+// request that verifies as the host's own gives back what it took, its later
+// requests to the host taking nothing, so the host's own server is held by
+// the host's budget for strangers alone; one never verifying is held back
+// once it has asked its share of times, and another address is not; a request
+// the host's budget refuses gives its unit back, as never made; a visitor's
+// lookup takes nothing of the sender's share.
 func TestNetworkSenderShare(t *testing.T) {
 	create_activitypub_test_env(t)
-	saved, saved_failures, saved_share := rate_limit_provoked, network_failures, network_share
+	saved, saved_unverified, saved_share := rate_limit_provoked, network_unverified, network_share
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
-	network_failures = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
 	network_share = 2
-	t.Cleanup(func() { rate_limit_provoked, network_failures, network_share = saved, saved_failures, saved_share })
+	t.Cleanup(func() { rate_limit_provoked, network_unverified, network_share = saved, saved_unverified, saved_share })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(server.Close)
 	host := url_host(strings.Split(strings.TrimPrefix(server.URL, "http://"), ":")[0])
@@ -618,34 +624,305 @@ func TestNetworkSenderShare(t *testing.T) {
 		}
 		return err
 	}
+	taken := func(address string) int {
+		network_unverified.lock.Lock()
+		defer network_unverified.lock.Unlock()
+		if entry := network_unverified.entries[host+"|"+address]; entry != nil {
+			return entry.count
+		}
+		return 0
+	}
 	var limited *RateLimitError
 	one := network_sender(context.Background(), "198.51.100.1")
-	for i := range 4 {
+	for i := range 2 {
 		if err := send(one); err != nil {
-			t.Fatalf("THE POINT: lookup %d of a sender whose lookups verify: %v, want only the host's budget to hold them", i, err)
+			t.Fatalf("lookup %d of a sender, within their share: %v", i, err)
+		}
+	}
+	if err := send(one); !errors.As(err, &limited) || !strings.Contains(err.Error(), "198.51.100.1") {
+		t.Errorf("THE POINT: a lookup past the share, before the request verifies: %v, want held back", err)
+	}
+	network_verified(one, host)
+	if got := taken("198.51.100.1"); got != 0 {
+		t.Errorf("THE POINT: a request that verified still holds %d of its share", got)
+	}
+	for i := range 2 {
+		if err := send(one); err != nil {
+			t.Fatalf("THE POINT: lookup %d of a request verified as the host's: %v, want only the host's budget to hold it", i, err)
 		}
 	}
 	if err := send(one); !errors.As(err, &limited) || strings.Contains(err.Error(), "198.51.100.1") {
 		t.Errorf("past the host's budget for strangers: %v, want the host's refusal", err)
 	}
 
+	network_settled(one)
+
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
 	two := network_sender(context.Background(), "198.51.100.2")
-	network_failed(two, host)
 	if err := send(two); err != nil {
-		t.Errorf("a sender refused once, under their share: %v", err)
+		t.Errorf("a sender's first lookup: %v", err)
 	}
-	network_failed(two, host)
-	if err := send(two); !errors.As(err, &limited) || !strings.Contains(err.Error(), "198.51.100.2") {
-		t.Errorf("THE POINT: a sender refused their share of times: %v, want held back", err)
+	network_settled(two)
+	another := network_sender(context.Background(), "198.51.100.2")
+	if err := send(another); err != nil {
+		t.Errorf("another request's lookup from the address, within its share: %v", err)
 	}
-	if err := send(network_sender(context.Background(), "198.51.100.3")); err != nil {
+	network_settled(another)
+	started := time.Now()
+	last := network_sender(context.Background(), "198.51.100.2")
+	if err := send(last); !errors.As(err, &limited) || !strings.Contains(err.Error(), "198.51.100.2") || limited.Retry <= int(network_share_wait/time.Second) {
+		t.Errorf("THE POINT: requests from one address that asked their share of times unverified: %v, want held back for the share's minute", err)
+	}
+	if waited := time.Since(started); waited > network_share_wait/2 {
+		t.Errorf("THE POINT: a request whose address spent its share waited %v, want refused at once", waited)
+	}
+	network_settled(last)
+	other := network_sender(context.Background(), "198.51.100.3")
+	if err := send(other); err != nil {
 		t.Errorf("another address after one was held back: %v", err)
 	}
-	network_failed(network_stranger(context.Background(), "198.51.100.4"), host)
-	network_failed(network_stranger(context.Background(), "198.51.100.4"), host)
-	if network_failures.exhausted(host + "|198.51.100.4") {
-		t.Error("a visitor's lookup was charged as a sender's refusal")
+	network_settled(other)
+
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	three := network_sender(context.Background(), "198.51.100.5")
+	if err := send(three); err != nil {
+		t.Fatalf("a lookup within the host's budget: %v", err)
+	}
+	if err := send(three); !errors.As(err, &limited) || strings.Contains(err.Error(), "198.51.100.5") {
+		t.Errorf("past the host's budget: %v, want the host's refusal", err)
+	}
+	if got := taken("198.51.100.5"); got != 1 {
+		t.Errorf("THE POINT: a lookup the host's budget refused kept its unit: %d taken, want 1", got)
+	}
+	network_settled(three)
+
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 4, window: 60}
+	visitor := network_stranger(context.Background(), "198.51.100.4")
+	send(visitor)
+	network_verified(visitor, host)
+	if got := taken("198.51.100.4"); got != 0 {
+		t.Errorf("a visitor's lookup took %d of a sender's share", got)
+	}
+}
+
+// TestNetworkSenderShareWaits: requests from one address past its share while
+// others are under way wait for one of them to end rather than being refused:
+// those that verify let the next through, and those that end without leave
+// their units spent, which refuses the waiting at once for the share's
+// minute. A request holding units never waits, the waiting are bounded in
+// number and in time, and a request already ended spends what it takes at
+// once.
+func TestNetworkSenderShareWaits(t *testing.T) {
+	create_activitypub_test_env(t)
+	saved, saved_unverified, saved_wait, saved_waiting := rate_limit_provoked, network_unverified, network_share_wait, network_share_waiting
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	network_share_wait = 3 * time.Second
+	t.Cleanup(func() {
+		rate_limit_provoked, network_unverified, network_share_wait, network_share_waiting = saved, saved_unverified, saved_wait, saved_waiting
+	})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			<-release
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	host := url_host(strings.Split(strings.TrimPrefix(server.URL, "http://"), ":")[0])
+	send := func(ctx context.Context, path string) error {
+		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL+path, nil)
+		response, err := network_request(ctx, nil, "", request, 0)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	var limited *RateLimitError
+
+	// Six at once from one address with a share of two, each verifying.
+	errs := make([]error, 6)
+	var wait sync.WaitGroup
+	for i := range errs {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ctx := network_sender(context.Background(), "198.51.100.20")
+			defer network_settled(ctx)
+			if errs[i] = send(ctx, "/key"); errs[i] == nil {
+				network_verified(ctx, host)
+			}
+		}()
+	}
+	wait.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("THE POINT: request %d of six at once that all verify, on a share of two: %v, want each to wait its turn", i+1, err)
+		}
+	}
+
+	// Six at once that never verify: two ask, the rest are refused once
+	// those two have ended, not after the whole wait.
+	started := time.Now()
+	for i := range errs {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ctx := network_sender(context.Background(), "198.51.100.21")
+			defer network_settled(ctx)
+			errs[i] = send(ctx, "/key")
+		}()
+	}
+	wait.Wait()
+	refused := 0
+	for _, err := range errs {
+		if errors.As(err, &limited) {
+			refused++
+			if limited.Retry <= int(network_share_wait/time.Second) {
+				t.Errorf("a request refused once the share was spent was told to come back in %ds, want the share's minute", limited.Retry)
+			}
+		}
+	}
+	if refused != 4 {
+		t.Errorf("THE POINT: six at once that never verify, on a share of two: %d refused, want 4 (%v)", refused, errs)
+	}
+	if waited := time.Since(started); waited >= network_share_wait {
+		t.Errorf("THE POINT: those waiting on requests that ended unverified waited %v, want refused when they ended", waited)
+	}
+
+	// A request holding a unit never waits: with the share full of its own
+	// and another's under way, its next request is refused at once.
+	held := network_sender(context.Background(), "198.51.100.22")
+	if err := send(held, "/key"); err != nil {
+		t.Fatalf("a first request: %v", err)
+	}
+	blocking := network_sender(context.Background(), "198.51.100.22")
+	go send(blocking, "/hold")
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		network_pending.lock.Lock()
+		n := network_pending.held[host+"|198.51.100.22"]
+		network_pending.lock.Unlock()
+		if n == 2 {
+			break
+		}
+	}
+	started = time.Now()
+	if err := send(held, "/key"); !errors.As(err, &limited) {
+		t.Errorf("a request holding a unit asking again on a full share: %v, want refused", err)
+	}
+	if waited := time.Since(started); waited > network_share_wait/2 {
+		t.Errorf("THE POINT: a request holding a unit waited %v for the share, want refused at once", waited)
+	}
+
+	// One new request waits for those under way, up to the wait, and is told
+	// to come back after it; past the waiting allowed, one is refused at once.
+	network_share_waiting = 1
+	network_share_wait = 300 * time.Millisecond
+	var waiting error
+	waited := make(chan time.Duration)
+	go func() {
+		ctx := network_sender(context.Background(), "198.51.100.22")
+		defer network_settled(ctx)
+		started := time.Now()
+		waiting = send(ctx, "/key")
+		waited <- time.Since(started)
+	}()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		network_pending.lock.Lock()
+		n := network_pending.waiting[host+"|198.51.100.22"]
+		network_pending.lock.Unlock()
+		if n == 1 {
+			break
+		}
+	}
+	started = time.Now()
+	past := network_sender(context.Background(), "198.51.100.22")
+	if err := send(past, "/key"); !errors.As(err, &limited) {
+		t.Errorf("a request past the waiting allowed: %v, want refused", err)
+	}
+	if took := time.Since(started); took > 200*time.Millisecond {
+		t.Errorf("THE POINT: a request past the waiting allowed waited %v, want refused at once", took)
+	}
+	network_settled(past)
+	if took := <-waited; took < 250*time.Millisecond || !errors.As(waiting, &limited) || limited.Retry != 1 {
+		t.Errorf("THE POINT: a request waiting on one that never ends: %v after %v, want refused after the wait and told to come back in a second, not the share's minute", waiting, took)
+	}
+	close(release)
+	network_settled(held)
+	network_settled(blocking)
+
+	// Ended, a request's units are spent at once: none is left under way.
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	ended := network_sender(context.Background(), "198.51.100.23")
+	network_settled(ended)
+	if err := send(ended, "/key"); err != nil {
+		t.Fatalf("a request after its handler ended, within the share: %v", err)
+	}
+	network_pending.lock.Lock()
+	under := network_pending.held[host+"|198.51.100.23"]
+	network_pending.lock.Unlock()
+	network_unverified.lock.Lock()
+	spent := network_unverified.entries[host+"|198.51.100.23"].count
+	network_unverified.lock.Unlock()
+	if under != 0 || spent != 1 {
+		t.Errorf("THE POINT: a request after its handler ended left %d under way and spent %d, want none under way and one spent", under, spent)
+	}
+}
+
+// TestNetworkRedirectsCharged: every redirect a request follows is a request
+// of its own to the host it goes to, charged to that host's budget: one on the
+// same host to the request's own key, one to another host to that host's, so
+// a server cannot send this server on to another uncounted.
+func TestNetworkRedirectsCharged(t *testing.T) {
+	create_activitypub_test_env(t)
+	saved := rate_limit_host
+	t.Cleanup(func() { rate_limit_host = saved })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/same":
+			http.Redirect(w, r, "/end", http.StatusFound)
+		case "/other":
+			http.Redirect(w, r, strings.Replace("http://"+r.Host, "127.0.0.1", "localhost", 1)+"/end", http.StatusFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	other := strings.Replace(server.URL, "127.0.0.1", "localhost", 1)
+	send := func(address string) error {
+		t.Helper()
+		request, _ := http.NewRequest("GET", address, nil)
+		response, err := network_request(context.Background(), nil, "", request, 3)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	var limited *RateLimitError
+
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	if err := send(server.URL + "/same"); err != nil {
+		t.Fatalf("a request redirected on its host, within the budget: %v", err)
+	}
+	if err := send(server.URL + "/end"); !errors.As(err, &limited) {
+		t.Errorf("THE POINT: a request after one redirected on the host spent its budget of two: %v, want refused", err)
+	}
+
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	if err := send(server.URL + "/other"); err != nil {
+		t.Fatalf("a request redirected to another host, within each budget: %v", err)
+	}
+	if err := send(other + "/end"); !errors.As(err, &limited) {
+		t.Errorf("THE POINT: a request to the host a redirect went to, its budget of one spent by it: %v, want refused", err)
+	}
+	if err := send(server.URL + "/other"); !errors.As(err, &limited) {
+		t.Errorf("a redirect whose own host's budget is spent: %v, want refused", err)
 	}
 }
 

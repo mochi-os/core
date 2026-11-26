@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -897,10 +898,11 @@ func TestActivityPubKeyUnavailable(t *testing.T) {
 
 // TestActivityPubSenderBurst: a large server's burst of new people, each
 // read once from the server's own address, is held by the host's budget
-// alone, however many come past a stranger's share; a sender at one address
-// whose signatures do not verify is held back from the host once refused its
-// share of times, the next new person they name answered as one to send
-// again.
+// alone, however many come past a stranger's share; forgeries that ask the
+// host nothing spend nothing of it; a sender at one address whose requests
+// ask the host and do not verify is held back from the host once they have
+// asked their share of times, the next new person they name answered as one
+// to send again.
 func TestActivityPubSenderBurst(t *testing.T) {
 	// The people's server is a real one, read through the limiters as any
 	// other server is, not the stand-in fetch the environment installs.
@@ -954,20 +956,333 @@ func TestActivityPubSenderBurst(t *testing.T) {
 		}
 	}
 
-	// Forgeries from the same address, each refused; the memory of the
-	// re-read each makes is let pass, so only what was refused holds the
-	// address back.
+	// Forgeries of a key held, from the same address, each refused: past the
+	// one re-read of the key, they ask the host nothing, so they spend
+	// nothing of the share. The memory of the re-read is let pass, so only
+	// the share could hold the address back.
 	forger := *first
 	forger.private = activitypub_server_private()
-	for i := range network_failures.limit {
+	for i := range network_unverified.limit + 3 {
 		if w := signed_post(t, &forger, "/~f1/inbox", follow_activity(&forger, fmt.Sprintf("%s/follows/forged%d", server.URL, i)), nil); w.Code != http.StatusUnauthorized {
 			t.Fatalf("forgery %d: %d, want refused", i, w.Code)
 		}
 		quiet()
 	}
+	after := person("after")
+	if w := signed_post(t, after, "/~f1/inbox", follow_activity(after, server.URL+"/follows/after"), nil); w.Code != http.StatusAccepted {
+		t.Errorf("THE POINT: a new person after forgeries that asked the host nothing: %d, want taken", w.Code)
+	}
+
+	// In a minute of their own, forgeries naming people the host does not
+	// have, each asking it once.
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: network_unverified.limit, window: network_unverified.window}
+	for i := range network_unverified.limit {
+		ghost := &remote_person{id: fmt.Sprintf("%s/u/ghost%d", server.URL, i), private: first.private}
+		ghost.key_id = ghost.id + "#main-key"
+		if w := signed_post(t, ghost, "/~f1/inbox", follow_activity(ghost, fmt.Sprintf("%s/follows/ghost%d", server.URL, i)), nil); w.Code != http.StatusUnauthorized {
+			t.Fatalf("ghost %d: %d, want refused", i, w.Code)
+		}
+	}
 	late := person("late")
 	if w := signed_post(t, late, "/~f1/inbox", follow_activity(late, server.URL+"/follows/late"), nil); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
-		t.Errorf("THE POINT: a new person named from an address refused its share of times: %d with Retry-After %q, want 429", w.Code, w.Header().Get("Retry-After"))
+		t.Errorf("THE POINT: a new person named from an address that asked its share of times unverified: %d with Retry-After %q, want 429", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+// TestActivityPubSenderConcurrent: requests from one address that all ask the
+// host at once ask it no more than the address's share between them, each
+// taking its unit before it asks; the rest are answered as ones to send
+// again.
+func TestActivityPubSenderConcurrent(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved := resolve_fetch
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		time.Sleep(300 * time.Millisecond)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	_, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := 25
+	codes := make([]int, sent)
+	var wait sync.WaitGroup
+	started := time.Now()
+	for i := range sent {
+		ghost := &remote_person{id: fmt.Sprintf("%s/u/ghost%d", server.URL, i), private: private}
+		ghost.key_id = ghost.id + "#main-key"
+		body := []byte(json_encode(follow_activity(ghost, fmt.Sprintf("%s/follows/%d", server.URL, i))))
+		r := httptest.NewRequest("POST", "https://example.com/~f1/inbox", bytes.NewReader(body))
+		r.Header.Set("Content-Type", activitypub_type)
+		if err := signature_sign(r, ghost.key_id, ghost.private, body); err != nil {
+			t.Fatal(err)
+		}
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = r
+			activitypub_route(c)
+			c.Writer.WriteHeaderNow()
+			codes[i] = w.Code
+		}()
+	}
+	wait.Wait()
+	if got := int(asked.Load()); got > network_unverified.limit {
+		t.Errorf("THE POINT: %d requests from one address at once asked the host %d times, past its share of %d", sent, got, network_unverified.limit)
+	}
+	deferred := 0
+	for _, code := range codes {
+		if code == http.StatusTooManyRequests {
+			deferred++
+		}
+	}
+	if deferred < sent-network_unverified.limit {
+		t.Errorf("%d of %d answered as ones to send again (%v)", deferred, sent, codes)
+	}
+	if took := time.Since(started); took >= network_share_wait {
+		t.Errorf("THE POINT: the requests past the share were answered after %v, want as soon as those asking had ended unverified", took)
+	}
+}
+
+// TestActivityPubSenderBurstAtOnce: a large server delivering a burst of new
+// people at once, from its one address, has every Follow taken: each request
+// past the address's share while the others are under way waits for one of
+// them to verify rather than being answered as one to send again, so the
+// share holds back only what does not verify.
+func TestActivityPubSenderBurstAtOnce(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved, saved_unverified := resolve_fetch, network_unverified
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	t.Cleanup(func() { network_unverified = saved_unverified })
+	var lock sync.Mutex
+	people := map[string]*remote_person{}
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		lock.Lock()
+		p := people[r.URL.Path]
+		lock.Unlock()
+		if p == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + p.id + `","type":"Person","preferredUsername":"` + strings.TrimPrefix(r.URL.Path, "/u/") + `","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+
+	sent := 10
+	codes := make([]int, sent)
+	requests := make([]*http.Request, sent)
+	for i := range sent {
+		public, private, err := key_generate(key_rsa)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("%s/u/burst%d", server.URL, i)
+		p := &remote_person{id: id, key_id: id + "#main-key", inbox: id + "/inbox", public: public, private: private}
+		lock.Lock()
+		people[fmt.Sprintf("/u/burst%d", i)] = p
+		lock.Unlock()
+		body := []byte(json_encode(follow_activity(p, fmt.Sprintf("%s/follows/%d", server.URL, i))))
+		r := httptest.NewRequest("POST", "https://example.com/~f1/inbox", bytes.NewReader(body))
+		r.Header.Set("Content-Type", activitypub_type)
+		if err := signature_sign(r, p.key_id, p.private, body); err != nil {
+			t.Fatal(err)
+		}
+		requests[i] = r
+	}
+	var wait sync.WaitGroup
+	for i, r := range requests {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = r
+			activitypub_route(c)
+			c.Writer.WriteHeaderNow()
+			codes[i] = w.Code
+		}()
+	}
+	wait.Wait()
+	for i, code := range codes {
+		if code != http.StatusAccepted {
+			t.Errorf("THE POINT: new person %d of %d from the server's own address, all at once: %d, want taken (%v)", i+1, sent, code, codes)
+			break
+		}
+	}
+	if got := int(asked.Load()); got != sent {
+		t.Errorf("the host was asked %d times for %d new people, want once each", got, sent)
+	}
+}
+
+// activitypub_test_separate serves a person whose key document is not their
+// actor's own, as some servers serve it, so confirming the key's owner reads
+// the actor's document too: a second request to the host. Fetched through the
+// limiters as any other server is, on a share of one unverified request.
+func activitypub_test_separate(t *testing.T, real func(context.Context, string, string) ([]byte, error)) (*remote_person, *atomic.Int32) {
+	t.Helper()
+	saved, saved_unverified := resolve_fetch, network_unverified
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	t.Cleanup(func() { network_unverified = saved_unverified })
+	public, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p *remote_person
+	asked := &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		w.Header().Set("Content-Type", activitypub_type)
+		switch r.URL.Path {
+		case "/u/separate/main-key":
+			w.Write([]byte(`{"@context":"https://w3id.org/security/v1","id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}`))
+		case "/u/separate":
+			w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + p.id + `","type":"Person","preferredUsername":"separate","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	id := server.URL + "/u/separate"
+	p = &remote_person{id: id, key_id: id + "/main-key", inbox: id + "/inbox", public: public, private: private}
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	return p, asked
+}
+
+// TestActivityPubSenderVerifiedBeforeOwner: a signature verifying with a key
+// the host serves is the host's own doing, so the address's share is given
+// back before the key's owner is read from the actor's document, which takes
+// nothing of it: on a share of one, an activity from a server whose key
+// document is not its actor's is taken.
+func TestActivityPubSenderVerifiedBeforeOwner(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, asked := activitypub_test_separate(t, real)
+	if w := signed_post(t, p, "/~f1/inbox", follow_activity(p, strings.TrimSuffix(p.id, "/u/separate")+"/follows/separate"), nil); w.Code != http.StatusAccepted {
+		t.Errorf("THE POINT: a Follow whose key's owner is read from a second document, on a share of one: %d, want taken", w.Code)
+	}
+	if got := asked.Load(); got != 2 {
+		t.Errorf("CONTROL: the host was asked %d times, want the key's document and the actor's", got)
+	}
+}
+
+// TestActivityPubSignerVerifiedBeforeOwner: the same for a signed GET: the
+// requester whose key's owner is read from a second document is known, on a
+// share of one.
+func TestActivityPubSignerVerifiedBeforeOwner(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, asked := activitypub_test_separate(t, real)
+	r := httptest.NewRequest("GET", "https://example.com/~f1/p1", nil)
+	r.Header.Set("Accept", activitypub_type)
+	if err := signature_sign(r, p.key_id, p.private, nil); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = r
+	if got := activitypub_signer(c); got != p.id {
+		t.Errorf("THE POINT: a signed GET whose key's owner is read from a second document, on a share of one: requester %q, want %q", got, p.id)
+	}
+	if got := asked.Load(); got != 2 {
+		t.Errorf("CONTROL: the host was asked %d times, want the key's document and the actor's", got)
+	}
+}
+
+// TestActivityPubDepartedCharged: an unchecked Delete of someone known here,
+// as a deleted person sends of themselves, has their server asked whether they
+// are gone on the sender's share: unsigned ones from one address ask it no
+// more than the share, the rest put off for when it may be asked, and the
+// host's budget is left to its own server, whose new follower's Follow is
+// taken.
+func TestActivityPubDepartedCharged(t *testing.T) {
+	real := resolve_fetch
+	alice, _ := create_activitypub_test_env(t)
+	saved := resolve_fetch
+	var lock sync.Mutex
+	asked := 0
+	people := map[string]*remote_person{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lock.Lock()
+		asked++
+		p := people[r.URL.Path]
+		lock.Unlock()
+		if p == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + p.id + `","type":"Person","preferredUsername":"new","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+
+	db := db_user(alice, "user")
+	sent := 30
+	codes := map[int]int{}
+	for i := range sent {
+		departed := fmt.Sprintf("%s/u/known%d", server.URL, i)
+		db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', ?, ?, '', 1)", departed, departed+"/inbox")
+		body := json_encode(map[string]any{"@context": activitystreams, "id": departed + "#delete", "type": "Delete", "actor": departed, "object": departed})
+		r := httptest.NewRequest("POST", "https://example.com/~f1/inbox", strings.NewReader(body))
+		r.Header.Set("Content-Type", activitypub_type)
+		r.RemoteAddr = "198.51.100.7:4000"
+		codes[activitypub_request(t, r).Code]++
+	}
+	if asked > network_unverified.limit {
+		t.Errorf("THE POINT: %d unsigned Deletes from one address asked the host %d times, past its share of %d", sent, asked, network_unverified.limit)
+	}
+	if codes[http.StatusTooManyRequests] != sent-network_unverified.limit {
+		t.Errorf("THE POINT: the Deletes that could not be checked for now were answered %v, want %d put off", codes, sent-network_unverified.limit)
+	}
+
+	public, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := server.URL + "/u/new"
+	p := &remote_person{id: id, key_id: id + "#main-key", inbox: id + "/inbox", public: public, private: private}
+	lock.Lock()
+	people["/u/new"] = p
+	lock.Unlock()
+	if w := signed_post(t, p, "/~f1/inbox", follow_activity(p, server.URL+"/follows/new"), nil); w.Code != http.StatusAccepted {
+		t.Errorf("THE POINT: the host's own server's new follower after a stranger's Deletes: %d, want taken", w.Code)
 	}
 }
 
@@ -2437,8 +2752,7 @@ func activitypub_addressed_env(t *testing.T) (*User, *remote_person, *remote_per
 // TestActivityPubFeaturedVisible: the featured collection lists a pinned post
 // only to a request that may see it as a post of its own: one for everyone to
 // anyone, one for followers to a follower who signs, one to a person to that
-// person; and a signature refused for its key is charged once for the
-// collection, not once for each post it would have shown.
+// person, and none of those to a signature whose key is not the person's.
 func TestActivityPubFeaturedVisible(t *testing.T) {
 	_, bob, carol, get := activitypub_addressed_env(t)
 	listed := func(p *remote_person) []string {
@@ -2485,18 +2799,7 @@ func TestActivityPubFeaturedVisible(t *testing.T) {
 	}
 	t.Cleanup(func() { resolve_fetch = saved })
 	if got := strings.Join(listed(&remote_person{id: bob.id, key_id: upload + "#key", private: mallory.private}), " "); got != "p1" {
-		t.Errorf("CONTROL: mallory's key as bob is shown the pins %q", got)
-	}
-	charged := 0
-	network_failures.lock.Lock()
-	for key, entry := range network_failures.entries {
-		if strings.HasPrefix(key, "remote.example|") {
-			charged += entry.count
-		}
-	}
-	network_failures.lock.Unlock()
-	if charged != 1 {
-		t.Errorf("THE POINT: a refused signature was charged %d times for one collection", charged)
+		t.Errorf("THE POINT: mallory's key as bob is shown the pins %q", got)
 	}
 }
 

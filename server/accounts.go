@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -673,27 +674,52 @@ func account_device(ptype string) bool {
 	return ptype == "browser" || ptype == "unifiedpush" || ptype == "fcm"
 }
 
-// account_set applies field changes to one account as a whole-row read-modify-write:
-// user-facing accounts persist through the accounts upsert, per-device rows update
-// in place. No-op if the account is absent.
+// account_set changes the columns of one account that updates names, in place,
+// and no other: a change of one column leaves what another writer changes
+// meanwhile in another as that writer left it. A column the accounts table
+// does not keep is ignored. No-op if the account is absent. The data column is
+// written whole; a change of some of its keys goes through account_data_set.
 func (db *DB) account_set(id string, updates map[string]any) {
-	row, _ := db.row("select id, type, label, identifier, data, created, verified, enabled, \"default\" from accounts where id=?", id)
-	if row == nil {
+	var set []string
+	var values []any
+	for _, column := range slices.Sorted(maps.Keys(updates)) {
+		if !slices.Contains(reg_accounts.payload, column) {
+			continue
+		}
+		set = append(set, q(column)+"=?")
+		values = append(values, updates[column])
+	}
+	if len(set) == 0 {
 		return
 	}
-	for k, v := range updates {
-		row[k] = v
+	db.exec("update accounts set "+strings.Join(set, ", ")+" where id=?", append(values, id)...)
+}
+
+// account_data_set sets keys of one account's data, and removes those given
+// nil, in one statement on the row as it stands: every other key keeps what
+// the row holds, so writers changing different keys at once each keep the
+// other's change, which data read earlier and written back whole would not.
+// A row with no data takes the keys alone.
+func (db *DB) account_data_set(id string, changes map[string]any) error {
+	var removed, set []any
+	for _, key := range slices.Sorted(maps.Keys(changes)) {
+		if value := changes[key]; value == nil {
+			removed = append(removed, "$."+key)
+		} else {
+			set = append(set, "$."+key, json_encode(value))
+		}
 	}
-	if ptype, _ := row["type"].(string); account_device(ptype) {
-		db.exec("update accounts set label=?, identifier=?, data=?, verified=?, enabled=?, \"default\"=? where id=?",
-			row["label"], row["identifier"], row["data"], row["verified"], row["enabled"], row["default"], id)
-		return
+	if len(removed) == 0 && len(set) == 0 {
+		return nil
 	}
-	db.row_write(reg_accounts, map[string]any{
-		"id": id, "type": row["type"], "label": row["label"], "identifier": row["identifier"],
-		"data": row["data"], "created": row["created"], "verified": row["verified"],
-		"enabled": row["enabled"], "default": row["default"],
-	})
+	expression := "coalesce(nullif(data, ''), '{}')"
+	if len(removed) > 0 {
+		expression = "json_remove(" + expression + strings.Repeat(", ?", len(removed)) + ")"
+	}
+	if len(set) > 0 {
+		expression = "json_set(" + expression + strings.Repeat(", ?, json(?)", len(set)/2) + ")"
+	}
+	return db.exec_e("update accounts set data="+expression+" where id=?", append(append(removed, set...), id)...)
 }
 
 // provider_placeholder returns a field's placeholder in the caller's language.
@@ -1391,14 +1417,13 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 			if len(labelers) > 20 {
 				return sl_error(fn, "too many labellers")
 			}
-			data := account_data(row)
+			var value any
 			if len(labelers) > 0 {
-				data["labelers"] = labelers
-			} else {
-				delete(data, "labelers")
+				value = labelers
 			}
-			encoded, _ := json.Marshal(data)
-			db.account_set(id, map[string]any{"data": string(encoded)})
+			if err := db.account_data_set(id, map[string]any{"labelers": value}); err != nil {
+				return sl_error(fn, "%v", err)
+			}
 
 		case "home":
 			// The feed a hosted account's posts from other apps land in, or
@@ -1411,13 +1436,13 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 			if feed != "" && !valid(feed, "entity") {
 				return sl_error(fn, "invalid feed")
 			}
-			data := account_data(row)
+			var value any
 			if feed != "" {
-				data["home"] = feed
-			} else {
-				delete(data, "home")
+				value = feed
 			}
-			db.account_set(id, map[string]any{"data": json_encode(data)})
+			if err := db.account_data_set(id, map[string]any{"home": value}); err != nil {
+				return sl_error(fn, "%v", err)
+			}
 
 		case "enabled":
 			var val int
@@ -1496,16 +1521,12 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 				i, _ := v.Int64()
 				on = i != 0
 			}
-			row, err := db.row("select data from accounts where id=?", id)
-			if err == nil && row != nil {
-				d := account_data(row)
-				if on {
-					d[key] = true
-				} else {
-					delete(d, key)
-				}
-				j, _ := json.Marshal(d)
-				db.account_set(id, map[string]any{"data": string(j)})
+			var value any
+			if on {
+				value = true
+			}
+			if err := db.account_data_set(id, map[string]any{key: value}); err != nil {
+				return sl_error(fn, "%v", err)
 			}
 			if key == "profile" {
 				shown = true
@@ -1522,7 +1543,7 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 			if row == nil || !account_group(row) {
 				return sl_error(fn, "only a group has %s", key)
 			}
-			d := account_data(row)
+			var set any
 			switch key {
 			case "summary", "page":
 				value, _ := sl.AsString(kv[1])
@@ -1530,10 +1551,8 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 				if len(value) > 5000 || (key == "page" && value != "" && !valid(value, "url")) {
 					return sl_error(fn, "invalid %s", key)
 				}
-				if value == "" {
-					delete(d, key)
-				} else {
-					d[key] = value
+				if value != "" {
+					set = value
 				}
 			case "moderators":
 				list, _ := kv[1].(*sl.List)
@@ -1552,9 +1571,7 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 					return sl_error(fn, "at most 100 moderators")
 				}
 				if len(moderators) > 0 {
-					d["moderators"] = moderators
-				} else {
-					delete(d, "moderators")
+					set = moderators
 				}
 			default:
 				on := false
@@ -1566,13 +1583,12 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 					on = i != 0
 				}
 				if on {
-					d[key] = true
-				} else {
-					delete(d, key)
+					set = true
 				}
 			}
-			j, _ := json.Marshal(d)
-			db.account_set(id, map[string]any{"data": string(j)})
+			if err := db.account_data_set(id, map[string]any{key: set}); err != nil {
+				return sl_error(fn, "%v", err)
+			}
 			changed = true
 
 		case "aliases":
@@ -1592,16 +1608,12 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 					aliases = append(aliases, r.ID)
 				}
 			}
-			row, err := db.row("select data from accounts where id=?", id)
-			if err == nil && row != nil {
-				d := account_data(row)
-				if len(aliases) > 0 {
-					d["aliases"] = aliases
-				} else {
-					delete(d, "aliases")
-				}
-				j, _ := json.Marshal(d)
-				db.account_set(id, map[string]any{"data": string(j)})
+			var value any
+			if len(aliases) > 0 {
+				value = aliases
+			}
+			if err := db.account_data_set(id, map[string]any{"aliases": value}); err != nil {
+				return sl_error(fn, "%v", err)
 			}
 			changed = true
 
@@ -1610,23 +1622,10 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 			// to write back the canonical path-only endpoint that
 			// embeds the just-allocated account id.
 			endpoint, _ := sl.AsString(kv[1])
-			row, err := db.row("select data from accounts where id=?", id)
-			if err == nil && row != nil {
-				raw, _ := row["data"].(string)
-				var d map[string]any
-				if raw != "" {
-					json.Unmarshal([]byte(raw), &d)
-				}
-				if d == nil {
-					d = make(map[string]any)
-				}
-				d["endpoint"] = endpoint
-				j, _ := json.Marshal(d)
-				// Route through account_set so the write respects the account's type
-				// (device rows update in place, user-facing rows go through the
-				// whole-row upsert) rather than a raw column update.
-				db.account_set(id, map[string]any{"data": string(j), "identifier": endpoint})
+			if err := db.account_data_set(id, map[string]any{"endpoint": endpoint}); err != nil {
+				return sl_error(fn, "%v", err)
 			}
+			db.account_set(id, map[string]any{"identifier": endpoint})
 		}
 	}
 

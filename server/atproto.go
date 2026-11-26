@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -295,14 +296,16 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	if err != nil {
 		return err
 	}
-	data["did"] = did
+	changes := map[string]any{"did": did}
 	if apex {
-		data["apex"] = true
+		changes["apex"] = true
 	}
-	encoded, _ := json.Marshal(data)
 	db := db_user(user, "user")
 	defer db.close()
-	db.account_set(id, map[string]any{"data": string(encoded), "identifier": address})
+	if err := db.account_data_set(id, changes); err != nil {
+		return err
+	}
+	db.account_set(id, map[string]any{"identifier": address})
 	atproto_register(did, id, user)
 	r := repository_create(user, id, did)
 
@@ -467,8 +470,12 @@ func atproto_profile_write(ctx context.Context, user *User, id string) error {
 // and the identity told of it, and only once the directory has taken it is
 // the key kept, a commit signed with it sent and the stream told the identity
 // changed, so relays read it again. Until then the key the identity names
-// goes on signing; one the directory refuses is never kept.
+// goes on signing; one the directory refuses is never kept. One change of the
+// identity is made at a time (plc_hold), so a second replacement does not
+// name its key to the directory while the first is yet to keep its own.
 func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
+	unlock := plc_hold(user, id)
+	defer unlock()
 	row := account_hosted_get(user, id)
 	if row == nil || repository_get(user, id) == nil {
 		return fmt.Errorf("no such account")
@@ -524,10 +531,16 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 // atproto_recovery_added puts the recovery key the user has just made among
 // the identity's rotation keys in place of the one core kept, where that one
 // stood, or else just above the server's own; every other key the identity
-// lists stays as it is. The key is not kept yet, so it is given here.
+// lists stays as it is. Once the identity lists it the key is kept, in the
+// same change of the identity (plc_hold); an answer lost on its way back
+// leaves the identity listing it all the same, and it is kept as if the
+// answer had come.
 func atproto_recovery_added(ctx context.Context, user *User, id string, recovery string) error {
+	unlock := plc_hold(user, id)
+	defer unlock()
 	row := account_hosted_get(user, id)
-	if row == nil || atproto_did(row) == "" {
+	did := atproto_did(row)
+	if row == nil || did == "" {
 		return fmt.Errorf("account has no identity")
 	}
 	rotation := keypair_get(user, id, key_rotation)
@@ -538,9 +551,17 @@ func atproto_recovery_added(ctx context.Context, user *User, id string, recovery
 	if held := keypair_get(user, id, key_recovery); held != nil {
 		kept = held.Public
 	}
-	return plc_update(ctx, user, id, atproto_did(row), func(op map[string]any) {
+	err := plc_update(ctx, user, id, did, func(op map[string]any) {
 		op["rotationKeys"] = plc_recovery(object_strings(op["rotationKeys"]), kept, recovery, rotation.Public)
 	})
+	if err != nil {
+		last, _, unread := plc_fresh(ctx, did)
+		if unread != nil || !slices.Contains(object_strings(last["rotationKeys"]), recovery) {
+			return err
+		}
+	}
+	keypair_recovery_keep(user, id, recovery)
+	return nil
 }
 
 // atproto_notified is when a commit on each domain last asked the relays to
@@ -725,8 +746,15 @@ func atproto_repair_soon() {
 
 // atproto_announce puts an account on the stream again as it stands: its
 // identity, that it is active, and its latest commit as a #sync, from which a
-// relay that lacks it reads its repository.
+// relay that lacks it reads its repository. Under the repository's writer,
+// from the account as it stands then, so one taken down or deactivated since
+// it was listed is not announced as active after the event that told so.
 func atproto_announce(a atproto_held) {
+	release := repository_lock(a.r.user, a.r.account)
+	defer release()
+	if row := account_hosted_get(a.r.user, a.r.account); row == nil || atproto_status(row) != "" {
+		return
+	}
 	blocks, rev, err := repository_head(context.Background(), a.r.user, a.r.account)
 	if err != nil {
 		debug("Bluesky account %s not announced: %v", a.did, err)
@@ -1332,18 +1360,49 @@ func atproto_resolve_handle(c *gin.Context) {
 	atproto_error(c, http.StatusBadRequest, "HandleNotFound")
 }
 
-// atproto_refused answers for a repository the owner has taken down, and
-// says so; false for one that is served.
+// atproto_refused answers for a repository the owner has taken down, or that
+// is deactivated, and says so; false for one that is served. Who reads is
+// asked only of a deactivated repository (atproto_withheld).
 func atproto_refused(c *gin.Context, row map[string]any) bool {
+	if atproto_down(row) || !atproto_deactivated(row) {
+		return atproto_withheld(c, row, nil)
+	}
+	reader, ok := atproto_reader(c)
+	return !ok || atproto_withheld(c, row, reader)
+}
+
+// atproto_withheld answers for a repository withheld from a reader, and says
+// so: one the owner has taken down from everyone, the account itself too,
+// and one deactivated from all but the account itself and the server's
+// administrator, as Bluesky's own data server serves them. Reader is nil for
+// anyone.
+func atproto_withheld(c *gin.Context, row map[string]any, reader *xrpc_session) bool {
 	if atproto_down(row) {
 		atproto_error(c, http.StatusBadRequest, "RepoTakendown")
 		return true
 	}
-	if atproto_deactivated(row) {
+	if atproto_deactivated(row) && !atproto_own(reader, row) && (reader == nil || !reader.user.administrator()) {
 		atproto_error(c, http.StatusBadRequest, "RepoDeactivated")
 		return true
 	}
 	return false
+}
+
+// atproto_reader is the session a read anyone may make presents: nil, and
+// true, for a request presenting none, which reads as anyone does; else the
+// session, checked as every session of a client is (xrpc_authorize), or
+// false once the request is refused for the one it presents.
+func atproto_reader(c *gin.Context) (*xrpc_session, bool) {
+	if c.GetHeader("Authorization") == "" {
+		return nil, true
+	}
+	reader := xrpc_authorize(c, xrpc_level_none, "")
+	return reader, reader != nil
+}
+
+// atproto_own says whether a reader is the repository's own account.
+func atproto_own(reader *xrpc_session, row map[string]any) bool {
+	return reader != nil && reader.did != "" && reader.did == atproto_did(row)
 }
 
 // atproto_describe_repo describes a repository: its handle, identifier and
@@ -1433,15 +1492,34 @@ func atproto_limit(c *gin.Context, fallback int, maximum int) int {
 }
 
 // atproto_sync_repo answers the whole repository as an archive, written as it
-// is read; a few at once for each repository.
+// is read; a few at once for each repository, and one deactivated to the
+// account itself and the administrator alone (atproto_withheld). Each write
+// waits at most git_idle for the client to take it, as a git pack's does, so
+// a client that stops reading gives back its place and the read it holds
+// open.
 func atproto_sync_repo(c *gin.Context) {
 	user, row, r := atproto_repository(c.Query("did"))
 	if r == nil || r.head == "" {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
 	}
-	if atproto_refused(c, row) {
+	reader, ok := atproto_reader(c)
+	if !ok || atproto_withheld(c, row, reader) {
 		return
+	}
+	// The account's own export holds every write: what waits for the
+	// relay's budget is committed first, past it, since the user asks once.
+	// An account deactivated commits it to no relay. Anyone else reads the
+	// repository as it stands, and makes the server commit nothing.
+	if atproto_own(reader, row) {
+		release := repository_lock(user, r.account)
+		err := atproto_waiting_commit(c.Request.Context(), user, r.account)
+		release()
+		if err != nil {
+			warn("Repository %s: waiting writes not committed for its export: %v", r.account, err)
+			atproto_error(c, http.StatusInternalServerError, "InternalError")
+			return
+		}
 	}
 	done, allowed := repository_reading(user, r.account)
 	if !allowed {
@@ -1455,7 +1533,7 @@ func atproto_sync_repo(c *gin.Context) {
 		started = true
 		c.Header("Content-Type", "application/vnd.ipld.car")
 		c.Status(http.StatusOK)
-		return c.Writer
+		return &git_idle_writer{writer: c.Writer, controller: http.NewResponseController(c.Writer)}
 	})
 	switch {
 	case err == nil:
@@ -1597,12 +1675,16 @@ func atproto_sync_repos(c *gin.Context) {
 	rows, _ := networks_database().rows(query, args...)
 	repos := []map[string]any{}
 	answer := map[string]any{}
+	// The cursor is the last identifier read, listed or not, so a page whose
+	// every row is passed by still moves on.
+	last := ""
 	for i, row := range rows {
 		if i == limit {
-			answer["cursor"] = repos[len(repos)-1]["did"]
+			answer["cursor"] = last
 			break
 		}
-		_, account, r := atproto_identity(row_string(row, "did"))
+		last = row_string(row, "did")
+		_, account, r := atproto_identity(last)
 		if r == nil {
 			continue
 		}
@@ -1814,24 +1896,32 @@ func atproto_status(row map[string]any) string {
 	return ""
 }
 
-// atproto_takedown takes an account down or restores it.
+// atproto_takedown takes an account down or restores it: its status alone is
+// changed, whatever else its data holds by now, and the stream is told the
+// account's standing after it - a restored account that is deactivated is
+// still not active. Made under the repository's writer, which an activation
+// takes too, so the two are told in the order they were made.
 func atproto_takedown(user *User, row map[string]any, down bool) {
 	id, _ := row["id"].(string)
-	did := atproto_did(row)
-	data := account_data(row)
+	release := repository_lock(user, id)
+	defer release()
+	var status any
 	if down {
-		data["status"] = "takendown"
-	} else {
-		delete(data, "status")
+		status = "takendown"
 	}
-	encoded, _ := json.Marshal(data)
-	db_user_brief(user, "user").account_set(id, map[string]any{"data": string(encoded)})
+	if err := db_user_brief(user, "user").account_data_set(id, map[string]any{"status": status}); err != nil {
+		warn("Bluesky account %s: takedown not changed: %v", id, err)
+		return
+	}
+	current := account_hosted_get(user, id)
+	did := atproto_did(current)
 	if did == "" {
 		return
 	}
-	event := map[string]any{"did": did, "active": !down}
-	if down {
-		event["status"] = "takendown"
+	event := map[string]any{"did": did, "active": true}
+	if standing := atproto_status(current); standing != "" {
+		event["active"] = false
+		event["status"] = standing
 	}
 	stream_append(did, "#account", event)
 }

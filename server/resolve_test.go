@@ -555,6 +555,49 @@ func TestResolveSecureModeSigned(t *testing.T) {
 	}
 }
 
+// TestResolveDocumentAtItsId: a document fetched at another address than the
+// id it names, as a profile page answers with the account's, is read again at
+// its id and taken as the id answers, so a document served at one address of
+// a host - a file a user uploaded there - cannot speak for an account at
+// another; a document at its id that names yet another, and one naming an id
+// on another host, are refused, the second asked no further.
+func TestResolveDocumentAtItsId(t *testing.T) {
+	d := resolve_test_install(t, map[string]string{
+		"https://social.example/@alice":        `{"id":"https://social.example/users/alice","type":"Person","preferredUsername":"alice","name":"Alice","inbox":"https://social.example/users/alice/inbox"}`,
+		"https://social.example/users/alice":   `{"id":"https://social.example/users/alice","type":"Person","preferredUsername":"alice","name":"Alice","inbox":"https://social.example/users/alice/inbox"}`,
+		"https://social.example/upload/1":      `{"id":"https://social.example/users/alice","type":"Person","preferredUsername":"alice","name":"Alice","inbox":"https://attacker.example/inbox"}`,
+		"https://social.example/upload/2":      `{"id":"https://social.example/users/carol","type":"Person","preferredUsername":"carol","inbox":"https://attacker.example/inbox"}`,
+		"https://social.example/users/carol":   `{"id":"https://social.example/users/dave","type":"Person","preferredUsername":"dave"}`,
+		"https://social.example/upload/3":      `{"id":"https://elsewhere.example/users/erin","type":"Person","preferredUsername":"erin"}`,
+		"https://elsewhere.example/users/erin": `{"id":"https://elsewhere.example/users/erin","type":"Person","preferredUsername":"erin"}`,
+		"https://social.example/users/frank":   `{"type":"Person","preferredUsername":"frank"}`,
+	})
+	r, err := author_resolve(context.Background(), "https://social.example/@alice")
+	if err != nil || r.ID != "https://social.example/users/alice" || r.Address != "@alice@social.example" {
+		t.Fatalf("a profile page answering with the account: %+v, %v", r, err)
+	}
+	r, err = author_resolve(context.Background(), "https://social.example/upload/1")
+	if err != nil || r.ID != "https://social.example/users/alice" || r.Inbox != "https://social.example/users/alice/inbox" {
+		t.Errorf("THE POINT: an upload naming alice's id resolved as %+v, %v, want alice as her own document gives her", r, err)
+	}
+	if r, err := author_resolve(context.Background(), "https://social.example/upload/2"); err == nil {
+		t.Errorf("THE POINT: an upload naming an id whose document names another was taken: %+v", r)
+	}
+	before := d.fetches
+	if r, err := author_resolve(context.Background(), "https://social.example/upload/3"); err == nil {
+		t.Errorf("a document naming an id on another host was taken: %+v", r)
+	}
+	if d.fetches != before+1 {
+		t.Errorf("a document naming an id on another host had %d more fetched, want only itself", d.fetches-before)
+	}
+	if r, err := author_resolve(context.Background(), "https://social.example/users/frank"); err != nil || r.ID != "https://social.example/users/frank" {
+		t.Errorf("a document naming no id, taken as the address it is at: %+v, %v", r, err)
+	}
+	if _, err := resolve_document("https://social.example/upload/1", []byte(`{"id":"https://social.example/users/alice","type":"Person","preferredUsername":"alice"}`)); err == nil {
+		t.Error("THE POINT: resolve_document took a document for an id other than the address it was read at")
+	}
+}
+
 // TestResolveActorFields: the type, username and host come with an actor, and
 // a document that is not an actor's is refused.
 func TestResolveActorFields(t *testing.T) {

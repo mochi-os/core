@@ -61,6 +61,30 @@ func TestContentHeaders(t *testing.T) {
 	content_served(t, "SVG a list names", content_headers_sent("image/svg+xml", "", []string{"image/svg+xml"}), "attachment")
 }
 
+// TestContentHeadersNeverActivityPub: the type a file goes as is set with the
+// other headers, so the body's writer keeps it, and is never an ActivityPub
+// document's, whoever stored the file under it: a Bluesky blob or any other
+// file served as one could pass for an actor or a key on its host.
+func TestContentHeadersNeverActivityPub(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, kind := range []string{"application/activity+json", "application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\"", "APPLICATION/ACTIVITY+JSON"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		content_headers(c, kind, "", nil)
+		c.Data(http.StatusOK, kind, []byte(`{"type":"Person"}`))
+		if sent := w.Header().Get("Content-Type"); sent != "application/octet-stream" {
+			t.Errorf("THE POINT: a file kept as %q went as %q", kind, sent)
+		}
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	content_headers(c, "image/png", "", nil)
+	c.Data(http.StatusOK, "image/png", []byte("png"))
+	if sent := w.Header().Get("Content-Type"); sent != "image/png" {
+		t.Errorf("an image went as %q", sent)
+	}
+}
+
 // TestContentPolicyDirectives pins what the policy allows: nothing but media
 // from this origin, so a video opened by its URL still plays in the document
 // that shows it, and that document stays sandboxed.

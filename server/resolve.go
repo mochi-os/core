@@ -815,16 +815,33 @@ func resolve_alias(ctx context.Context, did string, aliases []string, known stri
 var resolve_actor_types = map[string]bool{"person": true, "group": true, "service": true, "application": true, "organization": true}
 
 // resolve_activitypub reads an actor document: the person's preferred username,
-// display name and icon.
+// display name and icon. A document is its id's to give: one fetched at
+// another address, as a profile page answers with the account's, is read
+// again at the id it names and taken only where the id answers with itself,
+// so no document can speak for another address, on its own host or not.
 func resolve_activitypub(ctx context.Context, actor string) (*resolved, error) {
 	body, err := resolve_fetch(ctx, actor, "application/activity+json, application/ld+json")
 	if err != nil {
 		return nil, err
 	}
+	var document struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(body, &document) == nil && document.ID != "" && document.ID != actor {
+		// Not fetched on the word of a document from another host.
+		if identifier_host(document.ID) != identifier_host(actor) {
+			return nil, fmt.Errorf("actor id %s served by %s", document.ID, identifier_host(actor))
+		}
+		actor = document.ID
+		if body, err = resolve_fetch(ctx, actor, "application/activity+json, application/ld+json"); err != nil {
+			return nil, err
+		}
+	}
 	return resolve_document(actor, body)
 }
 
-// resolve_document reads the person from an actor document fetched at actor.
+// resolve_document reads the person from an actor document fetched at actor,
+// which must be the document's own id where it names one.
 func resolve_document(actor string, body []byte) (*resolved, error) {
 	var document struct {
 		ID                string `json:"id"`
@@ -857,15 +874,15 @@ func resolve_document(actor string, body []byte) (*resolved, error) {
 		host = url_host(u.Host)
 		hostname = url_host(u.Hostname())
 	}
-	// An actor's document must be served by the host its id names, so no
-	// server can claim an id on another domain.
+	// An actor's document is served at the id it names, so no document can
+	// claim another address's id, on another domain or on its own.
 	if document.ID != "" && identifier_host(document.ID) != hostname {
 		return nil, fmt.Errorf("actor id %s served by %s", document.ID, host)
 	}
-	id := document.ID
-	if id == "" {
-		id = actor
+	if document.ID != "" && document.ID != actor {
+		return nil, fmt.Errorf("the document at %s names another id, %s", actor, document.ID)
 	}
+	id := actor
 	r := &resolved{Network: "fediverse", Type: kind, Username: document.PreferredUsername, Host: host, Name: document.Name, URL: actor, ID: id, Inbox: document.Inbox, Shared: document.Endpoints.SharedInbox, Outbox: document.Outbox, Followers: document.Followers, Locked: document.ManuallyApprovesFollowers, Moved: document.MovedTo, Summary: document.Summary, Sensitive: document.Sensitive}
 	for _, alias := range object_strings(document.AlsoKnownAs) {
 		if activitypub_remote_ok(alias) {

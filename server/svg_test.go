@@ -52,6 +52,33 @@ func TestContentTypeBase(t *testing.T) {
 	}
 }
 
+// TestContentTypeBaseRefusesAmbiguousTypes: a browser reads a list of types as
+// the last valid one and sniffs past a type that is not one, so a value of
+// either kind has no base, is never inline, and downloads where user bytes are
+// served.
+func TestContentTypeBaseRefusesAmbiguousTypes(t *testing.T) {
+	kinds := []string{
+		"image/png, text/html",
+		"image/png;x, text/html",
+		"application/pdf,text/html",
+		`image/png; name="a,b"`,
+		"image/png; x",
+		"image/png}",
+		" image/png",
+		"image/",
+		"image",
+	}
+	for _, kind := range kinds {
+		if base := content_type_base(kind); base != "" {
+			t.Errorf("content_type_base(%q) = %q, want none", kind, base)
+		}
+		if content_type_inline(kind) {
+			t.Errorf("content_type_inline(%q) = true, want false", kind)
+		}
+		content_served(t, kind, content_headers_sent(kind, "", nil), "attachment")
+	}
+}
+
 // TestSvgSanitizeStripsScripts covers the best-effort sanitizer layer only. The
 // Content-Security-Policy on the SVG response is the real guarantee.
 func TestSvgSanitizeStripsScripts(t *testing.T) {

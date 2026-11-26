@@ -62,6 +62,7 @@ import (
 	"github.com/go-git/go-git/v5/utils/merkletrie"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
+	"golang.org/x/text/unicode/norm"
 )
 
 var api_git = sls.FromStringDict(sl.String("mochi.git"), sl.StringDict{
@@ -1505,6 +1506,16 @@ func api_git_branch_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 
 	_, err = repo.Storer.Reference(branch_ref)
 	created := errors.Is(err, plumbing.ErrReferenceNotFound)
+	// As a push's create is refused (git_names.taken).
+	if created {
+		names, err := git_names_read(repo.Storer)
+		if err != nil {
+			return sl_error(fn, "failed to read references: %v", err)
+		}
+		if other := names.taken(branch_ref); other != "" {
+			return sl_error(fn, "%q exists; cannot create %q", other.String(), branch_ref.String())
+		}
+	}
 	new_reference := plumbing.NewHashReference(branch_ref, *hash)
 	err = repo.Storer.SetReference(new_reference)
 	if err != nil {
@@ -9471,7 +9482,10 @@ func git_commands_refused(commands []*packp.Command, status *packp.ReportStatus,
 // CheckAndSetReference is a locked compare-and-swap on the reference file, so
 // an update is atomic even against another process sharing the data directory.
 // Create cannot be expressed through it - the API has no "only if absent" mode
-// - so it stays a check-then-set, which the per-owner push lock covers.
+// - so it stays a check-then-set, which the per-owner push lock covers. A
+// create that would collide with another reference (git_names.taken), one
+// already here or one the push itself has made, is refused as git's
+// receive-pack refuses it.
 //
 // The status strings are git's own protocol vocabulary, read by the client and
 // not by a person. i18n-ok: git protocol, read by the client not a person.
@@ -9487,6 +9501,10 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 	if reference, err := store.Reference(plumbing.HEAD); err == nil && reference.Type() == plumbing.SymbolicReference {
 		head = reference.Target()
 	}
+	// Read at the first create, and kept as the push goes on, so its own
+	// creates and deletes count.
+	var names *git_names
+	var failure error
 	for _, command := range commands {
 		current, err := store.Reference(command.Name)
 		exists := err == nil
@@ -9494,6 +9512,17 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 		case packp.Create:
 			if exists {
 				report(command.Name, "reference already exists")
+				continue
+			}
+			if names == nil && failure == nil {
+				names, failure = git_names_read(store)
+			}
+			if failure != nil {
+				report(command.Name, failure.Error())
+				continue
+			}
+			if other := names.taken(command.Name); other != "" {
+				report(command.Name, fmt.Sprintf("'%s' exists; cannot create '%s'", other, command.Name))
 				continue
 			}
 			if store.HasEncodedObject(command.New) != nil {
@@ -9504,6 +9533,7 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 				report(command.Name, err.Error())
 				continue
 			}
+			names.add(command.Name)
 		case packp.Delete:
 			if !exists {
 				report(command.Name, "reference does not exist")
@@ -9524,6 +9554,9 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 			if err := store.RemoveReference(command.Name); err != nil {
 				report(command.Name, err.Error())
 				continue
+			}
+			if names != nil {
+				names.remove(command.Name)
 			}
 		case packp.Update:
 			if !exists {
@@ -9550,6 +9583,140 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 		report(command.Name, "ok")
 	}
 	return statuses
+}
+
+// git_reference_pushable reports whether a push may name command's reference,
+// as git's receive-pack decides: a well-formed name under refs/, two levels
+// below it unless the command deletes it.
+func git_reference_pushable(command *packp.Command) bool {
+	rest, found := strings.CutPrefix(command.Name.String(), "refs/")
+	if !found || command.Name.Validate() != nil {
+		return false
+	}
+	return command.Action() == packp.Delete || strings.Contains(rest, "/")
+}
+
+// git_funny_commands answers the commands of a push that name a reference no
+// push may (git_reference_pushable), each refused as git refuses it. Anything
+// outside refs/ is a file beside the repository's own: a pseudo-ref such as
+// HEAD, or a name such as CONFIG that a case-insensitive filesystem reads as
+// the repository's config.
+func git_funny_commands(commands []*packp.Command) map[plumbing.ReferenceName]string {
+	refused := map[plumbing.ReferenceName]string{}
+	for _, command := range commands {
+		if !git_reference_pushable(command) {
+			refused[command.Name] = "funny refname"
+		}
+	}
+	return refused
+}
+
+// git_names indexes a repository's references under refs/ by their names as
+// a case-insensitive filesystem compares them (git_names_fold), and by each
+// folder those names sit in, so that a new reference is checked against them
+// all at once (taken).
+type git_names struct {
+	names   map[string]map[plumbing.ReferenceName]bool
+	folders map[string]map[plumbing.ReferenceName]bool
+}
+
+// git_names_read indexes every reference store holds, loose and packed.
+func git_names_read(store storer.ReferenceStorer) (*git_names, error) {
+	index := &git_names{names: map[string]map[plumbing.ReferenceName]bool{}, folders: map[string]map[plumbing.ReferenceName]bool{}}
+	references, err := store.IterReferences()
+	if err != nil {
+		return nil, err
+	}
+	defer references.Close()
+	err = references.ForEach(func(reference *plumbing.Reference) error {
+		index.add(reference.Name())
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return index, nil
+}
+
+// git_names_fold is a reference name as a case-insensitive filesystem
+// compares it: without case, and in one Unicode form.
+func git_names_fold(name plumbing.ReferenceName) string {
+	return strings.ToLower(norm.NFC.String(name.String()))
+}
+
+// git_names_folders answers each folder folded sits in, nearest first:
+// refs/tags/v1/x sits in refs/tags/v1, refs/tags and refs.
+func git_names_folders(folded string) []string {
+	var folders []string
+	for i := strings.LastIndex(folded, "/"); i > 0; i = strings.LastIndex(folded[:i], "/") {
+		folders = append(folders, folded[:i])
+	}
+	return folders
+}
+
+// git_names_first answers the first reference of set, by name, other than
+// except, or "" for none.
+func git_names_first(set map[plumbing.ReferenceName]bool, except plumbing.ReferenceName) plumbing.ReferenceName {
+	first := plumbing.ReferenceName("")
+	for name := range set {
+		if name != except && (first == "" || name < first) {
+			first = name
+		}
+	}
+	return first
+}
+
+// add records reference name.
+func (n *git_names) add(name plumbing.ReferenceName) {
+	if !strings.HasPrefix(name.String(), "refs/") {
+		return
+	}
+	folded := git_names_fold(name)
+	if n.names[folded] == nil {
+		n.names[folded] = map[plumbing.ReferenceName]bool{}
+	}
+	n.names[folded][name] = true
+	for _, folder := range git_names_folders(folded) {
+		if n.folders[folder] == nil {
+			n.folders[folder] = map[plumbing.ReferenceName]bool{}
+		}
+		n.folders[folder][name] = true
+	}
+}
+
+// remove forgets reference name.
+func (n *git_names) remove(name plumbing.ReferenceName) {
+	folded := git_names_fold(name)
+	delete(n.names[folded], name)
+	if len(n.names[folded]) == 0 {
+		delete(n.names, folded)
+	}
+	for _, folder := range git_names_folders(folded) {
+		delete(n.folders[folder], name)
+		if len(n.folders[folder]) == 0 {
+			delete(n.folders, folder)
+		}
+	}
+}
+
+// taken answers a reference a new one called name would collide with, or ""
+// for none. A name differing from it only in case or Unicode form is the same
+// file on a case-insensitive filesystem, where the new loose file then stands
+// in for the other, which may be packed and so not seen when name alone is
+// looked up. A reference whose name is a folder of name's, or one in the
+// folder name would be, cannot be stored beside it, here or by any client
+// fetching both.
+func (n *git_names) taken(name plumbing.ReferenceName) plumbing.ReferenceName {
+	folded := git_names_fold(name)
+	if other := git_names_first(n.names[folded], name); other != "" {
+		return other
+	}
+	for _, folder := range git_names_folders(folded) {
+		if other := git_names_first(n.names[folder], ""); other != "" {
+			return other
+		}
+	}
+	return git_names_first(n.folders[folded], "")
 }
 
 // git_unwritable_commands answers the commands of a push by identity that name
@@ -9758,6 +9925,7 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		for name := range refused {
 			missing[name] = "missing necessary objects"
 		}
+		commands = git_commands_refused(commands, status, git_funny_commands(commands))
 		commands = git_commands_refused(commands, status, missing)
 		if !owning {
 			commands = git_commands_refused(commands, status, git_unwritable_commands(repo_path, owner, person, commands))

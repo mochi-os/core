@@ -788,16 +788,16 @@ func dav_client_remember(user *User, id string, origins []string) {
 	if err != nil || row == nil {
 		return
 	}
-	data := account_data(row)
-	if slices.Equal(object_strings(data["origins"]), origins) {
+	if slices.Equal(object_strings(account_data(row)["origins"]), origins) {
 		return
 	}
-	if len(origins) == 0 {
-		delete(data, "origins")
-	} else {
-		data["origins"] = origins
+	var value any
+	if len(origins) > 0 {
+		value = origins
 	}
-	db.account_set(id, map[string]any{"data": json_encode(data)})
+	if err := db.account_data_set(id, map[string]any{"origins": value}); err != nil {
+		warn("DAV account %s: origins not kept: %v", id, err)
+	}
 }
 
 // status reads the collection's change tokens: the ctag, which moves on any

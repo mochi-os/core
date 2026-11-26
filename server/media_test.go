@@ -82,6 +82,28 @@ func TestMediaStore(t *testing.T) {
 	}
 }
 
+// TestMediaServedNotActivityPub: a hosted account's file kept under an
+// ActivityPub document's type, as one was before such a type was refused, is
+// served as bytes, never as a document that could pass for an actor or a key
+// on the account's host.
+func TestMediaServedNotActivityPub(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	upload := decoded(t)(api_account_upload(create_acting_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f1"), sl.Bytes(`{"id":"x"}`), sl.String("application/json")}, nil))
+	id, _ := upload["id"].(string)
+	address, _ := upload["url"].(string)
+	for _, kind := range []string{"application/activity+json", `application/ld+json; profile="https://www.w3.org/ns/activitystreams"`, "APPLICATION/ACTIVITY+JSON"} {
+		db_user(alice, "user").exec("update media set type=? where id=?", kind, id)
+		w := activitypub_request(t, httptest.NewRequest("GET", address, nil))
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/octet-stream" || w.Body.String() != `{"id":"x"}` {
+			t.Errorf("THE POINT: a file kept as %s served %d as %q", kind, w.Code, w.Header().Get("Content-Type"))
+		}
+	}
+	db_user(alice, "user").exec("update media set type='application/json' where id=?", id)
+	if w := activitypub_request(t, httptest.NewRequest("GET", address, nil)); w.Header().Get("Content-Type") != "application/json" {
+		t.Errorf("a file kept as JSON served as %q", w.Header().Get("Content-Type"))
+	}
+}
+
 // discard is a response writer that counts the body it is sent and keeps
 // none of it, so a test can measure what serving a file allocates.
 type discard struct {

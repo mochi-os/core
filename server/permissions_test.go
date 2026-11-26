@@ -2266,6 +2266,9 @@ func setup_test_data_dir(t *testing.T) {
 
 	// Use a temporary directory for tests
 	tmp_dir := t.TempDir()
+	// The databases the test opened close before the directory goes, as
+	// cleanups run last first: Windows will not remove an open file.
+	t.Cleanup(func() { test_databases_close(tmp_dir) })
 
 	// Set global data_dir
 	data_dir = tmp_dir

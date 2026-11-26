@@ -485,6 +485,26 @@ func account_hosted_get(user *User, id string) map[string]any {
 	return nil
 }
 
+// account_hosted_read is account_hosted_get telling a read that failed from an
+// account that is not there: the hosted account with its data decoded, nil
+// for none, or the error that kept it from being read.
+func account_hosted_read(user *User, id string) (map[string]any, error) {
+	db := db_user(user, "user")
+	defer db.close()
+	if db == nil {
+		return nil, fmt.Errorf("the user's database could not be opened")
+	}
+	row, err := db.row("select id, type, label, identifier, data, created, verified, enabled from accounts where id=?", id)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil || !provider_network(row_string(row, "type")) || !account_hosted_flag(row) {
+		return nil, nil
+	}
+	row["data"] = account_data(row)
+	return row, nil
+}
+
 // account_url is a hosted account's permanent id on the fediverse,
 // https://<domain>/~<id> (decision 40): the id, never the handle, so a released
 // and reused handle never collides with the old account.
@@ -536,28 +556,231 @@ var rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_ent
 // variable so tests can lower it.
 //
 // A sender - an inbox POST or a signed GET, whose requests are checked
-// against what they fetch - is held to it by what was refused instead
-// (network_failures): the host's own server, delivering a burst of new
+// against what they fetch - is held to it by what did not verify instead
+// (network_unverified): the host's own server, delivering a burst of new
 // people from its own address, has every lookup verify and is held only by
 // the host's budget, while a stranger whose keys are not there or whose
 // signatures do not verify stops at the same share.
 var network_share = 5
 
-// network_failures counts, per host and sending address, the requests of a
-// sender refused for a key that was not the actor's or a signature that did
-// not verify (network_failed), with network_share their limit. A variable so
-// tests can lower it.
-var network_failures = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: network_share, window: 60}
+// network_unverified counts, per host and sending address, the requests to
+// the host a sender's requests made that have not verified as the host's
+// own, with network_share their limit: each takes its unit before it is
+// made, so senders asking at once take no more than the share between them,
+// and a request that verifies gives back what it took of its host
+// (network_reservation). A variable so tests can lower it.
+var network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: network_share, window: 60}
 
-// network_failed charges a sender's refused request to its share of the
-// stranger budget for host (network_failures). Nothing for a context that is
-// no sender's.
-func network_failed(ctx context.Context, host string) {
-	address, provoked := network_provoked_by(ctx)
-	if !provoked || address == "" || !network_sending(ctx) || url_host(host) == "" {
+// network_pending counts, per host and sending address, the units of
+// network_unverified held by sender's requests still under way, neither
+// verified, which gives them back, nor ended without, which leaves them
+// spent; and the requests waiting for one of them to end, woken by changed.
+var network_pending = struct {
+	lock    sync.Mutex
+	held    map[string]int
+	waiting map[string]int
+	changed map[string]chan struct{}
+}{held: map[string]int{}, waiting: map[string]int{}, changed: map[string]chan struct{}{}}
+
+// network_share_wait is how long a sender's request waits for one under way
+// from its address to end, where the share is held rather than spent: the
+// host's own server delivering a burst has every request verify as soon as
+// its key is read, and a key read is bounded by signature_key_timeout. A
+// variable so tests can lower it.
+var network_share_wait = signature_key_timeout
+
+// network_share_waiting is how many requests from one address may wait so
+// for one host at once; past it a request is refused at once, so a stranger
+// whose key reads hang holds no more of this server's requests behind them.
+// A variable so tests can lower it.
+var network_share_waiting = 4 * network_share
+
+// network_pending_take takes a unit of key's share for a request under way.
+// Where the share refuses while requests under way hold some of it, and wait
+// allows, it answers a channel closed when one of them ends, with the caller
+// counted among the waiting until it calls network_pending_waited.
+func network_pending_take(key string, wait bool) (bool, <-chan struct{}) {
+	network_pending.lock.Lock()
+	defer network_pending.lock.Unlock()
+	if network_unverified.allow(key) {
+		network_pending.held[key]++
+		return true, nil
+	}
+	if !wait || network_pending.held[key] == 0 || network_pending.waiting[key] >= network_share_waiting {
+		return false, nil
+	}
+	network_pending.waiting[key]++
+	changed := network_pending.changed[key]
+	if changed == nil {
+		changed = make(chan struct{})
+		network_pending.changed[key] = changed
+	}
+	return false, changed
+}
+
+// network_pending_waited ends a wait network_pending_take began.
+func network_pending_waited(key string) {
+	network_pending.lock.Lock()
+	defer network_pending.lock.Unlock()
+	if network_pending.waiting[key]--; network_pending.waiting[key] <= 0 {
+		delete(network_pending.waiting, key)
+	}
+}
+
+// network_pending_end ends n units of key held by a request under way:
+// given back to the share for one that verified or was never made, left
+// spent for one that ended without. Those waiting are woken either way.
+func network_pending_end(key string, n int, give bool) {
+	if n <= 0 {
 		return
 	}
-	network_failures.spend(url_host(host)+"|"+address, 1)
+	network_pending.lock.Lock()
+	defer network_pending.lock.Unlock()
+	if give {
+		for range n {
+			network_unverified.refund(key)
+		}
+	}
+	if network_pending.held[key] -= n; network_pending.held[key] <= 0 {
+		delete(network_pending.held, key)
+	}
+	if changed := network_pending.changed[key]; changed != nil {
+		close(changed)
+		delete(network_pending.changed, key)
+	}
+}
+
+// network_pending_retry is the Retry-After for a request key's share refused:
+// a wait for those under way where some hold it, else the share's window.
+func network_pending_retry(key string) int {
+	network_pending.lock.Lock()
+	held := network_pending.held[key]
+	network_pending.lock.Unlock()
+	if held > 0 {
+		return int((network_share_wait + time.Second - 1) / time.Second)
+	}
+	return network_unverified.retry(key)
+}
+
+// A network_reservation is what one sender's request has taken of its
+// address's share of each host's stranger budget (network_unverified): a
+// unit for each request to the host, given back once the request verifies as
+// the host's own server, after which its requests to that host take nothing,
+// and left spent when the request ends without (settle).
+type network_reservation struct {
+	address  string
+	lock     sync.Mutex
+	taken    map[string]int
+	verified map[string]bool
+	settled  bool
+}
+
+// take takes a unit for a request to host: refused where the share is spent.
+// held says whether a unit was taken, which none is for a host the request
+// has verified as. A request holding no unit waits, up to network_share_wait
+// and its context, for one under way from its address to end where those
+// hold the share; one holding units never waits, or two could wait on each
+// other's. After the request has ended nothing verifies what it takes, so a
+// unit taken then is spent at once.
+func (r *network_reservation) take(ctx context.Context, host string) (bool, bool) {
+	key := host + "|" + r.address
+	var expiry <-chan time.Time
+	for {
+		r.lock.Lock()
+		if r.verified[host] {
+			r.lock.Unlock()
+			return true, false
+		}
+		if r.settled {
+			allowed := network_unverified.allow(key)
+			r.lock.Unlock()
+			return allowed, allowed
+		}
+		holding := false
+		for _, n := range r.taken {
+			holding = holding || n > 0
+		}
+		taken, changed := network_pending_take(key, !holding)
+		if taken {
+			r.taken[host]++
+		}
+		r.lock.Unlock()
+		if taken {
+			return true, true
+		}
+		if changed == nil {
+			return false, false
+		}
+		if expiry == nil {
+			timer := time.NewTimer(network_share_wait)
+			defer timer.Stop()
+			expiry = timer.C
+		}
+		woken := false
+		select {
+		case <-changed:
+			woken = true
+		case <-expiry:
+		case <-ctx.Done():
+		}
+		network_pending_waited(key)
+		if !woken {
+			return false, false
+		}
+	}
+}
+
+// give gives back a unit taken for a request that was never made.
+func (r *network_reservation) give(host string) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	key := host + "|" + r.address
+	if r.taken[host] > 0 {
+		r.taken[host]--
+		network_pending_end(key, 1, true)
+	} else if r.settled {
+		network_unverified.refund(key)
+	}
+}
+
+// verify gives back what the request took for host, now that it has
+// verified as the host's own.
+func (r *network_reservation) verify(host string) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	network_pending_end(host+"|"+r.address, r.taken[host], true)
+	delete(r.taken, host)
+	r.verified[host] = true
+}
+
+// settle ends the request: what it took and did not verify stays spent.
+func (r *network_reservation) settle() {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	for host, n := range r.taken {
+		network_pending_end(host+"|"+r.address, n, false)
+	}
+	r.taken = map[string]int{}
+	r.settled = true
+}
+
+// network_verified says a sender's request has verified as host's own server:
+// what it took of the address's share for the host is given back. Nothing for
+// a context that is no sender's.
+func network_verified(ctx context.Context, host string) {
+	if provoker, _ := network_provoker_of(ctx); provoker.reservation != nil && url_host(host) != "" {
+		provoker.reservation.verify(url_host(host))
+	}
+}
+
+// network_settled ends a sender's request (network_sender), deferred by its
+// handler: what it took of its address's share and did not verify stays
+// spent, and the requests waiting on it are woken. Nothing for a context that
+// is no sender's.
+func network_settled(ctx context.Context) {
+	if provoker, _ := network_provoker_of(ctx); provoker.reservation != nil {
+		provoker.reservation.settle()
+	}
 }
 
 type network_provoked_key struct{}
@@ -578,9 +801,9 @@ func network_stranger(ctx context.Context, address string) context.Context {
 	return network_provoker_context(ctx, address, false)
 }
 
-// network_sender is network_stranger for a sender whose requests are checked
-// against what they fetch, an inbox POST or a signed GET: their share is
-// spent by what is refused, not by every lookup (network_failures).
+// network_sender is network_stranger for one request of a sender, checked
+// against what it fetches, an inbox POST or a signed GET: their share is
+// spent by what does not verify, not by every lookup (network_unverified).
 func network_sender(ctx context.Context, address string) context.Context {
 	return network_provoker_context(ctx, address, true)
 }
@@ -592,23 +815,29 @@ func network_provoker_context(ctx context.Context, address string, sender bool) 
 	if ip := net.ParseIP(address); ip != nil && ip.To4() == nil {
 		address = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 	}
-	return context.WithValue(ctx, network_provoked_key{}, network_provoker{address: address, sender: sender})
+	provoker := network_provoker{address: address}
+	if sender && address != "" {
+		provoker.reservation = &network_reservation{address: address, taken: map[string]int{}, verified: map[string]bool{}}
+	}
+	return context.WithValue(ctx, network_provoked_key{}, provoker)
 }
 
 // A network_provoker is who caused a context's requests: a stranger, at an
-// address where it is known, and whether a sender.
+// address where it is known, and for a sender's request what it has taken of
+// the address's share.
 type network_provoker struct {
-	address string
-	sender  bool
+	address     string
+	reservation *network_reservation
 }
 
-// network_sending says whether a context's requests are a sender's.
-func network_sending(ctx context.Context) bool {
+// network_provoker_of is who caused a context's requests, and whether a
+// stranger did.
+func network_provoker_of(ctx context.Context) (network_provoker, bool) {
 	if ctx == nil {
-		return false
+		return network_provoker{}, false
 	}
-	provoker, _ := ctx.Value(network_provoked_key{}).(network_provoker)
-	return provoker.sender
+	provoker, provoked := ctx.Value(network_provoked_key{}).(network_provoker)
+	return provoker, provoked
 }
 
 // network_provoked says whether a context's requests are a stranger's doing.
@@ -621,10 +850,7 @@ func network_provoked(ctx context.Context) bool {
 // requests are, empty where it is not known, and whether they are a
 // stranger's at all.
 func network_provoked_by(ctx context.Context) (string, bool) {
-	if ctx == nil {
-		return "", false
-	}
-	provoker, provoked := ctx.Value(network_provoked_key{}).(network_provoker)
+	provoker, provoked := network_provoker_of(ctx)
 	return provoker.address, provoked
 }
 
@@ -808,35 +1034,17 @@ func network_request(ctx context.Context, user *User, network string, r *http.Re
 // network_send is network_request with the limiter's key given: a linked
 // account's requests count against a budget of their own on its server, which
 // is how that server limits them, rather than the host's; and requests a
-// stranger caused (network_provoked) against a smaller one of their own. A
-// context with a deadline bounds the request instead of network_timeout.
+// stranger caused (network_provoked) against a smaller one of their own. Each
+// redirect followed is a request too, charged as one: to the same key on the
+// same host, and to another host's own budget there. A context with a
+// deadline bounds the request instead of network_timeout.
 func network_send(ctx context.Context, user *User, network string, key string, r *http.Request, redirects int) (*http.Response, error) {
 	if err := network_target(user, network, r.URL); err != nil {
 		return nil, err
 	}
 	host := url_host(r.URL.Hostname())
-	limiter, what := rate_limit_host, "requests per minute to "+host
-	address, provoked := network_provoked_by(ctx)
-	if provoked {
-		limiter, key, what = rate_limit_provoked, key+"|provoked", "requests per minute others caused to "+host
-	}
-	// The limiter spares other servers; a verified domain of this server's
-	// own is none, and a community and its members here talk through it.
-	// A stranger at a known address spends their own share first, so one
-	// refused there leaves the host's budget as it was.
-	if !domain_served(host) {
-		switch share := key + "|" + address; {
-		case !provoked || address == "":
-		case network_sending(ctx):
-			if refused := host + "|" + address; network_failures.exhausted(refused) {
-				return nil, &RateLimitError{Retry: network_failures.retry(refused), detail: strconv.Itoa(network_failures.limit) + " refused requests per minute from " + address + " to " + host}
-			}
-		case !limiter.admit(share, network_share):
-			return nil, &RateLimitError{Retry: limiter.retry(share), detail: strconv.Itoa(network_share) + " requests per minute " + address + " caused to " + host}
-		}
-		if !limiter.allow(key) {
-			return nil, rate_limit_refuse(limiter, key, what)
-		}
+	if err := network_admit(ctx, host, key); err != nil {
+		return nil, err
 	}
 	if r.Header.Get("User-Agent") == "" {
 		r.Header.Set("User-Agent", "Mochi/"+build_version)
@@ -855,9 +1063,54 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 			request.Header.Del("Signature")
 			request.Header.Del("Signature-Input")
 		}
-		return network_target(user, network, request.URL)
+		if err := network_target(user, network, request.URL); err != nil {
+			return err
+		}
+		hop := url_host(request.URL.Hostname())
+		if hop == host {
+			return network_admit(ctx, hop, key)
+		}
+		return network_admit(ctx, hop, hop)
 	}
 	return client.Do(r)
+}
+
+// network_admit charges one request to host under the limiter's key, or
+// refuses it with a *RateLimitError. The limiter spares other servers; a
+// verified domain of this server's own is none, and a community and its
+// members here talk through it. A stranger at a known address spends their
+// own share first, so one refused there leaves the host's budget as it was;
+// a sender's request takes a unit of it, given back where the host's budget
+// refuses the request after all, or the request verifies as the host's own.
+func network_admit(ctx context.Context, host string, key string) error {
+	if domain_served(host) {
+		return nil
+	}
+	limiter, what := rate_limit_host, "requests per minute to "+host
+	provoker, provoked := network_provoker_of(ctx)
+	address := provoker.address
+	if provoked {
+		limiter, key, what = rate_limit_provoked, key+"|provoked", "requests per minute others caused to "+host
+	}
+	held := false
+	switch share := key + "|" + address; {
+	case !provoked || address == "":
+	case provoker.reservation != nil:
+		var taken bool
+		if taken, held = provoker.reservation.take(ctx, host); !taken {
+			unverified := host + "|" + address
+			return &RateLimitError{Retry: network_pending_retry(unverified), detail: strconv.Itoa(network_unverified.limit) + " unverified requests per minute from " + address + " to " + host}
+		}
+	case !limiter.admit(share, network_share):
+		return &RateLimitError{Retry: limiter.retry(share), detail: strconv.Itoa(network_share) + " requests per minute " + address + " caused to " + host}
+	}
+	if !limiter.allow(key) {
+		if held {
+			provoker.reservation.give(host)
+		}
+		return rate_limit_refuse(limiter, key, what)
+	}
+	return nil
 }
 
 // === Domain blocks ===

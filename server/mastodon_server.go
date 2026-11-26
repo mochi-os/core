@@ -1290,26 +1290,27 @@ func mastodon_credentials_set(user *User, account string, label *string, automat
 	if row == nil {
 		return
 	}
-	updates := map[string]any{}
+	changed := false
 	if label != nil && *label != row_string(row, "label") {
-		updates["label"] = *label
+		db.account_set(account, map[string]any{"label": *label})
+		changed = true
 	}
 	if automated != nil {
-		data := account_data(row)
-		if held, _ := data["automated"].(bool); held != *automated {
+		if held, _ := account_data(row)["automated"].(bool); held != *automated {
+			var value any
 			if *automated {
-				data["automated"] = true
-			} else {
-				delete(data, "automated")
+				value = true
 			}
-			updates["data"] = json_encode(data)
+			if err := db.account_data_set(account, map[string]any{"automated": value}); err != nil {
+				warn("Fediverse account %s: automated not changed: %v", account, err)
+			} else {
+				changed = true
+			}
 		}
 	}
-	if len(updates) == 0 {
-		return
+	if changed {
+		account_changed(user, account)
 	}
-	db.account_set(account, updates)
-	account_changed(user, account)
 }
 
 // mastodon_relationship is the account's standing with someone.

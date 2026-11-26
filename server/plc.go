@@ -22,6 +22,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -133,14 +134,37 @@ func plc_request(ctx context.Context, method string, path string, body any) (int
 	return response.StatusCode, data, nil
 }
 
-// plc_submit sends an operation for an identifier.
+// A plc_unsettled is an error of a directory that did not settle an
+// operation - it could not be reached or read, was busy or failed - so the
+// same operation may go if sent again, and may have gone already. It reads as
+// the error it carries.
+type plc_unsettled struct {
+	err error
+}
+
+func (e *plc_unsettled) Error() string { return e.err.Error() }
+func (e *plc_unsettled) Unwrap() error { return e.err }
+
+// plc_settled says whether an error of the directory's is its last word on
+// an operation: false for one it may answer otherwise if asked again.
+func plc_settled(err error) bool {
+	var unsettled *plc_unsettled
+	return !errors.As(err, &unsettled)
+}
+
+// plc_submit sends an operation for an identifier. A directory that could not
+// be reached, was busy or failed is answered as unsettled.
 func plc_submit(ctx context.Context, did string, op map[string]any) error {
 	status, body, err := plc_send(ctx, did, op)
 	if err != nil {
-		return refuse(http.StatusBadGateway, "errors.directory_unreachable", map[string]any{"reason": err.Error()})
+		return &plc_unsettled{refuse(http.StatusBadGateway, "errors.directory_unreachable", map[string]any{"reason": err.Error()})}
 	}
 	if status < 200 || status > 299 {
-		return refuse(http.StatusBadGateway, "errors.directory_refused", map[string]any{"reason": linked_failure(status, body).Error()})
+		refusal := refuse(http.StatusBadGateway, "errors.directory_refused", map[string]any{"reason": linked_failure(status, body).Error()})
+		if plc_transient(status, nil) {
+			return &plc_unsettled{refusal}
+		}
+		return refusal
 	}
 	return nil
 }
@@ -323,16 +347,31 @@ func plc_create(ctx context.Context, user *User, account string, handle string, 
 	return did, nil
 }
 
+// plc_hold holds an account's identity for one change made from here at a
+// time, from reading the directory to keeping the key the change names, and
+// answers its release. Taken before the repository's writer where both are
+// held, and never while holding it.
+func plc_hold(user *User, account string) func() {
+	l := lock("identity " + user.UID + "/" + account)
+	l.Lock()
+	return l.Unlock
+}
+
 // plc_update writes a new operation for an identity this server holds for the
 // account: the last one as it stands - every rotation key, verification
 // method, alias and service it lists, whoever wrote them - with the change
 // applied, chained to it and signed by the server's rotation key. The change
 // sees the operation before it is signed and alters only what it means to.
 // An identity no longer naming the account's server and the server's key is
-// the user's elsewhere, and is not rewritten from here.
+// the user's elsewhere, and is not rewritten from here. A directory that
+// could not be read or take the operation now is answered as unsettled
+// (plc_settled).
 func plc_update(ctx context.Context, user *User, account string, did string, change func(op map[string]any)) error {
-	last, previous, err := plc_fresh(ctx, did)
+	last, previous, _, status, err := plc_read(ctx, did)
 	if err != nil {
+		if status == 0 || plc_transient(status, nil) {
+			return &plc_unsettled{err}
+		}
 		return err
 	}
 	if kind, _ := last["type"].(string); kind == "plc_tombstone" {
@@ -562,7 +601,8 @@ func plc_backoff(attempts int64) int64 {
 // identity's last operation is the one it follows and the identity still
 // names this server's key and endpoint; it is dropped once the directory takes
 // it, refuses it, or no longer has the identity, and otherwise waits longer.
-// Run by atproto_manager.
+// A restored account's move waiting for the directory (restore_wait) is tried
+// again the same way. Run by atproto_manager.
 func plc_resend(ctx context.Context) {
 	db := networks_database()
 	rows, _ := db.rows("select did, operation, rotation, endpoint, attempts from operations where next<=? order by next limit 100", now())
@@ -577,9 +617,13 @@ func plc_resend(ctx context.Context) {
 			continue
 		}
 		var done bool
-		if owed, _ := op["user"].(string); owed != "" {
+		owed, _ := op["user"].(string)
+		switch {
+		case op["type"] == "plc_restore":
+			done = restore_retry(ctx, did, op)
+		case owed != "":
 			done = plc_owed(ctx, did, owed, row_string(row, "rotation"), row_string(row, "endpoint"))
-		} else {
+		default:
 			done = plc_deliver(ctx, did, op, row_string(row, "rotation"), row_string(row, "endpoint"))
 		}
 		if done {

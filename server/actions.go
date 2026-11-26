@@ -29,6 +29,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
+	"golang.org/x/net/publicsuffix"
 )
 
 // is_client_disconnect reports whether err looks like the client closed the
@@ -1213,8 +1214,9 @@ const site_policy = "sandbox allow-scripts allow-forms allow-popups"
 // route that gives it the whole host, path "/", where a site's pages share
 // their origin with nothing else. A row from before routes were normalised may
 // still hold "" for the root. The server's own domain is never such a host,
-// whatever is routed over it: sign-in, its OAuth returns and every session
-// cookie a browser holds for the server are there.
+// whatever is routed over it, and nor is any host of the same site: sign-in,
+// its OAuth returns and every session cookie a browser holds for the server
+// are there.
 func site_whole(c *gin.Context) bool {
 	value, routed := c.Get("domain_route")
 	if !routed {
@@ -1225,8 +1227,13 @@ func site_whole(c *gin.Context) bool {
 }
 
 // site_signin reports whether host, as a request names it, is the server's own
-// configured domain: the host its sign-in pages, OAuth returns and session
-// cookies belong to.
+// configured domain, the host its sign-in pages, OAuth returns and session
+// cookies belong to, or shares that domain's registrable domain: a browser
+// counts such a host the same site, so a page there sends the server's
+// SameSite cookies with every request it makes of the server, and may set
+// cookies the server's domain receives. An address, and a name with no
+// registrable domain, is a site of its own. With no domain configured no host
+// is known to be the server's.
 func site_signin(host string) bool {
 	own := server_domain()
 	if own == "" {
@@ -1235,7 +1242,17 @@ func site_signin(host string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
 	}
-	return domain_normalise(host) == domain_normalise(own)
+	host = domain_normalise(host)
+	own = domain_normalise(own)
+	if host == own {
+		return true
+	}
+	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return false
+	}
+	home, err := publicsuffix.EffectiveTLDPlusOne(own)
+	return err == nil && site == home
 }
 
 // write_file_packed opens the gzipped copy of path kept beside it when the

@@ -15,8 +15,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -272,6 +274,54 @@ func TestWritersBranchAPIs(t *testing.T) {
 	}
 	if err := merge(alice, "topic"); err == nil {
 		t.Error("the branch's first creator could still write to it after another recreated it")
+	}
+}
+
+// TestBranchCreateRefusesAnotherReferencesPlace. branch.create refuses a new
+// branch as a push refuses one (TestPushRefusesACreateTakingAnotherReferencesPlace):
+// one whose name differs from a packed branch's only in case, which on a
+// case-insensitive filesystem stands in for it, and one sitting under a
+// branch's name or holding one under its own.
+func TestBranchCreateRefusesAnotherReferencesPlace(t *testing.T) {
+	id, owner, thread, alice, _ := writers_env(t, "writerstaken")
+	repo, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	defer git_close(repo.Storer)
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	read_branch(t, repo, "main", base)
+	packed := "# pack-refs with: peeled fully-peeled sorted \n" + base.String() + " refs/heads/release\n" + base.String() + " refs/heads/team/one\n"
+	if err := os.WriteFile(filepath.Join(git_repo_path(owner, test_app, id), "packed-refs"), []byte(packed), 0644); err != nil {
+		t.Fatalf("write packed-refs: %v", err)
+	}
+	if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), sl.String("creator")); err != nil {
+		t.Fatalf("writers.set: %v", err)
+	}
+	create := func(as *sl.Thread, name string) error {
+		_, err := read_call(t, as, api_git_branch_create, sl.String(id), sl.String(name), sl.String("main"))
+		return err
+	}
+
+	if err := create(alice, "fresh"); err != nil {
+		t.Fatalf("CONTROL: a collaborator could not create a branch: %v", err)
+	}
+	for _, test := range []struct{ name, other string }{
+		{"Release", "refs/heads/release"},
+		{"release/next", "refs/heads/release"},
+		{"team", "refs/heads/team/one"},
+		{"Fresh", "refs/heads/fresh"},
+	} {
+		want := fmt.Sprintf("%q exists; cannot create %q", test.other, "refs/heads/"+test.name)
+		if err := create(alice, test.name); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("THE POINT: a collaborator's branch %q was answered %v, want %s", test.name, err, want)
+		}
+		if got := writers_creator(t, owner, id, plumbing.NewBranchReferenceName(test.name)); got != "" {
+			t.Errorf("the refused branch %q recorded %q as its creator", test.name, got)
+		}
+	}
+	if err := create(thread, "Release"); err == nil {
+		t.Error("THE POINT: the owner's create of Release beside the packed release went through")
 	}
 }
 

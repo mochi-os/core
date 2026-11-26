@@ -415,19 +415,38 @@ func repository_node_set(tree *mst.Tree) (map[cid.Cid]bool, error) {
 // commits, with the set of its nodes and how many of its keys name each
 // record, so a commit reads nothing back and drops by difference the blocks
 // it no longer reaches. Only the repository's writer touches it; a few are
-// kept, the least lately used going first.
+// kept, as many as fit a bound on the memory they take together, the least
+// lately used going first.
 
-// A repository_tree is a repository's tree as of a root.
+// A repository_tree is a repository's tree as of a root, with how many keys
+// it holds.
 type repository_tree struct {
 	root   string
 	tree   *mst.Tree
 	nodes  map[cid.Cid]bool
 	values map[cid.Cid]int
+	keys   int
 	used   time.Time
 }
 
-// repository_trees_maximum is how many trees are kept at once.
+// repository_trees_maximum is how many trees are kept at once, and
+// repository_trees_bytes how much memory they may take together, as
+// repository_tree_key_bytes estimates it: room for two trees of an import at
+// its bound (repository_import_records), so two imports at once do not drop
+// each other's tree at every batch. The tree just used is kept past both.
 var repository_trees_maximum = 16
+var repository_trees_bytes int64 = 768 << 20
+
+// repository_tree_key_bytes is about the memory a kept tree takes for each of
+// its keys: the entry, its key and record id, and its share of the node and
+// record sets: some 350 bytes as measured on a tree of 40,000 records, and
+// the same for a key naming a record other keys name.
+const repository_tree_key_bytes = 350
+
+// size estimates the memory a tree takes.
+func (t *repository_tree) size() int64 {
+	return int64(t.keys) * repository_tree_key_bytes
+}
 
 var repository_trees = map[string]*repository_tree{}
 var repository_trees_lock sync.Mutex
@@ -468,6 +487,7 @@ func repository_tree_load(ctx context.Context, db *DB, r *repository) (*reposito
 		}
 		tree.Walk(func(key []byte, value cid.Cid) error {
 			t.values[value]++
+			t.keys++
 			return nil
 		})
 	}
@@ -476,19 +496,24 @@ func repository_tree_load(ctx context.Context, db *DB, r *repository) (*reposito
 }
 
 // repository_tree_keep keeps a tree as used now, letting the least lately used
-// go past repository_trees_maximum.
+// of the others go past repository_trees_maximum or repository_trees_bytes.
 func repository_tree_keep(key string, t *repository_tree) {
 	repository_trees_lock.Lock()
 	defer repository_trees_lock.Unlock()
 	t.used = time.Now()
 	repository_trees[key] = t
-	for len(repository_trees) > repository_trees_maximum {
+	var total int64
+	for _, kept := range repository_trees {
+		total += kept.size()
+	}
+	for len(repository_trees) > 1 && (len(repository_trees) > repository_trees_maximum || total > repository_trees_bytes) {
 		oldest := ""
 		for k, kept := range repository_trees {
-			if oldest == "" || kept.used.Before(repository_trees[oldest].used) {
+			if k != key && (oldest == "" || kept.used.Before(repository_trees[oldest].used)) {
 				oldest = k
 			}
 		}
+		total -= repository_trees[oldest].size()
 		delete(repository_trees, oldest)
 	}
 }
@@ -916,9 +941,11 @@ func repository_commit(ctx context.Context, r *repository, ops []repository_oper
 					if t.values[*op.previous]--; t.values[*op.previous] <= 0 {
 						delete(t.values, *op.previous)
 					}
+					t.keys--
 				}
 				if op.cid != nil {
 					t.values[*op.cid]++
+					t.keys++
 				}
 			}
 		}
@@ -1469,6 +1496,14 @@ func repository_reading(user *User, account string) (func(), bool) {
 var repository_import_operations = 5000
 var repository_import_bytes = 8 << 20
 
+// repository_import_records bounds the records a repository may hold after
+// an import, far above what a person's own posts, likes and follows come to.
+// Each key of the tree costs the writer about repository_tree_key_bytes while
+// the tree is kept, and an archive's keys may all name one record, so its
+// size alone bounds them only loosely: half a gigabyte of shared ids is some
+// ten million keys. A var so a test can lower it.
+var repository_import_records = 1_000_000
+
 // repository_staged reads a block of an import being checked, or nil.
 func repository_staged(ctx context.Context, q repository_reader, account string, c cid.Cid) ([]byte, error) {
 	var data []byte
@@ -1560,7 +1595,12 @@ func repository_import(ctx context.Context, r *repository, body io.Reader, maxim
 	}
 
 	// The first pass writes nothing: the archive is refused at its first
-	// fault.
+	// fault, or once the records it brings would take the repository past
+	// repository_import_records.
+	var records int
+	if err := db.internal.QueryRowContext(ctx, "select count(*) from records where account=?", r.account).Scan(&records); err != nil {
+		return err
+	}
 	var previous []byte
 	err = repository_visit(get, commit.Data, func(c cid.Cid, data []byte) error {
 		if c.Prefix() != cid_dagcbor {
@@ -1568,6 +1608,9 @@ func repository_import(ctx context.Context, r *repository, body io.Reader, maxim
 		}
 		return nil
 	}, func(key []byte, value cid.Cid) error {
+		if records++; records > repository_import_records {
+			return &repository_refusal{http.StatusRequestEntityTooLarge, "PayloadTooLarge", fmt.Sprintf("The repository has more than the %d records this server takes", repository_import_records)}
+		}
 		if previous != nil && bytes.Compare(key, previous) <= 0 {
 			return invalid("The tree's keys are out of order at %s", key)
 		}
@@ -1699,6 +1742,12 @@ func repository_blob_hold(user *User) func() {
 func repository_blob_store(user *User, account string, data []byte, kind string) (string, error) {
 	if len(data) == 0 || len(data) > repository_blob_maximum {
 		return "", fmt.Errorf("a blob must be between 1 and %d bytes", repository_blob_maximum)
+	}
+	// A blob kept as an ActivityPub document could pass, served from the
+	// account's host, for an actor or a key there, as an upload could
+	// (media_store).
+	if resolve_activitypub_accepted(kind) {
+		return "", fmt.Errorf("a blob may not be kept as %s", kind)
 	}
 	id := repository_cid(cid_raw, data).String()
 	if kind == "" {
@@ -1921,17 +1970,30 @@ func atproto_drain_account(ctx context.Context, row map[string]any) (committed b
 	if user == nil {
 		return false, false
 	}
-	hosted := account_hosted_get(user, account)
+	release := repository_lock(user, account)
+	defer release()
+	// What waits is dropped only for an account or a repository that is
+	// gone, never for one that could not be read now.
+	hosted, err := account_hosted_read(user, account)
+	if err != nil {
+		debug("Repository %s: account not read for the drain: %v", account, err)
+		return false, false
+	}
 	if hosted != nil && atproto_status(hosted) != "" {
 		// Waits until the account is restored or activated.
 		return false, false
 	}
-	release := repository_lock(user, account)
-	defer release()
-	r := repository_get(user, account)
+	db := repository_database(user)
+	defer db.close()
+	if db == nil {
+		return false, false
+	}
+	r, err := repository_read(ctx, db.internal, user, account)
+	if err != nil {
+		debug("Repository %s: not read for the drain: %v", account, err)
+		return false, false
+	}
 	if hosted == nil || r == nil {
-		db := repository_database(user)
-		defer db.close()
 		if err := db.exec_e("delete from waiting where account=?", account); err != nil {
 			warn("Repository %s: waiting operations not dropped: %v", account, err)
 		}
@@ -1963,6 +2025,23 @@ func atproto_drain_account(ctx context.Context, row map[string]any) (committed b
 	}
 	atproto_drain_warned.Delete(key)
 	return true, false
+}
+
+// atproto_waiting_commit commits what waits for an account at once, whatever
+// the budget, so the repository holds every write: as the account is
+// deactivated, whose commits go to no relay, and for the account's own
+// export (atproto_sync_repo). The caller holds the writer.
+func atproto_waiting_commit(ctx context.Context, user *User, account string) error {
+	r := repository_get(user, account)
+	if r == nil {
+		return nil
+	}
+	ops := repository_waiting(r)
+	if len(ops) == 0 {
+		return nil
+	}
+	_, err := repository_commit(ctx, r, ops)
+	return err
 }
 
 // atproto_waiting_accounts lists the accounts with waiting operations across

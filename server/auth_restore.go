@@ -26,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"filippo.io/age"
@@ -804,7 +805,11 @@ func restore_hosted(uid string) {
 
 // restore_bluesky carries a Bluesky account over by its identifier onto a
 // name on this server's domain: the name reserved, the identity's server and
-// handle moved here, and the relays told. It says whether it carried it.
+// handle moved here, and the relays told. A directory that cannot settle the
+// move now - not reached, busy or failing - leaves the account waiting for it,
+// deactivated with its keys, and the move is tried again (restore_wait); only
+// a refusal for good gives the account up, since the rotation key goes with
+// it. It says whether the account stays: carried, or waiting to be.
 func restore_bluesky(user *User, row map[string]any, name string) bool {
 	domain, did, id := server_domain(), atproto_did(row), row_string(row, "id")
 	if domain == "" || did == "" || name == "" {
@@ -814,12 +819,35 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 	if !held {
 		return false
 	}
-	address := network_address("bluesky", name, domain)
 	ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
 	defer cancel()
-	// The handle here goes first and replaces the old at:// ones, and this
-	// server becomes the data server; the identity's other aliases and
-	// services are its own and stay.
+	err := restore_move(ctx, user, id, did, name)
+	if err == nil {
+		restore_moved(user, id, did, name)
+		return true
+	}
+	if !plc_settled(err) && restore_wait(user, row, name, reserved) {
+		info("Restore %s: Bluesky account %s waits to move here: %v", user.UID, did, err)
+		return true
+	}
+	info("Restore %s: Bluesky account %s not moved here: %v", user.UID, did, err)
+	if reserved {
+		handle_release(user, domain, name)
+	}
+	return false
+}
+
+// restore_move asks the directory to move a restored Bluesky account's
+// identity here: the handle on this server's domain goes first and replaces
+// the old at:// ones, and this server becomes the data server; the identity's
+// other aliases and services are its own and stay. Nil once the identity
+// names this server for the account, as it does after an answer lost on its
+// way back, or a move an earlier try made.
+func restore_move(ctx context.Context, user *User, id string, did string, name string) error {
+	domain := server_domain()
+	address := network_address("bluesky", name, domain)
+	unlock := plc_hold(user, id)
+	defer unlock()
 	err := plc_update(ctx, user, id, did, func(op map[string]any) {
 		aliases := []any{"at://" + address}
 		for _, alias := range object_strings(op["alsoKnownAs"]) {
@@ -837,23 +865,96 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 		services["atproto_pds"] = map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": atproto_endpoint(domain)}
 		op["services"] = services
 	})
-	if err != nil {
-		info("Restore %s: Bluesky account %s not moved here: %v", user.UID, did, err)
-		if reserved {
-			handle_release(user, domain, name)
-		}
-		return false
+	if err == nil {
+		return nil
 	}
-	data, _ := row["data"].(map[string]any)
-	data["domain"], data["handle"] = domain, name
-	delete(data, "apex")
-	encoded, _ := json.Marshal(data)
-	db_user_brief(user, "user").account_set(id, map[string]any{"data": string(encoded), "identifier": address})
+	rotation := keypair_get(user, id, key_rotation)
+	last, _, unread := plc_fresh(ctx, did)
+	if unread == nil && rotation != nil && plc_holds(last, rotation.Public, atproto_endpoint(domain)) && slices.Contains(object_strings(last["alsoKnownAs"]), "at://"+address) {
+		return nil
+	}
+	return err
+}
+
+// restore_moved makes a restored Bluesky account whose identity now names
+// this server its account here: on the name here, out of waiting for the
+// move (restore_wait), registered, and the relays told. Made under the
+// repository's writer, as a takedown is.
+func restore_moved(user *User, id string, did string, name string) {
+	domain := server_domain()
+	address := network_address("bluesky", name, domain)
+	release := repository_lock(user, id)
+	defer release()
+	db := db_user_brief(user, "user")
+	changes := map[string]any{"domain": domain, "handle": name, "apex": nil}
+	if _, waited := account_data(account_hosted_get(user, id))["restoring"].(map[string]any); waited {
+		changes["restoring"], changes["deactivated"] = nil, nil
+	}
+	if err := db.account_data_set(id, changes); err != nil {
+		warn("Restore %s: Bluesky account %s moved here, not recorded: %v", user.UID, did, err)
+		return
+	}
+	db.account_set(id, map[string]any{"identifier": address})
 	actor_register(user, id, "bluesky", domain, name)
 	atproto_register(did, id, user)
 	stream_append(did, "#identity", map[string]any{"did": did, "handle": address})
 	stream_append(did, "#account", map[string]any{"did": did, "active": true})
 	atproto_crawl_later(domain)
+}
+
+// restore_wait keeps a restored Bluesky account whose move the directory did
+// not settle: deactivated, with its keys, the name it moves onto and whether
+// the restore reserved that name, and the move kept among the directory's
+// operations, which plc_resend tries again as it falls due (restore_retry).
+// False when the account cannot wait: it is not held, or has no rotation key.
+func restore_wait(user *User, row map[string]any, name string, reserved bool) bool {
+	id, did := row_string(row, "id"), atproto_did(row)
+	rotation := keypair_get(user, id, key_rotation)
+	if rotation == nil || account_hosted_get(user, id) == nil {
+		return false
+	}
+	if err := db_user_brief(user, "user").account_data_set(id, map[string]any{"deactivated": true, "restoring": map[string]any{"name": name, "reserved": reserved}}); err != nil {
+		return false
+	}
+	domain, _ := account_data(row)["domain"].(string)
+	plc_keep(did, map[string]any{"type": "plc_restore", "user": user.UID, "account": id}, rotation.Public, atproto_endpoint(domain))
+	return true
+}
+
+// restore_retry tries again the move of a restored Bluesky account waiting
+// for it (restore_wait). True once done with: moved, refused for good - the
+// account then given up, as a restore gives up one it cannot carry - or no
+// account waiting any more; false is a directory to try again.
+func restore_retry(ctx context.Context, did string, op map[string]any) bool {
+	uid, _ := op["user"].(string)
+	id, _ := op["account"].(string)
+	user := user_by_uid(uid)
+	if user == nil {
+		return true
+	}
+	row := account_hosted_get(user, id)
+	restoring, _ := account_data(row)["restoring"].(map[string]any)
+	if row == nil || restoring == nil || atproto_did(row) != did {
+		return true
+	}
+	name, _ := restoring["name"].(string)
+	err := restore_move(ctx, user, id, did, name)
+	if err == nil {
+		restore_moved(user, id, did, name)
+		info("Restore %s: Bluesky account %s moved here", user.UID, did)
+		return true
+	}
+	if !plc_settled(err) {
+		return false
+	}
+	info("Restore %s: Bluesky account %s not moved here: %v", user.UID, did, err)
+	db := db_user(user, "user")
+	defer db.close()
+	keypairs_delete(db, id)
+	db.row_remove(reg_accounts, map[string]any{"id": id})
+	if reserved, _ := restoring["reserved"].(bool); reserved {
+		handle_release(user, server_domain(), name)
+	}
 	return true
 }
 
@@ -920,16 +1021,16 @@ func restore_fediverse(user *User, row map[string]any, name string) bool {
 		}
 	}
 	aliases := []any{}
-	for _, alias := range object_strings(data["aliases"]) {
+	for _, alias := range object_strings(account_data(account_hosted_get(user, id))["aliases"]) {
 		if alias != former {
 			aliases = append(aliases, alias)
 		}
 	}
-	data["domain"], data["handle"], data["former"], data["aliases"] = domain, name, former, append(aliases, former)
-	delete(data, "apex")
-	delete(data, "moved")
-	encoded, _ := json.Marshal(data)
-	db.account_set(id, map[string]any{"data": string(encoded), "identifier": network_address("fediverse", name, domain)})
+	if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil}); err != nil {
+		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
+		return false
+	}
+	db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
 	actor_register(user, id, "fediverse", domain, name)
 	actor := account_url(domain, id)
 

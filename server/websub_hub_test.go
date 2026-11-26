@@ -7,10 +7,13 @@
 package main
 
 import (
+	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -249,6 +252,226 @@ func TestWebsubHubOneToAHost(t *testing.T) {
 	if n := networks_database().integer("select count(*) from dispatches"); n != 0 {
 		t.Errorf("%d deliveries left", n)
 	}
+}
+
+// websub_loopback is a server on a loopback address of its own, 127.0.0.n,
+// each another host to the hub, answering with handle.
+func websub_loopback(t *testing.T, n int, handle http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0."+strconv.Itoa(n)+":0")
+	if err != nil {
+		t.Skipf("no loopback address 127.0.0.%d: %v", n, err)
+	}
+	server := httptest.NewUnstartedServer(handle)
+	server.Listener.Close()
+	server.Listener = listener
+	server.Start()
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestWebsubHubTopicShare: the deliveries of one topic take no more than
+// websub_topic_workers of the workers at once, so another topic's subscriber
+// is sent to while the first topic's are slow to answer.
+func TestWebsubHubTopicShare(t *testing.T) {
+	calls, topic := create_websub_hub_topic(t)
+	other := "https://example.com/feeds/def/rss?token=t1"
+	networks_database().exec("insert into topics (topic, user, app, key, created) select ?, user, app, 'other', created from topics where topic=?", other, topic)
+	calls.answers["websub/topic"] = true
+	var lock sync.Mutex
+	running, peak := 0, 0
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	slow := func(w http.ResponseWriter, r *http.Request) {
+		lock.Lock()
+		running++
+		peak = max(peak, running)
+		lock.Unlock()
+		<-release
+		lock.Lock()
+		running--
+		lock.Unlock()
+	}
+	for n := 2; n <= 5; n++ {
+		websub_subscriber(topic, websub_loopback(t, n, slow).URL+"/cb", "")
+	}
+	reached := make(chan struct{}, 1)
+	websub_subscriber(other, websub_loopback(t, 6, func(w http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+	}).URL+"/cb", "")
+
+	websub_distribute(topic)
+	websub_distribute(other)
+	done := make(chan struct{})
+	go func() {
+		websub_work()
+		close(done)
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Error("THE POINT: another topic's subscriber was not sent to while the first topic's were slow")
+	}
+	lock.Lock()
+	if peak > websub_topic_workers {
+		t.Errorf("THE POINT: %d deliveries of one topic made at once, past its %d", peak, websub_topic_workers)
+	}
+	lock.Unlock()
+	close(release)
+	<-done
+}
+
+// TestWebsubHubDeliveryTimeout: a callback that does not answer a delivery
+// holds a worker no longer than websub_delivery_timeout, and the delivery is
+// kept as one failed, to be tried again.
+func TestWebsubHubDeliveryTimeout(t *testing.T) {
+	_, topic := create_websub_hub_topic(t)
+	saved_timeout, saved_retries := websub_delivery_timeout, websub_retries
+	websub_delivery_timeout, websub_retries = 200*time.Millisecond, []time.Duration{time.Hour}
+	t.Cleanup(func() { websub_delivery_timeout, websub_retries = saved_timeout, saved_retries })
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+	websub_subscriber(topic, server.URL+"/cb", "")
+	websub_distribute(topic)
+	began := time.Now()
+	websub_work()
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("THE POINT: a callback that does not answer held the worker %v", took)
+	}
+	if row, _ := networks_database().row("select attempts from dispatches where topic=?", topic); row == nil || row_int(row, "attempts") != 1 {
+		t.Errorf("a delivery given up for time was kept as %v, want its attempt counted", row)
+	}
+}
+
+// TestWebsubHubFailingKept: a publish gives a delivery already failing the
+// newer document but leaves its attempts, its wait and its age, so a callback
+// that never answers is not tried afresh on every publish; a delivery being
+// made as a publish queues the newer document is left for it, whether it
+// succeeds or fails.
+func TestWebsubHubFailingKept(t *testing.T) {
+	calls, topic := create_websub_hub_topic(t)
+	saved_retries := websub_retries
+	websub_retries = []time.Duration{time.Hour, time.Hour}
+	t.Cleanup(func() { websub_retries = saved_retries })
+	reader := create_websub_reader(t)
+	reader.lock.Lock()
+	reader.status = http.StatusInternalServerError
+	reader.lock.Unlock()
+	db := networks_database()
+	websub_subscriber(topic, reader.server.URL+"/1", "")
+	websub_distribute(topic)
+	db.exec("update dispatches set created=created-3600")
+	websub_work()
+	before, _ := db.row("select attempts, next, created, edition from dispatches")
+	if row_int(before, "attempts") != 1 || row_int(before, "next") <= now() {
+		t.Fatalf("CONTROL: a failed delivery kept as %v", before)
+	}
+	calls.answers["websub/content"] = map[string]any{"content": "<rss>two</rss>", "type": "application/rss+xml"}
+	websub_distribute(topic)
+	after, _ := db.row("select attempts, next, created, edition from dispatches")
+	if row_int(after, "attempts") != 1 || row_int(after, "next") != row_int(before, "next") || row_int(after, "created") != row_int(before, "created") {
+		t.Errorf("THE POINT: a publish began a failing delivery again: %v, was %v", after, before)
+	}
+	if row_string(after, "edition") == row_string(before, "edition") {
+		t.Error("THE POINT: a failing delivery was not given the newer document")
+	}
+
+	// Claimed as it is made, the newer document queued meanwhile: neither
+	// its success nor its failure settles the newer one.
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		reader.lock.Lock()
+		reader.status = status
+		reader.lock.Unlock()
+		db.exec("update dispatches set next=?", now())
+		d := websub_claim(map[string]bool{}, map[string]int{})
+		if d == nil {
+			t.Fatal("no delivery to claim")
+		}
+		calls.answers["websub/content"] = map[string]any{"content": "<rss>" + strconv.Itoa(status) + "</rss>", "type": "application/rss+xml"}
+		websub_distribute(topic)
+		websub_deliver(d)
+		row, _ := db.row("select attempts, edition from dispatches")
+		if row == nil || row_string(row, "edition") == d.edition || row_int(row, "attempts") != 1 {
+			t.Errorf("THE POINT: a delivery answered %d as a publish queued the newer document left %v", status, row)
+		}
+	}
+}
+
+// TestWebsubHostRegistered: subscribers are counted by the name their
+// callback's host is registered under, so the names under one domain share
+// its maximum; a host that is an address, or itself a public suffix, counts
+// as itself.
+func TestWebsubHostRegistered(t *testing.T) {
+	for callback, want := range map[string]string{
+		"https://a.b.example.co.uk/cb":   "example.co.uk",
+		"https://Sub.Example.COM./cb":    "example.com",
+		"https://alice.github.io/feed":   "alice.github.io",
+		"http://127.0.0.1:8080/cb":       "127.0.0.1",
+		"http://[::1]:8080/cb":           "::1",
+		"http://localhost:8080/cb":       "localhost",
+		"https://bücher.example.org/cb":  "example.org",
+		"https://xn--bcher-kva.example/": "xn--bcher-kva.example",
+	} {
+		if got := websub_host(callback); got != want {
+			t.Errorf("THE POINT: the host of %s is %q, want %q", callback, got, want)
+		}
+	}
+
+	_, topic := create_websub_hub_topic(t)
+	saved := websub_host_maximum
+	websub_host_maximum = 2
+	t.Cleanup(func() { websub_host_maximum = saved })
+	websub_subscriber(topic, "https://one.evil.example/cb", "")
+	websub_subscriber(topic, "https://two.evil.example/cb", "")
+	if code := websub_request("POST", "/websub", url.Values{"hub.mode": {"subscribe"}, "hub.topic": {topic}, "hub.callback": {"https://three.evil.example/cb"}, "hub.secret": {"s"}}, nil, "").Code; code != http.StatusForbidden {
+		t.Errorf("THE POINT: a third subscription under a domain holding two = %d", code)
+	}
+}
+
+// TestWebsubTendApart: the hourly round is made while a delivery holds the
+// hub's workers, on a round of its own.
+func TestWebsubTendApart(t *testing.T) {
+	_, topic := create_websub_hub_topic(t)
+	saved := websub_tending
+	websub_tending = 50 * time.Millisecond
+	t.Cleanup(func() { websub_tending = saved })
+	db := networks_database()
+	db.exec("insert into subscribers (topic, callback, host, secret, expires, created) values (?, 'https://lapsed.example/cb', 'lapsed.example', '', ?, 1)", topic, now()-10)
+
+	// A delivery under way: the workers are held.
+	websub_working.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	websub_wake()
+	go func() {
+		websub_run(ctx)
+		close(stopped)
+	}()
+	lapsed := func() bool {
+		found, _ := db.exists("select 1 from subscribers where callback='https://lapsed.example/cb'")
+		return !found
+	}
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && !lapsed(); time.Sleep(20 * time.Millisecond) {
+	}
+	if !lapsed() {
+		t.Error("THE POINT: the hourly round waited behind a delivery")
+	}
+	websub_working.Unlock()
+	cancel()
+	<-stopped
 }
 
 // A websub_body is a request body counting what is read of it.

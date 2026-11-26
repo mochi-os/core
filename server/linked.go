@@ -233,28 +233,16 @@ func (l *linked) set(key string, value any) {
 func (l *linked) save() error {
 	l.lock.Lock()
 	changed := l.changed
-	var removed []any
-	var set []any
+	changes := map[string]any{}
 	for key := range changed {
-		if value, found := l.data[key]; found {
-			set = append(set, "$."+key, json_encode(value))
-		} else {
-			removed = append(removed, "$."+key)
-		}
+		changes[key] = l.data[key]
 	}
 	l.changed = nil
 	l.lock.Unlock()
-	if len(removed) == 0 && len(set) == 0 {
+	if len(changes) == 0 {
 		return nil
 	}
-	expression := "coalesce(nullif(data, ''), '{}')"
-	if len(removed) > 0 {
-		expression = "json_remove(" + expression + strings.Repeat(", ?", len(removed)) + ")"
-	}
-	if len(set) > 0 {
-		expression = "json_set(" + expression + strings.Repeat(", ?, json(?)", len(set)/2) + ")"
-	}
-	err := db_user_brief(l.user, "user").exec_e("update accounts set data="+expression+" where id=?", append(append(removed, set...), l.id)...)
+	err := db_user_brief(l.user, "user").account_data_set(l.id, changes)
 	if err != nil {
 		warn("Linked %s account %s: saving its data failed: %v", l.kind, l.id, err)
 		l.lock.Lock()

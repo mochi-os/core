@@ -358,7 +358,7 @@ func server_blocked_add(actor string) error {
 		return fmt.Errorf("a person on this server is suspended, not blocked")
 	}
 	networks_database().exec("insert or ignore into blocked (actor, created) values (?, ?)", actor, now())
-	networks_database().exec("delete from copies where actor=?", actor)
+	copies_forget(actor)
 	rows, _ := db_open("db/users.db").rows("select uid from users where status!='pending-restore'")
 	for _, row := range rows {
 		user := user_by_uid(row_string(row, "uid"))
@@ -374,6 +374,39 @@ func server_blocked_add(actor string) error {
 		mastodon_forget(user, actor)
 	}
 	return nil
+}
+
+// copies_delete drops a person's copies among the objects whose ids sort
+// from one value to another, read through the copies' key, which leads with
+// the object.
+const copies_delete = "delete from copies where object>=? and object<? and actor=?"
+
+// copies_forget drops the copies of what a person sent any account here. The
+// inbox keeps a copy only of an object on its sender's own host, so each is
+// found among the ids beginning with the host's address (copies_delete),
+// rather than by reading every copy of every account. A copy whose id writes
+// the host otherwise, as no server does, routes nothing once the person is
+// blocked, and goes with age.
+func copies_forget(actor string) {
+	u, err := url.Parse(actor)
+	if err != nil {
+		return
+	}
+	db := networks_database()
+	hosts := []string{strings.ToLower(u.Hostname()), url_host(u.Hostname())}
+	for i, host := range hosts {
+		if host == "" || (i > 0 && host == hosts[0]) {
+			continue
+		}
+		for _, scheme := range []string{"https://", "http://"} {
+			// Every id that begins with start sorts at or after it and
+			// before end, start with its last byte one higher.
+			start := scheme + host
+			end := []byte(start)
+			end[len(end)-1]++
+			db.exec(copies_delete, start, string(end), actor)
+		}
+	}
 }
 
 // server_blocked_apply removes every person the owner blocks from a user's

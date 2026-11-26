@@ -1215,9 +1215,14 @@ func xrpc_missing_blobs(c *gin.Context) {
 
 // xrpc_activation activates an account - one that has arrived, once its
 // identity names this server - or deactivates one that is moving away. A
-// taken-down account does neither: only the owner restores it. The change is
-// made under the repository's writer, so no commit goes out between the
-// account's status and the events that tell it.
+// taken-down account does neither: only the owner restores it. A request for
+// the state the account is in already changes nothing and tells the relays
+// nothing; the events of a change are held to the account's share of the
+// relay's budget, as a client's writes are. The change is made under the
+// repository's writer, which a takedown takes too, from the account as it
+// stands then: so no commit goes out between the account's status and the
+// events that tell it, and a takedown made while the directory was read is
+// neither undone nor followed by an event saying the account is active.
 func xrpc_activation(c *gin.Context, active bool) {
 	s := xrpc_authorize(c, xrpc_level_account, "")
 	if s == nil {
@@ -1227,15 +1232,18 @@ func xrpc_activation(c *gin.Context, active bool) {
 		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
 		return
 	}
+	if atproto_deactivated(s.row) != active {
+		c.JSON(http.StatusOK, map[string]any{})
+		return
+	}
 	ctx := c.Request.Context()
-	data := account_data(s.row)
+	domain, _ := account_data(s.row)["domain"].(string)
 	if active {
 		op, _, err := plc_fresh(ctx, s.did)
 		if err != nil {
 			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", err.Error())
 			return
 		}
-		domain, _ := data["domain"].(string)
 		if !xrpc_names_here(s, op, domain) {
 			xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The identity does not name this server and the account's key yet")
 			return
@@ -1243,32 +1251,70 @@ func xrpc_activation(c *gin.Context, active bool) {
 	}
 	release := repository_lock(s.user, s.id)
 	defer release()
+	row := account_hosted_get(s.user, s.id)
+	if row == nil {
+		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "No such account")
+		return
+	}
+	if atproto_down(row) {
+		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
+		return
+	}
+	if atproto_deactivated(row) != active {
+		c.JSON(http.StatusOK, map[string]any{})
+		return
+	}
+	events := int64(1)
+	if active {
+		events = 3
+	}
+	held, refused := atproto_budget_reserve(s.did, events, false, true)
+	if refused != nil {
+		xrpc_refused(c, refused)
+		return
+	}
+	defer held()
+	db := db_user_brief(s.user, "user")
 	if active {
 		// A commit signed with this server's key, which the identity now
 		// names, made while the account is still deactivated: the relays read
 		// it from the #sync below, having heard nothing of what was imported.
-		if r := repository_get(s.user, s.id); r != nil && atproto_deactivated(s.row) {
+		if r := repository_get(s.user, s.id); r != nil {
 			if _, err := repository_commit(ctx, r, nil); err != nil {
 				warn("Repository %s not signed on activation: %v", s.id, err)
 				xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be signed")
 				return
 			}
 		}
-		delete(data, "deactivated")
-		delete(data, "arriving")
+		if err := db.account_data_set(s.id, map[string]any{"deactivated": nil, "arriving": nil}); err != nil {
+			warn("Bluesky account %s not activated: %v", s.id, err)
+			xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The account could not be activated")
+			return
+		}
 	} else {
-		data["deactivated"] = true
+		if err := db.account_data_set(s.id, map[string]any{"deactivated": true}); err != nil {
+			warn("Bluesky account %s not deactivated: %v", s.id, err)
+			xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The account could not be deactivated")
+			return
+		}
+		// What waits for the budget is committed now, deactivated, so it
+		// goes to no relay: the drain passes a deactivated account by, and
+		// the repository it leaves behind holds every write.
+		if err := atproto_waiting_commit(ctx, s.user, s.id); err != nil {
+			warn("Repository %s: waiting writes not committed on deactivation: %v", s.id, err)
+			db.account_data_set(s.id, map[string]any{"deactivated": nil})
+			xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The account's waiting writes could not be committed")
+			return
+		}
 	}
-	db_user_brief(s.user, "user").account_set(s.id, map[string]any{"data": json_encode(data)})
 	if active {
-		stream_append(s.did, "#identity", map[string]any{"did": s.did, "handle": row_string(s.row, "identifier")})
+		stream_append(s.did, "#identity", map[string]any{"did": s.did, "handle": row_string(row, "identifier")})
 		stream_append(s.did, "#account", map[string]any{"did": s.did, "active": true})
 		if blocks, rev, err := repository_head(ctx, s.user, s.id); err == nil {
 			stream_append(s.did, "#sync", map[string]any{"did": s.did, "blocks": atdata.Bytes(blocks), "rev": rev})
 		} else if !errors.Is(err, repository_uncommitted) {
 			warn("Repository %s not announced on activation: %v", s.id, err)
 		}
-		domain, _ := data["domain"].(string)
 		atproto_crawl_later(domain)
 	} else {
 		stream_append(s.did, "#account", map[string]any{"did": s.did, "active": false, "status": "deactivated"})
@@ -1474,9 +1520,11 @@ func xrpc_create_account(c *gin.Context) {
 		return
 	}
 	id, _ := row["id"].(string)
-	data["did"] = body.DID
-	data["deactivated"] = true
-	db_user_brief(user, "user").account_set(id, map[string]any{"data": json_encode(data)})
+	if err := db_user_brief(user, "user").account_data_set(id, map[string]any{"did": body.DID, "deactivated": true}); err != nil {
+		warn("Bluesky account %s did not take its identity: %v", id, err)
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The account could not take the identity")
+		return
+	}
 	atproto_register(body.DID, id, user)
 	repository_create(user, id, body.DID)
 	row = account_hosted_get(user, id)
@@ -1589,6 +1637,17 @@ func xrpc_import(c *gin.Context) {
 	}
 	release := repository_lock(s.user, s.id)
 	defer release()
+	// Read again under the writer, which an activation and a takedown take:
+	// one made while the import waited for it stands.
+	row := account_hosted_get(s.user, s.id)
+	if atproto_down(row) {
+		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
+		return
+	}
+	if row == nil || !atproto_deactivated(row) {
+		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "A repository is imported only before the account is activated")
+		return
+	}
 	r := repository_get(s.user, s.id)
 	if r == nil {
 		xrpc_fail(c, http.StatusBadRequest, "RepoNotFound", "The account has no repository")

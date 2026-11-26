@@ -203,3 +203,42 @@ func TestWriteFileSandboxesASiteSharingItsHost(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteFileSandboxesASiteOfTheServersSite: a host sharing the server's
+// registrable domain is the same site to a browser, so its pages would send
+// the server's SameSite session cookie with their requests and could set
+// cookies for the server's domain; a site routed over the whole of one is
+// sandboxed. An address is a site of its own.
+func TestWriteFileSandboxesASiteOfTheServersSite(t *testing.T) {
+	base := write_file_base(t)
+	if err := os.WriteFile(filepath.Join(base, "page.html"), []byte("<script>document.cookie='session=x; Domain=example.com'</script>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	saved := server_domain_name
+	t.Cleanup(func() { server_domain_name = saved })
+	cases := []struct {
+		name   string
+		own    string
+		host   string
+		policy string
+	}{
+		{"a subdomain of the server's domain", "example.com", "blog.example.com", site_policy},
+		{"a subdomain, named with a port and in capitals", "example.com", "Blog.Example.COM:8443", site_policy},
+		{"a sibling of the server's domain", "social.example.com", "blog.example.com", site_policy},
+		{"the parent of the server's domain", "social.example.com", "example.com", site_policy},
+		{"another site", "example.com", "example.org", ""},
+		{"a name ending like the server's", "example.com", "myexample.com", ""},
+		{"another address", "192.168.0.1", "10.0.0.1", ""},
+	}
+	for _, test := range cases {
+		server_domain_name = test.own
+		host := test.host
+		w := write_file_request(t, base, "/page.html", "page.html", true, &route{Path: "/"}, func(c *gin.Context) { c.Request.Host = host })
+		if w.Code != 200 || w.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("%s: served = %d %q, want the page rendered", test.name, w.Code, w.Header().Get("Content-Disposition"))
+		}
+		if policy := w.Header().Get("Content-Security-Policy"); policy != test.policy {
+			t.Errorf("THE POINT: %s (%s on a server at %s): Content-Security-Policy = %q, want %q", test.name, test.host, test.own, policy, test.policy)
+		}
+	}
+}

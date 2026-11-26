@@ -46,8 +46,13 @@ const appview_token_lifetime = 60
 
 // atproto_token mints the token a hosted account presents to another service:
 // a JWT signed with the account's signing key, naming the account, the service
-// and the method, good until expires. A token for no method names none.
+// and the method, good until expires. A token for no method names none. An
+// account taken down speaks to no service, so none is minted for it, however
+// the request came: through its clients (xrpc.go) or an app's.
 func atproto_token(user *User, row map[string]any, audience string, method string, expires int64) (string, error) {
+	if atproto_down(row) {
+		return "", atproto_takendown
+	}
 	id, _ := row["id"].(string)
 	did := atproto_did(row)
 	key := keypair_get(user, id, key_signing)

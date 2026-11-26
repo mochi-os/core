@@ -301,7 +301,7 @@ func webmention_tell(row map[string]any) bool {
 	form := url.Values{}
 	form.Set("source", source)
 	form.Set("target", target)
-	status, _, err := websub_send(user, http.MethodPost, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+	status, _, err := websub_send(user, websub_timeout, http.MethodPost, endpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
 	if err != nil || status >= 500 || status == http.StatusTooManyRequests {
 		return true
 	}

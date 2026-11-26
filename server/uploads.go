@@ -19,6 +19,7 @@ package main
 import (
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -44,7 +45,9 @@ var xmpp_upload_inline = []string{"image/png", "image/jpeg", "image/gif", "image
 // xmpp_upload_request answers a hosted account's client asking for a slot on
 // its own domain: a name to put the file under, the token to put it with,
 // and the address it is fetched from; refused where the file is larger than
-// the server keeps, or than the user may still store.
+// the server keeps, or than the user may still store, or is of an ActivityPub
+// document's type, which from the account's domain could pass there for an
+// actor or a key.
 func xmpp_upload_request(s *xmpp_stanza) *xmpp_stanza {
 	from, err := jid.Parse(s.get("from"))
 	if err != nil {
@@ -85,6 +88,9 @@ func xmpp_upload_request(s *xmpp_stanza) *xmpp_stanza {
 	if kind == "" {
 		kind = "application/octet-stream"
 	}
+	if resolve_activitypub_accepted(kind) {
+		return xmpp_failure(s, "not-acceptable", "modify", "")
+	}
 	id := uid()
 	token := random_alphanumeric(32)
 	networks_database().exec("insert into uploads (id, user, account, domain, name, type, size, token, created, stored) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)", id, a.user.UID, a.id, domain, name, kind, size, token, now())
@@ -108,7 +114,8 @@ func xmpp_upload_address(domain string, id string, name string) string {
 }
 
 // xmpp_upload_store keeps a file an app sends through XMPP for a user, on a
-// domain, as a slot used at once, and answers {url, name, type, size}.
+// domain, as a slot used at once, and answers {url, name, type, size}; never
+// one of an ActivityPub document's type, as a slot is never given for one.
 func xmpp_upload_store(user *User, account string, domain string, data []byte, kind string, name string) (map[string]any, error) {
 	name = xmpp_upload_name(name)
 	if name == "" {
@@ -116,6 +123,9 @@ func xmpp_upload_store(user *User, account string, domain string, data []byte, k
 	}
 	if kind == "" {
 		kind = "application/octet-stream"
+	}
+	if resolve_activitypub_accepted(kind) {
+		return nil, fmt.Errorf("a file may not be kept as %s", kind)
 	}
 	id := uid()
 	if err := media_keep(user, id, data); err != nil {

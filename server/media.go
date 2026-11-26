@@ -145,16 +145,14 @@ func media_open(path string) (*os.File, os.FileInfo) {
 	return file, information
 }
 
-// media_send answers a request with an opened file of the type given, read
-// from its descriptor as it is sent, so a fetch holds a small buffer rather
-// than the whole file; a range, a HEAD and a revalidation are answered as
-// http.ServeContent answers them. The validators are the file's time and size
+// media_send answers a request with an opened file, of the type it was kept
+// under as media_served sends it, read from its descriptor as it is sent, so
+// a fetch holds a small buffer rather than the whole file; a range, a HEAD
+// and a revalidation are answered as http.ServeContent answers them. The validators are the file's time and size
 // unless the caller gives a tag, which it does where the file's time says
 // nothing of its bytes, so that time is then not sent at all.
 func media_send(c *gin.Context, file *os.File, information os.FileInfo, kind string, tag string) {
-	if kind == "" {
-		kind = "application/octet-stream"
-	}
+	kind = media_served(kind)
 	modified := time.Time{}
 	if tag == "" {
 		tag = fmt.Sprintf(`"%x-%x"`, information.ModTime().UnixNano(), information.Size())
@@ -175,6 +173,17 @@ func media_send(c *gin.Context, file *os.File, information os.FileInfo, kind str
 	c.Header("Content-Type", kind)
 	c.Header("ETag", tag)
 	http.ServeContent(c.Writer, c.Request, "", modified, file)
+}
+
+// media_served is the type a stored file is sent as: the type it was kept
+// under, or bytes where that is none or an ActivityPub document's. Whoever
+// named the type, a file served as one from a domain's host could pass there
+// for an actor or a key.
+func media_served(kind string) string {
+	if strings.TrimSpace(kind) == "" || resolve_activitypub_accepted(kind) {
+		return "application/octet-stream"
+	}
+	return kind
 }
 
 // media_remove drops an account's files with the account.

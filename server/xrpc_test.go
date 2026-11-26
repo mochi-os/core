@@ -20,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atrepo "github.com/bluesky-social/indigo/atproto/repo"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
@@ -1080,11 +1082,19 @@ func TestXrpcTakedown(t *testing.T) {
 	if len(view.calls) != before {
 		t.Error("THE POINT: a forward of an account taken down reached the index")
 	}
+	// An app's request through the account is refused as its clients' are.
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	if _, err := api_account_request(thread, fn, sl.Tuple{sl.String("b1"), sl.String("POST"), sl.String("app.bsky.graph.muteActor")}, []sl.Tuple{{sl.String("body"), object_dict("actor", "did:plc:bobbobbobbobbobbobbobbob")}}); !refused(err, "errors.account_taken_down", "") {
+		t.Errorf("THE POINT: an app's request through an account taken down: %v", err)
+	}
+	if len(view.calls) != before {
+		t.Error("THE POINT: an app's request through an account taken down reached the index")
+	}
 	image := []byte("\x89PNG\r\n\x1a\n taken down")
 	w, answer = xrpc_call(t, "POST", "com.atproto.repo.uploadBlob", access, image, map[string]string{"Content-Type": "image/png"})
 	down("uploadBlob", w, answer)
-	if n := db_user(alice, "user").integer("select count(*) from blobs where account='b1'"); n != 0 {
-		t.Errorf("THE POINT: %d blobs kept for an account taken down", n)
+	if blobs, err := db_user_brief(alice, "networks").row("select count(*) as n from blobs where account='b1'"); err != nil || row_int(blobs, "n") != 0 {
+		t.Errorf("THE POINT: %d blobs kept for an account taken down (%v)", row_int(blobs, "n"), err)
 	}
 	for _, method := range []string{"com.atproto.identity.signPlcOperation", "com.atproto.identity.submitPlcOperation"} {
 		w, answer = xrpc_call(t, "POST", method, access, map[string]any{}, nil)
@@ -1484,6 +1494,279 @@ func TestXRPCPasswordLimited(t *testing.T) {
 		}
 		if status, answer := try("mochi-wrong"); status != http.StatusTooManyRequests {
 			t.Errorf("THE POINT: a right password to %s forgave the wrong one before it: %d %v", c.name, status, answer)
+		}
+	}
+}
+
+// xrpc_test_standing is the last #account event on the stream, or nil.
+func xrpc_test_standing(t *testing.T) *comatproto.SyncSubscribeRepos_Account {
+	t.Helper()
+	all := stream_events(t, 0)
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].RepoAccount != nil {
+			return all[i].RepoAccount
+		}
+	}
+	return nil
+}
+
+// TestXrpcActivationTakedown: a takedown made while activateAccount waits on
+// the directory stands: the activation, reading the account again under the
+// repository's writer, is refused and changes nothing, and the last word the
+// relays have is the takedown's.
+func TestXrpcActivationTakedown(t *testing.T) {
+	alice, _, _, plc := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.deactivateAccount", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("CONTROL: deactivateAccount = %d", w.Code)
+	}
+	plc.lock.Lock()
+	done := make(chan int, 1)
+	go func() {
+		code, _, _ := repository_test_xrpc("POST", "com.atproto.server.activateAccount", access, nil)
+		done <- code
+	}()
+	// The activation has read the account and waits on the directory.
+	time.Sleep(300 * time.Millisecond)
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), true)
+	plc.lock.Unlock()
+	code := <-done
+	row := account_hosted_get(alice, "b1")
+	if code != http.StatusBadRequest {
+		t.Errorf("THE POINT: an activation the takedown overtook = %d", code)
+	}
+	if !atproto_down(row) || !atproto_deactivated(row) {
+		t.Errorf("THE POINT: after the activation the account is taken down %v and deactivated %v", atproto_down(row), atproto_deactivated(row))
+	}
+	if standing := xrpc_test_standing(t); standing == nil || standing.Active || standing.Status == nil || *standing.Status != "takendown" {
+		t.Errorf("THE POINT: the relays' last word on the account = %+v", standing)
+	}
+}
+
+// TestXrpcActivationAgain: asking for the state the account is in already
+// changes nothing and tells the relays nothing, asked one after another or at
+// once, and reads nothing from the directory; a change past the account's
+// share of the relay's budget is refused with nothing changed or sent.
+func TestXrpcActivationAgain(t *testing.T) {
+	alice, _, _, plc := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	events := len(stream_events(t, 0))
+	plc.set(func(f *plc_fake) { f.reads = 0 })
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.activateAccount", access, nil, nil); w.Code != http.StatusOK {
+		t.Errorf("activating an active account = %d", w.Code)
+	}
+	plc.lock.Lock()
+	reads := plc.reads
+	plc.lock.Unlock()
+	if after := len(stream_events(t, 0)); after != events || reads != 0 {
+		t.Errorf("THE POINT: activating an active account sent %d events and read the directory %d times", after-events, reads)
+	}
+
+	// Two at once, both reading the account active before either takes the
+	// writer.
+	release := repository_lock(alice, "b1")
+	var wg sync.WaitGroup
+	codes := make(chan int, 2)
+	for range 2 {
+		wg.Go(func() {
+			code, _, _ := repository_test_xrpc("POST", "com.atproto.server.deactivateAccount", access, nil)
+			codes <- code
+		})
+	}
+	time.Sleep(300 * time.Millisecond)
+	release()
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Errorf("deactivateAccount at once = %d", code)
+		}
+	}
+	for range 3 {
+		if w, _ := xrpc_call(t, "POST", "com.atproto.server.deactivateAccount", access, nil, nil); w.Code != http.StatusOK {
+			t.Errorf("deactivating a deactivated account = %d", w.Code)
+		}
+	}
+	if after := len(stream_events(t, 0)); after != events+1 {
+		t.Errorf("THE POINT: five deactivations sent %d events, want one", after-events)
+	}
+
+	// Past the account's share of the budget.
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	spent, _ := atproto_budget_spent(did)
+	atproto_budget_hour = 2 * spent
+	before := len(stream_events(t, 0))
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.activateAccount", access, nil, nil); w.Code != http.StatusTooManyRequests || answer["error"] != "RateLimitExceeded" {
+		t.Errorf("THE POINT: an activation past the account's share = %d %v", w.Code, answer)
+	}
+	if !atproto_deactivated(account_hosted_get(alice, "b1")) || len(stream_events(t, 0)) != before {
+		t.Error("THE POINT: an activation refused by the budget changed the account or told the relays")
+	}
+	atproto_budget_hour = 1500
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.activateAccount", access, nil, nil); w.Code != http.StatusOK || atproto_deactivated(account_hosted_get(alice, "b1")) {
+		t.Errorf("CONTROL: activating with the budget free = %d", w.Code)
+	}
+}
+
+// TestXrpcDeactivateCommitsWaiting: what waits for the budget when the
+// account is deactivated is committed then, going to no relay, so the
+// repository holds every write: nothing is left for the drain, which passes
+// a deactivated account by, or dropped with the account.
+func TestXrpcDeactivateCommitsWaiting(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	if repository_test_write(t, alice, "b1", "3waits", "Waits", true) {
+		t.Fatal("CONTROL: a sourced write went with the budget spent")
+	}
+	atproto_budget_hour = 1500
+	if repository_test_waiting(alice, "b1") != 1 {
+		t.Fatal("CONTROL: the write does not wait")
+	}
+	events := len(stream_events(t, 0))
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.deactivateAccount", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("deactivateAccount = %d %s", w.Code, w.Body.String())
+	}
+	if n := repository_test_waiting(alice, "b1"); n != 0 {
+		t.Errorf("THE POINT: %d writes still wait on a deactivated account", n)
+	}
+	all := stream_events(t, 0)
+	if len(all) != events+1 || all[events].RepoAccount == nil {
+		t.Errorf("THE POINT: deactivating sent %d events, want the #account alone", len(all)-events)
+	}
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.activateAccount", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("activateAccount = %d %s", w.Code, w.Body.String())
+	}
+	_, repo, _ := repository_test_archive(t, did)
+	if _, _, err := repo.GetRecordBytes(context.Background(), syntax.NSID("app.bsky.feed.post"), syntax.RecordKey("3waits")); err != nil {
+		t.Errorf("THE POINT: the write that waited is not in the repository: %v", err)
+	}
+}
+
+// TestXrpcImportActivated: an import that waited for the repository's writer
+// while the account was activated is refused under it, writing nothing.
+func TestXrpcImportActivated(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true})
+	_, record, _, err := repository_encode(repository_test_post("Imported late"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3late": record}, "")
+	release := repository_lock(alice, "b1")
+	done := make(chan int, 1)
+	go func() {
+		code, _, _ := repository_test_xrpc("POST", "com.atproto.repo.importRepo", access, archive)
+		done <- code
+	}()
+	// Past its checks of the account, the import waits for the writer.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, busy := xrpc_importing.Load(alice.UID + "/b1"); busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("CONTROL: the import did not start")
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": nil})
+	release()
+	if code := <-done; code != http.StatusBadRequest {
+		t.Errorf("THE POINT: an import into an account activated meanwhile = %d", code)
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3late"); id != "" {
+		t.Error("THE POINT: the import into an active account wrote its records")
+	}
+}
+
+// TestAccountDataAtOnce: a writer of one key of an account's data -
+// mochi.account.update setting its home feed, or its labellers - that read
+// the account before another writer changed another key, and wrote after it,
+// keeps the other's change.
+func TestAccountDataAtOnce(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	db := db_user(alice, "user")
+	defer db.close()
+	feed := "1" + strings.Repeat("b", 49)
+	labeler := "did:plc:" + strings.Repeat("c", 24)
+	for _, c := range []struct {
+		key   string
+		value sl.Value
+		other string
+		given any
+	}{
+		{"home", sl.String(feed), "labelers", []string{labeler}},
+		{"labelers", sl.NewList([]sl.Value{sl.String(labeler)}), "home", feed},
+	} {
+		if err := db.account_data_set("b1", map[string]any{"home": nil, "labelers": nil}); err != nil {
+			t.Fatal(err)
+		}
+		// The other writer holds the database; the update reads the
+		// account and waits for it to write.
+		tx, err := db.internal.BeginTx(context.Background(), db_transaction_options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String(c.key), c.value}})
+			done <- err
+		}()
+		time.Sleep(300 * time.Millisecond)
+		if _, err := tx.Exec("update accounts set data=json_set(data, ?, json(?)) where id='b1'", "$."+c.other, json_encode(c.given)); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		data := account_data(account_hosted_get(alice, "b1"))
+		if fmt.Sprint(data["home"]) != feed || fmt.Sprint(data["labelers"]) != "["+labeler+"]" {
+			t.Errorf("THE POINT: setting %s while %s was changed left %v", c.key, c.other, data)
+		}
+	}
+}
+
+// TestAccountSetColumns: a change of one column of an account writes that
+// column alone, so a change another writer makes to the data meanwhile is
+// not written back over; a change of keys of the data leaves its other keys.
+func TestAccountSetColumns(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	db := db_user(alice, "user")
+	defer db.close()
+	db.exec("create trigger accounts_data_guard before update of data on accounts begin select raise(abort, 'the data was written'); end")
+	func() {
+		defer func() {
+			if failure := recover(); failure != nil {
+				t.Errorf("THE POINT: changing the label wrote the data: %v", failure)
+			}
+		}()
+		db.account_set("b1", map[string]any{"label": "Renamed"})
+	}()
+	db.exec("drop trigger accounts_data_guard")
+	if row := account_hosted_get(alice, "b1"); row_string(row, "label") != "Renamed" {
+		t.Errorf("the label = %q", row_string(row, "label"))
+	}
+	before := account_data(account_hosted_get(alice, "b1"))
+	if err := db.account_data_set("b1", map[string]any{"home": nil, "labelers": []string{"did:plc:labeler"}}); err != nil {
+		t.Fatal(err)
+	}
+	after := account_data(account_hosted_get(alice, "b1"))
+	if _, held := after["home"]; held || fmt.Sprint(after["labelers"]) != "[did:plc:labeler]" {
+		t.Errorf("THE POINT: the keys changed = %v", after)
+	}
+	for key, value := range before {
+		if key != "home" && fmt.Sprint(after[key]) != fmt.Sprint(value) {
+			t.Errorf("THE POINT: %s changed from %v to %v", key, value, after[key])
 		}
 	}
 }

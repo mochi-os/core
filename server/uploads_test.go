@@ -152,6 +152,39 @@ func TestXMPPUploads(t *testing.T) {
 	b.expect(t, "THE POINT: chat's file sent as its address", link+"</body>", "jabber:x:oob", link+"</url>")
 }
 
+// TestXMPPUploadsNotActivityPub: a slot is refused for a file of an
+// ActivityPub document's type, however the type is written, and so is a file
+// chat sends as one; a file kept as one before is served as bytes, so no
+// upload passes for an actor or a key on the account's domain.
+func TestXMPPUploadsNotActivityPub(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	web := xmpp_web(t).URL
+	c := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	for i, kind := range []string{"application/activity+json", `Application/LD+JSON; profile="https://www.w3.org/ns/activitystreams"`} {
+		id := "a" + strconv.Itoa(i)
+		c.send(`<iq xmlns="jabber:client" type="get" id="` + id + `" to="example.com"><request xmlns="urn:xmpp:http:upload:0" filename="alice.json" size="9" content-type="` + xmpp_escape(kind) + `"/></iq>`)
+		c.expect(t, "THE POINT: a slot for a file of type "+kind+" refused", `id="`+id+`"`, "not-acceptable")
+	}
+	if held, _ := networks_database().exists("select 1 from uploads where name='alice.json'"); held {
+		t.Error("THE POINT: a slot refused was kept")
+	}
+	if _, err := xmpp_upload_store(env.alice, "x1", "example.com", []byte(`{"id":"x"}`), "application/ld+json; charset=utf-8", "alice.json"); err == nil {
+		t.Error("THE POINT: chat's file kept as an ActivityPub document")
+	}
+
+	stored, err := xmpp_upload_store(env.alice, "x1", "example.com", []byte(`{"id":"x"}`), "application/json", "alice.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address, _ := stored["url"].(string)
+	id, _, _ := strings.Cut(strings.TrimPrefix(address, "https://example.com/xmpp/upload/"), "/")
+	networks_database().exec("update uploads set type='application/activity+json' where id=?", id)
+	status, body, header := xmpp_web_request(t, web, "GET", address, "example.com", "", "", "")
+	if status != http.StatusOK || body != `{"id":"x"}` || header.Get("Content-Type") != "application/octet-stream" {
+		t.Errorf("THE POINT: a file kept as an ActivityPub document before: %d %q served as %q", status, body, header.Get("Content-Type"))
+	}
+}
+
 // TestXMPPUploadsQuota: a slot is refused for a file larger than the user may
 // still store, naming the largest they may, and a put that no longer fits
 // when it comes is refused and keeps nothing.

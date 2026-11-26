@@ -432,19 +432,48 @@ func unzip(file string, destination string, maximum int64) error {
 
 // url_is_cloud_metadata reports whether address names a cloud metadata
 // service (SSRF protection), by its host as dialled: in any case, with a
-// trailing dot, full-width dots or percent-encoding, and the IPv4 address in
-// IPv6 form too. One that cannot be parsed is judged by its text.
+// trailing dot, full-width dots or percent-encoding, and an IPv4 address in
+// IPv6 form too. The addresses are those the dial refuses
+// (url_metadata_addresses). One that cannot be parsed is judged by its text.
 func url_is_cloud_metadata(address string) bool {
 	parsed, err := url.Parse(address)
 	if err != nil {
 		text := strings.ToLower(address)
-		return strings.Contains(text, "169.254.169.254") || strings.Contains(text, "metadata.google.internal")
+		for _, metadata := range url_metadata_addresses {
+			if strings.Contains(text, metadata.String()) {
+				return true
+			}
+		}
+		return strings.Contains(text, "metadata.google.internal")
 	}
 	host := url_host(parsed.Hostname())
 	if ip := net.ParseIP(host); ip != nil {
-		return ip.Equal(net.IPv4(169, 254, 169, 254))
+		return url_metadata_address(ip)
 	}
 	return host == "metadata.google.internal"
+}
+
+// url_metadata_address reports whether ip is one of url_metadata_addresses, an
+// IPv4 one in IPv6 form too.
+func url_metadata_address(ip net.IP) bool {
+	for _, metadata := range url_metadata_addresses {
+		if ip.Equal(metadata) {
+			return true
+		}
+	}
+	return false
+}
+
+// url_metadata_addresses are the cloud metadata and credential services'
+// addresses: the one every major provider answers on and AWS's IPv6 one, the
+// AWS ECS task credentials endpoint, EKS Pod Identity's in IPv4 and IPv6,
+// Alibaba Cloud's and Tencent Cloud's.
+var url_metadata_addresses = []net.IP{
+	net.IPv4(169, 254, 169, 254), net.ParseIP("fd00:ec2::254"),
+	net.IPv4(169, 254, 170, 2),
+	net.IPv4(169, 254, 170, 23), net.ParseIP("fd00:ec2::23"),
+	net.IPv4(100, 100, 100, 200),
+	net.IPv4(169, 254, 0, 23),
 }
 
 // url_allow_private permits outbound requests to loopback, private and
@@ -471,6 +500,12 @@ func url_address_allowed(address string) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("blocked outbound request to unresolvable address %q", address)
+	}
+	// A cloud metadata service hands out the machine's credentials, which no
+	// development server needs either, so its addresses are refused whatever
+	// name led to them and whatever url_allow_private allows.
+	if url_metadata_address(ip) {
+		return fmt.Errorf("blocked outbound request to cloud metadata address %s", ip)
 	}
 	if url_allow_private {
 		return nil

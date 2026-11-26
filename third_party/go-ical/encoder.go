@@ -170,10 +170,21 @@ func checkComponent(comp *Component) error {
 
 type Encoder struct {
 	w io.Writer
+	// Changed for Mochi: unchecked writes each component without
+	// checkComponent's checks.
+	unchecked bool
 }
 
 func NewEncoder(w io.Writer) *Encoder {
-	return &Encoder{w}
+	return &Encoder{w: w}
+}
+
+// Changed for Mochi: NewUncheckedEncoder writes a calendar without checking
+// that each component holds the properties RFC 5545 requires, for writing
+// back a calendar read from text that left one out (a VEVENT without DTSTAMP,
+// a VCALENDAR without PRODID) in the shape it was read.
+func NewUncheckedEncoder(w io.Writer) *Encoder {
+	return &Encoder{w: w, unchecked: true}
 }
 
 func (enc *Encoder) encodeProp(prop *Prop) error {
@@ -218,8 +229,10 @@ func (enc *Encoder) encodeProp(prop *Prop) error {
 }
 
 func (enc *Encoder) encodeComponent(comp *Component) error {
-	if err := checkComponent(comp); err != nil {
-		return err
+	if !enc.unchecked {
+		if err := checkComponent(comp); err != nil {
+			return err
+		}
 	}
 
 	err := enc.encodeProp(&Prop{Name: "BEGIN", Value: comp.Name})

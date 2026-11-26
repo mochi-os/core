@@ -1071,7 +1071,7 @@ var app_publisher_open = func(id, peer, event string, request map[string]any) (*
 	if peer != "" {
 		target := peer
 		if valid(target, "entity") {
-			target = entity_peer(target)
+			target = entity_peer(target, "server")
 			if target == "" {
 				return nil, fmt.Errorf("publisher entity %q not found in directory", peer)
 			}

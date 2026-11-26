@@ -269,8 +269,11 @@ replace github.com/matrix-org/gomatrixserverlib => ./third_party/gomatrixserverl
 // object without content to nothing, tests every property of a name and every
 // value of a parameter rather than the first, answers a component filter by
 // the first child that matches, and matches is-not-defined only when nothing
-// has the name; and a backend may decode a PUT body itself (CalendarDecoder,
-// caldav/server.go).
+// has the name; a backend may decode a PUT body itself (CalendarDecoder,
+// caldav/server.go); and a backend may hand over an object's card or calendar
+// already encoded (Text, carddav.go and caldav.go), served in place of
+// encoding its decoded form, and a calendar object with neither answers an
+// error where encoding it panicked (caldav/server.go).
 replace github.com/emersion/go-webdav => ./third_party/go-webdav
 
 // rrule-go at the pinned version with bounds upstream does not have, each
@@ -279,8 +282,9 @@ replace github.com/emersion/go-webdav => ./third_party/go-webdav
 // a period examines one of them, so a rule that never matches cannot walk to
 // the year 9999 in one call, and each time of day built for a rule or a period
 // and each date a set sorts one too, the rule's times built at its first walk
-// and a set's dates sorted once, its exception dates found by a search; each
-// BYxxx value kept once, BYYEARDAY looked up
+// and a set's dates sorted once, its exception dates found by a search; the
+// work walks do and the steps they pay, counted when a caller asks (Count,
+// Counted, rrule.go); each BYxxx value kept once, BYYEARDAY looked up
 // and only the BYEASTER offsets that can mark a day read; and a BYEASTER
 // offset outside the year, a BYDAY ordinal past the weeks of a month, an
 // interval long enough to wrap and a start in the year 0 each read as the
@@ -291,8 +295,16 @@ replace github.com/teambition/rrule-go => ./third_party/rrule-go
 // go-ical at the pinned commit with changes upstream does not have, marked
 // "Changed for Mochi:" in third_party/go-ical: a parameter value is read in
 // one slice of its line rather than a byte at a time, each byte copying the
-// value so far (decoder.go); and a zone a date-time names is loaded from the
+// value so far (decoder.go); a zone a date-time names is loaded from the
 // zone database once rather than at every value read, a full cache making
 // room for a new name, and the cache answers callers outside the package
-// (LoadLocation, ical.go).
+// (LoadLocation, ical.go); a name no zone source holds is refused without a
+// lookup, the names read from the sources time.LoadLocation reads at the
+// first name met and again at a name none holds an hour or more after they
+// were last read, the built-in ones listed from the Go release (ical.go,
+// zones.go) and listed to callers (BuiltZones); a name in another case loads,
+// and is cached, as a source spells it (ical.go); the zones loaded and the
+// reads of the sources are counted for callers (Lookups, ical.go); and a
+// calendar can be written without the checks for required properties
+// (NewUncheckedEncoder, encoder.go).
 replace github.com/emersion/go-ical => ./third_party/go-ical

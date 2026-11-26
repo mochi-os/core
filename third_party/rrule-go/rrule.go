@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync/atomic"
 	"time"
 )
 
@@ -373,8 +374,9 @@ func (r *RRule) times() int {
 	return len(r.byhour) * len(r.byminute) * len(r.bysecond)
 }
 
-// Changed for Mochi: build makes the rule's time set, as buildRRule did. A
-// rule is walked by one goroutine at a time.
+// Changed for Mochi: build makes the rule's time set, as buildRRule did, each
+// time counted as work; see Count. A rule is walked by one goroutine at a
+// time.
 func (r *RRule) build() {
 	r.timeset = make([]time.Time, 0, r.times())
 	for _, hour := range r.byhour {
@@ -385,6 +387,7 @@ func (r *RRule) build() {
 		}
 	}
 	sort.Sort(timeSlice(r.timeset))
+	tally(&counts.work, len(r.timeset))
 }
 
 // validateBounds checks the RRule's options are within the boundaries defined
@@ -681,6 +684,8 @@ func (info *iterInfo) calcDaySet(freq Frequency, year int, month time.Month, day
 	}
 }
 
+// Changed for Mochi: an hourly or minutely period's times are counted as
+// work; see Count. A secondly period's one time is its candidate's.
 func (info *iterInfo) fillTimeSet(set *[]time.Time, freq Frequency, hour, minute, second int) {
 	switch freq {
 	case HOURLY:
@@ -691,12 +696,14 @@ func (info *iterInfo) fillTimeSet(set *[]time.Time, freq Frequency, hour, minute
 			}
 		}
 		sort.Sort(timeSlice(*set))
+		tally(&counts.work, len(*set))
 	case MINUTELY:
 		prepareTimeSet(set, len(info.rrule.bysecond))
 		for _, second := range info.rrule.bysecond {
 			*set = append(*set, time.Date(1, 1, 1, hour, minute, second, 0, info.rrule.dtstart.Location()))
 		}
 		sort.Sort(timeSlice(*set))
+		tally(&counts.work, len(*set))
 	case SECONDLY:
 		prepareTimeSet(set, 1)
 		*set = append(*set, time.Date(1, 1, 1, hour, minute, second, 0, info.rrule.dtstart.Location()))
@@ -748,6 +755,7 @@ func (iterator *rIterator) spend() bool {
 		return false
 	}
 	*iterator.steps--
+	tally(&counts.paid, 1)
 	return true
 }
 
@@ -764,7 +772,54 @@ func (iterator *rIterator) charge(count int) bool {
 		return false
 	}
 	*iterator.steps -= count
+	tally(&counts.paid, count)
 	return true
+}
+
+// Changed for Mochi: counting is set while a caller counts the work walks do;
+// see Count. While it is not, a unit of work costs a load.
+var counting atomic.Bool
+
+// Changed for Mochi: counts holds what is counted while counting.
+var counts struct {
+	work, paid, walks, read, compared atomic.Int64
+}
+
+// Changed for Mochi: Counts is the work walks did while counting, for a
+// caller checking that the steps it gives a walk pay for all the walk does.
+// Work is each unit a step pays for, counted where it is done: a period, a day
+// examined, a position, a candidate, a time tried, a time of day built for a
+// rule or for an hourly or minutely period, and an extra or exception date
+// sorted. Paid is the steps bounded walks spent; a walk with no bound pays
+// nothing, so Work beyond Paid is work no step paid for. Walks is the walks of
+// a set begun, Read the times a set's walks read, and Compared the exception
+// dates compared with those times.
+type Counts struct {
+	Work, Paid, Walks, Read, Compared int64
+}
+
+// Changed for Mochi: Count starts counting the work walks do, or stops it.
+func Count(on bool) {
+	counting.Store(on)
+}
+
+// Changed for Mochi: Counted reports the work counted since the process
+// started.
+func Counted() Counts {
+	return Counts{
+		Work:     counts.work.Load(),
+		Paid:     counts.paid.Load(),
+		Walks:    counts.walks.Load(),
+		Read:     counts.read.Load(),
+		Compared: counts.compared.Load(),
+	}
+}
+
+// Changed for Mochi: tally adds count to a counter while counting.
+func tally(counter *atomic.Int64, count int) {
+	if counting.Load() {
+		counter.Add(int64(count))
+	}
 }
 
 // Changed for Mochi: fill builds the time set of the period the iterator has
@@ -796,10 +851,12 @@ func (iterator *rIterator) generate() {
 
 	r := iterator.ii.rrule
 	for iterator.remain.Len() == 0 {
-		// Changed for Mochi: each period is a step.
+		// Changed for Mochi: each period is a step, and counted as work; see
+		// Count.
 		if !iterator.spend() {
 			return
 		}
+		tally(&counts.work, 1)
 		// Get dayset with the right frequency
 		setStart, setEnd := iterator.ii.calcDaySet(r.freq, iterator.year, iterator.month, iterator.day)
 		iterator.fillDaySetMonotonic(setStart, setEnd)
@@ -815,6 +872,7 @@ func (iterator *rIterator) generate() {
 			if !iterator.spend() {
 				return
 			}
+			tally(&counts.work, 1)
 			i := day.Int
 			if len(r.bymonth) != 0 && !contains(r.bymonth, iterator.ii.mmask[i]) ||
 				len(r.byweekno) != 0 && iterator.ii.wnomask[i] == 0 ||
@@ -853,6 +911,7 @@ func (iterator *rIterator) generate() {
 				if !iterator.spend() {
 					return
 				}
+				tally(&counts.work, 1)
 				var daypos, timepos int
 				if pos < 0 {
 					daypos, timepos = divmod(pos, len(iterator.timeset))
@@ -908,6 +967,7 @@ func (iterator *rIterator) generate() {
 					if !iterator.spend() {
 						return
 					}
+					tally(&counts.work, 1)
 					tempHour, tempMinute, tempSecond := timeTemp.Clock()
 					res := time.Date(dateYear, dateMonth, dateDay,
 						tempHour, tempMinute, tempSecond,
@@ -984,6 +1044,7 @@ func (iterator *rIterator) generate() {
 				if !iterator.spend() {
 					return
 				}
+				tally(&counts.work, 1)
 				iterator.hour += r.interval
 				div, mod := divmod(iterator.hour, 24)
 				if div != 0 {
@@ -1009,6 +1070,7 @@ func (iterator *rIterator) generate() {
 				if !iterator.spend() {
 					return
 				}
+				tally(&counts.work, 1)
 				iterator.minute += r.interval
 				div, mod := divmod(iterator.minute, 60)
 				if div != 0 {
@@ -1040,6 +1102,7 @@ func (iterator *rIterator) generate() {
 				if !iterator.spend() {
 					return
 				}
+				tally(&counts.work, 1)
 				iterator.second += r.interval
 				div, mod := divmod(iterator.second, 60)
 				if div != 0 {

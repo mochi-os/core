@@ -660,6 +660,86 @@ func TestDavClientStatuses(t *testing.T) {
 	}
 }
 
+// TestDavClientTellsUnreadableFromGone: a multiget answers each object it is
+// asked for on its own, and an app deletes its copy of one the server no
+// longer holds, so an object the server holds but will not hand over must
+// never read as gone. One answered 404 or 410, or left out of the answer, is
+// gone; one answered 403 or 500 of itself, whose properties are all reported
+// missing, whose calendar data is reported 404 beside a found etag, or whose
+// calendar data is empty comes back unreadable, with the status the server
+// gave where it gave one; one too large comes back large; and the rest come
+// back with their text.
+func TestDavClientTellsUnreadableFromGone(t *testing.T) {
+	private_endpoints_allowed(t)
+	object := func(etag string, data string) string {
+		return `<D:propstat><D:prop><D:getetag>` + etag + `</D:getetag><C:calendar-data>` + data + `</C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`
+	}
+	responses := map[string]string{
+		"read":      object(`"r"`, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"),
+		"missing":   `<D:status>HTTP/1.1 404 Not Found</D:status>`,
+		"gone":      `<D:status>HTTP/1.1 410 Gone</D:status>`,
+		"forbidden": `<D:status>HTTP/1.1 403 Forbidden</D:status>`,
+		"failed":    `<D:status>HTTP/1.1 500 Internal Server Error</D:status>`,
+		"withheld":  `<D:propstat><D:prop><D:getetag/><C:calendar-data/></D:prop><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>`,
+		"dataless": `<D:propstat><D:prop><D:getetag>"d"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>` +
+			`<D:propstat><D:prop><C:calendar-data/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>`,
+		"empty": object(`"e"`, "  \r\n"),
+		"large": object(`"l"`, strings.Repeat("x", dav_client_object_maximum+1)),
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body strings.Builder
+		body.WriteString(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">`)
+		for name, inner := range responses {
+			body.WriteString(`<D:response><D:href>/cal/` + name + `.ics</D:href>` + inner + `</D:response>`)
+		}
+		body.WriteString(`</D:multistatus>`)
+		w.WriteHeader(http.StatusMultiStatus)
+		w.Write([]byte(body.String()))
+	}))
+	defer server.Close()
+	client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(server.URL+"/cal/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	asked := []string{}
+	for _, name := range []string{"read", "missing", "gone", "forbidden", "failed", "withheld", "dataless", "empty", "large", "unlisted"} {
+		asked = append(asked, server.URL+"/cal/"+name+".ics")
+	}
+	objects, err := client.get(context.Background(), server.URL+"/cal/", asked)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	got := map[string]map[string]any{}
+	for _, o := range objects {
+		got[strings.TrimSuffix(strings.TrimPrefix(o["href"].(string), server.URL+"/cal/"), ".ics")] = o
+	}
+	for _, name := range []string{"missing", "gone", "unlisted"} {
+		if o, ok := got[name]; ok {
+			t.Errorf("%s = %v, want it left out as gone", name, o)
+		}
+	}
+	unreadable := map[string]int{"forbidden": 403, "failed": 500, "withheld": 403, "dataless": 404, "empty": 0}
+	for name, status := range unreadable {
+		o, ok := got[name]
+		code, coded := o["status"]
+		if !ok || o["error"] != "unreadable" || o["ics"] != nil || (status == 0 && coded) || (status != 0 && code != status) {
+			t.Errorf("%s = %v, want unreadable with status %d", name, o, status)
+		}
+	}
+	if o := got["dataless"]; o["etag"] != `"d"` {
+		t.Errorf("an object whose data is withheld beside its etag = %v, want the etag", o)
+	}
+	if o := got["large"]; o["error"] != "large" || o["ics"] != nil {
+		t.Errorf("large = %v, want large", o)
+	}
+	if o := got["read"]; o["error"] != nil || o["etag"] != `"r"` || !strings.HasPrefix(o["ics"].(string), "BEGIN:VCALENDAR") {
+		t.Errorf("read = %v, want its text", o)
+	}
+	if len(got) != 7 {
+		t.Errorf("objects = %d, want the seven the server holds", len(got))
+	}
+}
+
 // TestDavClientNeedsAGrant: a Google account without the calendar grant has
 // nothing to sync with, and answers unauthorised before any request.
 func TestDavClientNeedsAGrant(t *testing.T) {

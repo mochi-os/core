@@ -343,15 +343,16 @@ func TestQueueAsksWhereAnUnplacedRecipientIs(t *testing.T) {
 	recipient := test_entity_id('u')
 	asked := 0
 	saved := entity_request
-	entity_request = func(id string) {
+	entity_request = func(id string) bool {
 		if id == recipient {
 			asked++
 		}
+		return true
 	}
-	rate_limit_entity_request.reset(recipient)
+	entity_locate_fresh()
 	t.Cleanup(func() {
 		entity_request = saved
-		rate_limit_entity_request.reset(recipient)
+		entity_locate_fresh()
 	})
 
 	root := uid()
@@ -385,6 +386,45 @@ func TestQueueAsksWhereAnUnplacedRecipientIs(t *testing.T) {
 	}
 	if n := db.integer("select count(*) from queue where target='peer-a' and to_entity=?", recipient); n != 1 {
 		t.Errorf("%d rows queued for the recipient's host, want 1", n)
+	}
+}
+
+// TestQueueAsksWithinItsOwnBudget: the queue's requests for a row's recipient
+// drew on the one budget every caller drew on too, so callers that had spent
+// it left the row waiting for its host's next announcement. The queue asks
+// within a budget of its own.
+func TestQueueAsksWithinItsOwnBudget(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	db := db_open("db/queue.db")
+	recipient := test_entity_id('w')
+	asked := 0
+	saved := entity_request
+	entity_request = func(id string) bool {
+		if id == recipient {
+			asked++
+		}
+		return true
+	}
+	entity_locate_fresh()
+	t.Cleanup(func() {
+		entity_request = saved
+		entity_locate_fresh()
+	})
+	for rate_limit_directory_callers.allow("callers") {
+	}
+
+	root := uid()
+	if err := queue_add_direct(root, "", "from", recipient, "s", "e", "", nil, nil, nil, "", 0); err != nil {
+		t.Fatalf("queue_add_direct: %v", err)
+	}
+	q, held := queue_test_load(db, root)
+	if !held {
+		t.Fatal("setup: the row is not queued")
+	}
+	queue_expand_empty_target(&q)
+	if asked != 1 {
+		t.Errorf("THE POINT: with the callers' budget spent, the queue asked %d times where a row's recipient is, want 1", asked)
 	}
 }
 

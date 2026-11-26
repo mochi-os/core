@@ -54,6 +54,36 @@ func queue_errors_wait() {
 	}
 }
 
+// TestTestsWaitForTheirErrorReports: a test whose queue cleanup reported its
+// aged rows (TestStreamCleanupAdvancesEachStreamOnce, and three others) ended
+// with the reports still running on their goroutines, which read the dispatch
+// a later test stands in for (error_test_capture) - a race the detector caught
+// - and the databases of a directory being removed. The shared fixture waits
+// for a test's reports before its directory goes.
+func TestTestsWaitForTheirErrorReports(t *testing.T) {
+	release := make(chan struct{})
+	saved := queue_error_dispatch
+	queue_error_dispatch = func(q *QueueEntry, code, reason string) { <-release }
+	t.Cleanup(func() {
+		queue_errors_wait()
+		queue_error_dispatch = saved
+	})
+
+	t.Run("reports", func(t *testing.T) {
+		setup_replication_test(t)
+		queue_error_report(&QueueEntry{ID: "aged"}, error_code_message_timeout, "timeout")
+		// Runs first of the test's cleanups: the report ends a while into
+		// them, so only a fixture that waits sees it end.
+		t.Cleanup(func() { time.AfterFunc(100*time.Millisecond, func() { close(release) }) })
+	})
+	queue_errors_lock.Lock()
+	running, waiting := queue_errors_running, len(queue_errors_waiting)
+	queue_errors_lock.Unlock()
+	if running != 0 || waiting != 0 {
+		t.Errorf("THE POINT: the test ended with %d error reports running and %d waiting", running, waiting)
+	}
+}
+
 // TestQueueDropDoesNotWaitOnTheHandler: the app's error handler may run for the
 // Starlark timeout, and queue_drop is reached on a Sender's read loop, whose
 // acks and pings wait behind it - its other messages then time out and a

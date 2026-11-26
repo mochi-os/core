@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"sort"
+	"sync"
 	"time"
 
 	sl "go.starlark.net/starlark"
@@ -149,8 +150,45 @@ func entry_store(en *Entry, source string) bool {
 	db.exec("replace into entries (entity, peer, name, class, data, fingerprint, version, created, seen, message, expires, signature) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		en.Entity, en.Peer, en.Name, en.Class, en.Data, fingerprint(en.Entity), en.Version, en.Created, en.Seen, en.Message, en.Expires, en.Signature)
 
-	go queue_check_entity(en.Entity)
+	if queue_checks.start() {
+		go guard("queue check entity", nil, func() {
+			defer queue_checks.end()
+			queue_check_entity(en.Entity)
+		})
+	}
 	return true
+}
+
+// queue_checks counts the queue_check_entity calls entry_store has running in
+// the background, off the path that stores directory rows, so a test can wait
+// for them before its databases go and start no more until they have.
+var queue_checks queue_checking
+
+// queue_checking is a count of the checks running, and whether new ones may
+// start: always in a server, and in a test except while its databases go.
+type queue_checking struct {
+	lock    sync.Mutex
+	running int
+	stopped bool
+}
+
+// start counts in a check about to run, or answers false, and counts in none,
+// while checks are stopped.
+func (c *queue_checking) start() bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.stopped {
+		return false
+	}
+	c.running++
+	return true
+}
+
+// end counts out a check start counted in, once it has run.
+func (c *queue_checking) end() {
+	c.lock.Lock()
+	c.running--
+	c.lock.Unlock()
 }
 
 // directory_create builds or refreshes this host's row for a local entity.
@@ -194,14 +232,15 @@ func directory_create(e *Entity) {
 }
 
 // directory_publish broadcasts this host's row for a local entity to the
-// network. The row must already exist locally (directory_create).
-func directory_publish(e *Entity, allow_queue bool) {
+// network, laying the row first when there is none (directory_create), and
+// reports whether the broadcast went out (Message.publish).
+func directory_publish(e *Entity, allow_queue bool) bool {
 	db := db_open("db/directory.db")
 	var en Entry
 	if !db.scan(&en, "select * from entries where entity=? and peer=?", e.ID, net_id) {
 		directory_create(e)
 		if !db.scan(&en, "select * from entries where entity=? and peer=?", e.ID, net_id) {
-			return
+			return false
 		}
 	}
 
@@ -211,8 +250,40 @@ func directory_publish(e *Entity, allow_queue bool) {
 	for k, v := range entry_content(&en) {
 		m.set(k, v)
 	}
-	m.publish(allow_queue)
+	return m.publish(allow_queue)
 }
+
+// directory_republish_rate is how many of this host's rows its republishes
+// broadcast a second (directory_republish). Neighbours meter what a host floods
+// on the application plane at 20 a second (rate_limit_pubsub_in), and drop the
+// rest. What this host originates there is held to 16 a second: republishes
+// at 8, answers to directory requests at 4 (rate_limit_directory_answers) and
+// its own requests at 4 (rate_limit_directory_burst), 8 + 4 + 4 = 16. That
+// leaves 4 a second for what no budget paces - an entity created, renamed or
+// withdrawn, an account restored, world gossip at 30 a minute, broadcasts the
+// queue retries - and what the host relays for others.
+const directory_republish_rate = 8
+
+// directory_republishing holds the host's republishes to one at a time, so
+// the startup and hourly republishes share directory_republish_rate should
+// they overlap.
+var directory_republishing sync.Mutex
+
+// directory_republish lays and broadcasts this host's row for a local entity
+// (directory_create, directory_publish), for a republish of every public
+// entity, and waits out its share of directory_republish_rate before another
+// republish may start.
+func directory_republish(e *Entity, allow_queue bool) {
+	directory_republishing.Lock()
+	defer directory_republishing.Unlock()
+	directory_create(e)
+	directory_publish(e, allow_queue)
+	directory_pause(time.Second / directory_republish_rate)
+}
+
+// directory_pause is how a republish waits. A var so tests can count the waits
+// rather than take them.
+var directory_pause = time.Sleep
 
 // entry_delete_self removes this host's row for an entity, locally and
 // network-wide. Host-key signed, so it has no dependency on the entity's
@@ -281,7 +352,12 @@ func directory_delete_event(e *Event) {
 	debug("Directory removed row entity=%q peer=%q (withdrawal)", entity, peer)
 }
 
-// Reply to a directory request if we hold the requested public entity.
+// Reply to a directory request if we hold the requested public entity, once a
+// minute an entity (rate_limit_directory_answer) and within the server's budget
+// for answers (rate_limit_directory_answers). The reply is a broadcast, so one
+// reaches every server that asked before it; one asking after it within the
+// minute waits for a fresh window. A reply that did not go out gives back the
+// turns it took.
 func directory_request_event(e *Event) {
 	id := e.get("entity", "")
 	if !valid(id, "entity") {
@@ -289,9 +365,20 @@ func directory_request_event(e *Event) {
 	}
 	var r Entity
 	db := db_open("db/users.db")
-	if db.scan(&r, "select * from entities where id=? and privacy='public'", id) {
-		directory_publish(&r, false)
+	if !db.scan(&r, "select * from entities where id=? and privacy='public'", id) {
+		return
 	}
+	charges := []rate_limit_charge{{rate_limit_directory_answer, id}, {rate_limit_directory_answers, "server"}}
+	if rate_limit_take(charges) && !directory_answer(&r) {
+		rate_limit_refund(charges)
+	}
+}
+
+// directory_answer broadcasts this host's row for a local entity in reply to a
+// directory request, and reports whether it went out. A var so tests can stand
+// in for the network.
+var directory_answer = func(e *Entity) bool {
+	return directory_publish(e, false)
 }
 
 // directory_sync pulls rows from one reachable bootstrap peer (a bootstrap
@@ -583,12 +670,11 @@ func directory_manager() {
 	users := db_open("db/users.db")
 	var locals []Entity
 	if err := users.scans(&locals, "select * from entities where privacy='public'"); err == nil {
+		// Spread at directory_republish_rate: a tight burst overflows
+		// gossipsub's per-peer outbound queue, and neighbours drop what
+		// passes their meter.
 		for _, e := range locals {
-			directory_create(&e)
-			directory_publish(&e, true)
-			// A tight burst overflows gossipsub's per-peer outbound queue
-			// and the excess is silently dropped; spread the broadcasts.
-			time.Sleep(50 * time.Millisecond)
+			directory_republish(&e, true)
 		}
 	}
 

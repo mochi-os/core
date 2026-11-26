@@ -57,13 +57,17 @@ func setup_replication_test(t *testing.T) {
 	queue_returned_lock.Unlock()
 	local_dispatched_lock.Lock()
 	clear(local_releases)
+	clear(local_requeued)
 	local_dispatched_lock.Unlock()
 
 	// Registered after the data_dir restore so it runs before it: any
 	// /mochi/2 self-loop worker this test spawned has to be drained while the
-	// globals it reads still hold the values it started under.
+	// globals it reads still hold the values it started under, and so do the
+	// error reports its queue made (queue_error_report), which go on
+	// goroutines of their own and read the dispatch a later test stands in for.
 	t.Cleanup(func() {
 		workers_drain_test(500 * time.Millisecond)
+		queue_errors_wait()
 		net_id = previous_id
 	})
 
@@ -126,6 +130,10 @@ func test_data_directory(t testing.TB) string {
 func test_bare_directory(t testing.TB) string {
 	t.Helper()
 	previous := data_dir
+	// Registered before t.TempDir, so it runs after the directory is removed:
+	// the background checks the cleanup below stops start again only once the
+	// databases they would open are gone.
+	t.Cleanup(test_checks_resume)
 	data_dir = t.TempDir()
 	// Storage figures and the accounts found present are kept by uid, and
 	// tests reuse uids in each fresh directory.
@@ -136,6 +144,12 @@ func test_bare_directory(t testing.TB) string {
 	directory := data_dir
 	t.Cleanup(func() {
 		presence_settle()
+		// Error reports the test's queue made read its databases.
+		queue_errors_wait()
+		// A directory row stored in the test wakes the rows queued for its
+		// entity in the background, which must not open queue.db once the
+		// directory is going: none starts from here until it has gone.
+		queue_checks.stop()
 		// A worker sending a destination's queue holds the networks database
 		// it started with until the queue is empty, and one backing off from
 		// a remote the test has closed would wake in a later test on a
@@ -153,6 +167,35 @@ func test_bare_directory(t testing.TB) string {
 	})
 	return data_dir
 }
+
+// stop keeps entry_store from starting checks and waits for those running to
+// end. A check that starts while it waits is waited for, and one after it is
+// refused.
+func (c *queue_checking) stop() {
+	c.lock.Lock()
+	c.stopped = true
+	c.lock.Unlock()
+	for {
+		c.lock.Lock()
+		running := c.running
+		c.lock.Unlock()
+		if running == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// resume lets entry_store start checks again.
+func (c *queue_checking) resume() {
+	c.lock.Lock()
+	c.stopped = false
+	c.lock.Unlock()
+}
+
+// test_checks_resume is the cleanup test_bare_directory has start the checks
+// again with. A var so a test can see when it runs.
+var test_checks_resume = func() { queue_checks.resume() }
 
 // test_federation_workers counts the destinations with a worker running.
 func test_federation_workers() int {

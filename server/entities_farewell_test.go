@@ -143,3 +143,62 @@ func TestEntityDeleteSendsItsFarewell(t *testing.T) {
 		t.Error("the unsendable farewell outlived its entity")
 	}
 }
+
+// farewell_line gives the stream from an entity to a subscriber a line, as
+// send_later's runner has while it queues a message behind an earlier one,
+// which writes the farewell's row after a while and ends.
+func farewell_line(t *testing.T, from, id string) {
+	t.Helper()
+	key := message_line_key(&Message{From: from, To: "subscriber", Service: "forums"})
+	message_lines_lock.Lock()
+	message_lines[key] = []*message_waiting{}
+	message_lines_lock.Unlock()
+	ended := make(chan struct{})
+	t.Cleanup(func() { <-ended })
+	go func() {
+		defer close(ended)
+		time.Sleep(150 * time.Millisecond)
+		db_open("db/queue.db").exec("insert into queue (id, target, from_entity, to_entity, service, event, next_retry, created) values (?, 'peer-far', ?, 'subscriber', 'forums', 'forum/delete', 0, ?)", id, from, now())
+		message_lines_lock.Lock()
+		delete(message_lines, key)
+		message_lines_lock.Unlock()
+	}()
+}
+
+// TestEntityDeleteSendsWhatItsLinesHold: a farewell to a subscriber whose
+// stream has messages waiting in send_later's line joins the line, and the
+// line writes its row later. Deleting the entity waited for the entity's
+// fan-outs and then for its queued rows, not for its lines, so the row came
+// after the delete had taken the entity's rows and key, and was dropped.
+// Deleting the entity, or the user holding it, waits for them too.
+func TestEntityDeleteSendsWhatItsLinesHold(t *testing.T) {
+	purge_test_env(t, "u-owner")
+	setup_directory_test_schema()
+	saved := entity_farewell_wait
+	entity_farewell_wait = 800 * time.Millisecond
+	t.Cleanup(func() { entity_farewell_wait = saved })
+	users := db_open("db/users.db")
+	forum, feed := withdraw_test_entity(t), withdraw_test_entity(t)
+	for _, id := range []string{forum, feed} {
+		users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, 'key', ?, 'u-owner', 'forum', 'Forum')", id, fingerprint(id))
+	}
+	sent, end := farewell_queue(t, "peer-unreachable")
+	defer end()
+
+	farewell_line(t, forum, "farewell-lined")
+	thread := create_test_thread(&User{UID: "u-owner"}, app_declaring("forums", "forum"))
+	if _, err := sl.Call(thread, sl.NewBuiltin("mochi.entity.delete", api_entity_delete), sl.Tuple{sl.String(forum)}, nil); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if !slices.Contains(sent(), "farewell-lined") {
+		t.Errorf("THE POINT: the farewell its stream's line held was not sent before the forum was deleted; sent %v", sent())
+	}
+
+	farewell_line(t, feed, "farewell-lined-user")
+	if _, err := user_delete("u-owner"); err != nil {
+		t.Fatalf("user_delete: %v", err)
+	}
+	if !slices.Contains(sent(), "farewell-lined-user") {
+		t.Errorf("THE POINT: the farewell its stream's line held was not sent before the user was deleted; sent %v", sent())
+	}
+}

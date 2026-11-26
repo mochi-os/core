@@ -347,20 +347,21 @@ func pubsub_fresh(expires string) bool {
 // signature over {v, from, service, event, expires, content}. Expires and the
 // signature are recomputed on every re-flood.
 //
-// Returns an error only for an announcement that may go out later: no topic
-// yet, or Publish failing. One refused for good - undecodable, unsignable,
-// over the size GossipSub carries - is logged and answered nil, as there is
-// nothing to retry.
-func pubsub_publish(from, service, event, id string, content []byte) error {
+// Reports whether the announcement went out, and returns an error only for one
+// that may go out later: no topic yet, or Publish failing. One refused for
+// good - undecodable, unsignable, over the size GossipSub carries - is logged
+// and answered with no error, as there is nothing to retry, though it did not
+// go out.
+func pubsub_publish(from, service, event, id string, content []byte) (bool, error) {
 	if net_pubsub == nil {
-		return errors.New("pubsub: not started")
+		return false, errors.New("pubsub: not started")
 	}
 
 	var cmap map[string]any
 	if len(content) > 0 {
 		if err := cbor_decode_mode.Unmarshal(content, &cmap); err != nil {
 			warn("Pubsub unable to decode content for frame: %v", err)
-			return nil
+			return false, nil
 		}
 	}
 
@@ -371,16 +372,16 @@ func pubsub_publish(from, service, event, id string, content []byte) error {
 		strcontent, ok := pubsub_string_content(cmap)
 		if !ok {
 			warn("Pubsub refusing to sign non-string content for %q", from)
-			return nil
+			return false, nil
 		}
 		sig = pubsub_sign(id, from, service, event, expires, strcontent)
 		if sig == nil {
 			if !entity_present(from) {
 				debug("Pubsub skipping announcement for %q: the entity is gone", from)
-				return nil
+				return false, nil
 			}
 			warn("Pubsub refusing to flood unsigned announcement for %q", from)
-			return nil
+			return false, nil
 		}
 	}
 
@@ -392,14 +393,14 @@ func pubsub_publish(from, service, event, id string, content []byte) error {
 	// router then drops at send as over pubsub_maximum.
 	if len(body) > pubsub_maximum-pubsub_envelope {
 		warn("Pubsub refusing to flood oversized announcement %q/%q: %d bytes > %d", service, event, len(body), pubsub_maximum-pubsub_envelope)
-		return nil
+		return false, nil
 	}
 	if err := net_pubsub.Publish(net_context, body); err != nil {
 		info("Pubsub publish of %q/%q failed: %v", service, event, err)
-		return err
+		return false, err
 	}
 	pubsub_published.Add(1)
-	return nil
+	return true, nil
 }
 
 // --- Entity signature (signed announcements) --------------------------

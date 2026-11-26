@@ -137,6 +137,11 @@ type CalendarObject struct {
 	ContentLength int64
 	ETag          string
 	Data          *ical.Calendar
+	// Changed for Mochi: Text, when not nil, is the calendar as served,
+	// already encoded, in place of Data's encoding, so a backend answering
+	// many objects need not hold each one decoded until the answer is
+	// written. An object with neither has no calendar to serve.
+	Text []byte
 }
 
 // SyncQuery is the query struct represents a sync-collection request

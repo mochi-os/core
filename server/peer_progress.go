@@ -70,7 +70,8 @@ func peer_stall_until(id string) int64 {
 // Sender read loop, those for messages the sweeper has already timed out
 // included: they are the acks that show a slow peer was never stuck.
 // Resurrects the deferred backlog only on the stalled->recovered transition (a
-// cheap no-op for the common, never-stalled peer).
+// cheap no-op for the common, never-stalled peer), in the background
+// (peer_resurrect).
 func peer_mark_progress(id string) {
 	if id == "" || id == net_id {
 		return
@@ -83,9 +84,51 @@ func peer_mark_progress(id string) {
 	}
 	peer_progress_lock.Unlock()
 	if stalled {
-		queue_resurrect_peer(id)
+		peer_resurrect(id)
 	}
 }
+
+// peer_resurrections holds the peers whose backlog peer_resurrect is bringing
+// back, each with whether it was asked again meanwhile.
+var (
+	peer_resurrections      = map[string]bool{}
+	peer_resurrections_lock sync.Mutex
+)
+
+// peer_resurrect brings a recovered peer's deferred backlog back
+// (queue_resurrect_peer) on a goroutine of its own rather than the Sender's read
+// loop: a large backlog goes batch by batch, letting other writers in between,
+// and acks left unread meanwhile time frames out and stall the peer again. One
+// runs at a time a peer; asked again while it runs, it runs once more after it,
+// for rows a stall in between deferred behind where it had reached. A stall
+// still standing stops it at its next batch (queue_resurrect_peer).
+func peer_resurrect(id string) {
+	peer_resurrections_lock.Lock()
+	if _, running := peer_resurrections[id]; running {
+		peer_resurrections[id] = true
+		peer_resurrections_lock.Unlock()
+		return
+	}
+	peer_resurrections[id] = false
+	peer_resurrections_lock.Unlock()
+	go func() {
+		for {
+			guard("peer resurrect", nil, func() { peer_resurrect_backlog(id) })
+			peer_resurrections_lock.Lock()
+			if !peer_resurrections[id] {
+				delete(peer_resurrections, id)
+				peer_resurrections_lock.Unlock()
+				return
+			}
+			peer_resurrections[id] = false
+			peer_resurrections_lock.Unlock()
+		}
+	}()
+}
+
+// peer_resurrect_backlog is what peer_resurrect runs. A var so tests can stand
+// in for the queue.
+var peer_resurrect_backlog = queue_resurrect_peer
 
 // peer_mark_no_progress records evidence that a peer whose connection is up is
 // not making progress: an inflight frame timed out without an ack, a stream

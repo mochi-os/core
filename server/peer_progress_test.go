@@ -8,7 +8,9 @@ package main
 
 import (
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 )
 
 // peer_progress_age backdates a peer's no-progress evidence by `age` seconds,
@@ -27,6 +29,156 @@ func peer_stall_test(id string) {
 	peer_mark_no_progress(id)
 	peer_progress_age(id, peer_stall_after())
 	peer_mark_no_progress(id)
+}
+
+// peer_resurrect_wait_test waits for every resurrect peer_resurrect started to
+// end, so none outlives the test that started it.
+func peer_resurrect_wait_test(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		peer_resurrections_lock.Lock()
+		running := len(peer_resurrections)
+		peer_resurrections_lock.Unlock()
+		if running == 0 {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("%d resurrects still running", running)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestPeerProgressResurrectsInTheBackground: a stalled peer's first ack brought
+// its deferred backlog back on the Sender's read loop, batch by batch, and the
+// acks that came meanwhile went unread until it ended, so the inflight sweeper
+// timed their frames out and stalled the peer again. The resurrect runs on its
+// own, one at a time a peer; a recovery while one runs has it run once more.
+func TestPeerProgressResurrectsInTheBackground(t *testing.T) {
+	setup_replication_test(t)
+	peer := "peer-resurrect-test"
+	proceed := make(chan struct{})
+	var once sync.Once
+	finish := func() { once.Do(func() { close(proceed) }) }
+	var lock sync.Mutex
+	runs, running := 0, 0
+	saved := peer_resurrect_backlog
+	peer_resurrect_backlog = func(id string) {
+		if id != peer {
+			return
+		}
+		lock.Lock()
+		runs++
+		running++
+		lock.Unlock()
+		<-proceed
+		lock.Lock()
+		running--
+		lock.Unlock()
+	}
+	// counts answers, once any resurrect started has had time to reach the
+	// queue, how many have run and how many are running.
+	counts := func() (int, int) {
+		time.Sleep(100 * time.Millisecond)
+		lock.Lock()
+		defer lock.Unlock()
+		return runs, running
+	}
+	t.Cleanup(func() {
+		finish()
+		peer_resurrect_wait_test(t)
+		peer_resurrect_backlog = saved
+		peer_progress_lock.Lock()
+		delete(peer_progress, peer)
+		peer_progress_lock.Unlock()
+	})
+
+	peer_stall_test(peer)
+	returned := make(chan struct{})
+	go func() {
+		peer_mark_progress(peer)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("THE POINT: the ack waited for the stalled peer's backlog to be brought back")
+	}
+
+	// Stalled and recovered twice more while the first runs.
+	for range 2 {
+		peer_stall_test(peer)
+		peer_mark_progress(peer)
+	}
+	if _, active := counts(); active != 1 {
+		t.Errorf("THE POINT: %d resurrects of the peer ran at once, want 1", active)
+	}
+	select {
+	case proceed <- struct{}{}:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CONTROL: no resurrect was running")
+	}
+	if total, active := counts(); total != 2 || active != 1 {
+		t.Errorf("THE POINT: once the first ended %d resurrects had run and %d were running; want it run once more, alone", total, active)
+	}
+	finish()
+	peer_resurrect_wait_test(t)
+	if total, _ := counts(); total != 2 {
+		t.Errorf("THE POINT: %d resurrects ran for three recoveries, two while the first ran; want 2", total)
+	}
+}
+
+// TestResurrectStopsOnceThePeerStallsAgain: a peer's backlog brought back
+// batch by batch went on when the peer stalled again meanwhile, walking onto
+// the rows the new stall had put off to the end of its window and making them
+// due again, for the queue to put off once more. It stops at its next batch,
+// and a stalled peer reconnecting has none of its rows brought back, parked or
+// put off, until the ack that clears the stall.
+func TestResurrectStopsOnceThePeerStallsAgain(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	stream_test_progress(t)
+	saved := queue_batch
+	queue_batch = 2
+	t.Cleanup(func() { queue_batch = saved })
+	ids := []string{"a", "b", "c", "d", "e", "f"}
+	for _, id := range ids {
+		stream_test_add_to(t, id, stream_test_peer, id, "games", priority_interactive)
+	}
+	due := func() int {
+		return db.integer("select count(*) from queue where target=? and status='pending' and next_retry<=?", stream_test_peer, now())
+	}
+	until := now() + peer_stall_window
+	queue_defer_target(stream_test_peer, until)
+
+	// The peer stalls again as the resurrection reads its first batch.
+	var once sync.Once
+	stream_test_watch(t, db, queue_resurrect_batch_query, func() {
+		once.Do(func() { peer_stall_test(stream_test_peer) })
+	})
+	queue_resurrect_peer(stream_test_peer)
+	if count := due(); count != int(queue_batch) {
+		t.Errorf("THE POINT: a resurrection the peer stalled during made %d of its %d rows due; want only the batch it was bringing back, %d", count, len(ids), queue_batch)
+	}
+
+	// Stalled, the peer reconnects: nothing comes back.
+	queue_defer_target(stream_test_peer, until)
+	db.exec("update queue set status='parked' where id='f'")
+	peer_recovered(stream_test_peer)
+	if count := due(); count != 0 {
+		t.Errorf("THE POINT: a stalled peer's reconnect made %d of its put-off rows due", count)
+	}
+	if row := stream_test_row(t, db, "f"); row.Status != "parked" {
+		t.Errorf("THE POINT: a stalled peer's reconnect revived its parked row: %s", row.Status)
+	}
+
+	// The ack that clears the stall brings the whole backlog back.
+	peer_mark_progress(stream_test_peer)
+	peer_resurrect_wait_test(t)
+	if count := due(); count != len(ids) {
+		t.Errorf("CONTROL: once the peer acked, %d of its %d rows were due", count, len(ids))
+	}
 }
 
 // TestPeerStallThresholdAndWindow: the progress-stall cache trips once
@@ -55,6 +207,7 @@ func TestPeerStallThresholdAndWindow(t *testing.T) {
 
 	// An ack clears the stall.
 	peer_mark_progress(peer)
+	peer_resurrect_wait_test(t)
 	if peer_is_stalled(peer) {
 		t.Fatal("an ack must clear the stall")
 	}

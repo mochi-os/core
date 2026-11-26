@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-ical"
@@ -78,6 +79,30 @@ const ical_budget_query = 6000000
 // ical_budget_object caps one object's share of a query budget, so a single
 // runaway rule is left out without starving the ordinary events after it.
 const ical_budget_object = 300000
+
+// ical_counting is set while a test counts the work reading a calendar does,
+// in ical_counts, so that what the budgets and the reads done once bound is
+// checked by the work done rather than the time it took. While it is not, a
+// unit of work costs a load.
+var ical_counting atomic.Bool
+
+// ical_counts is that work: the date values read, the parameters each was
+// read with, the series a query read, and the occurrences whose governing
+// override was looked for, with the overrides compared on the way.
+var ical_counts struct {
+	values     atomic.Int64
+	parameters atomic.Int64
+	series     atomic.Int64
+	governed   atomic.Int64
+	probes     atomic.Int64
+}
+
+// ical_tally adds count to a counter of ical_counts while counting.
+func ical_tally(counter *atomic.Int64, count int) {
+	if ical_counting.Load() {
+		counter.Add(int64(count))
+	}
+}
 
 // ical_time_format is the iCalendar UTC form of a timestamp, exposed to apps
 // as mochi.time's "ical" format.
@@ -720,17 +745,22 @@ func ical_read(prop *ical.Prop) *ical_reader {
 // (RDATE;VALUE=PERIOD, FREEBUSY), a start with its end or its duration, whose
 // days are counted by the clock of the start's zone. length is how long a
 // period lasts, 0 for a value that is not one or whose end cannot be read.
+// Each value read is counted, with the parameters it is read with; see
+// ical_counts.
 func (r *ical_reader) read(value string, loc *time.Location) (start time.Time, length time.Duration, err error) {
 	value = strings.TrimSpace(value)
 	head, tail, period := strings.Cut(value, "/")
+	ical_tally(&ical_counts.values, 1)
 	if !period {
 		single := r.single
 		single.Value = value
+		ical_tally(&ical_counts.parameters, len(single.Params))
 		start, err = single.DateTime(loc)
 		return start, 0, err
 	}
 	single := r.period
 	single.Value = head
+	ical_tally(&ical_counts.parameters, len(single.Params))
 	if start, err = single.DateTime(loc); err != nil {
 		return start, 0, err
 	}
@@ -1192,7 +1222,11 @@ func ical_overrides(overrides []*ical.Component, loc, zone *time.Location) (sing
 // The futures are in order, so it is found by a search: a scan of them all for
 // each occurrence a walk reads was ten thousand overrides times millions.
 func ical_governing(futures []ical_future, occurrence time.Time) *ical_future {
-	i := sort.Search(len(futures), func(i int) bool { return futures[i].at.After(occurrence) })
+	ical_tally(&ical_counts.governed, 1)
+	i := sort.Search(len(futures), func(i int) bool {
+		ical_tally(&ical_counts.probes, 1)
+		return futures[i].at.After(occurrence)
+	})
 	if i == 0 {
 		return nil
 	}
@@ -1244,11 +1278,17 @@ func ical_groups(children []*ical.Component, name string) []*ical_group {
 // takes over. Floating times are read in loc. A series the recurrence library
 // fails on is left out, and the rest still listed.
 func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Location, alarms bool) []any {
+	steps := ical_budget_instances
+	return ical_listing(cal, from, until, loc, alarms, &steps)
+}
+
+// ical_listing is ical_instances spending the steps given rather than a
+// budget of its own, leaving what it does not spend.
+func ical_listing(cal *ical.Calendar, from, until time.Time, loc *time.Location, alarms bool, steps *int) []any {
 	cal = ical_resolve(cal)
 	groups := ical_groups(cal.Children, ical.CompEvent)
 
 	out := []any{}
-	steps := ical_budget_instances
 	shared := map[*ical.Component]*ical_shared{}
 	// An occurrence, with its own component's alarms when asked for: an
 	// override's for the occurrence it changes, the event's for the rest.
@@ -1300,11 +1340,11 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 		// event that does not recur is still listed.
 		if g.master.Props.Get(ical.PropRecurrenceRule) != nil || g.master.Props.Get(ical.PropRecurrenceDates) != nil {
 			cost := 1 + ical_count(g.master, ical.PropExceptionDates) + 2*ical_count(g.master, ical.PropRecurrenceDates)
-			if steps < cost {
-				steps = 0
+			if *steps < cost {
+				*steps = 0
 				return
 			}
-			steps -= cost
+			*steps -= cost
 		}
 		set, err := ical_recurrence(g.master, start, loc)
 		if err != nil || set == nil {
@@ -1314,7 +1354,7 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 			}
 			return
 		}
-		readings := &ical_readings{master: g.master, rule: set.GetRRule(), loc: loc, steps: &steps}
+		readings := &ical_readings{master: g.master, rule: set.GetRRule(), loc: loc, steps: steps}
 		periods := ical_periods(g.master, loc)
 		// An occurrence that started before the range can still reach into
 		// it, so the window opens one duration early, the longest period's
@@ -1344,9 +1384,9 @@ func ical_instances(cal *ical.Calendar, from, until time.Time, loc *time.Locatio
 			before = time.Now().AddDate(1, 0, 0)
 		}
 		before = before.Add(ical_sum(late, ical_margin))
-		next := set.Bounded(&steps)
-		for steps > 0 && len(out) < ical_instances_maximum {
-			steps--
+		next := set.Bounded(steps)
+		for *steps > 0 && len(out) < ical_instances_maximum {
+			*steps--
 			occurrence, ok := next()
 			if !ok || occurrence.After(before) {
 				break
@@ -1981,6 +2021,7 @@ func (q *ical_query) read(s *ical_series) bool {
 	if !q.spend(cost) {
 		return false
 	}
+	ical_tally(&ical_counts.series, 1)
 	zone := q.loc
 	if master != nil && master.Props.Get(ical.PropRecurrenceID) == nil {
 		if start, present, err := ical_moment(master, ical.PropDateTimeStart, q.loc); present && err == nil {

@@ -525,8 +525,9 @@ func queue_claim_order(rows []QueueEntry) {
 }
 
 // queue_claim_for_self is queue_claim_for_peer for target == net_id, claimed by
-// self_loop_drain.
-func queue_claim_for_self(limit int) []QueueEntry {
+// self_loop_drain. A var so a test can act between a pass's claim and its
+// hand-over.
+var queue_claim_for_self = func(limit int) []QueueEntry {
 	return queue_claim_for_peer(net_id, limit)
 }
 
@@ -1700,7 +1701,12 @@ func queue_defer_target(target string, until int64) {
 // queue_resurrect_peer brings every deferred row for a peer back into the ready
 // set, but the rows held behind earlier ones of their streams, called from
 // peer_connect so a reviving peer's backlog drains at once instead of waiting
-// out the deferred next_retry.
+// out the deferred next_retry, and once a stalled peer acks again
+// (peer_resurrect). A peer that is stalled stops it at its next batch: a stall
+// puts the peer's backlog off to the end of its window (queue_screen), and a
+// resurrection going on would walk onto those rows and make them due again.
+// A reconnect leaves a stall standing, so a stalled peer reconnecting has none
+// of its rows brought back; the ack that clears the stall brings them.
 func queue_resurrect_peer(target string) {
 	if target == "" {
 		return
@@ -1712,7 +1718,7 @@ func queue_resurrect_peer(target string) {
 	// waited for. Attempts stay — if the peer is back but deliveries
 	// still fail, the first failure re-parks instead of re-grinding. Revived
 	// first, so the rows behind them stay held.
-	for queue_batch_exec(db, "queue resurrect parked", queue_revive_query, t, target, queue_batch) == queue_batch {
+	for !peer_is_stalled(target) && queue_batch_exec(db, "queue resurrect parked", queue_revive_query, t, target, queue_batch) == queue_batch {
 	}
 	// A row held behind an earlier row of its stream stays held: the earlier
 	// one lets it go when it is settled (queue_advance). A held row stays in
@@ -1720,7 +1726,7 @@ func queue_resurrect_peer(target string) {
 	// batch ended, not from its start again.
 	for _, lane := range queue_lanes(db, target) {
 		retry, row := t, int64(math.MaxInt64)
-		for {
+		for !peer_is_stalled(target) {
 			var batch []struct {
 				ID    string `db:"id"`
 				Row   int64  `db:"row"`
@@ -1856,13 +1862,14 @@ func queue_fail(id string, err string) {
 // (queue_spread), and then dropped, since the copies carry its message. A
 // spread cut short by queue.db leaves the row for its next turn, which queues
 // only the copies still missing. With no peer found it asks the network where
-// the recipient is (entity_request), at most once a minute an entity, rather
-// than wait for its host's next announcement or the five-minute directory sync.
+// the recipient is (entity_locate), at most once a minute an entity and within
+// the queue's budget and the server's, rather than wait for its host's next
+// announcement or the five-minute directory sync.
 func queue_expand_empty_target(q *QueueEntry) {
 	peers := entity_peers_for(q.FromEntity, q.ToEntity)
 	if len(peers) == 0 {
-		if q.ToEntity != "" && rate_limit_entity_request.allow(q.ToEntity) {
-			entity_request(q.ToEntity)
+		if q.ToEntity != "" {
+			entity_locate(q.ToEntity, "queue")
 		}
 		return
 	}
@@ -2214,7 +2221,8 @@ func queue_send_broadcast(q *QueueEntry) bool {
 		return false
 	}
 
-	return pubsub_publish(q.FromEntity, q.Service, q.Event, q.ID, q.Content) == nil
+	_, err := pubsub_publish(q.FromEntity, q.Service, q.Event, q.ID, q.Content)
+	return err == nil
 }
 
 // queue_select pulls the next batch of due rows: one row per distinct target
@@ -2848,8 +2856,12 @@ func self_loop_drain() {
 // than waited on, and the rest of its recipient's rows for that service with
 // it, in the batch and in queue.db: one slow handler holds back only its own.
 // A row put off behind a message of its stream with its worker is let go here,
-// by the pass after the message's answer (local_end), not by the worker.
+// by the pass after the message's answer (local_end), not by the worker. The
+// streams whose message failed and was queued again before this pass are
+// forgotten before its claim, which sees the message's row and holds the
+// stream's rows behind it (local_hold).
 func self_loop_pass() int {
+	local_forget()
 	for _, stream := range local_released() {
 		queue_release_stream(stream.from, stream.to, stream.service, net_id)
 	}
@@ -2865,7 +2877,8 @@ func self_loop_pass() int {
 		// A message of the row's stream is with its worker outside the queue
 		// (message_self_loop_dispatch): the row waits for its answer, which has
 		// the next pass let it go, after this put-off however soon it comes, so
-		// that one failing is queued again ahead of it.
+		// that one failing is queued again ahead of it. One that failed and was
+		// queued again since the pass began holds it too (local_requeued).
 		if local_hold(q.FromEntity, q.ToEntity, q.Service) {
 			queue_defer(q.ID, queue_busy_defer)
 			continue

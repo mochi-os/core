@@ -134,13 +134,12 @@ func entities_manager() {
 				warn("Database error loading entities for republish: %v", err)
 				continue
 			}
+			// Spread at directory_republish_rate: a tight burst overflows
+			// gossipsub's per-peer outbound queue, and neighbours drop what
+			// passes their meter.
 			for _, e := range es {
 				db.exec("update entities set published=? where id=?", now(), e.ID)
-				directory_create(&e)
-				directory_publish(&e, false)
-				// A tight burst overflows gossipsub's per-peer outbound queue and the
-				// excess is silently dropped, so spread the broadcasts.
-				time.Sleep(50 * time.Millisecond)
+				directory_republish(&e, false)
 			}
 		}
 	}
@@ -231,8 +230,10 @@ func (e *Entity) delete() {
 	audit_identity_deleted(username, e.ID)
 }
 
-// Get the peer an entity is at
-func entity_peer(id string) string {
+// entity_peer is the peer an entity is at, or "" when no directory row places
+// it, in which case the network is asked where it is for caller, the key its
+// request is charged to (entity_locate).
+func entity_peer(id string, caller string) string {
 	// Check if local
 	var e Entity
 	if db_open("db/users.db").scan(&e, "select * from entities where id=?", id) {
@@ -248,19 +249,60 @@ func entity_peer(id string) string {
 		}
 	}
 
-	// Not found. Send a directory request and return failure.
-	entity_request(id)
+	// Not found. Ask the network where it is and return failure.
+	entity_locate(id, caller)
 	return ""
 }
 
-// entity_request asks the network where an entity is held. The host holding it,
-// if it is public, answers with its directory row (directory_request_event);
-// entry_store takes the row and makes the rows queued for the entity due
-// (queue_check_entity). A var so tests can see the request.
-var entity_request = func(id string) {
+// entity_caller is the caller a directory request made for from, an entity of
+// this server's, is charged to (entity_locate): the user the entity is one of,
+// "anonymous" for no entity at all, as for a visitor not signed in.
+func entity_caller(from string) string {
+	if from == "" {
+		return "anonymous"
+	}
+	var e Entity
+	if db_open("db/users.db").scan(&e, "select * from entities where id=?", from) && e.User != "" {
+		return "user " + e.User
+	}
+	return "entity " + from
+}
+
+// entity_locate asks the network where an entity is held (entity_request) for
+// caller: "queue" for the queue's retries, otherwise the key entity_caller
+// gives, or "server" for the server's own lookups. It asks at most once a
+// minute an entity for the queue (rate_limit_entity_request) and once every
+// five seconds for anyone else (rate_limit_entity_lookup), whose answer
+// someone waits on, within the caller's budgets - the queue's own, or the
+// caller's and every caller's together - and the whole server's, a minute's
+// (rate_limit_directory_request) and a second's (rate_limit_directory_burst),
+// so no one source spends another's and no pass of the queue floods. Refused
+// by a budget, or with the request not gone out (too few peers to flood it
+// to), every turn it took is given back, and the entity is asked about at its
+// caller's next try - a queue row's next retry (queue_next_retry), an app's
+// next call - rather than a minute after it.
+func entity_locate(id string, caller string) {
+	var charges []rate_limit_charge
+	if caller == "queue" {
+		charges = []rate_limit_charge{{rate_limit_entity_request, id}, {rate_limit_directory_queue, caller}}
+	} else {
+		charges = []rate_limit_charge{{rate_limit_entity_lookup, id}, {rate_limit_directory_caller, caller}, {rate_limit_directory_callers, "callers"}}
+	}
+	charges = append(charges, rate_limit_charge{rate_limit_directory_request, "server"}, rate_limit_charge{rate_limit_directory_burst, "server"})
+	if rate_limit_take(charges) && !entity_request(id) {
+		rate_limit_refund(charges)
+	}
+}
+
+// entity_request asks the network where an entity is held, and reports whether
+// the request went out. The host holding it, if it is public, answers with its
+// directory row (directory_request_event); entry_store takes the row and makes
+// the rows queued for the entity due (queue_check_entity). Callers ask through
+// entity_locate. A var so tests can see the request.
+var entity_request = func(id string) bool {
 	m := message("", "", "directory", "request")
 	m.set("entity", id)
-	m.publish(false)
+	return m.publish(false)
 }
 
 // entity_local reports whether `id` is owned by a user on this host, ok=false
@@ -686,11 +728,13 @@ func api_entity_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 
 	// What the entity sent just before - an app's farewell to its subscribers
-	// - is still on its way: let its fan-out reach the queue and the queue
-	// send it, as deleting a user does, since the delete takes the entity's
-	// queued messages and the key that signs them.
+	// - is still on its way: let its fan-out reach its streams' lines, the
+	// lines reach the queue and the queue send it, as deleting a user does,
+	// since the delete takes the entity's queued messages and the key that
+	// signs them.
 	deadline := time.Now().Add(entity_farewell_wait)
 	broadcast_fanouts_wait(e.ID, deadline)
+	message_lines_wait(e.ID, deadline)
 	queue_drain_entity(e.ID, time.Until(deadline))
 
 	// Delete the entity

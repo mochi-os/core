@@ -743,12 +743,23 @@ func TestUrlIsCloudMetadata(t *testing.T) {
 		{"GCP metadata percent-encoded", "http://metadata%EF%BC%8Egoogle%EF%BC%8Einternal/computeMetadata/v1/", true},
 		{"AWS metadata as IPv6", "http://[::ffff:169.254.169.254]/latest/meta-data/", true},
 		{"AWS metadata with a port", "http://169.254.169.254:80/latest/meta-data/", true},
+		// THE POINT: every address the dial refuses (url_metadata_addresses).
+		{"AWS metadata over IPv6", "http://[fd00:ec2::254]/latest/meta-data/", true},
+		{"AWS ECS task credentials", "http://169.254.170.2/v2/credentials/", true},
+		{"EKS Pod Identity", "http://169.254.170.23/v1/credentials", true},
+		{"EKS Pod Identity over IPv6", "http://[fd00:ec2::23]/v1/credentials", true},
+		{"Alibaba Cloud metadata", "http://100.100.100.200/latest/meta-data/", true},
+		{"Alibaba Cloud metadata as IPv6", "http://[::ffff:100.100.100.200]/latest/meta-data/", true},
+		{"Tencent Cloud metadata", "http://169.254.0.23/latest/meta-data/", true},
+		{"Alibaba Cloud metadata, unparseable", "http://100.100.100.200:port/latest/meta-data/", true},
 
 		// Should allow
 		{"normal URL", "https://example.com/api", false},
 		{"localhost", "http://localhost:8080/api", false},
 		{"private IP", "http://192.168.1.1/admin", false},
 		{"similar but different", "http://169.254.169.253/", false},
+		{"beside the ECS endpoint", "http://169.254.170.3/", false},
+		{"beside Alibaba's", "http://100.100.100.201/", false},
 		{"named only in the query", "https://example.com/?address=169.254.169.254", false},
 		{"a longer host ending in the name", "https://metadata.google.internal.example.com/", false},
 		{"empty", "", false},
@@ -813,6 +824,31 @@ func TestURLAddressBlocked(t *testing.T) {
 	for _, address := range []string{"93.184.216.34:80", "[2606:2800:220:1:248:1893:25c8:1946]:443"} {
 		if err := url_address_allowed(address); err != nil {
 			t.Errorf("url_address_allowed(%q) blocked a public destination: %v", address, err)
+		}
+	}
+}
+
+// TestURLMetadataBlockedWhenPrivateAllowed: a development server allowed
+// private destinations still never reaches a cloud metadata service, whatever
+// name resolved to it (169.254.169.254.nip.io passes url_is_cloud_metadata,
+// which judges the name), while the private destinations it is allowed stay
+// reachable.
+func TestURLMetadataBlockedWhenPrivateAllowed(t *testing.T) {
+	allow_private_for_test(t)
+	for _, address := range []string{
+		"169.254.169.254:80", "[::ffff:169.254.169.254]:80", "[fd00:ec2::254]:80",
+		"169.254.170.2:80",                       // AWS ECS task credentials
+		"169.254.170.23:80", "[fd00:ec2::23]:80", // EKS Pod Identity
+		"100.100.100.200:80", "[::ffff:100.100.100.200]:80", // Alibaba Cloud
+		"169.254.0.23:80", // Tencent Cloud
+	} {
+		if err := url_address_allowed(address); err == nil {
+			t.Errorf("url_address_allowed(%q) allowed a cloud metadata address", address)
+		}
+	}
+	for _, address := range []string{"127.0.0.1:80", "169.254.1.1:80", "[fd00:ec2::253]:80", "169.254.170.3:80", "100.100.100.201:80"} {
+		if err := url_address_allowed(address); err != nil {
+			t.Errorf("url_address_allowed(%q) with private allowed: %v", address, err)
 		}
 	}
 }

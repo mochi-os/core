@@ -370,9 +370,32 @@ func (b *backend) HeadGet(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	if r.Method != http.MethodHead {
-		return ical.NewEncoder(w).Encode(co.Data)
+		// Changed for Mochi: the calendar a backend encoded itself.
+		text, err := calendarText(co)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(text)
+		return err
 	}
 	return nil
+}
+
+// Changed for Mochi: calendarText is an object's calendar as served: the Text
+// the backend encoded, or else Data encoded. An object with neither has none,
+// where encoding a nil calendar panicked.
+func calendarText(co *CalendarObject) ([]byte, error) {
+	if co.Text != nil {
+		return co.Text, nil
+	}
+	if co.Data == nil {
+		return nil, fmt.Errorf("caldav: no calendar for %q", co.Path)
+	}
+	var buf bytes.Buffer
+	if err := ical.NewEncoder(&buf).Encode(co.Data); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func (b *backend) PropFind(r *http.Request, propfind *internal.PropFind, depth internal.Depth) (*internal.MultiStatus, error) {
@@ -620,12 +643,13 @@ func (b *backend) propFindCalendarObject(ctx context.Context, propfind *internal
 		}),
 		// TODO: calendar-data can only be used in REPORT requests
 		calendarDataName: func(*internal.RawXMLValue) (interface{}, error) {
-			var buf bytes.Buffer
-			if err := ical.NewEncoder(&buf).Encode(co.Data); err != nil {
+			// Changed for Mochi: the calendar a backend encoded itself.
+			text, err := calendarText(co)
+			if err != nil {
 				return nil, err
 			}
 
-			return &calendarDataResp{Data: buf.Bytes()}, nil
+			return &calendarDataResp{Data: text}, nil
 		},
 	}
 

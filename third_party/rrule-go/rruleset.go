@@ -157,8 +157,10 @@ func (set *Set) Bounded(steps *int) Next {
 }
 
 // Changed for Mochi: sorted returns the times in order, each instant once, the
-// first written of those at the same instant kept.
+// first written of those at the same instant kept, each counted as work; see
+// Count.
 func sorted(times []time.Time) []time.Time {
+	tally(&counts.work, len(times))
 	out := append([]time.Time{}, times...)
 	sort.Stable(timeSlice(out))
 	kept := out[:0]
@@ -189,6 +191,7 @@ func (set *Set) prepare(steps *int) bool {
 			return false
 		}
 		*steps -= count
+		tally(&counts.paid, count)
 	}
 	exceptions := sorted(set.exdate)
 	var dates []time.Time
@@ -209,6 +212,8 @@ func excepted(exceptions []time.Time, dt time.Time) bool {
 }
 
 func (set *Set) iterator(steps *int) Next {
+	// Changed for Mochi: the walk is counted; see Count.
+	tally(&counts.walks, 1)
 	// Changed for Mochi: the dates are prepared once; see prepare. A walk
 	// without the steps for them answers nothing.
 	if !set.prepare(steps) {
@@ -239,8 +244,13 @@ func (set *Set) iterator(steps *int) Next {
 			if lastdt.IsZero() || !lastdt.Equal(dt) {
 				// Changed for Mochi: the times read only move on, so the
 				// exception dates before this one are passed by a search,
-				// not one by one.
-				i := sort.Search(len(exceptions), func(i int) bool { return !exceptions[i].Before(dt) })
+				// not one by one. The time and each comparison are counted;
+				// see Count.
+				tally(&counts.read, 1)
+				i := sort.Search(len(exceptions), func(i int) bool {
+					tally(&counts.compared, 1)
+					return !exceptions[i].Before(dt)
+				})
 				exceptions = exceptions[i:]
 				lastdt = dt
 				if len(exceptions) == 0 || !dt.Equal(exceptions[0]) {

@@ -11,7 +11,9 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/fxamacker/cbor/v2"
 	p2p_crypto "github.com/libp2p/go-libp2p/core/crypto"
@@ -613,5 +615,331 @@ func TestDirectoryPushEventStoresVerifiedRows(t *testing.T) {
 	}
 	if n := db.integer("select count(*) from entries where entity=?", entity2); n != 0 {
 		t.Errorf("tampered pushed row was stored")
+	}
+}
+
+// directory_answer_fresh empties the budgets directory answers draw on, and
+// opens a window of the server's that lasts out the test, so a second ending
+// between two requests does not refill it.
+func directory_answer_fresh() {
+	for _, limiter := range []*rate_limiter{rate_limit_directory_answer, rate_limit_directory_answers} {
+		limiter.lock.Lock()
+		clear(limiter.entries)
+		limiter.lock.Unlock()
+	}
+	rate_limit_directory_answers.lock.Lock()
+	rate_limit_directory_answers.entries["server"] = &rate_limit_entry{reset: now() + 60}
+	rate_limit_directory_answers.lock.Unlock()
+}
+
+// directory_answer_test stands in for the answer, counting the answers made
+// for each entity, each reported as gone out while *sent holds, with the
+// answer budgets fresh.
+func directory_answer_test(t *testing.T) (map[string]int, *bool) {
+	t.Helper()
+	answered := map[string]int{}
+	sent := true
+	saved := directory_answer
+	directory_answer = func(e *Entity) bool {
+		answered[e.ID]++
+		return sent
+	}
+	directory_answer_fresh()
+	t.Cleanup(func() {
+		directory_answer = saved
+		directory_answer_fresh()
+	})
+	return answered, &sent
+}
+
+// directory_request_test is a directory request for id.
+func directory_request_test(id string) *Event {
+	return &Event{content: map[string]any{"entity": id}}
+}
+
+// TestDirectoryRequestAnsweredOnceAMinute: every request for a public entity
+// here was answered with a fresh broadcast, so K servers each asking once a
+// minute had its row flood the network K times a minute, where one answer
+// reaches every one of them that asked before it.
+func TestDirectoryRequestAnsweredOnceAMinute(t *testing.T) {
+	setup_directory_test(t)
+	id, _ := new_entity_keys(t)
+	answered, _ := directory_answer_test(t)
+
+	directory_request_event(directory_request_test(id))
+	if answered[id] != 1 {
+		t.Fatalf("CONTROL: the first request was answered %d times", answered[id])
+	}
+	directory_request_event(directory_request_test(id))
+	if answered[id] != 1 {
+		t.Error("THE POINT: a second request within the minute was answered with another broadcast")
+	}
+	rate_limit_directory_answer.reset(id)
+	directory_request_event(directory_request_test(id))
+	if answered[id] != 2 {
+		t.Error("a request the minute after was not answered")
+	}
+}
+
+// TestDirectoryRequestAnswersKeepToTheServerBudget: answers were limited per
+// entity alone, so a peer asking after each of a host's N public entities had
+// it broadcast N answers at once, past what neighbours meter its application
+// plane at, its own announcements with them. The server answers within one
+// budget, and an entity that budget refuses keeps its minute, answered once
+// there is budget again.
+func TestDirectoryRequestAnswersKeepToTheServerBudget(t *testing.T) {
+	setup_directory_test(t)
+	limit := rate_limit_directory_answers.limit
+	ids := make([]string, limit+1)
+	for i := range ids {
+		ids[i], _ = new_entity_keys(t)
+	}
+	answered, _ := directory_answer_test(t)
+
+	for _, id := range ids {
+		directory_request_event(directory_request_test(id))
+	}
+	if len(answered) != limit {
+		t.Errorf("THE POINT: requests for %d entities were answered for %d; want the server's budget of %d", len(ids), len(answered), limit)
+	}
+	late := ids[limit]
+	if answered[late] != 0 {
+		t.Fatal("CONTROL: the request past the budget was answered")
+	}
+
+	// The next window: the entity refused is answered at once.
+	rate_limit_directory_answers.lock.Lock()
+	rate_limit_directory_answers.entries["server"] = &rate_limit_entry{reset: now() + 60}
+	rate_limit_directory_answers.lock.Unlock()
+	directory_request_event(directory_request_test(late))
+	if answered[late] != 1 {
+		t.Error("THE POINT: refused by the server's budget, the entity's minute was spent, and it was not answered when there was budget again")
+	}
+}
+
+// TestDirectoryRequestGivesBackAnAnswerThatDidNotGo: an answer that found too
+// few peers to flood it to - as at startup - went nowhere, but spent the
+// entity's minute and the server's budget, so the servers asking again within
+// the minute got no answer at all.
+func TestDirectoryRequestGivesBackAnAnswerThatDidNotGo(t *testing.T) {
+	setup_directory_test(t)
+	id, _ := new_entity_keys(t)
+	answered, sent := directory_answer_test(t)
+
+	*sent = false
+	directory_request_event(directory_request_test(id))
+	directory_request_event(directory_request_test(id))
+	if answered[id] != 2 {
+		t.Errorf("THE POINT: an answer that did not go out kept the entity's minute: %d answers tried for two requests", answered[id])
+	}
+
+	// The answer itself: with no mesh to flood to, nothing goes out, and
+	// nothing is spent.
+	directory_answer = saved_directory_answer
+	directory_answer_fresh()
+	directory_request_event(directory_request_test(id))
+	if found, _ := db_open("db/directory.db").exists("select 1 from entries where entity=? and peer=?", id, net_id); !found {
+		t.Fatal("CONTROL: the answer did not reach directory_publish, which lays the host's row")
+	}
+	if rate_limit_directory_answer.exhausted(id) {
+		t.Error("THE POINT: an answer with no peers to flood it to spent the entity's minute")
+	}
+	rate_limit_directory_answers.lock.Lock()
+	spent := rate_limit_directory_answers.entries["server"].count
+	rate_limit_directory_answers.lock.Unlock()
+	if spent != 0 {
+		t.Errorf("THE POINT: an answer with no peers to flood it to spent %d of the server's budget", spent)
+	}
+}
+
+// saved_directory_answer is the answer directory_answer makes, before any test
+// stands in for it.
+var saved_directory_answer = directory_answer
+
+// TestQueueChecksStopForTheDirectoryToGo: the test helper waited for
+// entry_store's background checks with a WaitGroup, which panics, ending the
+// whole test binary, when a check starts as the wait wakes, and a check
+// started after the wait still opened queue.db in the directory being removed.
+// Stopping waits for the checks running, refuses one starting meanwhile or
+// after, and resuming lets them start again.
+func TestQueueChecksStopForTheDirectoryToGo(t *testing.T) {
+	t.Cleanup(queue_checks.resume)
+	if !queue_checks.start() {
+		t.Fatal("CONTROL: a check did not start")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		queue_checks.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("THE POINT: stopping did not wait for the check running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if queue_checks.start() {
+		queue_checks.end()
+		t.Error("THE POINT: a check started while checks were stopping")
+	}
+	queue_checks.end()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopping did not end once the check running ended")
+	}
+	if queue_checks.start() {
+		queue_checks.end()
+		t.Error("THE POINT: a check started once checks were stopped")
+	}
+	queue_checks.resume()
+	if !queue_checks.start() {
+		t.Error("THE POINT: checks did not start again once resumed")
+	} else {
+		queue_checks.end()
+	}
+}
+
+// TestEntryStoreChecksNothingWhileStopped: a row entry_store stores wakes the
+// rows queued for its entity in the background, except while checks are
+// stopped, when there is no queue.db of the test's to wake them in.
+func TestEntryStoreChecksNothingWhileStopped(t *testing.T) {
+	setup_directory_test(t)
+	db := queue_test_table()
+	entity, key := test_identity(t)
+	db.exec(`insert into queue (id, target, from_entity, to_entity, service, event, status, next_retry, created)
+		values ('waiting', '', '', ?, 's', 'e', 'parked', ?, ?)`, entity, now()+3600, now())
+	status := func() string {
+		queue_checks.stop()
+		queue_checks.resume()
+		row, _ := db.row("select status from queue where id='waiting'")
+		return fmt.Sprint(row["status"])
+	}
+
+	queue_checks.stop()
+	stored := entry_store(withdraw_test_row_for(t, entity, key, "peer-first"), "test")
+	queue_checks.resume()
+	if !stored {
+		t.Fatal("CONTROL: the row was not stored")
+	}
+	if got := status(); got != "parked" {
+		t.Errorf("THE POINT: a row stored while checks were stopped woke its entity's queued rows: %s", got)
+	}
+
+	if !entry_store(withdraw_test_row_for(t, entity, key, "peer-second"), "test") {
+		t.Fatal("CONTROL: the second row was not stored")
+	}
+	if got := status(); got != "pending" {
+		t.Errorf("CONTROL: a row stored with checks running left its entity's queued row %s", got)
+	}
+}
+
+// TestDirectoryHelperResumesChecksOnceItsDirectoryIsGone: the helper stops
+// the background checks before a test's databases close, and starts them
+// again only once its directory is removed, so a check between the two opens
+// nothing there, and the tests after it, which may not use the helper, see
+// checks run.
+func TestDirectoryHelperResumesChecksOnceItsDirectoryIsGone(t *testing.T) {
+	var directory string
+	resumed, present, stopped := false, false, false
+	saved := test_checks_resume
+	test_checks_resume = func() {
+		resumed = true
+		_, err := os.Stat(directory)
+		present = err == nil
+		queue_checks.lock.Lock()
+		stopped = queue_checks.stopped
+		queue_checks.lock.Unlock()
+		saved()
+	}
+	t.Cleanup(func() { test_checks_resume = saved })
+
+	t.Run("directory", func(t *testing.T) {
+		directory = test_bare_directory(t)
+		if !queue_checks.start() {
+			t.Fatal("CONTROL: a check did not start during the test")
+		}
+		queue_checks.end()
+	})
+	if !resumed {
+		t.Fatal("THE POINT: the helper did not start checks again")
+	}
+	if !stopped {
+		t.Error("THE POINT: the helper did not stop checks while its databases went")
+	}
+	if present {
+		t.Error("THE POINT: checks started again while the test's directory was still there")
+	}
+	if !queue_checks.start() {
+		t.Error("THE POINT: checks stayed stopped after the test that stopped them")
+	} else {
+		queue_checks.end()
+	}
+}
+
+// TestDirectoryRepublishKeepsToItsPace: the startup and hourly republishes
+// broadcast a row every 50 ms, 20 a second, the meter neighbours hold this
+// host's application plane to, so a large host's republish left nothing of it
+// for its answers and requests, and two republishes overlapping went at twice
+// that. Each row now waits out its share of directory_republish_rate, one
+// republish at a time across the host. Counted by the waits asked for, not
+// timed.
+func TestDirectoryRepublishKeepsToItsPace(t *testing.T) {
+	setup_directory_test(t)
+	users := db_open("db/users.db")
+	entities := make([]Entity, 5)
+	for i := range entities {
+		id, _ := new_entity_keys(t)
+		if !users.scan(&entities[i], "select * from entities where id=?", id) {
+			t.Fatalf("CONTROL: entity %q is not in users.db", id)
+		}
+	}
+	var waits []time.Duration
+	overlapped := 0
+	saved := directory_pause
+	directory_pause = func(wait time.Duration) {
+		waits = append(waits, wait)
+		// Another republish starting during this one's wait would broadcast
+		// within its share.
+		if directory_republishing.TryLock() {
+			directory_republishing.Unlock()
+			overlapped++
+		}
+	}
+	t.Cleanup(func() { directory_pause = saved })
+
+	for i := range entities {
+		directory_republish(&entities[i], false)
+	}
+	laid := db_open("db/directory.db").integer("select count(*) from entries where peer=?", net_id)
+	if laid != len(entities) {
+		t.Fatalf("CONTROL: the republish laid %d of %d rows", laid, len(entities))
+	}
+	var waited time.Duration
+	for _, wait := range waits {
+		waited += wait
+	}
+	if len(waits) != len(entities) || waited < time.Duration(len(entities))*time.Second/directory_republish_rate {
+		t.Errorf("THE POINT: %d rows republished with %d waits of %v in all; want a wait after each, at most %d rows a second", len(entities), len(waits), waited, directory_republish_rate)
+	}
+	if overlapped != 0 {
+		t.Errorf("THE POINT: another republish could start during %d of the waits", overlapped)
+	}
+}
+
+// TestDirectoryOriginatesUnderTheMeter pins the arithmetic at
+// directory_republish_rate: what this host originates on the application
+// plane - republishes, answers to directory requests and its own requests,
+// each bounded a second - stays under the 20 a second neighbours meter it at,
+// with room for what no budget paces.
+func TestDirectoryOriginatesUnderTheMeter(t *testing.T) {
+	meter := rate_limit_pubsub_in.limit / int(rate_limit_pubsub_in.window)
+	for _, limiter := range []*rate_limiter{rate_limit_directory_answers, rate_limit_directory_burst} {
+		if limiter.window != 1 {
+			t.Errorf("THE POINT: a budget the sum counts is a %d s window, which a burst spends within a second", limiter.window)
+		}
+	}
+	originated := directory_republish_rate + rate_limit_directory_answers.limit + rate_limit_directory_burst.limit
+	if originated > meter-4 {
+		t.Errorf("THE POINT: this host originates up to %d a second on a plane neighbours meter at %d, leaving less than 4 for the rest", originated, meter)
 	}
 }

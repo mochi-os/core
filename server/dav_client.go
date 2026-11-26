@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,7 +38,10 @@ import (
 // so the object changed elsewhere), missing (no such object), large (an object
 // past the size cap), transport (the server could not be reached) and status
 // (an answer this client does not understand, with the status beside it).
-// A put or delete the server refuses with a 4xx whose body names a condition
+// An object a multiget names is read on its own: one past the size cap comes
+// back with the error large in place of its text, and one the server holds
+// but would not hand over with the error unreadable, never left out as one
+// gone. A put or delete the server refuses with a 4xx whose body names a condition
 // code (RFC 4918 16, RFC 4791 5.3.2) carries it as precondition beside the
 // code, so an app can tell an object refused for good, a clash of UIDs or
 // data the server will not store, from a 409 to wait out.
@@ -525,9 +529,40 @@ func (r *dav_client_response) found() *dav_client_prop {
 	return nil
 }
 
-// gone reports a response naming a resource that no longer exists.
+// gone reports a response naming a resource that no longer exists: one
+// answered 404 or 410 of itself.
 func (r *dav_client_response) gone() bool {
-	return strings.Contains(r.Status, " 404")
+	code := dav_client_code(r.Status)
+	return code == http.StatusNotFound || code == http.StatusGone
+}
+
+// code is the status a response gives for what it does not report as found:
+// its own, else that of its first property set not reported as 200; 0 when
+// it names none.
+func (r *dav_client_response) code() int {
+	if code := dav_client_code(r.Status); code != 0 {
+		return code
+	}
+	for i := range r.Propstats {
+		if code := dav_client_code(r.Propstats[i].Status); code != 0 && code != http.StatusOK {
+			return code
+		}
+	}
+	return 0
+}
+
+// dav_client_code is the status code a DAV:status line names, 403 for
+// "HTTP/1.1 403 Forbidden"; 0 for a line naming none.
+func dav_client_code(line string) int {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return 0
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil || code < 100 || code > 999 {
+		return 0
+	}
+	return code
 }
 
 const dav_client_namespaces = `xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" xmlns:A="http://apple.com/ns/ical/"`
@@ -809,9 +844,14 @@ func (c *dav_client) list(ctx context.Context, collection string) ([]dav_client_
 	return out, nil
 }
 
-// get reads the named objects of the collection in one multiget. An object
-// past the size cap comes back without text and with an error of its own; one
-// the server no longer holds is left out.
+// get reads the named objects of the collection in one multiget. One the
+// server no longer holds, answered 404 or 410 or left out of the answer, is
+// left out. One the server holds but does not hand over - answered with a
+// status of its own, with no property set reported as found, or with no
+// calendar data in it - comes back without text, with the error unreadable
+// and the status the server gave where it gave one, so an app never takes it
+// for an object gone; one past the size cap comes back without text, with the
+// error large.
 func (c *dav_client) get(ctx context.Context, collection string, hrefs []string) ([]map[string]any, error) {
 	if len(hrefs) > dav_client_multiget_maximum {
 		hrefs = hrefs[:dav_client_multiget_maximum]
@@ -840,7 +880,15 @@ func (c *dav_client) get(ctx context.Context, collection string, hrefs []string)
 			continue
 		}
 		prop := r.found()
-		if prop == nil {
+		if prop == nil || strings.TrimSpace(prop.Data) == "" {
+			unreadable := map[string]any{"href": href, "etag": "", "error": "unreadable"}
+			if prop != nil {
+				unreadable["etag"] = strings.TrimSpace(prop.Etag)
+			}
+			if code := r.code(); code != 0 {
+				unreadable["status"] = code
+			}
+			out = append(out, unreadable)
 			continue
 		}
 		if len(prop.Data) > dav_client_object_maximum {
@@ -1128,7 +1176,7 @@ func api_caldav_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	return sl_encode(map[string]any{"objects": out}), nil
 }
 
-// mochi.caldav.get(account, collection, hrefs) -> dict: The named objects with their text as {objects: [{href, etag, ics}]}, or {error}
+// mochi.caldav.get(account, collection, hrefs) -> dict: The named objects with their text as {objects: [{href, etag, ics}]}, or {error}. An object past the size cap is {href, etag, error: "large"}, and one the server holds but does not hand over (a status of its own, or no calendar data) {href, etag, error: "unreadable", status} with the status where the server gave one; an object the server no longer holds is left out
 func api_caldav_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	client, answer, err := caldav_account(t, fn, args)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	sl "go.starlark.net/starlark"
@@ -303,8 +304,11 @@ func (m *Message) add(v any) *Message {
 	return m
 }
 
-// Publish a message to pubsub (broadcasts - no challenge, untrusted)
-func (m *Message) publish(allow_queue bool) {
+// Publish a message to pubsub (broadcasts - no challenge, untrusted), and
+// report whether it went out: not with too few peers up to flood it to, a
+// publish that failed or a message refused for good. With allow_queue, a queue
+// row retries one that did not.
+func (m *Message) publish(allow_queue bool) bool {
 	if m.ID == "" {
 		m.ID = uid()
 	}
@@ -314,7 +318,7 @@ func (m *Message) publish(allow_queue bool) {
 	// refuse loudly rather than drop them silently if that ever changes.
 	if len(m.data) > 0 {
 		warn("Pubsub refusing to broadcast %q/%q with %d bytes of unsigned segment data", m.Service, m.Event, len(m.data))
-		return
+		return false
 	}
 
 	content := cbor_encode(m.content)
@@ -328,12 +332,15 @@ func (m *Message) publish(allow_queue bool) {
 		}
 	}
 
-	if peers_sufficient() {
-		// A failed publish leaves the row for the queue's retry.
-		if pubsub_publish(m.From, m.Service, m.Event, m.ID, content) == nil && allow_queue {
-			queue_ack(m.ID)
-		}
+	if !peers_sufficient() {
+		return false
 	}
+	// A failed publish leaves the row for the queue's retry.
+	sent, err := pubsub_publish(m.From, m.Service, m.Event, m.ID, content)
+	if err == nil && allow_queue {
+		queue_ack(m.ID)
+	}
+	return sent
 }
 
 // send queues a completed outgoing message before it returns, for a caller
@@ -409,6 +416,29 @@ var error_message_fault = errors.New("fault while queueing")
 
 func message_line_key(m *Message) string {
 	return m.From + "\x00" + m.To + "\x00" + m.Service
+}
+
+// message_lines_wait waits, until deadline, for the lines of the streams an
+// entity sends on to be queued, for its deletion: a message still in one is
+// written after the delete has taken the entity's queued rows, and dropped as
+// from an entity that is gone.
+func message_lines_wait(entity string, deadline time.Time) {
+	prefix := entity + "\x00"
+	for {
+		message_lines_lock.Lock()
+		waiting := false
+		for key := range message_lines {
+			if strings.HasPrefix(key, prefix) {
+				waiting = true
+				break
+			}
+		}
+		message_lines_lock.Unlock()
+		if !waiting || !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // message_line_add puts w at the end of its stream's line: always, or, with

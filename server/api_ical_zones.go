@@ -9,6 +9,7 @@
 package main
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 	"time"
@@ -216,8 +217,9 @@ func ical_standard(zone *ical.Component) (int, bool) {
 	return ical_seconds(first.Props.Get("TZOFFSETTO").Value)
 }
 
-// ical_loadable reports whether the zone database knows a TZID, answered from
-// the zones the times read have loaded.
+// ical_loadable reports whether the zone database knows a TZID, in whatever
+// case, answered from the zones the times read have loaded, and without a
+// lookup for a name no zone source holds.
 func ical_loadable(name string) bool {
 	if name == "" || name == "Local" {
 		return false
@@ -226,20 +228,12 @@ func ical_loadable(name string) bool {
 	return err == nil
 }
 
-// ical_zones_maximum bounds the names one reading of a calendar looks up, the
-// first it meets: a calendar names a few zones, and a name not loaded before
-// is looked for in the zone files, tens of microseconds, so an object naming
-// a hundred thousand took seconds a read. A name past them reads as unknown.
-const ical_zones_maximum = 100
-
 // mochi.ical.resolve(text) -> string | None: The text with every zone name the
 // zone database cannot load replaced as the times are read: a Windows zone name
 // by its IANA zone, any other name the text defines by its times in UTC at that
-// zone's standard offset. The text as given when every zone loads; None when it
-// does not parse. Only the first 100 names the text holds are looked up, and
-// any after them are read as names the database cannot load. For handing a
-// client times it can read: the stored text keeps the names it was written
-// with.
+// zone's standard offset. The text as given when no name needs replacing; None
+// when it does not parse. For handing a client times it can read: the stored
+// text keeps the names it was written with.
 func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var text string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "text", &text); err != nil {
@@ -253,11 +247,14 @@ func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if resolved == cal {
 		return sl.String(text), nil
 	}
-	out, err := ical_encode(resolved)
-	if err != nil {
+	// Written unchecked: a calendar that leaves out a property RFC 5545
+	// requires, as some writers do, is handed over resolved in the shape it
+	// was read.
+	var out bytes.Buffer
+	if err := ical.NewUncheckedEncoder(&out).Encode(resolved); err != nil {
 		return sl.String(text), nil
 	}
-	return sl.String(out), nil
+	return sl.String(out.String()), nil
 }
 
 // ical_resolve returns the calendar with every TZID the zone database cannot
@@ -265,29 +262,57 @@ func api_ical_resolve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 // and any other name by the fixed offset the calendar's own VTIMEZONE gives
 // it, its local times written in UTC instead, so the event keeps its place
 // with its daylight-saving shifts approximated. A name with neither is left,
-// and its event is refused as before. Each name is looked up once, and only
-// the first ical_zones_maximum. The calendar passed in is not changed: when
-// anything needs replacing the answer is a copy, so the text stored and
-// served keeps the names it was written with.
+// and its event is refused as before. Each name is looked up once, and a name
+// no zone source holds costs no lookup, so every name is judged whatever the
+// count or order of the others. The calendar passed in is not changed: when
+// anything needs replacing the answer is a copy, made component by component
+// rather than written out and read back, which refused a calendar missing a
+// property RFC 5545 requires (DTSTAMP, PRODID) and left its names unresolved,
+// so the text stored and served keeps the names it was written with.
 func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 	if cal == nil || cal.Component == nil {
 		return cal
 	}
+	offsets := map[string]int{}
+	for _, child := range cal.Children {
+		if child.Name != ical.CompTimezone {
+			continue
+		}
+		zone := child.Props.Get(ical.PropTimezoneID)
+		if zone == nil {
+			continue
+		}
+		if offset, ok := ical_standard(child); ok {
+			// The TZID property is text, so a comma in it is escaped; the
+			// parameters naming it carry it quoted instead.
+			offsets[ical_unescape(zone.Value)] = offset
+		}
+	}
 	known := map[string]bool{}
-	unknown := false
+	replace := false
 	var scan func(comp *ical.Component)
 	scan = func(comp *ical.Component) {
+		if comp.Name == ical.CompTimezone {
+			return
+		}
 		for _, props := range comp.Props {
 			for _, prop := range props {
 				name := prop.Params.Get(ical.ParamTimezoneID)
 				if name == "" {
 					continue
 				}
-				if _, seen := known[name]; !seen {
-					known[name] = len(known) < ical_zones_maximum && ical_loadable(name)
+				loadable, seen := known[name]
+				if !seen {
+					loadable = ical_loadable(name)
+					known[name] = loadable
 				}
-				if !known[name] {
-					unknown = true
+				if loadable {
+					continue
+				}
+				_, windows := ical_windows[name]
+				_, defined := offsets[name]
+				if windows || defined {
+					replace = true
 				}
 			}
 		}
@@ -296,28 +321,10 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 		}
 	}
 	scan(cal.Component)
-	if !unknown {
+	if !replace {
 		return cal
 	}
-	text, err := ical_encode(cal)
-	if err != nil {
-		return cal
-	}
-	copied, err := ical_decode(text)
-	if err != nil {
-		return cal
-	}
-	offsets := map[string]int{}
-	for _, child := range copied.Children {
-		if child.Name != ical.CompTimezone {
-			continue
-		}
-		if offset, ok := ical_standard(child); ok {
-			// The TZID property is text, so a comma in it is escaped; the
-			// parameters naming it carry it quoted instead.
-			offsets[ical_unescape(child.Props.Get(ical.PropTimezoneID).Value)] = offset
-		}
-	}
+	copied := &ical.Calendar{Component: ical_copy(cal.Component)}
 	var rewrite func(comp *ical.Component)
 	rewrite = func(comp *ical.Component) {
 		if comp.Name == ical.CompTimezone {
@@ -356,5 +363,26 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 		}
 	}
 	rewrite(copied.Component)
+	return copied
+}
+
+// ical_copy is a component copied whole, its properties, their parameters
+// and its children, so the copy can be changed without changing it.
+func ical_copy(comp *ical.Component) *ical.Component {
+	copied := &ical.Component{Name: comp.Name, Props: make(ical.Props, len(comp.Props))}
+	for key, props := range comp.Props {
+		list := make([]ical.Prop, len(props))
+		for i, prop := range props {
+			params := make(ical.Params, len(prop.Params))
+			for name, values := range prop.Params {
+				params[name] = append([]string(nil), values...)
+			}
+			list[i] = ical.Prop{Name: prop.Name, Params: params, Value: prop.Value}
+		}
+		copied.Props[key] = list
+	}
+	for _, child := range comp.Children {
+		copied.Children = append(copied.Children, ical_copy(child))
+	}
 	return copied
 }

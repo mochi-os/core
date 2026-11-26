@@ -1489,13 +1489,14 @@ func user_delete(id string) (string, error) {
 	// Drain the outbound P2P messages each of the user's entities sent before
 	// the entity rows (and their signing keys) are deleted below — otherwise
 	// the queue sender loses the race and silently drops them at claim time —
-	// their broadcasts' fan-outs first, as deleting one entity does. Every
-	// entity: a feed's or a project's farewell to its subscribers is signed by
-	// that entity, not by the user's identity.
+	// their broadcasts' fan-outs first, then their streams' lines, as deleting
+	// one entity does. Every entity: a feed's or a project's farewell to its
+	// subscribers is signed by that entity, not by the user's identity.
 	deadline := time.Now().Add(2 * time.Second)
 	signers := make([]string, 0, len(entities))
 	for _, e := range entities {
 		broadcast_fanouts_wait(e.ID, deadline)
+		message_lines_wait(e.ID, deadline)
 		signers = append(signers, e.ID)
 	}
 	queue_drain_entities(signers, time.Until(deadline))

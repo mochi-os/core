@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1044,8 +1045,9 @@ func TestDavDeleteHonoursIfMatch(t *testing.T) {
 	}
 }
 
-// A multiget of many hrefs in one collection costs two app calls, not one
-// each; hrefs spread over many collections stop at the call budget.
+// A multiget of many hrefs in one collection costs an app call per page of
+// them, not one each; hrefs spread over many collections stop at the call
+// budget.
 func TestDavMultigetIsBounded(t *testing.T) {
 	fake := new_dav_fake_app("default")
 	for i := 0; i < 300; i++ {
@@ -1058,14 +1060,19 @@ func TestDavMultigetIsBounded(t *testing.T) {
 		fmt.Fprintf(&hrefs, "<D:href>/people/carddav/fp1/books/default/c%03d.vcf</D:href>", i)
 	}
 	body := `<?xml version="1.0"?><C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop>` + hrefs.String() + `</C:addressbook-multiget>`
-	fake.calls = nil
+	fake.calls, fake.arguments = nil, nil
 	r := dav_raw(t, server, "REPORT", "/people/carddav/fp1/books/default/", body, map[string]string{"Content-Type": "application/xml", "Depth": "1"})
 	all, _ := io.ReadAll(r.Body)
 	if r.StatusCode != http.StatusMultiStatus || strings.Count(string(all), "c299") == 0 {
 		t.Fatalf("multiget: %d", r.StatusCode)
 	}
-	if len(fake.calls) != 1 {
-		t.Fatalf("300 hrefs in one collection made %d app calls, want 1", len(fake.calls))
+	if want := (300 + dav_page - 1) / dav_page; len(fake.calls) != want {
+		t.Fatalf("300 hrefs in one collection made %d app calls, want %d", len(fake.calls), want)
+	}
+	for _, args := range fake.arguments {
+		if names, _ := args["names"].([]string); len(names) > dav_page {
+			t.Fatalf("one app call asked for %d names, more than a page", len(names))
+		}
 	}
 
 	// Hrefs over many collections stop at the call budget.
@@ -1145,8 +1152,8 @@ func TestDavListingsAskForContentOnlyWhenNamed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
-	if len(hits) != 10 || len(fake.calls) != 3 {
-		t.Fatalf("query over three pages: %d hits, %d calls", len(hits), len(fake.calls))
+	if len(hits) != 10 || len(fake.calls) != 4 {
+		t.Fatalf("query over the names and three pages: %d hits, %d calls", len(hits), len(fake.calls))
 	}
 }
 
@@ -1617,5 +1624,339 @@ func TestDavPutRefusesAnUnreadableBody(t *testing.T) {
 	}
 	if status := dav_test_put(t, server, "fine", event("SUMMARY:Fine")); status != http.StatusCreated {
 		t.Errorf("a readable body: %d", status)
+	}
+}
+
+// An addressbook-query is bounded in its filters as a calendar-query is: each
+// property filter, text match and parameter filter is tested against every
+// property of every card, so a body holding thousands is refused before the
+// app is asked for a card.
+func TestDavAddressQueryFiltersAreBounded(t *testing.T) {
+	fake := new_dav_fake_app("default")
+	fake.objects["default"]["c"] = map[string]any{"name": "c", "etag": "e", "updated": int64(1), "card": []any{
+		map[string]any{"name": "VERSION", "params": map[string]any{}, "value": "3.0"},
+		map[string]any{"name": "FN", "params": map[string]any{}, "value": "Person"},
+		map[string]any{"name": "NOTE", "params": map[string]any{}, "value": "x"},
+	}}
+	server := dav_test_server(t, "carddav", fake)
+	query := func(filters string) int {
+		t.Helper()
+		body := `<?xml version="1.0"?><C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/></D:prop><C:filter>` + filters + `</C:filter></C:addressbook-query>`
+		fake.calls = nil
+		r := dav_raw(t, server, "REPORT", "/people/carddav/fp1/books/default/", body, map[string]string{"Content-Type": "application/xml", "Depth": "1"})
+		io.Copy(io.Discard, r.Body)
+		return r.StatusCode
+	}
+	matches := func(count int) string {
+		return `<C:prop-filter name="NOTE">` + strings.Repeat(`<C:text-match>x</C:text-match>`, count) + `</C:prop-filter>`
+	}
+	if status := query(matches(dav_query_filters_maximum - 1)); status != http.StatusMultiStatus {
+		t.Fatalf("a query at the bound: %d", status)
+	}
+	for name, filters := range map[string]string{
+		"text matches":      matches(dav_query_filters_maximum),
+		"property filters":  strings.Repeat(matches(1), dav_query_filters_maximum/2+1),
+		"parameter filters": `<C:prop-filter name="EMAIL">` + strings.Repeat(`<C:param-filter name="TYPE"><C:text-match>home</C:text-match></C:param-filter>`, dav_query_filters_maximum/2) + `</C:prop-filter>`,
+	} {
+		if status := query(filters); status != http.StatusForbidden {
+			t.Errorf("THE POINT: %s past the bound: %d, want 403", name, status)
+		}
+		if slices.Contains(fake.calls, "dav/objects") {
+			t.Errorf("THE POINT: %s past the bound: the app was asked for cards", name)
+		}
+	}
+}
+
+// An If-Match naming the empty etag, which no object carries, fails its
+// precondition: the app reads an empty etag as no condition at all, so a PUT
+// or DELETE carrying one went ahead.
+func TestDavEmptyIfMatchFails(t *testing.T) {
+	fake := new_dav_fake_app("default")
+	server := dav_test_server(t, "carddav", fake)
+	object := "/people/carddav/fp1/books/default/x.vcf"
+	var card bytes.Buffer
+	vcard.NewEncoder(&card).Encode(dav_test_card("X", "x@example.org"))
+	vcf := map[string]string{"Content-Type": "text/vcard"}
+	if r := dav_raw(t, server, "PUT", object, card.String(), vcf); r.StatusCode != http.StatusCreated {
+		t.Fatalf("create: %d", r.StatusCode)
+	}
+	empty := map[string]string{"Content-Type": "text/vcard", "If-Match": `""`}
+	if r := dav_raw(t, server, "PUT", object, card.String(), empty); r.StatusCode != http.StatusPreconditionFailed {
+		t.Errorf("THE POINT: PUT with If-Match \"\": %d, want 412", r.StatusCode)
+	}
+	if etag := fake.objects["default"]["x"]["etag"]; etag != "etag-1" {
+		t.Errorf("THE POINT: PUT with If-Match \"\" rewrote the object, now %v", etag)
+	}
+	if r := dav_raw(t, server, "DELETE", object, "", map[string]string{"If-Match": `""`}); r.StatusCode != http.StatusPreconditionFailed {
+		t.Errorf("THE POINT: DELETE with If-Match \"\": %d, want 412", r.StatusCode)
+	}
+	if fake.objects["default"]["x"] == nil {
+		t.Error("THE POINT: DELETE with If-Match \"\" removed the object")
+	}
+	if r := dav_raw(t, server, "PUT", "/people/carddav/fp1/books/default/y.vcf", card.String(), empty); r.StatusCode != http.StatusPreconditionFailed {
+		t.Errorf("THE POINT: PUT of a new object with If-Match \"\": %d, want 412", r.StatusCode)
+	}
+	if fake.objects["default"]["y"] != nil {
+		t.Error("THE POINT: PUT with If-Match \"\" created an object")
+	}
+}
+
+// dav_test_record is what a backend asked of the fake app's dav/objects: the
+// names each call named (-1 for a call naming none), whether each asked for
+// content, and how many objects came back with it.
+type dav_test_record struct {
+	names    []int
+	content  []bool
+	answered int
+}
+
+// dav_test_backend is the backend of one request to the fake app, built as
+// dav_test_server builds it and with the request's body surveyed, for tests
+// that read what it holds between the library's calls.
+func dav_test_backend(t *testing.T, feature string, fake *dav_fake_app, method string, target string, body string) (*dav_backend, *dav_test_record) {
+	t.Helper()
+	record := &dav_test_record{}
+	b := &dav_backend{feature: feature, prefix: "/people/" + feature, principal: "fp1"}
+	b.call = func(function string, args Map) (any, error) {
+		result, err := fake.call(function, args)
+		if function == "dav/objects" {
+			names, named := args["names"].([]string)
+			if !named {
+				record.names = append(record.names, -1)
+			} else {
+				record.names = append(record.names, len(names))
+			}
+			content, _ := args["data"].(bool)
+			record.content = append(record.content, content)
+			if list, ok := result.([]any); ok && content {
+				record.answered += len(list)
+			}
+		}
+		return result, err
+	}
+	request := httptest.NewRequest(method, target, strings.NewReader(body))
+	if status := b.survey(request); status != 0 {
+		t.Fatalf("survey: %d", status)
+	}
+	return b, record
+}
+
+// dav_test_large_event is a calendar object whose description holds size
+// bytes on one line.
+func dav_test_large_event(size int) string {
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:large\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20260908T090000Z\r\nDTEND:20260908T100000Z\r\nDESCRIPTION:" + strings.Repeat("x", size) + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+// A multiget reads its hrefs a page of names per app call, in the order
+// named, and keeps each object only until the library asks for it, as the
+// text it is served as, never decoded. Once the answer is full the app is
+// asked for nothing more, and every href past that point answers 507.
+func TestDavMultigetStopsReadingWhenFull(t *testing.T) {
+	const count = 1000
+	note := strings.Repeat("x", 512<<10)
+	card := []any{
+		map[string]any{"name": "VERSION", "params": map[string]any{}, "value": "3.0"},
+		map[string]any{"name": "FN", "params": map[string]any{}, "value": "Large"},
+		map[string]any{"name": "NOTE", "params": map[string]any{}, "value": note},
+	}
+	fake := new_dav_fake_app("default")
+	var hrefs strings.Builder
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("c%04d", i)
+		fake.objects["default"][name] = map[string]any{"name": name, "etag": "e" + name, "updated": int64(1), "card": card}
+		fmt.Fprintf(&hrefs, "<D:href>/people/carddav/fp1/books/default/%s.vcf</D:href>", name)
+	}
+	body := `<?xml version="1.0"?><C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/><C:address-data/></D:prop>` + hrefs.String() + `</C:addressbook-multiget>`
+	b, record := dav_test_backend(t, "carddav", fake, "REPORT", "/people/carddav/fp1/books/default/", body)
+	ctx := context.Background()
+	served, refused, held, carried := 0, 0, 0, 0
+	for i := 0; i < count; i++ {
+		ao, err := b.GetAddressObject(ctx, fmt.Sprintf("/people/carddav/fp1/books/default/c%04d.vcf", i), nil)
+		held = max(held, len(b.answers["default"]))
+		for name, answer := range b.answers["default"] {
+			if answer.object != nil && (answer.object.card != nil || answer.object.ics != "") {
+				t.Fatalf("THE POINT: %s is held in its stored form until it is answered", name)
+			}
+		}
+		if errors.Is(err, dav_full) {
+			refused++
+			continue
+		}
+		if err != nil {
+			t.Fatalf("c%04d: %v", i, err)
+		}
+		if refused > 0 {
+			t.Fatalf("c%04d answered after an earlier href was refused", i)
+		}
+		if ao.Card != nil || !bytes.Contains(ao.Text, []byte("FN:Large")) || ao.ETag != fmt.Sprintf("ec%04d", i) {
+			t.Fatalf("THE POINT: c%04d was handed over decoded or without its text: card %v, %d bytes of text", i, ao.Card != nil, len(ao.Text))
+		}
+		served++
+		carried += len(ao.Text)
+	}
+	if served == 0 || served+refused != count || carried > dav_retained_maximum || b.retained <= dav_retained_maximum {
+		t.Fatalf("served %d (%d bytes) and refused %d, %d bytes retained", served, carried, refused, b.retained)
+	}
+	for i, names := range record.names {
+		if names > dav_page {
+			t.Errorf("THE POINT: call %d asked the app for %d names, more than a page", i, names)
+		}
+	}
+	if record.answered > served+dav_page {
+		t.Errorf("THE POINT: the app answered %d cards for %d served: it was asked for more after the answer was full", record.answered, served)
+	}
+	if held >= dav_page {
+		t.Errorf("THE POINT: %d objects were held for the library at once, more than a page", held)
+	}
+}
+
+// A listing that carries content reads the names first, in one call, then
+// the content a page of names per call, handing each object over as the text
+// it is served as rather than decoded, and stops once the answer is full,
+// asking the app for nothing more.
+func TestDavListingReadsContentByPage(t *testing.T) {
+	ctx := context.Background()
+	collection := "/people/caldav/fp1/calendars/main/"
+	propfind := `<?xml version="1.0"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop></D:propfind>`
+	fake := new_dav_fake_app("main")
+	for i := 0; i < 250; i++ {
+		name := fmt.Sprintf("e%03d", i)
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e" + name, "updated": int64(1), "ics": dav_test_event}
+	}
+	b, record := dav_test_backend(t, "caldav", fake, "PROPFIND", collection, propfind)
+	list, err := b.ListCalendarObjects(ctx, collection, nil)
+	if err != nil || len(list) != 250 {
+		t.Fatalf("listing: %d objects, %v", len(list), err)
+	}
+	carried := 0
+	for _, co := range list {
+		if co.Data != nil || !bytes.Contains(co.Text, []byte("SUMMARY:Standup")) {
+			t.Fatalf("THE POINT: %s was handed over decoded or without its text", co.Path)
+		}
+		carried += len(co.Text)
+	}
+	if b.retained != carried {
+		t.Errorf("%d bytes retained for %d carried", b.retained, carried)
+	}
+	if len(record.names) != 4 || record.names[0] != -1 || record.content[0] {
+		t.Errorf("THE POINT: the listing's calls named %v, content %v; want the names alone first, then three pages", record.names, record.content)
+	}
+	for i := 1; i < len(record.names); i++ {
+		if record.names[i] < 1 || record.names[i] > dav_page || !record.content[i] {
+			t.Errorf("THE POINT: call %d named %d objects, content %v", i, record.names[i], record.content[i])
+		}
+	}
+
+	// A collection larger than an answer may hold is refused having read no
+	// more than the page that filled it.
+	large := dav_test_large_event(1 << 20)
+	fake = new_dav_fake_app("main")
+	for i := 0; i < 300; i++ {
+		name := fmt.Sprintf("e%03d", i)
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e", "updated": int64(1), "ics": large}
+	}
+	b, record = dav_test_backend(t, "caldav", fake, "PROPFIND", collection, propfind)
+	if _, err := b.ListCalendarObjects(ctx, collection, nil); !errors.Is(err, dav_full) {
+		t.Fatalf("a listing past the cap: %v, want the answer refused as full", err)
+	}
+	if record.answered > dav_page {
+		t.Errorf("THE POINT: the app answered %d objects' content for a listing full after %d", record.answered, dav_retained_maximum/len(large)+1)
+	}
+
+	// An object the app holds without content answers its calendar-data as
+	// unavailable, where encoding the missing calendar panicked.
+	fake = new_dav_fake_app("main")
+	fake.objects["main"]["empty"] = map[string]any{"name": "empty", "etag": "e", "updated": int64(1), "ics": ""}
+	server := dav_test_server(t, "caldav", fake)
+	r := dav_raw(t, server, "PROPFIND", collection, propfind, map[string]string{"Content-Type": "application/xml", "Depth": "1"})
+	answer, _ := io.ReadAll(r.Body)
+	if r.StatusCode != http.StatusMultiStatus || !strings.Contains(string(answer), "/empty.ics") {
+		t.Errorf("a listing holding an object without content: %d %s", r.StatusCode, answer)
+	}
+}
+
+// A query reads the collection's names before its content, so an object
+// removed by another device while the query reads leaves every other object
+// in the answer: read a page at a time by position, the removal moved the
+// next page's first object onto the page already read, and it was never
+// answered.
+func TestDavQueryKeepsObjectsPastARemoval(t *testing.T) {
+	fake := new_dav_fake_app("default")
+	for i := 0; i < 250; i++ {
+		name := fmt.Sprintf("c%03d", i)
+		fake.objects["default"][name] = map[string]any{"name": name, "etag": "e", "updated": int64(1), "card": []any{
+			map[string]any{"name": "VERSION", "params": map[string]any{}, "value": "3.0"},
+			map[string]any{"name": "FN", "params": map[string]any{}, "value": "Person " + name},
+		}}
+	}
+	collection := "/people/carddav/fp1/books/default/"
+	body := `<?xml version="1.0"?><C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:prop><D:getetag/></D:prop><C:filter><C:prop-filter name="FN"><C:text-match>person</C:text-match></C:prop-filter></C:filter></C:addressbook-query>`
+	b, _ := dav_test_backend(t, "carddav", fake, "REPORT", collection, body)
+	inner := b.call
+	reads := 0
+	b.call = func(function string, args Map) (any, error) {
+		result, err := inner(function, args)
+		if function == "dav/objects" {
+			reads++
+			if reads == 2 {
+				delete(fake.objects["default"], "c000")
+			}
+		}
+		return result, err
+	}
+	hits, err := b.QueryAddressObjects(context.Background(), collection, &carddav.AddressBookQuery{
+		PropFilters: []carddav.PropFilter{{Name: vcard.FieldFormattedName, TextMatches: []carddav.TextMatch{{Text: "person"}}}},
+	})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	found := map[string]bool{}
+	for _, hit := range hits {
+		found[hit.Path] = true
+	}
+	if !found[collection+"c100.vcf"] || len(hits) != 250 {
+		t.Errorf("THE POINT: %d hits, c100 among them %v: an object was lost to a removal elsewhere", len(hits), found[collection+"c100.vcf"])
+	}
+}
+
+// A calendar-query charges what its answer carries: one matching nothing in
+// a calendar larger than an answer may hold answers with nothing, one asking
+// for etags alone answers every match, and one asking for the calendars of
+// more than an answer may hold is refused.
+func TestDavCalendarQueryChargesTheMatches(t *testing.T) {
+	large := dav_test_large_event(1 << 20)
+	count := dav_retained_maximum/len(large) + 6
+	fake := new_dav_fake_app("main")
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("e%03d", i)
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e", "updated": int64(1), "ics": large}
+	}
+	server := dav_test_server(t, "caldav", fake)
+	query := func(prop string, component string) (int, int) {
+		t.Helper()
+		body := `<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop>` + prop + `</D:prop>` +
+			`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="` + component + `</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`
+		r := dav_raw(t, server, "REPORT", "/people/caldav/fp1/calendars/main/", body, map[string]string{"Content-Type": "application/xml", "Depth": "1"})
+		answer, _ := io.ReadAll(r.Body)
+		return r.StatusCode, strings.Count(string(answer), "<href>")
+	}
+	// The events are on 8 September; a range the app answers with every
+	// candidate, as the fake does, is the second way a query reads.
+	week := `VEVENT"><C:time-range start="20260907T000000Z" end="20260914T000000Z"/>`
+	later := `VEVENT"><C:time-range start="20261007T000000Z" end="20261014T000000Z"/>`
+	for _, c := range []struct {
+		name, prop, component string
+		status, hits          int
+	}{
+		{"THE POINT: a query matching nothing", `<D:getetag/><C:calendar-data/>`, `VTODO">`, http.StatusMultiStatus, 0},
+		{"THE POINT: a ranged query matching nothing", `<D:getetag/><C:calendar-data/>`, later, http.StatusMultiStatus, 0},
+		{"THE POINT: a query for etags alone", `<D:getetag/>`, `VEVENT">`, http.StatusMultiStatus, count},
+		{"THE POINT: a ranged query for etags alone", `<D:getetag/>`, week, http.StatusMultiStatus, count},
+		{"a query for the calendars of more than an answer holds", `<D:getetag/><C:calendar-data/>`, `VEVENT">`, http.StatusInsufficientStorage, 0},
+		{"a ranged query for the calendars of more than an answer holds", `<D:getetag/><C:calendar-data/>`, week, http.StatusInsufficientStorage, 0},
+	} {
+		if status, hits := query(c.prop, c.component); status != c.status || hits != c.hits {
+			t.Errorf("%s: %d with %d hits, want %d with %d", c.name, status, hits, c.status, c.hits)
+		}
 	}
 }

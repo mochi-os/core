@@ -590,6 +590,7 @@ func (l local_reply) fail(reason string) {
 				l.service, l.event, l.message, reason, err)
 			return
 		}
+		local_requeue(l.from, recipient, l.service)
 		queue_wake()
 		info("Self-loop direct dispatch: %s/%s id=%q failed: %s - requeued",
 			l.service, l.event, l.message, reason)
@@ -639,16 +640,43 @@ func local_outstanding(from, to, service string) bool {
 // local_hold is local_outstanding for the self-loop drain about to put a row of
 // the stream off for the answer, which it records: the answer then has the
 // drain let the row go (local_end), and an answer nothing was put off for
-// writes nothing.
+// writes nothing. It also holds a row of a stream whose message failed and was
+// queued again since the drain's pass began (local_requeued): claimed before
+// that message's row was written, the row is behind it, and the claim of a
+// later pass, which sees that row, lets it go once the message is delivered.
 func local_hold(from, to, service string) bool {
 	local_dispatched_lock.Lock()
 	defer local_dispatched_lock.Unlock()
 	d := local_unanswered(from, to, service)
 	if d == nil {
-		return false
+		return local_requeued[local_stream(from, to, service)]
 	}
 	d.held = true
 	return true
+}
+
+// local_requeued holds the streams whose message, failed with its worker, was
+// queued again ahead of their rows (local_reply.fail) since the self-loop
+// drain's pass began. A row the pass claimed before that message's row was
+// written is put off (local_hold) rather than run first, with the stream's
+// record already let go (local_end). The pass forgets them before its claim
+// (local_forget), which sees the message's row. Under local_dispatched_lock.
+var local_requeued = map[string]bool{}
+
+// local_requeue records a stream whose message was queued again, once its row
+// is written.
+func local_requeue(from, to, service string) {
+	local_dispatched_lock.Lock()
+	local_requeued[local_stream(from, to, service)] = true
+	local_dispatched_lock.Unlock()
+}
+
+// local_forget forgets the streams queued again, for the self-loop drain's pass
+// about to claim.
+func local_forget() {
+	local_dispatched_lock.Lock()
+	clear(local_requeued)
+	local_dispatched_lock.Unlock()
 }
 
 // local_unanswered is the stream's record while a message of it is with a

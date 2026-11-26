@@ -180,14 +180,105 @@ var (
 		window:  3600,
 	}
 
-	// Directory requests for a queued row's recipient: 1 per minute per
-	// entity. A request is a broadcast, and every pass of the queue retries a
-	// row with no known host; once a minute asks again after a lost answer
-	// without flooding the network for a recipient nobody hosts.
+	// Directory requests the queue makes for an entity no directory row
+	// places: 1 per minute per entity (entity_locate). A request is a
+	// broadcast, and every pass of the queue retries a row with no known
+	// host; once a minute asks again after a lost answer without flooding the
+	// network for an entity nobody hosts.
 	rate_limit_entity_request = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1,
 		window:  60,
+	}
+
+	// The same for an app's or the server's own lookup of an entity it names
+	// (entity_peer): 1 per 5 seconds per entity. Someone is waiting on the
+	// answer, and an answer can be lost - dropped by a neighbour's meter
+	// while the host asked floods withdrawals - so a minute's wait turned one
+	// lost answer into a minute of "not found" however often they tried. The
+	// caller budgets (rate_limit_directory_caller, rate_limit_directory_callers)
+	// and the server's bound the flood.
+	rate_limit_entity_lookup = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   1,
+		window:  5,
+	}
+
+	// Directory requests across every entity: 60 per minute for the whole
+	// server, one key (entity_locate). The per-entity limit above leaves N
+	// recipients nobody places - a fan-out to subscribers whose directory rows
+	// aged out - N floods on every retry, and neighbours meter this server's
+	// application plane, its own announcements included, at 20 a second. The
+	// queue and the callers draw on it through budgets of their own below, so
+	// that neither can spend all of it.
+	rate_limit_directory_request = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   60,
+		window:  60,
+	}
+
+	// Directory requests across every entity in any one second: 4 for the
+	// whole server, one key (entity_locate), beside the 60 a minute above,
+	// which one pass of the queue over a fan-out could otherwise send in a
+	// second. The 4 are this host's requests in the sum of what it originates
+	// on the application plane (directory_republish_rate). A request refused
+	// costs its caller nothing: a queue row backs off whether or not its
+	// request went out, and finds room by its next retry; a call answers that
+	// the entity is not in the directory, and asks again on the next.
+	rate_limit_directory_burst = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   4,
+		window:  1,
+	}
+
+	// The queue's directory requests, for rows whose recipient no directory
+	// row places: 40 per minute, one key (entity_locate), leaving the callers
+	// at least 20 of the server's 60.
+	rate_limit_directory_queue = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   40,
+		window:  60,
+	}
+
+	// Callers' directory requests - an app's call naming an entity as the peer
+	// to reach, a lookup of an app's publisher: 40 per minute in all, one key
+	// (entity_locate), leaving the queue at least 20 of the server's 60.
+	rate_limit_directory_callers = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   40,
+		window:  60,
+	}
+
+	// Each caller's directory requests: 10 per minute, keyed on whom the
+	// request is made for (entity_caller), so one user, or anyone passing
+	// fresh entity ids, cannot spend every caller's share.
+	rate_limit_directory_caller = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   10,
+		window:  60,
+	}
+
+	// Answers to directory requests: 1 per minute per local entity. The answer
+	// is a broadcast, which reaches every server that asked before it; one
+	// asking after it within the minute waits for a fresh window.
+	rate_limit_directory_answer = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   1,
+		window:  60,
+	}
+
+	// Answers to directory requests across every local entity: 4 a second for
+	// the whole server, one key. The per-entity limit above leaves a peer
+	// asking after each of N public entities N broadcasts a minute, and the
+	// requests reach this server at up to 20 a second a neighbour, the meter
+	// neighbours hold its application plane to. A second's window rather than
+	// a minute's, which those requests would spend in its first seconds; the 4
+	// are the answers in the sum of what this host originates there
+	// (directory_republish_rate).
+	rate_limit_directory_answers = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   4,
+		window:  1,
 	}
 
 	// AI calls, keyed on the account whose provider key is spent: 60 per hour.
@@ -589,6 +680,34 @@ func (r *rate_limiter) refund(key string) {
 	defer r.lock.Unlock()
 	if entry := r.entries[key]; entry != nil && entry.count > 0 && now() < entry.reset {
 		entry.count--
+	}
+}
+
+// rate_limit_charge is one budget a call draws on: a limiter and the key the
+// call is counted under.
+type rate_limit_charge struct {
+	limiter *rate_limiter
+	key     string
+}
+
+// rate_limit_take takes a turn from each of charges in order and reports
+// whether every one allowed it. One refusing gives back the turns taken before
+// it, so a call no budget let through spends none of them.
+func rate_limit_take(charges []rate_limit_charge) bool {
+	for i, c := range charges {
+		if !c.limiter.allow(c.key) {
+			rate_limit_refund(charges[:i])
+			return false
+		}
+	}
+	return true
+}
+
+// rate_limit_refund gives back a turn rate_limit_take took from each of
+// charges, for a call that in the end was not made.
+func rate_limit_refund(charges []rate_limit_charge) {
+	for _, c := range charges {
+		c.limiter.refund(c.key)
 	}
 }
 
@@ -1084,6 +1203,14 @@ func ratelimit_manager() {
 		rate_limit_relay_probe.cleanup()
 		rate_limit_entry_withdraw.cleanup()
 		rate_limit_entity_request.cleanup()
+		rate_limit_entity_lookup.cleanup()
+		rate_limit_directory_request.cleanup()
+		rate_limit_directory_burst.cleanup()
+		rate_limit_directory_queue.cleanup()
+		rate_limit_directory_callers.cleanup()
+		rate_limit_directory_caller.cleanup()
+		rate_limit_directory_answer.cleanup()
+		rate_limit_directory_answers.cleanup()
 		rate_limit_url.cleanup()
 		rate_limit_net_send.cleanup()
 		rate_limit_broadcast.cleanup()

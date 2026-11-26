@@ -116,15 +116,20 @@ type dav_backend struct {
 	none  webdav.ConditionalMatch
 	// calls counts the app calls this request has made; see dav_calls_maximum.
 	calls int
-	// data says a listing must carry each object's content: the request
-	// named address-data or calendar-data, or asked for every property. An
-	// ordinary listing wants etags, and costs the app no card at all.
+	// data says the answer carries each object's content: the request is a
+	// GET, or a PROPFIND or REPORT naming address-data or calendar-data or
+	// asking for every property. Without it a listing asks the app for etags
+	// alone, costing it no card at all, and a query or report keeps nothing
+	// of what it reads but names and etags.
 	data bool
-	// prefetch holds the object names a report's hrefs ask for, by collection,
-	// so each collection is fetched once with exactly those names, and cache
-	// what came back. A missing collection caches as empty.
-	prefetch map[string][]string
-	cache    map[string]map[string]*dav_object
+	// wanted holds the object names a report's hrefs ask for, by collection,
+	// each once in the order named, until they are asked of the app; the
+	// library asks for them in that order, and they are fetched dav_page
+	// names per call. answers keeps what was fetched until the library asks
+	// for it, and missing the collections the app holds none of.
+	wanted  map[string][]string
+	answers map[string]map[string]dav_answer
+	missing map[string]bool
 	// retained counts the bytes of object content this request holds for its
 	// answer; see dav_retained_maximum.
 	retained int
@@ -134,9 +139,10 @@ type dav_backend struct {
 }
 
 // dav_calls_maximum bounds the app calls one request may make. A report's
-// hrefs are fetched one call per collection; this refuses a body naming
-// hundreds of different ones. A depth-infinity listing makes one call per
-// collection, and a query one per page.
+// hrefs are fetched one call per page of names in each collection; this
+// refuses a body naming hundreds of different collections. A listing makes
+// one call per collection and, carrying content, one per page of it, as does
+// a query without a time range.
 const dav_calls_maximum = 500
 
 // dav_hrefs_maximum bounds the hrefs one report may name. Clients ask in
@@ -146,12 +152,18 @@ const dav_hrefs_maximum = 1000
 // dav_retained_maximum bounds the object content one answer carries. The
 // library builds the whole multistatus in memory before writing it, so an
 // answer that would hold more is refused with 507 and the client asks for
-// less at a time.
+// less at a time. Content is held as the text it is served as, each object
+// decoded only while it is read, and is charged as it is read for the
+// answer, so a request stops asking the app for more once it is full. A
+// report's hrefs past that point each answer 507 in its multistatus.
 const dav_retained_maximum = 64 << 20
 
-// A query walks a collection this many objects per app call, keeping only the
-// matches, and stops at dav_matches_maximum of them, which the protocol lets a
-// server do.
+var dav_full = webdav.NewHTTPError(http.StatusInsufficientStorage, errors.New("answer too large"))
+
+// The app is asked for object content this many objects per call, by name:
+// a listing's, a query's without a time range, and a report's hrefs'. A
+// query keeps only the matches, and an addressbook-query stops at
+// dav_matches_maximum of them, as the protocol lets a server do.
 const dav_page = 100
 const dav_matches_maximum = 1000
 
@@ -166,14 +178,22 @@ type dav_collection struct {
 }
 
 // dav_object is what dav/objects returns per object: a property list for a
-// card, iCalendar text for a calendar object.
+// card, iCalendar text for a calendar object. Once read for an answer, the
+// stored form gives way to text, the content as the answer carries it.
 type dav_object struct {
 	name    string
 	etag    string
 	updated time.Time
 	card    any
 	ics     string
-	size    int // bytes of content, for dav_retained_maximum
+	text    []byte
+}
+
+// dav_answer is what a report's href is answered with, fetched before the
+// library asks for it: the object, or why there is none.
+type dav_answer struct {
+	object *dav_object
+	err    error
 }
 
 var dav_not_found = webdav.NewHTTPError(http.StatusNotFound, errors.New("not found"))
@@ -290,12 +310,14 @@ func dav_body_settle(r *http.Request) {
 }
 
 // survey reads a PROPFIND or REPORT body before the library does, to learn
-// what the answer will need: whether listings must carry content, and which
-// objects a report's hrefs name. The body is put back for the library. It is
-// XML under the general request cap; a body that does not parse is left for
-// the library to refuse. Returns a status to answer with instead, or 0.
+// what the answer will need: whether it carries content, as every other
+// request's does, and which objects a report's hrefs name. The body is put
+// back for the library. It is XML under the general request cap; a body that
+// does not parse is left for the library to refuse. Returns a status to
+// answer with instead, or 0.
 func (b *dav_backend) survey(r *http.Request) int {
 	if r.Method != "PROPFIND" && r.Method != "REPORT" {
+		b.data = true
 		return 0
 	}
 	if r.Body == nil || r.Body == http.NoBody {
@@ -313,6 +335,7 @@ func (b *dav_backend) survey(r *http.Request) int {
 	inside := false
 	var text strings.Builder
 	hrefs := 0
+	named := map[string]bool{}
 	for {
 		token, err := decoder.Token()
 		if err != nil {
@@ -345,13 +368,14 @@ func (b *dav_backend) survey(r *http.Request) int {
 				continue
 			}
 			kind, collection, name, err := b.parse(target.Path)
-			if err != nil || kind != dav_kind_object {
+			if err != nil || kind != dav_kind_object || named[collection+"/"+name] {
 				continue
 			}
-			if b.prefetch == nil {
-				b.prefetch = map[string][]string{}
+			named[collection+"/"+name] = true
+			if b.wanted == nil {
+				b.wanted = map[string][]string{}
 			}
-			b.prefetch[collection] = append(b.prefetch[collection], name)
+			b.wanted[collection] = append(b.wanted[collection], name)
 		}
 	}
 }
@@ -360,31 +384,9 @@ func (b *dav_backend) survey(r *http.Request) int {
 func (b *dav_backend) retain(size int) error {
 	b.retained += size
 	if b.retained > dav_retained_maximum {
-		return webdav.NewHTTPError(http.StatusInsufficientStorage, errors.New("answer too large"))
+		return dav_full
 	}
 	return nil
-}
-
-// dav_content_size estimates the bytes a stored card occupies: the text of
-// its names, parameters and values.
-func dav_content_size(v any) int {
-	switch x := v.(type) {
-	case string:
-		return len(x)
-	case []any:
-		size := 0
-		for _, item := range x {
-			size += dav_content_size(item) + 1
-		}
-		return size
-	case map[string]any:
-		size := 0
-		for k, item := range x {
-			size += len(k) + dav_content_size(item) + 1
-		}
-		return size
-	}
-	return 8
 }
 
 // dav_options_anonymous answers an OPTIONS probe with the capabilities the
@@ -874,7 +876,6 @@ func (b *dav_backend) objects(collection string, names []string, extra Map, data
 			card: m["card"],
 			ics:  dav_string(m["ics"]),
 		}
-		o.size = len(o.ics) + dav_content_size(o.card)
 		if updated := dav_int64(m["updated"]); updated > 0 {
 			o.updated = time.Unix(updated, 0)
 		}
@@ -888,8 +889,10 @@ func (b *dav_backend) objects(collection string, names []string, extra Map, data
 
 // dav_conditions reduces If-Match and If-None-Match to what the app checks:
 // match is the etag the stored object must carry ("" for none, "*" for "must
-// exist"), absent says it must not exist yet. A specific If-None-Match etag
-// has no meaning on a PUT that no client sends, and is refused.
+// exist"), absent says it must not exist yet. An If-Match naming the empty
+// etag fails here: no object carries it, and the app would read it as no
+// condition at all. A specific If-None-Match etag has no meaning on a PUT
+// that no client sends, and is refused.
 func dav_conditions(match webdav.ConditionalMatch, none webdav.ConditionalMatch) (string, bool, error) {
 	required := ""
 	if match.IsSet() {
@@ -899,6 +902,9 @@ func dav_conditions(match webdav.ConditionalMatch, none webdav.ConditionalMatch)
 			etag, err := match.ETag()
 			if err != nil {
 				return "", false, webdav.NewHTTPError(http.StatusBadRequest, err)
+			}
+			if etag == "" {
+				return "", false, dav_error("conflict")
 			}
 			required = etag
 		}
@@ -983,41 +989,214 @@ func (b *dav_backend) delete_object(p string) error {
 	return err
 }
 
-// object finds one object with its content. A collection a report's hrefs
-// name is fetched once with all of them; any other lookup asks for the one.
+// object finds one object as the answer carries it. The names a report's
+// hrefs give for its collection are fetched dav_page per call, in the order
+// named, starting with this one, and each is read and charged as it arrives
+// and kept only until the library asks for it, so a report stops asking the
+// app for more once its answer is full; any other lookup asks for the one.
 func (b *dav_backend) object(collection string, name string) (*dav_object, error) {
-	if b.cache == nil {
-		b.cache = map[string]map[string]*dav_object{}
+	if answer, found := b.answers[collection][name]; found {
+		delete(b.answers[collection], name)
+		return answer.object, answer.err
 	}
-	objects, cached := b.cache[collection]
-	if !cached || (objects[name] == nil && !slices.Contains(b.prefetch[collection], name)) {
-		names := b.prefetch[collection]
-		if !cached && len(names) == 0 || cached {
-			names = []string{name}
-		}
-		list, err := b.objects(collection, names, nil, true)
-		if err != nil {
-			if errors.Is(err, dav_not_found) && !cached {
-				b.cache[collection] = map[string]*dav_object{}
-			}
-			return nil, err
-		}
-		if !cached {
-			objects = map[string]*dav_object{}
-			b.cache[collection] = objects
-		}
-		for i := range list {
-			objects[list[i].name] = &list[i]
-		}
-	}
-	o := objects[name]
-	if o == nil {
+	if b.missing[collection] {
 		return nil, dav_not_found
 	}
-	if err := b.retain(o.size); err != nil {
+	if b.retained > dav_retained_maximum {
+		return nil, dav_full
+	}
+	names := []string{name}
+	if queue := b.wanted[collection]; len(queue) > 0 {
+		queue = slices.DeleteFunc(queue, func(n string) bool { return n == name })
+		taken := min(len(queue), dav_page-1)
+		names = append(names, queue[:taken]...)
+		b.wanted[collection] = queue[taken:]
+	}
+	list, err := b.objects(collection, names, nil, true)
+	if err != nil {
+		if errors.Is(err, dav_not_found) {
+			if b.missing == nil {
+				b.missing = map[string]bool{}
+			}
+			b.missing[collection] = true
+		}
 		return nil, err
 	}
-	return o, nil
+	found := make(map[string]*dav_object, len(list))
+	for i := range list {
+		found[list[i].name] = &list[i]
+	}
+	var answer dav_answer
+	for i, n := range names {
+		a := dav_answer{object: found[n]}
+		if a.object == nil {
+			a = dav_answer{err: dav_not_found}
+		} else if b.retained > dav_retained_maximum {
+			a = dav_answer{err: dav_full}
+		} else if err := b.prepare(collection, a.object); err != nil {
+			a = dav_answer{err: err}
+		}
+		if i == 0 {
+			answer = a
+			continue
+		}
+		if b.answers == nil {
+			b.answers = map[string]map[string]dav_answer{}
+		}
+		if b.answers[collection] == nil {
+			b.answers[collection] = map[string]dav_answer{}
+		}
+		b.answers[collection][n] = a
+	}
+	return answer.object, answer.err
+}
+
+// each visits a collection's objects with their content, until visit says to
+// stop. The names come first, in one call, so an object changed or removed
+// while the rest are read is visited as it then is or not at all, never
+// skipped as a page's boundary moves; the content then comes dav_page names
+// per call.
+func (b *dav_backend) each(collection string, visit func(o *dav_object) (bool, error)) error {
+	list, err := b.objects(collection, nil, nil, false)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(list); start += dav_page {
+		names := make([]string, 0, dav_page)
+		for _, o := range list[start:min(start+dav_page, len(list))] {
+			names = append(names, o.name)
+		}
+		page, err := b.objects(collection, names, nil, true)
+		if err != nil {
+			return err
+		}
+		found := make(map[string]int, len(page))
+		for i := range page {
+			found[page[i].name] = i
+		}
+		for _, name := range names {
+			i, ok := found[name]
+			if !ok {
+				continue
+			}
+			more, err := visit(&page[i])
+			if err != nil || !more {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// listing lists a collection's objects for a PROPFIND: names, etags and times
+// alone in one call, or, for an answer carrying content, each object read by
+// each and charged as it arrives, stopping once the answer is full.
+func (b *dav_backend) listing(collection string) ([]dav_object, error) {
+	if !b.data {
+		return b.objects(collection, nil, nil, false)
+	}
+	out := []dav_object{}
+	err := b.each(collection, func(o *dav_object) (bool, error) {
+		if err := b.prepare(collection, o); err != nil {
+			return false, err
+		}
+		out = append(out, *o)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// prepare reads an object for an answer: the text it carries, charged to the
+// request, in place of the stored form, which is dropped, as is the decoded
+// form between them, so no object is held decoded past its turn. An answer
+// carrying no content keeps neither. A stored object that cannot be read is
+// an error; one that cannot be written keeps no text, and the library answers
+// its content as unavailable, as it did when it wrote the object itself.
+func (b *dav_backend) prepare(collection string, o *dav_object) error {
+	if !b.data {
+		o.card, o.ics = nil, ""
+		return nil
+	}
+	if b.feature == "carddav" {
+		card, err := b.read_card(collection, o)
+		if err != nil {
+			return err
+		}
+		return b.keep(o, dav_card_encode(card))
+	}
+	cal, err := b.read_calendar(collection, o)
+	if err != nil {
+		return err
+	}
+	return b.keep(o, dav_calendar_encode(cal))
+}
+
+// keep gives an object the text its answer carries, dropping its stored form,
+// and charges the text to the request.
+func (b *dav_backend) keep(o *dav_object, text []byte) error {
+	o.card, o.ics, o.text = nil, "", text
+	return b.retain(len(text))
+}
+
+// read_card decodes an object's stored property list; nil for an object
+// fetched without one.
+func (b *dav_backend) read_card(collection string, o *dav_object) (vcard.Card, error) {
+	if o.card == nil {
+		return nil, nil
+	}
+	card, err := dav_card_from_properties(o.card)
+	if err != nil {
+		info("DAV %s/%s: stored card unreadable: %v", collection, o.name, err)
+		return nil, dav_error("")
+	}
+	return card, nil
+}
+
+// read_calendar decodes an object's stored iCalendar text; nil for an object
+// fetched without it. A description stored as HTML, as a Google calendar
+// writes it, is given as its text with the HTML beside it, since clients read
+// DESCRIPTION as the plain text the format defines.
+func (b *dav_backend) read_calendar(collection string, o *dav_object) (*ical.Calendar, error) {
+	if o.ics == "" {
+		return nil, nil
+	}
+	cal, err := ical_decode(o.ics)
+	if err != nil {
+		info("DAV %s/%s: stored calendar object unreadable: %v", collection, o.name, err)
+		return nil, dav_error("")
+	}
+	return ical_plain(cal), nil
+}
+
+// dav_card_encode is a card as vCard text; nil for none, or for one the
+// encoder refuses. The text is copied out of the encoder's buffer, which can
+// be twice its size.
+func dav_card_encode(card vcard.Card) []byte {
+	if card == nil {
+		return nil
+	}
+	var buf bytes.Buffer
+	if vcard.NewEncoder(&buf).Encode(card) != nil {
+		return nil
+	}
+	return bytes.Clone(buf.Bytes())
+}
+
+// dav_calendar_encode is a calendar as iCalendar text; nil for none, or for
+// one the encoder refuses. The text is copied out of the encoder's buffer, as
+// for a card.
+func dav_calendar_encode(cal *ical.Calendar) []byte {
+	if cal == nil {
+		return nil
+	}
+	var buf bytes.Buffer
+	if ical.NewEncoder(&buf).Encode(cal) != nil {
+		return nil
+	}
+	return bytes.Clone(buf.Bytes())
 }
 
 // === CardDAV ===
@@ -1081,25 +1260,17 @@ func (b *dav_backend) DeleteAddressBook(ctx context.Context, p string) error {
 	return b.delete_collection(p)
 }
 
-// address_object converts an object for the library. Without content (a
-// listing that asked for none) the card stays empty; the library reads it only
-// to answer address-data, which such a request did not name.
-func (b *dav_backend) address_object(collection string, o *dav_object) (*carddav.AddressObject, error) {
-	var card vcard.Card
-	if o.card != nil {
-		var err error
-		card, err = dav_card_from_properties(o.card)
-		if err != nil {
-			info("DAV %s/%s: stored card unreadable: %v", collection, o.name, err)
-			return nil, dav_error("")
-		}
-	}
-	return &carddav.AddressObject{
+// address_object is an object for the library: its card as the text it is
+// served as, which the library sends in place of encoding one. A listing that
+// carries no content has none, and the library needs none: it reads the card
+// only to answer address-data, which such a request did not name.
+func (b *dav_backend) address_object(collection string, o *dav_object) carddav.AddressObject {
+	return carddav.AddressObject{
 		Path:    b.object_path(collection, o.name),
 		ModTime: o.updated,
 		ETag:    o.etag,
-		Card:    card,
-	}, nil
+		Text:    o.text,
+	}
 }
 
 func (b *dav_backend) GetAddressObject(ctx context.Context, p string, req *carddav.AddressDataRequest) (*carddav.AddressObject, error) {
@@ -1114,7 +1285,8 @@ func (b *dav_backend) GetAddressObject(ctx context.Context, p string, req *cardd
 	if err != nil {
 		return nil, err
 	}
-	return b.address_object(collection, o)
+	ao := b.address_object(collection, o)
+	return &ao, nil
 }
 
 func (b *dav_backend) ListAddressObjects(ctx context.Context, p string, req *carddav.AddressDataRequest) ([]carddav.AddressObject, error) {
@@ -1125,32 +1297,41 @@ func (b *dav_backend) ListAddressObjects(ctx context.Context, p string, req *car
 	if kind != dav_kind_collection {
 		return nil, dav_not_found
 	}
-	list, err := b.objects(collection, nil, nil, b.data)
+	list, err := b.listing(collection)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]carddav.AddressObject, 0, len(list))
 	for i := range list {
-		if b.data {
-			if err := b.retain(list[i].size); err != nil {
-				return nil, err
-			}
-		}
-		ao, err := b.address_object(collection, &list[i])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *ao)
+		out = append(out, b.address_object(collection, &list[i]))
 	}
 	return out, nil
 }
 
-// QueryAddressObjects answers an addressbook-query by walking the collection
+// dav_card_filters counts the filters of an addressbook-query, each tested
+// against every property of every card: its property filters, their text
+// matches, and their parameter filters with theirs.
+func dav_card_filters(query *carddav.AddressBookQuery) int {
+	count := 0
+	for _, filter := range query.PropFilters {
+		count += 1 + len(filter.TextMatches)
+		for _, param := range filter.Params {
+			count++
+			if param.TextMatch != nil {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// QueryAddressObjects answers an addressbook-query by reading the collection
 // a page at a time and keeping the matches: the library's matcher knows the
 // vCard property semantics and the app holds nothing it could search faster.
 // The match is case-insensitive, the collation the protocol defaults to, which
 // the library's own comparison is not: it runs over lowered copies and the
-// originals are what is served.
+// originals are what is served. Only the matches are charged, and only when
+// the answer carries their cards.
 func (b *dav_backend) QueryAddressObjects(ctx context.Context, p string, query *carddav.AddressBookQuery) ([]carddav.AddressObject, error) {
 	kind, collection, _, err := b.parse(p)
 	if err != nil {
@@ -1158,6 +1339,9 @@ func (b *dav_backend) QueryAddressObjects(ctx context.Context, p string, query *
 	}
 	if kind != dav_kind_collection {
 		return nil, dav_not_found
+	}
+	if dav_card_filters(query) > dav_query_filters_maximum {
+		return nil, webdav.NewHTTPError(http.StatusForbidden, errors.New("too many filters"))
 	}
 	lowered := *query
 	lowered.PropFilters = make([]carddav.PropFilter, len(query.PropFilters))
@@ -1175,35 +1359,30 @@ func (b *dav_backend) QueryAddressObjects(ctx context.Context, p string, query *
 		limit = query.Limit
 	}
 	out := []carddav.AddressObject{}
-	for offset := 0; ; offset += dav_page {
-		list, err := b.objects(collection, nil, Map{"offset": offset, "limit": dav_page}, true)
+	err = b.each(collection, func(o *dav_object) (bool, error) {
+		card, err := b.read_card(collection, o)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		for i := range list {
-			ao, err := b.address_object(collection, &list[i])
-			if err != nil {
-				return nil, err
-			}
-			matched, err := carddav.Match(&lowered, &carddav.AddressObject{Path: ao.Path, Card: dav_card_lowered(ao.Card)})
-			if err != nil {
-				return nil, webdav.NewHTTPError(http.StatusBadRequest, err)
-			}
-			if !matched {
-				continue
-			}
-			if err := b.retain(list[i].size); err != nil {
-				return nil, err
-			}
-			out = append(out, *ao)
-			if len(out) >= limit {
-				return out, nil
+		matched, err := carddav.Match(&lowered, &carddav.AddressObject{Path: b.object_path(collection, o.name), Card: dav_card_lowered(card)})
+		if err != nil {
+			return false, webdav.NewHTTPError(http.StatusBadRequest, err)
+		}
+		if !matched {
+			return true, nil
+		}
+		if b.data {
+			if err := b.keep(o, dav_card_encode(card)); err != nil {
+				return false, err
 			}
 		}
-		if len(list) < dav_page {
-			return out, nil
-		}
+		out = append(out, b.address_object(collection, o))
+		return len(out) < limit, nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	return out, nil
 }
 
 // dav_card_lowered copies a card with every value lowercased, for matching.
@@ -1306,27 +1485,16 @@ func (b *dav_backend) CreateCalendar(ctx context.Context, cal *caldav.Calendar) 
 	return b.create_collection(cal.Path, cal.Name, cal.Description)
 }
 
-// calendar_object converts an object for the library; without content the
-// calendar stays empty, as for cards. A description stored as HTML, as a
-// Google calendar writes it, is served as its text with the HTML beside it,
-// since clients read DESCRIPTION as the plain text the format defines.
-func (b *dav_backend) calendar_object(collection string, o *dav_object) (*caldav.CalendarObject, error) {
-	var cal *ical.Calendar
-	if o.ics != "" {
-		var err error
-		cal, err = ical_decode(o.ics)
-		if err != nil {
-			info("DAV %s/%s: stored calendar object unreadable: %v", collection, o.name, err)
-			return nil, dav_error("")
-		}
-		cal = ical_plain(cal)
-	}
-	return &caldav.CalendarObject{
+// calendar_object is an object for the library: its calendar as the text it
+// is served as (see read_calendar), which the library sends in place of
+// encoding one; none without content, as for cards.
+func (b *dav_backend) calendar_object(collection string, o *dav_object) caldav.CalendarObject {
+	return caldav.CalendarObject{
 		Path:    b.object_path(collection, o.name),
 		ModTime: o.updated,
 		ETag:    o.etag,
-		Data:    cal,
-	}, nil
+		Text:    o.text,
+	}
 }
 
 func (b *dav_backend) GetCalendarObject(ctx context.Context, p string, req *caldav.CalendarCompRequest) (*caldav.CalendarObject, error) {
@@ -1341,10 +1509,11 @@ func (b *dav_backend) GetCalendarObject(ctx context.Context, p string, req *cald
 	if err != nil {
 		return nil, err
 	}
-	return b.calendar_object(collection, o)
+	co := b.calendar_object(collection, o)
+	return &co, nil
 }
 
-func (b *dav_backend) calendar_objects(p string, extra Map, data bool) ([]caldav.CalendarObject, error) {
+func (b *dav_backend) ListCalendarObjects(ctx context.Context, p string, req *caldav.CalendarCompRequest) ([]caldav.CalendarObject, error) {
 	kind, collection, _, err := b.parse(p)
 	if err != nil {
 		return nil, err
@@ -1352,28 +1521,15 @@ func (b *dav_backend) calendar_objects(p string, extra Map, data bool) ([]caldav
 	if kind != dav_kind_collection {
 		return nil, dav_not_found
 	}
-	list, err := b.objects(collection, nil, extra, data)
+	list, err := b.listing(collection)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]caldav.CalendarObject, 0, len(list))
 	for i := range list {
-		if data {
-			if err := b.retain(list[i].size); err != nil {
-				return nil, err
-			}
-		}
-		co, err := b.calendar_object(collection, &list[i])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *co)
+		out = append(out, b.calendar_object(collection, &list[i]))
 	}
 	return out, nil
-}
-
-func (b *dav_backend) ListCalendarObjects(ctx context.Context, p string, req *caldav.CalendarCompRequest) ([]caldav.CalendarObject, error) {
-	return b.calendar_objects(p, nil, b.data)
 }
 
 // dav_query_range finds the time range the app may prefilter a calendar-query
@@ -1398,9 +1554,10 @@ func dav_query_range(filter *caldav.CompFilter) (start time.Time, finish time.Ti
 	return time.Time{}, time.Time{}, false
 }
 
-// dav_query_filters_maximum bounds the filters of one calendar-query, each
-// tested against every component and property of every object: clients send
-// a handful, and a body of a megabyte can hold ten thousand.
+// dav_query_filters_maximum bounds the filters of one calendar-query or
+// addressbook-query, each tested against every component and property of
+// every object: clients send a handful, and a body of a megabyte can hold ten
+// thousand.
 const dav_query_filters_maximum = 100
 
 // dav_query_filters counts the filters of a calendar-query, its component,
@@ -1417,19 +1574,21 @@ func dav_query_filters(filter *caldav.CompFilter) int {
 }
 
 // QueryCalendarObjects asks the app for the candidates in the query's time
-// range, a superset it answers from its shadow columns, then applies the
-// query here, which is where recurrences expand. Time ranges are tested by
-// ical_query, not the library: it applies the rule RFC 4791 9.9 gives each
-// component, reads comma-separated and period dates and a range open at
-// either end, leaves out an occurrence an override replaces, reads floating
-// times and dates in the owner's zone, and walks each rule within a budget, an
-// object's share and the query's in all. The columns read floating times in
-// UTC, so for an owner in any other zone the range the app is asked for is a
-// day wider each way, more than any zone's offset, and for one in UTC a second
-// wider each way. An object it cannot read is left out of the answer rather
-// than failing the query; one whose tests the budget runs out on is in it,
-// since the client then fetches and reads it, where one left out would be
-// taken as gone.
+// range, a superset it answers from its shadow columns, or without a range
+// reads the calendar a page at a time, then applies the query here, which is
+// where recurrences expand; only the matches are charged, and only when the
+// answer carries their calendars.
+// Time ranges are tested by ical_query, not the library: it applies the rule
+// RFC 4791 9.9 gives each component, reads comma-separated and period dates
+// and a range open at either end, leaves out an occurrence an override
+// replaces, reads floating times and dates in the owner's zone, and walks each
+// rule within a budget, an object's share and the query's in all. The columns
+// read floating times in UTC, so for an owner in any other zone the range the
+// app is asked for is a day wider each way, more than any zone's offset, and
+// for one in UTC a second wider each way. An object it cannot read is left out
+// of the answer rather than failing the query; one whose tests the budget runs
+// out on is in it, since the client then fetches and reads it, where one left
+// out would be taken as gone.
 func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query *caldav.CalendarQuery) ([]caldav.CalendarObject, error) {
 	kind, collection, _, err := b.parse(p)
 	if err != nil {
@@ -1446,7 +1605,8 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 		loc = b.zone()
 	}
 	extra := Map{}
-	if start, finish, ok := dav_query_range(&query.CompFilter); ok {
+	start, finish, ranged := dav_query_range(&query.CompFilter)
+	if ranged {
 		// A second at least: the calendars app shipped as 2.8 keeps an
 		// object only when it finishes after the start it is given, so one
 		// with no length at the range's start, which matches, never reached
@@ -1462,22 +1622,40 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 			extra["finish"] = finish.Add(widen).Unix()
 		}
 	}
+	budget := ical_budget_query
+	out := []caldav.CalendarObject{}
+	visit := func(o *dav_object) (bool, error) {
+		cal, err := b.read_calendar(collection, o)
+		if err != nil {
+			return true, nil
+		}
+		co := caldav.CalendarObject{Path: b.object_path(collection, o.name), ModTime: o.updated, ETag: o.etag, Data: cal}
+		if !dav_query_matches(query, &co, &budget, loc) {
+			return true, nil
+		}
+		if b.data {
+			if err := b.keep(o, dav_calendar_encode(cal)); err != nil {
+				return false, err
+			}
+		}
+		out = append(out, b.calendar_object(collection, o))
+		return true, nil
+	}
+	if !ranged {
+		if err := b.each(collection, visit); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	// The app answers a range's candidates in one call: it pages neither
+	// them nor a listing of their names.
 	list, err := b.objects(collection, nil, extra, true)
 	if err != nil {
 		return nil, err
 	}
-	budget := ical_budget_query
-	out := []caldav.CalendarObject{}
 	for i := range list {
-		if err := b.retain(list[i].size); err != nil {
+		if _, err := visit(&list[i]); err != nil {
 			return nil, err
-		}
-		co, err := b.calendar_object(collection, &list[i])
-		if err != nil {
-			continue
-		}
-		if dav_query_matches(query, co, &budget, loc) {
-			out = append(out, *co)
 		}
 	}
 	return out, nil

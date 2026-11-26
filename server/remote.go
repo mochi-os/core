@@ -235,9 +235,10 @@ func remote_connect(from string, entity_id string, peer string) (string, error) 
 func remote_dial(ctx context.Context, from string, entity_id string, peer string) (string, error) {
 	if peer != "" {
 		// If peer is an entity ID, resolve it first (single shot —
-		// caller asked for that specific entity's location).
+		// caller asked for that specific entity's location). A request to the
+		// network for it is charged to the user the call is made for.
 		if valid(peer, "entity") {
-			peer = entity_peer(peer)
+			peer = entity_peer(peer, entity_caller(from))
 			if peer == "" {
 				return "", fmt.Errorf("entity not found in directory")
 			}

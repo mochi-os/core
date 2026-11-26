@@ -286,30 +286,44 @@ func pubsub_test_topic(t *testing.T) *p2p_pubsub.Topic {
 // TestPubsubPublishReportsWhatDidNotGo is #157. The size check used the 16 MB
 // frame limit while GossipSub carries 1 MiB, and Publish's error was dropped:
 // an announcement in between, or any failed publish, counted as sent and had
-// its queue row deleted.
+// its queue row deleted. An announcement refused for good answers no error, as
+// there is nothing to retry, but reports that it did not go out, so a budget
+// spent on it can be given back.
 func TestPubsubPublishReportsWhatDidNotGo(t *testing.T) {
 	protocol2_init()
 	topic := pubsub_test_topic(t)
 
 	before := pubsub_published.Load()
 	oversized := cbor_encode(map[string]any{"blob": strings.Repeat("x", pubsub_maximum)})
-	if err := pubsub_publish("", "directory", "publish", uid(), oversized); err != nil {
+	sent, err := pubsub_publish("", "directory", "publish", uid(), oversized)
+	if err != nil {
 		t.Errorf("an announcement over the size GossipSub carries answered %v; refused for good, it has nothing to retry", err)
+	}
+	if sent {
+		t.Error("THE POINT: an announcement over the size GossipSub carries reported that it went out")
 	}
 	if pubsub_published.Load() != before {
 		t.Error("THE POINT: an announcement over the size GossipSub carries was counted as published")
 	}
 
-	if err := pubsub_publish("", "directory", "publish", uid(), cbor_encode(map[string]any{"name": "small"})); err != nil {
+	sent, err = pubsub_publish("", "directory", "publish", uid(), cbor_encode(map[string]any{"name": "small"}))
+	if err != nil {
 		t.Fatalf("control: a small announcement failed: %v", err)
+	}
+	if !sent {
+		t.Error("THE POINT: a published announcement reported that it did not go out")
 	}
 	if pubsub_published.Load() != before+1 {
 		t.Error("control: a published announcement was not counted")
 	}
 
 	topic.Close()
-	if err := pubsub_publish("", "directory", "publish", uid(), cbor_encode(map[string]any{"name": "small"})); err == nil {
+	sent, err = pubsub_publish("", "directory", "publish", uid(), cbor_encode(map[string]any{"name": "small"}))
+	if err == nil {
 		t.Error("THE POINT: a publish that failed reported success, so its queue row is deleted as sent")
+	}
+	if sent {
+		t.Error("THE POINT: a publish that failed reported that it went out")
 	}
 	if pubsub_published.Load() != before+1 {
 		t.Error("a failed publish was counted")

@@ -878,6 +878,110 @@ func TestStreamLocalDispatchKeepsOrder(t *testing.T) {
 	}
 }
 
+// TestStreamLocalFailureDuringPassKeepsOrder: the self-loop drain's pass
+// claimed a stream's next row while the message ahead of it was with its
+// worker outside the queue, and before the pass reached the row the message
+// failed, was queued again ahead of it and let its stream go. Handed over then,
+// the row ran first. It is put off, and runs after the message's retry.
+func TestStreamLocalFailureDuringPassKeepsOrder(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	reset_workers(t)
+	defer reset_workers(t)
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	defer release()
+	// Ids of their own: a message's dedup record outlives its test, and one
+	// applied already is answered from it rather than handled.
+	first, second := uid(), uid()
+	names := map[string]string{first: "first", second: "second"}
+	var lock sync.Mutex
+	handled := []string{}
+	test_service(t, "raceapp", "arrive", func(e *Event) {
+		lock.Lock()
+		handled = append(handled, names[e.message])
+		fail := e.message == first && len(handled) == 1
+		lock.Unlock()
+		if fail {
+			<-gate
+			panic("handler failure")
+		}
+	})
+	// order waits, up to wait, for n messages to have been handled, and
+	// answers those handled. A frame handed to a worker waiting on its inbox
+	// leaves the inbox empty before the worker counts it in flight, so
+	// workers_drain_test alone can return before it is handled.
+	order := func(n int, wait time.Duration) string {
+		deadline := time.Now().Add(wait)
+		for time.Now().Before(deadline) {
+			lock.Lock()
+			count := len(handled)
+			lock.Unlock()
+			if count >= n {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		workers_drain_test(5 * time.Second)
+		lock.Lock()
+		defer lock.Unlock()
+		return fmt.Sprint(handled)
+	}
+	recipient, _ := new_entity_keys(t)
+	db := queue_test_table()
+	outstanding := func() bool { return local_outstanding(stream_test_sender, recipient, "raceapp") }
+	requeued := func() bool { return db.integer("select count(*) from queue where id=?", first) == 1 }
+	if !message_self_loop_dispatch(&Message{ID: first, From: stream_test_sender, To: recipient, Service: "raceapp", Event: "arrive", target: net_id}, nil, priority_interactive) {
+		t.Fatal("CONTROL: the first message did not go to its worker directly")
+	}
+	if err := queue_add_direct(second, net_id, stream_test_sender, recipient, "raceapp", "arrive", "", nil, []byte{}, nil, "", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Between the pass's claim and its hand-over the first message fails, is
+	// queued again and lets its stream go.
+	claim := queue_claim_for_self
+	t.Cleanup(func() { queue_claim_for_self = claim })
+	queue_claim_for_self = func(limit int) []QueueEntry {
+		queue_claim_for_self = claim
+		rows := claim(limit)
+		release()
+		deadline := time.Now().Add(5 * time.Second)
+		for (!requeued() || outstanding()) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		return rows
+	}
+	if claimed := self_loop_pass(); claimed != 1 {
+		t.Fatalf("CONTROL: the pass claimed %d rows; want the second message", claimed)
+	}
+	if !requeued() || outstanding() {
+		t.Fatal("CONTROL: the first message was not failed and queued again during the pass")
+	}
+	if row := stream_test_row(t, db, second); row.Status != "pending" || row.NextRetry <= now() {
+		t.Errorf("THE POINT: the pass left the second message %s due at %d; want it put off", row.Status, row.NextRetry)
+	}
+	if got := order(2, 300*time.Millisecond); got != "[first]" {
+		t.Fatalf("THE POINT: handled %s while the first message waited to be retried; want [first]", got)
+	}
+
+	// The next pass runs the first message again, the second held behind it;
+	// its delivery lets the second go, and the pass after runs it.
+	self_loop_pass()
+	if got := order(2, 5*time.Second); got != "[first first]" {
+		t.Fatalf("the pass after handled %s; want the first message again", got)
+	}
+	queue_ack_drain()
+	if row := stream_test_row(t, db, second); row.Status != "pending" || row.NextRetry > now() {
+		t.Errorf("the first message's delivery left the second %s and put off for %d s; want it let go", row.Status, row.NextRetry-now())
+	}
+	self_loop_pass()
+	if got := order(3, 5*time.Second); got != "[first first second]" {
+		t.Errorf("handled %s; want the second message after the first's retry", got)
+	}
+}
+
 // TestStreamCutIsAboutAnHour: a failing row stops holding its stream after
 // about an hour of retries, as decided: the waits before its last held
 // attempt come to an hour at the least.
@@ -1168,10 +1272,19 @@ func TestStreamSpentRowsAreHeldByNothing(t *testing.T) {
 // trace watches.
 func stream_test_statements(t *testing.T, db *DB, query string) func() int {
 	t.Helper()
+	var count atomic.Int64
+	stream_test_watch(t, db, query, func() { count.Add(1) })
+	return func() int { return int(count.Load()) }
+}
+
+// stream_test_watch has action run as each statement db runs whose text is
+// query begins, from now to the end of the test, on the connection running
+// it: action must not use db.
+func stream_test_watch(t *testing.T, db *DB, query string, action func()) {
+	t.Helper()
 	limit := db_connections["db/queue.db"]
 	db.internal.SetMaxOpenConns(1)
 	db.internal.SetMaxIdleConns(1)
-	var count atomic.Int64
 	watch := func(callback func(sqlite3.TraceEvent, any, any) error) {
 		conn, err := db.internal.Conn(context.Background())
 		if err != nil {
@@ -1190,7 +1303,7 @@ func stream_test_statements(t *testing.T, db *DB, query string) func() int {
 	}
 	watch(func(_ sqlite3.TraceEvent, _ any, text any) error {
 		if text, _ := text.(string); text == query {
-			count.Add(1)
+			action()
 		}
 		return nil
 	})
@@ -1199,7 +1312,6 @@ func stream_test_statements(t *testing.T, db *DB, query string) func() int {
 		db.internal.SetMaxOpenConns(limit)
 		db.internal.SetMaxIdleConns(limit)
 	})
-	return func() int { return int(count.Load()) }
 }
 
 // stream_test_queued waits for each of ids to be queued.

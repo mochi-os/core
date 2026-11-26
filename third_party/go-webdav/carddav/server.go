@@ -327,9 +327,28 @@ func (b *backend) HeadGet(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	if r.Method != http.MethodHead {
-		return vcard.NewEncoder(w).Encode(ao.Card)
+		// Changed for Mochi: the card a backend encoded itself.
+		text, err := addressText(ao)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(text)
+		return err
 	}
 	return nil
+}
+
+// Changed for Mochi: addressText is an object's card as served: the Text the
+// backend encoded, or else Card encoded.
+func addressText(ao *AddressObject) ([]byte, error) {
+	if ao.Text != nil {
+		return ao.Text, nil
+	}
+	var buf bytes.Buffer
+	if err := vcard.NewEncoder(&buf).Encode(ao.Card); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func (b *backend) PropFind(r *http.Request, propfind *internal.PropFind, depth internal.Depth) (*internal.MultiStatus, error) {
@@ -559,12 +578,13 @@ func (b *backend) propFindAddressObject(ctx context.Context, propfind *internal.
 		}),
 		// TODO: address-data can only be used in REPORT requests
 		addressDataName: func(*internal.RawXMLValue) (interface{}, error) {
-			var buf bytes.Buffer
-			if err := vcard.NewEncoder(&buf).Encode(ao.Card); err != nil {
+			// Changed for Mochi: the card a backend encoded itself.
+			text, err := addressText(ao)
+			if err != nil {
 				return nil, err
 			}
 
-			return &addressDataResp{Data: buf.Bytes()}, nil
+			return &addressDataResp{Data: text}, nil
 		},
 	}
 

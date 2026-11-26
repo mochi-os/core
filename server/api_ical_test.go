@@ -9,6 +9,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sort"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/emersion/go-ical"
 	"github.com/emersion/go-webdav/caldav"
+	"github.com/teambition/rrule-go"
 	sl "go.starlark.net/starlark"
 )
 
@@ -217,19 +219,28 @@ func TestTimeIcalFormat(t *testing.T) {
 	}
 }
 
+// A secondly rule from 1970 is listed within the listing's budget: with no
+// range the listing stops at its cap of occurrences, and for a week of 2026,
+// fifty years of seconds on, it walks until the budget is spent, every unit
+// of the walk's work paid for by a step.
 func TestIcalInstancesStopOnARunawayRule(t *testing.T) {
 	cal, err := ical_decode("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:r1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:19700101T000000Z\r\nDTEND:19700101T000001Z\r\nRRULE:FREQ=SECONDLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	began := time.Now()
-	ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false)
-	ical_instances(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false)
-	if elapsed := time.Since(began); elapsed > 5*time.Second {
-		t.Fatalf("expansion took %s", elapsed)
+	steps := ical_budget_instances
+	work := ical_test_count(func() {
+		if listed := ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false); len(listed) != ical_instances_maximum {
+			t.Errorf("the listing with no range listed %d occurrences, want its cap", len(listed))
+		}
+		ical_listing(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps)
+	})
+	if steps != 0 {
+		t.Errorf("THE POINT: the listing of a week left %d of its steps unspent", steps)
 	}
+	ical_test_paid(t, "the listings", work)
 	// The query walks it as far as the steps go, and counts it a match.
-	steps := ical_budget_object
+	steps = ical_budget_object
 	if !ical_query_for(cal, &steps, time.UTC).matches(cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC)) || steps != 0 {
 		t.Fatalf("a secondly rule from 1970 was not counted a match once its steps ran out, or left %d steps unspent", steps)
 	}
@@ -246,10 +257,64 @@ func ical_test_match(cal *ical.Calendar, comp *ical.Component, prop *ical.Prop, 
 	return ical_query_for(cal, &steps, time.UTC).matches(comp, prop, from, until)
 }
 
+// ical_test_work is the work reading a calendar did, counted here and in the
+// recurrence library while a test ran the reading.
+type ical_test_work struct {
+	rrule.Counts
+	values, parameters, series, governed, probes int64
+}
+
+// ical_test_counted is the work counted since the process started.
+func ical_test_counted() ical_test_work {
+	return ical_test_work{
+		Counts:     rrule.Counted(),
+		values:     ical_counts.values.Load(),
+		parameters: ical_counts.parameters.Load(),
+		series:     ical_counts.series.Load(),
+		governed:   ical_counts.governed.Load(),
+		probes:     ical_counts.probes.Load(),
+	}
+}
+
+// ical_test_count runs read with the work reading a calendar does counted,
+// and reports the work it did.
+func ical_test_count(read func()) ical_test_work {
+	ical_counting.Store(true)
+	rrule.Count(true)
+	defer ical_counting.Store(false)
+	defer rrule.Count(false)
+	before := ical_test_counted()
+	read()
+	after := ical_test_counted()
+	return ical_test_work{
+		Counts: rrule.Counts{
+			Work:     after.Work - before.Work,
+			Paid:     after.Paid - before.Paid,
+			Walks:    after.Walks - before.Walks,
+			Read:     after.Read - before.Read,
+			Compared: after.Compared - before.Compared,
+		},
+		values:     after.values - before.values,
+		parameters: after.parameters - before.parameters,
+		series:     after.series - before.series,
+		governed:   after.governed - before.governed,
+		probes:     after.probes - before.probes,
+	}
+}
+
+// ical_test_paid fails the test unless the recurrence library's walks in work
+// did some work and a step paid for each unit of it.
+func ical_test_paid(t *testing.T, name string, work ical_test_work) {
+	t.Helper()
+	if work.Work == 0 || work.Work > work.Paid {
+		t.Errorf("THE POINT: %s did %d units of the recurrence library's work and paid %d steps for it", name, work.Work, work.Paid)
+	}
+}
+
 // A rule that never matches is walked within the budget, not to the year
 // 9999: each of these took from minutes to hours, or for ever, in one call.
-// The listing leaves it out; the query, whose steps run out, counts it a
-// match.
+// The listing leaves it out, its steps spent; the query, whose steps run out,
+// counts it a match; and a step pays for each unit of either walk's work.
 func TestIcalInstancesBoundARuleThatNeverMatches(t *testing.T) {
 	for _, rule := range []string{
 		"FREQ=SECONDLY;BYSETPOS=2",
@@ -262,16 +327,19 @@ func TestIcalInstancesBoundARuleThatNeverMatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		began := time.Now()
-		if got := ical_instances(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false); len(got) != 0 {
-			t.Errorf("%s: %d occurrences", rule, len(got))
+		steps := ical_budget_instances
+		work := ical_test_count(func() {
+			if got := ical_listing(cal, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps); len(got) != 0 {
+				t.Errorf("%s: %d occurrences", rule, len(got))
+			}
+			if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Time{}) {
+				t.Errorf("%s: a walk its steps ran out on was not counted a match", rule)
+			}
+		})
+		if steps != 0 {
+			t.Errorf("THE POINT: %s: the listing left %d of its steps unspent", rule, steps)
 		}
-		if !ical_test_match(cal, cal.Children[0], nil, time.Date(2026, 9, 21, 0, 0, 0, 0, time.UTC), time.Time{}) {
-			t.Errorf("%s: a walk its steps ran out on was not counted a match", rule)
-		}
-		if elapsed := time.Since(began); elapsed > 5*time.Second {
-			t.Errorf("%s: took %s", rule, elapsed)
-		}
+		ical_test_paid(t, rule, work)
 	}
 }
 
@@ -1315,7 +1383,9 @@ func TestIcalSurvivesAFaultyRule(t *testing.T) {
 
 // The override in force at an occurrence is found by a search, not a scan of
 // every override, so an object of ten thousand of them that each walk of the
-// series reaches costs no more than one; scanning took half a minute.
+// series reaches costs no more than one; scanning took half a minute. Each
+// occurrence compares at most as many overrides as a binary search of ten
+// thousand does, whatever the budget, so a small one shows it.
 func TestIcalInstancesFindTheGoverningOverrideQuickly(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:g1\r\nDTSTAMP:20260901T000000Z\r\nDTSTART:20200101T000000Z\r\nDTEND:20200101T000100Z\r\nRRULE:FREQ=MINUTELY;COUNT=100000000\r\nEND:VEVENT\r\n")
@@ -1334,10 +1404,12 @@ func TestIcalInstancesFindTheGoverningOverrideQuickly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	began := time.Now()
-	ical_instances(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.UTC, false)
-	if elapsed := time.Since(began); elapsed > 4*time.Second {
-		t.Errorf("THE POINT: the expansion took %v", elapsed)
+	steps := 100000
+	work := ical_test_count(func() {
+		ical_listing(cal, time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps)
+	})
+	if search := work.governed * int64(bits.Len(10000)+1); work.governed == 0 || work.probes > search {
+		t.Errorf("THE POINT: %d occurrences compared %d overrides to find the one in force, want at most %d", work.governed, work.probes, search)
 	}
 }
 
@@ -1370,11 +1442,13 @@ func TestIcalQueryReadsASeriesOnce(t *testing.T) {
 	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
 		Name: ical.CompEvent, Start: time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC),
 	}}}}
-	began := time.Now()
 	budget := ical_budget_query
-	matched := dav_query_matches(query, &caldav.CalendarObject{Path: "s.ics", Data: cal}, &budget, time.UTC)
-	if elapsed := time.Since(began); elapsed > 1500*time.Millisecond {
-		t.Errorf("THE POINT: the query took %v", elapsed)
+	var matched bool
+	work := ical_test_count(func() {
+		matched = dav_query_matches(query, &caldav.CalendarObject{Path: "s.ics", Data: cal}, &budget, time.UTC)
+	})
+	if work.series != 1 {
+		t.Errorf("THE POINT: testing the object's 3,001 components read its series %d times, want once", work.series)
 	}
 	if !matched {
 		t.Error("the override in the range did not match")
@@ -2105,25 +2179,24 @@ func TestIcalChargesTheTimesARuleBuilds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	began := time.Now()
-	listed := ical_instances(cal, time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
-	if elapsed := time.Since(began); elapsed > 2*time.Second {
-		t.Errorf("THE POINT: listing 200 rules of 86,400 times took %v", elapsed)
-	}
+	var listed []any
+	work := ical_test_count(func() {
+		listed = ical_instances(cal, time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	})
+	ical_test_paid(t, "listing 200 rules of 86,400 times", work)
 	if len(listed) == 0 || len(listed) >= 200 {
 		t.Errorf("THE POINT: %d of 200 rules of 86,400 times listed from %d steps, want those the steps reach", len(listed), ical_budget_instances)
 	}
 	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
 		Name: ical.CompEvent, Start: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC),
 	}}}}
-	began = time.Now()
 	budget := ical_budget_query
-	if !dav_query_matches(query, &caldav.CalendarObject{Path: "t.ics", Data: cal}, &budget, time.UTC) {
-		t.Error("an object whose steps ran out did not match")
-	}
-	if elapsed := time.Since(began); elapsed > time.Second {
-		t.Errorf("THE POINT: querying 200 rules of 86,400 times took %v", elapsed)
-	}
+	work = ical_test_count(func() {
+		if !dav_query_matches(query, &caldav.CalendarObject{Path: "t.ics", Data: cal}, &budget, time.UTC) {
+			t.Error("an object whose steps ran out did not match")
+		}
+	})
+	ical_test_paid(t, "querying 200 rules of 86,400 times", work)
 	steps := 1
 	q := ical_query_for(cal, &steps, time.UTC)
 	if !q.matches(cal.Children[0], nil, time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)) {
@@ -2152,10 +2225,12 @@ func TestIcalInstancesStopOnceTheStepsRunOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	began := time.Now()
-	listed := ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
-	if elapsed := time.Since(began); elapsed > 500*time.Millisecond {
-		t.Errorf("THE POINT: the listing took %v", elapsed)
+	var listed []any
+	work := ical_test_count(func() {
+		listed = ical_instances(cal, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), time.UTC, false)
+	})
+	if work.values != 0 {
+		t.Errorf("THE POINT: the listing read %d dates of series its steps did not reach", work.values)
 	}
 	if len(listed) != 1 || listed[0].(map[string]any)["uid"] != "single" {
 		t.Errorf("the listing = %v, want the event that does not recur", listed)
@@ -2164,27 +2239,27 @@ func TestIcalInstancesStopOnceTheStepsRunOut(t *testing.T) {
 
 // An hourly period's times are built before its days are tested, a step
 // each: a rule that matches no day built 3,600 of them a day for three steps,
-// so a listing walked a million days, minutes of one core.
+// so a listing walked a million days, minutes of one core. A step pays for
+// each, whatever the budget, so a small one shows it.
 func TestIcalChargesEachPeriodsTimes(t *testing.T) {
 	cal := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:00010101T000000\r\nRRULE:FREQ=HOURLY;BYMONTH=2;BYMONTHDAY=30;BYMINUTE="+ical_test_shuffled(60, 37)+";BYSECOND="+ical_test_shuffled(60, 37)+"\r\n")
-	began := time.Now()
-	if got := ical_instances(cal, time.Time{}, time.Time{}, time.UTC, false); len(got) != 0 {
-		t.Errorf("a rule that never matches listed %d occurrences", len(got))
-	}
-	if elapsed := time.Since(began); elapsed > 5*time.Second {
-		t.Errorf("THE POINT: the listing took %v", elapsed)
-	}
+	steps := 100000
+	work := ical_test_count(func() {
+		if got := ical_listing(cal, time.Time{}, time.Time{}, time.UTC, false, &steps); len(got) != 0 {
+			t.Errorf("a rule that never matches listed %d occurrences", len(got))
+		}
+	})
+	ical_test_paid(t, "the listing", work)
 	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
 		Name: ical.CompEvent, Start: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC),
 	}}}}
-	began = time.Now()
-	budget := ical_budget_query
-	if !dav_query_matches(query, &caldav.CalendarObject{Path: "h.ics", Data: cal}, &budget, time.UTC) {
-		t.Error("a walk its steps ran out on did not match")
-	}
-	if elapsed := time.Since(began); elapsed > time.Second {
-		t.Errorf("THE POINT: the query took %v", elapsed)
-	}
+	budget := 100000
+	work = ical_test_count(func() {
+		if !dav_query_matches(query, &caldav.CalendarObject{Path: "h.ics", Data: cal}, &budget, time.UTC) {
+			t.Error("a walk its steps ran out on did not match")
+		}
+	})
+	ical_test_paid(t, "the query", work)
 }
 
 // A date property's values are read by its name, VALUE and TZID alone, built
@@ -2221,12 +2296,14 @@ func TestIcalReadsAPropertysParametersOnce(t *testing.T) {
 			return !ical_test_match(busy, busy.Children[0], nil, time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 3, 2, 0, 0, 0, 0, time.UTC))
 		}},
 	} {
-		began := time.Now()
-		if !c.run() {
-			t.Errorf("%s: the periods were not read", c.name)
-		}
-		if elapsed := time.Since(began); elapsed > 500*time.Millisecond {
-			t.Errorf("THE POINT: %s: 5,000 periods of 10,000 parameters took %v", c.name, elapsed)
+		work := ical_test_count(func() {
+			if !c.run() {
+				t.Errorf("%s: the periods were not read", c.name)
+			}
+		})
+		// Each value is read with VALUE and TZID at most.
+		if work.values == 0 || work.parameters > 2*work.values {
+			t.Errorf("THE POINT: %s: %d values of a property of 10,000 parameters were read with %d parameters", c.name, work.values, work.parameters)
 		}
 	}
 	// A query spends a step for each value each time it reads them: as
@@ -2278,13 +2355,23 @@ func TestIcalQueryBoundsItsAlarms(t *testing.T) {
 	query := &caldav.CalendarQuery{CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
 		Name: ical.CompEvent, Comps: []caldav.CompFilter{{Name: ical.CompAlarm, Start: time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)}},
 	}}}}
-	began := time.Now()
 	budget := ical_budget_query
-	if dav_query_matches(query, &caldav.CalendarObject{Path: "a.ics", Data: many}, &budget, time.UTC) {
-		t.Error("an alarm matched a day none of its triggers falls on")
+	work := ical_test_count(func() {
+		if dav_query_matches(query, &caldav.CalendarObject{Path: "a.ics", Data: many}, &budget, time.UTC) {
+			t.Error("an alarm matched a day none of its triggers falls on")
+		}
+	})
+	if work.Walks == 0 || work.Walks > ical_alarms_maximum {
+		t.Errorf("THE POINT: testing 3,000 alarms walked the series %d times, want once for each of the %d the listing reads", work.Walks, ical_alarms_maximum)
 	}
-	if elapsed := time.Since(began); elapsed > 300*time.Millisecond {
-		t.Errorf("THE POINT: 3,000 alarms of a series of 10,000 exception dates took %v", elapsed)
+	// The exception dates are sorted once for the object; each walk's own
+	// work is a few units.
+	if work.Work >= 2*10000 {
+		t.Errorf("THE POINT: the walks did %d units of work, sorting 10,000 exception dates more than once", work.Work)
+	}
+	ical_test_paid(t, "the walks", work)
+	if search := work.Read * int64(bits.Len(10000)+1); work.Read == 0 || work.Compared > search {
+		t.Errorf("THE POINT: %d times read compared %d exception dates, want at most %d", work.Read, work.Compared, search)
 	}
 }
 
@@ -2359,7 +2446,8 @@ func TestIcalUntilIsReadInTheSeriesZone(t *testing.T) {
 // ical_resolve looks a name up once a call, from the zone cache, and a name no
 // zone source holds without the zone files: an object naming 100,000 zones
 // that do not exist, on properties no date is read from, looked each up in
-// the zone files, two seconds a read.
+// the zone files, two seconds a read. What is counted is the zones loaded and
+// the reads of the zone sources, not the time taken.
 func TestIcalResolveBoundsItsLookups(t *testing.T) {
 	var b strings.Builder
 	prefix := fmt.Sprintf("Junk%d", time.Now().UnixNano())
@@ -2367,22 +2455,27 @@ func TestIcalResolveBoundsItsLookups(t *testing.T) {
 		fmt.Fprintf(&b, "X-NAMED;TZID=%s/%d:v\r\n", prefix, i)
 	}
 	cal := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260907T090000\r\n"+b.String())
-	began := time.Now()
+	for _, name := range []string{"Europe/Berlin", "America/Lima"} {
+		if _, err := ical.LoadLocation(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loads, reads := ical.Lookups()
 	if got := ical_summary(cal); got == nil || got["start"] != time.Date(2026, 9, 7, 7, 0, 0, 0, time.UTC).Unix() {
 		t.Errorf("the summary = %v", got)
 	}
-	if elapsed := time.Since(began); elapsed > 800*time.Millisecond {
-		t.Errorf("THE POINT: an object naming 100,000 zones took %v to summarise", elapsed)
+	if loaded, read := ical.Lookups(); loaded != loads || read != reads {
+		t.Errorf("THE POINT: summarising an object naming 100,000 zones loaded %d zones and read the zone sources %d times", loaded-loads, read-reads)
 	}
 	known := ical_test_component(t, "VEVENT", "DTSTART;TZID=Europe/Berlin:20260907T090000\r\nDTEND;TZID=America/Lima:20260907T050000\r\n")
-	began = time.Now()
+	loads, _ = ical.Lookups()
 	for i := 0; i < 30000; i++ {
 		if ical_resolve(known) != known {
 			t.Fatal("an object naming zones the database holds was copied")
 		}
 	}
-	if elapsed := time.Since(began); elapsed > 100*time.Millisecond {
-		t.Errorf("THE POINT: 30,000 reads of two known zones took %v", elapsed)
+	if loaded, _ := ical.Lookups(); loaded != loads {
+		t.Errorf("THE POINT: 30,000 reads of two known zones loaded %d zones", loaded-loads)
 	}
 }
 

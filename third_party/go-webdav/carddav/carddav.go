@@ -114,6 +114,10 @@ type AddressObject struct {
 	ContentLength int64
 	ETag          string
 	Card          vcard.Card
+	// Changed for Mochi: Text, when not nil, is the card as served, already
+	// encoded, in place of Card's encoding, so a backend answering many
+	// objects need not hold each one decoded until the answer is written.
+	Text []byte
 }
 
 // SyncQuery is the query struct represents a sync-collection request

@@ -6,10 +6,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	sl "go.starlark.net/starlark"
 )
@@ -313,6 +315,11 @@ func TestAccessGroupsDecideTogether(t *testing.T) {
 		return rows
 	}
 	inside := [][2]string{{"kids", "family"}}
+	// Twelve groups, each inside the next: g1 holds the user.
+	var deep [][2]string
+	for i := 1; i < 12; i++ {
+		deep = append(deep, [2]string{fmt.Sprintf("g%d", i), fmt.Sprintf("g%d", i+1)})
+	}
 
 	cases := []struct {
 		name      string
@@ -384,6 +391,12 @@ func TestAccessGroupsDecideTogether(t *testing.T) {
 		{"a veto on the parent resource does not reach a grant on the child", []string{"low", "high"}, [][4]any{
 			{"@low", "project", "*", 0}, {"@high", "project/p", "view", 1},
 		}, "view", true, nil},
+		{"a veto twelve groups up holds", []string{"g1"}, [][4]any{
+			{"@g12", "project/p", "*", 0}, {"+", "project/p", "view", 1},
+		}, "view", false, deep},
+		{"a grant twelve groups up reaches the user", []string{"g1"}, [][4]any{
+			{"@g12", "project/p", "view", 1}, {"+", "project/p", "view", 0},
+		}, "view", true, deep},
 		{"a veto on the child resource beats a grant on the parent", []string{"low", "high"}, [][4]any{
 			{"@low", "project/p", "*", 0}, {"@high", "project", "view", 1},
 		}, "view", false, nil},
@@ -467,5 +480,51 @@ func TestAccessReplaceIsTheSubjectsWholeRuleSet(t *testing.T) {
 	}
 	if !db.access_check(nil, "u2", "user", "project/p", "view") {
 		t.Error("another subject's rule on the resource went")
+	}
+}
+
+// TestAccessReplaceWaitsForAnotherWrite: a replace while another write to the
+// database is under way waits for it and then succeeds. A transaction begun
+// deferred reads the earlier rules on a snapshot the other write makes stale,
+// and its first write fails with "database is locked".
+func TestAccessReplaceWaitsForAnotherWrite(t *testing.T) {
+	db := access_test_database(t)
+	access_test_grant(t, db, "u1", "project/p", "view", 1)
+
+	ctx := context.Background()
+	conn, err := db.internal.Connx(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "begin immediate"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, "insert into access ( subject, resource, operation, grant, granter, created ) values ( 'u2', 'project/p', 'view', 1, 'test', 0 )"); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- db.access_replace("u1", "project/p", map[string]bool{"write": true}, "owner")
+	}()
+	// Time for a deferred replace to read before the other write commits.
+	time.Sleep(200 * time.Millisecond)
+	if _, err := conn.ExecContext(ctx, "commit"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("THE POINT: a replace beside another write failed: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the replace did not finish")
+	}
+	if db.access_check(nil, "u1", "user", "project/p", "view") || !db.access_check(nil, "u1", "user", "project/p", "write") {
+		t.Error("u1's rules on project/p are not the replacement's")
+	}
+	if !db.access_check(nil, "u2", "user", "project/p", "view") {
+		t.Error("the other write's rule went")
 	}
 }

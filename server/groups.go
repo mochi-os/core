@@ -5,7 +5,9 @@
 // Mochi Application Interface Exception - see license.txt and license-exception.md.
 //
 // Provides app-level groups that can be used as subjects in access control.
-// Groups can contain users or other groups (up to group_depth_maximum levels).
+// Groups can contain users or other groups, nested to any depth. Every walk
+// of the nesting visits each group once, which is what ends it, so a loop
+// left in the data stops it as surely as the top of the nesting does.
 
 package main
 
@@ -14,10 +16,6 @@ import (
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
 	"strings"
-)
-
-const (
-	group_depth_maximum = 10
 )
 
 type GroupMember struct {
@@ -78,9 +76,10 @@ func (db *DB) group_memberships(user string) []string {
 }
 
 // group_levels answers the groups a user belongs to by depth: first the groups
-// holding the user, then the groups holding those, and so on, up to
-// group_depth_maximum levels. A group reached at more than one depth is in the
-// shallowest only. On a database error it answers the levels walked so far
+// holding the user, then the groups holding those, and so on, to the top of the
+// nesting: a "No access" veto holds at any depth. A group reached at more than
+// one depth is in the shallowest only, so the walk ends once a level finds no
+// group it has not met. On a database error it answers the levels walked so far
 // with the error, so access_check_any can refuse rather than decide on part of
 // the user's groups.
 func (db *DB) group_levels(user string) ([][]string, error) {
@@ -91,11 +90,7 @@ func (db *DB) group_levels(user string) ([][]string, error) {
 	current := []string{user}
 	current_type := "user"
 
-	for depth := 0; depth < group_depth_maximum; depth++ {
-		if len(current) == 0 {
-			break
-		}
-
+	for len(current) > 0 {
 		// Build query for current level
 		placeholders := strings.Repeat("?,", len(current))
 		placeholders = placeholders[:len(placeholders)-1]
@@ -140,15 +135,17 @@ func (db *DB) group_members(group string, recursive bool) []map[string]any {
 		return rows
 	}
 
-	// Recursive: expand nested groups
+	// Recursive: expand nested groups, each once
 	var results []map[string]any
 	seen := make(map[string]bool)
+	expanded := make(map[string]bool)
 
-	var expand func(group string, depth int)
-	expand = func(group string, depth int) {
-		if depth >= group_depth_maximum {
+	var expand func(group string)
+	expand = func(group string) {
+		if expanded[group] {
 			return
 		}
+		expanded[group] = true
 
 		var gms []GroupMember
 		err := db.scans(&gms, "select member, type from group_members where parent=?", group)
@@ -165,12 +162,12 @@ func (db *DB) group_members(group string, recursive bool) []map[string]any {
 				}
 
 			case "group":
-				expand(gm.Member, depth+1)
+				expand(gm.Member)
 			}
 		}
 	}
 
-	expand(group, 0)
+	expand(group)
 	return results
 }
 
@@ -179,7 +176,8 @@ func (db *DB) group_members(group string, recursive bool) []map[string]any {
 // inside member_group directly or through other groups. It climbs from group
 // through the groups that contain it, looking for member_group. A group that
 // already reaches member_group through a subgroup is not a loop; that
-// shortcut edge is a legal part of a directed acyclic graph.
+// shortcut edge is a legal part of a directed acyclic graph. The climb goes to
+// the top of the nesting, each group once, so a loop of any length is found.
 func (db *DB) group_would_cycle(group string, member_group string) bool {
 	if group == member_group {
 		return true
@@ -188,11 +186,7 @@ func (db *DB) group_would_cycle(group string, member_group string) bool {
 	seen := make(map[string]bool)
 	current := []string{group}
 
-	for depth := 0; depth < group_depth_maximum; depth++ {
-		if len(current) == 0 {
-			break
-		}
-
+	for len(current) > 0 {
 		var next []string
 		for _, g := range current {
 			if seen[g] {

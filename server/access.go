@@ -40,6 +40,7 @@ the next. */
 package main
 
 import (
+	"context"
 	"fmt"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
@@ -124,7 +125,7 @@ func (db *DB) access_check(owner *User, user string, role string, resource strin
 // access_check would decide it, so a caller passing one operation per call and
 // a caller passing them all here get the same answer; only the setup is
 // shared. That setup is the expensive part - the subject list costs a
-// group_levels walk of up to group_depth_maximum levels, and the old
+// group_levels walk, one query per depth of the user's groups, and the old
 // per-operation calling pattern paid for it once per level.
 func (db *DB) access_check_any(owner *User, user string, role string, resource string, operations []string) bool {
 
@@ -536,9 +537,12 @@ func api_access_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, grant bool) (sl
 // whole of what subject holds on resource, in one transaction: a crash or a
 // failed write leaves the subject's earlier rules, never a mix or none. Each
 // earlier rule that rules leaves out is audited as revoked, and each of rules
-// as set.
+// as set. It begins immediate (db_transaction_options), taking the write lock
+// before it reads the earlier rules: a deferred transaction that reads first
+// fails at its first write with "database is locked" when another write
+// commits in between, which the busy timeout does not cover.
 func (db *DB) access_replace(subject string, resource string, rules map[string]bool, granter string) error {
-	tx, err := db.internal.Beginx()
+	tx, err := db.internal.BeginTxx(context.Background(), db_transaction_options)
 	if err != nil {
 		return err
 	}

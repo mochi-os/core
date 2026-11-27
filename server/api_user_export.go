@@ -493,13 +493,24 @@ func export_supersede(uid, app, keep string) {
 // export_status is how the user's export stands for the calling app.
 func export_status(uid, app string) map[string]any {
 	export_jobs_lock.Lock()
-	job := export_jobs[uid]
-	state, reason := "", ""
-	if job != nil && (job.state == "building" || job.app == app) {
-		state, reason = job.state, job.error
-	}
+	state, reason := export_standing(uid, app)
 	export_jobs_lock.Unlock()
+	return export_answer(uid, app, state, reason)
+}
 
+// export_standing is the user's job as the calling app sees it: "building"
+// whichever app started it, "failed" with why for the app whose build failed,
+// or "" when the app's files decide. The caller holds export_jobs_lock.
+func export_standing(uid, app string) (string, string) {
+	if job := export_jobs[uid]; job != nil && (job.state == "building" || job.app == app) {
+		return job.state, job.error
+	}
+	return "", ""
+}
+
+// export_answer is the status for how the job stands, the app's newest bundle
+// deciding when no job does.
+func export_answer(uid, app, state, reason string) map[string]any {
 	switch state {
 	case "building":
 		return map[string]any{"state": "building", "file": "", "error": ""}
@@ -552,13 +563,24 @@ func api_user_export_start(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		case <-starlark_context(t).Done():
 		}
 		timer.Stop()
+		// Stopping waiting and reading the job are one step, so a build that
+		// ends just then either still sees this caller waiting, and queues no
+		// notice of the outcome answered here, or finds it gone and queues
+		// one for a start that answered "building".
 		export_jobs_lock.Lock()
 		job.waiting--
+		export_unwaited()
+		state, reason := export_standing(caller.user.UID, caller.app)
 		export_jobs_lock.Unlock()
+		return sl_encode(export_answer(caller.user.UID, caller.app, state, reason)), nil
 	}
 
 	return sl_encode(export_status(caller.user.UID, caller.app)), nil
 }
+
+// export_unwaited runs as a start stops waiting for its build, under
+// export_jobs_lock; a test puts a build's end there.
+var export_unwaited = func() {}
 
 // mochi.user.export.status() -> dict: How the calling user's export stands:
 // state "building", "ready" (file names the bundle), "failed" (error says why)

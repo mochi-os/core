@@ -588,6 +588,40 @@ func TestExportAnsweredAtOnceQueuesNoEvent(t *testing.T) {
 	}
 }
 
+// TestExportGivingUpAsTheBuildEndsAnswersOnce: a start that stops waiting just
+// as its build ends either answers the outcome or is sent the notice, never
+// both. It used to stop waiting and read the job in two steps, and a build
+// ending between them queued the notice of an outcome the start had answered.
+func TestExportGivingUpAsTheBuildEndsAnswersOnce(t *testing.T) {
+	test_data_directory(t)
+	export_test_schedule(t)
+	release := export_test_gate(t, "mochi-export-20261122-000000-abc-000012.zip")
+	// The build ends as the start stops waiting: it is let go, and given time
+	// to get as far as it can, before the start reads the job.
+	var job *export_job
+	export_unwaited = func() {
+		export_unwaited = func() {}
+		job = export_jobs["u-edge"]
+		close(release)
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Cleanup(func() { export_unwaited = func() {} })
+
+	status := export_test_start(t, export_test_thread("u-edge"),
+		sl.Tuple{sl.String("event"), sl.String("export_done")}, sl.Tuple{sl.String("wait"), sl.MakeInt(1)})
+	if job == nil {
+		t.Fatal("the start never stopped waiting for its build")
+	}
+	export_test_wait(t, job)
+	rows, _ := db_open("db/schedule.db").rows("select id from schedule where user='u-edge'")
+	if building := status["state"] == "building"; building != (len(rows) == 1) || len(rows) > 1 {
+		t.Fatalf("THE POINT: start answered %v and %d notices were queued; want building and one notice, or the outcome and none", status, len(rows))
+	}
+	if status["state"] != "building" {
+		t.Errorf("start answered %v, want building: the build cannot end while the start reads the job", status)
+	}
+}
+
 // TestExportDirectCallRefusedWhileBuilding: the plain call an older app makes
 // shares the one build at a time.
 func TestExportDirectCallRefusedWhileBuilding(t *testing.T) {

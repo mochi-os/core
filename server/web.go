@@ -2154,17 +2154,39 @@ func web_with_query(c *gin.Context, path string) string {
 
 // web_insert_first puts markup at the start of a page, after its doctype, so
 // it runs before anything the page holds: a script the page put ahead of its
-// <head> runs before one placed in it. With no doctype the markup goes first,
-// as the page was in quirks mode already.
+// <head> runs before one placed in it. Comments and an XML declaration ahead
+// of the doctype are passed over, as the parser passes over them; with no
+// doctype the markup goes before the first thing that is none of these, as
+// the page was in quirks mode already.
 func web_insert_first(content string, markup string) string {
-	start := len(content) - len(strings.TrimLeft(content, "\ufeff \t\r\n"))
-	if len(content)-start >= 9 && strings.EqualFold(content[start:start+9], "<!doctype") {
-		if end := strings.IndexByte(content[start:], '>'); end >= 0 {
-			cut := start + end + 1
-			return content[:cut] + markup + content[cut:]
+	at := 0
+	for {
+		at += len(content[at:]) - len(strings.TrimLeft(content[at:], "\ufeff \t\r\n\f"))
+		rest := content[at:]
+		if strings.HasPrefix(rest, "<!--") {
+			end := strings.Index(rest[4:], "-->")
+			if end < 0 {
+				break
+			}
+			at += 4 + end + 3
+			continue
 		}
+		if strings.HasPrefix(rest, "<?") {
+			end := strings.IndexByte(rest, '>')
+			if end < 0 {
+				break
+			}
+			at += end + 1
+			continue
+		}
+		if len(rest) >= 9 && strings.EqualFold(rest[:9], "<!doctype") {
+			if end := strings.IndexByte(rest, '>'); end >= 0 {
+				at += end + 1
+			}
+		}
+		break
 	}
-	return content[:start] + markup + content[start:]
+	return content[:at] + markup + content[at:]
 }
 
 // Serve an HTML file with routing meta tags injected after <head>

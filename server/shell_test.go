@@ -218,7 +218,11 @@ func TestWebInsertFirst(t *testing.T) {
 		{"\ufeff\n  <!DOCTYPE html SYSTEM \"about:legacy-compat\"><head>", "\ufeff\n  <!DOCTYPE html SYSTEM \"about:legacy-compat\">X<head>"},
 		{"<!doctype html><script>early()</script><head></head>", "<!doctype html>X<script>early()</script><head></head>"},
 		{"<script>early()</script><head></head>", "X<script>early()</script><head></head>"},
-		{"\n<!-- note --><!doctype html><head>", "\nX<!-- note --><!doctype html><head>"},
+		{"\n<!-- note --><!doctype html><head>", "\n<!-- note --><!doctype html>X<head>"},
+		{"<?xml version=\"1.0\"?>\n<!DOCTYPE html><html>", "<?xml version=\"1.0\"?>\n<!DOCTYPE html>X<html>"},
+		{"<!-- note --><script>early()</script><!doctype html>", "<!-- note -->X<script>early()</script><!doctype html>"},
+		{"<!-- unclosed <script>early()</script>", "X<!-- unclosed <script>early()</script>"},
+		{"<!doctype html", "X<!doctype html"},
 		{"", "X"},
 	}
 	for _, test := range cases {

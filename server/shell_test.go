@@ -209,6 +209,89 @@ func TestShellRequiresAuth(t *testing.T) {
 }
 
 // Test web_is_iframe_request
+// A frame's page runs the shim before anything of its own: the shim offers the
+// page's channel with the shell's secret (iframe-shim.js), and a script the
+// page put ahead of its <head> would otherwise run first.
+func TestWebInsertFirst(t *testing.T) {
+	cases := []struct{ page, want string }{
+		{"<!doctype html><html><head></head></html>", "<!doctype html>X<html><head></head></html>"},
+		{"\ufeff\n  <!DOCTYPE html SYSTEM \"about:legacy-compat\"><head>", "\ufeff\n  <!DOCTYPE html SYSTEM \"about:legacy-compat\">X<head>"},
+		{"<!doctype html><script>early()</script><head></head>", "<!doctype html>X<script>early()</script><head></head>"},
+		{"<script>early()</script><head></head>", "X<script>early()</script><head></head>"},
+		{"\n<!-- note --><!doctype html><head>", "\nX<!-- note --><!doctype html><head>"},
+		{"", "X"},
+	}
+	for _, test := range cases {
+		if got := web_insert_first(test.page, "X"); got != test.want {
+			t.Errorf("web_insert_first(%q) = %q, want %q", test.page, got, test.want)
+		}
+	}
+}
+
+// A frame's address carries the shell's secret (_frame), and a page the frame
+// navigates to, on this server too, must not read it from its referrer.
+func TestFramePageSendsNoAddressAsReferrer(t *testing.T) {
+	create_web_test_env(t)
+	gin.SetMode(gin.TestMode)
+	file := filepath.Join(t.TempDir(), "index.html")
+	if err := os.WriteFile(file, []byte("<!doctype html><html><head></head><body></body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/feeds/?_shell=1&_frame=secret", nil)
+	c.Request.Header.Set("Sec-Fetch-Dest", "iframe")
+	web_serve_html(c, &App{}, &AppVersion{}, &AppAction{File: "index.html"}, nil, file)
+	if got := w.Header().Get("Referrer-Policy"); got != "strict-origin" {
+		t.Errorf("THE POINT: a frame's page sends its origin alone as a referrer, got Referrer-Policy %q", got)
+	}
+}
+
+// A frame made for /app without its slash is redirected to /app/ with its
+// address's query: the shell's secret (_frame) is what lets that page be
+// handed its token, and a redirect that dropped it left the page without.
+func TestSlashRedirectKeepsTheFrameMarkers(t *testing.T) {
+	create_web_test_env(t)
+	version := &AppVersion{Version: "1.0", base: t.TempDir(), Paths: []string{"slashtest"}}
+	version.Architecture.Engine = "starlark"
+	app := &App{id: "slashtest", internal: version}
+	version.app = app
+	apps_lock.Lock()
+	saved := apps
+	apps = map[string]*App{app.id: app}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	ready := apps_bootstrap_ready.Load()
+	apps_bootstrap_ready.Store(true)
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		apps = saved
+		apps_lock.Unlock()
+		resolution_invalidate()
+		apps_bootstrap_ready.Store(ready)
+	})
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.NoRoute(web_path)
+	for path, want := range map[string]string{
+		"/slashtest?_shell=1&_frame=abc": "/slashtest/?_shell=1&_frame=abc",
+		"/slashtest":                     "/slashtest/",
+	} {
+		request := httptest.NewRequest("GET", path, nil)
+		request.Header.Set("Accept", "text/html")
+		request.Header.Set("Sec-Fetch-Dest", "iframe")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusMovedPermanently {
+			t.Fatalf("%s: status %d, want 301", path, recorder.Code)
+		}
+		if got := recorder.Header().Get("Location"); got != want {
+			t.Errorf("THE POINT: %s redirects to %q, want %q", path, got, want)
+		}
+	}
+}
+
 func TestIsIframeRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

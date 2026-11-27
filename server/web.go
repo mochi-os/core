@@ -2142,6 +2142,31 @@ func web_mark_anonymous(content string, user *User) string {
 	return strings.Replace(content, "<head>", "<head>\n    "+`<meta name="mochi:anonymous" content="true">`, 1)
 }
 
+// web_with_query gives path the request's query: a redirect that only adds a
+// trailing slash keeps what the address asked, the shell frame's markers
+// (_shell, _frame) among it.
+func web_with_query(c *gin.Context, path string) string {
+	if c.Request.URL.RawQuery == "" {
+		return path
+	}
+	return path + "?" + c.Request.URL.RawQuery
+}
+
+// web_insert_first puts markup at the start of a page, after its doctype, so
+// it runs before anything the page holds: a script the page put ahead of its
+// <head> runs before one placed in it. With no doctype the markup goes first,
+// as the page was in quirks mode already.
+func web_insert_first(content string, markup string) string {
+	start := len(content) - len(strings.TrimLeft(content, "\ufeff \t\r\n"))
+	if len(content)-start >= 9 && strings.EqualFold(content[start:start+9], "<!doctype") {
+		if end := strings.IndexByte(content[start:], '>'); end >= 0 {
+			cut := start + end + 1
+			return content[:cut] + markup + content[cut:]
+		}
+	}
+	return content[:start] + markup + content[start:]
+}
+
 // Serve an HTML file with routing meta tags injected after <head>
 func web_serve_html(c *gin.Context, a *App, av *AppVersion, aa *AppAction, e *Entity, file string) {
 	// When shell is active and this is an iframe request, serve static HTML
@@ -2167,8 +2192,12 @@ func web_serve_html(c *gin.Context, a *App, av *AppVersion, aa *AppAction, e *En
 		// hot-reloads on rebuild. Empty string means menu unavailable —
 		// skip injection rather than break iframe serving.
 		if shim := shell_iframe_shim_load(user); shim != "" {
-			content = strings.Replace(content, "<head>", "<head><script>"+shim+"</script>", 1)
+			content = web_insert_first(content, "<script>"+shim+"</script>")
 		}
+		// The frame's address carries the shell's secret (_frame), which only
+		// the page the shell asked for may hold: a page this one navigates
+		// to, on this server too, is told the origin it came from and no more.
+		c.Header("Referrer-Policy", "strict-origin")
 		c.Header("Content-Type", "text/html; charset=utf-8")
 		// User-specific theme is baked in — prevent shared caches from
 		// serving one user's appearance to another. Short private
@@ -2702,7 +2731,7 @@ func web_path(c *gin.Context) {
 			}
 			// Redirect to add trailing slash for correct relative path resolution
 			if remaining == "" && !strings.HasSuffix(c.Request.URL.Path, "/") {
-				c.Redirect(http.StatusMovedPermanently, c.Request.URL.Path+"/")
+				c.Redirect(http.StatusMovedPermanently, web_with_query(c, c.Request.URL.Path+"/"))
 				return
 			}
 			web_action_answer(c, a, action, nil, routing_hosted)
@@ -2733,7 +2762,7 @@ func web_path(c *gin.Context) {
 			}
 			// Redirect to add trailing slash for correct relative path resolution
 			if remaining == "" && !strings.HasSuffix(c.Request.URL.Path, "/") {
-				c.Redirect(http.StatusMovedPermanently, c.Request.URL.Path+"/")
+				c.Redirect(http.StatusMovedPermanently, web_with_query(c, c.Request.URL.Path+"/"))
 				return
 			}
 			// Same reason as the direct-entity branch below: the app is known
@@ -2790,7 +2819,7 @@ func web_path(c *gin.Context) {
 
 		// Redirect /app to /app/ for correct relative path resolution
 		if len(segments) == 1 && !strings.HasSuffix(c.Request.URL.Path, "/") {
-			c.Redirect(http.StatusMovedPermanently, "/"+first+"/")
+			c.Redirect(http.StatusMovedPermanently, web_with_query(c, "/"+first+"/"))
 			return
 		}
 

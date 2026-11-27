@@ -146,8 +146,8 @@ func entities_manager() {
 }
 
 // entity_privacy_set updates an entity's privacy and synchronises the
-// directory: removing and broadcasting deletion when going to private,
-// republishing when staying or becoming public.
+// directory: removing its row and recording its withdrawal when going to
+// private (entry_delete_self), republishing when becoming public.
 func entity_privacy_set(e *Entity, privacy string) error {
 	// Checked here rather than only at the callers: mochi.user.settings takes
 	// the "privacy" key straight from Starlark and does no check of its own
@@ -193,9 +193,11 @@ func entity_name_set(e *Entity, name string) error {
 	return nil
 }
 
-// Delete an entity: withdraw this host's directory row (locally and
-// network-wide) and remove the entity. The withdrawal is host-key signed,
-// so there is no ordering constraint against the entity key's deletion.
+// Delete an entity: remove the entity, then this host's directory row, whose
+// withdrawal from the network goes out in the background (entry_delete_self).
+// The withdrawal is host-key signed, so it needs none of the entity's keys.
+// The entity goes first, so a republish under way for it, which reads it again
+// before laying its row (directory_create), lays none after the withdrawal.
 func (e *Entity) delete() {
 	// Get user for audit logging
 	db := db_open("db/users.db")
@@ -204,8 +206,6 @@ func (e *Entity) delete() {
 	if row != nil {
 		username = row["username"].(string)
 	}
-
-	entry_delete_self(e.ID)
 
 	// Remove queued messages from/to this entity
 	queue := db_open("db/queue.db")
@@ -225,6 +225,8 @@ func (e *Entity) delete() {
 
 	// Remove the entity row.
 	db.exec("delete from entities where id=?", e.ID)
+
+	entry_delete_self(e.ID)
 
 	// Audit log entity deletion
 	audit_identity_deleted(username, e.ID)

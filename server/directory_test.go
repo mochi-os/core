@@ -32,6 +32,7 @@ func setup_directory_test(t *testing.T) {
 	setup_users_test_schema()
 	db := db_open("db/directory.db")
 	db.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	db.exec(withdrawals_schema)
 }
 
 // test_identity mints an entity keypair. The entity id IS the public key.

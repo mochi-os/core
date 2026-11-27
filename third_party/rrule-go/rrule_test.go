@@ -4038,16 +4038,35 @@ func TestBoundedEndsARuleThatNeverMatches(t *testing.T) {
 			t.Fatalf("%s: %v", c.name, err)
 		}
 		steps := 100000
-		began := time.Now()
-		if value, ok := r.Bounded(&steps)(); ok {
-			t.Errorf("%s: an occurrence %v", c.name, value)
-		}
+		work := counted(func() {
+			if value, ok := r.Bounded(&steps)(); ok {
+				t.Errorf("%s: an occurrence %v", c.name, value)
+			}
+		})
 		if steps != 0 {
 			t.Errorf("%s: %d steps left, want all spent", c.name, steps)
 		}
-		if elapsed := time.Since(began); elapsed > 5*time.Second {
-			t.Errorf("%s: took %v", c.name, elapsed)
+		if work.Work > work.Paid {
+			t.Errorf("THE POINT: %s: %d units of work for %d steps paid", c.name, work.Work, work.Paid)
 		}
+	}
+}
+
+// counted runs walk with the work walks do counted, and answers the work it
+// did.
+func counted(walk func()) Counts {
+	Count(true)
+	defer Count(false)
+	before := Counted()
+	walk()
+	after := Counted()
+	return Counts{
+		Work:     after.Work - before.Work,
+		Paid:     after.Paid - before.Paid,
+		Walks:    after.Walks - before.Walks,
+		Read:     after.Read - before.Read,
+		Compared: after.Compared - before.Compared,
+		Values:   after.Values - before.Values,
 	}
 }
 
@@ -4223,11 +4242,14 @@ func TestBoundedCountsDays(t *testing.T) {
 	if got, left := rruleWalk(t, "never", never, 300000); len(got) != 0 || left != 0 {
 		t.Errorf("THE POINT: a yearly rule that never matches answered %d occurrences and left %d of 300,000 steps", len(got), left)
 	}
-	// Each step costs no more for a long BYYEARDAY list.
-	began := time.Now()
-	rruleWalk(t, "never", never, 3000000)
-	if elapsed := time.Since(began); elapsed > 400*time.Millisecond {
-		t.Errorf("3,000,000 steps of a long BYYEARDAY list took %v", elapsed)
+	// Each step costs no more for a long BYYEARDAY list: a day examined
+	// looks up two of its values at most, rather than searching the list.
+	work := counted(func() { rruleWalk(t, "never", never, 3000000) })
+	if work.Work > work.Paid {
+		t.Errorf("3,000,000 steps of a long BYYEARDAY list paid %d steps for %d units of work", work.Paid, work.Work)
+	}
+	if work.Values > 2*work.Paid {
+		t.Errorf("THE POINT: 3,000,000 steps of a long BYYEARDAY list read %d of its values", work.Values)
 	}
 	if _, left := rruleWalk(t, "yearly", ROption{Freq: YEARLY, Count: 3, Dtstart: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}, 100000); 100000-left < 3*365 {
 		t.Errorf("three years of a yearly rule spent %d steps, want one a day", 100000-left)
@@ -4237,13 +4259,19 @@ func TestBoundedCountsDays(t *testing.T) {
 // Changed for Mochi: a BYEASTER list is read only for the offsets that can
 // mark a day, so a long one costs a period no more than a short one.
 func TestEasterListIsBounded(t *testing.T) {
-	began := time.Now()
-	got, left := rruleWalk(t, "easter", ROption{Freq: MONTHLY, Byeaster: rang(1000, 140000), Dtstart: time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)}, 300000)
+	var got []time.Time
+	var left int
+	work := counted(func() {
+		got, left = rruleWalk(t, "easter", ROption{Freq: MONTHLY, Byeaster: rang(1000, 140000), Dtstart: time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)}, 300000)
+	})
 	if len(got) != 0 || left != 0 {
 		t.Errorf("offsets past every year answered %d occurrences and left %d steps", len(got), left)
 	}
-	if elapsed := time.Since(began); elapsed > 500*time.Millisecond {
-		t.Errorf("THE POINT: 300,000 steps of 139,000 offsets took %v", elapsed)
+	if work.Work > work.Paid {
+		t.Errorf("300,000 steps of 139,000 offsets did %d units of work for %d steps paid", work.Work, work.Paid)
+	}
+	if work.Values != 0 {
+		t.Errorf("THE POINT: 300,000 steps of 139,000 offsets, none of which can mark a day, read %d of them", work.Values)
 	}
 	// Offsets that cannot mark a day still mark none: the rule is not read as
 	// though it had no BYEASTER.
@@ -4298,12 +4326,13 @@ func TestBoundedChargesEachPeriodsTimes(t *testing.T) {
 		t.Fatal(err)
 	}
 	never := ROption{Freq: HOURLY, Bymonth: []int{2}, Bymonthday: []int{30}, Byminute: shuffled(60, 37), Bysecond: shuffled(60, 37), Dtstart: time.Date(1, 1, 1, 0, 0, 0, 0, berlin)}
-	began := time.Now()
-	if got, left := rruleWalk(t, "never", never, 30000); len(got) != 0 || left != 0 {
-		t.Errorf("an hourly rule that never matches answered %d occurrences and left %d of 30,000 steps", len(got), left)
-	}
-	if elapsed := time.Since(began); elapsed > 500*time.Millisecond {
-		t.Errorf("THE POINT: 30,000 steps of an hourly rule of 3,600 times a period took %v", elapsed)
+	work := counted(func() {
+		if got, left := rruleWalk(t, "never", never, 30000); len(got) != 0 || left != 0 {
+			t.Errorf("an hourly rule that never matches answered %d occurrences and left %d of 30,000 steps", len(got), left)
+		}
+	})
+	if work.Work > work.Paid {
+		t.Errorf("THE POINT: 30,000 steps of an hourly rule of 3,600 times a period did %d units of work for %d steps paid", work.Work, work.Paid)
 	}
 	// The first period's times are charged when they are built, and the
 	// next period's before its days are tested: reading the first period
@@ -4346,16 +4375,17 @@ func TestBoundedChargesARulesTimes(t *testing.T) {
 	}
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, berlin)
 	option := ROption{Freq: DAILY, Count: 1, Byhour: shuffled(24, 7), Byminute: shuffled(60, 37), Bysecond: shuffled(60, 37)}
-	began := time.Now()
-	for i := 0; i < 50; i++ {
-		r, err := NewRRule(option)
-		if err != nil {
-			t.Fatal(err)
+	work := counted(func() {
+		for i := 0; i < 50; i++ {
+			r, err := NewRRule(option)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.DTStart(start)
 		}
-		r.DTStart(start)
-	}
-	if elapsed := time.Since(began); elapsed > 200*time.Millisecond {
-		t.Errorf("THE POINT: making 50 rules of 86,400 times took %v", elapsed)
+	})
+	if work.Work != 0 {
+		t.Errorf("THE POINT: making 50 rules of 86,400 times built %d times for no step", work.Work)
 	}
 	option.Dtstart = start
 	r, err := NewRRule(option)

@@ -201,11 +201,11 @@ func xmpp_accept(listener net.Listener, name string) {
 		}
 		switch name {
 		case "client":
-			go xmpp_client_serve(conn, false, admission)
+			xmpp_running.Go(func() { xmpp_client_serve(conn, false, admission) })
 		case "direct":
-			go xmpp_client_serve(tls.Server(conn, xmpp_tls_config("")), true, admission)
+			xmpp_running.Go(func() { xmpp_client_serve(tls.Server(conn, xmpp_tls_config("")), true, admission) })
 		case "server":
-			go xmpp_server_serve(conn, admission)
+			xmpp_running.Go(func() { xmpp_server_serve(conn, admission) })
 		}
 	}
 }

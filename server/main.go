@@ -288,6 +288,7 @@ func main_serve(ready, pending func()) int {
 	go closure_manager()
 	go entities_manager()
 	go directory_manager()
+	go directory_withdrawals_manager()
 	go directory_cleanup_manager()
 	go peers_manager()
 	go peer_reconnect_manager()

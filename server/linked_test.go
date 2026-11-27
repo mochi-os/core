@@ -47,19 +47,42 @@ func create_linked_test_env(t *testing.T) *User {
 	bluesky_servers = map[string]*bluesky_server{}
 	bluesky_nonces = map[string]bluesky_nonce_entry{}
 	t.Cleanup(func() {
-		linked_lock.Lock()
-		var running []*linked_session
-		for _, s := range linked_sessions {
-			running = append(running, s)
-		}
-		linked_sessions = map[string]*linked_session{}
-		linked_lock.Unlock()
-		// The sessions end before their databases go with the test.
-		linked_end(running, 5*time.Second)
-		network_scheme, linked_sessions, bluesky_servers, bluesky_nonces, linked_inbound = saved_scheme, saved_sessions, saved_servers, saved_nonces, saved_inbound
+		// The sessions end before their databases go with the test, and the
+		// devices' work, which reads the sessions and hands the apps what it
+		// heard, before what they read is put back.
+		linked_test_end()
 		encryption_reset()
+		linked_lock.Lock()
+		linked_sessions = saved_sessions
+		linked_lock.Unlock()
+		network_scheme, bluesky_servers, bluesky_nonces, linked_inbound = saved_scheme, saved_servers, saved_nonces, saved_inbound
 	})
 	return alice
+}
+
+// linked_test_end ends the linked sessions running and waits for them, so
+// nothing they read is put back while they still run.
+func linked_test_end() {
+	linked_lock.Lock()
+	var running []*linked_session
+	for _, s := range linked_sessions {
+		running = append(running, s)
+	}
+	linked_sessions = map[string]*linked_session{}
+	linked_lock.Unlock()
+	linked_end(running, 5*time.Second)
+}
+
+// linked_test_set sets *variable to value for the rest of the test, and puts
+// it back once the test's linked sessions have ended: a deferred restore runs
+// before create_linked_test_env's cleanup ends them, while they still read it.
+func linked_test_set[T any](t *testing.T, variable *T, value T) {
+	saved := *variable
+	*variable = value
+	t.Cleanup(func() {
+		linked_test_end()
+		*variable = saved
+	})
 }
 
 // linked_halted ends an account's session and waits for it to end, with all
@@ -75,15 +98,7 @@ func linked_halted(t *testing.T, uid string, id string) {
 // encryption_reset waits for the devices' work under way and forgets the
 // devices held, whose databases go with the test.
 func encryption_reset() {
-	done := make(chan struct{})
-	go func() {
-		encryption_running.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-	}
+	encryption_settle()
 	encryption_lock.Lock()
 	for _, d := range encryption_matrices {
 		d.end()
@@ -99,6 +114,20 @@ func encryption_reset() {
 	omemo_occupants_lock.Lock()
 	omemo_occupants = map[string]map[string]string{}
 	omemo_occupants_lock.Unlock()
+}
+
+// encryption_settle waits, for up to five seconds, for the devices' work
+// under way.
+func encryption_settle() {
+	done := make(chan struct{})
+	go func() {
+		encryption_running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
 }
 
 // linked_thread is a thread of an external app granted the account
@@ -907,9 +936,7 @@ func TestLinkedMatrix(t *testing.T) {
 	fake := create_matrix_fake(t)
 	log := &inbound_log{}
 	log.install(t)
-	saved := matrix_sync_timeout
-	matrix_sync_timeout = 200 * time.Millisecond
-	defer func() { matrix_sync_timeout = saved }()
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
 	host := fake_host(fake.server)
@@ -1094,9 +1121,7 @@ func TestContentAddressesChecked(t *testing.T) {
 func TestLinkedManagerStartsAtBoot(t *testing.T) {
 	alice := create_linked_test_env(t)
 	fake := create_matrix_fake(t)
-	saved := matrix_sync_timeout
-	matrix_sync_timeout = 200 * time.Millisecond
-	defer func() { matrix_sync_timeout = saved }()
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
 	host := fake_host(fake.server)
 	db := db_user(alice, "user")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": fake.server.URL, "token": "mt1", "refresh": "mr1"}))

@@ -508,11 +508,11 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 		attrs["lang"] = lang
 	}
 	session.inbound <- xmpp_bosh_item{attrs: attrs}
-	go func() {
+	xmpp_running.Go(func() {
 		defer admission.release()
 		xmpp_client_negotiate(session, ip, true, nil, admission)
 		session.finish("", io.EOF)
-	}()
+	})
 	session.hold_request(c, rid)
 }
 

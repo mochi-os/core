@@ -624,10 +624,10 @@ func TestOmemoFunctions(t *testing.T) {
 // being opened. The answer is read by the same session that opens the
 // message, so a device held across the request would wait out its timeout.
 func TestOmemoLinkedNotHeld(t *testing.T) {
-	alice := create_linked_test_env(t)
 	saved := xmpp_query_timeout
 	xmpp_query_timeout = 5 * time.Second
 	t.Cleanup(func() { xmpp_query_timeout = saved })
+	alice := create_linked_test_env(t)
 	fake := create_xmpp_fake(t, "secret")
 	// The publication is held unanswered until the test ends: a stanza the
 	// fake does not answer is refused at once.
@@ -657,10 +657,10 @@ func TestOmemoLinkedNotHeld(t *testing.T) {
 // TestOmemoLinkedNotHeldSealing: neither does a message being sealed, its
 // recipient's devices asked of the network.
 func TestOmemoLinkedNotHeldSealing(t *testing.T) {
-	alice := create_linked_test_env(t)
 	saved := xmpp_query_timeout
 	xmpp_query_timeout = 5 * time.Second
 	t.Cleanup(func() { xmpp_query_timeout = saved })
+	alice := create_linked_test_env(t)
 	fake := create_xmpp_fake(t, "secret")
 	held := make(chan struct{})
 	t.Cleanup(func() { close(held) })

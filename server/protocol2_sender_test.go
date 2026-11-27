@@ -26,6 +26,7 @@ import (
 	p2p_network "github.com/libp2p/go-libp2p/core/network"
 	p2p_peer "github.com/libp2p/go-libp2p/core/peer"
 	p2p_rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
+	p2p_identify "github.com/libp2p/go-libp2p/p2p/protocol/identify"
 )
 
 // new_test_sender builds a Sender with no stream attached. Suitable
@@ -705,6 +706,13 @@ func TestPeerProtocolOpenSparesALiveConnection(t *testing.T) {
 	}
 	defer full.Close()
 	full.SetStreamHandler(protocol_messages, func(s p2p_network.Stream) { s.Close() })
+	// An open negotiates its protocol only while near does not know the far
+	// side speaks it: one the peerstore lists is taken at once, and the
+	// refusal comes with the first read. near cannot ask (the far side takes
+	// no stream), but the far side pushes what it speaks whenever its
+	// protocols or addresses change, which under load lands after the
+	// connection. near takes no push, so every open below negotiates.
+	near.RemoveStreamHandler(p2p_identify.IDPush)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := near.Connect(ctx, p2p_peer.AddrInfo{ID: full.ID(), Addrs: full.Addrs()}); err != nil {
@@ -1078,7 +1086,10 @@ func TestSenderOpenedByARowSendsItFirst(t *testing.T) {
 		s := senders[peer]
 		senders_lock.Unlock()
 		if s != nil {
+			// Its pulls claim queue rows: they end before the test's
+			// databases go.
 			s.shutdown()
+			s.pullers.Wait()
 		}
 	})
 	if !queue_sending("first") {

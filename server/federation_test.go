@@ -795,13 +795,30 @@ func create_matrix_test_env(t *testing.T) (*User, *inbound_log) {
 	federation_targets = bounded_create[string, federation_target](4096, 0, nil)
 	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100000, window: 60}
 	t.Cleanup(func() {
+		// The linked sessions read these as they run (network_admit charges
+		// rate_limit_host), and create_linked_test_env's cleanup, which ends
+		// them, runs after this one: they end first.
+		linked_test_end()
 		federation_scheme, federation_identities, federation_targets, rate_limit_host, rooms_version_default = saved_scheme, saved_identities, saved_targets, saved_limiter, saved_version
 	})
 	logrus.SetOutput(io.Discard)
 	log := &inbound_log{}
 	log.install(t)
 	t.Cleanup(federation_workers_drain)
+	t.Cleanup(signals_timers_stop)
 	return alice, log
+}
+
+// signals_timers_stop stops the typing timers a test left armed: one fires
+// signals_typing_held after the typing it ends, by which time the next test
+// is laying a directory of its own.
+func signals_timers_stop() {
+	signals_timers_lock.Lock()
+	defer signals_timers_lock.Unlock()
+	for key, timer := range signals_timers {
+		timer.Stop()
+		delete(signals_timers, key)
+	}
 }
 
 // federation_workers_drain ends every destination's worker before the test's
@@ -1102,7 +1119,14 @@ func TestMatrixFault(t *testing.T) {
 	broken := r.event(faulty, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after a fault"})
 	fine := r.event(other, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "beside a fault"})
 	saved := federation_client
-	t.Cleanup(func() { federation_client = saved })
+	// The federation workers read the client as they send what the joins
+	// queued (the joined user's presence among it): drained before the
+	// client changes, and again before it is put back.
+	federation_workers_drain()
+	t.Cleanup(func() {
+		federation_workers_drain()
+		federation_client = saved
+	})
 	federation_client = func() fclient.FederationClient { return matrix_faulty{saved()} }
 	results := r.push(t, "fault", broken, fine)
 	if result, _ := results[broken.EventID()].(map[string]any); result == nil || result["error"] == nil {
@@ -1155,7 +1179,14 @@ func TestMatrixSlowServer(t *testing.T) {
 		return len(log.matching(func(e map[string]any) bool { return e["kind"] == "message" && e["body"] == body })) > 0
 	}
 	saved := federation_client
-	t.Cleanup(func() { federation_client = saved })
+	// The federation workers read the client as they send what the joins
+	// queued (the joined user's presence among it): drained before the
+	// client changes, and again before it is put back.
+	federation_workers_drain()
+	t.Cleanup(func() {
+		federation_workers_drain()
+		federation_client = saved
+	})
 	slow := func(asked chan struct{}, release chan struct{}) {
 		federation_client = func() fclient.FederationClient { return matrix_slow{saved(), asked, release} }
 	}
@@ -3940,7 +3971,14 @@ func TestMatrixHistorySlowServer(t *testing.T) {
 	}
 	matrix_join(t, r, alice, room)
 	saved := federation_client
-	t.Cleanup(func() { federation_client = saved })
+	// The federation workers read the client as they send what the joins
+	// queued (the joined user's presence among it): drained before the
+	// client changes, and again before it is put back.
+	federation_workers_drain()
+	t.Cleanup(func() {
+		federation_workers_drain()
+		federation_client = saved
+	})
 	stall := func(asked chan struct{}, release chan struct{}) {
 		federation_client = func() fclient.FederationClient { return matrix_stalled{saved(), asked, release} }
 	}

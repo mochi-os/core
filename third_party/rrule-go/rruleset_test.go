@@ -3,6 +3,7 @@
 package rrule
 
 import (
+	"math/bits"
 	"testing"
 	"time"
 )
@@ -399,14 +400,22 @@ func TestBoundedSetSortsItsDatesOnce(t *testing.T) {
 		set.ExDate(time.Date(1900, 1, 1, 9, 0, 0, 0, time.UTC).AddDate(0, 0, 25000-i))
 	}
 	steps := 1000000
-	began := time.Now()
-	for i := 0; i < 2000; i++ {
-		if value, ok := set.Bounded(&steps)(); !ok || value != start {
-			t.Fatalf("walk %d answered %v, %v", i, value, ok)
+	work := counted(func() {
+		for i := 0; i < 2000; i++ {
+			if value, ok := set.Bounded(&steps)(); !ok || value != start {
+				t.Fatalf("walk %d answered %v, %v", i, value, ok)
+			}
 		}
+	})
+	if work.Walks != 2000 || work.Read != 2000 {
+		t.Fatalf("2,000 walks counted %d walks reading %d times", work.Walks, work.Read)
 	}
-	if elapsed := time.Since(began); elapsed > 300*time.Millisecond {
-		t.Errorf("THE POINT: 2,000 walks of a set of 25,000 exception dates took %v", elapsed)
+	if work.Work > work.Paid {
+		t.Errorf("THE POINT: 2,000 walks of a set of 25,000 exception dates did %d units of work for %d steps paid", work.Work, work.Paid)
+	}
+	// Each time read finds the exception dates at or after it by a search.
+	if searched := work.Read * int64(bits.Len(25000)); work.Compared > searched {
+		t.Errorf("THE POINT: 2,000 walks of a set of 25,000 exception dates compared %d of them with the times read, want at most %d", work.Compared, searched)
 	}
 	if spent := 1000000 - steps; spent < 25000 || spent > 25000+2000*10 {
 		t.Errorf("THE POINT: 2,000 walks spent %d steps, want the dates charged once as they are sorted", spent)

@@ -310,6 +310,8 @@ func TestXMPPRefusedStopsTheSession(t *testing.T) {
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "old"}))
 	linked_start(linked_get(alice, "x1"))
 	wait(t, "the session to give up", func() bool {
+		linked_lock.Lock()
+		defer linked_lock.Unlock()
 		_, running := linked_sessions[linked_session_key(alice.UID, "x1")]
 		return !running
 	})
@@ -327,6 +329,29 @@ func TestXMPPRefusedStopsTheSession(t *testing.T) {
 	} else if failure, _ := present["failure"].(map[string]any); failure["reason"] != "signed_out" {
 		t.Errorf("THE POINT: failure = %v", present["failure"])
 	}
+}
+
+// TestXMPPSessionEndsWhileServed: a session stopped while its stream is being
+// read closes the stream from another goroutine than the reader's, and ends.
+// The stream is closed by its closing tag under the connection's deadline,
+// not by mellium's SetCloseDeadline, which replaces the input context Serve
+// reads with no lock held: a data race on every session stopped, which the
+// race detector reports.
+func TestXMPPSessionEndsWhileServed(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret", `<message xmlns="jabber:client" type="chat" id="m1" from="bob@example.org/phone" to="alice@example.org"><body>hello</body></message>`)
+	log := &inbound_log{}
+	log.install(t)
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "secret"}))
+	linked_start(linked_get(alice, "x1"))
+	// The message read, Serve is reading the stream again.
+	log.find(t, "message", nil)
+	linked_halted(t, alice.UID, "x1")
+	wait(t, "the fake's session to end", func() bool {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return len(fake.ended) == 1 && fake.ended[0]
+	})
 }
 
 // TestXMPPRetractionFallback: a withdrawal carries the text a client that
@@ -408,10 +433,10 @@ func TestXMPPInvitationNotAwaited(t *testing.T) {
 		log.find(t, "message", func(e map[string]any) bool { return e["body"] == "After it" })
 	})
 	t.Run("hosted", func(t *testing.T) {
-		env := create_xmpp_server_env(t)
 		saved := xmpp_query_timeout
 		xmpp_query_timeout = 10 * time.Second
 		t.Cleanup(func() { xmpp_query_timeout = saved })
+		env := create_xmpp_server_env(t)
 		// The room's server takes the link and never answers.
 		remote := env.remote(t, "remote.test")
 		if _, answer := remote.link(t, false); answer != "valid" {
@@ -433,10 +458,10 @@ func TestXMPPInvitationNotAwaited(t *testing.T) {
 // the few asked at once, rather than waiting on a room that never answers
 // for as long as any question may take.
 func TestXMPPInvitationNamingGivesUp(t *testing.T) {
-	env := create_xmpp_server_env(t)
 	saved_query, saved_naming := xmpp_query_timeout, xmpp_naming_timeout
 	xmpp_query_timeout, xmpp_naming_timeout = 30*time.Second, 300*time.Millisecond
 	t.Cleanup(func() { xmpp_query_timeout, xmpp_naming_timeout = saved_query, saved_naming })
+	env := create_xmpp_server_env(t)
 	// The room's server takes the link and never answers.
 	remote := env.remote(t, "remote.test")
 	if _, answer := remote.link(t, false); answer != "valid" {
@@ -570,10 +595,10 @@ func TestXMPPDelayStamped(t *testing.T) {
 // never later than now, a time kept from the future giving way, and asks for
 // a room's history since no later than now.
 func TestXMPPRoomSeen(t *testing.T) {
-	alice := create_linked_test_env(t)
 	saved := xmpp_query_timeout
 	xmpp_query_timeout = time.Second
 	t.Cleanup(func() { xmpp_query_timeout = saved })
+	alice := create_linked_test_env(t)
 	fake := create_xmpp_fake(t, "secret")
 	fake.answer = func(text string) []string {
 		if strings.HasPrefix(text, "<iq") {

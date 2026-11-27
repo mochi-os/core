@@ -779,18 +779,18 @@ func xmpp_tell(a *xmpp_account, events []map[string]any) {
 }
 
 // How long a user's queue may be empty before its teller ends; a variable so
-// tests can end it sooner.
+// tests can end it sooner, read under xmpp_queues_lock as a teller starts.
 var xmpp_teller_idle = time.Minute
 
 // xmpp_teller does the work on a user's queue, ending once it has been empty
-// for a while.
-func xmpp_teller(uid string, queue chan xmpp_batch) {
+// for idle.
+func xmpp_teller(uid string, queue chan xmpp_batch, idle time.Duration) {
 	for {
 		select {
 		case b := <-queue:
 			b.work()
 			xmpp_running.Done()
-		case <-time.After(xmpp_teller_idle):
+		case <-time.After(idle):
 			xmpp_queues_lock.Lock()
 			if len(queue) == 0 {
 				delete(xmpp_queues, uid)

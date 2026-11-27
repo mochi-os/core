@@ -82,6 +82,13 @@ func queue_test_held(db *DB, id string) bool {
 func TestQueueAddBurstLandsEveryRow(t *testing.T) {
 	test_bare_directory(t)
 	db := setup_queue_test_schema()
+	if race_detector {
+		// The detector writes several times slower, so the burst outlasts
+		// queue_add_timeout and its tail times out however fairly the writers
+		// share the lock; starving one another still fails at the driver's
+		// busy timeout.
+		queue_test_timeout(t, time.Minute)
+	}
 
 	const burst = 10500
 	content := make([]byte, 1024)

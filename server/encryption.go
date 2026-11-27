@@ -69,6 +69,11 @@ type encryption_matrix struct {
 	// lock holds the device while it takes what was sent to it, so a hosted
 	// device's deliveries are read once.
 	lock sync.Mutex
+	// versioning holds the version of the account's key backup the machine
+	// keeps in a field of its own, unguarded: a restore and a recovery set
+	// it on an app's action while the backup of new room keys reads it on
+	// the sync's goroutine (backup_version).
+	versioning sync.Mutex
 	// The verifications under way, as the apps are shown them, and those in
 	// rooms this device takes part in: one it asked for or accepted. guard
 	// holds a verification's fields while one is changed or read: the
@@ -1833,7 +1838,7 @@ func (d *encryption_matrix) setup(ctx context.Context, password string) (string,
 		return "", err
 	}
 	d.machine.CryptoStore.PutSecret(ctx, id.SecretMegolmBackupV1, base64.RawStdEncoding.EncodeToString(backed.Bytes()))
-	d.machine.SetKeyBackupVersion(ctx, made.Version)
+	d.backup_version_set(ctx, made.Version)
 	d.backup_all(ctx)
 	return recovery, nil
 }
@@ -1869,7 +1874,7 @@ func (d *encryption_matrix) restore(ctx context.Context) {
 	if secret, _ := d.machine.CryptoStore.GetSecret(ctx, id.SecretMegolmBackupV1); secret != "" {
 		if key, err := backup.MegolmBackupKeyFromBytes(encryption_unbase64(secret)); err == nil {
 			if version, err := d.machine.GetAndVerifyLatestKeyBackupVersion(ctx, key); err == nil && version != nil {
-				d.machine.SetKeyBackupVersion(ctx, version.Version)
+				d.backup_version_set(ctx, version.Version)
 			}
 		}
 	}
@@ -1932,7 +1937,7 @@ func (d *encryption_matrix) recover(ctx context.Context, recovery string) (int, 
 			d.machine.CryptoStore.PutSecret(ctx, id.SecretMegolmBackupV1, base64.RawStdEncoding.EncodeToString(backed.Bytes()))
 			before := d.count(ctx)
 			if version, err := d.machine.DownloadAndStoreLatestKeyBackup(ctx, backed); err == nil {
-				d.machine.SetKeyBackupVersion(ctx, version)
+				d.backup_version_set(ctx, version)
 			}
 			restored = d.count(ctx) - before
 		}
@@ -1969,10 +1974,26 @@ func (d *encryption_matrix) backup_all(ctx context.Context) {
 	}
 }
 
+// backup_version is the version of the account's key backup the device puts
+// room keys in, "" for none, read under versioning.
+func (d *encryption_matrix) backup_version() id.KeyBackupVersion {
+	d.versioning.Lock()
+	defer d.versioning.Unlock()
+	return d.machine.KeyBackupVersion()
+}
+
+// backup_version_set records the version of the account's key backup the
+// device puts room keys in, under versioning.
+func (d *encryption_matrix) backup_version_set(ctx context.Context, version id.KeyBackupVersion) {
+	d.versioning.Lock()
+	defer d.versioning.Unlock()
+	d.machine.SetKeyBackupVersion(ctx, version)
+}
+
 // backup_put seals room keys under the backup's key and puts them in the
 // account's backup.
 func (d *encryption_matrix) backup_put(ctx context.Context, sessions map[id.RoomID][]id.SessionID) {
-	version := d.machine.KeyBackupVersion()
+	version := d.backup_version()
 	if version == "" {
 		return
 	}
@@ -2048,7 +2069,7 @@ func (d *encryption_matrix) status(ctx context.Context) map[string]any {
 		"keys":        d.machine.CrossSigningKeys != nil,
 		"verified":    verified,
 		"recovery":    data != nil,
-		"backup":      d.machine.KeyBackupVersion() != "",
+		"backup":      d.backup_version() != "",
 	}
 }
 

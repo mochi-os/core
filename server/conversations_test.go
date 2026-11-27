@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -696,9 +697,7 @@ func TestMatrixConversations(t *testing.T) {
 	alice := create_linked_test_env(t)
 	fake := create_matrix_room_fake(t)
 	host := fake_host(fake.server)
-	saved := matrix_sync_timeout
-	matrix_sync_timeout = 200 * time.Millisecond
-	defer func() { matrix_sync_timeout = saved }()
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
 	db := db_user(alice, "user")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": fake.server.URL, "token": "mt1"}))
 	log := &inbound_log{}
@@ -1117,10 +1116,8 @@ func TestLinkedSessionBudget(t *testing.T) {
 	alice := create_linked_test_env(t)
 	fake := create_matrix_room_fake(t)
 	host := fake_host(fake.server)
-	saved_sync, saved_limit := matrix_sync_timeout, rate_limit_host.limit
-	matrix_sync_timeout = 50 * time.Millisecond
-	rate_limit_host.limit = 4
-	defer func() { matrix_sync_timeout, rate_limit_host.limit = saved_sync, saved_limit }()
+	linked_test_set(t, &matrix_sync_timeout, 50*time.Millisecond)
+	linked_test_set(t, &rate_limit_host.limit, 4)
 	db := db_user(alice, "user")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": fake.server.URL, "token": "mt1"}))
 	log := &inbound_log{}
@@ -1371,4 +1368,55 @@ func TestXMPPQueryEnded(t *testing.T) {
 	if past > 0 {
 		t.Errorf("THE POINT: queries whose context had ended put the connection's write deadline in the past %d times", past)
 	}
+}
+
+// TestXMPPQueryEndsWithItsSession: a query still waiting for its answer as
+// its session breaks answers then, that the account is not connected, rather
+// than waiting out its time for an answer no stream will bring, holding a
+// device's work, and whatever waits on it, until then.
+func TestXMPPQueryEndsWithItsSession(t *testing.T) {
+	saved := xmpp_query_timeout
+	xmpp_query_timeout = 30 * time.Second
+	t.Cleanup(func() { xmpp_query_timeout = saved })
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret")
+	// The question is held unanswered until the test ends: one the fake
+	// does not answer is refused at once.
+	held := make(chan struct{})
+	t.Cleanup(func() { close(held) })
+	fake.answer = func(text string) []string {
+		if !strings.HasPrefix(text, "<iq") {
+			return nil
+		}
+		if strings.Contains(text, "urn:xmpp:mochi:unanswered") {
+			<-held
+		}
+		return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	c, err := linked_client(linked_get(alice, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	answered := make(chan error, 1)
+	go func() {
+		answered <- c.query(context.Background(), `<iq xmlns="jabber:client" type="get"><query xmlns="urn:xmpp:mochi:unanswered"/></iq>`, &xmpp_head{})
+	}()
+	fake.await(t, "the question", "urn:xmpp:mochi:unanswered")
+	// The stream breaks, as a server's going does.
+	fake.lock.Lock()
+	session := fake.sessions[len(fake.sessions)-1]
+	fake.lock.Unlock()
+	session.Conn().Write([]byte("<<not xml"))
+	select {
+	case err := <-answered:
+		if err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the question waiting as its session broke answered %v, not that the account is not connected", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("THE POINT: a question waiting as its session broke waited on for its answer")
+	}
+	linked_halted(t, alice.UID, id)
 }

@@ -113,8 +113,13 @@ type DB struct {
 }
 
 const (
-	schema_version = 46
+	schema_version = 47
 )
+
+// withdrawals_schema is the current shape of directory.db's withdrawals
+// table, shared by db_create and the test harness as health_schema is.
+// db_upgrade_46 must not use it: it lays the shape schema 46 shipped.
+const withdrawals_schema = "create table if not exists withdrawals ( entity text not null primary key, time integer not null )"
 
 // health_schema is the current shape of queue.db's health table, shared by
 // db_create and the test harness so the two cannot drift. db_upgrade_2 must NOT
@@ -427,6 +432,9 @@ func db_create(names ...string) {
 		directory.exec("create index if not exists entries_peer on entries( peer )")
 		directory.exec("create index if not exists entries_seen on entries( seen )")
 		directory.exec("create index if not exists entries_created on entries( created )")
+		// This host's withdrawals of its own rows, each kept until it goes out
+		// (entry_delete_self).
+		directory.exec(withdrawals_schema)
 	}
 
 	if lay("peers") {
@@ -2264,6 +2272,8 @@ func db_upgrade() {
 			db_upgrade_45()
 		case 46:
 			db_upgrade_46()
+		case 47:
+			db_upgrade_47()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4813,6 +4823,15 @@ func db_upgrade_46() {
 			sessions.exec("delete from " + table)
 		}
 	}
+}
+
+// db_upgrade_47 lays directory.db's withdrawals: this host's withdrawals of
+// its own rows, each kept until it goes out, which entry_delete_self records
+// and directory_withdrawals_send broadcasts within the directory's pace.
+// db_create lays the same table for new installs and a rebuilt directory.db.
+func db_upgrade_47() {
+	directory := db_open("db/directory.db")
+	directory.exec("create table if not exists withdrawals ( entity text not null primary key, time integer not null )")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

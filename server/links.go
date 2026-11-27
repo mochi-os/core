@@ -212,8 +212,9 @@ var (
 	xmpp_peers_lock sync.Mutex
 )
 
-// xmpp_running counts the links running and the work queued for the apps,
-// which a test waits for before its databases go.
+// xmpp_running counts the streams served, the links running and the work
+// queued for the apps, which a test waits for before its databases go and
+// the settings they read are put back.
 var xmpp_running sync.WaitGroup
 
 // xmpp_peer_key is the key the link between two domains is kept under.

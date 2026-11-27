@@ -103,6 +103,10 @@ const (
 // result. The server calls Starlark; tests substitute a map.
 type dav_caller func(function string, args Map) (any, error)
 
+// dav_call is how a request's backend calls the app. A var so tests can stand
+// in for the app behind the whole handler.
+var dav_call = app_call_as_server
+
 // dav_backend implements the carddav and caldav Backend interfaces for one
 // request: one authenticated identity, one app, one route prefix.
 type dav_backend struct {
@@ -136,13 +140,17 @@ type dav_backend struct {
 	// zone is the zone of the account the request acts for, in which a query
 	// reads floating times and dates as its listing does; nil for UTC.
 	zone func() *time.Location
+	// paged says the route declares its app lists a time range's names
+	// (AppAction.Paged), so a ranged calendar-query reads the range a page
+	// at a time.
+	paged bool
 }
 
 // dav_calls_maximum bounds the app calls one request may make. A report's
 // hrefs are fetched one call per page of names in each collection; this
 // refuses a body naming hundreds of different collections. A listing makes
 // one call per collection and, carrying content, one per page of it, as does
-// a query without a time range.
+// a query without a time range, and one with a range on a paged route.
 const dav_calls_maximum = 500
 
 // dav_hrefs_maximum bounds the hrefs one report may name. Clients ask in
@@ -161,9 +169,9 @@ const dav_retained_maximum = 64 << 20
 var dav_full = webdav.NewHTTPError(http.StatusInsufficientStorage, errors.New("answer too large"))
 
 // The app is asked for object content this many objects per call, by name:
-// a listing's, a query's without a time range, and a report's hrefs'. A
-// query keeps only the matches, and an addressbook-query stops at
-// dav_matches_maximum of them, as the protocol lets a server do.
+// a listing's, a query's without a time range or on a paged route, and a
+// report's hrefs'. A query keeps only the matches, and an addressbook-query
+// stops at dav_matches_maximum of them, as the protocol lets a server do.
 const dav_page = 100
 const dav_matches_maximum = 1000
 
@@ -248,9 +256,10 @@ func dav_http_handler(c *gin.Context, a *App, aa *AppAction) bool {
 			// The app's functions take the identity they act for, as the
 			// friends service always has.
 			args["identity"] = identity.ID
-			return app_call_as_server(user, a, function, args)
+			return dav_call(user, a, function, args)
 		},
-		zone: func() *time.Location { return user_timezone(user) },
+		zone:  func() *time.Location { return user_timezone(user) },
+		paged: aa.Paged,
 	}
 	var handler http.Handler
 	switch aa.Feature {
@@ -1055,9 +1064,9 @@ func (b *dav_backend) object(collection string, name string) (*dav_object, error
 // stop. The names come first, in one call, so an object changed or removed
 // while the rest are read is visited as it then is or not at all, never
 // skipped as a page's boundary moves; the content then comes dav_page names
-// per call.
-func (b *dav_backend) each(collection string, visit func(o *dav_object) (bool, error)) error {
-	list, err := b.objects(collection, nil, nil, false)
+// per call. extra narrows the names, to a query's time range on a paged route.
+func (b *dav_backend) each(collection string, extra Map, visit func(o *dav_object) (bool, error)) error {
+	list, err := b.objects(collection, nil, extra, false)
 	if err != nil {
 		return err
 	}
@@ -1096,7 +1105,7 @@ func (b *dav_backend) listing(collection string) ([]dav_object, error) {
 		return b.objects(collection, nil, nil, false)
 	}
 	out := []dav_object{}
-	err := b.each(collection, func(o *dav_object) (bool, error) {
+	err := b.each(collection, nil, func(o *dav_object) (bool, error) {
 		if err := b.prepare(collection, o); err != nil {
 			return false, err
 		}
@@ -1359,7 +1368,7 @@ func (b *dav_backend) QueryAddressObjects(ctx context.Context, p string, query *
 		limit = query.Limit
 	}
 	out := []carddav.AddressObject{}
-	err = b.each(collection, func(o *dav_object) (bool, error) {
+	err = b.each(collection, nil, func(o *dav_object) (bool, error) {
 		card, err := b.read_card(collection, o)
 		if err != nil {
 			return false, err
@@ -1577,7 +1586,10 @@ func dav_query_filters(filter *caldav.CompFilter) int {
 // range, a superset it answers from its shadow columns, or without a range
 // reads the calendar a page at a time, then applies the query here, which is
 // where recurrences expand; only the matches are charged, and only when the
-// answer carries their calendars.
+// answer carries their calendars. On a paged route the range's candidates
+// are listed by name and read a page at a time as the calendar is, so a query
+// stops asking the app for more once its answer is full; on any other the app
+// answers every candidate's content in one call.
 // Time ranges are tested by ical_query, not the library: it applies the rule
 // RFC 4791 9.9 gives each component, reads comma-separated and period dates
 // and a range open at either end, leaves out an occurrence an override
@@ -1641,14 +1653,15 @@ func (b *dav_backend) QueryCalendarObjects(ctx context.Context, p string, query 
 		out = append(out, b.calendar_object(collection, o))
 		return true, nil
 	}
-	if !ranged {
-		if err := b.each(collection, visit); err != nil {
+	if !ranged || b.paged {
+		if err := b.each(collection, extra, visit); err != nil {
 			return nil, err
 		}
 		return out, nil
 	}
-	// The app answers a range's candidates in one call: it pages neither
-	// them nor a listing of their names.
+	// An app that has not declared its route paged may list every name of
+	// the calendar for a range, so its candidates are asked for whole, in
+	// one call.
 	list, err := b.objects(collection, nil, extra, true)
 	if err != nil {
 		return nil, err

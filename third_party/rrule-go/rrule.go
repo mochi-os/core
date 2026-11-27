@@ -194,8 +194,10 @@ func (r *RRule) built(occurrence time.Time, year int, month time.Month, day, hou
 const intervalMaximum = min(1<<40, math.MaxInt/8)
 
 // Changed for Mochi: yearday reports whether day, counted from the start of
-// the year or, negative, back from its end, is one of BYYEARDAY's.
+// the year or, negative, back from its end, is one of BYYEARDAY's. The lookup
+// reads one value, counted; see Count.
 func (r *RRule) yearday(day int) bool {
+	tally(&counts.values, 1)
 	day += 366
 	return day >= 0 && day < len(r.yeardays) && r.yeardays[day]
 }
@@ -636,7 +638,9 @@ func (info *iterInfo) rebuild(year int, month time.Month) {
 		info.eastermask = make([]int, info.yearlen+7)
 		eyday := easter(year).YearDay() - 1
 		// Changed for Mochi: only the offsets that can mark a day are
-		// read, so a long list of others costs each period nothing.
+		// read, so a long list of others costs each period nothing. Each
+		// is counted; see Count.
+		tally(&counts.values, len(info.rrule.easter))
 		for _, offset := range info.rrule.easter {
 			// Changed for Mochi: an offset that leaves the year marks no
 			// day, where it indexed past the mask and panicked.
@@ -782,7 +786,7 @@ var counting atomic.Bool
 
 // Changed for Mochi: counts holds what is counted while counting.
 var counts struct {
-	work, paid, walks, read, compared atomic.Int64
+	work, paid, walks, read, compared, values atomic.Int64
 }
 
 // Changed for Mochi: Counts is the work walks did while counting, for a
@@ -793,9 +797,12 @@ var counts struct {
 // sorted. Paid is the steps bounded walks spent; a walk with no bound pays
 // nothing, so Work beyond Paid is work no step paid for. Walks is the walks of
 // a set begun, Read the times a set's walks read, and Compared the exception
-// dates compared with those times.
+// dates compared with those times. Values is the BYYEARDAY and BYEASTER values
+// read: one for each day looked up in BYYEARDAY, and one for each BYEASTER
+// offset a year's mask is built from, so a list read whole where a lookup or
+// the offsets that can mark a day would do shows.
 type Counts struct {
-	Work, Paid, Walks, Read, Compared int64
+	Work, Paid, Walks, Read, Compared, Values int64
 }
 
 // Changed for Mochi: Count starts counting the work walks do, or stops it.
@@ -812,6 +819,7 @@ func Counted() Counts {
 		Walks:    counts.walks.Load(),
 		Read:     counts.read.Load(),
 		Compared: counts.compared.Load(),
+		Values:   counts.values.Load(),
 	}
 }
 

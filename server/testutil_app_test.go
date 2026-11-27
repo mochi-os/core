@@ -315,7 +315,8 @@ func setup_queue_test_schema() *DB {
 	return queue
 }
 
-// setup_directory_test_schema creates the learned-directory entries table.
+// setup_directory_test_schema creates the learned-directory entries table and
+// this host's withdrawals.
 //
 //lint:ignore U1000 shared fixture set: see setup_settings_test_schema
 func setup_directory_test_schema() *DB {
@@ -327,6 +328,7 @@ func setup_directory_test_schema() *DB {
 		created integer not null default 0, seen integer not null default 0,
 		message text not null default '', expires text not null default '',
 		signature text not null default '', primary key (entity, peer))`)
+	directory.exec(withdrawals_schema)
 	return directory
 }
 

@@ -64,8 +64,8 @@ func (env *xmpp_env) apps(t *testing.T) *xmpp_apps {
 	apps = map[string]*App{"fake": {id: "fake", internal: &AppVersion{Services: []string{"chat", "people", "friends", "contacts"}, Functions: functions}}}
 	apps_lock.Unlock()
 	resolution_invalidate()
-	t.Cleanup(func() {
-		xmpp_queues_drain()
+	// The engine's queued work calls the apps until the environment ends.
+	env.restore(func() {
 		activitypub_call = saved_call
 		apps_lock.Lock()
 		apps = saved_apps
@@ -177,7 +177,9 @@ func TestXMPPMessages(t *testing.T) {
 	}
 
 	// To oneself: alice's other client, and not chat.
+	env.log.lock.Lock()
 	before := len(env.log.events)
+	env.log.lock.Unlock()
 	a2, err := env.connect(t, "alice@example.com", env.mint(t, env.alice, "x1", "Laptop"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -655,9 +657,16 @@ func TestXMPPErrorsAnswerWhatWasSent(t *testing.T) {
 // TestXMPPQueueNotStranded: work put on a user's queue as its teller ends is
 // done all the same.
 func TestXMPPQueueNotStranded(t *testing.T) {
+	// Under the lock a teller reads it under as it starts.
+	xmpp_queues_lock.Lock()
 	saved := xmpp_teller_idle
 	xmpp_teller_idle = time.Microsecond
-	t.Cleanup(func() { xmpp_teller_idle = saved })
+	xmpp_queues_lock.Unlock()
+	t.Cleanup(func() {
+		xmpp_queues_lock.Lock()
+		xmpp_teller_idle = saved
+		xmpp_queues_lock.Unlock()
+	})
 	var lock sync.Mutex
 	done := 0
 	var group sync.WaitGroup

@@ -1391,6 +1391,17 @@ func TestEncryptionForget(t *testing.T) {
 	}
 }
 
+// encryption_test_verification is a copy of a device's verification, read
+// under the guard its handlers change it under, or nil for none.
+func encryption_test_verification(d *encryption_matrix, flow string) *encryption_verification {
+	d.guard.Lock()
+	defer d.guard.Unlock()
+	if v, ok := d.verifying.Load(flow); ok {
+		return v.(*encryption_verification).copy()
+	}
+	return nil
+}
+
 // TestEncryptionMatrixOtherDevice: when another device of the user's accepts
 // a verification in a room, this device shows it taken there and leaves its
 // steps to that device, rather than cancelling it for everyone.
@@ -1405,20 +1416,20 @@ func TestEncryptionMatrixOtherDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait(t, "root asked", func() bool {
-		v, ok := rd.verifying.Load(asked.Flow)
-		return ok && v.(*encryption_verification).Phase == "requested"
+		v := encryption_test_verification(rd, asked.Flow)
+		return v != nil && v.Phase == "requested"
 	})
 	step := func(kind string, sender string, content map[string]any) {
 		content["m.relates_to"] = map[string]any{"rel_type": "m.reference", "event_id": asked.Flow}
 		rd.dispatch(ctx, room, &matrix_event{Type: kind, Sender: sender, ID: "$" + kind, Content: content})
 	}
 	step("m.key.verification.ready", "@root:example.com", map[string]any{"from_device": "OTHER", "methods": []any{"m.sas.v1"}})
-	if v, _ := rd.verifying.Load(asked.Flow); v.(*encryption_verification).Phase != "cancelled" || v.(*encryption_verification).Reason != "m.accepted" {
+	if v := encryption_test_verification(rd, asked.Flow); v == nil || v.Phase != "cancelled" || v.Reason != "m.accepted" {
 		t.Errorf("THE POINT: shown taken on the other device: %+v", v)
 	}
 	step("m.key.verification.start", "@alice:example.com", map[string]any{"from_device": ad.device, "method": "m.sas.v1"})
 	time.Sleep(500 * time.Millisecond)
-	if v, _ := ad.verifying.Load(asked.Flow); v.(*encryption_verification).Phase == "cancelled" {
+	if v := encryption_test_verification(ad, asked.Flow); v != nil && v.Phase == "cancelled" {
 		t.Errorf("THE POINT: the verification cancelled for everyone by a device not in it: %+v", v)
 	}
 }
@@ -1480,9 +1491,7 @@ func TestEncryptionWaitsForBudget(t *testing.T) {
 	alice := create_linked_test_env(t)
 	fake := create_matrix_fake(t)
 	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("matrix")}, linked_kwargs("username", "alice", "server", fake_host(fake.server), "password", "secret")))
-	saved := rate_limit_host
-	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 1}
-	t.Cleanup(func() { rate_limit_host = saved })
+	linked_test_set(t, &rate_limit_host, &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 1})
 	d := &encryption_matrix{linked: linked_get(alice, account["id"].(string))}
 	address, _ := url.Parse(fake.server.URL + "/_matrix/client/v3/account/whoami")
 	for i := range 2 {

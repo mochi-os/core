@@ -1340,7 +1340,19 @@ func stream_test_line(t *testing.T) (string, func() int) {
 	message_lines_lock.Lock()
 	message_lines[key] = []*message_waiting{}
 	message_lines_lock.Unlock()
+	// The runner a test starts answers a waiting send before it takes the
+	// message off the line, and takes the line away as it ends: the line is
+	// taken away here only once it has, or five seconds on, so the runner
+	// never takes a message off a line that is gone.
 	t.Cleanup(func() {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			message_lines_lock.Lock()
+			_, found := message_lines[key]
+			message_lines_lock.Unlock()
+			if !found {
+				return
+			}
+		}
 		message_lines_lock.Lock()
 		delete(message_lines, key)
 		message_lines_lock.Unlock()

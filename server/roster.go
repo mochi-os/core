@@ -615,7 +615,7 @@ func xmpp_queue(user *User, work func()) {
 	if queue == nil {
 		queue = make(chan xmpp_batch, 1000)
 		xmpp_queues[user.UID] = queue
-		go xmpp_teller(user.UID, queue)
+		go xmpp_teller(user.UID, queue, xmpp_teller_idle)
 	}
 	xmpp_running.Add(1)
 	select {

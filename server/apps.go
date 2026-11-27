@@ -61,6 +61,13 @@ type AppAction struct {
 	// token aside and answers anonymously: kept, any app's page holding an
 	// attachment's id could read it as the user, private or not.
 	Shared bool `json:"shared"`
+	// Paged marks a caldav feature route whose app's dav/objects applies a
+	// query's start and finish when it lists names alone (data false), so a
+	// time-range query lists the range's names and reads their content a page
+	// of names at a time. Without it the app is asked for every candidate's
+	// content in one call, which an app that ignores the range when listing
+	// names answers correctly.
+	Paged bool `json:"paged"`
 	// Site marks an action that publishes a website, exempting it from the
 	// safe-serve policy (SVG sanitized, unsafe types forced to download). On a
 	// domain route carrying a context it also runs on the owner's storage for
@@ -4830,19 +4837,19 @@ func app_remove(a *App) bool {
 	apps_paths_settle()
 	if valid(a.id, "entity") {
 		dirs := app_version_directories(a.id, versions)
-		time.AfterFunc(apps_removal_delay(), func() { app_directory_delete(a.id, dirs) })
+		path := filepath.Join(data_dir, "apps", a.id)
+		time.AfterFunc(apps_removal_delay(), func() { app_directory_delete(path, dirs) })
 	}
 	return true
 }
 
 // app_directory_delete removes a removed app's version directories, each only
 // while it is still the directory that was (apps_versions_delete), then the
-// app's own directory once no version directory is left in it: an install
-// since puts its version's directory there under compressed_lock before the
-// app is registered again.
-func app_directory_delete(id string, dirs []app_version_directory) {
+// app's own directory, at path, once no version directory is left in it: an
+// install since puts its version's directory there under compressed_lock
+// before the app is registered again. The paths are those of the removal.
+func app_directory_delete(path string, dirs []app_version_directory) {
 	apps_versions_delete(dirs)
-	path := filepath.Join(data_dir, "apps", id)
 	compressed_lock.Lock()
 	defer compressed_lock.Unlock()
 	entries, err := os.ReadDir(path)

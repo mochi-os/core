@@ -151,14 +151,26 @@ func xmpp_refused(err error) bool {
 	return false
 }
 
-// xmpp_close ends a session and its connection, giving the stream five
-// seconds to close cleanly.
+// xmpp_close ends a session and its connection: the stream's closing tag is
+// written (xmpp_end), and the connection closed.
 func xmpp_close(session *xmpp.Session) {
-	session.SetCloseDeadline(time.Now().Add(5 * time.Second))
-	session.Close()
+	xmpp_end(session)
 	if conn := session.Conn(); conn != nil {
 		conn.Close()
 	}
+}
+
+// xmpp_end writes a session's closing tag and gives the other side five
+// seconds to write its own, at which a Serve reading the session returns, or
+// fails at the end of the five seconds. It may run while another goroutine is
+// in Serve: the deadline is the connection's, whose methods may be called at
+// once, where the session's SetCloseDeadline replaces the input context Serve
+// reads with no lock held.
+func xmpp_end(session *xmpp.Session) {
+	if conn := session.Conn(); conn != nil {
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+	session.Close()
 }
 
 // xmpp_link signs in once with the fields of the form - the address and the
@@ -619,10 +631,12 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 	running, stop := context.WithCancel(ctx)
 	defer stop()
 	defer close(done)
+	// A session stopped closes its stream, and Serve returns as the other side
+	// closes its own; the loop below then closes the connection.
 	go func() {
 		select {
 		case <-ctx.Done():
-			xmpp_close(session)
+			xmpp_end(session)
 		case <-done:
 		}
 	}()
@@ -751,11 +765,15 @@ func (c *xmpp_client) query(ctx context.Context, text string, into xmpp_headed) 
 	if err := c.session.SendElement(context.WithoutCancel(ctx), xmlstream.Inner(r), start); err != nil {
 		return err
 	}
+	// A session that ends takes its questions with it, rather than leaving
+	// each to wait out its time for an answer that cannot come.
 	var answer []byte
 	select {
 	case answer = <-waiting:
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-c.done:
+		return fmt.Errorf("the account is not connected")
 	}
 	if err := xml.Unmarshal(answer, into); err != nil {
 		return err
@@ -901,16 +919,21 @@ func (c *xmpp_client) message(t xmlstream.TokenWriter, m *xmpp_message) {
 		return
 	}
 	events := c.read(m, m.Delay, false)
-	c.emit(events)
 	// A receipt asked for says the message arrived; it is not a read marker,
-	// so the user's switches do not cover it.
+	// so the user's switches do not cover it. Whether one is owed is read
+	// before the events are queued: their reader writes into them.
+	receipt := false
 	if m.Request != nil && m.ID != "" && m.Type != "groupchat" && !from.Bare().Equal(c.address) {
 		for _, event := range events {
 			if event["kind"] == "message" {
-				xmpp_write(t, `<message xmlns="jabber:client" to="`+xmpp_escape(m.From)+`" id="`+xmpp_escape(uid())+`"><received xmlns="urn:xmpp:receipts" id="`+xmpp_escape(m.ID)+`"/></message>`)
+				receipt = true
 				break
 			}
 		}
+	}
+	c.emit(events)
+	if receipt {
+		xmpp_write(t, `<message xmlns="jabber:client" to="`+xmpp_escape(m.From)+`" id="`+xmpp_escape(uid())+`"><received xmlns="urn:xmpp:receipts" id="`+xmpp_escape(m.ID)+`"/></message>`)
 	}
 }
 

@@ -195,7 +195,11 @@ func install_sender_for(t *testing.T, peer string, stream wire_stream, hello *Fr
 		t.Fatalf("caps_write: %v", err)
 	}
 	restore := stash_sender(t, peer, s)
-	go s.write_loop()
+	write_done := make(chan struct{})
+	go func() {
+		defer close(write_done)
+		s.write_loop()
+	}()
 	read_done := make(chan struct{})
 	go func() {
 		defer close(read_done)
@@ -203,9 +207,12 @@ func install_sender_for(t *testing.T, peer string, stream wire_stream, hello *Fr
 	}()
 	return s, func() {
 		s.shutdown()
-		// Block until read_loop has exited: the caller's cleanup resets data_dir /
-		// net_id, which a still-running read_loop would race. shutdown() resets the
-		// stream, so this cannot hang.
+		// Block until both loops have exited: the caller's cleanup resets
+		// data_dir / net_id, which a still-running loop would race - the write
+		// loop reads net_id as a failed write sends its row back to the queue
+		// (queue_fail -> entity_peers_for). shutdown() resets the stream and
+		// closes done, so neither can hang.
+		<-write_done
 		<-read_done
 		restore()
 	}

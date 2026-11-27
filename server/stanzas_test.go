@@ -40,6 +40,13 @@ import (
 // loopback, every domain's certificate issued by an authority the test
 // trusts, other servers reached at the addresses the test names, and the
 // inbound log.
+//
+// It ends with the test: its listeners and every stream, link and piece of
+// work they started stop before the settings they read are put back. A test
+// that changes such a setting for itself changes it before the environment
+// is made, which the environment's goroutines then see, and puts it back
+// with a cleanup registered then, which runs once the environment has ended;
+// one that must be changed after, puts it back with restore.
 type xmpp_env struct {
 	alice     *User
 	bob       *User
@@ -52,6 +59,42 @@ type xmpp_env struct {
 	lock      sync.Mutex
 	addresses map[string]string
 	certs     map[string]*tls.Certificate
+	restores  []func()
+}
+
+// restore has the environment run a function as it ends, after what it
+// started has stopped: the last given first.
+func (env *xmpp_env) restore(restore func()) {
+	env.lock.Lock()
+	env.restores = append(env.restores, restore)
+	env.lock.Unlock()
+}
+
+// An xmpp_held_listener keeps the connections it accepts, for the
+// environment to close as it ends.
+type xmpp_held_listener struct {
+	net.Listener
+	lock        sync.Mutex
+	connections []net.Conn
+}
+
+func (l *xmpp_held_listener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.lock.Lock()
+		l.connections = append(l.connections, conn)
+		l.lock.Unlock()
+	}
+	return conn, err
+}
+
+// close closes every connection the listener accepted.
+func (l *xmpp_held_listener) close() {
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	for _, conn := range l.connections {
+		conn.Close()
+	}
 }
 
 func create_xmpp_server_env(t *testing.T) *xmpp_env {
@@ -97,13 +140,16 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 	client, _ := net.Listen("tcp", "127.0.0.1:0")
 	server, _ := net.Listen("tcp", "127.0.0.1:0")
 	env.client, env.server = client.Addr().String(), server.Addr().String()
-	go xmpp_accept(client, "client")
-	go xmpp_accept(server, "server")
+	listeners := []*xmpp_held_listener{{Listener: client}, {Listener: server}}
+	var accepting sync.WaitGroup
+	accepting.Go(func() { xmpp_accept(listeners[0], "client") })
+	accepting.Go(func() { xmpp_accept(listeners[1], "server") })
 	env.log = &inbound_log{}
 	env.log.install(t)
 	t.Cleanup(func() {
 		client.Close()
 		server.Close()
+		accepting.Wait()
 		xmpp_resources_lock.Lock()
 		var running []*xmpp_resource
 		for _, resources := range xmpp_resources {
@@ -116,7 +162,44 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		for _, r := range running {
 			r.end("")
 		}
-		// What is kept in memory of this environment's database goes with it.
+		xmpp_peers_lock.Lock()
+		peers := xmpp_peers
+		xmpp_peers = map[string]*xmpp_peer{}
+		xmpp_peers_lock.Unlock()
+		for _, l := range peers {
+			l.lock.Lock()
+			if l.conn != nil {
+				l.conn.conn.Close()
+			}
+			l.lock.Unlock()
+		}
+		// A stream the test left open ends with its connection, and one over
+		// BOSH with its session.
+		for _, l := range listeners {
+			l.close()
+		}
+		xmpp_bosh_sessions_lock.Lock()
+		var sessions []*xmpp_bosh
+		for _, b := range xmpp_bosh_sessions {
+			sessions = append(sessions, b)
+		}
+		xmpp_bosh_sessions_lock.Unlock()
+		for _, b := range sessions {
+			b.finish("", io.EOF)
+			b.forget()
+		}
+		// The devices' work and the engine's start each other's: a device's
+		// stanzas open links, and a stream's message has a device read it.
+		// Twice each, so what one started as the other ended is waited for.
+		xmpp_queues_drain()
+		for range 2 {
+			encryption_settle()
+			xmpp_settle()
+		}
+		// What is kept in memory of this environment's database goes with it,
+		// once nothing is left to write to it: a stream ending tells the
+		// contacts it had elsewhere and leaves its rooms, and a link it opens
+		// to a server gone from the test backs off.
 		conferences_lock.Lock()
 		conferences = map[string]*conference{}
 		conferences_lock.Unlock()
@@ -126,9 +209,6 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		xmpp_echoes_lock.Lock()
 		xmpp_echoes = map[string]time.Time{}
 		xmpp_echoes_lock.Unlock()
-		xmpp_acceptances_lock.Lock()
-		xmpp_acceptances = map[string]xmpp_acceptance{}
-		xmpp_acceptances_lock.Unlock()
 		xmpp_written_lock.Lock()
 		xmpp_written = map[string]time.Time{}
 		xmpp_written_lock.Unlock()
@@ -144,28 +224,40 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		xmpp_pushes = map[string]xmpp_push{}
 		xmpp_pushed = map[string]time.Time{}
 		xmpp_pushes_lock.Unlock()
+		xmpp_peers_lock.Lock()
+		xmpp_peers = map[string]*xmpp_peer{}
+		xmpp_peers_lock.Unlock()
 		xmpp_reached_lock.Lock()
 		xmpp_reached = map[string]xmpp_reach{}
 		xmpp_reached_lock.Unlock()
-		xmpp_peers_lock.Lock()
-		peers := xmpp_peers
-		xmpp_peers = map[string]*xmpp_peer{}
-		xmpp_peers_lock.Unlock()
-		for _, l := range peers {
-			l.lock.Lock()
-			if l.conn != nil {
-				l.conn.conn.Close()
-			}
-			l.lock.Unlock()
-		}
-		xmpp_queues_drain()
-		xmpp_settle()
 		presence_lock.Lock()
 		presence_connections = map[string]map[string]*presence_connection{}
 		presence_lock.Unlock()
-		xmpp_acceptances, xmpp_friend_lists, xmpp_cards = map[string]xmpp_acceptance{}, map[string]xmpp_friend_list{}, map[string]xmpp_card{}
-		xmpp_heard, xmpp_told, xmpp_shown, xmpp_markable = map[string]map[string]map[string][2]string{}, map[string]string{}, map[string]string{}, map[string]string{}
+		xmpp_acceptances_lock.Lock()
+		xmpp_acceptances = map[string]xmpp_acceptance{}
+		xmpp_acceptances_lock.Unlock()
+		xmpp_friend_lists_lock.Lock()
+		xmpp_friend_lists = map[string]xmpp_friend_list{}
+		xmpp_friend_lists_lock.Unlock()
+		xmpp_cards_lock.Lock()
+		xmpp_cards = map[string]xmpp_card{}
+		xmpp_cards_lock.Unlock()
+		xmpp_heard_lock.Lock()
+		xmpp_heard, xmpp_told = map[string]map[string]map[string][2]string{}, map[string]string{}
+		xmpp_heard_lock.Unlock()
+		xmpp_shown_lock.Lock()
+		xmpp_shown = map[string]string{}
+		xmpp_shown_lock.Unlock()
+		xmpp_markable_lock.Lock()
+		xmpp_markable = map[string]string{}
+		xmpp_markable_lock.Unlock()
 		rate_limit_login.reset("127.0.0.1")
+		env.lock.Lock()
+		restores := env.restores
+		env.lock.Unlock()
+		for i := len(restores) - 1; i >= 0; i-- {
+			restores[i]()
+		}
 		xmpp_certificate, xmpp_roots, xmpp_server_dial, xmpp_pause = saved_certificate, saved_roots, saved_dial, saved_pause
 	})
 	return env
@@ -770,6 +862,14 @@ func (c *xmpp_raw_client) listen() {
 	}()
 }
 
+// forget drops what the client has received so far, under the lock its
+// listener keeps it under.
+func (c *xmpp_raw_client) forget() {
+	c.lock.Lock()
+	c.received = nil
+	c.lock.Unlock()
+}
+
 // send writes a stanza from the client.
 func (c *xmpp_raw_client) send(text string) {
 	c.x.write(text)
@@ -1032,10 +1132,10 @@ func TestXMPPStanzaCheckedEndsStreams(t *testing.T) {
 // signed in, whatever carries them: one more is closed at once, a stream
 // that signs in gives its place up, and one that ends gives it back.
 func TestXMPPStreamsAdmitted(t *testing.T) {
-	env := create_xmpp_server_env(t)
 	saved := xmpp_unproven_each
 	xmpp_unproven_each = 2
 	t.Cleanup(func() { xmpp_unproven_each = saved })
+	env := create_xmpp_server_env(t)
 	unproven := func() int {
 		xmpp_unproven_lock.Lock()
 		defer xmpp_unproven_lock.Unlock()

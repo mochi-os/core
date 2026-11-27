@@ -166,10 +166,11 @@ type Sender struct {
 	closed       atomic.Bool
 	draining     atomic.Bool   // set by senders_bye_all: pull_loop claims nothing more and peer_send refuses frames
 	pulling      sync.Once     // starts pull_loop once the frame that opened the Sender is in the outbox
-	done         chan struct{} // closed by shutdown(); write_loop and peer_send exit on it
+	done         chan struct{} // closed by shutdown(); write_loop, pull_loop and peer_send exit on it
 	last_inbound atomic.Int64  // unix ns of last inbound frame; reset by ping_loop
 	wake         chan struct{} // queue_wake routes per-peer nudges here; pull_loop drains
 	lock         sync.Mutex
+	pullers      sync.WaitGroup // pull_loop and the outbox drain, which claim and give back queue rows; a test waits for them once it has shut the Sender down
 	rate_lock    sync.Mutex
 	rate_window  int64 // unix-second of current 1s bucket
 	rate_count   int   // sends in the current bucket
@@ -280,7 +281,7 @@ func sender_start(peer string) (*Sender, error) {
 
 // pull starts the Sender's pull_loop, once.
 func (s *Sender) pull() {
-	s.pulling.Do(func() { go s.pull_loop() })
+	s.pulling.Do(func() { s.pullers.Go(s.pull_loop) })
 }
 
 // offer hands ob to the Sender for peer_send, refused once the server is
@@ -1092,8 +1093,9 @@ func (s *Sender) ping() {
 // pull_loop drains queue.db rows targeting s.peer into s.outbox until s.closed.
 // Batches are sized by remaining outbox capacity, and queue_claim_for_peer
 // marks claimed rows 'sending' in the same statement so queue_process cannot
-// double-pick. Wakes on a 1-second tick or a queue_wake nudge; on shutdown,
-// claimed-but-unpushed rows roll back to 'pending' via queue_unsending.
+// double-pick. Wakes on a 1-second tick or a queue_wake nudge, and ends at
+// shutdown; on shutdown, claimed-but-unpushed rows roll back to 'pending' via
+// queue_unsending.
 func (s *Sender) pull_loop() {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -1102,6 +1104,7 @@ func (s *Sender) pull_loop() {
 		select {
 		case <-tick.C:
 		case <-s.wake:
+		case <-s.done:
 		}
 	}
 }
@@ -1207,7 +1210,7 @@ func (s *Sender) shutdown() {
 	// What waits on the outbox was never written: handed back, off the caller,
 	// which may be the read loop. A frame offered after this is drained by its
 	// own enqueue.
-	go guard("sender outbox drain", nil, s.drain_outbox)
+	s.pullers.Go(func() { guard("sender outbox drain", nil, s.drain_outbox) })
 
 	// In-flight messages go back to the queue before the Sender leaves the
 	// registry, so no row is left 'sending' with no Sender behind it. Taken

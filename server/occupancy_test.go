@@ -131,7 +131,7 @@ func TestXMPPHostedRooms(t *testing.T) {
 	c.lock.Lock()
 	delete(c.occupants, "bob")
 	c.lock.Unlock()
-	alice.received = nil
+	alice.forget()
 	xmpp_rooms_check(false)
 	alice.expect(t, "THE POINT: a room that forgot the account joined again", `from="`+room+`/bob"`)
 }
@@ -196,7 +196,7 @@ func TestXMPPHostedRejoinNickTaken(t *testing.T) {
 	c.lock.Unlock()
 	tablet.send(`<presence xmlns="jabber:client" to="` + room + `/bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
 	tablet.expect(t, "the name taken", `from="`+room+`/bob"`, `code="110"`)
-	alice.received = nil
+	alice.forget()
 	xmpp_rooms_check(false)
 	alice.expect(t, "THE POINT: joined again under the name with a number after it", `from="`+room+`/bob2"`)
 	if j := xmpp_joined_of(xmpp_account_of(mustjid("bob@example.com")), room); j == nil || j.nick != "bob2" {
@@ -644,7 +644,7 @@ func TestXMPPRoomErrorRejoin(t *testing.T) {
 		s, _ := xmpp_parse(`<message xmlns="jabber:client" from="` + room + `" to="bob@example.com/mochi" type="error" id="e1"><error type="modify"><` + condition + ` xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></message>`)
 		return s
 	}
-	alice.received = nil
+	alice.forget()
 	xmpp_room_in(a, refused("item-not-found"), jid.MustParse(room))
 	alice.silent(t, "THE POINT: joined again on another error", `from="`+room+`/bob"`)
 	xmpp_room_in(a, refused("not-acceptable"), jid.MustParse(room))

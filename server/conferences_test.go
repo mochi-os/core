@@ -259,7 +259,7 @@ func TestXMPPRoomPeople(t *testing.T) {
 
 	xmpp_configure(t, alice, room, "c2", "muc#roomconfig_persistentroom", "1", "muc#roomconfig_membersonly", "1")
 	bob.expect(t, "THE POINT: someone not a member put out", `type="unavailable"`, `code="322"`)
-	bob.received = nil
+	bob.forget()
 	join(bob, "Bob")
 	bob.expect(t, "THE POINT: someone not a member refused", `type="error"`, "registration-required")
 	xmpp_affiliate(t, alice, room, "m1", `<item affiliation="member" jid="bob@example.com"/>`)
@@ -273,12 +273,12 @@ func TestXMPPRoomPeople(t *testing.T) {
 	bob.send(`<iq xmlns="jabber:client" type="get" id="l2" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#admin"><item affiliation="outcast"/></query></iq>`)
 	bob.expect(t, "a member asking for the outcasts", `id="l2"`, "forbidden")
 
-	bob.received = nil
+	bob.forget()
 	xmpp_affiliate(t, alice, room, "k1", `<item nick="Bob" role="none"/>`)
 	bob.expect(t, "THE POINT: put out", `type="unavailable"`, `code="307"`)
 	join(bob, "Bob")
 	bob.expect(t, "back after being put out", `from="`+room+`/Bob"`, `code="110"`, `role="participant"`)
-	bob.received = nil
+	bob.forget()
 	xmpp_affiliate(t, alice, room, "b1", `<item affiliation="outcast" jid="bob@example.com"/>`)
 	bob.expect(t, "THE POINT: banned", `type="unavailable"`, `code="301"`)
 	join(bob, "Bob")
@@ -408,7 +408,7 @@ func TestXMPPRoomSeatsKept(t *testing.T) {
 	if len(nicks) != 1 || nicks[0] != "Carol" {
 		t.Errorf("THE POINT: after a restart the room holds %v, want carol alone: alice and eve are this server's, who join again themselves, and dave had left", nicks)
 	}
-	alice.received = nil
+	alice.forget()
 	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
 	alice.expect(t, "alice back in the room", `code="110"`)
 	if n := networks_database().integer("select count(*) from occupants where room=? and nick='Eve'", room); n != 0 {

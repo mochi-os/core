@@ -380,11 +380,11 @@ func subscription_due(host string) {
 // link in use eleven minutes after it opened, and what was sent to that
 // server in the backoff after was refused or lost.
 func TestXMPPLinkOutlivesAQuietPeer(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "quiet.test")
 	saved_idle, saved_grace := xmpp_link_idle, xmpp_link_grace
 	xmpp_link_idle, xmpp_link_grace = time.Second, 300*time.Millisecond
 	t.Cleanup(func() { xmpp_link_idle, xmpp_link_grace = saved_idle, saved_grace })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "quiet.test")
 
 	alice, carol := mustjid("alice@example.com/phone"), mustjid("carol@quiet.test")
 	for i := range 16 {
@@ -412,11 +412,11 @@ func TestXMPPLinkOutlivesAQuietPeer(t *testing.T) {
 // Routed once, it was lost whenever the link was down or dropped what was
 // written to it, and the two servers went on disagreeing.
 func TestXMPPSubscriptionKeptUntilAnswered(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "far.test")
 	saved := xmpp_confirm_timeout
 	xmpp_confirm_timeout = 2 * time.Second
 	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "far.test")
 
 	alice := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
 	xmpp_roster_save(alice, &xmpp_item{address: "carol@far.test", subscription: "both", listed: true})
@@ -452,12 +452,12 @@ func TestXMPPSubscriptionKeptUntilAnswered(t *testing.T) {
 // domain, has gone: sent from the domain, checked by the other server with
 // this one, and answered; once they have gone, the domain is not answered for.
 func TestXMPPChangesOutliveTheirDomain(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "far.test")
-	remote.answering(true)
 	saved := xmpp_confirm_timeout
 	xmpp_confirm_timeout = 3 * time.Second
 	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "far.test")
+	remote.answering(true)
 	actor_register(env.alice, "x9", "xmpp", "away.test", "dora")
 	dora := &xmpp_account{user: env.alice, id: "x9", address: mustjid("dora@away.test")}
 	carol := mustjid("carol@far.test")
@@ -482,10 +482,10 @@ func TestXMPPChangesOutliveTheirDomain(t *testing.T) {
 // TestXMPPSubscriptionNotTakenFromAFailedLink: the error this server makes for
 // a link it cannot open is no answer from the other server.
 func TestXMPPSubscriptionNotTakenFromAFailedLink(t *testing.T) {
-	env := create_xmpp_server_env(t)
 	saved := xmpp_confirm_timeout
 	xmpp_confirm_timeout = 10 * time.Second
 	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	env := create_xmpp_server_env(t)
 
 	alice := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
 	xmpp_subscription_send(alice, "subscribe", mustjid("dave@nowhere.test"))
@@ -536,12 +536,12 @@ func TestXMPPSubscriptionChangeReplacesTheWaitingOne(t *testing.T) {
 // presence is dropped there as from someone the contact does not see, and the
 // contact sees the account offline until its presence next changes.
 func TestXMPPApprovalBeforePresence(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "far.test")
-	remote.answering(true)
 	saved := xmpp_confirm_timeout
 	xmpp_confirm_timeout = 5 * time.Second
 	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "far.test")
+	remote.answering(true)
 	c, err := env.connect(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -575,6 +575,9 @@ func TestXMPPApprovalBeforePresence(t *testing.T) {
 // connection the other server had closed and the ping on the next, whose
 // answer then confirmed a change that never arrived.
 func TestXMPPConfirmationIsOneWrite(t *testing.T) {
+	saved := xmpp_confirm_timeout
+	xmpp_confirm_timeout = time.Second
+	t.Cleanup(func() { xmpp_confirm_timeout = saved })
 	env := create_xmpp_server_env(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -604,9 +607,6 @@ func TestXMPPConfirmationIsOneWrite(t *testing.T) {
 	env.lock.Lock()
 	env.addresses["hold.test"] = listener.Addr().String()
 	env.lock.Unlock()
-	saved := xmpp_confirm_timeout
-	xmpp_confirm_timeout = time.Second
-	t.Cleanup(func() { xmpp_confirm_timeout = saved })
 
 	done := make(chan bool, 1)
 	go func() {
@@ -633,12 +633,12 @@ func TestXMPPConfirmationIsOneWrite(t *testing.T) {
 // the claimed copy is not sent: it went out, and the account's presence after
 // it, to the contact just refused.
 func TestXMPPStaleApprovalNotSent(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "far.test")
-	remote.answering(true)
 	saved := xmpp_confirm_timeout
 	xmpp_confirm_timeout = 5 * time.Second
 	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "far.test")
+	remote.answering(true)
 
 	alice := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
 	carol := mustjid("carol@far.test")
@@ -659,12 +659,12 @@ func TestXMPPStaleApprovalNotSent(t *testing.T) {
 // TestXMPPPresenceOnlyWhileAllowed: the presence after a confirmed approval
 // goes only to a contact who may still see it.
 func TestXMPPPresenceOnlyWhileAllowed(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "far.test")
-	remote.answering(true)
 	saved := xmpp_confirm_timeout
 	xmpp_confirm_timeout = 5 * time.Second
 	t.Cleanup(func() { xmpp_confirm_timeout = saved })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "far.test")
+	remote.answering(true)
 	c, err := env.connect(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "")
 	if err != nil {
 		t.Fatal(err)
@@ -803,11 +803,11 @@ func TestXMPPServerStanzasChecked(t *testing.T) {
 // more domains than it may, checking more often than it may, or sending more
 // than a client's stanza before a domain is authenticated, is ended.
 func TestXMPPDialbackBounded(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "remote.test")
 	saved_claims, saved_limit := xmpp_claims_maximum, rate_limit_dialback.limit
 	xmpp_claims_maximum = 2
 	t.Cleanup(func() { xmpp_claims_maximum, rate_limit_dialback.limit = saved_claims, saved_limit })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
 	kept := func(remote string) bool {
 		xmpp_peers_lock.Lock()
 		defer xmpp_peers_lock.Unlock()
@@ -822,7 +822,7 @@ func TestXMPPDialbackBounded(t *testing.T) {
 		dialing.Unlock()
 		return inner(ctx, domain)
 	}
-	t.Cleanup(func() { xmpp_server_dial = inner })
+	env.restore(func() { xmpp_server_dial = inner })
 	x, err := remote.secured("example.com")
 	if err != nil {
 		t.Fatal(err)
@@ -892,11 +892,11 @@ func TestXMPPDialbackBounded(t *testing.T) {
 // TestXMPPUnprovenLinkHeld: a link no domain is authenticated on is closed
 // once its time to claim one and have it checked has passed.
 func TestXMPPUnprovenLinkHeld(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	remote := env.remote(t, "remote.test")
 	saved := xmpp_negotiate_timeout
 	xmpp_negotiate_timeout = time.Second
 	t.Cleanup(func() { xmpp_negotiate_timeout = saved })
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
 	x, err := remote.secured("example.com")
 	if err != nil {
 		t.Fatal(err)
@@ -913,13 +913,13 @@ func TestXMPPUnprovenLinkHeld(t *testing.T) {
 // under it; through a room elsewhere it is the room's own, asked of as the
 // room and handed to the apps as from it, never as from a friend.
 func TestXMPPInvitationsMediated(t *testing.T) {
-	env := create_xmpp_server_env(t)
-	fake := env.apps(t)
-	fake.friends["u-alice"] = []any{map[string]any{"name": "Friend", "addresses": []any{"xmpp:friend@trusted.test"}}}
 	// The rooms, which do not answer when asked their names.
 	saved := xmpp_query_timeout
 	xmpp_query_timeout = 200 * time.Millisecond
 	t.Cleanup(func() { xmpp_query_timeout = saved })
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.friends["u-alice"] = []any{map[string]any{"name": "Friend", "addresses": []any{"xmpp:friend@trusted.test"}}}
 	a := env.desk(t)
 	invite := func(x *xmpp_conn, room string, reason string) {
 		x.write(`<message xmlns="jabber:server" from="` + room + `" to="alice@example.com" id="` + reason + `"><x xmlns="http://jabber.org/protocol/muc#user"><invite from="friend@trusted.test"><reason>` + reason + `</reason></invite></x></message>`)

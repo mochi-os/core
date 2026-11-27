@@ -10,12 +10,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -40,6 +42,11 @@ type dav_fake_app struct {
 	sequence    int
 	calls       []string
 	arguments   []Map
+	// ranged answers a call naming no objects with those whose stored start
+	// and finish overlap the start and finish it is given, with or without
+	// their content, as an app whose caldav route is paged does. Without it
+	// the range is ignored and every object is a candidate.
+	ranged bool
 }
 
 func new_dav_fake_app(slugs ...string) *dav_fake_app {
@@ -113,10 +120,19 @@ func (f *dav_fake_app) call(function string, args Map) (any, error) {
 			keys = keys[:min(limit, len(keys))]
 		}
 		data, _ := args["data"].(bool)
+		start, starts := args["start"].(int64)
+		finish, finishes := args["finish"].(int64)
 		out := []any{}
 		for _, k := range keys {
 			if names != nil && !wanted[k] {
 				continue
+			}
+			if f.ranged && names == nil {
+				begins, _ := objects[k]["start"].(int64)
+				ends, _ := objects[k]["finish"].(int64)
+				if (finishes && begins >= finish) || (starts && ends <= start) {
+					continue
+				}
 			}
 			row := map[string]any{}
 			for field, value := range objects[k] {
@@ -1159,7 +1175,9 @@ func TestDavListingsAskForContentOnlyWhenNamed(t *testing.T) {
 
 // A rule that recurs every second from 1970 is two billion steps from a query
 // about this week. The query stops walking it when its steps run out, and
-// lists it for the client to read, rather than expanding it.
+// lists it for the client to read, rather than expanding it. The walk is
+// counted in the steps it charges, never timed: the object as stored spends
+// no more than its share of the query's.
 func TestDavCalendarQuerySkipsRunawayRecurrences(t *testing.T) {
 	fake := new_dav_fake_app("main")
 	server := dav_test_server(t, "caldav", fake)
@@ -1187,16 +1205,22 @@ func TestDavCalendarQuerySkipsRunawayRecurrences(t *testing.T) {
 			End:   time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC),
 		}}},
 	}
-	began := time.Now()
 	hits, err := client.QueryCalendar(ctx, "/people/caldav/fp1/calendars/main/", query)
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
-	if elapsed := time.Since(began); elapsed > 5*time.Second {
-		t.Fatalf("query took %s", elapsed)
-	}
 	if len(hits) != 2 {
 		t.Fatalf("hits = %d, want the weekly event and the runaway one", len(hits))
+	}
+	stored, _ := fake.objects["main"]["runaway"]["ics"].(string)
+	cal, err := ical_decode(stored)
+	if err != nil {
+		t.Fatalf("CONTROL: the stored runaway rule does not decode: %v", err)
+	}
+	budget := ical_budget_query
+	listed := dav_query_matches(query, &caldav.CalendarObject{Path: "runaway.ics", Data: cal}, &budget, time.UTC)
+	if spent := ical_budget_query - budget; !listed || spent > ical_budget_object {
+		t.Errorf("THE POINT: the runaway rule spent %d steps, listed %v; want it listed within an object's share of %d", spent, listed, ical_budget_object)
 	}
 }
 
@@ -1957,6 +1981,218 @@ func TestDavCalendarQueryChargesTheMatches(t *testing.T) {
 	} {
 		if status, hits := query(c.prop, c.component); status != c.status || hits != c.hits {
 			t.Errorf("%s: %d with %d hits, want %d with %d", c.name, status, hits, c.status, c.hits)
+		}
+	}
+}
+
+// dav_test_week is the range the paged-query tests ask for, 7 to 14 September
+// 2026, as a calendar-query asking for etags and calendars.
+var (
+	dav_test_week_start  = time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC)
+	dav_test_week_finish = time.Date(2026, 9, 14, 0, 0, 0, 0, time.UTC)
+	dav_test_week_body   = `<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><D:getetag/><C:calendar-data/></D:prop>` +
+		`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="20260907T000000Z" end="20260914T000000Z"/></C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`
+)
+
+func dav_test_week_query() *caldav.CalendarQuery {
+	return &caldav.CalendarQuery{
+		CompRequest: caldav.CalendarCompRequest{Name: ical.CompCalendar, AllProps: true, AllComps: true},
+		CompFilter: caldav.CompFilter{Name: ical.CompCalendar, Comps: []caldav.CompFilter{{
+			Name: ical.CompEvent, Start: dav_test_week_start, End: dav_test_week_finish,
+		}}},
+	}
+}
+
+// dav_test_dated_event is an hour's event at nine on a day of 2026, with a
+// description of size bytes.
+func dav_test_dated_event(uid string, month time.Month, day int, size int) string {
+	start := time.Date(2026, month, day, 9, 0, 0, 0, time.UTC)
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VEVENT\r\nUID:" + uid + "\r\nDTSTAMP:20260901T000000Z\r\n" +
+		"DTSTART:" + start.Format("20060102T150405Z") + "\r\nDTEND:" + start.Add(time.Hour).Format("20060102T150405Z") + "\r\n" +
+		"SUMMARY:Dated\r\nDESCRIPTION:" + strings.Repeat("x", size) + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+// dav_test_range_fake is a calendar of 300 events whose app lists a range's
+// names: 150 in the test's week, 30 its columns place in the week whose
+// calendars do not (the superset an app's columns may answer), and 120 a month
+// later.
+func dav_test_range_fake() (*dav_fake_app, []string) {
+	fake := new_dav_fake_app("main")
+	fake.ranged = true
+	september := time.Date(2026, 9, 8, 9, 0, 0, 0, time.UTC)
+	october := time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC)
+	add := func(name string, columns time.Time, month time.Month) {
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e" + name, "updated": int64(1),
+			"ics": dav_test_dated_event(name, month, 8, 16), "start": columns.Unix(), "finish": columns.Add(time.Hour).Unix()}
+	}
+	var matches []string
+	for i := 0; i < 150; i++ {
+		name := fmt.Sprintf("in%03d", i)
+		add(name, september, time.September)
+		matches = append(matches, name)
+	}
+	for i := 0; i < 30; i++ {
+		add(fmt.Sprintf("decoy%03d", i), september, time.October)
+	}
+	for i := 0; i < 120; i++ {
+		add(fmt.Sprintf("out%03d", i), october, time.October)
+	}
+	return fake, matches
+}
+
+// dav_test_hit_names is the object names a query answered, sorted.
+func dav_test_hit_names(hits []caldav.CalendarObject) []string {
+	names := make([]string, 0, len(hits))
+	for _, hit := range hits {
+		names = append(names, strings.TrimSuffix(path.Base(hit.Path), ".ics"))
+	}
+	sort.Strings(names)
+	return names
+}
+
+// dav_test_objects_calls is the arguments of each dav/objects call the fake
+// answered.
+func dav_test_objects_calls(fake *dav_fake_app) []Map {
+	var out []Map
+	for i, function := range fake.calls {
+		if function == "dav/objects" {
+			out = append(out, fake.arguments[i])
+		}
+	}
+	return out
+}
+
+// On a route declaring its app pages a range, a time-range query lists the
+// range's names first, with no content, then reads their content by name a
+// page at a time, never the objects outside the range, and charges only the
+// matches.
+func TestDavPagedRangeQueryReadsByName(t *testing.T) {
+	fake, matches := dav_test_range_fake()
+	collection := "/people/caldav/fp1/calendars/main/"
+	b, record := dav_test_backend(t, "caldav", fake, "REPORT", collection, dav_test_week_body)
+	b.paged = true
+	hits, err := b.QueryCalendarObjects(context.Background(), collection, dav_test_week_query())
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if got := dav_test_hit_names(hits); !slices.Equal(got, matches) {
+		t.Fatalf("THE POINT: the query answered %d objects, want the %d in the week", len(got), len(matches))
+	}
+	calls := dav_test_objects_calls(fake)
+	if len(calls) == 0 {
+		t.Fatal("the app was asked for nothing")
+	}
+	if record.names[0] != -1 || record.content[0] || calls[0]["start"] == nil || calls[0]["finish"] == nil {
+		t.Errorf("THE POINT: the first call was %v; want the range's names alone, with no content", calls[0])
+	}
+	asked := map[string]bool{}
+	for i := 1; i < len(calls); i++ {
+		if record.names[i] < 1 || record.names[i] > dav_page || !record.content[i] {
+			t.Errorf("THE POINT: call %d named %d objects, content %v; want at most a page, with content", i, record.names[i], record.content[i])
+		}
+		names, _ := calls[i]["names"].([]string)
+		for _, name := range names {
+			asked[name] = true
+		}
+	}
+	if len(calls) != 3 || len(asked) != 180 {
+		t.Errorf("THE POINT: %d calls asked for the content of %d objects; want the names, then the 180 the range lists in two pages", len(calls), len(asked))
+	}
+	for name := range asked {
+		if strings.HasPrefix(name, "out") {
+			t.Errorf("THE POINT: the content of %s, outside the range, was asked for", name)
+			break
+		}
+	}
+	carried := 0
+	for _, hit := range hits {
+		carried += len(hit.Text)
+	}
+	if carried == 0 || b.retained != carried {
+		t.Errorf("THE POINT: %d bytes charged for %d carried by the matches", b.retained, carried)
+	}
+}
+
+// On a route that does not declare it, a time-range query asks the app for
+// the range's candidates with their content in one call, as an app that
+// ignores the range when it lists names alone needs.
+func TestDavRangeQueryOnARouteNotPaged(t *testing.T) {
+	fake, matches := dav_test_range_fake()
+	collection := "/people/caldav/fp1/calendars/main/"
+	b, record := dav_test_backend(t, "caldav", fake, "REPORT", collection, dav_test_week_body)
+	hits, err := b.QueryCalendarObjects(context.Background(), collection, dav_test_week_query())
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if got := dav_test_hit_names(hits); !slices.Equal(got, matches) {
+		t.Fatalf("the query answered %d objects, want the %d in the week", len(got), len(matches))
+	}
+	calls := dav_test_objects_calls(fake)
+	if len(calls) != 1 || record.names[0] != -1 || !record.content[0] || calls[0]["start"] == nil || calls[0]["finish"] == nil {
+		t.Errorf("THE POINT: %d calls, the first naming %d with content %v; want one call for the range's candidates with their content", len(calls), record.names[0], record.content[0])
+	}
+}
+
+// A paged range larger than an answer may hold is refused having read the
+// content of no more than the page that filled it.
+func TestDavPagedRangeQueryStopsWhenFull(t *testing.T) {
+	fake := new_dav_fake_app("main")
+	fake.ranged = true
+	september := time.Date(2026, 9, 8, 9, 0, 0, 0, time.UTC)
+	large := dav_test_dated_event("large", time.September, 8, 1<<20)
+	for i := 0; i < 300; i++ {
+		name := fmt.Sprintf("e%03d", i)
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e", "updated": int64(1), "ics": large,
+			"start": september.Unix(), "finish": september.Add(time.Hour).Unix()}
+	}
+	collection := "/people/caldav/fp1/calendars/main/"
+	b, record := dav_test_backend(t, "caldav", fake, "REPORT", collection, dav_test_week_body)
+	b.paged = true
+	if _, err := b.QueryCalendarObjects(context.Background(), collection, dav_test_week_query()); !errors.Is(err, dav_full) {
+		t.Fatalf("a range past the cap: %v, want the answer refused as full", err)
+	}
+	if record.answered > dav_page {
+		t.Errorf("THE POINT: the app answered %d objects' content for a range full after %d", record.answered, dav_retained_maximum/len(large)+1)
+	}
+}
+
+// The handler takes the route's declaration from the manifest: a ranged query
+// on a caldav route marked paged lists the range's names first, and on one not
+// marked asks for the candidates whole.
+func TestDavHandlerPagesARangeForAPagedRoute(t *testing.T) {
+	dav_auth_env(t)
+	a := &App{id: "calendars"}
+	a.internal = &AppVersion{app: a}
+	fake, matches := dav_test_range_fake()
+	saved := dav_call
+	dav_call = func(user *User, a *App, function string, args Map) (any, error) {
+		return fake.call(function, args)
+	}
+	t.Cleanup(func() { dav_call = saved })
+	token := token_create("u-dav", "calendars", "phone", []string{"dav"}, 0, "caldav/*path", "")
+	for _, paged := range []bool{true, false} {
+		fake.calls, fake.arguments = nil, nil
+		aa := &AppAction{}
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"feature": "caldav", "public": true, "paged": %v}`, paged)), aa); err != nil {
+			t.Fatalf("the route's manifest: %v", err)
+		}
+		aa.name = "caldav/*path"
+		ctx, recorder := dav_test_context("REPORT", "/calendars/caldav/fp-dav/calendars/main/", map[string]string{
+			"Authorization": "Basic " + basic_auth_encode("x", token),
+			"Content-Type":  "application/xml",
+			"Depth":         "1",
+		})
+		ctx.Request.Body = io.NopCloser(strings.NewReader(dav_test_week_body))
+		dav_http_handler(ctx, a, aa)
+		if recorder.Code != http.StatusMultiStatus || strings.Count(recorder.Body.String(), "<href>") != len(matches) {
+			t.Fatalf("paged %v: %d with %d hrefs, want %d", paged, recorder.Code, strings.Count(recorder.Body.String(), "<href>"), len(matches))
+		}
+		calls := dav_test_objects_calls(fake)
+		if len(calls) == 0 {
+			t.Fatalf("paged %v: the app was asked for nothing", paged)
+		}
+		if content, _ := calls[0]["data"].(bool); content == paged {
+			t.Errorf("THE POINT: on a route marked paged %v the first of %d calls asked for content %v", paged, len(calls), content)
 		}
 	}
 }

@@ -410,9 +410,11 @@ func (d *stream_destination) settle() bool {
 // stopped is reset all the same: the end of an answer says only that the far
 // end has finished writing, not that it has stopped reading, and one still
 // reading would otherwise take what had arrived, cleanly ended, for the whole
-// body. Its answer is held to the end already (stream_answer), and a reset
-// touches only the writer. Any other failure resets the stream, and its
-// caller raises: there is no answer to read.
+// body. A reset ends both directions, so the answer keeps what the requester
+// holds of it (stream_answer): all of it when its end halted the write, and a
+// window's worth when the answer filled the window while the body went, the
+// rest lost with the reset - more than any refusal needs. Any other failure
+// resets the stream, and its caller raises: there is no answer to read.
 func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 	if s == nil || s.writer == nil {
 		return 0, fmt.Errorf("stream not open for writing")
@@ -576,27 +578,41 @@ func stream_answer_start(inner io.ReadCloser) *stream_answer {
 }
 
 // arm sets what the end of the answer calls while a body is sent, nil once it
-// is done. An answer that has already ended calls it at once.
+// is done. An answer that has already ended, or already fills the window,
+// calls it at once (pump).
 func (r *stream_answer) arm(halt func()) {
 	if r == nil {
 		return
 	}
 	r.lock.Lock()
 	r.halt = halt
-	ended := errors.Is(r.failed, io.EOF)
+	stop := errors.Is(r.failed, io.EOF) || len(r.held) >= stream_window
 	r.lock.Unlock()
-	if halt != nil && ended {
+	if halt != nil && stop {
 		halt()
 	}
 }
 
 // pump reads the far end's answer as it arrives, while what is held has room
-// and the read side is open, until the far end ends.
+// and the read side is open, until the far end ends. An answer that fills the
+// window while a body is sent halts the write as its end would: the window is
+// room for a go-ahead or a refusal, so a far end that has answered more while
+// the body goes is not taking it, and an end queued behind the rest would
+// never be read, leaving the write to wait out its limit. The same rule gives
+// way on a self-loop (pipe_loop.refuse).
 func (r *stream_answer) pump() {
 	buffer := make([]byte, stream_piece)
 	for {
 		r.lock.Lock()
 		for len(r.held) >= stream_window && !r.closed {
+			if halt := r.halt; halt != nil {
+				r.lock.Unlock()
+				halt()
+				r.lock.Lock()
+				if len(r.held) < stream_window || r.closed {
+					break
+				}
+			}
 			changed := r.changed
 			r.lock.Unlock()
 			<-changed
@@ -721,15 +737,16 @@ var (
 // Create a new stream over /mochi/2/stream (authenticated handshake via claim +
 // open), with content as its first segment. When the recipient entity has
 // several known locations, each is tried in entity_peers_failover order until
-// one completes the handshake.
-func stream(from string, to string, service string, event string, from_app string, services []string, content any) (*Stream, error) {
+// one completes the handshake. ctx carries the caller's payer (remote_payer_context)
+// for a self-loop, whose handler charges its own remote calls to that caller.
+func stream(ctx context.Context, from string, to string, service string, event string, from_app string, services []string, content any) (*Stream, error) {
 	peers := entity_peers_failover_for(from, to)
 	if len(peers) == 0 {
 		return nil, fmt.Errorf("stream unable to determine location of entity %q", to)
 	}
 
 	return stream_failover(peers, func(peer string) (*Stream, error) {
-		return stream_to_peer(context.Background(), peer, from, to, service, event, from_app, services, content)
+		return stream_to_peer(ctx, peer, from, to, service, event, from_app, services, content)
 	})
 }
 

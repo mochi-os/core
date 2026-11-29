@@ -342,7 +342,7 @@ var (
 	// sender cannot refuse every other of its kind.
 	rate_limit_remote_stranger = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
-		limit:   1200,
+		limit:   600,
 		window:  60,
 	}
 
@@ -352,7 +352,7 @@ var (
 	// and the two pools together leave users half of it.
 	rate_limit_remote_strangers = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
-		limit:   1500,
+		limit:   750,
 		window:  60,
 	}
 
@@ -504,7 +504,7 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 // remote_stranger_share is a stranger's share of rate_limit_remote_caller: half
 // a signed-in caller's, so each strangers' pool (rate_limit_remote_stranger)
 // holds two of them while the two pools together stay within half the breaker.
-const remote_stranger_share = 600
+const remote_stranger_share = 300
 
 // remote_target is the key a call's target is charged under: one per entity
 // however the call spells it, since an entity id and its fingerprint dial the

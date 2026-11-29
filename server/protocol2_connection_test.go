@@ -174,17 +174,37 @@ type connection_pair struct {
 	script func(p2p_network.Stream)
 	// handlers counts b's stream handlers still running: they read the
 	// server's own host and id, which the pair puts back only once both
-	// hosts are closed and every handler has returned.
+	// hosts are closed and every handler has returned. A handler is counted
+	// before it starts, under gate, and none starts once closed is set: a
+	// host's Close does not wait for its handlers, so one negotiated just
+	// before it could otherwise begin after the wait and race the restore.
 	handlers sync.WaitGroup
+	gate     sync.Mutex
+	closed   bool
 }
 
 // handle has b answer protocol with handler, counted in p.handlers.
 func (p *connection_pair) handle(protocol p2p_protocol.ID, handler func(p2p_network.Stream)) {
 	p.b.SetStreamHandler(protocol, func(s p2p_network.Stream) {
+		p.gate.Lock()
+		if p.closed {
+			p.gate.Unlock()
+			_ = s.Reset()
+			return
+		}
 		p.handlers.Add(1)
+		p.gate.Unlock()
 		defer p.handlers.Done()
 		handler(s)
 	})
+}
+
+// finish stops new handlers starting and waits for the running ones.
+func (p *connection_pair) finish() {
+	p.gate.Lock()
+	p.closed = true
+	p.gate.Unlock()
+	p.handlers.Wait()
 }
 
 func connection_pair_start(t *testing.T) *connection_pair {
@@ -199,7 +219,7 @@ func connection_pair_start(t *testing.T) *connection_pair {
 	p := &connection_pair{}
 	saved_me, saved_id := net_me, net_id
 	t.Cleanup(func() { net_me, net_id = saved_me, saved_id })
-	t.Cleanup(p.handlers.Wait)
+	t.Cleanup(p.finish)
 	host := func() p2p_host.Host {
 		h, err := p2p.New(p2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 		if err != nil {

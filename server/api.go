@@ -909,7 +909,7 @@ func api_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) 
 		return sl_error(fn, err)
 	}
 
-	s, err := stream(headers["from"], headers["to"], headers["service"], headers["event"], from_app, services, stream_content(sl_decode(args[1])))
+	s, err := stream(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), headers["from"], headers["to"], headers["service"], headers["event"], from_app, services, stream_content(sl_decode(args[1])))
 	if err != nil {
 		// An unreachable peer is a runtime condition, not a caller mistake, and
 		// Starlark cannot catch an error, so the dial reports by value. Validation
@@ -947,7 +947,7 @@ func api_stream_peer(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, err)
 	}
 
-	s, err := stream_to_peer(context.Background(), peer, headers["from"], headers["to"], headers["service"], headers["event"], from_app, services, stream_content(sl_decode(args[2])))
+	s, err := stream_to_peer(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), peer, headers["from"], headers["to"], headers["service"], headers["event"], from_app, services, stream_content(sl_decode(args[2])))
 	if err != nil {
 		// Same contract as mochi.stream: the dial reports by value, because a
 		// raised error is uncatchable in Starlark and an unreachable peer is

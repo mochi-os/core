@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
@@ -134,11 +135,19 @@ func TestRemoteRateLimitCircuitBreaker(t *testing.T) {
 	if rate_limit_remote_entity.limit >= rate_limit_remote.limit {
 		t.Fatalf("the breaker (%d) is not below the app's total (%d), so it can never trip", rate_limit_remote_entity.limit, rate_limit_remote.limit)
 	}
-	if rate_limit_remote_stranger.limit <= rate_limit_remote_caller.limit || rate_limit_remote_stranger.limit >= rate_limit_remote_entity.limit {
-		t.Fatalf("the strangers' pool (%d) must hold more than one caller's share (%d), or one address refuses every other visitor, and less than the breaker (%d), or strangers still fill it", rate_limit_remote_stranger.limit, rate_limit_remote_caller.limit, rate_limit_remote_entity.limit)
+	// Two pools, visitors and senders, each holding more than a stranger's
+	// share, so one address or sender cannot refuse every other of its kind,
+	// and together within half the breaker and half the app's total, so
+	// strangers of both kinds cannot refuse signed-in users.
+	pools := 2
+	if rate_limit_remote_stranger.limit <= remote_stranger_share || pools*rate_limit_remote_stranger.limit > rate_limit_remote_entity.limit/2 {
+		t.Fatalf("each strangers' pool (%d) must hold more than a stranger's share (%d), and the %d pools together at most half the breaker (%d)", rate_limit_remote_stranger.limit, remote_stranger_share, pools, rate_limit_remote_entity.limit)
 	}
-	if rate_limit_remote_strangers.limit <= rate_limit_remote_caller.limit || rate_limit_remote_strangers.limit >= rate_limit_remote.limit {
-		t.Fatalf("the strangers' total (%d) must hold more than one caller's share (%d) and less than the app's total (%d)", rate_limit_remote_strangers.limit, rate_limit_remote_caller.limit, rate_limit_remote.limit)
+	if rate_limit_remote_strangers.limit <= remote_stranger_share || pools*rate_limit_remote_strangers.limit > rate_limit_remote.limit/2 {
+		t.Fatalf("each strangers' total (%d) must hold more than a stranger's share (%d), and the %d together at most half the app's total (%d)", rate_limit_remote_strangers.limit, remote_stranger_share, pools, rate_limit_remote.limit)
+	}
+	if remote_stranger_share >= rate_limit_remote_caller.limit {
+		t.Fatalf("a stranger's share (%d) is no smaller than a signed-in caller's (%d)", remote_stranger_share, rate_limit_remote_caller.limit)
 	}
 
 	// Signed in, as strangers draw on a pool of their own inside the breaker.
@@ -167,8 +176,11 @@ func TestRemoteRateLimitCircuitBreaker(t *testing.T) {
 // address alone, four addresses - four IPv4 hosts, or one IPv6 /62, whose four
 // /64s are four keys - spent the whole of the breaker for app and target, and
 // every signed-in user of market was refused the Comptroller, checkout with
-// them, for the rest of the minute. Strangers draw on a pool of their own
-// inside the breaker, and users keep the rest of it.
+// them, for the rest of the minute. Strangers draw on pools of their own
+// inside the breaker, and users keep the rest of it. Both kinds count: giving
+// visitors and event senders a pool each at the old size let two addresses
+// and two anonymous peers fill the breaker again, so the two pools together
+// are held within half of it.
 func TestRemoteRateLimitStrangersLeaveUsersTheBreaker(t *testing.T) {
 	remote_limit_reset()
 	for _, address := range []string{"[2001:db8:0:0::1]", "[2001:db8:0:1::1]", "[2001:db8:0:2::1]", "[2001:db8:0:3::1]"} {
@@ -182,7 +194,20 @@ func TestRemoteRateLimitStrangersLeaveUsersTheBreaker(t *testing.T) {
 		t.Errorf("a fifth address was answered %v, want the visitors' pool's refusal", refused)
 	}
 
-	room := rate_limit_remote_entity.limit - rate_limit_remote_stranger.limit
+	// Event senders, named and anonymous, each spending all it may.
+	for _, sender := range [][2]string{{"1sender-a", ""}, {"1sender-b", ""}, {"", "12D3KooWa"}, {"", "12D3KooWb"}} {
+		handler := remote_limit_handler("market", sender[0], sender[1])
+		for i := 0; i < rate_limit_remote_caller.limit; i++ {
+			remote_rate_limit(handler, "1comptroller")
+		}
+	}
+	refused = remote_rate_limit(remote_limit_handler("market", "", "12D3KooWc"), "1comptroller")
+	if refused == nil || !strings.Contains(refused.Error(), "per target from senders") {
+		t.Errorf("a fifth sender was answered %v, want the senders' pool's refusal", refused)
+	}
+
+	// Users keep at least half the breaker, whatever the pools are set to.
+	room := rate_limit_remote_entity.limit / 2
 	for i := 0; i < room; i++ {
 		if reason := remote_rate_limit(remote_limit_user("market", "u-"+strconv.Itoa(i/100)), "1comptroller"); reason != nil {
 			t.Fatalf("THE POINT: signed-in call %d of the %d strangers cannot take was refused (%v)", i+1, room, reason)
@@ -195,14 +220,17 @@ func TestRemoteRateLimitStrangersLeaveUsersTheBreaker(t *testing.T) {
 // the app's total, which every user of the app draws on for every target.
 func TestRemoteRateLimitStrangersLeaveUsersTheTotal(t *testing.T) {
 	remote_limit_reset()
-	visitor := remote_limit_visitor("people", "203.0.113.9")
-	for target := 0; target <= rate_limit_remote.limit/rate_limit_remote_caller.limit; target++ {
-		for i := 0; i < rate_limit_remote_caller.limit; i++ {
-			remote_rate_limit(visitor, "1person"+strconv.Itoa(target))
+	// An address and a sender, each spending all it may on target after target.
+	for _, stranger := range []*sl.Thread{remote_limit_visitor("people", "203.0.113.9"), remote_limit_handler("people", "", "12D3KooWa")} {
+		for target := 0; target <= rate_limit_remote.limit/remote_stranger_share; target++ {
+			for i := 0; i < rate_limit_remote_caller.limit; i++ {
+				remote_rate_limit(stranger, "1person"+strconv.Itoa(target))
+			}
 		}
 	}
 
-	room := rate_limit_remote.limit - rate_limit_remote_strangers.limit
+	// Users keep at least half the app's total, whatever the pools are set to.
+	room := rate_limit_remote.limit / 2
 	for i := 0; i < room; i++ {
 		if reason := remote_rate_limit(remote_limit_user("people", "u-"+strconv.Itoa(i/100)), "1other"+strconv.Itoa(i/500)); reason != nil {
 			t.Fatalf("THE POINT: signed-in call %d of the %d strangers cannot take was refused (%v)", i+1, room, reason)
@@ -329,10 +357,10 @@ func TestRemoteRateLimitReportsTheEnforcedNumber(t *testing.T) {
 			return nil
 		}},
 		{"strangers per app", rate_limit_remote_strangers, func(th *sl.Thread) error {
-			// Spread over targets, each well inside its own pool.
+			// Spread over targets, each inside a stranger's share.
 			visitor := remote_limit_visitor("people", "192.0.2.1")
 			for i := 0; i < rate_limit_remote_strangers.limit+1; i++ {
-				if reason := remote_rate_limit(visitor, "1entity"+strconv.Itoa(i/500)); reason != nil {
+				if reason := remote_rate_limit(visitor, "1entity"+strconv.Itoa(i/(remote_stranger_share/2))); reason != nil {
 					return reason
 				}
 			}
@@ -358,6 +386,26 @@ func TestRemoteRateLimitReportsTheEnforcedNumber(t *testing.T) {
 				t.Errorf("refusal is %v but the enforced limit is %s; the message must name the limit actually applied", reason, want)
 			}
 		})
+	}
+}
+
+// TestRemoteRateLimitReportsTheStrangersShare: a stranger is held to half a
+// caller's share of a target, and its refusal names that half, not the
+// signed-in caller's figure the limiter carries.
+func TestRemoteRateLimitReportsTheStrangersShare(t *testing.T) {
+	remote_limit_reset()
+	visitor := remote_limit_visitor("people", "192.0.2.1")
+	for i := 0; i < remote_stranger_share; i++ {
+		if reason := remote_rate_limit(visitor, "1victim"); reason != nil {
+			t.Fatalf("CONTROL: a stranger's call %d of its %d was refused (%v)", i+1, remote_stranger_share, reason)
+		}
+	}
+	reason := remote_rate_limit(visitor, "1victim")
+	if reason == nil {
+		t.Fatalf("THE POINT: a stranger's call %d was allowed; its share is %d", remote_stranger_share+1, remote_stranger_share)
+	}
+	if want := strconv.Itoa(remote_stranger_share) + " remote calls per minute per target and caller"; !strings.Contains(reason.Error(), want) {
+		t.Errorf("refusal is %v, want it to name %q", reason, want)
 	}
 }
 
@@ -494,7 +542,7 @@ func TestRemoteRateLimitAnonymousSendersShareNoShare(t *testing.T) {
 	remote_limit_reset()
 	t.Cleanup(remote_limit_reset)
 	spender := remote_limit_handler("market", "", "12D3KooWspender")
-	for i := 0; i < rate_limit_remote_caller.limit; i++ {
+	for i := 0; i < remote_stranger_share; i++ {
 		if reason := remote_rate_limit(spender, "1comptroller"); reason != nil {
 			t.Fatalf("CONTROL: call %d of the share refused: %v", i+1, reason)
 		}
@@ -520,7 +568,7 @@ func TestRemoteRateLimitLoopbackCarriesTheCaller(t *testing.T) {
 		return t
 	}
 	first := handler("203.0.113.9")
-	for i := 0; i < rate_limit_remote_caller.limit; i++ {
+	for i := 0; i < remote_stranger_share; i++ {
 		if reason := remote_rate_limit(first, "1person"); reason != nil {
 			t.Fatalf("CONTROL: call %d of the share refused: %v", i+1, reason)
 		}
@@ -530,6 +578,65 @@ func TestRemoteRateLimitLoopbackCarriesTheCaller(t *testing.T) {
 	}
 	if payer := remote_caller(first); payer.key != "address 203.0.113.9" || payer.pool != "visitors" {
 		t.Errorf("THE POINT: the loopback event was charged to %+v, not the visitor whose request it is", payer)
+	}
+}
+
+// TestLoopbacksCarryTheCaller: every way an app opens a stream to an entity
+// on this server - mochi.stream, mochi.stream.peer and mochi.remote.request,
+// as well as mochi.remote.stream - raises its event with the caller whose
+// request it is, so the handler's remote calls are that caller's and not the
+// event sender's, a stranger's pool any remote sender can fill.
+func TestLoopbacksCarryTheCaller(t *testing.T) {
+	entity := upload_entity(t)
+	saved := net_id
+	net_id = "12D3KooWself"
+	t.Cleanup(func() { net_id = saved })
+	payers := make(chan *remote_payer, 1)
+	test_service(t, "uploadtest", "payer", func(e *Event) {
+		payers <- e.payer
+		e.stream.write(map[string]any{"status": "200"})
+	})
+	caller := func() *sl.Thread {
+		thread := remote_limit_visitor("market", "203.0.113.9")
+		thread.SetLocal("owner", &User{UID: "u-uploads", Identity: &Entity{ID: entity}})
+		thread.SetLocal("user", &User{UID: "u-uploads", Identity: &Entity{ID: entity}})
+		return thread
+	}
+	headers := func() *sl.Dict {
+		d := sl.NewDict(4)
+		_ = d.SetKey(sl.String("from"), sl.String(entity))
+		_ = d.SetKey(sl.String("to"), sl.String(entity))
+		_ = d.SetKey(sl.String("service"), sl.String("uploadtest"))
+		_ = d.SetKey(sl.String("event"), sl.String("payer"))
+		return d
+	}
+	for name, open := range map[string]func(*sl.Thread) (sl.Value, error){
+		"mochi.stream": func(th *sl.Thread) (sl.Value, error) {
+			return api_stream(th, sl.NewBuiltin("mochi.stream", api_stream), sl.Tuple{headers(), sl.NewDict(0)}, nil)
+		},
+		"mochi.stream.peer": func(th *sl.Thread) (sl.Value, error) {
+			return api_stream_peer(th, sl.NewBuiltin("mochi.stream.peer", api_stream_peer), sl.Tuple{sl.String(net_id), headers(), sl.NewDict(0)}, nil)
+		},
+		"mochi.remote.request": func(th *sl.Thread) (sl.Value, error) {
+			return api_remote_request(th, sl.NewBuiltin("mochi.remote.request", api_remote_request), sl.Tuple{sl.String(entity), sl.String("uploadtest"), sl.String("payer"), sl.NewDict(0), sl.String(net_id)}, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote_limit_reset()
+			thread := caller()
+			want := remote_caller(thread)
+			if _, err := open(thread); err != nil {
+				t.Fatalf("CONTROL: %s to an entity on this server failed: %v", name, err)
+			}
+			select {
+			case payer := <-payers:
+				if payer == nil || *payer != want {
+					t.Errorf("THE POINT: %s raised its event with payer %+v, want the caller %+v", name, payer, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("CONTROL: %s raised no event within 5 s", name)
+			}
+		})
 	}
 }
 

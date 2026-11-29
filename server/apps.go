@@ -1085,7 +1085,7 @@ var app_publisher_open = func(id, peer, event string, request map[string]any) (*
 		}
 		return stream_to_peer(context.Background(), target, "", id, "publisher", event, "", nil, request)
 	}
-	s, err := stream("", id, "publisher", event, "", nil, request)
+	s, err := stream(context.Background(), "", id, "publisher", event, "", nil, request)
 	if err != nil {
 		// Cold-start fallback: a freshly installed server has no directory
 		// yet, so it asks the project's publisher for the apps it needs.

@@ -325,7 +325,7 @@ func api_remote_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 
 	// Create stream
 	from := user.Identity.ID
-	s, err := stream_to_peer(context.Background(), peer, from, entity_id, service, event, from_app, services, stream_content(sl_decode(payload)))
+	s, err := stream_to_peer(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), peer, from, entity_id, service, event, from_app, services, stream_content(sl_decode(payload)))
 	if err != nil {
 		return sl_encode(map[string]any{"error": err.Error(), "code": 502, "transport": true}), nil
 	}

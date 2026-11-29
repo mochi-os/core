@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,6 +134,45 @@ func TestYamuxRefusedUploadAnswersAtOnce(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestYamuxAnswerPastTheWindowAnswersAtOnce: a far end that answers more than
+// the requester's read-ahead window without reading the upload, then ends,
+// queues the end behind what the requester holds no room for. Each writer
+// must still answer False at once, not wait out its limit and raise, and the
+// answer must be there to read or fail, not hang.
+func TestYamuxAnswerPastTheWindowAnswersAtOnce(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 4 << 20
+	pad := stream_window + 64<<10
+	for writer, write := range yamux_writers(t, size, 4*time.Second) {
+		t.Run(writer, func(t *testing.T) {
+			test_service(t, "uploadtest", "upload", func(e *Event) {
+				e.stream.write(map[string]any{"status": "403", "pad": strings.Repeat("p", pad)})
+			})
+			s := yamux_upload(t, entity)
+			time.Sleep(300 * time.Millisecond)
+
+			started := time.Now()
+			value, err := write(s)
+			waited := time.Since(started)
+			if err != nil {
+				t.Fatalf("THE POINT: %s raised %v after %v; an answer past the window must halt the write, which answers False", writer, err, waited)
+			}
+			if value != sl.False {
+				t.Errorf("THE POINT: %s answered %v, want False", writer, value)
+			}
+			if waited > time.Second {
+				t.Errorf("THE POINT: %s waited %v behind an answer past the window", writer, waited)
+			}
+			read := time.Now()
+			var answer map[string]any
+			_ = s.read_within(&answer, 2*time.Second)
+			if time.Since(read) > 3*time.Second {
+				t.Errorf("reading the answer took %v; it must end, read or failed, once the write is halted", time.Since(read))
+			}
+		})
 	}
 }
 

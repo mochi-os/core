@@ -23,12 +23,20 @@ func timeToStr(time time.Time) string {
 	return time.UTC().Format(DateTimeFormat)
 }
 
+// Changed for Mochi: a local date or date-time is a reading on loc's clock,
+// placed after a gap the zone skips it in (Wall).
 func strToTimeInLoc(str string, loc *time.Location) (time.Time, error) {
-	if len(str) == len(DateFormat) {
-		return time.ParseInLocation(DateFormat, str, loc)
-	}
-	if len(str) == len(LocalDateTimeFormat) {
-		return time.ParseInLocation(LocalDateTimeFormat, str, loc)
+	if len(str) == len(DateFormat) || len(str) == len(LocalDateTimeFormat) {
+		layout := DateFormat
+		if len(str) == len(LocalDateTimeFormat) {
+			layout = LocalDateTimeFormat
+		}
+		t, err := time.ParseInLocation(layout, str, time.UTC)
+		if err != nil {
+			return t, err
+		}
+		hour, minute, second := t.Clock()
+		return Wall(t.Year(), t.Month(), t.Day(), hour, minute, second, 0, loc), nil
 	}
 	// date-time format carries zone info
 	return time.Parse(DateTimeFormat, str)

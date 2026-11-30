@@ -4448,7 +4448,7 @@ func TestReadingKeepsASkippedReading(t *testing.T) {
 	}{
 		// New York skips 02:00-03:00 on 10 March 2024.
 		{zone: "America/New_York", start: time.Date(2024, 3, 8, 2, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC), days: 4},
-		// Havana skips midnight on 10 March 2024, so the reading resolves to the day before.
+		// Havana skips midnight on 10 March 2024, so the reading is placed after the gap, at 01:30.
 		{zone: "America/Havana", start: time.Date(2024, 3, 8, 0, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 10, 0, 30, 0, 0, time.UTC), days: 4},
 		// London repeats 01:00-02:00 on 27 October 2024 and skips 01:00-02:00 on 31 March.
 		{zone: "Europe/London", start: time.Date(2024, 3, 30, 1, 30, 0, 0, time.UTC), skipped: time.Date(2024, 3, 31, 1, 30, 0, 0, time.UTC), repeated: time.Date(2024, 10, 27, 1, 30, 0, 0, time.UTC), days: 220},
@@ -4462,7 +4462,7 @@ func TestReadingKeepsASkippedReading(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := func(reading time.Time) time.Time {
-			return time.Date(reading.Year(), reading.Month(), reading.Day(), reading.Hour(), reading.Minute(), reading.Second(), 0, zone)
+			return Wall(reading.Year(), reading.Month(), reading.Day(), reading.Hour(), reading.Minute(), reading.Second(), 0, zone)
 		}
 		option := ROption{Freq: DAILY, Count: c.days, Dtstart: in(c.start)}
 		if c.setpos {
@@ -4503,8 +4503,8 @@ func TestReadingKeepsASkippedReading(t *testing.T) {
 
 // Changed for Mochi: a rule whose start is written at a reading its zone
 // skips takes its times of day, weekday and days from that reading, not from
-// the time it resolved to: New York's 02:30 on 10 March 2024 resolves to 01:30,
-// and Havana's Sunday 00:30 to Saturday 23:30.
+// the time it resolved to: New York's 02:30 on 10 March 2024 is placed after
+// the gap at 03:30, and Havana's 00:30 that day at 01:30 (Wall).
 func TestRuleStartsFromItsWrittenReading(t *testing.T) {
 	cases := []struct {
 		zone    string
@@ -4529,7 +4529,7 @@ func TestRuleStartsFromItsWrittenReading(t *testing.T) {
 			t.Fatal(err)
 		}
 		in := func(reading time.Time) time.Time {
-			return time.Date(reading.Year(), reading.Month(), reading.Day(), reading.Hour(), reading.Minute(), reading.Second(), 0, zone)
+			return Wall(reading.Year(), reading.Month(), reading.Day(), reading.Hour(), reading.Minute(), reading.Second(), 0, zone)
 		}
 		option := c.option
 		option.Dtstart = in(c.reading)
@@ -4549,6 +4549,84 @@ func TestRuleStartsFromItsWrittenReading(t *testing.T) {
 		r.DTStart(time.Date(2024, 6, 1, 9, 0, 0, 0, zone))
 		if got := r.All(); len(got) == 0 || got[0].Hour() != 9 {
 			t.Errorf("%s: after a new start the rule falls at %v", c.zone, got)
+		}
+	}
+}
+
+// Changed for Mochi: two readings a rule builds on the day its zone skips one
+// of them keep an occurrence each, the skipped one placed after the gap
+// (Wall), and only the skipped one carries a reading. Placed before the gap,
+// New York's 02:30 on 10 March 2024 fell on the 01:30 the rule also builds,
+// one of the two was dropped as its duplicate, and the survivor, written at
+// 01:30, was labelled 02:30.
+func TestTwoReadingsOfOneDayKeepTheirOccurrences(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	early := time.Date(2024, 3, 10, 6, 30, 0, 0, time.UTC) // 01:30 EST, which exists
+	late := time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC)  // 02:30, skipped: 03:30 EDT
+	options := map[string]ROption{
+		"daily":    {Freq: DAILY, Byhour: []int{1, 2}, Byminute: []int{30}, Dtstart: time.Date(2024, 3, 9, 1, 30, 0, 0, zone), Until: time.Date(2024, 3, 10, 12, 0, 0, 0, time.UTC)},
+		"bysetpos": {Freq: DAILY, Byhour: []int{1, 2}, Byminute: []int{30}, Bysetpos: []int{1, 2}, Dtstart: time.Date(2024, 3, 9, 1, 30, 0, 0, zone), Until: time.Date(2024, 3, 10, 12, 0, 0, 0, time.UTC)},
+	}
+	for name, option := range options {
+		r, err := NewRRule(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var day []time.Time
+		for _, occurrence := range r.All() {
+			if occurrence.UTC().Day() == 10 {
+				day = append(day, occurrence.UTC())
+			}
+		}
+		if !timesEqual(day, []time.Time{early, late}) {
+			t.Errorf("THE POINT: %s: 10 March's occurrences %v, want %v and %v", name, day, early, late)
+		}
+		if reading, ok := r.Reading(early); ok {
+			t.Errorf("THE POINT: %s: the 01:30 occurrence, which reads as built, has reading %v", name, reading)
+		}
+		if reading, ok := r.Reading(late); !ok || !reading.Equal(time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC)) {
+			t.Errorf("THE POINT: %s: the skipped occurrence has reading %v, %v; want 02:30", name, reading, ok)
+		}
+	}
+}
+
+// Changed for Mochi: Wall places a reading its zone skips after the gap, and
+// one it repeats at its first occurrence, as RFC 5545 3.3.5 says, in every
+// zone: time.Date takes the second east of UTC. Every other reading is placed
+// as time.Date places it.
+func TestWallPlacesASkippedReadingAfterTheGap(t *testing.T) {
+	newYork, _ := time.LoadLocation("America/New_York")
+	havana, _ := time.LoadLocation("America/Havana")
+	apia, _ := time.LoadLocation("Pacific/Apia")
+	london, _ := time.LoadLocation("Europe/London")
+	berlin, _ := time.LoadLocation("Europe/Berlin")
+	sydney, _ := time.LoadLocation("Australia/Sydney")
+	saoPaulo, _ := time.LoadLocation("America/Sao_Paulo")
+	cases := []struct {
+		name string
+		got  time.Time
+		want time.Time
+	}{
+		{"a skipped reading", Wall(2024, 3, 10, 2, 30, 0, 0, newYork), time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC)},
+		{"the first second of the gap", Wall(2024, 3, 10, 2, 0, 0, 0, newYork), time.Date(2024, 3, 10, 7, 0, 0, 0, time.UTC)},
+		{"a skipped midnight", Wall(2024, 3, 10, 0, 0, 0, 0, havana), time.Date(2024, 3, 10, 5, 0, 0, 0, time.UTC)},
+		{"a skipped day", Wall(2011, 12, 30, 12, 0, 0, 0, apia), time.Date(2011, 12, 30, 22, 0, 0, 0, time.UTC)},
+		{"a repeated reading, the first", Wall(2024, 11, 3, 1, 30, 0, 0, newYork), time.Date(2024, 11, 3, 5, 30, 0, 0, time.UTC)},
+		{"a repeated reading east of UTC, the first", Wall(2024, 10, 27, 1, 30, 0, 0, london), time.Date(2024, 10, 27, 0, 30, 0, 0, time.UTC)},
+		{"a repeated reading in central Europe, the first", Wall(2024, 10, 27, 2, 30, 0, 0, berlin), time.Date(2024, 10, 27, 0, 30, 0, 0, time.UTC)},
+		{"a repeated reading south of the equator, the first", Wall(2024, 4, 7, 2, 30, 0, 0, sydney), time.Date(2024, 4, 6, 15, 30, 0, 0, time.UTC)},
+		{"a repeated midnight hour, the first", Wall(2018, 2, 17, 23, 30, 0, 0, saoPaulo), time.Date(2018, 2, 18, 1, 30, 0, 0, time.UTC)},
+		{"the hour after a repeated one", Wall(2024, 10, 27, 2, 30, 0, 0, london), time.Date(2024, 10, 27, 2, 30, 0, 0, time.UTC)},
+		{"the hour before a repeated one", Wall(2024, 10, 27, 0, 30, 0, 0, london), time.Date(2024, 10, 26, 23, 30, 0, 0, time.UTC)},
+		{"an ordinary reading", Wall(2024, 3, 11, 2, 30, 0, 0, newYork), time.Date(2024, 3, 11, 6, 30, 0, 0, time.UTC)},
+		{"components carried", Wall(2024, 3, 9, 26, 30, 0, 0, newYork), time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC)},
+	}
+	for _, c := range cases {
+		if !c.got.Equal(c.want) {
+			t.Errorf("THE POINT: %s: %v, want %v", c.name, c.got.UTC(), c.want)
 		}
 	}
 }

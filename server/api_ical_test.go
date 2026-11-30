@@ -1159,10 +1159,89 @@ func ical_test_listed(t *testing.T, text string, loc *time.Location) []string {
 	return out
 }
 
+// A reading New York skips is placed after the gap wherever it is written, as
+// RFC 5545 3.3.5 says: an event at 02:30 on 10 March 2024 starts at 03:30
+// (07:30 UTC), listed with its reading, and a series whose UNTIL is that 02:30
+// keeps its occurrence
+// then. Read with the offset after the gap, the event started at 01:30 and the
+// UNTIL fell an hour before the occurrence it names, which was lost.
+func TestIcalInstancesPlaceASkippedReadingAfterTheGap(t *testing.T) {
+	newyork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ical_test_events(
+		"UID:once\r\nDTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:PT30M",
+		"UID:until\r\nDTSTART;TZID=America/New_York:20240308T023000\r\nDURATION:PT30M\r\nRRULE:FREQ=DAILY;UNTIL=20240310T023000",
+	)
+	want := []string{
+		"once 2024-03-10T07:30:00Z 20240310T023000 ",
+		"until 2024-03-08T07:30:00Z  ",
+		"until 2024-03-09T07:30:00Z  ",
+		"until 2024-03-10T07:30:00Z 20240310T023000 ",
+	}
+	if got := ical_test_listed(t, text, newyork); !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A reading London repeats when its clocks go back is its first occurrence, as
+// RFC 5545 3.3.5 says: 01:30 on 27 October 2024 in summer time, 00:30 UTC, for
+// an event and for a series' occurrence that day. It was the second, at 01:30
+// UTC, which is where Go places a repeated reading east of UTC.
+func TestIcalInstancesPlaceARepeatedReadingAtItsFirst(t *testing.T) {
+	cal, err := ical_decode(ical_test_events(
+		"UID:once\r\nDTSTART;TZID=Europe/London:20241027T013000\r\nDURATION:PT15M",
+		"UID:daily\r\nDTSTART;TZID=Europe/London:20241026T013000\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;COUNT=3",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, value := range ical_instances(cal, time.Date(2024, 10, 20, 0, 0, 0, 0, time.UTC), time.Date(2024, 11, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+		instance := value.(map[string]any)
+		got = append(got, fmt.Sprintf("%s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339)))
+	}
+	sort.Strings(got)
+	want := []string{
+		"daily 2024-10-26T00:30:00Z",
+		"daily 2024-10-27T00:30:00Z",
+		"daily 2024-10-28T01:30:00Z",
+		"once 2024-10-27T00:30:00Z",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A rule building 01:30 and 02:30 on the day New York skips 02:00-03:00 lists
+// both, the skipped 02:30 after the gap at 03:30, and only that one carries a
+// reading. Placed before the gap, 02:30 fell on the 01:30 the rule also builds,
+// one of the two was dropped as its duplicate, and the 01:30 kept was listed
+// with the reading 02:30, so an override moved it from the wrong reading.
+func TestIcalInstancesListBothReadingsOfASkippedDay(t *testing.T) {
+	newyork, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := ical_test_events("UID:two\r\nDTSTART;TZID=America/New_York:20240309T013000\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;BYHOUR=1,2;BYMINUTE=30;COUNT=6")
+	want := []string{
+		"two 2024-03-09T06:30:00Z  ",
+		"two 2024-03-09T07:30:00Z  ",
+		"two 2024-03-10T06:30:00Z  ",
+		"two 2024-03-10T07:30:00Z 20240310T023000 ",
+		"two 2024-03-11T05:30:00Z  ",
+		"two 2024-03-11T06:30:00Z  ",
+	}
+	if got := ical_test_listed(t, text, newyork); !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 // A series whose start is written at a reading its zone skips is expanded
 // from that reading: New York's 02:30 on 10 March 2024, which the clocks skip,
-// keeps 02:30 every week after, where it fell at 01:30, and Havana's skipped
-// midnight keeps its Sunday, where it fell on Saturday at 23:30.
+// is placed after the gap, at 03:30 (RFC 5545 3.3.5), and keeps 02:30 every
+// week after; Havana's skipped midnight, placed at 01:30, keeps its Sunday.
 func TestIcalInstancesExpandASkippedStartFromItsReading(t *testing.T) {
 	newyork, err := time.LoadLocation("America/New_York")
 	if err != nil {
@@ -1173,9 +1252,9 @@ func TestIcalInstancesExpandASkippedStartFromItsReading(t *testing.T) {
 		"UID:havana\r\nDTSTART;TZID=America/Havana:20240310T003000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=2",
 	)
 	want := []string{
-		"havana 2024-03-10T04:30:00Z 20240310T003000 ",
+		"havana 2024-03-10T05:30:00Z 20240310T003000 ",
 		"havana 2024-03-17T04:30:00Z  ",
-		"ny 2024-03-10T06:30:00Z 20240310T023000 ",
+		"ny 2024-03-10T07:30:00Z 20240310T023000 ",
 		"ny 2024-03-17T06:30:00Z  ",
 		"ny 2024-03-24T06:30:00Z  ",
 	}
@@ -1214,15 +1293,16 @@ func TestIcalInstancesCarryTheReadingASkippedOccurrenceIsWrittenAt(t *testing.T)
 	)
 	got := ical_test_listed(t, text, newyork)
 	want := map[string]string{
-		// The rule's own occurrence on the skipped day.
-		"rule 2024-03-10T06:30:00Z": "20240310T023000 ",
+		// The rule's own occurrence on the skipped day, placed after the
+		// gap.
+		"rule 2024-03-10T07:30:00Z": "20240310T023000 ",
 		// An extra date and an override written at skipped readings.
-		"extra 2024-03-10T06:45:00Z":    "20240310T024500 ",
-		"override 2024-03-10T06:15:00Z": "20240310T021500 ",
+		"extra 2024-03-10T07:45:00Z":    "20240310T024500 ",
+		"override 2024-03-10T07:15:00Z": "20240310T021500 ",
 		// Moved an hour on from 02:30 as written, to 03:30, which exists.
 		"following 2024-03-10T07:30:00Z": " ",
 		// Moved an hour on from 01:30 onto the skipped 02:30.
-		"onto 2024-03-10T06:30:00Z": "20240310T023000 ",
+		"onto 2024-03-10T07:30:00Z": "20240310T023000 ",
 		// Named at the skipped 02:30 and moved to 03:30: an hour, not two.
 		"named 2024-03-10T07:30:00Z": " ",
 		"named 2024-03-11T07:30:00Z": " ",

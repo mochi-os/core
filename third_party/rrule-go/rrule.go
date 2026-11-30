@@ -174,7 +174,10 @@ func (r *RRule) Reading(occurrence time.Time) (reading time.Time, ok bool) {
 
 // Changed for Mochi: built records the reading an occurrence was built at
 // when the time it resolved to reads otherwise. A reading that exists, or
-// that the clocks repeat, reads as it was built and is not kept.
+// that the clocks repeat, reads as it was built and is not kept. A skipped
+// reading is placed after the gap (Wall), so the only other reading built at
+// its time is a later one that reads as written, such as the 03:30 after a
+// skipped 02:30, which records nothing: the skipped one's reading stands.
 func (r *RRule) built(occurrence time.Time, year int, month time.Month, day, hour, minute, second, nanosecond int) {
 	y, m, d := occurrence.Date()
 	h, mi, s := occurrence.Clock()
@@ -933,11 +936,11 @@ func (iterator *rIterator) generate() {
 				timeTemp := iterator.timeset[timepos]
 				dateYear, dateMonth, dateDay := iterator.ii.firstyday.AddDate(0, 0, i).Date()
 				tempHour, tempMinute, tempSecond := timeTemp.Clock()
-				res := time.Date(dateYear, dateMonth, dateDay,
+				// Changed for Mochi: a reading the zone skips is placed after
+				// the gap (Wall) and kept; see Reading.
+				res := Wall(dateYear, dateMonth, dateDay,
 					tempHour, tempMinute, tempSecond,
 					timeTemp.Nanosecond(), timeTemp.Location())
-				// Changed for Mochi: a reading the zone skips is kept; see
-				// Reading.
 				r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
 				if !timeContains(poslist, res) {
 					poslist = append(poslist, res)
@@ -977,11 +980,11 @@ func (iterator *rIterator) generate() {
 					}
 					tally(&counts.work, 1)
 					tempHour, tempMinute, tempSecond := timeTemp.Clock()
-					res := time.Date(dateYear, dateMonth, dateDay,
+					// Changed for Mochi: a reading the zone skips is placed
+					// after the gap (Wall) and kept; see Reading.
+					res := Wall(dateYear, dateMonth, dateDay,
 						tempHour, tempMinute, tempSecond,
 						timeTemp.Nanosecond(), timeTemp.Location())
-					// Changed for Mochi: a reading the zone skips is kept;
-					// see Reading.
 					r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
 					if !r.until.IsZero() && res.After(r.until) {
 						r.len = iterator.total

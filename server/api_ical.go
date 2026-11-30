@@ -548,10 +548,10 @@ func ical_recurrence(comp *ical.Component, start time.Time, loc *time.Location) 
 		if value := comp.Props.Get(ical.PropRecurrenceRule).Value; ical_rule_part(value, "UNTIL") != "" {
 			if located, err := rrule.StrToROptionInLocation(value, start.Location()); err == nil && !located.Until.IsZero() {
 				option.Until = located.Until
-				// The date as written: its midnight can be one the zone skips,
-				// which resolves to the day before.
+				// The date as written, to its end in the series' zone, a
+				// reading it skips placed after the gap (rrule.Wall).
 				if date, err := time.Parse("20060102", ical_rule_part(value, "UNTIL")); err == nil {
-					option.Until = time.Date(date.Year(), date.Month(), date.Day(), 23, 59, 59, 0, start.Location())
+					option.Until = rrule.Wall(date.Year(), date.Month(), date.Day(), 23, 59, 59, 0, start.Location())
 				}
 			}
 		}
@@ -604,7 +604,7 @@ func ical_skipped(value string, t time.Time) (time.Time, bool) {
 	reading, err := time.ParseInLocation("20060102T150405", value, time.UTC)
 	if err != nil {
 		// A date is read at its midnight, which a zone that skips
-		// midnight resolves to the day before.
+		// midnight places after the gap, later in the day.
 		reading, err = time.ParseInLocation("20060102", value, time.UTC)
 	}
 	if err != nil || ical_wall(t).Equal(reading) {
@@ -619,7 +619,8 @@ const ical_reading_format = "20060102T150405"
 
 // ical_written marks an occurrence listed at a reading its zone skips with
 // what it is written at: a timed one's reading, and a whole-day one's date,
-// which its start, the day's midnight resolved, reads as the day before.
+// whose midnight its zone skips, so that its start, placed after the gap,
+// reads later that day.
 func ical_written(instance map[string]any, reading time.Time, skipped bool) {
 	if !skipped {
 		return
@@ -1165,7 +1166,7 @@ func (f *ical_future) move(occurrence, reading time.Time) (time.Time, time.Time)
 	moved := time.Date(year, month, day+f.days, hour, minute, second+f.clock, reading.Nanosecond(), time.UTC)
 	year, month, day = moved.Date()
 	hour, minute, second = moved.Clock()
-	return time.Date(year, month, day, hour, minute, second, moved.Nanosecond(), occurrence.Location()), moved
+	return rrule.Wall(year, month, day, hour, minute, second, moved.Nanosecond(), occurrence.Location()), moved
 }
 
 // ical_overrides sorts a series' overrides, their times read in loc: single
@@ -2204,8 +2205,9 @@ func api_ical_format(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // {start, finish}, the TZID each end of a timed occurrence was written in,
 // "UTC" for a value in UTC form, "" for a floating value. reading is the clock
 // reading, YYYYMMDDTHHMMSS, a timed occurrence's start is written at when its
-// zone skips that reading, so that start reads otherwise there (New York's
-// 02:30 on 10 March 2024 is listed at 01:30 with reading 20240310T023000);
+// zone skips that reading, so that start reads otherwise there: it is placed
+// after the gap, as RFC 5545 3.3.5 says (New York's 02:30 on 10 March 2024 is
+// listed at 07:30Z, 03:30 EDT, with reading 20240310T023000);
 // it is absent for every other occurrence. A whole-day occurrence's date is
 // the one it is written at, where its zone skips that midnight too. A series
 // is expanded from the readings it is written at, and an override for this

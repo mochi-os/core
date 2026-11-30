@@ -330,6 +330,7 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 		if comp.Name == ical.CompTimezone {
 			return
 		}
+		var started *time.Location
 		for key, props := range comp.Props {
 			for i := range props {
 				prop := &props[i]
@@ -355,8 +356,21 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 				}
 				prop.Value = strings.Join(values, ",")
 				prop.Params.Del(ical.ParamTimezoneID)
+				if key == ical.PropDateTimeStart && strings.HasSuffix(prop.Value, "Z") {
+					started = fixed
+				}
 			}
 			comp.Props[key] = props
+		}
+		// A start now in UTC takes its rule's end with it: an UNTIL without Z
+		// is a time on the start's clock, and a date runs to the end of that
+		// day there (ical_recurrence), so each is read at the zone's offset,
+		// not in UTC, where it would lose or add the last occurrence.
+		if started != nil {
+			rules := comp.Props[ical.PropRecurrenceRule]
+			for i := range rules {
+				rules[i].Value = ical_until_fixed(rules[i].Value, started)
+			}
 		}
 		for _, child := range comp.Children {
 			rewrite(child)
@@ -364,6 +378,27 @@ func ical_resolve(cal *ical.Calendar) *ical.Calendar {
 	}
 	rewrite(copied.Component)
 	return copied
+}
+
+// ical_until_fixed is rule, an RRULE's text, with an UNTIL written without Z
+// read on loc's clock and given in UTC form: a date-time as it reads there,
+// and a date at the end of that day there. An UNTIL in UTC form, or none, is
+// left as it is.
+func ical_until_fixed(rule string, loc *time.Location) string {
+	parts := strings.Split(rule, ";")
+	for i, part := range parts {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "UNTIL") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if t, err := time.ParseInLocation("20060102T150405", value, loc); err == nil {
+			parts[i] = key + "=" + t.UTC().Format("20060102T150405Z")
+		} else if t, err := time.ParseInLocation("20060102", value, loc); err == nil {
+			parts[i] = key + "=" + t.Add(24*time.Hour-time.Second).UTC().Format("20060102T150405Z")
+		}
+	}
+	return strings.Join(parts, ";")
 }
 
 // ical_copy is a component copied whole, its properties, their parameters

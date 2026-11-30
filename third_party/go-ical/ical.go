@@ -146,7 +146,9 @@ func (prop *Prop) DateTime(loc *time.Location) (time.Time, error) {
 
 	switch valueType {
 	case ValueDate:
-		return time.ParseInLocation(dateFormat, prop.Value, loc)
+		// Changed for Mochi: a local date or date-time is a reading on the
+		// zone's clock, placed after a gap the zone skips it in; see wall.
+		return wall(dateFormat, prop.Value, loc)
 	case ValueDateTime:
 		if valueLength == len(datetimeUTCFormat) {
 			return time.ParseInLocation(datetimeUTCFormat, prop.Value, time.UTC)
@@ -160,10 +162,50 @@ func (prop *Prop) DateTime(loc *time.Location) (time.Time, error) {
 			}
 			loc = tzLoc
 		}
-		return time.ParseInLocation(datetimeFormat, prop.Value, loc)
+		return wall(datetimeFormat, prop.Value, loc)
 	}
 
 	return time.Time{}, fmt.Errorf("ical: cannot process: (%q) %s", valueType, prop.Value)
+}
+
+// Changed for Mochi: wall parses value, a date or date-time in layout, as a
+// reading on loc's clock, as time.ParseInLocation does except where loc skips
+// the reading: there it is read with the offset in force before the gap, as
+// RFC 5545 3.3.5 says, so New York's 02:30 on 10 March 2024 is 07:30Z (03:30
+// EDT), where other calendars place it. time.ParseInLocation reads it with the
+// offset after the gap, an hour early. A reading the clocks repeat is the
+// first of the two, also as RFC 5545 says, which time.ParseInLocation gives
+// only west of UTC. rrule-go places the readings it builds the same way.
+func wall(layout, value string, loc *time.Location) (time.Time, error) {
+	reading, err := time.ParseInLocation(layout, value, time.UTC)
+	if err != nil {
+		return reading, err
+	}
+	year, month, day := reading.Date()
+	hour, minute, second := reading.Clock()
+	t := time.Date(year, month, day, hour, minute, second, reading.Nanosecond(), loc)
+	reads := func(t time.Time) bool {
+		y, m, d := t.Date()
+		h, mi, s := t.Clock()
+		return time.Date(y, m, d, h, mi, s, t.Nanosecond(), time.UTC).Equal(reading)
+	}
+	if reads(t) {
+		// Repeated, perhaps: the reading at the offset in force before the
+		// clocks went back, when that is earlier and reads as it too.
+		_, before := t.Add(-12 * time.Hour).Zone()
+		if earlier := reading.Add(-time.Duration(before) * time.Second).In(loc); earlier.Before(t) && reads(earlier) {
+			return earlier, nil
+		}
+		return t, nil
+	}
+	// Skipped: of the reading at t's own offset and at the one
+	// time.ParseInLocation read it at, the later is the one at the offset
+	// before the gap.
+	_, offset := t.Zone()
+	if other := reading.Add(-time.Duration(offset) * time.Second).In(loc); other.After(t) {
+		return other, nil
+	}
+	return t, nil
 }
 
 // Changed for Mochi: zones holds what loading each zone a date-time names

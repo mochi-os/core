@@ -66,6 +66,47 @@ func contains(list []int, elem int) bool {
 	return false
 }
 
+// Changed for Mochi: Wall is the time a clock reading names in loc, as
+// time.Date gives it except where loc skips or repeats the reading. A skipped
+// reading is read with the offset in force before the gap, as RFC 5545 3.3.5
+// says, so New York's 02:30 on 10 March 2024 is 07:30Z (03:30 EDT), where
+// other calendars place it. time.Date reads it with the offset after the gap,
+// an hour early. A reading the clocks repeat is the first of the two, also as
+// RFC 5545 says:
+// time.Date gives the first west of UTC (New York's 01:30 on 3 November 2024
+// in summer time) but the second east of it (London's 01:30 on 27 October
+// 2024 in winter time, an hour late). Components out of their range carry as
+// time.Date's do.
+func Wall(year int, month time.Month, day, hour, minute, second, nanosecond int, loc *time.Location) time.Time {
+	t := time.Date(year, month, day, hour, minute, second, nanosecond, loc)
+	reading := time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC)
+	if reads(t, reading) {
+		// Repeated, perhaps: the reading at the offset in force before the
+		// clocks went back, when that is earlier and reads as it too.
+		_, before := t.Add(-12 * time.Hour).Zone()
+		if earlier := reading.Add(-time.Duration(before) * time.Second).In(loc); earlier.Before(t) && reads(earlier, reading) {
+			return earlier
+		}
+		return t
+	}
+	// Skipped: of the reading at t's own offset and at the one time.Date
+	// read it at, the later is the one at the offset before the gap.
+	_, offset := t.Zone()
+	other := reading.Add(-time.Duration(offset) * time.Second).In(loc)
+	if other.After(t) {
+		return other
+	}
+	return t
+}
+
+// Changed for Mochi: reads reports whether t reads on its own clock as
+// reading, a time in UTC that reads the same.
+func reads(t, reading time.Time) bool {
+	y, m, d := t.Date()
+	h, mi, s := t.Clock()
+	return time.Date(y, m, d, h, mi, s, t.Nanosecond(), time.UTC).Equal(reading)
+}
+
 func timeContains(list []time.Time, elem time.Time) bool {
 	for _, t := range list {
 		if t.Equal(elem) {

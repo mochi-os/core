@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -362,6 +363,55 @@ func TestIcalResolveWithoutRequiredProperties(t *testing.T) {
 		}
 		if got := cal.Children[len(cal.Children)-1].Props.Get(ical.PropDateTimeStart).Params.Get(ical.ParamTimezoneID); got != c.zone {
 			t.Errorf("%s: resolving changed the calendar read: its start is in %q", c.name, got)
+		}
+	}
+}
+
+// A series in a zone only its VTIMEZONE defines ends where its UNTIL says, on
+// that zone's clock: its start is rewritten to UTC at the zone's offset, and an
+// UNTIL without Z, or a date, was read in UTC instead. West of UTC the last
+// occurrence fell after the UNTIL read that way and was lost; east of it a
+// date UNTIL ran to the end of the day in UTC and let in the next day's.
+func TestIcalResolveReadsUntilInTheDefinedZone(t *testing.T) {
+	zone := func(name, offset string) string {
+		return "BEGIN:VTIMEZONE\r\nTZID:" + name + "\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:" + offset + "\r\nTZOFFSETTO:" + offset + "\r\nDTSTART:19700101T000000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+	}
+	head := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n" + zone("Office West", "-0500") + zone("Office East", "+1000")
+	event := func(uid, name, until string) string {
+		return "BEGIN:VEVENT\r\nUID:" + uid + "\r\nDTSTAMP:20240301T000000Z\r\nDTSTART;TZID=" + name + ":20240308T090000\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;UNTIL=" + until + "\r\nEND:VEVENT\r\n"
+	}
+	for _, c := range []struct {
+		name, zone, until string
+		want              []time.Time
+	}{
+		// 09:00 at -05:00 is 14:00 in UTC, so the 10th's falls after an
+		// UNTIL of 09:00 read in UTC.
+		{"a local UNTIL west of UTC", "Office West", "20240310T090000", []time.Time{
+			time.Date(2024, 3, 8, 14, 0, 0, 0, time.UTC), time.Date(2024, 3, 9, 14, 0, 0, 0, time.UTC), time.Date(2024, 3, 10, 14, 0, 0, 0, time.UTC)}},
+		{"a date UNTIL west of UTC", "Office West", "20240310", []time.Time{
+			time.Date(2024, 3, 8, 14, 0, 0, 0, time.UTC), time.Date(2024, 3, 9, 14, 0, 0, 0, time.UTC), time.Date(2024, 3, 10, 14, 0, 0, 0, time.UTC)}},
+		// 09:00 at +10:00 is 23:00 the day before in UTC, so the 11th's
+		// falls before the 10th's end read in UTC.
+		{"a date UNTIL east of UTC", "Office East", "20240310", []time.Time{
+			time.Date(2024, 3, 7, 23, 0, 0, 0, time.UTC), time.Date(2024, 3, 8, 23, 0, 0, 0, time.UTC), time.Date(2024, 3, 9, 23, 0, 0, 0, time.UTC)}},
+	} {
+		cal, err := ical_decode(head + event("u1", c.zone, c.until) + "END:VCALENDAR\r\n")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		var got []time.Time
+		for _, listed := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 3, 20, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+			got = append(got, time.Unix(listed.(map[string]any)["start"].(int64), 0).UTC())
+		}
+		if !slices.EqualFunc(got, c.want, time.Time.Equal) {
+			t.Errorf("THE POINT: %s: occurrences %v, want %v", c.name, got, c.want)
+		}
+		last := c.want[len(c.want)-1]
+		if !ical_zones_test_query(cal, last, last.Add(30*time.Minute)) {
+			t.Errorf("THE POINT: %s: the query did not match the last occurrence, at %v", c.name, last)
+		}
+		if next := last.Add(24 * time.Hour); ical_zones_test_query(cal, next, next.Add(30*time.Minute)) {
+			t.Errorf("THE POINT: %s: the query matched the day after the last occurrence, at %v", c.name, next)
 		}
 	}
 }

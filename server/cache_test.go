@@ -309,7 +309,7 @@ func cache_read_thread(t *testing.T) *sl.Thread {
 // app's own folder, which belongs to no user and is not a signed-in user's.
 func TestCacheAnonymousRequestsShareTheAppsFolder(t *testing.T) {
 	signed := cache_read_thread(t)
-	app := signed.Local("app").(*App)
+	app := principal_app(signed)
 	anonymous := func() *sl.Thread {
 		thread := &sl.Thread{Name: "test"}
 		thread.SetLocal("app", app)

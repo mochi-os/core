@@ -309,6 +309,14 @@ type stream_destination struct {
 	lock    sync.Mutex
 	halted  bool
 	settled bool
+	// sent counts the bytes the far end has taken, so a full answer window
+	// can tell a write still moving from one that has stalled (stream_answer).
+	sent atomic.Int64
+}
+
+// progress is how many bytes of the body the far end has taken so far.
+func (d *stream_destination) progress() int64 {
+	return d.sent.Load()
 }
 
 // stream_piece is how much of a write waits under one deadline.
@@ -326,6 +334,7 @@ func (d *stream_destination) Write(p []byte) (int, error) {
 			return 0, d.failed
 		}
 		n, err := d.writer.Write(p)
+		d.sent.Add(int64(n))
 		if err != nil {
 			d.failed = err
 		}
@@ -345,6 +354,7 @@ func (d *stream_destination) Write(p []byte) (int, error) {
 		}
 		n, err := d.writer.Write(p[written:min(written+stream_piece, len(p))])
 		written += n
+		d.sent.Add(int64(n))
 		if err != nil {
 			d.failed = err
 			return written, err
@@ -413,20 +423,22 @@ func (d *stream_destination) settle() bool {
 // stopped is reset all the same: the end of an answer says only that the far
 // end has finished writing, not that it has stopped reading, and one still
 // reading would otherwise take what had arrived, cleanly ended, for the whole
-// body. A reset ends both directions, so the answer keeps what the requester
-// holds of it (stream_answer): all of it when its end halted the write, and a
-// window's worth when the answer filled the window while the body went, the
-// rest lost with the reset - more than any refusal needs. Any other failure
-// resets the stream, and its caller raises: there is no answer to read.
+// body. Over a peer's stream a reset ends both directions, so the answer keeps
+// what the requester holds of it (stream_answer): all of it when its end
+// halted the write, and a window's worth when the answer filled the window and
+// the write stalled, the rest lost with the reset - more than any refusal
+// needs. On a self-loop the reset closes the request pipe alone, and the
+// answer goes on. Any other failure resets the stream, and its caller raises:
+// there is no answer to read.
 func (s *Stream) send(source io.Reader, idle time.Duration) (int64, error) {
 	if s == nil || s.writer == nil {
 		return 0, fmt.Errorf("stream not open for writing")
 	}
 	s.answered.Store(false) // what is written now is the far end's to read (abandon)
 	destination := &stream_destination{writer: s.writer, idle: idle}
-	answer := s.watch(destination.halt)
+	answer := s.watch(destination.halt, destination.progress)
 	n, err := io.Copy(destination, source)
-	answer.arm(nil)
+	answer.arm(nil, nil)
 	halted := destination.settle()
 	if idle > 0 || halted {
 		stream_deadline_clear(s.writer)
@@ -546,13 +558,19 @@ type stream_answer struct {
 	deadline time.Time     // the stream's read deadline, which bounds a wait for the pump
 	changed  chan struct{} // closed, and replaced, whenever any of the above changes
 	halt     func()        // what the answer's end calls while a body is sent
+	progress func() int64  // how much of the body the far end has taken (stream_destination)
 }
 
+// stream_stall is how long a body write may make no progress while the
+// answer fills the window before the pump halts it (pump).
+const stream_stall = 2 * time.Second
+
 // watch has the far end's answer read as it arrives while this side sends a
-// body, calling halt if the answer ends first (stream_answer); the caller
-// disarms it, arm(nil), once the body is done. A requester's only: a
-// responder's far end reads its answer once it has sent its request.
-func (s *Stream) watch(halt func()) *stream_answer {
+// body, calling halt if the answer ends first (stream_answer); progress tells
+// a write still moving from one that has stalled. The caller disarms it,
+// arm(nil, nil), once the body is done. A requester's only: a responder's far
+// end reads its answer once it has sent its request.
+func (s *Stream) watch(halt func(), progress func() int64) *stream_answer {
 	if s == nil || !s.requester || s.reader == nil {
 		return nil
 	}
@@ -564,7 +582,7 @@ func (s *Stream) watch(halt func()) *stream_answer {
 			s.segments.reader = answer
 		}
 	}
-	answer.arm(halt)
+	answer.arm(halt, progress)
 	return answer
 }
 
@@ -580,41 +598,56 @@ func stream_answer_start(inner io.ReadCloser) *stream_answer {
 	return r
 }
 
-// arm sets what the end of the answer calls while a body is sent, nil once it
-// is done. An answer that has already ended, or already fills the window,
-// calls it at once (pump).
-func (r *stream_answer) arm(halt func()) {
+// arm sets what the end of the answer calls while a body is sent, and how the
+// body's progress is read, both nil once it is done. An answer that has
+// already ended calls halt at once; one that already fills the window is the
+// pump's to judge, woken here.
+func (r *stream_answer) arm(halt func(), progress func() int64) {
 	if r == nil {
 		return
 	}
 	r.lock.Lock()
 	r.halt = halt
-	stop := errors.Is(r.failed, io.EOF) || len(r.held) >= stream_window
+	r.progress = progress
+	ended := errors.Is(r.failed, io.EOF)
+	r.signal()
 	r.lock.Unlock()
-	if halt != nil && stop {
+	if halt != nil && ended {
 		halt()
 	}
 }
 
 // pump reads the far end's answer as it arrives, while what is held has room
 // and the read side is open, until the far end ends. An answer that fills the
-// window while a body is sent halts the write as its end would: the window is
-// room for a go-ahead or a refusal, so a far end that has answered more while
-// the body goes is not taking it, and an end queued behind the rest would
-// never be read, leaving the write to wait out its limit. The same rule gives
+// window while a body is sent, and a write that has taken nothing more for
+// stream_stall, halt the write as the answer's end would: the window is room
+// for a go-ahead or a refusal, so a far end that has answered more and stopped
+// taking the body is refusing it, and an end queued behind the rest would
+// never be read, leaving the write to wait out its limit. A far end still
+// taking the body after a large go-ahead keeps it going. The same rule gives
 // way on a self-loop (pipe_loop.refuse).
 func (r *stream_answer) pump() {
 	buffer := make([]byte, stream_piece)
 	for {
 		r.lock.Lock()
 		for len(r.held) >= stream_window && !r.closed {
-			if halt := r.halt; halt != nil {
+			if halt, progress := r.halt, r.progress; halt != nil && progress != nil {
+				changed := r.changed
 				r.lock.Unlock()
-				halt()
-				r.lock.Lock()
-				if len(r.held) < stream_window || r.closed {
-					break
+				before := progress()
+				timer := time.NewTimer(stream_stall)
+				select {
+				case <-changed:
+				case <-timer.C:
 				}
+				timer.Stop()
+				r.lock.Lock()
+				if len(r.held) >= stream_window && !r.closed && r.halt != nil && progress() == before {
+					r.lock.Unlock()
+					halt()
+					r.lock.Lock()
+				}
+				continue
 			}
 			changed := r.changed
 			r.lock.Unlock()

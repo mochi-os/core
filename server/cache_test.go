@@ -302,6 +302,39 @@ func cache_read_thread(t *testing.T) *sl.Thread {
 	return thread
 }
 
+// TestCacheAnonymousRequestsShareTheAppsFolder: a request with no storage
+// account - an anonymous visitor on an app's own path - had no cache at all,
+// every call raising "no user", so an app could not keep what it relays for
+// such visitors and asked the far end each time. Such requests share the
+// app's own folder, which belongs to no user and is not a signed-in user's.
+func TestCacheAnonymousRequestsShareTheAppsFolder(t *testing.T) {
+	signed := cache_read_thread(t)
+	app := signed.Local("app").(*App)
+	anonymous := func() *sl.Thread {
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("app", app)
+		return thread
+	}
+	write := sl.NewBuiltin("mochi.cache.write", api_cache_write)
+	if _, err := api_cache_write(anonymous(), write, sl.Tuple{sl.String("photos/one"), sl.String("bytes")}, nil); err != nil {
+		t.Fatalf("THE POINT: an anonymous request's cache write raised %v", err)
+	}
+	path := filepath.Join(cache_dir, "apps", cache_anonymous, app.id, "photos", "one")
+	if data, err := os.ReadFile(path); err != nil || string(data) != "bytes" {
+		t.Fatalf("THE POINT: the entry is not in the app's shared folder: %q, %v", data, err)
+	}
+	read := sl.NewBuiltin("mochi.cache.read", api_cache_read)
+	if value, err := api_cache_read(anonymous(), read, sl.Tuple{sl.String("photos/one")}, nil); err != nil || value == sl.None {
+		t.Errorf("THE POINT: another anonymous request did not read it: %v, %v", value, err)
+	}
+	if value, err := api_cache_read(signed, read, sl.Tuple{sl.String("photos/one")}, nil); err != nil || value != sl.None {
+		t.Errorf("CONTROL: a signed-in user read the anonymous entry from their own cache: %v, %v", value, err)
+	}
+	if holder := storage_holder(path); holder != "" {
+		t.Errorf("the shared folder is held by %q, want no user", holder)
+	}
+}
+
 // TestCacheReadIsBoundedByDefault. An entry can be as large as object_maximum
 // and the read lands whole on the heap, so a call with no maximum gets the
 // default ceiling; an explicit larger one is honoured, since the caller asked.

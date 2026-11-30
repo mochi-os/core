@@ -163,8 +163,8 @@ func TestYamuxAnswerPastTheWindowAnswersAtOnce(t *testing.T) {
 			if value != sl.False {
 				t.Errorf("THE POINT: %s answered %v, want False", writer, value)
 			}
-			if waited > time.Second {
-				t.Errorf("THE POINT: %s waited %v behind an answer past the window", writer, waited)
+			if waited > stream_stall+time.Second {
+				t.Errorf("THE POINT: %s waited %v behind an answer past the window, more than the stall (%v) it is given", writer, waited, stream_stall)
 			}
 			read := time.Now()
 			var answer map[string]any
@@ -173,6 +173,64 @@ func TestYamuxAnswerPastTheWindowAnswersAtOnce(t *testing.T) {
 				t.Errorf("reading the answer took %v; it must end, read or failed, once the write is halted", time.Since(read))
 			}
 		})
+	}
+}
+
+// TestYamuxGoAheadPastTheWindowThenRead is the control the halt must leave
+// alone: a far end that gives a go-ahead larger than the window and then reads
+// the whole upload is taking the body, so the write goes on and every byte
+// arrives, though the reading takes longer than stream_stall - the halt waits
+// on a write that has stopped moving, not on time. A window's worth or less is
+// a go-ahead like any other.
+func TestYamuxGoAheadPastTheWindowThenRead(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 2 << 20
+	for name, pad := range map[string]int{"under the window": stream_window - 56<<10, "past the window": stream_window + 44<<10} {
+		for writer, write := range yamux_writers(t, size, 15*time.Second) {
+			t.Run(name+"/"+writer, func(t *testing.T) {
+				received := make(chan string, 1)
+				test_service(t, "uploadtest", "upload", func(e *Event) {
+					e.stream.write(map[string]any{"status": "100", "pad": strings.Repeat("p", pad)})
+					// Read in pieces, pausing between them, so the body takes
+					// longer to cross than the stall the halt waits for.
+					digest := sha256.New()
+					reader := e.stream.raw_reader()
+					buffer := make([]byte, 32<<10)
+					for {
+						n, err := reader.Read(buffer)
+						digest.Write(buffer[:n])
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						if err != nil {
+							received <- "error: " + err.Error()
+							return
+						}
+						time.Sleep(40 * time.Millisecond)
+					}
+					received <- hex.EncodeToString(digest.Sum(nil))
+					e.stream.write(map[string]any{"status": "200"})
+				})
+				s := yamux_upload(t, entity)
+				started := time.Now()
+				value, err := write(s)
+				var got string
+				select {
+				case got = <-received:
+				case <-time.After(10 * time.Second):
+					got = "nothing within 10 s"
+				}
+				if time.Since(started) <= stream_stall {
+					t.Errorf("CONTROL: the upload crossed in %v, within the stall it must outlast", time.Since(started))
+				}
+				if err != nil || value == sl.False {
+					t.Errorf("THE POINT: %s with a %d KB go-ahead, then a full read, answered %v, %v; the far end was taking the body", writer, pad>>10, value, err)
+				}
+				if got != upload_digest(size) {
+					t.Errorf("THE POINT: the far end read %s, not the whole body", got)
+				}
+			})
+		}
 	}
 }
 

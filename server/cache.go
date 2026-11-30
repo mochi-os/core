@@ -9,7 +9,8 @@
 // evictability: the sweep may remove any entry at any time and a miss
 // re-obtains. Originals never belong here.
 //
-// Entries live under cache_dir/apps/<user>/<app>/<name>. A file's modification
+// Entries live under cache_dir/apps/<user>/<app>/<name>, or for a request with
+// no storage account cache_dir/apps/anonymous/<app>/<name>. A file's modification
 // time is its last access, and eviction removes least-recently-used entries
 // beyond the budget, users over their fair share first. Writes are atomic.
 
@@ -99,19 +100,32 @@ func cache_configure() {
 	}
 }
 
+// cache_anonymous is the folder of the apps namespace that holds each app's
+// entries for a request with no storage account - an anonymous visitor on the
+// app's own path: one per app, shared by every such request. Entries are
+// re-obtainable and every such request gets the same answer, so sharing loses
+// nothing, and the budget, eviction and fair share treat the folder as one
+// user's, so these requests cannot crowd out a real user's entries. No uid
+// takes this name (storage_holder).
+const cache_anonymous = "anonymous"
+
 // cache_base resolves the calling app's cache directory, creating it. User
 // resolution is principal_storage, matching mochi.db, mochi.file and a.upload:
-// the requesting user when there is one, otherwise the entity owner.
+// the requesting user when there is one, otherwise the entity owner; a
+// request with neither has the app's shared folder (cache_anonymous).
 func cache_base(t *sl.Thread) (string, error) {
+	holder := cache_anonymous
 	user, err := principal_storage(t)
-	if err != nil || user == nil {
+	if user != nil && err == nil {
+		holder = user.UID
+	} else if !errors.Is(err, storage_absent) {
 		return "", fmt.Errorf("no user")
 	}
 	app, ok := t.Local("app").(*App)
 	if !ok || app == nil {
 		return "", fmt.Errorf("no app")
 	}
-	base := filepath.Join(cache_dir, "apps", user.UID, app.id)
+	base := filepath.Join(cache_dir, "apps", holder, app.id)
 	if err := storage_make(base, 0755); err != nil {
 		return "", fmt.Errorf("unable to create cache directory: %v", err)
 	}

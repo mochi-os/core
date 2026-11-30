@@ -338,8 +338,9 @@ var (
 	// the breaker and every signed-in user of the app was refused that target, a
 	// marketplace's checkout with them. Each pool is a quarter of the breaker,
 	// so the two together fill at most half of it and signed-in users keep the
-	// rest. Two strangers' shares (remote_stranger_share), so one address or
-	// sender cannot refuse every other of its kind.
+	// rest: the pools are what bounds strangers. A pool holds two strangers'
+	// shares (remote_stranger_share), which stops one key filling it, not one
+	// client: a household's /56 is many /64 keys, and peer ids cost nothing.
 	rate_limit_remote_stranger = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   600,
@@ -478,7 +479,7 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 		what    string
 	}
 	share := rate_limit_remote_caller.limit
-	if payer.pool != "" {
+	if payer.pool != "" && !remote_payer_own(payer, target) {
 		share = remote_stranger_share
 	}
 	charges := []charge{{rate_limit_remote_caller, entity_key + "\n" + payer.key, share, "remote calls per minute per target and caller"}}
@@ -504,7 +505,17 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 // remote_stranger_share is a stranger's share of rate_limit_remote_caller: half
 // a signed-in caller's, so each strangers' pool (rate_limit_remote_stranger)
 // holds two of them while the two pools together stay within half the breaker.
+// An event handler's calls back to the sender's own entity draw a whole share
+// (remote_payer_own): they load no one but the sender, and a subscriber's pull
+// of a feed or forum is sized on it.
 const remote_stranger_share = 300
+
+// remote_payer_own reports whether target is the payer's own entity: an event
+// sender's handler calling back to the entity that sent the event.
+func remote_payer_own(payer remote_payer, target string) bool {
+	sender, found := strings.CutPrefix(payer.key, "sender ")
+	return found && remote_target(sender) == remote_target(target)
+}
 
 // remote_target is the key a call's target is charged under: one per entity
 // however the call spells it, since an entity id and its fingerprint dial the

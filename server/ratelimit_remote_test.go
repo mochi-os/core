@@ -623,10 +623,15 @@ func TestLoopbacksCarryTheCaller(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			remote_limit_reset()
+			t.Cleanup(remote_limit_reset)
 			thread := caller()
 			want := remote_caller(thread)
-			if _, err := open(thread); err != nil {
+			value, err := open(thread)
+			if err != nil {
 				t.Fatalf("CONTROL: %s to an entity on this server failed: %v", name, err)
+			}
+			if s, ok := value.(*Stream); ok {
+				defer s.close()
 			}
 			select {
 			case payer := <-payers:
@@ -637,6 +642,66 @@ func TestLoopbacksCarryTheCaller(t *testing.T) {
 				t.Fatalf("CONTROL: %s raised no event within 5 s", name)
 			}
 		})
+	}
+
+	// A request no caller is named for - a render no request attributes -
+	// carries no payer, so the handler's calls are charged to the sender, in
+	// the senders' pool, not to a payer for no one outside every pool.
+	t.Run("a request for no one", func(t *testing.T) {
+		remote_limit_reset()
+		t.Cleanup(remote_limit_reset)
+		thread := remote_limit_thread("market")
+		thread.SetLocal("owner", &User{UID: "u-uploads", Identity: &Entity{ID: entity}})
+		if got := remote_caller(thread); got.key != "" {
+			t.Fatalf("CONTROL: the thread names a caller, %+v", got)
+		}
+		value, err := api_stream_peer(thread, sl.NewBuiltin("mochi.stream.peer", api_stream_peer), sl.Tuple{sl.String(net_id), headers(), sl.NewDict(0)}, nil)
+		if err != nil {
+			t.Fatalf("CONTROL: mochi.stream.peer failed: %v", err)
+		}
+		if s, ok := value.(*Stream); ok {
+			defer s.close()
+		}
+		select {
+		case payer := <-payers:
+			if payer != nil {
+				t.Errorf("THE POINT: a request for no one raised its event with payer %+v, want none", payer)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("CONTROL: no event within 5 s")
+		}
+	})
+}
+
+// TestRemoteRateLimitSenderCallsItsOwnEntity: an event handler's calls back to
+// the entity that sent the event, a subscriber's pull of a feed or forum among
+// them, draw a whole caller's share, while its calls to any other target are
+// held to a stranger's.
+func TestRemoteRateLimitSenderCallsItsOwnEntity(t *testing.T) {
+	remote_limit_reset()
+	t.Cleanup(remote_limit_reset)
+	forum := test_entity_id('f')
+	handler := remote_limit_handler("forums", forum, "")
+	pull := 500
+	for i := 0; i < pull; i++ {
+		if reason := remote_rate_limit(handler, forum); reason != nil {
+			t.Fatalf("THE POINT: call %d of a %d-part pull back to the sender was refused (%v)", i+1, pull, reason)
+		}
+	}
+	if reason := remote_rate_limit(handler, fingerprint(forum)); reason != nil {
+		t.Errorf("THE POINT: the sender's fingerprint is its own entity too, refused (%v)", reason)
+	}
+	// The pull still counts in the senders' pools, which bound strangers in
+	// total, so the share for another target is measured afresh.
+	remote_limit_reset()
+	other := test_entity_id('o')
+	for i := 0; i < remote_stranger_share; i++ {
+		if reason := remote_rate_limit(handler, other); reason != nil {
+			t.Fatalf("CONTROL: call %d to another target was refused (%v)", i+1, reason)
+		}
+	}
+	if reason := remote_rate_limit(handler, other); reason == nil || !strings.Contains(reason.Error(), strconv.Itoa(remote_stranger_share)+" remote calls per minute per target and caller") {
+		t.Errorf("CONTROL: another target is held to a stranger's share; answered %v", reason)
 	}
 }
 

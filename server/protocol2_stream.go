@@ -664,7 +664,7 @@ func stream_open_or_self(ctx context.Context, peer, from, to, service, event, fr
 			return nil, err
 		}
 		var payer *remote_payer
-		if p, ok := ctx.Value(remote_payer_context{}).(remote_payer); ok {
+		if p, ok := ctx.Value(remote_payer_context{}).(remote_payer); ok && p.key != "" {
 			payer = &p
 		}
 		s := stream_self_loop(from, to, service, event, from_app, services, payer)

@@ -345,6 +345,9 @@ func storage_holder(path string) string {
 		return ""
 	}
 	uid, _, _ := strings.Cut(filepath.ToSlash(relative), "/")
+	if uid == cache_anonymous {
+		return ""
+	}
 	return uid
 }
 

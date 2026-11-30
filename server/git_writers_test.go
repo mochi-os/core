@@ -313,6 +313,9 @@ func TestBranchCreateRefusesAnotherReferencesPlace(t *testing.T) {
 		{"release/next", "refs/heads/release"},
 		{"team", "refs/heads/team/one"},
 		{"Fresh", "refs/heads/fresh"},
+		{"releaſe", "refs/heads/release"},
+		{"release" + string(rune(0x200d)), "refs/heads/release"},
+		{"release./next", "refs/heads/release"},
 	} {
 		want := fmt.Sprintf("%q exists; cannot create %q", test.other, "refs/heads/"+test.name)
 		if err := create(alice, test.name); err == nil || !strings.Contains(err.Error(), want) {
@@ -324,6 +327,29 @@ func TestBranchCreateRefusesAnotherReferencesPlace(t *testing.T) {
 	}
 	if err := create(thread, "Release"); err == nil {
 		t.Error("THE POINT: the owner's create of Release beside the packed release went through")
+	}
+	// main.LOCK is main's lock file on a case-insensitive filesystem,
+	// wherever the server runs; on Windows a device's name, with any
+	// extension, is the device.
+	git_names_windows_set(t, true)
+	for _, name := range []string{"main.LOCK", "x.Lock./y", "CON.txt", "team/Aux", "lpt¹"} {
+		if err := create(thread, name); err == nil || !strings.Contains(err.Error(), "a lock file's or a device's name") {
+			t.Errorf("THE POINT: the owner's branch %q on Windows was answered %v, want a lock file's or a device's name", name, err)
+		}
+	}
+	for _, name := range []string{"unlock", "console", "com10"} {
+		if err := create(thread, name); err != nil {
+			t.Errorf("CONTROL: the owner could not create %s: %v", name, err)
+		}
+	}
+	git_names_windows_set(t, false)
+	if err := create(thread, "Main.Lock"); err == nil || !strings.Contains(err.Error(), "a lock file's or a device's name") {
+		t.Errorf("THE POINT: the owner's branch Main.Lock elsewhere was answered %v, want a lock file's or a device's name", err)
+	}
+	for _, name := range []string{"CON.txt", "team/Aux", "lpt¹"} {
+		if err := create(thread, name); err != nil {
+			t.Errorf("THE POINT: the owner's branch %q elsewhere was answered %v, want it made, as GitHub allows", name, err)
+		}
 	}
 }
 

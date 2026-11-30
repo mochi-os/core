@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -923,6 +925,230 @@ func TestNetworkRedirectsCharged(t *testing.T) {
 	}
 	if err := send(server.URL + "/other"); !errors.As(err, &limited) {
 		t.Errorf("a redirect whose own host's budget is spent: %v, want refused", err)
+	}
+}
+
+// TestNetworkVerifiedDisowns: what does not verify spends a sender's share
+// but leaves the fetches of its requests that do verify as the host's own
+// to the host's budget, as a server sending Deletes for accounts nobody here
+// knew still has an Announce's object read; keys that verified but were
+// nobody's, past the share's number of them, refuse those fetches too.
+func TestNetworkVerifiedDisowns(t *testing.T) {
+	create_activitypub_test_env(t)
+	saved_disowns := network_disowns
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	network_disowns = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	t.Cleanup(func() { network_disowns = saved_disowns })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(server.Close)
+	host := "127.0.0.1"
+	send := func(ctx context.Context) error {
+		t.Helper()
+		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL+"/object", nil)
+		response, err := network_request(ctx, nil, "", request, 0)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	address := "198.51.100.60"
+	for range 2 {
+		failing := network_sender(context.Background(), address)
+		send(failing)
+		network_settled(failing)
+	}
+	var limited *RateLimitError
+	if err := send(network_sender(context.Background(), address)); !errors.As(err, &limited) {
+		t.Fatalf("CONTROL: a lookup past the share spent by what did not verify: %v, want refused", err)
+	}
+	verified := network_sender(context.Background(), address)
+	network_verified(verified, host)
+	if err := send(verified); err != nil {
+		t.Errorf("THE POINT: a verified request's fetch from an address whose share what did not verify spent: %v, want made", err)
+	}
+	network_settled(verified)
+
+	for range 2 {
+		disowned := network_sender(context.Background(), address)
+		network_signed(disowned, host)
+		network_disowned(disowned, host)
+		network_settled(disowned)
+	}
+	after := network_sender(context.Background(), address)
+	network_verified(after, host)
+	if err := send(after); !errors.As(err, &limited) {
+		t.Errorf("THE POINT: a verified request's fetch from an address past its share of keys that were nobody's: %v, want refused", err)
+	}
+	network_settled(after)
+}
+
+// TestNetworkRedirectShare: a redirect on the host a sender's request was
+// admitted to takes no further unit of the sender's share, so a server whose
+// key redirects on its own host is not refused on a share its fetch fills; the
+// redirect is charged to the host's budget all the same, and one to another
+// host takes a unit of that host's share as any request there does. The
+// redirects are spent from the share with the request's unit where it ends
+// without verifying, so a stranger whose lookups redirect and fail is held to
+// its share in requests to the host, and forgiven with it where it verifies.
+func TestNetworkRedirectShare(t *testing.T) {
+	create_activitypub_test_env(t)
+	saved, saved_unverified := rate_limit_provoked, network_unverified
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	t.Cleanup(func() { rate_limit_provoked, network_unverified = saved, saved_unverified })
+	var chained, burst atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/key":
+			http.Redirect(w, r, "/key/main", http.StatusFound)
+		case "/away":
+			http.Redirect(w, r, strings.Replace("http://"+r.Host, "127.0.0.1", "localhost", 1)+"/end", http.StatusFound)
+		case "/chain":
+			chained.Add(1)
+			http.Redirect(w, r, "/chain/1", http.StatusFound)
+		case "/chain/1":
+			chained.Add(1)
+			http.Redirect(w, r, "/chain/2", http.StatusFound)
+		case "/chain/2":
+			chained.Add(1)
+		case "/burst", "/burst/1", "/burst/2", "/burst/3":
+			burst.Add(1)
+			next := 1
+			if step := strings.TrimPrefix(r.URL.Path, "/burst/"); step != r.URL.Path {
+				next, _ = strconv.Atoi(step)
+				next++
+			}
+			http.Redirect(w, r, "/burst/"+strconv.Itoa(next), http.StatusFound)
+		case "/burst/4":
+			burst.Add(1)
+			<-release
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	follow := func(ctx context.Context, path string, redirects int) error {
+		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL+path, nil)
+		response, err := network_request(ctx, nil, "", request, redirects)
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	send := func(ctx context.Context, path string) error {
+		return follow(ctx, path, 3)
+	}
+	count := func(limiter *rate_limiter, key string) int {
+		limiter.lock.Lock()
+		defer limiter.lock.Unlock()
+		if entry := limiter.entries[key]; entry != nil {
+			return entry.count
+		}
+		return 0
+	}
+
+	ctx := network_sender(context.Background(), "198.51.100.30")
+	if err := send(ctx, "/key"); err != nil {
+		t.Errorf("THE POINT: a sender's request redirected on its host, on a share of one: %v, want taken", err)
+	}
+	if got := count(network_unverified, "127.0.0.1|198.51.100.30"); got != 2 {
+		t.Errorf("THE POINT: a request redirected on its host holds %d units of the share, want its own and its redirect's", got)
+	}
+	if got := count(rate_limit_provoked, "127.0.0.1|provoked"); got != 2 {
+		t.Errorf("THE POINT: a request redirected on its host was charged %d times to the host's budget, want 2", got)
+	}
+	network_settled(ctx)
+
+	away := network_sender(context.Background(), "198.51.100.31")
+	if err := send(away, "/away"); err != nil {
+		t.Errorf("a sender's request redirected to another host, within each share: %v", err)
+	}
+	if got := count(network_unverified, "localhost|198.51.100.31"); got != 1 {
+		t.Errorf("THE POINT: a redirect to another host took %d units of that host's share, want 1", got)
+	}
+	network_settled(away)
+
+	// Lookups redirected twice on the host, on a share of three.
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 60}
+	for range 5 {
+		failing := network_sender(context.Background(), "198.51.100.32")
+		send(failing, "/chain")
+		network_settled(failing)
+	}
+	if got := int(chained.Load()); got > network_unverified.limit {
+		t.Errorf("THE POINT: a stranger's lookups that redirect and never verify asked the host %d times, past their share of %d", got, network_unverified.limit)
+	}
+	genuine := network_sender(context.Background(), "198.51.100.33")
+	if err := send(genuine, "/chain"); err != nil {
+		t.Fatalf("a lookup redirected twice, on a share of three: %v", err)
+	}
+	network_verified(genuine, "127.0.0.1")
+	network_settled(genuine)
+	if got := count(network_unverified, "127.0.0.1|198.51.100.33"); got != 0 {
+		t.Errorf("THE POINT: a lookup that redirected and verified left %d of its share spent, want none", got)
+	}
+
+	// A redirect the host's budget refuses spends nothing of the share.
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	refused := network_sender(context.Background(), "198.51.100.35")
+	send(refused, "/chain")
+	network_settled(refused)
+	if got := count(network_unverified, "127.0.0.1|198.51.100.35"); got != 2 {
+		t.Errorf("THE POINT: a lookup whose second redirect the host's budget refused spent %d of its share, want 2", got)
+	}
+
+	// Five lookups at once from one address, each redirected four times on
+	// the host, on a share of five: the first's redirects are held as they
+	// are followed, so the rest wait for it and are refused, rather than each
+	// taking a unit before any redirect is counted.
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
+	saved_wait := network_share_wait
+	network_share_wait = 5 * time.Second
+	t.Cleanup(func() { network_share_wait = saved_wait })
+	address := "198.51.100.34"
+	errs := make(chan error, 5)
+	lookup := func() {
+		ctx := network_sender(context.Background(), address)
+		err := follow(ctx, "/burst", 5)
+		network_settled(ctx)
+		errs <- err
+	}
+	go lookup()
+	for deadline := time.Now().Add(3 * time.Second); burst.Load() < 5; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("CONTROL: the first lookup asked the host %d times, want its five", burst.Load())
+		}
+	}
+	for range 4 {
+		go lookup()
+	}
+	waiting := func() int {
+		network_pending.lock.Lock()
+		defer network_pending.lock.Unlock()
+		return network_pending.waiting["127.0.0.1|"+address]
+	}
+	for deadline := time.Now().Add(3 * time.Second); burst.Load() < 25 && waiting() < 4 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	}
+	close(release)
+	limited := 0
+	for range 5 {
+		var refusal *RateLimitError
+		if errors.As(<-errs, &refusal) {
+			limited++
+		}
+	}
+	if got := burst.Load(); got > 5 {
+		t.Errorf("THE POINT: five lookups at once, redirected four times each, asked the host %d times on a share of five", got)
+	}
+	if limited != 4 {
+		t.Errorf("THE POINT: %d of the four lookups behind the first were refused, want all", limited)
 	}
 }
 

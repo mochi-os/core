@@ -1170,27 +1170,46 @@ func activitypub_signer(c *gin.Context) string {
 		return public, err
 	}
 	// Each request the check makes takes a unit of the sender's share of the
-	// stranger budget for its host (network_unverified), given back for the
-	// host of the key the signature verifies with, before its owner is read.
+	// stranger budget for its host (network_unverified). What reading the key
+	// took is given back once the signature verifies with it (network_signed);
+	// what reading its owner takes, once the key is the requester's
+	// (network_verified), and a key that is definitely nobody's on its host
+	// leaves it spent and is counted (network_disowned).
 	key_id, err := signature_verify(ctx, c.Request, nil, fetch)
 	if err != nil {
 		debug("ActivityPub request for %s not signed as anyone: %v", c.Request.URL.Path, err)
 		return ""
 	}
-	network_verified(ctx, activitypub_host_of(key_id))
+	host := activitypub_host_of(key_id)
+	network_signed(ctx, host)
 	public := verified[key_id]
 	owner, claimed, err := signature_key_owner(ctx, key_id, public)
 	requester := owner
 	if requester == "" {
 		requester = claimed
 	}
-	if err != nil || requester == "" || activitypub_host_of(requester) != activitypub_host_of(key_id) || server_blocked(requester) {
-		return ""
+	if err == nil && requester != "" && activitypub_host_of(requester) == host {
+		if server_blocked(requester) {
+			return ""
+		}
+		owned := false
+		if owned, err = activitypub_key_owner(ctx, key_id, public, requester); owned {
+			network_verified(ctx, host)
+			return requester
+		}
 	}
-	if owned, _ := activitypub_key_owner(ctx, key_id, public, requester); !owned {
-		return ""
+	if activitypub_definite(err) {
+		network_disowned(ctx, host)
 	}
-	return requester
+	return ""
+}
+
+// activitypub_definite says whether a check of a key's owner that failed with
+// err found the key not to be the actor's, rather than could not tell for
+// now: the owner's server failing or not answering, the request ending, or
+// this server's own limit.
+func activitypub_definite(err error) bool {
+	return err == nil || !(resolve_transient(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
 // activitypub_featured answers the account's pinned posts, which servers ask
@@ -1435,10 +1454,10 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// the inbox fetches, anyone may have asked for: it is charged to a budget
 	// of its own for the host, and each sending address has its share of it,
 	// each request taking a unit given back once the activity verifies as the
-	// host's own (network_sender), so what does not verify spends it. A
-	// signature that verifies with a key the host serves is the host's own
-	// doing, whoever it names, so the units come back then, before the key's
-	// owner is read.
+	// host's own (network_sender), so what does not verify spends it. What
+	// reading the key took comes back once the signature verifies with it,
+	// before the key's owner is read, so a server whose key document is not
+	// its actor's has the second read on the same share.
 	base := network_sender(c.Request.Context(), rate_limit_client_ip(c))
 	defer network_settled(base)
 	targets, followers := []*actor{}, []*actor{}
@@ -1513,7 +1532,7 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	}
 	key_id, err := signature_verify(ctx, c.Request, body, fetch)
 	if err == nil && activitypub_host_of(key_id) == host {
-		network_verified(base, host)
+		network_signed(base, host)
 	}
 	if err != nil && departed {
 		unchecked(err)
@@ -1544,10 +1563,20 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// The key must belong to the actor: the same host at least, and the
 	// actor's own document must list the key that verified
 	// (activitypub_key_owner). An owner that could not be read for now is put
-	// off, as a key that could not be.
+	// off, as a key that could not be. What reading the owner takes of the
+	// sender's share is given back once the key is the actor's
+	// (network_verified), after which the activity's own fetches from the
+	// host take nothing; a key that is definitely not the actor's leaves it
+	// spent and is counted (network_disowned).
 	owned := false
 	if activitypub_host_of(key_id) == host {
 		owned, err = activitypub_key_owner(ctx, key_id, verified[key_id], remote)
+	}
+	switch {
+	case owned:
+		network_verified(base, host)
+	case activitypub_definite(err):
+		network_disowned(base, host)
 	}
 	if !owned && departed {
 		if err == nil {

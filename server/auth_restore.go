@@ -800,6 +800,9 @@ func restore_hosted(uid string) {
 		info("Restore %s: hosted %s account %s@%s stays with its domain", uid, network, name, domain)
 		keypairs_delete(db, id)
 		db.row_remove(reg_accounts, map[string]any{"id": id})
+		if network == "bluesky" {
+			repository_delete(user, id)
+		}
 	}
 }
 
@@ -811,7 +814,7 @@ func restore_hosted(uid string) {
 // a refusal for good gives the account up, since the rotation key goes with
 // it. It says whether the account stays: carried, or waiting to be.
 func restore_bluesky(user *User, row map[string]any, name string) bool {
-	domain, did, id := server_domain(), atproto_did(row), row_string(row, "id")
+	domain, did := server_domain(), atproto_did(row)
 	if domain == "" || did == "" || name == "" {
 		return false
 	}
@@ -819,22 +822,43 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 	if !held {
 		return false
 	}
+	if restore_carry(user, row, name, reserved) {
+		return true
+	}
+	// Freed only once the identity's hold is given back: freeing a name
+	// removes the accounts on it, which takes the hold of each.
+	if reserved {
+		restore_name_free(user, name)
+	}
+	return false
+}
+
+// restore_carry moves a restored Bluesky account here onto a name of the
+// user's (restore_move, restore_moved), or keeps it waiting for the move
+// (restore_wait), as one change of the identity (plc_hold), which a removal
+// of the account takes too. Says whether the account stays.
+func restore_carry(user *User, row map[string]any, name string, reserved bool) bool {
+	did, id := atproto_did(row), row_string(row, "id")
 	ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
 	defer cancel()
+	unlock := plc_hold(user, id)
+	defer unlock()
 	err := restore_move(ctx, user, id, did, name)
 	if err == nil {
-		restore_moved(user, id, did, name)
-		return true
+		return restore_moved(ctx, user, id, did, name)
 	}
 	if !plc_settled(err) && restore_wait(user, row, name, reserved) {
 		info("Restore %s: Bluesky account %s waits to move here: %v", user.UID, did, err)
 		return true
 	}
 	info("Restore %s: Bluesky account %s not moved here: %v", user.UID, did, err)
-	if reserved {
-		handle_release(user, domain, name)
-	}
 	return false
+}
+
+// restore_named says whether a name on this server's domain is the user's.
+func restore_named(user *User, name string) bool {
+	h := handle_get(server_domain(), handle_normalise(name))
+	return h != nil && h.User == user.UID
 }
 
 // restore_move asks the directory to move a restored Bluesky account's
@@ -842,12 +866,11 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 // the old at:// ones, and this server becomes the data server; the identity's
 // other aliases and services are its own and stay. Nil once the identity
 // names this server for the account, as it does after an answer lost on its
-// way back, or a move an earlier try made.
+// way back, or a move an earlier try made. The caller holds plc_hold, until
+// restore_moved has made the account this server's.
 func restore_move(ctx context.Context, user *User, id string, did string, name string) error {
 	domain := server_domain()
 	address := network_address("bluesky", name, domain)
-	unlock := plc_hold(user, id)
-	defer unlock()
 	err := plc_update(ctx, user, id, did, func(op map[string]any) {
 		aliases := []any{"at://" + address}
 		for _, alias := range object_strings(op["alsoKnownAs"]) {
@@ -878,14 +901,34 @@ func restore_move(ctx context.Context, user *User, id string, did string, name s
 
 // restore_moved makes a restored Bluesky account whose identity now names
 // this server its account here: on the name here, out of waiting for the
-// move (restore_wait), registered, and the relays told. Made under the
-// repository's writer, as a takedown is.
-func restore_moved(user *User, id string, did string, name string) {
+// move (restore_wait), registered, and the relays told, under the
+// repository's writer, as a takedown is; then a signing key a replacement on
+// the old server left pending is settled (atproto_key_settle). A name no
+// longer the user's - released, and perhaps another's by now - is not taken:
+// the account is left as it was, for the caller to give up, and false says
+// so. The caller holds plc_hold.
+func restore_moved(ctx context.Context, user *User, id string, did string, name string) bool {
+	if !restore_named(user, name) {
+		warn("Restore %s: Bluesky account %s moved, but its name %s is no longer the user's; given up", user.UID, did, name)
+		return false
+	}
+	restore_arrived(user, id, did, name)
+	if err := atproto_key_settle(ctx, user, id); err != nil {
+		debug("Restore %s: Bluesky account %s's pending signing key not settled: %v", user.UID, did, err)
+		atproto_key_later(user, account_hosted_get(user, id))
+	}
+	return true
+}
+
+// restore_arrived records a restored Bluesky account as moved here
+// (restore_moved), under the repository's writer.
+func restore_arrived(user *User, id string, did string, name string) {
 	domain := server_domain()
 	address := network_address("bluesky", name, domain)
 	release := repository_lock(user, id)
 	defer release()
-	db := db_user_brief(user, "user")
+	db := db_user(user, "user")
+	defer db.close()
 	changes := map[string]any{"domain": domain, "handle": name, "apex": nil}
 	if _, waited := account_data(account_hosted_get(user, id))["restoring"].(map[string]any); waited {
 		changes["restoring"], changes["deactivated"] = nil, nil
@@ -924,7 +967,9 @@ func restore_wait(user *User, row map[string]any, name string, reserved bool) bo
 // restore_retry tries again the move of a restored Bluesky account waiting
 // for it (restore_wait). True once done with: moved, refused for good - the
 // account then given up, as a restore gives up one it cannot carry - or no
-// account waiting any more; false is a directory to try again.
+// account waiting any more; false is a directory to try again. The account is
+// read and moved under the identity's hold, which a removal takes too: one
+// removed meanwhile is not moved, and one moved is removed as this server's.
 func restore_retry(ctx context.Context, did string, op map[string]any) bool {
 	uid, _ := op["user"].(string)
 	id, _ := op["account"].(string)
@@ -932,30 +977,84 @@ func restore_retry(ctx context.Context, did string, op map[string]any) bool {
 	if user == nil {
 		return true
 	}
+	unlock := plc_hold(user, id)
+	defer unlock()
 	row := account_hosted_get(user, id)
 	restoring, _ := account_data(row)["restoring"].(map[string]any)
 	if row == nil || restoring == nil || atproto_did(row) != did {
 		return true
 	}
 	name, _ := restoring["name"].(string)
+	// A name released since the restore, and perhaps another's by now, is
+	// not moved onto: the account is given up.
+	if !restore_named(user, name) {
+		info("Restore %s: Bluesky account %s not moved here, its name %s no longer the user's", user.UID, did, name)
+		restore_abandon(user, row)
+		return true
+	}
 	err := restore_move(ctx, user, id, did, name)
 	if err == nil {
-		restore_moved(user, id, did, name)
-		info("Restore %s: Bluesky account %s moved here", user.UID, did)
+		if restore_moved(ctx, user, id, did, name) {
+			info("Restore %s: Bluesky account %s moved here", user.UID, did)
+		} else {
+			restore_abandon(user, row)
+		}
 		return true
 	}
 	if !plc_settled(err) {
 		return false
 	}
 	info("Restore %s: Bluesky account %s not moved here: %v", user.UID, did, err)
+	restore_abandon(user, row)
+	return true
+}
+
+// restore_abandon gives up a restored Bluesky account still waiting to move
+// here (restore_wait), whose identity stays the old server's, ending nothing
+// of it: the move kept for the directory goes, with the account's
+// registration, keys, row and repository, and the name the restore reserved
+// for it is freed (restore_name_free). The caller holds plc_hold.
+func restore_abandon(user *User, row map[string]any) {
+	id, did := row_string(row, "id"), atproto_did(row)
+	restoring, _ := account_data(row)["restoring"].(map[string]any)
+	networks := networks_database()
+	networks.exec("delete from operations where did=? and json_extract(operation, '$.type')='plc_restore' and json_extract(operation, '$.user')=? and json_extract(operation, '$.account')=?", did, user.UID, id)
+	networks.exec("delete from identities where did=? and user=? and account=?", did, user.UID, id)
 	db := db_user(user, "user")
-	defer db.close()
 	keypairs_delete(db, id)
 	db.row_remove(reg_accounts, map[string]any{"id": id})
+	db.close()
+	repository_delete(user, id)
 	if reserved, _ := restoring["reserved"].(bool); reserved {
-		handle_release(user, server_domain(), name)
+		name, _ := restoring["name"].(string)
+		restore_name_free(user, name)
 	}
-	return true
+}
+
+// restore_name_free frees a name on this server's domain that a restore
+// reserved for an account it then gave up - unless it is no longer the
+// user's, one of the user's hosted accounts is on it now, or a name sits
+// under it, as when a fediverse account
+// was restored onto the same name: freeing a name removes the accounts on it
+// and under it (handle_delete).
+func restore_name_free(user *User, name string) {
+	domain := server_domain()
+	normal := handle_normalise(name)
+	// A name released since, and perhaps another's by now, is not freed:
+	// an administrator's release would take theirs.
+	if !restore_named(user, name) {
+		return
+	}
+	for _, row := range accounts_hosted(user, "") {
+		data := account_data(row)
+		if handle, _ := data["handle"].(string); data["domain"] == domain && handle_normalise(handle) == normal {
+			return
+		}
+	}
+	if under, _ := db_open("db/users.db").exists("select 1 from handles where domain=? and parent=?", domain, normal); under {
+		return
+	}
+	handle_release(user, domain, name)
 }
 
 // restore_name reserves a name on this server's domain for a restored

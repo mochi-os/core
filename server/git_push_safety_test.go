@@ -1232,15 +1232,21 @@ func TestPushRefusesAFunnyReference(t *testing.T) {
 		t.Fatalf("read config: %v", err)
 	}
 
-	fine := plumbing.NewBranchReferenceName("fine")
-	funny := []plumbing.ReferenceName{"CONFIG", "info/refs", "refs/funny", "refs/heads/a..b"}
-	commands := []*packp.Command{{Name: fine, Old: plumbing.ZeroHash, New: hash}}
-	for _, name := range funny {
+	// Names beginning as a lock file does, which are not one.
+	fine := []plumbing.ReferenceName{"refs/heads/fine", "refs/heads/locked.lockx"}
+	// main.LOCK is main's lock file on a case-insensitive filesystem, as are
+	// the names it reads as main.lock once their trailing dot or ignorable
+	// code point goes.
+	funny := []plumbing.ReferenceName{"CONFIG", "info/refs", "refs/funny", "refs/heads/a..b", "refs/heads/main.LOCK", "refs/heads/x.lock./y", plumbing.ReferenceName("refs/heads/main.lo" + string(rune(0x200c)) + "ck")}
+	var commands []*packp.Command
+	for _, name := range append(append([]plumbing.ReferenceName{}, fine...), funny...) {
 		commands = append(commands, &packp.Command{Name: name, Old: plumbing.ZeroHash, New: hash})
 	}
 	status := push_send(t, user, "funny", commands...)
-	if status[fine.String()] != "ok" {
-		t.Fatalf("CONTROL: a well-formed branch beside them was answered %q, want ok", status[fine.String()])
+	for _, name := range fine {
+		if status[name.String()] != "ok" {
+			t.Fatalf("CONTROL: a well-formed branch beside them, %s, was answered %q, want ok", name, status[name.String()])
+		}
 	}
 	for _, name := range funny {
 		if status[name.String()] != "funny refname" {
@@ -1267,6 +1273,78 @@ func TestPushRefusesAFunnyReference(t *testing.T) {
 	}
 }
 
+// git_names_windows_set stands in for the system the server runs on for the
+// rest of the test.
+func git_names_windows_set(t *testing.T, windows bool) {
+	held := git_names_windows
+	git_names_windows = windows
+	t.Cleanup(func() { git_names_windows = held })
+}
+
+// TestPushRefusesADeviceNameOnWindowsAlone: on Windows a file named for a
+// device, with any extension, is the device, so a new reference may not be
+// called one there; elsewhere it is a name like any other, as GitHub has it.
+func TestPushRefusesADeviceNameOnWindowsAlone(t *testing.T) {
+	devices := []plumbing.ReferenceName{"refs/heads/CON", "refs/tags/v1/nul.txt", "refs/heads/Com1.tar.gz", "refs/heads/aux./x", "refs/heads/lpt9", "refs/heads/team/Prn"}
+	fine := []plumbing.ReferenceName{"refs/heads/console", "refs/heads/com10", "refs/heads/nullable"}
+	for _, system := range []struct {
+		name    string
+		windows bool
+	}{{"windows", true}, {"elsewhere", false}} {
+		windows := system.windows
+		t.Run(system.name, func(t *testing.T) {
+			git_names_windows_set(t, windows)
+			user, _ := create_git_test_env(t)
+			if err := git_init(user, test_app, "devices"); err != nil {
+				t.Fatalf("git_init: %v", err)
+			}
+			push_default(t, user, "devices")
+			hash := push_object(t, user, "devices", []byte("devices"))
+			var commands []*packp.Command
+			for _, name := range append(append([]plumbing.ReferenceName{}, fine...), devices...) {
+				commands = append(commands, &packp.Command{Name: name, Old: plumbing.ZeroHash, New: hash})
+			}
+			status := push_send(t, user, "devices", commands...)
+			for _, name := range fine {
+				if status[name.String()] != "ok" {
+					t.Errorf("CONTROL: %s, named as a device begins, was answered %q, want ok", name, status[name.String()])
+				}
+			}
+			want := "ok"
+			if windows {
+				want = "funny refname"
+			}
+			for _, name := range devices {
+				if status[name.String()] != want {
+					t.Errorf("THE POINT: creating %s was answered %q, want %q", name, status[name.String()], want)
+				}
+			}
+		})
+	}
+}
+
+// TestGitNamesAsciiFoldsAsTheWholeFold: a component in ASCII alone takes the
+// short way (git_names_component), which must answer what the whole fold
+// (git_names_unicode) does: every string of up to two ASCII bytes, and longer
+// ones with what the fold strips.
+func TestGitNamesAsciiFoldsAsTheWholeFold(t *testing.T) {
+	names := []string{"", "Main.LOCK", "v1. ", "v1.. .", "Release-2.0_RC", "a b.", "...", "~^:?*[\\"}
+	for first := 0; first < 0x80; first++ {
+		names = append(names, string(rune(first)))
+		for second := 0; second < 0x80; second++ {
+			names = append(names, string([]byte{byte(first), byte(second)}))
+		}
+	}
+	for _, name := range names {
+		if short, whole := git_names_component(name), git_names_unicode(name); short != whole {
+			t.Errorf("THE POINT: %q folds to %q the short way and %q the whole way", name, short, whole)
+		}
+	}
+	if git_names_component("Ab") != "ab" || git_names_component("Aſ") != "as" {
+		t.Error("CONTROL: the fold is not lowering at all")
+	}
+}
+
 // TestPushRefusesACreateTakingAnotherReferencesPlace: a create whose name
 // differs from a reference's only in case is that reference's file on a
 // case-insensitive filesystem, where a collaborator's loose tag then stands in
@@ -1286,8 +1364,11 @@ func TestPushRefusesACreateTakingAnotherReferencesPlace(t *testing.T) {
 	// The owner's tags as git_tags_pack leaves them: packed, no loose file.
 	packed := "# pack-refs with: peeled fully-peeled sorted \n" +
 		first.String() + " refs/tags/café\n" +
+		first.String() + " refs/tags/fix\n" +
+		first.String() + " refs/tags/release\n" +
 		first.String() + " refs/tags/v1.0\n" +
-		first.String() + " refs/tags/w/x\n"
+		first.String() + " refs/tags/w/x\n" +
+		first.String() + " refs/tags/ασ\n"
 	if err := os.WriteFile(filepath.Join(path, "packed-refs"), []byte(packed), 0644); err != nil {
 		t.Fatalf("write packed-refs: %v", err)
 	}
@@ -1309,6 +1390,17 @@ func TestPushRefusesACreateTakingAnotherReferencesPlace(t *testing.T) {
 		{"refs/tags/w", "refs/tags/w/x"},
 		{"refs/heads/Topic", "refs/heads/topic"},
 		{"refs/heads/topic/x", "refs/heads/topic"},
+		// Unicode's case folding: a final sigma, a long s and a ligature.
+		{"refs/tags/ας", "refs/tags/ασ"},
+		{"refs/tags/releaſe", "refs/tags/release"},
+		{"refs/tags/ﬁx", "refs/tags/fix"},
+		// NTFS compares by upper case: dotless i is I.
+		{"refs/tags/fıx", "refs/tags/fix"},
+		// HFS+ skips a zero-width non-joiner.
+		{plumbing.ReferenceName("refs/tags/v1.0" + string(rune(0x200c))), "refs/tags/v1.0"},
+		// Windows drops a component's trailing dots.
+		{"refs/tags/w./x", "refs/tags/w/x"},
+		{"refs/tags/v1.0./x", "refs/tags/v1.0"},
 	} {
 		want := "'" + test.other + "' exists; cannot create '" + test.name.String() + "'"
 		status := writers_statuses(push_report_by(t, user, alice, "taken", push_pack(t), &packp.Command{Name: test.name, Old: plumbing.ZeroHash, New: second}))

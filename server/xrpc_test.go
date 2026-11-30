@@ -1608,6 +1608,54 @@ func TestXrpcActivationAgain(t *testing.T) {
 	}
 }
 
+// TestXrpcActivationPastServerBudget: with the server's relay budget spent by
+// other accounts, an account arriving from another server is still activated
+// the first time, its events told, as a takedown's are, held by its own share
+// alone; every other change of status is held to the server's budget too, so
+// toggling an account cannot spend past it.
+func TestXrpcActivationPastServerBudget(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	other := "did:plc:" + strings.Repeat("o", 24)
+	spent, _ := atproto_budget_spent(did)
+	for range spent + 20 {
+		stream_append(other, "#account", map[string]any{"did": other, "active": true})
+	}
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	if _, refused := atproto_budget_reserve(did, 1, false, false); refused == nil {
+		t.Fatal("CONTROL: the server's budget is not spent")
+	}
+	set := func(changes map[string]any) {
+		t.Helper()
+		if err := db_user_brief(alice, "user").account_data_set("b1", changes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call := func(method string) int {
+		w, _ := xrpc_call(t, "POST", method, access, nil, nil)
+		return w.Code
+	}
+
+	before := stream_last()
+	if code := call("com.atproto.server.deactivateAccount"); code != http.StatusTooManyRequests || atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() != before {
+		t.Errorf("THE POINT: a deactivation with the server's budget spent = %d, and went past it", code)
+	}
+
+	set(map[string]any{"deactivated": true, "arriving": true})
+	before = stream_last()
+	if code := call("com.atproto.server.activateAccount"); code != http.StatusOK || atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() == before {
+		t.Errorf("THE POINT: an arriving account's first activation with the server's budget spent = %d, the account left dark", code)
+	}
+
+	set(map[string]any{"deactivated": true})
+	before = stream_last()
+	if code := call("com.atproto.server.activateAccount"); code != http.StatusTooManyRequests || !atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() != before {
+		t.Errorf("THE POINT: an activation of an account arrived already, with the server's budget spent = %d, and went past it", code)
+	}
+}
+
 // TestXrpcDeactivateCommitsWaiting: what waits for the budget when the
 // account is deactivated is committed then, going to no relay, so the
 // repository holds every write: nothing is left for the drain, which passes
@@ -1733,6 +1781,62 @@ func TestAccountDataAtOnce(t *testing.T) {
 		if fmt.Sprint(data["home"]) != feed || fmt.Sprint(data["labelers"]) != "["+labeler+"]" {
 			t.Errorf("THE POINT: setting %s while %s was changed left %v", c.key, c.other, data)
 		}
+	}
+}
+
+// TestAccountModelAtOnce: mochi.account.update's model is an AI account's
+// alone - a hosted Bluesky account's is refused, its data as it was - and on
+// an AI account writes that key alone, so another key changed after the update
+// read the account is kept; the identifier names the model, or the default.
+func TestAccountModelAtOnce(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	db := db_user(alice, "user")
+	defer db.close()
+	update := func(id string, model string) error {
+		_, err := api_account_update(thread, fn, sl.Tuple{sl.String(id)}, []sl.Tuple{{sl.String("model"), sl.String(model)}})
+		return err
+	}
+
+	before := account_data(account_hosted_get(alice, "b1"))
+	if err := update("b1", "anything"); err == nil {
+		t.Error("THE POINT: a hosted Bluesky account took a model")
+	}
+	if after := account_data(account_hosted_get(alice, "b1")); after["model"] != nil || json_encode(after) != json_encode(before) {
+		t.Errorf("THE POINT: the Bluesky account's data after a model = %v, was %v", after, before)
+	}
+
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('a1', 'claude', '', 'default', '{\"api_key\":\"secret\"}', 1, 1)")
+	// The other writer holds the database; the update reads the account and
+	// waits for it to write.
+	tx, err := db.internal.BeginTx(context.Background(), db_transaction_options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- update("a1", "claude-test") }()
+	time.Sleep(300 * time.Millisecond)
+	if _, err := tx.Exec("update accounts set data=json_set(data, '$.api_key', 'rotated') where id='a1'"); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	row, _ := db.row("select identifier, data from accounts where id='a1'")
+	data := account_data(row)
+	if data["model"] != "claude-test" || data["api_key"] != "rotated" || row_string(row, "identifier") != "claude-test" {
+		t.Errorf("THE POINT: setting the model while the key was changed left %v, identifier %q", data, row_string(row, "identifier"))
+	}
+	if err := update("a1", ""); err != nil {
+		t.Fatal(err)
+	}
+	row, _ = db.row("select identifier, data from accounts where id='a1'")
+	if data := account_data(row); data["model"] != nil || data["api_key"] != "rotated" || row_string(row, "identifier") != "default" {
+		t.Errorf("the model cleared left %v, identifier %q", data, row_string(row, "identifier"))
 	}
 }
 

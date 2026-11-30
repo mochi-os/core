@@ -137,9 +137,11 @@ func plc_request(ctx context.Context, method string, path string, body any) (int
 // A plc_unsettled is an error of a directory that did not settle an
 // operation - it could not be reached or read, was busy or failed - so the
 // same operation may go if sent again, and may have gone already. It reads as
-// the error it carries.
+// the error it carries; sent says the operation went out, so the directory
+// may have taken it, as it has not when the identity could not even be read.
 type plc_unsettled struct {
-	err error
+	err  error
+	sent bool
 }
 
 func (e *plc_unsettled) Error() string { return e.err.Error() }
@@ -157,12 +159,12 @@ func plc_settled(err error) bool {
 func plc_submit(ctx context.Context, did string, op map[string]any) error {
 	status, body, err := plc_send(ctx, did, op)
 	if err != nil {
-		return &plc_unsettled{refuse(http.StatusBadGateway, "errors.directory_unreachable", map[string]any{"reason": err.Error()})}
+		return &plc_unsettled{err: refuse(http.StatusBadGateway, "errors.directory_unreachable", map[string]any{"reason": err.Error()}), sent: true}
 	}
 	if status < 200 || status > 299 {
 		refusal := refuse(http.StatusBadGateway, "errors.directory_refused", map[string]any{"reason": linked_failure(status, body).Error()})
 		if plc_transient(status, nil) {
-			return &plc_unsettled{refusal}
+			return &plc_unsettled{err: refusal, sent: true}
 		}
 		return refusal
 	}
@@ -191,6 +193,14 @@ func plc_send(ctx context.Context, did string, op map[string]any) (int, []byte, 
 // if it is sent again: it could not be reached, was busy, or failed.
 func plc_transient(status int, err error) bool {
 	return err != nil || status == http.StatusTooManyRequests || status >= 500
+}
+
+// plc_unread says whether a read of an identity's log that failed, with the
+// directory's status (plc_read), may answer otherwise if made again: the
+// directory not reached, busy or failing, or a log it answered that could
+// not be read, which says no more than one not reached.
+func plc_unread(status int) bool {
+	return status == 0 || status == http.StatusOK || plc_transient(status, nil)
 }
 
 // === The last operation ===
@@ -369,8 +379,8 @@ func plc_hold(user *User, account string) func() {
 func plc_update(ctx context.Context, user *User, account string, did string, change func(op map[string]any)) error {
 	last, previous, _, status, err := plc_read(ctx, did)
 	if err != nil {
-		if status == 0 || plc_transient(status, nil) {
-			return &plc_unsettled{err}
+		if plc_unread(status) {
+			return &plc_unsettled{err: err}
 		}
 		return err
 	}
@@ -470,7 +480,7 @@ func plc_tombstone(ctx context.Context, user *User, account string, did string, 
 			return nil
 		}
 		op["prev"] = previous
-	case status != 0 && !plc_transient(status, nil):
+	case !plc_unread(status):
 		// The directory answered, with no identity to end.
 		return nil
 	default:
@@ -552,7 +562,7 @@ func plc_owed(ctx context.Context, did string, uid string, rotation string, endp
 	}
 	last, previous, _, status, err := plc_read(ctx, did)
 	if err != nil {
-		if status == 0 || plc_transient(status, nil) {
+		if plc_unread(status) {
 			return false
 		}
 		info("Bluesky identity %s: owed tombstone dropped, the identity is not to be read: %v", did, err)
@@ -602,7 +612,8 @@ func plc_backoff(attempts int64) int64 {
 // names this server's key and endpoint; it is dropped once the directory takes
 // it, refuses it, or no longer has the identity, and otherwise waits longer.
 // A restored account's move waiting for the directory (restore_wait) is tried
-// again the same way. Run by atproto_manager.
+// again the same way, as is a signing key whose naming the directory may have
+// taken (atproto_key_resend). Run by atproto_manager.
 func plc_resend(ctx context.Context) {
 	db := networks_database()
 	rows, _ := db.rows("select did, operation, rotation, endpoint, attempts from operations where next<=? order by next limit 100", now())
@@ -610,10 +621,13 @@ func plc_resend(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		did := row_string(row, "did")
+		// The row is done with, or tried again later, as it was read: an
+		// operation kept for the identity meanwhile - a tombstone as its
+		// account goes - takes its place and stays.
+		did, text := row_string(row, "did"), row_string(row, "operation")
 		var op map[string]any
-		if json.Unmarshal([]byte(row_string(row, "operation")), &op) != nil {
-			db.exec("delete from operations where did=?", did)
+		if json.Unmarshal([]byte(text), &op) != nil {
+			db.exec("delete from operations where did=? and operation=?", did, text)
 			continue
 		}
 		var done bool
@@ -621,17 +635,19 @@ func plc_resend(ctx context.Context) {
 		switch {
 		case op["type"] == "plc_restore":
 			done = restore_retry(ctx, did, op)
+		case op["type"] == "plc_key":
+			done = atproto_key_resend(ctx, op)
 		case owed != "":
 			done = plc_owed(ctx, did, owed, row_string(row, "rotation"), row_string(row, "endpoint"))
 		default:
 			done = plc_deliver(ctx, did, op, row_string(row, "rotation"), row_string(row, "endpoint"))
 		}
 		if done {
-			db.exec("delete from operations where did=?", did)
+			db.exec("delete from operations where did=? and operation=?", did, text)
 			continue
 		}
 		attempts := row_int(row, "attempts") + 1
-		db.exec("update operations set attempts=?, next=? where did=?", attempts, now()+plc_backoff(attempts), did)
+		db.exec("update operations set attempts=?, next=? where did=? and operation=?", attempts, now()+plc_backoff(attempts), did, text)
 	}
 }
 
@@ -641,7 +657,7 @@ func plc_resend(ctx context.Context) {
 func plc_deliver(ctx context.Context, did string, op map[string]any, rotation string, endpoint string) bool {
 	last, current, _, status, err := plc_read(ctx, did)
 	if err != nil {
-		if status == 0 || plc_transient(status, nil) {
+		if plc_unread(status) {
 			return false
 		}
 		info("Bluesky identity %s: kept operation dropped, the identity is not to be read: %v", did, err)

@@ -332,13 +332,25 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 // atproto_account_remove ends a hosted Bluesky account: the stream says it is
 // deleted, the identity is tombstoned where the directory answers and this
 // server still holds it - not once the account has moved away - and the
-// repository goes with its blobs.
+// repository goes with its blobs. An account restored here and still waiting
+// to move (atproto_restoring) never was this server's: its identity is left
+// to the old server, which holds the same rotation key, and the account goes
+// whole with the move kept for the directory and the name its restore
+// reserved (restore_abandon). The account is read under the identity's hold,
+// which a move takes until it has made the account this server's
+// (restore_retry), so it goes as the move left it.
 func atproto_account_remove(user *User, id string) {
+	unlock := plc_hold(user, id)
+	defer unlock()
 	row := account_hosted_get(user, id)
 	if row == nil {
 		return
 	}
 	did := atproto_did(row)
+	if did != "" && atproto_restoring(row) {
+		restore_abandon(user, row)
+		return
+	}
 	if did != "" {
 		stream_append(did, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
 		ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
@@ -470,9 +482,14 @@ func atproto_profile_write(ctx context.Context, user *User, id string) error {
 // and the identity told of it, and only once the directory has taken it is
 // the key kept, a commit signed with it sent and the stream told the identity
 // changed, so relays read it again. Until then the key the identity names
-// goes on signing; one the directory refuses is never kept. One change of the
-// identity is made at a time (plc_hold), so a second replacement does not
-// name its key to the directory while the first is yet to keep its own.
+// goes on signing; one the directory refuses is never kept. One the directory
+// was sent and may have taken, its answer lost and the identity not to be
+// read again, is kept aside as the account's pending key, private half and
+// all, and settled once the identity can be read (atproto_key_settle): by
+// plc_resend, or by the next replacement, which settles it before naming a
+// key of its own. One change of the identity is made at a time (plc_hold), so
+// a second replacement does not name its key to the directory while the
+// first is yet to keep its own.
 func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 	unlock := plc_hold(user, id)
 	defer unlock()
@@ -485,9 +502,15 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 	if atproto_down(row) {
 		return atproto_takendown
 	}
+	if atproto_restoring(row) {
+		return atproto_moving
+	}
 	did := atproto_did(row)
 	if did == "" {
 		return fmt.Errorf("account has no identity")
+	}
+	if err := atproto_key_settle(ctx, user, id); err != nil {
+		return refuse(http.StatusBadGateway, "errors.key_not_announced", map[string]any{"reason": refusal_reason(err)})
 	}
 	key, err := keypair_next(user, id)
 	if err != nil {
@@ -506,26 +529,150 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 		// An answer lost on its way back leaves the identity naming the
 		// new key all the same, which is then kept as if it had come.
 		last, _, unread := plc_fresh(ctx, did)
+		var unsettled *plc_unsettled
+		if unread != nil && errors.As(err, &unsettled) && unsettled.sent {
+			keypair_pending_keep(user, key)
+			atproto_key_later(user, row)
+			info("Bluesky identity %s: a new signing key may be named, the directory's answer lost; kept until it can be read: %v", did, err)
+			return refuse(http.StatusBadGateway, "errors.directory_unreachable", map[string]any{"reason": refusal_reason(unread)})
+		}
 		if methods, _ := last["verificationMethods"].(map[string]any); unread != nil || methods["atproto"] != key.Public {
 			return refuse(http.StatusBadGateway, "errors.key_not_announced", map[string]any{"reason": refusal_reason(err)})
 		}
 	}
-	// The key is kept and the repository re-signed with it together, from
-	// the repository as it now stands, so no commit is signed between the
-	// two with the key the identity no longer names: under the account's
-	// writer, taken only now, so its writes do not wait out the directory.
+	atproto_key_announce(ctx, user, row, key)
+	return nil
+}
+
+// atproto_key_announce makes a signing key the identity names the account's
+// own: the key is kept and the repository re-signed with it together, from
+// the repository as it now stands, so no commit is signed between the two
+// with the key the identity no longer names - under the account's writer,
+// taken only now, so its writes do not wait out the directory - and the
+// stream is told the identity changed. A key pending for the account goes
+// once announced. A re-signing that fails leaves the key kept and pending
+// both, and the announcing is tried again as plc_resend falls due
+// (atproto_key_settle): the key is the account's either way, so this is no
+// failure of the replacement.
+func atproto_key_announce(ctx context.Context, user *User, row map[string]any, key *keypair) {
+	id, did := row_string(row, "id"), atproto_did(row)
 	release := repository_lock(user, id)
 	defer release()
 	keypair_keep(user, key)
 	r := repository_get(user, id)
+	var err error
 	if r == nil {
-		return fmt.Errorf("no such account")
+		err = fmt.Errorf("no such repository")
+	} else {
+		_, err = repository_commit(ctx, r, nil)
 	}
-	if _, err := repository_commit(ctx, r, nil); err != nil {
-		return err
+	if err != nil {
+		warn("Bluesky account %s: the new signing key kept, the repository not re-signed with it; tried again later: %v", id, err)
+		keypair_pending_keep(user, key)
+		atproto_key_later(user, row)
+		return
 	}
+	keypair_pending_forget(user, id)
 	stream_append(did, "#identity", map[string]any{"did": did, "handle": row_string(row, "identifier")})
+}
+
+// atproto_key_later has plc_resend settle the account's pending key as it
+// falls due (atproto_key_resend).
+func atproto_key_later(user *User, row map[string]any) {
+	id, did := row_string(row, "id"), atproto_did(row)
+	rotation := keypair_get(user, id, key_rotation)
+	if rotation == nil || did == "" {
+		return
+	}
+	domain, _ := account_data(row)["domain"].(string)
+	plc_keep(did, map[string]any{"type": "plc_key", "user": user.UID, "account": id}, rotation.Public, atproto_endpoint(domain))
+}
+
+// atproto_key_settle settles the signing key a replacement left pending
+// (atproto_keys_replaced) once the identity can be read: a pending key the
+// identity names is made the account's own (atproto_key_announce), as if the
+// directory's answer had come - or announced again, kept already, where the
+// re-signing failed before - and one it does not name is dropped, as is one
+// of an account gone or an identity the directory no longer has. A recovery
+// key held unconfirmed (atproto_recovery_added) is settled from the same
+// read: kept in place of the one before it where the identity lists it, and
+// dropped where it does not, the one before it staying. Nothing is settled on
+// an account taken down, which could not be re-signed, nor on one still
+// waiting to move here, whose identity is the old server's (restore_moved
+// settles it once moved). Nil once the identity has been read, or with
+// nothing pending; the error is a directory not to be read now, or an account
+// not to be settled yet, everything kept for the next try. The caller holds
+// plc_hold.
+func atproto_key_settle(ctx context.Context, user *User, id string) error {
+	pending := keypair_get(user, id, key_pending)
+	unconfirmed := keypair_get(user, id, key_unconfirmed)
+	if pending == nil && unconfirmed == nil {
+		return nil
+	}
+	row := account_hosted_get(user, id)
+	did := atproto_did(row)
+	if row == nil || did == "" {
+		keypair_pending_forget(user, id)
+		keypair_unconfirmed_forget(user, id)
+		return nil
+	}
+	if atproto_down(row) {
+		return atproto_takendown
+	}
+	if atproto_restoring(row) {
+		return atproto_moving
+	}
+	last, _, _, status, err := plc_read(ctx, did)
+	if err != nil {
+		if plc_unread(status) {
+			return err
+		}
+		keypair_pending_forget(user, id)
+		keypair_unconfirmed_forget(user, id)
+		return nil
+	}
+	if unconfirmed != nil {
+		if slices.Contains(object_strings(last["rotationKeys"]), unconfirmed.Public) {
+			info("Bluesky identity %s: the unconfirmed recovery key is listed, and is kept", did)
+			keypair_recovery_keep(user, id, unconfirmed.Public)
+		} else {
+			info("Bluesky identity %s: the unconfirmed recovery key is not listed, and is dropped", did)
+		}
+		keypair_unconfirmed_forget(user, id)
+	}
+	if pending == nil {
+		return nil
+	}
+	if methods, _ := last["verificationMethods"].(map[string]any); methods["atproto"] != pending.Public {
+		info("Bluesky identity %s: the pending signing key was not taken, and is dropped", did)
+		keypair_pending_forget(user, id)
+		return nil
+	}
+	key := *pending
+	key.Kind = key_signing
+	info("Bluesky identity %s: the pending signing key is named, and is the account's", did)
+	atproto_key_announce(ctx, user, row, &key)
 	return nil
+}
+
+// atproto_key_resend settles a pending signing key or unconfirmed recovery
+// key (atproto_key_settle) as plc_resend tries it again. True once nothing is
+// pending - settled and announced, or dropped; false is a directory to read,
+// a repository to re-sign, or an account taken down or still moving here, to
+// try again later.
+func atproto_key_resend(ctx context.Context, op map[string]any) bool {
+	uid, _ := op["user"].(string)
+	id, _ := op["account"].(string)
+	user := user_by_uid(uid)
+	if user == nil {
+		return true
+	}
+	unlock := plc_hold(user, id)
+	defer unlock()
+	if err := atproto_key_settle(ctx, user, id); err != nil {
+		debug("Bluesky account %s: the pending keys not settled: %v", id, err)
+	}
+	return keypair_get(user, id, key_pending) == nil && keypair_get(user, id, key_unconfirmed) == nil
 }
 
 // atproto_recovery_added puts the recovery key the user has just made among
@@ -534,18 +681,31 @@ func atproto_keys_replaced(ctx context.Context, user *User, id string) error {
 // lists stays as it is. Once the identity lists it the key is kept, in the
 // same change of the identity (plc_hold); an answer lost on its way back
 // leaves the identity listing it all the same, and it is kept as if the
-// answer had come.
-func atproto_recovery_added(ctx context.Context, user *User, id string, recovery string) error {
+// answer had come. True once the identity is known to list it; false with no
+// error for an operation the directory was sent and may have taken, whose
+// answer was lost and which could not be read again: the user is given the
+// key all the same, since the identity may now list it, and core holds its
+// public half unconfirmed beside the key kept before it, which stays until
+// the identity can be read to say which it lists (atproto_key_settle). One
+// held unconfirmed from before is settled first, so the key this change
+// replaces is the one the identity lists.
+func atproto_recovery_added(ctx context.Context, user *User, id string, recovery string) (bool, error) {
 	unlock := plc_hold(user, id)
 	defer unlock()
 	row := account_hosted_get(user, id)
 	did := atproto_did(row)
 	if row == nil || did == "" {
-		return fmt.Errorf("account has no identity")
+		return false, fmt.Errorf("account has no identity")
+	}
+	if atproto_restoring(row) {
+		return false, atproto_moving
 	}
 	rotation := keypair_get(user, id, key_rotation)
 	if rotation == nil {
-		return fmt.Errorf("account has no rotation key")
+		return false, fmt.Errorf("account has no rotation key")
+	}
+	if err := atproto_key_settle(ctx, user, id); err != nil && !errors.Is(err, atproto_takendown) {
+		return false, err
 	}
 	kept := ""
 	if held := keypair_get(user, id, key_recovery); held != nil {
@@ -556,12 +716,23 @@ func atproto_recovery_added(ctx context.Context, user *User, id string, recovery
 	})
 	if err != nil {
 		last, _, unread := plc_fresh(ctx, did)
-		if unread != nil || !slices.Contains(object_strings(last["rotationKeys"]), recovery) {
-			return err
+		if unread != nil {
+			var unsettled *plc_unsettled
+			if errors.As(err, &unsettled) && unsettled.sent {
+				info("Bluesky identity %s: a new recovery key may be listed, the directory's answer lost: %v", did, err)
+				keypair_unconfirmed_keep(user, id, recovery)
+				atproto_key_later(user, row)
+				return false, nil
+			}
+			return false, err
+		}
+		if !slices.Contains(object_strings(last["rotationKeys"]), recovery) {
+			return false, err
 		}
 	}
 	keypair_recovery_keep(user, id, recovery)
-	return nil
+	keypair_unconfirmed_forget(user, id)
+	return true, nil
 }
 
 // atproto_notified is when a commit on each domain last asked the relays to
@@ -1493,10 +1664,9 @@ func atproto_limit(c *gin.Context, fallback int, maximum int) int {
 
 // atproto_sync_repo answers the whole repository as an archive, written as it
 // is read; a few at once for each repository, and one deactivated to the
-// account itself and the administrator alone (atproto_withheld). Each write
-// waits at most git_idle for the client to take it, as a git pack's does, so
-// a client that stops reading gives back its place and the read it holds
-// open.
+// account itself and the administrator alone (atproto_withheld). The archive
+// is paced (atproto_paced_writer), so a client that stops reading, or reads
+// a few bytes at a time, gives back its place and the read it holds open.
 func atproto_sync_repo(c *gin.Context) {
 	user, row, r := atproto_repository(c.Query("did"))
 	if r == nil || r.head == "" {
@@ -1507,20 +1677,6 @@ func atproto_sync_repo(c *gin.Context) {
 	if !ok || atproto_withheld(c, row, reader) {
 		return
 	}
-	// The account's own export holds every write: what waits for the
-	// relay's budget is committed first, past it, since the user asks once.
-	// An account deactivated commits it to no relay. Anyone else reads the
-	// repository as it stands, and makes the server commit nothing.
-	if atproto_own(reader, row) {
-		release := repository_lock(user, r.account)
-		err := atproto_waiting_commit(c.Request.Context(), user, r.account)
-		release()
-		if err != nil {
-			warn("Repository %s: waiting writes not committed for its export: %v", r.account, err)
-			atproto_error(c, http.StatusInternalServerError, "InternalError")
-			return
-		}
-	}
 	done, allowed := repository_reading(user, r.account)
 	if !allowed {
 		c.Header("Retry-After", "1")
@@ -1528,12 +1684,34 @@ func atproto_sync_repo(c *gin.Context) {
 		return
 	}
 	defer done()
+	// The account's own export holds what waits as far as it may: all of it
+	// while the account is deactivated, whose commits go to no relay, and
+	// otherwise what the relay's budget allows (atproto_waiting_export), the
+	// export refused for now while a person's own write still waits past it.
+	// Anyone else reads the repository as it stands, and makes the server
+	// commit nothing.
+	if atproto_own(reader, row) {
+		release := repository_lock(user, r.account)
+		err := atproto_waiting_export(c.Request.Context(), user, r.account)
+		release()
+		var budget *atproto_budget_refusal
+		if errors.As(err, &budget) {
+			c.Header("Retry-After", strconv.FormatInt(max(budget.reset-now(), 1), 10))
+			atproto_error(c, http.StatusTooManyRequests, "RateLimitExceeded")
+			return
+		}
+		if err != nil {
+			warn("Repository %s: waiting writes not committed for its export: %v", r.account, err)
+			atproto_error(c, http.StatusInternalServerError, "InternalError")
+			return
+		}
+	}
 	started := false
 	err := repository_archive(c.Request.Context(), user, r.account, func() io.Writer {
 		started = true
 		c.Header("Content-Type", "application/vnd.ipld.car")
 		c.Status(http.StatusOK)
-		return &git_idle_writer{writer: c.Writer, controller: http.NewResponseController(c.Writer)}
+		return &atproto_paced_writer{writer: c.Writer, controller: http.NewResponseController(c.Writer), started: time.Now()}
 	})
 	switch {
 	case err == nil:
@@ -1545,6 +1723,47 @@ func atproto_sync_repo(c *gin.Context) {
 		warn("Repository %s: %v", r.account, err)
 		atproto_error(c, http.StatusInternalServerError, "InternalError")
 	}
+}
+
+// atproto_archive_grace and atproto_archive_rate bound how long an archive
+// may take to go either way, to a client (atproto_paced_writer) or from one
+// (xrpc_paced_reader): the grace, and a second more for each
+// atproto_archive_rate bytes moved, about 256 kbit/s, far below what a relay,
+// a person's own export or a moving client sends at. Vars so a test can
+// shorten them.
+var atproto_archive_grace = time.Minute
+var atproto_archive_rate int64 = 32 << 10
+
+// atproto_paced is the deadline of the next move of size bytes of an archive
+// begun at started, moved bytes in: the pace the archive must keep, or idle
+// from now if sooner.
+func atproto_paced(started time.Time, moved int64, size int, idle time.Duration) time.Time {
+	paced := started.Add(atproto_archive_grace + time.Duration(float64(moved+int64(size))/float64(atproto_archive_rate)*float64(time.Second)))
+	if deadline := time.Now().Add(idle); deadline.Before(paced) {
+		return deadline
+	}
+	return paced
+}
+
+// An atproto_paced_writer bounds each write of an archive to the client by
+// git_idle, as a git pack's is, and by the pace the archive must keep
+// (atproto_archive_rate), so a reader holds its place among the repository's
+// readers, and the read of the repository it holds open, for no longer than
+// the archive's size allows, however it takes it. The deadline is lifted as
+// each write returns, as git_idle_writer's is.
+type atproto_paced_writer struct {
+	writer     io.Writer
+	controller *http.ResponseController
+	started    time.Time
+	written    int64
+}
+
+func (w *atproto_paced_writer) Write(p []byte) (int, error) {
+	_ = w.controller.SetWriteDeadline(atproto_paced(w.started, w.written, len(p), git_idle))
+	defer w.controller.SetWriteDeadline(time.Time{})
+	n, err := w.writer.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 // atproto_sync_commit answers the latest commit's id and revision.
@@ -1883,6 +2102,19 @@ func atproto_deactivated(row map[string]any) bool {
 	deactivated, _ := account_data(row)["deactivated"].(bool)
 	return deactivated
 }
+
+// atproto_restoring says whether an account restored here still waits for
+// its identity to move here (restore_wait). Until it does the identity is the
+// old server's, which holds the same rotation key, so nothing here changes or
+// ends it.
+func atproto_restoring(row map[string]any) bool {
+	_, waiting := account_data(row)["restoring"].(map[string]any)
+	return waiting
+}
+
+// atproto_moving refuses a change of the identity of an account that still
+// waits to move here (atproto_restoring).
+var atproto_moving = refuse(http.StatusConflict, "errors.account_restoring", nil)
 
 // atproto_status is why an account's repository is not active, as the sync
 // methods answer it, or empty.

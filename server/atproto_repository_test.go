@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
@@ -447,8 +449,12 @@ func TestRepositoryTreesBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	records, _ := db_user_brief(alice, "networks").row("select count(*) as n from records where account='b1'")
-	if tree := kept(alice, "b1"); tree == nil || int64(tree.keys) != row_int(records, "n") {
-		t.Fatalf("THE POINT: the kept tree counts %+v keys, the repository holds %d records", tree, row_int(records, "n"))
+	tree := kept(alice, "b1")
+	if tree == nil {
+		t.Fatal("CONTROL: no tree kept")
+	}
+	if keys := tree.keys.Load(); keys != row_int(records, "n") {
+		t.Fatalf("THE POINT: the kept tree counts %d keys, the repository holds %d records", keys, row_int(records, "n"))
 	}
 	saved := repository_trees_bytes
 	t.Cleanup(func() { repository_trees_bytes = saved })
@@ -465,6 +471,72 @@ func TestRepositoryTreesBounded(t *testing.T) {
 	}
 	if kept(alice, "b1") == nil || kept(root, "c1") != nil {
 		t.Error("THE POINT: the tree just used was not kept alone past the bound")
+	}
+}
+
+// TestRepositoryTreesMeasuredAtOnce: two accounts' writers committing at once
+// each change their own tree's count of keys while the other measures every
+// tree kept; run with -race, which reports a count read and written unguarded.
+func TestRepositoryTreesMeasuredAtOnce(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	root := repository_test_second(t)
+	var ops []repository_operation
+	for i := range 40 {
+		ops = append(ops, repository_test_operation(t, fmt.Sprintf("app.bsky.feed.post/3race%02d", i), "At once"))
+	}
+	var wg sync.WaitGroup
+	for _, writer := range []struct {
+		user    *User
+		account string
+	}{{alice, "b1"}, {root, "c1"}} {
+		wg.Go(func() {
+			for _, op := range ops {
+				if _, err := repository_test_commit(writer.user, writer.account, []repository_operation{op}); err != nil {
+					t.Errorf("%s: %v", writer.account, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// TestAtprotoDrainPassesBusy: the drain, one for the whole server, passes by
+// an account whose writer another holds - an import committing, an export -
+// rather than wait on it, drains the others, and comes back to it on a later
+// pass.
+func TestAtprotoDrainPassesBusy(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	root := repository_test_second(t)
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	if repository_test_write(t, alice, "b1", "3busy", "Busy", true) || repository_test_write(t, root, "c1", "3free", "Free", true) {
+		t.Fatal("CONTROL: a sourced write went with the budget spent")
+	}
+	atproto_budget_hour = 1500
+	release := repository_lock(alice, "b1")
+	finished := make(chan int, 1)
+	go func() { finished <- atproto_drain(ctx) }()
+	select {
+	case made := <-finished:
+		if made != 1 || repository_test_waiting(root, "c1") != 0 || repository_test_waiting(alice, "b1") != 1 {
+			t.Errorf("THE POINT: past the busy account the drain made %d commits, %d and %d waiting", made, repository_test_waiting(alice, "b1"), repository_test_waiting(root, "c1"))
+		}
+	case <-time.After(10 * time.Second):
+		release()
+		<-finished
+		t.Fatal("THE POINT: the drain waited on an account whose writer another held")
+	}
+	release()
+	if made := atproto_drain(ctx); made != 1 || repository_test_waiting(alice, "b1") != 0 {
+		t.Errorf("the next pass, the writer free, made %d commits", made)
 	}
 }
 
@@ -1048,25 +1120,24 @@ func TestXrpcImportChecked(t *testing.T) {
 	}
 	unchanged("refused as busy")
 
-	release := repository_lock(alice, "b1")
 	archive := repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3aaa": post("A"), "app.bsky.feed.post/3bbb": post("B")}, "")
-	err := repository_import(context.Background(), repository_get(alice, "b1"), bytes.NewReader(archive), int64(len(archive)-1), 1<<30)
+	take := func() (*repository, error) { return repository_get(alice, "b1"), nil }
+	err := repository_import(context.Background(), alice, "b1", bytes.NewReader(archive), int64(len(archive)-1), 1<<30, take)
 	var refusal *repository_refusal
 	if !errors.As(err, &refusal) || refusal.name != "PayloadTooLarge" {
 		t.Errorf("THE POINT: an archive past its bound = %v", err)
 	}
 	for _, maximum := range []int64{int64(len(archive) - 1), 1 << 30} {
 		capped := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(bytes.NewReader(archive)), int64(len(archive)-1))
-		err = repository_import(context.Background(), repository_get(alice, "b1"), capped, maximum, 1<<30)
+		err = repository_import(context.Background(), alice, "b1", capped, maximum, 1<<30, take)
 		if !errors.As(err, &refusal) || refusal.name != "PayloadTooLarge" {
 			t.Errorf("THE POINT: an archive past the server's bound on a body, read to %d = %v", maximum, err)
 		}
 	}
-	err = repository_import(context.Background(), repository_get(alice, "b1"), bytes.NewReader(archive), 1<<30, 100)
+	err = repository_import(context.Background(), alice, "b1", bytes.NewReader(archive), 1<<30, 100, take)
 	if !errors.As(err, &refusal) || refusal.name != "PayloadTooLarge" {
 		t.Errorf("THE POINT: an archive past the storage left = %v", err)
 	}
-	release()
 	unchanged("too large")
 
 	saved := repository_import_operations
@@ -1094,6 +1165,176 @@ func TestXrpcImportChecked(t *testing.T) {
 	_, repo, _ := repository_test_archive(t, did)
 	if _, _, err := repo.GetRecordBytes(context.Background(), syntax.NSID("app.bsky.feed.like"), syntax.RecordKey("3ccc")); err != nil {
 		t.Errorf("THE POINT: the imported records are not in the tree: %v", err)
+	}
+}
+
+// TestXrpcImportStagedFirst: an import's archive is staged as it comes before
+// the repository's writer is taken, so a client sending it slowly holds no
+// writer, and the drain and an activation are not kept waiting on it; once it
+// has come it is taken.
+func TestXrpcImportStagedFirst(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	_, record, _, err := repository_encode(repository_test_post("Sent slowly"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3slow": record}, "")
+	body, sending := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "https://example.com/xrpc/com.atproto.repo.importRepo", body)
+		c.Request.Host = "example.com"
+		c.Request.Header.Set("Authorization", "Bearer "+access)
+		atproto_route(c)
+		done <- w.Code
+	}()
+	// The import has read the first half of the archive, and waits for the
+	// rest.
+	if _, err := sending.Write(archive[:len(archive)/2]); err != nil {
+		t.Fatal(err)
+	}
+	release, free := repository_lock_try(alice, "b1")
+	if free {
+		release()
+	} else {
+		t.Error("THE POINT: the import holds the repository's writer while its archive comes")
+	}
+	if _, err := sending.Write(archive[len(archive)/2:]); err != nil {
+		t.Fatal(err)
+	}
+	sending.Close()
+	if code := <-done; code != http.StatusOK {
+		t.Errorf("the import once its archive came = %d", code)
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3slow"); id == "" {
+		t.Error("the import did not write its record")
+	}
+}
+
+// TestXrpcImportIdle: an import whose client stops sending part way through
+// its archive is given up once a read has waited xrpc_import_idle, giving
+// back its place among the imports.
+func TestXrpcImportIdle(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	_, record, _, err := repository_encode(repository_test_post("Never finished"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := repository_test_car(t, did, map[string][]byte{"app.bsky.feed.post/3idle": record}, "")
+	idle := xrpc_import_idle
+	xrpc_import_idle = time.Second
+	t.Cleanup(func() { xrpc_import_idle = idle })
+	done := make(chan struct{}, 1)
+	engine := gin.New()
+	engine.POST("/xrpc/*name", func(c *gin.Context) {
+		atproto_route(c)
+		done <- struct{}{}
+	})
+	server := httptest.NewServer(engine)
+	t.Cleanup(server.Close)
+	t.Cleanup(server.CloseClientConnections)
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	request := fmt.Sprintf("POST /xrpc/com.atproto.repo.importRepo HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer %s\r\nContent-Type: application/vnd.ipld.car\r\nContent-Length: %d\r\n\r\n", access, len(archive))
+	if _, err := conn.Write(append([]byte(request), archive[:len(archive)/2]...)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		conn.Close()
+		t.Fatal("THE POINT: the import still waits 15s on a client that stopped sending, with a 1s idle")
+	}
+	if _, busy := xrpc_importing.Load(alice.UID + "/b1"); busy || len(xrpc_import_slots) != 0 {
+		t.Error("THE POINT: the import given up kept its place")
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3idle"); id != "" {
+		t.Error("the import given up wrote its record")
+	}
+}
+
+// TestXrpcImportPaced: an import whose client keeps sending, but a byte at a
+// time, slower than the pace an archive must keep, is given up once it falls
+// behind, though no read waits xrpc_import_idle, giving back its place among
+// the imports.
+func TestXrpcImportPaced(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	records := map[string][]byte{}
+	for i := range 20 {
+		_, record, _, err := repository_encode(repository_test_post(fmt.Sprintf("Trickled %d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		records[fmt.Sprintf("app.bsky.feed.post/3trickle%02d", i)] = record
+	}
+	archive := repository_test_car(t, did, records, "")
+	idle, grace, rate := xrpc_import_idle, atproto_archive_grace, atproto_archive_rate
+	xrpc_import_idle, atproto_archive_grace, atproto_archive_rate = 30*time.Second, time.Second, 1<<20
+	t.Cleanup(func() { xrpc_import_idle, atproto_archive_grace, atproto_archive_rate = idle, grace, rate })
+	done := make(chan struct{}, 1)
+	engine := gin.New()
+	engine.POST("/xrpc/*name", func(c *gin.Context) {
+		atproto_route(c)
+		done <- struct{}{}
+	})
+	server := httptest.NewServer(engine)
+	t.Cleanup(server.Close)
+	t.Cleanup(server.CloseClientConnections)
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	request := fmt.Sprintf("POST /xrpc/com.atproto.repo.importRepo HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer %s\r\nContent-Type: application/vnd.ipld.car\r\nContent-Length: %d\r\n\r\n", access, len(archive))
+	if _, err := conn.Write([]byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	// A byte every 100 ms: never a second between reads, and the archive
+	// would take minutes.
+	sending := make(chan struct{})
+	go func() {
+		defer close(sending)
+		for _, b := range archive {
+			if _, err := conn.Write([]byte{b}); err != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		conn.Close()
+		<-sending
+		t.Fatal("THE POINT: the import still reads 15s on from a client sending a byte every 100 ms, with a 1 MB/s pace and a 1s grace")
+	}
+	conn.Close()
+	<-sending
+	if _, busy := xrpc_importing.Load(alice.UID + "/b1"); busy || len(xrpc_import_slots) != 0 {
+		t.Error("THE POINT: the import given up kept its place")
+	}
+	if id, _ := repository_record(alice, "b1", "app.bsky.feed.post", "3trickle00"); id != "" {
+		t.Error("the import given up wrote its record")
 	}
 }
 
@@ -1214,10 +1455,11 @@ func TestAtprotoSyncDeactivatedOwn(t *testing.T) {
 }
 
 // TestAtprotoSyncRepoOwnCommitsWaiting: the account's own getRepo first
-// commits what waits for the relay's budget, past it, so its archive holds
-// every write: on to the relay while the account is active, to none while it
-// is deactivated. Anyone else reads the repository as it stands, and makes
-// the server commit nothing.
+// commits what waits, so its archive holds it: while the account is active
+// as far as the relay's budget allows and on to the relay, the rest left
+// waiting; while it is deactivated all of it, past the budget, to no relay.
+// Anyone else reads the repository as it stands, and makes the server commit
+// nothing; and a getRepo refused its place among the readers commits nothing.
 func TestAtprotoSyncRepoOwnCommitsWaiting(t *testing.T) {
 	alice, _, _, _ := create_xrpc_test_env(t)
 	ctx := context.Background()
@@ -1248,14 +1490,29 @@ func TestAtprotoSyncRepoOwnCommitsWaiting(t *testing.T) {
 		}
 	}
 	w := repository_test_read(t, path, own)
-	if w.Code != http.StatusOK || !held(w, "3waits") || repository_test_waiting(alice, "b1") != 0 {
-		t.Errorf("THE POINT: the account's own getRepo = %d, %d waiting", w.Code, repository_test_waiting(alice, "b1"))
+	if w.Code != http.StatusOK || held(w, "3waits") || repository_test_waiting(alice, "b1") != 1 || stream_last() != events {
+		t.Errorf("THE POINT: the account's own getRepo with the budget spent committed past it: %d, %d waiting", w.Code, repository_test_waiting(alice, "b1"))
+	}
+	// A person's own write waiting past the budget: an archive without it
+	// would lose it to a move, so the export waits for the budget.
+	atproto_budget_hour = 0
+	if repository_test_write(t, alice, "b1", "3mine", "Mine", false) {
+		t.Fatal("CONTROL: an own write went with the budget spent")
+	}
+	w = repository_test_read(t, path, own)
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" || repository_test_waiting(alice, "b1") != 2 || stream_last() != events {
+		t.Errorf("THE POINT: the account's own getRepo with its own write waiting past the budget = %d (Retry-After %q), %d waiting", w.Code, w.Header().Get("Retry-After"), repository_test_waiting(alice, "b1"))
+	}
+	atproto_budget_hour = 1500
+	w = repository_test_read(t, path, own)
+	if w.Code != http.StatusOK || !held(w, "3waits") || !held(w, "3mine") || repository_test_waiting(alice, "b1") != 0 {
+		t.Errorf("THE POINT: the account's own getRepo within the budget = %d, %d waiting", w.Code, repository_test_waiting(alice, "b1"))
 	}
 	if len(repository_test_commits(t, did, events)) == 0 {
 		t.Error("THE POINT: the active account's commit of what waited did not go on to the relay")
 	}
 
-	// Deactivated, with a write waiting from before.
+	// Deactivated, with a write waiting from before, and the budget spent.
 	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
 		t.Fatal(err)
 	}
@@ -1264,6 +1521,22 @@ func TestAtprotoSyncRepoOwnCommitsWaiting(t *testing.T) {
 	release()
 	if err != nil || repository_test_waiting(alice, "b1") != 1 {
 		t.Fatalf("CONTROL: the deactivated account's wait = %v", err)
+	}
+	used, _ = atproto_budget_used()
+	atproto_budget_hour = used
+	var releases []func()
+	for range repository_readers_maximum {
+		release, allowed := repository_reading(alice, "b1")
+		if !allowed {
+			t.Fatal("CONTROL: a reader within the bound was refused")
+		}
+		releases = append(releases, release)
+	}
+	if w := repository_test_read(t, path, own); w.Code != http.StatusTooManyRequests || repository_test_waiting(alice, "b1") != 1 {
+		t.Errorf("THE POINT: the account's own getRepo refused a reader's place = %d, %d waiting", w.Code, repository_test_waiting(alice, "b1"))
+	}
+	for _, release := range releases {
+		release()
 	}
 	events = stream_last()
 	w = repository_test_read(t, path, own)

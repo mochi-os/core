@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
@@ -127,6 +128,16 @@ func repository_lock(user *User, account string) func() {
 	l := lock("repository " + user.UID + "/" + account)
 	l.Lock()
 	return l.Unlock
+}
+
+// repository_lock_try takes a repository's writer if no one holds it,
+// answering its release, or false when it is taken.
+func repository_lock_try(user *User, account string) (func(), bool) {
+	l := lock("repository " + user.UID + "/" + account)
+	if !l.TryLock() {
+		return nil, false
+	}
+	return l.Unlock, true
 }
 
 // repository_database opens the user's networks.db, which keeps their
@@ -419,13 +430,15 @@ func repository_node_set(tree *mst.Tree) (map[cid.Cid]bool, error) {
 // lately used going first.
 
 // A repository_tree is a repository's tree as of a root, with how many keys
-// it holds.
+// it holds. Its writer changes keys as it commits while the trees kept are
+// measured together under repository_trees_lock (repository_tree_keep), so
+// keys is read and written atomically.
 type repository_tree struct {
 	root   string
 	tree   *mst.Tree
 	nodes  map[cid.Cid]bool
 	values map[cid.Cid]int
-	keys   int
+	keys   atomic.Int64
 	used   time.Time
 }
 
@@ -445,7 +458,7 @@ const repository_tree_key_bytes = 350
 
 // size estimates the memory a tree takes.
 func (t *repository_tree) size() int64 {
-	return int64(t.keys) * repository_tree_key_bytes
+	return t.keys.Load() * repository_tree_key_bytes
 }
 
 var repository_trees = map[string]*repository_tree{}
@@ -487,7 +500,7 @@ func repository_tree_load(ctx context.Context, db *DB, r *repository) (*reposito
 		}
 		tree.Walk(func(key []byte, value cid.Cid) error {
 			t.values[value]++
-			t.keys++
+			t.keys.Add(1)
 			return nil
 		})
 	}
@@ -941,11 +954,11 @@ func repository_commit(ctx context.Context, r *repository, ops []repository_oper
 					if t.values[*op.previous]--; t.values[*op.previous] <= 0 {
 						delete(t.values, *op.previous)
 					}
-					t.keys--
+					t.keys.Add(-1)
 				}
 				if op.cid != nil {
 					t.values[*op.cid]++
-					t.keys++
+					t.keys.Add(1)
 				}
 			}
 		}
@@ -1546,16 +1559,19 @@ func (l *repository_limited) Read(p []byte) (int, error) {
 
 // repository_import takes an archive into an account's repository as it comes
 // from body, at most maximum bytes, and room bytes of the user's storage. The
-// archive's commit must be the account's, and every key of its tree a valid
-// path naming a record held in it; the records are written on top of the
-// repository's own, signed with the account's key here. The caller holds the
-// writer.
-func repository_import(ctx context.Context, r *repository, body io.Reader, maximum int64, room int64) error {
-	db := repository_database(r.user)
+// archive is staged whole before the repository's writer is taken, so a
+// client sending it slowly holds no writer; then, under the writer, take
+// answers the repository as it stands, or an error refusing the import, for
+// an account changed while the archive came. The archive's commit must be the
+// account's, and every key of its tree a valid path naming a record held in
+// it; the records are written on top of the repository's own, signed with the
+// account's key here. One import of an account runs at a time (xrpc_import).
+func repository_import(ctx context.Context, user *User, account string, body io.Reader, maximum int64, room int64, take func() (*repository, error)) error {
+	db := repository_database(user)
 	defer db.close()
 	clear := func(ctx context.Context) error {
 		return repository_transaction(ctx, db, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, "delete from imports where account=?", r.account)
+			_, err := tx.ExecContext(ctx, "delete from imports where account=?", account)
 			return err
 		})
 	}
@@ -1571,10 +1587,16 @@ func repository_import(ctx context.Context, r *repository, body io.Reader, maxim
 	if err != nil {
 		return &repository_refusal{http.StatusBadRequest, "InvalidRequest", "The archive could not be read"}
 	}
-	staged, err := repository_stage(ctx, db, r.account, reader, room)
+	staged, err := repository_stage(ctx, db, account, reader, room)
 	if limited.exceeded {
 		return &repository_refusal{http.StatusRequestEntityTooLarge, "PayloadTooLarge", "The repository is too large"}
 	}
+	if err != nil {
+		return err
+	}
+	release := repository_lock(user, account)
+	defer release()
+	r, err := take()
 	if err != nil {
 		return err
 	}
@@ -1893,15 +1915,32 @@ func atproto_budget_check(hour int64, day int64, count int64, fraction float64, 
 // fifths for a sourced one, and with share the account's share as well.
 // Answers the release, for once the commits have gone out, or the refusal.
 func atproto_budget_reserve(did string, count int64, sourced bool, share bool) (func(), *atproto_budget_refusal) {
-	atproto_budget_lock.Lock()
-	defer atproto_budget_lock.Unlock()
 	fraction := 1.0
 	if sourced {
 		fraction = 0.8
 	}
-	hour, day := atproto_budget_used()
-	if refusal := atproto_budget_check(hour+atproto_budget_held, day+atproto_budget_held, count, fraction, ""); refusal != nil {
-		return nil, refusal
+	return atproto_budget_hold(did, count, fraction, share)
+}
+
+// atproto_budget_status reserves the events that tell the relays an account
+// arriving from another server is active, its first activation: held to the
+// account's share, but past the server's budget, as a takedown's are, so the
+// account is not left dark because others have spent it.
+func atproto_budget_status(did string, count int64) (func(), *atproto_budget_refusal) {
+	return atproto_budget_hold(did, count, 0, true)
+}
+
+// atproto_budget_hold reserves count events for an identifier within the
+// fraction of the server's budget given, none asking it, and with share the
+// account's share as well.
+func atproto_budget_hold(did string, count int64, fraction float64, share bool) (func(), *atproto_budget_refusal) {
+	atproto_budget_lock.Lock()
+	defer atproto_budget_lock.Unlock()
+	if fraction > 0 {
+		hour, day := atproto_budget_used()
+		if refusal := atproto_budget_check(hour+atproto_budget_held, day+atproto_budget_held, count, fraction, ""); refusal != nil {
+			return nil, refusal
+		}
 	}
 	if share {
 		hour, day := atproto_budget_spent(did)
@@ -1956,7 +1995,9 @@ func atproto_drain(ctx context.Context) int {
 // atproto_drain_account commits what waits for one account, as far as the
 // budget allows. A failure of one account's - its database, its key, a
 // record - is reported and leaves what waits for the next pass, without
-// ending the pass or the server. Answers whether a commit was made, and
+// ending the pass or the server. An account whose writer another holds - an
+// import, an export, a takedown - is passed by until the next pass, since one
+// drain serves the whole server. Answers whether a commit was made, and
 // whether the budget is spent.
 func atproto_drain_account(ctx context.Context, row map[string]any) (committed bool, spent bool) {
 	account := row_string(row, "account")
@@ -1970,7 +2011,10 @@ func atproto_drain_account(ctx context.Context, row map[string]any) (committed b
 	if user == nil {
 		return false, false
 	}
-	release := repository_lock(user, account)
+	release, free := repository_lock_try(user, account)
+	if !free {
+		return false, false
+	}
 	defer release()
 	// What waits is dropped only for an account or a repository that is
 	// gone, never for one that could not be read now.
@@ -1999,23 +2043,11 @@ func atproto_drain_account(ctx context.Context, row map[string]any) (committed b
 		}
 		return false, false
 	}
-	ops := repository_waiting(r)
-	if len(ops) == 0 {
-		return false, false
-	}
-	sourced := row_int(row, "own") == 0
-	held, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
-	if refused != nil {
-		// What one commit carries, if the budget holds that.
-		held, refused = atproto_budget_reserve(r.did, 1, sourced, false)
-		if refused != nil {
-			return false, true
-		}
-		ops = ops[:min(len(ops), repository_commit_maximum)]
-	}
-	defer held()
 	key := repository_tree_key(user, account)
-	if _, err := repository_commit(ctx, r, ops); err != nil {
+	var refusal *atproto_budget_refusal
+	committed, refusal, err = atproto_waiting_budgeted(ctx, r, row_int(row, "own") == 0)
+	spent = refusal != nil
+	if err != nil {
 		if _, reported := atproto_drain_warned.LoadOrStore(key, true); reported {
 			debug("Repository %s: %v", account, err)
 		} else {
@@ -2023,14 +2055,78 @@ func atproto_drain_account(ctx context.Context, row map[string]any) (committed b
 		}
 		return false, false
 	}
-	atproto_drain_warned.Delete(key)
-	return true, false
+	if committed {
+		atproto_drain_warned.Delete(key)
+	}
+	return committed, spent
+}
+
+// atproto_waiting_budgeted commits what waits for a repository as far as the
+// relay's budget allows: all of it, or else what one commit carries; sourced
+// says every wait is a sourced write, held to the smaller part of the budget.
+// Answers whether a commit was made, and the budget's refusal when it holds
+// not even one. The caller holds the writer.
+func atproto_waiting_budgeted(ctx context.Context, r *repository, sourced bool) (bool, *atproto_budget_refusal, error) {
+	ops := repository_waiting(r)
+	if len(ops) == 0 {
+		return false, nil, nil
+	}
+	held, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	if refused != nil {
+		// What one commit carries, if the budget holds that.
+		held, refused = atproto_budget_reserve(r.did, 1, sourced, false)
+		if refused != nil {
+			return false, refused, nil
+		}
+		ops = ops[:min(len(ops), repository_commit_maximum)]
+	}
+	defer held()
+	if _, err := repository_commit(ctx, r, ops); err != nil {
+		return false, nil, err
+	}
+	return true, nil, nil
+}
+
+// atproto_waiting_export commits what waits for an account before its own
+// export (atproto_sync_repo), so the archive holds what it may: all of it
+// while the account is deactivated, whose commits go to no relay; otherwise
+// what the relay's budget allows, as the drain commits it. While a person's
+// own write still waits past the budget the export is refused with the
+// budget's refusal, for the client to ask again once it frees, since an
+// archive without it would lose it to a move; sourced writes left waiting
+// are left out. The caller holds the writer.
+func atproto_waiting_export(ctx context.Context, user *User, account string) error {
+	row := account_hosted_get(user, account)
+	if row == nil || atproto_down(row) {
+		return nil
+	}
+	if atproto_deactivated(row) {
+		return atproto_waiting_commit(ctx, user, account)
+	}
+	r := repository_get(user, account)
+	if r == nil {
+		return nil
+	}
+	for {
+		own, _ := db_user_brief(user, "networks").exists("select 1 from waiting where account=? and sourced=0", account)
+		committed, refusal, err := atproto_waiting_budgeted(ctx, r, !own)
+		switch {
+		case err != nil:
+			return err
+		case !own:
+			return nil
+		case refusal != nil:
+			return refusal
+		case !committed:
+			return nil
+		}
+	}
 }
 
 // atproto_waiting_commit commits what waits for an account at once, whatever
 // the budget, so the repository holds every write: as the account is
-// deactivated, whose commits go to no relay, and for the account's own
-// export (atproto_sync_repo). The caller holds the writer.
+// deactivated, whose commits go to no relay, and for a deactivated account's
+// own export (atproto_waiting_export). The caller holds the writer.
 func atproto_waiting_commit(ctx context.Context, user *User, account string) error {
 	r := repository_get(user, account)
 	if r == nil {

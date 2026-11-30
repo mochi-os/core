@@ -766,6 +766,142 @@ func TestSignatureKeyFetchedOnceWithItsOwnDeadline(t *testing.T) {
 	}
 }
 
+// TestSignatureKeyFetchApart: a lookup of a key joining one that a stranger
+// at another address provoked never takes its refusal by the stranger's share
+// of the host's budget: the host's own server asking while a stranger's
+// lookup waits on its share is answered by a fetch of its own once the
+// stranger's is refused.
+func TestSignatureKeyFetchApart(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved, saved_unverified, saved_wait := resolve_fetch, network_unverified, network_share_wait
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	network_share_wait = 500 * time.Millisecond
+	t.Cleanup(func() { network_unverified, network_share_wait = saved_unverified, saved_wait })
+	public, _, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + id + `","type":"Person","publicKey":{"id":"` + id + `#main-key","owner":"` + id + `","publicKeyPem":` + json_encode(public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	id = server.URL + "/u/apart"
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	host := "127.0.0.1"
+	stranger := "198.51.100.40"
+
+	// A stranger's share held by a request of theirs under way, their lookup
+	// of the key waits for it.
+	blocking := network_sender(context.Background(), stranger)
+	if err := network_admit(blocking, host, host, false); err != nil {
+		t.Fatal(err)
+	}
+	leader := network_sender(context.Background(), stranger)
+	waited := make(chan error, 1)
+	go func() {
+		_, err := signature_key_fetch(leader, id+"#main-key", false)
+		waited <- err
+	}()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		network_pending.lock.Lock()
+		n := network_pending.waiting[host+"|"+stranger]
+		network_pending.lock.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the stranger's lookup never waited on their share")
+		}
+	}
+
+	own := network_sender(context.Background(), "198.51.100.41")
+	got, err := signature_key_fetch(own, id+"#main-key", false)
+	if err != nil || got != public {
+		t.Errorf("THE POINT: the host's own server's lookup, joining a stranger's that waited on their share: %v, want the key", err)
+	}
+	var limited *RateLimitError
+	if err := <-waited; !errors.As(err, &limited) {
+		t.Errorf("CONTROL: the stranger's lookup, their share held: %v, want refused", err)
+	}
+	network_settled(own)
+	network_settled(blocking)
+	network_settled(leader)
+}
+
+// TestSignatureKeyFetchShared: a new key that a server delivering from
+// several addresses names at once is fetched once, whichever address asks.
+func TestSignatureKeyFetchShared(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved := resolve_fetch
+	public, _, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	var asked atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		<-release
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + id + `","type":"Person","publicKey":{"id":"` + id + `#main-key","owner":"` + id + `","publicKeyPem":` + json_encode(public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	id = server.URL + "/u/shared"
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+
+	answers := make(chan string, 3)
+	for i, address := range []string{"198.51.100.42", "198.51.100.43", "198.51.100.44"} {
+		go func() {
+			ctx := network_sender(context.Background(), address)
+			defer network_settled(ctx)
+			got, _ := signature_key_fetch(ctx, id+"#main-key", false)
+			answers <- got
+		}()
+		if i == 0 {
+			for deadline := time.Now().Add(2 * time.Second); asked.Load() == 0; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("CONTROL: the first lookup never reached the host")
+				}
+			}
+		}
+	}
+	for deadline := time.Now().Add(300 * time.Millisecond); asked.Load() < 3 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+	}
+	close(release)
+	for range 3 {
+		if got := <-answers; got != public {
+			t.Errorf("CONTROL: a lookup answered %q, want the key", got)
+		}
+	}
+	if got := asked.Load(); got != 1 {
+		t.Errorf("THE POINT: a new key three addresses of one server named at once was fetched %d times, want once", got)
+	}
+}
+
 // signature_keys_test_reset empties the fetched-key cache for a test and again
 // after it.
 func signature_keys_test_reset(t *testing.T) {

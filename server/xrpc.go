@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
@@ -1218,7 +1219,9 @@ func xrpc_missing_blobs(c *gin.Context) {
 // taken-down account does neither: only the owner restores it. A request for
 // the state the account is in already changes nothing and tells the relays
 // nothing; the events of a change are held to the account's share of the
-// relay's budget, as a client's writes are. The change is made under the
+// relay's budget and to the server's, as a client's writes are, but for an
+// arriving account's first activation, which passes the server's
+// (atproto_budget_status). The change is made under the
 // repository's writer, which a takedown takes too, from the account as it
 // stands then: so no commit goes out between the account's status and the
 // events that tell it, and a takedown made while the directory was read is
@@ -1268,13 +1271,24 @@ func xrpc_activation(c *gin.Context, active bool) {
 	if active {
 		events = 3
 	}
-	held, refused := atproto_budget_reserve(s.did, events, false, true)
+	// An account arriving from another server is dark until its first
+	// activation, so that one goes past the server's budget
+	// (atproto_budget_status); every other change of status is held to the
+	// server's budget as well, so toggling an account cannot spend past it.
+	var held func()
+	var refused *atproto_budget_refusal
+	if arriving, _ := account_data(row)["arriving"].(bool); active && arriving {
+		held, refused = atproto_budget_status(s.did, events)
+	} else {
+		held, refused = atproto_budget_reserve(s.did, events, false, true)
+	}
 	if refused != nil {
 		xrpc_refused(c, refused)
 		return
 	}
 	defer held()
-	db := db_user_brief(s.user, "user")
+	db := db_user(s.user, "user")
+	defer db.close()
 	if active {
 		// A commit signed with this server's key, which the identity now
 		// names, made while the account is still deactivated: the relays read
@@ -1598,6 +1612,32 @@ func xrpc_service_verify(ctx context.Context, c *gin.Context, did string, method
 var xrpc_import_slots = make(chan struct{}, 2)
 var xrpc_importing sync.Map
 
+// xrpc_import_idle is how long an import's body may send nothing before the
+// import is given up, giving back its place among the imports. The listener
+// sets no ReadTimeout, which would cut a large archive short. A var so a test
+// can shorten it.
+var xrpc_import_idle = time.Minute
+
+// An xrpc_paced_reader bounds each read of an import's body by
+// xrpc_import_idle and by the pace an archive must keep (atproto_paced), so
+// a client sending a few bytes at a time holds its place among the imports no
+// longer than the archive's size allows. The deadline is lifted as each read
+// returns.
+type xrpc_paced_reader struct {
+	reader     io.Reader
+	controller *http.ResponseController
+	started    time.Time
+	read       int64
+}
+
+func (r *xrpc_paced_reader) Read(p []byte) (int, error) {
+	_ = r.controller.SetReadDeadline(atproto_paced(r.started, r.read, len(p), xrpc_import_idle))
+	defer r.controller.SetReadDeadline(time.Time{})
+	n, err := r.reader.Read(p)
+	r.read += int64(n)
+	return n, err
+}
+
 // xrpc_import takes an arriving account's repository as it is sent
 // (repository_import): its records, written here in commits signed with this
 // server's key, which go to no relay while the account is deactivated - the
@@ -1635,25 +1675,25 @@ func xrpc_import(c *gin.Context) {
 		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The account's storage could not be measured")
 		return
 	}
-	release := repository_lock(s.user, s.id)
-	defer release()
-	// Read again under the writer, which an activation and a takedown take:
-	// one made while the import waited for it stands.
-	row := account_hosted_get(s.user, s.id)
-	if atproto_down(row) {
-		xrpc_fail(c, http.StatusBadRequest, "AccountTakedown", "The account is taken down")
-		return
-	}
-	if row == nil || !atproto_deactivated(row) {
-		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "A repository is imported only before the account is activated")
-		return
-	}
-	r := repository_get(s.user, s.id)
-	if r == nil {
-		xrpc_fail(c, http.StatusBadRequest, "RepoNotFound", "The account has no repository")
-		return
-	}
-	err = repository_import(c.Request.Context(), r, c.Request.Body, xrpc_import_maximum, room)
+	// The archive is staged as it comes, paced (xrpc_paced_reader), before
+	// the repository's writer is taken; under it, which an activation and a
+	// takedown take, the account is read again: one made while the archive
+	// came stands.
+	body := &xrpc_paced_reader{reader: c.Request.Body, controller: http.NewResponseController(c.Writer), started: time.Now()}
+	err = repository_import(c.Request.Context(), s.user, s.id, body, xrpc_import_maximum, room, func() (*repository, error) {
+		row := account_hosted_get(s.user, s.id)
+		if atproto_down(row) {
+			return nil, atproto_takendown
+		}
+		if row == nil || !atproto_deactivated(row) {
+			return nil, &repository_refusal{http.StatusBadRequest, "InvalidRequest", "A repository is imported only before the account is activated"}
+		}
+		r := repository_get(s.user, s.id)
+		if r == nil {
+			return nil, &repository_refusal{http.StatusBadRequest, "RepoNotFound", "The account has no repository"}
+		}
+		return r, nil
+	})
 	if xrpc_refused(c, err) {
 		return
 	}

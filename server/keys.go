@@ -63,6 +63,18 @@ const key_signing = "signing"
 const key_rotation = "rotation"
 const key_recovery = "recovery"
 
+// key_pending is a Bluesky signing key the directory may have taken, its
+// answer lost and the identity not to be read again (atproto_keys_replaced):
+// kept aside, private half and all, until the identity says whether it names
+// it (atproto_key_settle).
+const key_pending = "pending"
+
+// key_unconfirmed is the public half of a recovery key the directory may now
+// list, its answer lost and the identity not to be read again
+// (atproto_recovery_added): held beside the recovery key kept, which stays
+// until the identity says which it lists (atproto_key_settle).
+const key_unconfirmed = "unconfirmed"
+
 const key_rsa = "rsa"
 const key_p256 = "p256"
 const key_ed25519 = "ed25519"
@@ -327,6 +339,21 @@ func keypair_keep(user *User, key *keypair) {
 	db.exec("update keys set public=?, private=?, created=? where account=? and kind=?", key.Public, key.Private, key.Created, key.Account, key.Kind)
 }
 
+// keypair_pending_keep keeps a signing key keypair_next made aside, as the
+// account's pending key (key_pending), in place of any before it.
+func keypair_pending_keep(user *User, key *keypair) {
+	db := db_user(user, "user")
+	defer db.close()
+	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, ?) on conflict(account, kind) do update set algorithm=excluded.algorithm, public=excluded.public, private=excluded.private, created=excluded.created", key.Account, key_pending, key.Algorithm, key.Public, key.Private, key.Created)
+}
+
+// keypair_pending_forget drops an account's pending key.
+func keypair_pending_forget(user *User, account string) {
+	db := db_user(user, "user")
+	defer db.close()
+	db.exec("delete from keys where account=? and kind=?", account, key_pending)
+}
+
 // keypair_recovery makes a recovery key for a Bluesky account: the public
 // half, as a did:key, and the private half as hex, for the user to keep. Core
 // keeps nothing of it until the identity lists it (keypair_recovery_keep):
@@ -347,6 +374,22 @@ func keypair_recovery_keep(user *User, account string, public string) {
 	defer db.close()
 	db.exec("delete from keys where account=? and kind=?", account, key_recovery)
 	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, '', ?)", account, key_recovery, key_p256, public, time.Now().Unix())
+}
+
+// keypair_unconfirmed_keep holds the public half of a recovery key the
+// identity may now list (key_unconfirmed), in place of any before it.
+func keypair_unconfirmed_keep(user *User, account string, public string) {
+	db := db_user(user, "user")
+	defer db.close()
+	db.exec("delete from keys where account=? and kind=?", account, key_unconfirmed)
+	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, '', ?)", account, key_unconfirmed, key_p256, public, time.Now().Unix())
+}
+
+// keypair_unconfirmed_forget drops an account's unconfirmed recovery key.
+func keypair_unconfirmed_forget(user *User, account string) {
+	db := db_user(user, "user")
+	defer db.close()
+	db.exec("delete from keys where account=? and kind=?", account, key_unconfirmed)
 }
 
 // keypairs_delete removes an account's keys when the account goes.
@@ -1144,19 +1187,27 @@ func signature_host_key(ctx context.Context, key_id string) string {
 }
 
 // A key not in the cache is fetched once at a time: activities from one
-// actor arriving together wait for the one fetch, under signature_keys_lock,
-// by key id and by whether the fetch is signed and fresh, so a waiter never
-// takes an unsigned fetch's refusal for a signed one's answer. The fetch has
-// a deadline of its own and outlives no caller's interest past it: a key
+// actor arriving together, from however many of its server's addresses, wait
+// for the one fetch, under signature_keys_lock, by key id and by whether the
+// fetch is signed and fresh, so a waiter never takes an unsigned fetch's
+// refusal for a signed one's answer. A waiter the fetch was not provoked by
+// never takes its refusal by this server's limits either, which may be the
+// provoker's own share of the host's budget (network_admit) or the strangers'
+// budget where the waiter's request is the server's: it fetches under its
+// own, with any others of its own waiting, once the refusal comes. The fetch
+// has a deadline of its own and outlives no caller's interest past it: a key
 // server that never answers holds an inbox request signature_key_timeout,
 // not the client's whole timeout, and the failure is kept as the cache keeps
 // any.
 var signature_key_timeout = 10 * time.Second
 
+// A signature_key_call is a fetch of a key under way, with who provoked it,
+// as signature_key_join names them.
 type signature_key_call struct {
-	done   chan struct{}
-	public string
-	err    error
+	done     chan struct{}
+	provoker string
+	public   string
+	err      error
 }
 
 var signature_key_calls = map[string]*signature_key_call{}
@@ -1196,11 +1247,25 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 		}
 	}
 
+	address, provoked := network_provoked_by(ctx)
+	who := fmt.Sprintf("%t\x00%s", provoked, address)
 	pending := fmt.Sprintf("%s\x00%t\x00%t", key_id, signed, fresh)
+	public, by, err := signature_key_join(ctx, pending, who, key_id, fresh, signed, entry, found, now)
+	var limited *RateLimitError
+	if by != who && errors.As(err, &limited) {
+		public, _, err = signature_key_join(ctx, pending+"\x00"+who, who, key_id, fresh, signed, entry, found, now)
+	}
+	return public, err
+}
+
+// signature_key_join waits for the fetch of a key under way by pending,
+// beginning it where there is none, and answers its outcome and who provoked
+// the fetch it waited for (network_provoked_by), as who names them.
+func signature_key_join(ctx context.Context, pending string, who string, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, string, error) {
 	signature_keys_lock.Lock()
 	call := signature_key_calls[pending]
 	if call == nil {
-		call = &signature_key_call{done: make(chan struct{})}
+		call = &signature_key_call{done: make(chan struct{}), provoker: who}
 		signature_key_calls[pending] = call
 		go func() {
 			// Off the request's goroutine, so out of reach of its recovery:
@@ -1222,9 +1287,9 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 	signature_keys_lock.Unlock()
 	select {
 	case <-call.done:
-		return call.public, call.err
+		return call.public, call.provoker, call.err
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", call.provoker, ctx.Err()
 	}
 }
 
@@ -1514,8 +1579,12 @@ func api_account_key_replace(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 }
 
 // mochi.account.key.recovery(id) -> dict: Make a recovery key for a Bluesky
-// account. Returns public (a did:key, which core keeps) and private (hex, which
-// the user keeps and core never stores); a new one replaces the last.
+// account. Returns public (a did:key, which core keeps), private (hex, which
+// the user keeps and core never stores) and confirmed: false when the
+// identity directory may have taken the key but could not be read to say so,
+// in which case the user should keep the private key all the same, and core
+// keeps the key before it until the identity can be read to say which it
+// lists; a new one replaces the last.
 func api_account_key_recovery(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	user, row, err := keypair_call(t, fn, args, "accounts/write")
 	if err != nil {
@@ -1531,8 +1600,12 @@ func api_account_key_recovery(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwarg
 	// The identity lists the new key above the server's own, so the user
 	// can act on the account without this server; only then is it kept. One
 	// the directory refused leaves the key before it, which it still lists.
-	if err := atproto_recovery_added(thread_context(t), user, row["id"].(string), public); err != nil {
+	confirmed, err := atproto_recovery_added(thread_context(t), user, row["id"].(string), public)
+	if errors.Is(err, atproto_moving) {
+		return sl_error(fn, "%v", err)
+	}
+	if err != nil {
 		return sl_error(fn, "%v", refuse(http.StatusBadGateway, "errors.recovery_not_listed", map[string]any{"reason": refusal_reason(err)}))
 	}
-	return sl_encode(map[string]any{"public": public, "private": private}), nil
+	return sl_encode(map[string]any{"public": public, "private": private, "confirmed": confirmed}), nil
 }

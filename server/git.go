@@ -27,11 +27,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"core/third_party/pack"
 	"core/third_party/unified"
@@ -62,6 +64,7 @@ import (
 	"github.com/go-git/go-git/v5/utils/merkletrie"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
+	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -1530,8 +1533,11 @@ func api_git_branch_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 
 	_, err = repo.Storer.Reference(branch_ref)
 	created := errors.Is(err, plumbing.ErrReferenceNotFound)
-	// As a push's create is refused (git_names.taken).
+	// As a push's create is refused (git_reference_pushable, git_names.taken).
 	if created {
+		if git_names_reserved(branch_ref) {
+			return sl_error(fn, "invalid branch name %q: a lock file's or a device's name", name)
+		}
 		names, err := git_names_read(repo.Storer)
 		if err != nil {
 			return sl_error(fn, "failed to read references: %v", err)
@@ -9624,10 +9630,14 @@ func git_references_apply(store storer.Storer, commands []*packp.Command) []*pac
 
 // git_reference_pushable reports whether a push may name command's reference,
 // as git's receive-pack decides: a well-formed name under refs/, two levels
-// below it unless the command deletes it.
+// below it unless the command deletes it. A new one may not name a lock file
+// in any case, or on Windows a device (git_names_reserved).
 func git_reference_pushable(command *packp.Command) bool {
 	rest, found := strings.CutPrefix(command.Name.String(), "refs/")
 	if !found || command.Name.Validate() != nil {
+		return false
+	}
+	if command.Action() == packp.Create && git_names_reserved(command.Name) {
 		return false
 	}
 	return command.Action() == packp.Delete || strings.Contains(rest, "/")
@@ -9675,10 +9685,87 @@ func git_names_read(store storer.ReferenceStorer) (*git_names, error) {
 	return index, nil
 }
 
-// git_names_fold is a reference name as a case-insensitive filesystem
-// compares it: without case, and in one Unicode form.
+// git_names_fold is a reference name as the case-insensitive filesystems
+// compare it, each component folded alike (git_names_component), so that two
+// names any of them stores as one file fold to one string.
 func git_names_fold(name plumbing.ReferenceName) string {
-	return strings.ToLower(norm.NFC.String(name.String()))
+	components := strings.Split(name.String(), "/")
+	for i, component := range components {
+		components[i] = git_names_component(component)
+	}
+	return strings.Join(components, "/")
+}
+
+// git_names_folder is Unicode's full case folding, stateless and so shared.
+var git_names_folder = cases.Fold()
+
+// git_names_component is one component of a reference name as the
+// case-insensitive filesystems compare it (git_names_unicode). A name in
+// ASCII alone, as nearly every one is, folds to its lower case without the
+// trailing dots and spaces Windows drops, which is what the whole fold
+// answers for it at a fraction of the cost: a push reads every reference
+// under its lock.
+func git_names_component(component string) string {
+	for i := 0; i < len(component); i++ {
+		if component[i] >= 0x80 {
+			return git_names_unicode(component)
+		}
+	}
+	return strings.TrimRight(strings.ToLower(component), ". ")
+}
+
+// git_names_unicode is one component of a reference name as the
+// case-insensitive filesystems compare it, folding at least as far as each:
+// canonically decomposed, as HFS+ stores names, and case-folded, as Unicode
+// matches without case (ς and σ, ſ and s, ß and ss, ﬁ and fi); lowered from
+// its upper case, as NTFS compares by upper case alone (ı and i are both I);
+// without the default-ignorable code points HFS+ skips (U+200C); and without
+// the trailing dots and spaces Windows drops, so that refs/tags/v1./x is
+// stored at refs/tags/v1/x.
+func git_names_unicode(component string) string {
+	folded := norm.NFD.String(git_names_folder.String(norm.NFD.String(component)))
+	folded = strings.ToLower(strings.ToUpper(folded))
+	folded = strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) {
+			return -1
+		}
+		return r
+	}, folded)
+	return strings.TrimRight(norm.NFD.String(folded), ". ")
+}
+
+// git_names_windows is whether the server runs on Windows, the only system
+// whose files take a device's name: elsewhere a reference may be called CON,
+// as GitHub allows.
+var git_names_windows = runtime.GOOS == "windows"
+
+// git_names_devices are the names Windows keeps for its devices, as
+// git_names_component folds them.
+var git_names_devices = func() map[string]bool {
+	devices := map[string]bool{"con": true, "prn": true, "aux": true, "nul": true, "conin$": true, "conout$": true}
+	for _, digit := range []string{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"} {
+		devices["com"+digit] = true
+		devices["lpt"+digit] = true
+	}
+	return devices
+}()
+
+// git_names_reserved reports whether a component of name, as a
+// case-insensitive filesystem reads it (git_names_component), is a file no
+// new reference may be: one ending in .lock, which git takes as its lock on
+// the reference the rest of the name gives and go-git's Validate refuses
+// only in lower case; or, on a server running on Windows
+// (git_names_windows), a device, whose name stands for the device with any
+// extension (CON, nul.txt).
+func git_names_reserved(name plumbing.ReferenceName) bool {
+	for _, component := range strings.Split(name.String(), "/") {
+		folded := git_names_component(component)
+		base, _, _ := strings.Cut(folded, ".")
+		if strings.HasSuffix(folded, ".lock") || (git_names_windows && git_names_devices[strings.TrimRight(base, " ")]) {
+			return true
+		}
+	}
+	return false
 }
 
 // git_names_folders answers each folder folded sits in, nearest first:
@@ -9737,7 +9824,8 @@ func (n *git_names) remove(name plumbing.ReferenceName) {
 }
 
 // taken answers a reference a new one called name would collide with, or ""
-// for none. A name differing from it only in case or Unicode form is the same
+// for none. A name folding alike (git_names_component), differing only in
+// case, Unicode form, ignorable code points or trailing dots, is the same
 // file on a case-insensitive filesystem, where the new loose file then stands
 // in for the other, which may be packed and so not seen when name alone is
 // looked up. A reference whose name is a folder of name's, or one in the

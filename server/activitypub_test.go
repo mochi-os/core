@@ -1219,6 +1219,176 @@ func TestActivityPubSignerVerifiedBeforeOwner(t *testing.T) {
 	}
 }
 
+// activitypub_test_disowned serves a key document naming as its owner a
+// person whose own document lists another key, as a document of any shape a
+// host serves could be, its key held by a stranger. Fetched through the
+// limiters on a share of one unverified request; it answers the person the
+// key is offered as, how often their document was read, which takes a
+// moment, and the status their document is answered with in its place
+// where one is set.
+func activitypub_test_disowned(t *testing.T, real func(context.Context, string, string) ([]byte, error)) (*remote_person, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	saved, saved_unverified := resolve_fetch, network_unverified
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	t.Cleanup(func() { network_unverified = saved_unverified })
+	public, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, _, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p *remote_person
+	asked, status := &atomic.Int32{}, &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", activitypub_type)
+		switch r.URL.Path {
+		case "/u/victim/stray":
+			w.Write([]byte(`{"@context":"https://w3id.org/security/v1","id":"` + p.key_id + `","owner":"` + p.id + `","publicKeyPem":` + json_encode(p.public) + `}`))
+		case "/u/victim":
+			asked.Add(1)
+			time.Sleep(50 * time.Millisecond)
+			if code := status.Load(); code != 0 {
+				w.WriteHeader(int(code))
+				return
+			}
+			w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + p.id + `","type":"Person","preferredUsername":"victim","inbox":"` + p.inbox + `","publicKey":{"id":"` + p.id + `#main-key","owner":"` + p.id + `","publicKeyPem":` + json_encode(own) + `}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	id := server.URL + "/u/victim"
+	p = &remote_person{id: id, key_id: id + "/stray", inbox: id + "/inbox", public: public, private: private}
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	return p, asked, status
+}
+
+// activitypub_test_signer checks a GET signed with a person's key from an
+// address, answering the requester it is taken as.
+func activitypub_test_signer(t *testing.T, p *remote_person, address string) string {
+	t.Helper()
+	r := httptest.NewRequest("GET", "https://example.com/~f1/p1", nil)
+	r.Header.Set("Accept", activitypub_type)
+	r.RemoteAddr = address + ":4000"
+	if err := signature_sign(r, p.key_id, p.private, nil); err != nil {
+		t.Error(err)
+		return ""
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = r
+	return activitypub_signer(c)
+}
+
+// TestActivityPubSignerDisowned: a signed GET whose key verifies with a
+// document the host serves, but is not the person's it names, leaves what
+// reading their document took of the sender's share spent: one address
+// signing again and again has the person's document read no more than its
+// share allows.
+func TestActivityPubSignerDisowned(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, asked, _ := activitypub_test_disowned(t, real)
+	for range 6 {
+		if got := activitypub_test_signer(t, p, "198.51.100.50"); got != "" {
+			t.Fatalf("CONTROL: a signed GET whose key is not the person's was taken as %q", got)
+		}
+	}
+	if got := asked.Load(); got != 1 {
+		t.Errorf("THE POINT: six signed GETs from one address with a key that is not the person's had their document read %d times, past the share of one", got)
+	}
+}
+
+// TestActivityPubSignerDisownedAtOnce: the same for twenty signed GETs at
+// once, none of which has seen another's key found nobody's: what each takes
+// to read the person's document is held until it is told, so the reads from
+// one address are no more than the share allows.
+func TestActivityPubSignerDisownedAtOnce(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, asked, _ := activitypub_test_disowned(t, real)
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	var wait sync.WaitGroup
+	for range 20 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if got := activitypub_test_signer(t, p, "198.51.100.52"); got != "" {
+				t.Errorf("CONTROL: a signed GET whose key is not the person's was taken as %q", got)
+			}
+		}()
+	}
+	wait.Wait()
+	if got := int(asked.Load()); got > network_unverified.limit {
+		t.Errorf("THE POINT: twenty signed GETs at once from one address with a key that is not the person's had their document read %d times, past the share of %d", got, network_unverified.limit)
+	}
+}
+
+// TestActivityPubDisownedDefinite: a key is counted as nobody's only where
+// the person's document says so; where their server could not answer for
+// now, the key is not counted, though what reading it took stays spent.
+func TestActivityPubDisownedDefinite(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, _, status := activitypub_test_disowned(t, real)
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 10, window: 60}
+	disowns := func(address string) int {
+		network_disowns.lock.Lock()
+		defer network_disowns.lock.Unlock()
+		if entry := network_disowns.entries[activitypub_host_of(p.id)+"|"+address]; entry != nil {
+			return entry.count
+		}
+		return 0
+	}
+	status.Store(http.StatusServiceUnavailable)
+	activitypub_test_signer(t, p, "198.51.100.53")
+	if got := disowns("198.51.100.53"); got != 0 {
+		t.Errorf("THE POINT: a key whose owner's server answered 503 was counted %d times as nobody's", got)
+	}
+	status.Store(0)
+	activitypub_test_signer(t, p, "198.51.100.54")
+	if got := disowns("198.51.100.54"); got != 1 {
+		t.Errorf("CONTROL: a key the person's document does not list was counted %d times as nobody's, want once", got)
+	}
+}
+
+// TestActivityPubSenderDisowned: the same for an inbox: activities whose key
+// verifies but is not their actor's are refused, and those from one address
+// have the actor's document read no more than the share allows, the rest put
+// off.
+func TestActivityPubSenderDisowned(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, asked, _ := activitypub_test_disowned(t, real)
+	codes := map[int]int{}
+	for i := range 6 {
+		body := json_encode(follow_activity(p, fmt.Sprintf("%s/follows/%d", strings.TrimSuffix(p.id, "/u/victim"), i)))
+		r := httptest.NewRequest("POST", "https://example.com/~f1/inbox", strings.NewReader(body))
+		r.Header.Set("Content-Type", activitypub_type)
+		r.RemoteAddr = "198.51.100.51:4000"
+		if err := signature_sign(r, p.key_id, p.private, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		codes[activitypub_request(t, r).Code]++
+	}
+	if codes[http.StatusAccepted] != 0 {
+		t.Fatalf("CONTROL: activities whose key is not their actor's were taken: %v", codes)
+	}
+	if got := asked.Load(); got != 1 {
+		t.Errorf("THE POINT: six activities from one address with a key that is not their actor's had the actor's document read %d times, past the share of one (%v)", got, codes)
+	}
+	if codes[http.StatusTooManyRequests] != 5 {
+		t.Errorf("THE POINT: the activities past the share were answered %v, want 5 put off", codes)
+	}
+}
+
 // TestActivityPubDepartedCharged: an unchecked Delete of someone known here,
 // as a deleted person sends of themselves, has their server asked whether they
 // are gone on the sender's share: unsigned ones from one address ask it no

@@ -60,8 +60,11 @@ func create_delivery_test_env(t *testing.T) *User {
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: saved_provoked.limit, window: saved_provoked.window}
 	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: saved_unverified.limit, window: saved_unverified.window}
 	resolve_cache, resolve_handles = map[string]resolve_entry{}, map[string]resolve_entry{}
+	saved_disowns := network_disowns
+	network_disowns = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: saved_disowns.limit, window: saved_disowns.window}
 	t.Cleanup(func() {
 		url_allow_private, rate_limit_host, rate_limit_provoked, network_unverified, resolve_cache, resolve_handles = saved_private, saved_limiter, saved_provoked, saved_unverified, saved_cache, saved_handles
+		network_disowns = saved_disowns
 	})
 	return alice
 }

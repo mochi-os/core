@@ -1477,35 +1477,24 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 			db.account_set(id, map[string]any{"default": val})
 
 		case "model":
+			// The model an AI account asks for, or its provider's default.
+			// Only its own key of the data is written, so a writer of
+			// another key meanwhile is not undone; the identifier names the
+			// model, as it does when the account is added.
 			model, _ := sl.AsString(kv[1])
-			row, err := db.row("select type, data from accounts where id=?", id)
-			if err == nil && row != nil {
-				raw, _ := row["data"].(string)
-				var d map[string]any
-				if raw != "" {
-					json.Unmarshal([]byte(raw), &d)
-				}
-				if d == nil {
-					d = make(map[string]any)
-				}
-				if model != "" {
-					d["model"] = model
-				} else {
-					delete(d, "model")
-				}
-				j, _ := json.Marshal(d)
-				// Keep identifier in sync for AI accounts
-				ptype, _ := row["type"].(string)
-				if ptype == "claude" || ptype == "openai" {
-					ident := "default"
-					if model != "" {
-						ident = model
-					}
-					db.account_set(id, map[string]any{"data": string(j), "identifier": ident})
-				} else {
-					db.account_set(id, map[string]any{"data": string(j)})
-				}
+			row, err := db.row("select type from accounts where id=?", id)
+			if err != nil || row == nil || !provider_has_capability(row_string(row, "type"), "ai") {
+				return sl_error(fn, "only an AI account has a model")
 			}
+			var value any
+			identifier := "default"
+			if model != "" {
+				value, identifier = model, model
+			}
+			if err := db.account_data_set(id, map[string]any{"model": value}); err != nil {
+				return sl_error(fn, "%v", err)
+			}
+			db.account_set(id, map[string]any{"identifier": identifier})
 
 		case "profile", "automated":
 			// profile: whether the user shows the account on their profile

@@ -1233,6 +1233,7 @@ func ratelimit_sweep() {
 	// Keyed on a host and an address a sender names, on a client's address
 	// or on a peer's, so each grows from remote input until swept.
 	network_unverified.cleanup()
+	network_disowns.cleanup()
 	rate_limit_webmention.cleanup()
 	rate_limit_websub.cleanup()
 	rate_limit_world_publish.cleanup()

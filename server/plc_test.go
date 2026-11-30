@@ -319,6 +319,81 @@ func TestAtprotoRemoveOwesTheTombstone(t *testing.T) {
 	}
 }
 
+// TestPlcGarbledLogUnsettled: a log the directory answers that cannot be
+// read says no more than a directory not reached: a tombstone - signed as
+// the account goes, kept from before, or owed - is kept for later rather than
+// dropped, and sent once the log can be read.
+func TestPlcGarbledLogUnsettled(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		before func(f *plc_fake)
+		forget bool
+	}{
+		{"signed as the account goes", nil, false},
+		{"kept from before", func(f *plc_fake) { f.unreadable = true }, false},
+		{"owed", func(f *plc_fake) { f.unreadable = true }, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			alice, plc := create_atproto_test_env(t)
+			ctx := context.Background()
+			if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+				t.Fatal(err)
+			}
+			did := atproto_did(account_hosted_get(alice, "b1"))
+			if c.forget {
+				plc_head_forget(did)
+			}
+			thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+			garbled := func(f *plc_fake) { f.garbled = true }
+			if c.before != nil {
+				plc.set(c.before)
+			} else {
+				plc.set(garbled)
+			}
+			if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+				t.Fatal(err)
+			}
+			plc.set(func(f *plc_fake) { f.unreadable = false })
+			plc.set(garbled)
+			if plc_test_kept() != 1 {
+				t.Fatalf("THE POINT: %d tombstones kept for the directory, want 1", plc_test_kept())
+			}
+			plc_test_due()
+			plc_resend(ctx)
+			if plc_test_kept() != 1 || (c.forget && keypair_get(alice, did, key_rotation) == nil) {
+				t.Errorf("THE POINT: a tombstone tried while the log could not be read was dropped (%d kept)", plc_test_kept())
+			}
+			plc.set(func(f *plc_fake) { f.garbled = false })
+			plc_test_due()
+			plc_resend(ctx)
+			if last := plc.last(did); last["type"] != "plc_tombstone" || plc_test_kept() != 0 {
+				t.Errorf("once the log could be read, the identity's last operation is %v, %d kept", last["type"], plc_test_kept())
+			}
+		})
+	}
+}
+
+// TestPlcGarbledLogRestoreWaits: a move of a restored account tried while the
+// directory answers a log that cannot be read is tried again later, the
+// account still waiting, not given up.
+func TestPlcGarbledLogRestoreWaits(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_waiting(t, alice, plc, did)
+	plc.set(func(f *plc_fake) { f.garbled = true })
+	plc_test_due()
+	plc_resend(context.Background())
+	plc.set(func(f *plc_fake) { f.garbled = false })
+	if row := account_hosted_get(alice, "b1"); row == nil || !atproto_restoring(row) || plc_test_kept() != 1 {
+		t.Fatalf("THE POINT: a move tried while the log could not be read gave the account up: %v, %d kept", row, plc_test_kept())
+	}
+	plc_test_due()
+	plc_resend(context.Background())
+	if row := account_hosted_get(alice, "b1"); row == nil || atproto_restoring(row) {
+		t.Errorf("once the log could be read, the account = %v", row)
+	}
+}
+
 // TestAtprotoKeptTombstoneFollowsTheIdentity: a kept tombstone is checked
 // against the identity before it goes: once the user has changed the identity
 // with their recovery key, the tombstone no longer follows its last operation

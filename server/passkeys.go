@@ -39,7 +39,9 @@ var api_user_passkey = sls.FromStringDict(sl.String("mochi.user.passkey"), sl.St
 // webauthn_for_origin returns a WebAuthn instance bound to the request's own
 // origin, so any address the server is reached at works without a port
 // allowlist. Never cached: the client-chosen Host header would grow the cache
-// without limit.
+// without limit. The Android client's origin is not among them: it would sign
+// for every Mochi server, so a server could hand on another's ceremony until
+// the client checks the site it is asked to sign for.
 func webauthn_for_origin(origin string) *webauthn.WebAuthn {
 	if origin == "" {
 		return nil
@@ -581,7 +583,7 @@ func api_user_passkey_register_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	}), nil
 }
 
-// mochi.user.passkey.register.finish(ceremony, credential, name?) -> dict: Complete registration
+// mochi.user.passkey.register.finish(ceremony, credential, name?) -> dict | None: Complete registration; None when the credential is refused
 func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -654,7 +656,10 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 	wu := &WebAuthnUser{user: user}
 	credential, err := wa.CreateCredential(wu, session, parsed)
 	if err != nil {
-		return sl_error(fn, "registration failed: %v", err)
+		// What the client sent does not verify: a refusal, as a step-up's
+		// is, and no fault of the server's.
+		info("Passkey registration refused: %v", err)
+		return sl.None, nil
 	}
 
 	// Build transports string

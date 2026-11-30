@@ -1,0 +1,143 @@
+// Mochi server: who may complete a passkey ceremony. Only the page's own web
+// origin: the Mochi Android client signs for its certificate, which every
+// Mochi server would have to accept, so a server could hand on another's
+// ceremony until the client checks the site it is asked to sign for. A
+// refused registration is a refusal, not a server error.
+//
+// Copyright © 2026 Mochisoft OU
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the Mochi
+// Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"testing"
+
+	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
+	"github.com/go-webauthn/webauthn/protocol/webauthncose"
+	sl "go.starlark.net/starlark"
+)
+
+// passkey_test_site is the address the tests' passkeys are made for.
+const passkey_test_site = "https://mochi.example"
+
+// passkey_test_android is the origin the Mochi Android client's release
+// build signs a ceremony for: android:apk-key-hash: and the SHA-256 of its
+// signing certificate in unpadded base64url.
+const passkey_test_android = "android:apk-key-hash:Ft9qS5UikjzKOwbODf_bN3pZ04qeqMtQ1gxRyluJ3Is"
+
+// passkey_test_thread is a signed-in user's call from settings at the site.
+func passkey_test_thread(t *testing.T) *sl.Thread {
+	t.Helper()
+	user := guessing_env(t, "u-passkey", "passkey@example.com")
+	thread := create_test_thread(user, create_internal_app("settings"))
+	thread.SetLocal("origin", passkey_test_site)
+	return thread
+}
+
+// passkey_test_registration begins a registration and answers its ceremony
+// with the credential an authenticator makes for it, its client data naming
+// origin.
+func passkey_test_registration(t *testing.T, thread *sl.Thread, origin string) (string, string) {
+	t.Helper()
+	begun, err := api_user_passkey_register_begin(thread, sl.NewBuiltin("mochi.user.passkey.register.begin", api_user_passkey_register_begin), nil, nil)
+	if err != nil {
+		t.Fatalf("register.begin: %v", err)
+	}
+	value, _, _ := begun.(*sl.Dict).Get(sl.String("ceremony"))
+	ceremony, _ := sl.AsString(value)
+	row, _ := db_open("db/sessions.db").row("select challenge from ceremonies where id=?", ceremony)
+	if row == nil {
+		t.Fatal("register.begin stored no ceremony")
+	}
+	challenge := row["challenge"].(string)
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	public, err := webauthncbor.Marshal(webauthncose.EC2PublicKeyData{
+		PublicKeyData: webauthncose.PublicKeyData{KeyType: 2, Algorithm: -7},
+		Curve:         1,
+		XCoord:        key.X.FillBytes(make([]byte, 32)),
+		YCoord:        key.Y.FillBytes(make([]byte, 32)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identifier := make([]byte, 16)
+	rand.Read(identifier)
+	party := sha256.Sum256([]byte("mochi.example"))
+	data := append(party[:], 0x45, 0, 0, 0, 0) // present, verified, attested; count 0
+	data = append(data, make([]byte, 16)...)   // no authenticator model
+	data = append(data, byte(len(identifier)>>8), byte(len(identifier)))
+	data = append(data, identifier...)
+	data = append(data, public...)
+	attestation, err := webauthncbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, _ := json.Marshal(map[string]any{"type": "webauthn.create", "challenge": challenge, "origin": origin})
+	encode := base64.RawURLEncoding.EncodeToString
+	credential, _ := json.Marshal(map[string]any{
+		"id": encode(identifier), "rawId": encode(identifier), "type": "public-key",
+		"response": map[string]any{"clientDataJSON": encode(client), "attestationObject": encode(attestation)},
+	})
+	return ceremony, string(credential)
+}
+
+// passkey_test_finish answers the ceremony through register.finish.
+func passkey_test_finish(thread *sl.Thread, ceremony string, credential string) (sl.Value, error) {
+	return api_user_passkey_register_finish(thread, sl.NewBuiltin("mochi.user.passkey.register.finish", api_user_passkey_register_finish),
+		sl.Tuple{sl.String(ceremony), sl.String(credential), sl.String("Phone")}, nil)
+}
+
+func passkey_test_stored(t *testing.T) int64 {
+	t.Helper()
+	row, _ := db_open("db/users.db").row("select count(*) as n from credentials where user='u-passkey'")
+	return row_int(row, "n")
+}
+
+func TestWebOriginRegistersAPasskey(t *testing.T) {
+	thread := passkey_test_thread(t)
+	ceremony, credential := passkey_test_registration(t, thread, passkey_test_site)
+
+	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result == sl.None {
+		t.Fatalf("CONTROL: a passkey made on the site's own page was refused: %v %v", result, err)
+	}
+	if passkey_test_stored(t) != 1 {
+		t.Error("the passkey was not stored")
+	}
+}
+
+func TestRefusedPasskeyRegistrationIsARefusal(t *testing.T) {
+	other := sha256.Sum256([]byte("another app's certificate"))
+	for _, origin := range []string{
+		"https://elsewhere.example",
+		"android:apk-key-hash:" + base64.RawURLEncoding.EncodeToString(other[:]),
+		// THE POINT: the Mochi app's own signature, which every Mochi server
+		// would accept alike, so one could relay another's ceremony.
+		passkey_test_android,
+	} {
+		thread := passkey_test_thread(t)
+		ceremony, credential := passkey_test_registration(t, thread, origin)
+
+		result, err := passkey_test_finish(thread, ceremony, credential)
+		// A credential that does not verify answers None, as a step-up's
+		// does, rather than failing the action as a server error that emails
+		// the administrator.
+		if err != nil {
+			t.Errorf("%s: a refused registration failed as an error: %v", origin, err)
+		}
+		if result != sl.None {
+			t.Errorf("%s: a passkey for another origin was accepted: %v", origin, result)
+		}
+		if passkey_test_stored(t) != 0 {
+			t.Errorf("%s: a refused passkey was stored", origin)
+		}
+	}
+}

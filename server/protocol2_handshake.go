@@ -64,6 +64,12 @@ func hello_challenge() ([]byte, error) {
 // from an earlier hello on the same connection.
 const feature_connection = "connection"
 
+// feature_backing is the caps feature of a sender that counts a prove as backed
+// only by the first message to the entity proved since (Sender.write_one), so
+// its receiver may refund by the same rule (Receiver.back). A sender of an
+// earlier build counts every message, and its receiver refunds as it counts.
+const feature_backing = "backing"
+
 // hello_connection_domain separates the connection challenge's input from any
 // other use of the secret; a change to that input MUST change it.
 const hello_connection_domain = "mochi/2/hello/connection/1"

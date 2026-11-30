@@ -113,6 +113,12 @@ func TestRemoveAnApp(t *testing.T) {
 	if file_exists(directory) {
 		t.Error("THE POINT: the removed app's directory outlived the grace")
 	}
+	for left, _ := filepath.Glob(filepath.Join(apps_removed(), "*")); len(left) > 0 && time.Now().Before(deadline); left, _ = filepath.Glob(filepath.Join(apps_removed(), "*")) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if left, _ := filepath.Glob(filepath.Join(apps_removed(), "*")); len(left) > 0 {
+		t.Errorf("the removed app's files outlived the grace: %v", left)
+	}
 	if !file_exists(filepath.Join(data_dir, "apps", next, "1.0", "app.json")) {
 		t.Error("another app's directory was deleted")
 	}
@@ -160,6 +166,88 @@ func TestRemoveRefuses(t *testing.T) {
 	}
 	if got := remove_get(t, other); got["default"] != false {
 		t.Errorf("mochi.app.get gives another app default %v, want False", got["default"])
+	}
+}
+
+// A removal holds across a restart inside the grace: the app's directory has
+// left apps/ at once, so neither the loader nor the daily pass's listing finds
+// it, and the start empties the removal area the grace was left to delete.
+func TestRemoveSurvivesARestart(t *testing.T) {
+	create_test_routing_env(t)
+	saved := apps_removal_grace
+	apps_removal_grace = time.Hour
+	t.Cleanup(func() { apps_removal_grace = saved })
+	saved_directory := dev_apps_dir
+	dev_apps_dir = ""
+	t.Cleanup(func() { dev_apps_dir = saved_directory })
+
+	const removed = "1RestartedAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXX"
+	const kept = "1KeptAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXXXXXXX"
+	paths_installed(t, removed, 100, "gone")
+	paths_installed(t, kept, 200, "kept")
+	paths_restart(t)
+	if !app_remove(app_by_id(removed)) {
+		t.Fatal("the removal failed")
+	}
+
+	if file_exists(filepath.Join(data_dir, "apps", removed)) {
+		t.Error("THE POINT: the removed app's directory is still under apps/")
+	}
+	moved, _ := filepath.Glob(filepath.Join(apps_removed(), "*", removed, "1.0", "app.json"))
+	if len(moved) != 1 {
+		t.Errorf("the removed app's files are not in the removal area for its grace: %v", moved)
+	}
+	ids, _ := file_list(apps_dir())
+	for _, id := range ids {
+		if id == removed || (id != kept && valid(id, "entity")) {
+			t.Errorf("THE POINT: the daily pass would check %q again", id)
+		}
+	}
+
+	apps_lock.Lock()
+	apps = map[string]*App{}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	apps_start()
+	if app_by_id(removed) != nil {
+		t.Error("THE POINT: a restart in the grace loaded the removed app again")
+	}
+	if app_by_id(kept) == nil {
+		t.Error("the restart did not load the app that was kept")
+	}
+	if file_exists(apps_removed()) {
+		t.Error("the start left the removal area for a grace no request is in")
+	}
+}
+
+// A removal that finds a version installed since it unregistered the app moves
+// only the versions it recorded, and leaves the new install in place.
+func TestRemoveMovesOnlyTheVersionsItRecorded(t *testing.T) {
+	test_data_directory(t)
+	const id = "1RecordedAppEntityIdentifierXXXXXXXXXXXXXXXXXXXXXX"
+	path := filepath.Join(data_dir, "apps", id)
+	for _, version := range []string{"1.0", "2.0"} {
+		if err := os.MkdirAll(filepath.Join(path, version), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := app_version_mark(filepath.Join(path, version)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs := app_version_directories(id, []string{"1.0", "2.0"})
+	if err := app_version_mark(filepath.Join(path, "2.0")); err != nil {
+		t.Fatal(err)
+	}
+
+	area := app_directory_remove(path, dirs)
+	if area == "" || !file_exists(filepath.Join(area, id, "1.0")) {
+		t.Errorf("the recorded version was not moved into %q", area)
+	}
+	if file_exists(filepath.Join(path, "1.0")) {
+		t.Error("the recorded version is still in place")
+	}
+	if !file_exists(filepath.Join(path, "2.0")) {
+		t.Error("THE POINT: a version installed since the removal was moved away")
 	}
 }
 

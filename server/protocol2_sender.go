@@ -108,6 +108,11 @@ var error_sender_draining = errors.New("sender: draining for shutdown")
 // next peer_send opens another.
 var error_sender_closed = errors.New("sender: closed")
 
+// error_sender_unanswered is error_sender_closed for a Sender whose far side
+// closed it before answering anything it wrote: the row goes back as one sent
+// unanswered (queue_return), not as it was (Sender.handback).
+var error_sender_unanswered = fmt.Errorf("%w before the far side answered", error_sender_closed)
+
 // sender_refused reports whether a peer_send error means the Sender could not
 // take the frame, nothing of it attempted: busy, draining or closed. The row
 // goes back as it was, with no attempt counted.
@@ -163,6 +168,7 @@ type Sender struct {
 	parked       atomic.Int64 // messages write_loop holds for a proof; pull_loop counts them
 	unbacked     int          // write_loop only: proves sent not yet backed by a message
 	unsolicited  int          // read_loop only: proof answers for entities never asked
+	answered     atomic.Bool  // the far side has answered a message or a prove this Sender wrote
 	closed       atomic.Bool
 	draining     atomic.Bool   // set by senders_bye_all: pull_loop claims nothing more and peer_send refuses frames
 	pulling      sync.Once     // starts pull_loop once the frame that opened the Sender is in the outbox
@@ -302,14 +308,14 @@ func (s *Sender) offer(ob *outbound) error {
 // drained here.
 func (s *Sender) enqueue(ob *outbound, timeout time.Duration) error {
 	if s.closed.Load() {
-		return error_sender_closed
+		return s.closed_error()
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case s.outbox <- ob:
 	case <-s.done:
-		return error_sender_closed
+		return s.closed_error()
 	case <-timer.C:
 		return error_sender_full
 	}
@@ -317,6 +323,39 @@ func (s *Sender) enqueue(ob *outbound, timeout time.Duration) error {
 		s.drain_outbox()
 	}
 	return nil
+}
+
+// closed_error answers a frame offered to the Sender once it has closed:
+// error_sender_unanswered when its far side closed it before answering
+// anything, as handback hands back the rows it held.
+func (s *Sender) closed_error() error {
+	if s.unanswered() {
+		return error_sender_unanswered
+	}
+	return error_sender_closed
+}
+
+// unanswered reports whether the Sender ended with its far side having
+// answered nothing it wrote, for no reason of this server's: not draining for
+// its own shutdown.
+func (s *Sender) unanswered() bool {
+	return !s.answered.Load() && !s.draining.Load()
+}
+
+// handback returns a row the Sender took and never wrote. As it was, with no
+// attempt counted (queue_unsending), when the stream's ending is none of the
+// row's doing: this server is shutting down, or the far side had answered what
+// the Sender wrote. One whose far side closed it before answering anything -
+// that took the stream, said hello and reset it - hands the row back as sent
+// unanswered (queue_return): free the first time, so one connection dropped
+// costs nothing, counted after, so a peer doing it to every stream backs the
+// row off rather than having it open a stream each second.
+func (s *Sender) handback(id string) {
+	if s.unanswered() {
+		queue_return(id)
+		return
+	}
+	queue_unsending(id)
 }
 
 // drain_outbox hands back every frame waiting on the outbox of a Sender that
@@ -386,7 +425,7 @@ func sender_open(peer string) (*Sender, error) {
 		}
 		return nil, fmt.Errorf("sender: hello read failed peer=%q: %w", peer, err)
 	}
-	peer_greet(peer)
+	peer_hello(peer)
 
 	// Compute effective codec / feature sets: the codecs this Sender may
 	// compress with, the features the caps frame offers.
@@ -902,13 +941,13 @@ func (s *Sender) fail_outbound(ob *outbound, reason string) {
 }
 
 // unsend hands back an outbound the Sender never wrote - left on a closed
-// Sender's outbox, or held for a proof when it closed - due as it was, with no
-// attempt counted: the cause is the stream's, not the message's.
+// Sender's outbox, or held for a proof when it closed - due as it was
+// (handback): the cause is the stream's, not the message's.
 func (s *Sender) unsend(ob *outbound) {
 	if ob.queue == "" {
 		return
 	}
-	queue_unsending(ob.queue)
+	s.handback(ob.queue)
 }
 
 // read_loop reads ack / fail / claim / ping /
@@ -937,12 +976,14 @@ func (s *Sender) handle_inbound(f *Frame) {
 	case frame_type_ack:
 		s.lock.Lock()
 		acknowledged := []string{}
+		resolved := false
 		for _, id := range f.Replies {
 			p := s.inflight[id]
 			if p == nil {
 				continue
 			}
 			delete(s.inflight, id)
+			resolved = true
 			if p.queue != "" {
 				acknowledged = append(acknowledged, p.queue)
 			}
@@ -954,11 +995,9 @@ func (s *Sender) handle_inbound(f *Frame) {
 		for _, row := range acknowledged {
 			queue_ack_async(row)
 		}
-		// The peer is applying and acking — clear any send-stall so its
-		// deferred backlog resumes (peer_progress.go). Every ack counts, one
-		// for a message the sweeper already timed out included: that is a slow
-		// peer catching up, not a stuck one.
-		peer_mark_progress(s.peer)
+		// Every ack counts as progress, one for a message the sweeper already
+		// timed out included: that is a slow peer catching up, not a stuck one.
+		s.answer(resolved)
 
 	case frame_type_claim:
 		// The far side answering a prove demand. Only one this Sender is
@@ -967,6 +1006,7 @@ func (s *Sender) handle_inbound(f *Frame) {
 		if !s.solicited(f.From) {
 			return
 		}
+		s.answer(true)
 		// Verified against the challenge WE offered in caps and our own peer
 		// id, so a proof gathered on some other connection cannot be relayed
 		// onto this one.
@@ -986,6 +1026,7 @@ func (s *Sender) handle_inbound(f *Frame) {
 			if !s.solicited(f.From) {
 				return
 			}
+			s.answer(true)
 			s.resolve_proof(f.From, fmt.Errorf("peer refused to prove entity %q: %s", f.From, f.Reason), f.Reason)
 			return
 		}
@@ -999,6 +1040,9 @@ func (s *Sender) handle_inbound(f *Frame) {
 			delete(s.inflight, id)
 		}
 		s.lock.Unlock()
+		// A refusal is an answer as an ack is: the peer read the frame and
+		// decided, and one refusing for load or a transient fault is alive.
+		s.answer(p != nil)
 		if p == nil {
 			return
 		}
@@ -1017,6 +1061,19 @@ func (s *Sender) handle_inbound(f *Frame) {
 		debug("Sender: unexpected frame type=%q peer=%q session=%s",
 			f.Type, s.peer, s.session)
 	}
+}
+
+// answer notes a frame from the far side that answers a message or a prove:
+// the peer is making progress, which clears any stall and the evidence towards
+// one (peer_mark_progress), and once an answer resolved something this Sender
+// wrote, the rows it hands back unwritten go back as they were (handback). A
+// pong is not an answer here: the far side's reader writes it while its
+// handlers may make no progress at all, the stall this tracks.
+func (s *Sender) answer(resolved bool) {
+	if resolved {
+		s.answered.Store(true)
+	}
+	peer_mark_progress(s.peer)
 }
 
 // resolve_fail settles a message by its receiver's failure reason, as
@@ -1124,7 +1181,7 @@ func (s *Sender) pull_once() {
 	rows := queue_claim_for_peer(s.peer, capacity)
 	for _, q := range rows {
 		if s.closed.Load() {
-			queue_unsending(q.ID)
+			s.handback(q.ID)
 			continue
 		}
 		if delivered_drop(&q) {
@@ -1138,7 +1195,11 @@ func (s *Sender) pull_once() {
 		if err := s.enqueue(&outbound{frame: f, queue: q.ID}, time.Second); err != nil {
 			// Outbox stuck or the Sender gone — roll back the claim so the
 			// next pull (or queue_process) can take it.
-			queue_unsending(q.ID)
+			if errors.Is(err, error_sender_closed) {
+				s.handback(q.ID)
+			} else {
+				queue_unsending(q.ID)
+			}
 		}
 	}
 }
@@ -1216,10 +1277,10 @@ func (s *Sender) shutdown() {
 	// registry, so no row is left 'sending' with no Sender behind it. Taken
 	// under the lock and handed back outside it: queue_return writes queue.db,
 	// and the lock is the one acks and window checks wait on. A message still
-	// being written never reached the far side, and goes back as it was
-	// (queue_unsending). A written one went unanswered: the first time free,
-	// so one stream closing does not back off every stream it carried, after
-	// that counted (queue_return).
+	// being written never reached the far side, and goes back as handback
+	// says. A written one went unanswered: the first time free, so one stream
+	// closing does not back off every stream it carried, after that counted
+	// (queue_return).
 	s.lock.Lock()
 	written := []string{}
 	unwritten := []string{}
@@ -1235,7 +1296,7 @@ func (s *Sender) shutdown() {
 	}
 	s.lock.Unlock()
 	for _, row := range unwritten {
-		queue_unsending(row)
+		s.handback(row)
 	}
 	for _, row := range written {
 		queue_return(row)

@@ -111,10 +111,20 @@ func clients_previous(event gomatrixserverlib.PDU) gomatrixserverlib.PDU {
 	return rooms_event(id)
 }
 
-// clients_redaction is the event that redacted one, or nil.
+// clients_redaction is the redaction applied to an event, or nil: the first
+// of those naming it whose sender may redact it in the state before it, as
+// rooms_redact and rooms_redact_late apply them.
 func clients_redaction(event gomatrixserverlib.PDU) gomatrixserverlib.PDU {
-	if redactions := rooms_redactions(event.RoomID().String(), event.EventID()); len(redactions) > 0 {
-		return redactions[0]
+	room := event.RoomID().String()
+	version := rooms_version(room)
+	if version == nil {
+		return nil
+	}
+	for _, redaction := range rooms_redactions(room, event.EventID()) {
+		row, _ := networks_database().row("select before from events where id=?", redaction.EventID())
+		if rooms_redactable(version, rooms_snapshot_view(row_int(row, "before")), string(redaction.SenderID()), event, true) {
+			return redaction
+		}
 	}
 	return nil
 }
@@ -256,34 +266,59 @@ func clients_judging(room string, user string) *clients_judge {
 	return j
 }
 
-// standing is the visibility and the user's membership in a state; where none
-// is kept, the room's visibility now and no membership.
-func (j *clients_judge) standing(snapshot int64, state rooms_state) clients_standing {
-	if state == nil {
-		if snapshot <= 0 {
-			state = rooms_current_view(j.room)
-		} else {
-			state = rooms_snapshot_view(snapshot)
-		}
+// clients_visibility is the history visibility a room's history visibility
+// event sets, shared where there is none.
+func clients_visibility(id string) string {
+	if id == "" {
+		return "shared"
 	}
-	out := clients_standing{visibility: "shared"}
-	if event := rooms_event(state[rooms_key(spec.MRoomHistoryVisibility, "")]); event != nil {
+	if event := rooms_event(id); event != nil {
 		if value, err := event.HistoryVisibility(); err == nil {
-			out.visibility = string(value)
+			return string(value)
 		}
 	}
-	if snapshot > 0 {
-		if id := state[rooms_key(spec.MRoomMember, j.user)]; id != "" {
-			row, _ := networks_database().row("select membership from events where id=?", id)
-			out.membership = row_string(row, "membership")
-		}
+	return "shared"
+}
+
+// clients_standing_in is the history visibility in a room's state and a
+// user's membership there.
+func clients_standing_in(state rooms_state, user string) clients_standing {
+	out := clients_standing{visibility: clients_visibility(state[rooms_key(spec.MRoomHistoryVisibility, "")])}
+	if id := state[rooms_key(spec.MRoomMember, user)]; id != "" {
+		row, _ := networks_database().row("select membership from events where id=?", id)
+		out.membership = row_string(row, "membership")
 	}
 	return out
 }
 
+// readable says whether an event at a standing may be read by its user;
+// joining says whether a join of theirs follows the event.
+func (s clients_standing) readable(joining bool) bool {
+	switch {
+	case s.visibility == "world_readable", s.membership == spec.Join:
+		return true
+	case s.visibility == "invited" && s.membership == spec.Invite:
+		return true
+	case s.visibility == "shared" && joining:
+		return true
+	}
+	return false
+}
+
+// standing is the visibility and the user's membership in a snapshot; where
+// none is kept, the room's visibility now and no membership.
+func (j *clients_judge) standing(snapshot int64) clients_standing {
+	if snapshot <= 0 {
+		return clients_standing{visibility: clients_visibility(rooms_current_view(j.room)[rooms_key(spec.MRoomHistoryVisibility, "")])}
+	}
+	return clients_standing_in(rooms_snapshot_view(snapshot), j.user)
+}
+
 // decide is the rule for an event at a position, kept with the state before
 // it (0 where none is) and changing the state where it is an accepted state
-// event.
+// event. The state such an event makes differs, for the rule, from the state
+// before it only where the event sets the visibility: one setting the user's
+// own membership is theirs to read whatever it is.
 func (j *clients_judge) decide(position int64, id string, kind string, key any, before int64, rejected bool) bool {
 	if position > j.ceiling {
 		return false
@@ -295,26 +330,15 @@ func (j *clients_judge) decide(position int64, id string, kind string, key any, 
 	if before < 0 {
 		before = 0
 	}
-	var standing clients_standing
-	if before > 0 && keyed && !rejected {
-		at := rooms_snapshot(before)
-		at[rooms_key(kind, state)] = id
-		standing = j.standing(before, at)
-	} else if held, found := j.seen[before]; found {
-		standing = held
-	} else {
-		standing = j.standing(before, nil)
+	standing, found := j.seen[before]
+	if !found {
+		standing = j.standing(before)
 		j.seen[before] = standing
 	}
-	switch {
-	case standing.visibility == "world_readable", standing.membership == spec.Join:
-		return true
-	case standing.visibility == "invited" && standing.membership == spec.Invite:
-		return true
-	case standing.visibility == "shared" && j.joined && j.join > position:
-		return true
+	if before > 0 && keyed && !rejected && kind == spec.MRoomHistoryVisibility && state == "" {
+		standing.visibility = clients_visibility(id)
 	}
-	return false
+	return standing.readable(j.joined && j.join > position)
 }
 
 // allows says whether the user may read a stored event at a position.
@@ -1464,11 +1488,14 @@ func clients_messages(c *gin.Context, s *clients_session, room string) {
 		}
 		entries, reached, more = clients_readable(judge, position, before, limit, false)
 	}
-	filter := sync_filter_read(s, c.Query("filter"))
+	// The filter is a room event filter, as the specification has it here,
+	// not a sync's.
+	var filter sync_events
+	json.Unmarshal([]byte(c.Query("filter")), &filter)
 	chunk := []map[string]any{}
 	var events []gomatrixserverlib.PDU
 	for _, entry := range entries {
-		if filter.Room.Timeline.allows(entry.event) {
+		if filter.allows(entry.event) {
 			events = append(events, entry.event)
 			chunk = append(chunk, clients_event(entry.event, s.h.address, s.device, true))
 		}
@@ -1480,8 +1507,9 @@ func clients_messages(c *gin.Context, s *clients_session, room string) {
 	if more {
 		answer["end"] = "p" + strconv.FormatInt(reached, 10)
 	}
-	if filter.Room.State.Lazy {
-		answer["state"] = clients_events(sync_lazy(room, events, s.h.address), s.h.address, s.device, true)
+	// As at their leaving, for one who left.
+	if filter.Lazy {
+		answer["state"] = clients_events(sync_lazy(clients_state_seen(room, s.h.address), events, s.h.address), s.h.address, s.device, true)
 	}
 	c.JSON(http.StatusOK, answer)
 }

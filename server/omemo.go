@@ -181,6 +181,42 @@ func omemo_tables(db *DB) {
 	db.exec("create table if not exists opened (account text not null, digest text not null, body text not null, created integer not null, primary key (account, digest))")
 }
 
+// encryption_upgrade_4 records when each OMEMO identity was last presented, in
+// a bundle, a key exchange or a session's message, so the key a device uses is
+// told from one presented once and refused; and keeps with each message an
+// OMEMO device read whom it was from, the room or none, whom it was for and
+// whether it was the account's own, so what was read is given again only for
+// a message come as it came, and let go only on a withdrawal by its sender or
+// its room. What was read before this step holds none of that and goes.
+func encryption_upgrade_4(db *DB) error {
+	for _, c := range []struct{ table, name, statement string }{
+		{"identities", "presented", "alter table identities add column presented integer not null default 0"},
+		{"opened", "sender", "alter table opened add column sender text not null default ''"},
+		{"opened", "room", "alter table opened add column room text not null default ''"},
+		{"opened", "recipient", "alter table opened add column recipient text not null default ''"},
+		{"opened", "own", "alter table opened add column own integer not null default 0"},
+	} {
+		found, err := db.exists("select 1 from pragma_table_info(?) where name=?", c.table, c.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if err := db.exec_e(c.statement); err != nil {
+				return err
+			}
+		}
+	}
+	for _, statement := range []string{
+		"update identities set presented=created where presented=0",
+		"delete from opened where sender=''",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // omemo_database is the user's encryption database, where the devices keep
 // their keys and sessions.
 func omemo_database(user *User) *DB {
@@ -792,13 +828,21 @@ func (d *omemo_device) remember(person jid.JID, id uint32, key []byte, version s
 	db := omemo_database(d.user)
 	encoded := base64.StdEncoding.EncodeToString(key)
 	if known, _ := db.exists("select 1 from identities where account=? and person=? and device=? and key=?", d.account, person.String(), id, encoded); known {
+		d.presented(person, id, key)
 		return
 	}
 	before, _ := db.exists("select 1 from identities where account=? and person=? and device=?", d.account, person.String(), id)
-	db.exec_bg("omemo identities", "insert or ignore into identities (account, person, device, key, trust, created) values (?, ?, ?, ?, '', ?)", d.account, person.String(), id, encoded, now())
+	db.exec_bg("omemo identities", "insert or ignore into identities (account, person, device, key, trust, created, presented) values (?, ?, ?, ?, '', ?, ?)", d.account, person.String(), id, encoded, now(), now())
 	if before {
 		d.tell([]map[string]any{{"kind": "identity", "person": "xmpp:" + person.String(), "device": strconv.FormatUint(uint64(id), 10), "version": version, "fingerprint": omemo_fingerprint(key, version)}})
 	}
+}
+
+// presented records that a device of someone's presented a key it is known
+// by, now: in a bundle, a key exchange, or a message its session read.
+func (d *omemo_device) presented(person jid.JID, id uint32, key []byte) {
+	moment := now()
+	omemo_database(d.user).exec_bg("omemo identities", "update identities set presented=? where account=? and person=? and device=? and key=? and presented<?", moment, d.account, person.String(), id, base64.StdEncoding.EncodeToString(key), moment)
 }
 
 // tell hands the apps events of the device's, away from whatever is under
@@ -807,21 +851,38 @@ func (d *omemo_device) tell(events []map[string]any) {
 	encryption_running.Go(func() { linked_inbound(d.user, d.account, "xmpp", events) })
 }
 
-// trust records the user's word on a device of someone's: on the key it last
-// presented, and where the fingerprint the user compared is given, only if
-// it is that key's.
+// trust records the user's word on a device of someone's. A distrust is on
+// every key the device has presented, so whichever it holds is refused, and
+// "undecided" with no fingerprint takes the word back on all of them. Any
+// other word is on the key whose fingerprint the user compared, where the
+// device has presented one with it, else on the key it last presented.
 func (d *omemo_device) trust(person jid.JID, id uint32, trust string, fingerprint string) error {
+	db := omemo_database(d.user)
 	key := d.identity_of(person, id)
 	if key == nil {
 		return fmt.Errorf("unknown device")
 	}
-	if fingerprint != "" && !omemo_fingerprinted(key, fingerprint) {
-		return omemo_uncompared
+	if fingerprint != "" {
+		key = nil
+		rows, _ := db.rows("select key from identities where account=? and person=? and device=?", d.account, person.String(), id)
+		for _, row := range rows {
+			if presented, err := base64.StdEncoding.DecodeString(row_string(row, "key")); err == nil && omemo_fingerprinted(presented, fingerprint) {
+				key = presented
+				break
+			}
+		}
+		if key == nil {
+			return omemo_uncompared
+		}
 	}
 	if trust == "undecided" {
 		trust = ""
 	}
-	omemo_database(d.user).exec("update identities set trust=? where account=? and person=? and device=? and key=?", trust, d.account, person.String(), id, base64.StdEncoding.EncodeToString(key))
+	if trust == "distrusted" || (trust == "" && fingerprint == "") {
+		db.exec("update identities set trust=? where account=? and person=? and device=?", trust, d.account, person.String(), id)
+		return nil
+	}
+	db.exec("update identities set trust=? where account=? and person=? and device=? and key=?", trust, d.account, person.String(), id, base64.StdEncoding.EncodeToString(key))
 	return nil
 }
 
@@ -880,7 +941,7 @@ func (d *omemo_device) devices(ctx context.Context, person jid.JID) ([]map[strin
 
 // identity_of is the identity a device last presented, as kept, or nil.
 func (d *omemo_device) identity_of(person jid.JID, id uint32) []byte {
-	row, _ := omemo_database(d.user).row("select key from identities where account=? and person=? and device=? order by created desc, rowid desc limit 1", d.account, person.String(), id)
+	row, _ := omemo_database(d.user).row("select key from identities where account=? and person=? and device=? order by presented desc, created desc, rowid desc limit 1", d.account, person.String(), id)
 	if row == nil {
 		return nil
 	}
@@ -1399,10 +1460,11 @@ func (d *omemo_device) open_version(version string, a omemo_arrival, e *omemo_el
 	db := omemo_database(d.user)
 	s := d.session(version, sender, sid)
 	// A message read before, as an archive gives it again: only as the
-	// message it came as, and not from a device distrusted since. Under
-	// another id it is the same keys sent again, which the session refuses,
+	// message it came as, in the room or none it came in and for whom it
+	// came, and not from a device distrusted since. Under another id, or
+	// elsewhere, it is the same keys sent again, which the session refuses,
 	// a message key being used once.
-	if row, _ := db.row("select body from opened where account=? and digest=? and message=?", d.account, hex.EncodeToString(digest[:]), a.id); row != nil && (s == nil || d.trusted(sender, sid, s.Identity) != "distrusted") {
+	if row, _ := db.row("select body from opened where account=? and digest=? and message=? and room=? and recipient=?", d.account, hex.EncodeToString(digest[:]), a.id, a.room, a.to); row != nil && (s == nil || d.trusted(sender, sid, s.Identity) != "distrusted") {
 		return &omemo_opened{version: version, content: row_string(row, "body")}, nil, nil
 	}
 	var material []byte
@@ -1474,6 +1536,7 @@ plain:
 	if err := d.keep(sender, sid, s); err != nil {
 		return nil, nil, err
 	}
+	d.presented(sender, sid, s.Identity)
 payload:
 	if e.Payload == nil {
 		return &omemo_opened{version: version, transport: true}, answer, nil
@@ -1493,7 +1556,11 @@ payload:
 		return nil, nil, err
 	}
 	d.prune()
-	db.exec_bg("omemo opened", "insert or replace into opened (account, digest, message, body, created) values (?, ?, ?, ?, ?)", d.account, hex.EncodeToString(digest[:]), a.id, content, now())
+	own := 0
+	if sender.Equal(d.address) {
+		own = 1
+	}
+	db.exec_bg("omemo opened", "insert or replace into opened (account, digest, message, body, created, sender, room, recipient, own) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", d.account, hex.EncodeToString(digest[:]), a.id, content, now(), sender.String(), a.room, a.to, own)
 	return &omemo_opened{version: version, content: content}, answer, nil
 }
 
@@ -1511,9 +1578,12 @@ func (d *omemo_device) prune() {
 
 // omemo_withdrawals lets go what an account's device read of each message
 // withdrawn among the events the apps are told: the apps keep a message
-// withdrawn no longer, so neither does the device. A withdrawal the apps do
-// not take leaves the message they have, which an archive giving it again
-// cannot change, it being known by its id.
+// withdrawn no longer, so neither does the device. Only a withdrawal the apps
+// can take does so: by the message's sender, read as the device read who sent
+// it, or the account's own of its own, in the conversation the message came
+// in, or by the room's moderation of a message of the room. Message ids are
+// the senders' to choose, so any other leaves what was read, which an archive
+// giving it again cannot change, it being known by its id.
 func omemo_withdrawals(user *User, account string, events []map[string]any) {
 	var db *DB
 	for _, event := range events {
@@ -1521,13 +1591,56 @@ func omemo_withdrawals(user *User, account string, events []map[string]any) {
 		if event["kind"] != "delete" || id == "" {
 			continue
 		}
+		conversation, _ := event["conversation"].(string)
+		from, _ := event["from"].(string)
+		address, err := jid.Parse(strings.TrimPrefix(from, "xmpp:"))
+		if err != nil || from == "" {
+			continue
+		}
+		room, sender := omemo_withdrawer(account, strings.TrimPrefix(conversation, "xmpp:"), address)
+		query, values := "", []any{account, id, room}
+		switch {
+		case event["moderated"] == true:
+			// The room's own word, from its own address.
+			if address.Resourcepart() != "" || address.String() != strings.TrimPrefix(conversation, "xmpp:") {
+				continue
+			}
+			query, values = "delete from opened where account=? and message=? and room=?", []any{account, id, address.String()}
+		case event["own"] == true:
+			query = "delete from opened where account=? and message=? and room=? and own=1"
+		case sender != "":
+			query, values = "delete from opened where account=? and message=? and room=? and sender=? and own=0", append(values, sender)
+		default:
+			continue
+		}
 		if db == nil {
 			if db = omemo_database(user); db == nil {
 				return
 			}
 		}
-		db.exec_bg("omemo opened", "delete from opened where account=? and message=?", account, id)
+		db.exec_bg("omemo opened", query, values...)
 	}
+}
+
+// omemo_withdrawer answers where a withdrawal from an address was made and by
+// whom, as the device keeps what it read: the room, for one in a room's own
+// conversation, else "", and the sender, the person the room shows an
+// occupant to be, or the address itself; "" for someone the room shows by
+// nick alone.
+func omemo_withdrawer(account string, conversation string, address jid.JID) (string, string) {
+	nick := address.Resourcepart()
+	if nick == "" {
+		return "", address.Bare().String()
+	}
+	room := ""
+	if address.Bare().String() == conversation {
+		room = conversation
+	}
+	sender, shown := omemo_sender(account, address.Bare().String(), nick)
+	if !shown {
+		return room, ""
+	}
+	return room, sender.Bare().String()
 }
 
 // answer sends an empty message to a device that began a session, which

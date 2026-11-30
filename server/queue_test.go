@@ -47,6 +47,7 @@ func queue_test_table() *DB {
 	db.exec("create index if not exists queue_status_target_priority_retry on queue (status, target, priority desc, next_retry)")
 	db.exec("create index if not exists queue_created on queue (created)")
 	db.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<" + itoa(queue_order_attempts))
+	db.exec("create index if not exists queue_unrouted on queue (to_entity, status, next_retry) where target=''")
 	db.exec(delivered_schema)
 	db.exec(delivered_index)
 	return db
@@ -1179,6 +1180,71 @@ func TestQueueCheckEntityRevivesItsRows(t *testing.T) {
 		if due != revived {
 			t.Errorf("row %q is %v; due now: %v, want %v", id, row, due, revived)
 		}
+	}
+}
+
+// TestQueueCheckEntityUsesItsIndex is the Medium finding against 41d8818d: the
+// check entry_store runs for every directory row it stores was an update no
+// index served, walking every row with no target under queue.db's write lock,
+// and most such checks matched nothing. db_create and db_upgrade_48 lay
+// queue_unrouted, the check's lookup and its update seek it, and a check of an
+// entity with no waiting rows takes no write lock: it ends while another
+// connection holds one.
+func TestQueueCheckEntityUsesItsIndex(t *testing.T) {
+	test_bare_directory(t)
+	db_create("queue")
+	fresh := db_open("db/queue.db")
+	if !queue_test_index(fresh, "queue_unrouted") {
+		t.Fatal("THE POINT: db_create does not lay queue_unrouted")
+	}
+	for _, c := range []struct {
+		query  string
+		values []any
+	}{
+		{"select 1 from queue where " + queue_unrouted_waiting + " and to_entity=? limit 1", []any{now(), "located"}},
+		{"update queue set status='pending', next_retry=? where " + queue_unrouted_waiting + " and to_entity=?", []any{now(), now(), "located"}},
+	} {
+		rows, err := fresh.rows("explain query plan "+c.query, c.values...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan := fmt.Sprint(rows); !strings.Contains(plan, "queue_unrouted") {
+			t.Errorf("THE POINT: %q does not seek queue_unrouted: %s", c.query, plan)
+		}
+	}
+
+	transaction, err := fresh.internal.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transaction.Exec("insert into queue (id, target, from_entity, to_entity, service, event, next_retry, created) values ('writing', 'peer', 'a', 'b', 's', 'e', 0, 0)"); err != nil {
+		t.Fatal(err)
+	}
+	checked := make(chan struct{})
+	go func() {
+		queue_check_entity("unlocated")
+		close(checked)
+	}()
+	select {
+	case <-checked:
+	case <-time.After(2 * time.Second):
+		t.Error("THE POINT: a check of an entity with no waiting rows waited on queue.db's write lock")
+	}
+	_ = transaction.Rollback()
+	<-checked
+	db_purge_prefix("db")
+
+	test_bare_directory(t)
+	old := db_open("db/queue.db")
+	db_upgrade_48()
+	if queue_test_index(old, "queue_unrouted") {
+		t.Error("db_upgrade_48 laid an index on a queue.db with no queue table")
+	}
+	old.exec("create table queue ( id text primary key, type text not null default 'direct', target text not null, from_entity text not null, to_entity text not null, service text not null, event text not null, from_app text not null default '', from_services text not null default '', content blob not null default '', data blob not null default '', file text not null default '', expires integer not null default 0, status text not null default 'pending', attempts integer not null default 0, next_retry integer not null, last_error text not null default '', created integer not null, priority integer not null default 20, claimed integer not null default 0, sequence integer not null default 0 )")
+	db_upgrade_48()
+	db_upgrade_48()
+	if !queue_test_index(old, "queue_unrouted") {
+		t.Error("THE POINT: db_upgrade_48 does not lay queue_unrouted on an existing queue")
 	}
 }
 

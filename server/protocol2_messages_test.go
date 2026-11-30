@@ -414,6 +414,7 @@ func TestMessagesProveBudgetReturnsOnlyForAProvenTarget(t *testing.T) {
 	r.peer = "12D3KooWProves"
 	r.offered = must_challenge(t)
 	r.caps_seen.Store(true)
+	r.backing = true
 
 	r.handle(&Frame{Type: frame_type_prove, To: proved})
 	for i := 1; i < messages_proves_maximum; i++ {
@@ -432,6 +433,110 @@ func TestMessagesProveBudgetReturnsOnlyForAProvenTarget(t *testing.T) {
 	}
 	if reset.Load() != 1 {
 		t.Errorf("stream reset %d times, want once past the budget", reset.Load())
+	}
+}
+
+// TestMessagesProveRefundFollowsTheSendersCaps is a Low finding against
+// 41d8818d: the receiver refunded a prove only for the first message to an
+// entity it proved, while a sender a release behind counts every message as
+// backing one and proves a gone recipient again at each retry of its row, so
+// after 64 such retries the receiver reset its stream and the sender's rows
+// backed off. The strict rule holds a sender whose caps list feature_backing,
+// as a sender of this build's do; any other has every message return a prove,
+// as before.
+func TestMessagesProveRefundFollowsTheSendersCaps(t *testing.T) {
+	reset_workers(t)
+	defer reset_workers(t)
+	caps := func(features []string) (*Receiver, *atomic.Int32) {
+		reset := new(atomic.Int32)
+		r := messages_receiver(reset)
+		challenge := must_challenge(t)
+		if err := caps_write(r.stream, receiver_codecs(), features, challenge); err != nil {
+			t.Fatal(err)
+		}
+		r.read_loop()
+		if !r.caps_seen.Load() {
+			t.Fatal("CONTROL: the caps frame was not read")
+		}
+		return r, reset
+	}
+	// The retry of a row to a recipient gone from the receiver: a prove it
+	// refuses, then the sender's next message, to someone else.
+	retries := func(r *Receiver) {
+		for i := 0; i < 2*messages_proves_maximum; i++ {
+			if !r.handle(&Frame{Type: frame_type_prove}) {
+				return
+			}
+			r.handle(&Frame{Type: frame_type_message, ID: uid(), Service: "no-such-service"})
+		}
+	}
+
+	current, current_reset := caps(features_intersect(receiver_features(), receiver_features()))
+	if !current.backing {
+		t.Fatal("THE POINT: a sender of this build does not advertise feature_backing to a receiver of this build")
+	}
+	retries(current)
+	if current_reset.Load() != 1 {
+		t.Errorf("control: a sender that counts by the strict rule was not held to it (reset %d times)", current_reset.Load())
+	}
+
+	earlier, earlier_reset := caps([]string{feature_connection})
+	if earlier.backing {
+		t.Fatal("a sender whose caps did not list feature_backing was taken to count by it")
+	}
+	retries(earlier)
+	if earlier_reset.Load() != 0 {
+		t.Errorf("THE POINT: a sender of an earlier build had its stream reset %d times retrying rows to a gone recipient", earlier_reset.Load())
+	}
+}
+
+// TestMessagesUnreadableOwnerIsTransient is a Low finding against 41d8818d,
+// older than it: a users.db read that failed answered as no such entity, so a
+// message to a user of this host was refused unknown_user, which its sender
+// takes to mean the recipient is gone - the row dropped, its app told, the
+// route forgotten and, three times over, the recipient suspended. A read that
+// fails is a transient refusal the sender retries: on the wire, for a prove,
+// and on the self-loop.
+func TestMessagesUnreadableOwnerIsTransient(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	reset_workers(t)
+	defer reset_workers(t)
+	entity := test_entity_id('o')
+	if _, _, reason := target_resolve(entity); reason != fail_unknown_user {
+		t.Fatalf("CONTROL: an entity not hosted here resolved as %q", reason)
+	}
+	db_open("db/users.db").exec("drop table entities")
+	for _, target := range []string{entity, fingerprint(entity)} {
+		if _, _, reason := target_resolve(target); reason != fail_transient {
+			t.Errorf("THE POINT: %q resolved as %q with users.db unreadable, want %q", target, reason, fail_transient)
+		}
+	}
+
+	r := messages_receiver(new(atomic.Int32))
+	r.peer = "12D3KooWUnreadable"
+	r.offered = must_challenge(t)
+	r.caps_seen.Store(true)
+	r.handle(&Frame{Type: frame_type_message, ID: uid(), To: entity, Service: "s", Event: "e"})
+	r.handle(&Frame{Type: frame_type_prove, To: entity})
+	for _, sent := range []string{"message", "prove"} {
+		select {
+		case f := <-r.replies:
+			if f.Type != frame_type_fail || f.Reason != fail_transient {
+				t.Errorf("THE POINT: the %s was answered %s %q, want a transient refusal", sent, f.Type, f.Reason)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the %s was not answered", sent)
+		}
+	}
+
+	queue := queue_test_table()
+	queue.exec(`insert into queue (id, target, from_entity, to_entity, service, event, status, next_retry, created)
+		values ('unreadable', ?, '', ?, 's', 'e', 'sending', 0, ?)`, net_id, entity, now())
+	queue_send_self_loop_fast(&QueueEntry{ID: "unreadable", Type: "direct", Target: net_id, ToEntity: entity, Service: "s", Event: "e"})
+	row, _ := queue.row("select status, attempts from queue where id='unreadable'")
+	if row == nil || row_string(row, "status") != "pending" || row_int(row, "attempts") != 1 {
+		t.Errorf("THE POINT: a self-loop row to an entity users.db would not resolve is %v, want retried", row)
 	}
 }
 

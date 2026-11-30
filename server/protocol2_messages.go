@@ -102,9 +102,10 @@ func receiver_codecs() []string {
 	return []string{"zstd"}
 }
 
-// receiver_features returns the capability flags this build supports.
+// receiver_features returns the capability flags this build supports, which
+// its hello lists and, those the far side's hello lists too, its caps.
 func receiver_features() []string {
-	return []string{feature_connection}
+	return []string{feature_connection, feature_backing}
 }
 
 // wire_stream is the subset of p2p_network.Stream the /mochi/2
@@ -142,6 +143,7 @@ type Receiver struct {
 	// sent anything. Touched only from the reader goroutine, so unguarded.
 	claims      int
 	proves      int
+	backing     bool            // the sender's caps listed feature_backing: it counts proves as back does
 	proved      map[string]bool // entities this stream proved: true until a message to it backs the proof
 	undecodable int             // message frames answered for not decoding (refuse)
 	ready       bool            // a message frame has arrived; the read deadline rolls per frame
@@ -314,8 +316,9 @@ func (r *Receiver) read_loop() bool {
 				return false
 			}
 			r.offered = f.Challenge
+			r.backing = contains_string(f.Features, feature_backing)
 			r.caps_seen.Store(true)
-			peer_greet(r.peer)
+			peer_hello(r.peer)
 			continue
 		}
 		if !r.handle(f) {
@@ -368,9 +371,19 @@ func (r *Receiver) refuse(failure *frame_undecodable) bool {
 // back returns one prove to the budget when a message is the first to an
 // entity this stream proved since that proof: what the proof was asked for. Any
 // message at all used to, so a peer alternating a prove with an empty message
-// had this host sign with its users' keys at wire speed. The sender counts by
-// the same rule (Sender.write_one), so the two budgets stay in step.
+// had this host sign with its users' keys at wire speed. A sender that lists
+// feature_backing counts by the same rule (Sender.write_one), so the two
+// budgets stay in step. One of an earlier build counts every message as
+// backing a prove, and proves again a recipient whose prove failed each time
+// it retries the row: held to this rule its stream would be reset past
+// messages_proves_maximum such retries, so every message returns one as before.
 func (r *Receiver) back(to string) {
+	if !r.backing {
+		if r.proves > 0 {
+			r.proves--
+		}
+		return
+	}
 	if to == "" || !r.proved[to] {
 		return
 	}
@@ -516,9 +529,9 @@ func (r *Receiver) dispatch_message(f *Frame) {
 		}
 	}
 
-	to, user, ok := target_resolve(f.To)
-	if !ok {
-		r.reply(&Frame{Type: frame_type_fail, Replies: []string{f.ID}, Reason: fail_unknown_user})
+	to, user, refusal := target_resolve(f.To)
+	if refusal != "" {
+		r.reply(&Frame{Type: frame_type_fail, Replies: []string{f.ID}, Reason: refusal})
 		return
 	}
 	f.To = to
@@ -604,7 +617,8 @@ func (r *Receiver) dispatch_message(f *Frame) {
 }
 
 // prove answers a `prove` demand for `entity`. fail_unknown_user means it is
-// not hosted here; fail_unproven means it is but the key is missing, which must
+// not hosted here; fail_transient that users.db would not say, which the
+// sender retries; fail_unproven means it is but the key is missing, which must
 // not be downgraded into serving the entity unauthenticated. A proof given is
 // recorded, for the message to the entity that backs it (Receiver.back).
 func (r *Receiver) prove(entity string) {
@@ -612,7 +626,13 @@ func (r *Receiver) prove(entity string) {
 		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_unknown_user})
 		return
 	}
-	if user_owning_entity(entity) == nil {
+	owner, err := user_owner(entity)
+	if err != nil {
+		info("Messages: unable to read the owner of entity %q for peer=%q session=%s: %v", entity, r.peer, r.session, err)
+		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_transient})
+		return
+	}
+	if owner == nil {
 		r.reply(&Frame{Type: frame_type_fail, From: entity, Reason: fail_unknown_user})
 		return
 	}

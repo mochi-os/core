@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -831,6 +832,107 @@ func TestEntryStoreChecksNothingWhileStopped(t *testing.T) {
 	}
 	if got := status(); got != "pending" {
 		t.Errorf("CONTROL: a row stored with checks running left its entity's queued row %s", got)
+	}
+}
+
+// queue_checks_watch stands in for the checker the queue_checks worker calls,
+// holding its first batch until hold closes and counting the batches it is
+// given and how many ran at once.
+type queue_checks_watch struct {
+	lock     sync.Mutex
+	batches  []int
+	running  int
+	most     int
+	hold     chan struct{}
+	received chan struct{}
+}
+
+func queue_checks_watching(t *testing.T) *queue_checks_watch {
+	w := &queue_checks_watch{hold: make(chan struct{}), received: make(chan struct{})}
+	saved := queue_checker
+	queue_checker = func(entities ...string) {
+		w.lock.Lock()
+		w.running++
+		w.most = max(w.most, w.running)
+		w.batches = append(w.batches, len(entities))
+		first := len(w.batches) == 1
+		w.lock.Unlock()
+		if first {
+			close(w.received)
+			<-w.hold
+		}
+		saved(entities...)
+		w.lock.Lock()
+		w.running--
+		w.lock.Unlock()
+	}
+	t.Cleanup(func() { queue_checker = saved })
+	return w
+}
+
+// TestQueueChecksCoalesce is the Medium finding against 41d8818d: entry_store
+// started a goroutine and a queue.db write for every row it stored, so a
+// directory sync catching up, or minted entities publishing, queued thousands
+// at once against queue.db's write lock. The entities wait for one worker,
+// which checks them a batch at a time.
+func TestQueueChecksCoalesce(t *testing.T) {
+	setup_replication_test(t)
+	queue_test_table()
+	watch := queue_checks_watching(t)
+	queue_checks.add("entity-first")
+	select {
+	case <-watch.received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the first check never ran")
+	}
+	for i := 0; i < 2*queue_checks_batch+10; i++ {
+		queue_checks.add(fmt.Sprintf("entity-%d", i))
+	}
+	close(watch.hold)
+	queue_checks.stop()
+	queue_checks.resume()
+
+	watch.lock.Lock()
+	defer watch.lock.Unlock()
+	if watch.most != 1 {
+		t.Errorf("THE POINT: %d checks ran at once, want one worker", watch.most)
+	}
+	total := 0
+	for _, n := range watch.batches {
+		total += n
+	}
+	if total != 2*queue_checks_batch+11 || len(watch.batches) != 4 {
+		t.Errorf("THE POINT: %d entities checked in batches %v, want %d in 4", total, watch.batches, 2*queue_checks_batch+11)
+	}
+}
+
+// TestQueueChecksPastTheirBoundCheckEveryRow: queue_checks holds at most
+// queue_checks_maximum entities. One arriving past that is not dropped, which
+// would leave its parked rows waiting until they aged out: the next pass makes
+// every waiting row with no target due.
+func TestQueueChecksPastTheirBoundCheckEveryRow(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	db.exec(`insert into queue (id, target, from_entity, to_entity, service, event, status, next_retry, created)
+		values ('unchecked', '', '', 'entity-past-the-bound', 's', 'e', 'parked', ?, ?)`, now()+3600, now())
+	watch := queue_checks_watching(t)
+	queue_checks.add("entity-first")
+	select {
+	case <-watch.received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the first check never ran")
+	}
+	for i := 0; i < queue_checks_maximum; i++ {
+		queue_checks.add(fmt.Sprintf("entity-%d", i))
+	}
+	queue_checks.add("entity-past-the-bound")
+	close(watch.hold)
+	queue_checks.stop()
+	queue_checks.resume()
+
+	row, _ := db.row("select status from queue where id='unchecked'")
+	if status := fmt.Sprint(row["status"]); status != "pending" {
+		t.Errorf("THE POINT: a row of an entity added past the bound is %s, want due", status)
 	}
 }
 

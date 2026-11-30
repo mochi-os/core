@@ -573,8 +573,9 @@ func TestXMPPReactions(t *testing.T) {
 
 // TestXMPPSubscriptionRequestsBounded: a request from someone the account has
 // nothing with waits for the user whatever chat's rule takes, but is refused
-// past what their domain may ask in a minute and past the requests the
-// account keeps; one kept and not answered goes after its time, people told.
+// for now, never denied, past what its sender may ask in a minute, past what
+// all of their domain may, and past the requests the account keeps; one kept
+// and not answered goes after its time, people told.
 func TestXMPPSubscriptionRequestsBounded(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	fake := env.apps(t)
@@ -607,12 +608,44 @@ func TestXMPPSubscriptionRequestsBounded(t *testing.T) {
 		t.Errorf("THE POINT: a request past what the account keeps: %+v", item)
 	}
 	xmpp_pending_maximum = 100
+
+	// The budget is the sender's: one who has asked as often as they may is
+	// refused, someone else of their domain is not; and the domain's own,
+	// behind it, holds them all.
+	limit := rate_limit_subscription_sender.limit
+	for range limit {
+		rate_limit_subscription_sender.allow("busy@remote.test")
+	}
+	xmpp_subscription_in(bob, "subscribe", mustjid("busy@remote.test"), xmpp_make("presence", "", "type", "subscribe"))
+	if item := xmpp_row(bob, "busy@remote.test"); item != nil {
+		t.Errorf("THE POINT: a request from a sender past their budget: %+v", item)
+	}
 	if item := request(5); item == nil {
-		t.Error("the fifth request in the minute was refused")
+		t.Error("THE POINT: a request refused for another sender of the domain asking often")
 	}
-	if item := request(6); item != nil {
-		t.Errorf("THE POINT: a sixth request from one domain in a minute: %+v", item)
+	backstop := rate_limit_subscription_domain.limit
+	rate_limit_subscription_domain.lock.Lock()
+	used := 0
+	if entry := rate_limit_subscription_domain.entries["remote.test"]; entry != nil {
+		used = entry.count
 	}
+	rate_limit_subscription_domain.limit = used + 1
+	rate_limit_subscription_domain.lock.Unlock()
+	t.Cleanup(func() { rate_limit_subscription_domain.limit = backstop })
+	if item := request(6); item == nil {
+		t.Error("a request within the domain's budget was refused")
+	}
+	if item := request(7); item != nil {
+		t.Errorf("THE POINT: a request past what the domain may ask in a minute: %+v", item)
+	}
+	rate_limit_subscription_domain.limit = backstop
+
+	// A request refused for now is answered as such, never as a denial.
+	xmpp_pending_maximum = 0
+	b.send(t, `<presence xmlns="jabber:client" to="alice@example.com" type="subscribe"/>`)
+	b.expect(t, "THE POINT: bob told his request waits on the limits", `type="error"`, `resource-constraint`)
+	b.silent(t, "THE POINT: bob told his request is denied", `type="unsubscribed"`)
+	xmpp_pending_maximum = 100
 
 	db := db_user(env.bob, "networks")
 	db.exec("insert into roster (account, address, subscription, pending, listed, created, updated) values ('x2', 'old@remote.test', 'none', 1, 0, 1, 1), ('x2', 'listed@remote.test', 'none', 1, 1, 1, 1)")

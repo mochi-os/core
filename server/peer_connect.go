@@ -106,9 +106,11 @@ func peer_connect_waiting(ctx context.Context, id string) bool {
 }
 
 // Connect to a peer if possible. Call peer_add_known(), peer_discovered() or
-// peer_discovered_address() first. Returns false at once if a connect is
-// already in flight, so a caller needing "wait for the connect" must loop and
-// retry.
+// peer_discovered_address() first. A peer the registry does not hold is
+// reachable over a connection libp2p already has to it: one that dialled in
+// before its first stream ended, or a stranger a newcomer displaced. Returns
+// false at once if a connect is already in flight, so a caller needing "wait
+// for the connect" must loop and retry.
 func peer_connect(id string) bool {
 	if id == net_id {
 		return true
@@ -118,7 +120,7 @@ func peer_connect(id string) bool {
 	p, found := peers[id]
 	if !found {
 		peers_lock.Unlock()
-		return false
+		return peer_linked(id)
 	}
 	switch p.state {
 	case peer_state_connected:
@@ -135,9 +137,10 @@ func peer_connect(id string) bool {
 	addrs := peer_address_strings(p.addresses)
 	peers_lock.Unlock()
 
-	ok := peer_dial(id, addrs)
 	// A dial to a peer already connected inbound succeeds without making a
-	// connection of this host's own.
+	// connection of this host's own, except with no address to hand the dialer,
+	// when the connection is used as it is.
+	ok := peer_dial(id, addrs) || peer_linked(id)
 	dialled := ok && peer_dialled(id)
 
 	peers_lock.Lock()
@@ -173,6 +176,16 @@ func peer_connect(id string) bool {
 	}
 
 	return ok
+}
+
+// peer_linked reports whether libp2p holds a live connection to the peer, in
+// either direction.
+func peer_linked(id string) bool {
+	pid, err := p2p_peer.Decode(id)
+	if err != nil || net_me == nil {
+		return false
+	}
+	return net_me.Network().Connectedness(pid) == p2p_network.Connected
 }
 
 // peer_dialled reports whether this host holds a connection to the peer that it
@@ -213,10 +226,10 @@ func peer_connect_retry(id string) {
 
 // Refresh the address we actually connected on, recording the success —
 // the evidence that protects it from cap eviction and early pruning, and that
-// takes the peer out of the unproven count admission is held to. Only a
-// connection this host dialled is that evidence: the far end of one the peer
-// opened says nothing of where it listens, and stamping it would let any node
-// that connects and relays one announcement shed its unproven status.
+// takes the peer out of the strangers admission displaces. Only a connection
+// this host dialled is that evidence for an address: the far end of one the
+// peer opened says nothing of where it listens. A peer that dialled in is
+// proven by the hello it completes (peer_hello), not by its connection.
 func peer_refresh_connected_address(id string) {
 	pid, err := p2p_peer.Decode(id)
 	if err != nil || net_me == nil {
@@ -243,6 +256,7 @@ func peer_refresh_connected_address(id string) {
 			}
 		}
 		peers[id] = p
+		peer_stranger_remove(id)
 	}
 	peers_lock.Unlock()
 
@@ -503,25 +517,21 @@ func peers_publish_request() {
 //
 // An origin is only a keypair, and one connected peer can publish for any
 // number it mints, so its name, relay flag and record are kept only once its
-// addresses have made it a peer the registry holds, which only the admission
-// rule lets them do: all of them then count under the one ceiling on peers this
-// host has never reached. An origin the rule refuses is turned away first,
-// before its record is verified and each of its addresses is refused in turn.
+// addresses have made it a peer the registry holds, under the admission rule:
+// as a stranger introduced by the neighbour that relayed the publish, all of
+// whose strangers share one ceiling (peer_strangers_displace).
 func peer_publish_event(e *Event) {
 	if e.origin == "" || e.origin == net_id {
 		return
 	}
-	if !peer_admit(e.origin) {
-		debug("Peer publish from %q refused: already holding %d unproven peers", e.origin, peer_unproven_maximum)
-		return
-	}
+	source := peer_source(e, e.origin)
 
 	// Prefer the signed record: self-certifying and replay-protected.
 	// Fall back to the plain address list when absent or unverifiable,
 	// so peers that predate signed records still publish addresses.
-	if !peer_record_apply(e.origin, e.get("record", "")) {
+	if !peer_record_apply(e.origin, e.get("record", ""), source) {
 		if announced := e.get("addresses", ""); announced != "" {
-			peer_apply_addresses(e.origin, strings.Split(announced, ","))
+			peer_apply_addresses(e.origin, strings.Split(announced, ","), source)
 		}
 	}
 	if !peer_held(e.origin) {
@@ -544,11 +554,20 @@ func peer_publish_event(e *Event) {
 	}
 }
 
-// peer_apply_addresses merges discovered addresses through the receive-side
-// hygiene shared by direct announcements and relayed records: at most
-// peers_publish_addresses_maximum, each one peer_address_valid holds valid for
-// the peer, and none relaying through this host.
-func peer_apply_addresses(id string, addresses []string) {
+// peer_source is the host that introduced a peer an announcement or record
+// names: the neighbour that relayed it, or subject when the event carries none.
+func peer_source(e *Event, subject string) string {
+	if e.peer != "" {
+		return e.peer
+	}
+	return subject
+}
+
+// peer_apply_addresses merges the addresses source gave for a peer through the
+// receive-side hygiene shared by direct announcements and relayed records: at
+// most peers_publish_addresses_maximum, each one peer_address_valid holds valid
+// for the peer, and none relaying through this host.
+func peer_apply_addresses(id string, addresses []string, source string) {
 	applied := 0
 	for _, address := range addresses {
 		if applied >= peers_publish_addresses_maximum {
@@ -564,7 +583,7 @@ func peer_apply_addresses(id string, addresses []string) {
 			continue
 		}
 		debug("Peer %q discovered at address %q", id, address)
-		peer_discovered_address(id, address)
+		peer_introduced(id, address, source)
 		applied++
 	}
 }
@@ -590,8 +609,9 @@ func peer_request_event(e *Event) {
 // A relayed signed record vouches for a third party's addresses. Trust is in
 // the record's own signature, so which server carried it is irrelevant - but it
 // must have come over pubsub: peers/record is broadcast only, and a direct
-// stream would be a second carrier with no rate limit at all. The subject passes
-// the admission rule before anything of the record is kept.
+// stream would be a second carrier with no rate limit at all. The subject is a
+// stranger the relaying neighbour introduced, and its record is kept only once
+// the admission rule has taken it into the registry.
 func peer_record_event(e *Event) {
 	if e.origin == "" || e.origin == net_id {
 		return
@@ -600,27 +620,24 @@ func peer_record_event(e *Event) {
 	if !ok || id == net_id {
 		return
 	}
-	// A record for a peer this host has never held is the growth path: ids are
-	// free to mint, so new ones are admitted only under a ceiling.
-	if !peer_admit(id) {
-		debug("Peer record for %q refused: already holding %d unproven peers", id, peer_unproven_maximum)
-		return
-	}
-	// Only a non-stale answer suppresses our relay: signed records never expire,
-	// so a replayed old one would otherwise silence every legitimate relay.
 	current := peer_record_current(id, sequence)
-	if current {
-		peer_record_seen(id)
-	}
 	newer := peer_record_newer(id, sequence)
 	// A record as new as the one held is that record relayed again. Its
 	// addresses still restore a peer this host holds the record of but no
 	// longer holds in its registry: the recovery a peers/request asked for.
-	if !newer && !(current && !peer_held(id)) {
+	if newer || (current && !peer_held(id)) {
+		peer_apply_addresses(id, addresses, peer_source(e, e.origin))
+	}
+	if !peer_held(id) {
 		return
 	}
-	peer_apply_addresses(id, addresses)
-	if newer && peer_held(id) {
+	// Only a non-stale answer suppresses our relay: signed records never expire,
+	// so a replayed old one would otherwise silence every legitimate relay. Only
+	// a peer the registry holds has a record this host could relay.
+	if current {
+		peer_record_seen(id)
+	}
+	if newer {
 		peer_record_store(id, sequence, data)
 	}
 }

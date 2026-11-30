@@ -1774,6 +1774,33 @@ func TestMatrixHistory(t *testing.T) {
 	}
 }
 
+// TestMatrixHistoryVisibility: the history fetched on joining a room is told
+// the joining user's apps only where its visibility at each message lets
+// them read it, as their clients are shown it: a message shared with members
+// is, one for those joined at it is not, and one world readable is.
+func TestMatrixHistoryVisibility(t *testing.T) {
+	alice, log := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	bob := r.user("bob")
+	empty := ""
+	shown := func(body string) bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == "message" && e["body"] == body })) > 0
+	}
+	room := r.room("Visibility", "invite")
+	r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "shared with members"})
+	r.event(room, bob, spec.MRoomHistoryVisibility, &empty, map[string]any{"history_visibility": "joined"})
+	r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "for those joined"})
+	r.event(room, bob, spec.MRoomHistoryVisibility, &empty, map[string]any{"history_visibility": "world_readable"})
+	r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "for anyone"})
+	matrix_join(t, r, alice, room)
+	if !shown("shared with members") || !shown("for anyone") {
+		t.Fatal("CONTROL: the history was not shown")
+	}
+	if shown("for those joined") {
+		t.Error("THE POINT: a message for those joined at it was told a user joining after it")
+	}
+}
+
 // TestMatrixACL: a room's server access list is applied to the server it
 // denies: its events are refused, its typing and read receipts dropped, and
 // the endpoints of the room's events answer it 403; under a list that does
@@ -2538,6 +2565,77 @@ func TestMatrixMembershipSentAgain(t *testing.T) {
 	}
 }
 
+// TestMatrixJudgeReadsTheVisibilityAnEventSets: a history visibility event is
+// read against the visibility it sets, and another state event against the
+// state before it.
+func TestMatrixJudgeReadsTheVisibilityAnEventSets(t *testing.T) {
+	create_matrix_test_env(t)
+	ctx := t.Context()
+	alice, empty := "@alice:example.com", ""
+	room, err := clients_make(ctx, alice, clients_creation{Preset: "private_chat", Name: "Judged"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rooms_send(ctx, room, alice, spec.MRoomHistoryVisibility, &empty, map[string]any{"history_visibility": "joined"}); err != nil {
+		t.Fatal(err)
+	}
+	topic, err := rooms_send(ctx, room, alice, "m.room.topic", &empty, map[string]any{"topic": "for the joined"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := rooms_send(ctx, room, alice, spec.MRoomHistoryVisibility, &empty, map[string]any{"history_visibility": "world_readable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	judge := clients_judging(room, "@stranger:elsewhere.org")
+	position := func(id string) int64 {
+		row, _ := networks_database().row("select position from stream where event=?", id)
+		return row_int(row, "position")
+	}
+	if judge.allows(position(topic.EventID()), topic.EventID()) {
+		t.Error("THE POINT: a stranger reads a state event of a room for the joined")
+	}
+	if !judge.allows(position(opened.EventID()), opened.EventID()) {
+		t.Error("THE POINT: a stranger cannot read the event making the room world readable")
+	}
+}
+
+// TestMatrixRejectedReceivedAgain: an event another server sends that the
+// room rejected is answered rejected when it is sent again, not taken.
+func TestMatrixRejectedReceivedAgain(t *testing.T) {
+	create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room, err := clients_make(t.Context(), "@alice:example.com", clients_creation{Preset: "public_chat", Name: "Open"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := rooms_version(room)
+	edge, _ := rooms_edge(version, room)
+	current := rooms_current_view(room)
+	depth := int64(0)
+	for _, prev := range edge {
+		if e := rooms_event(prev); e != nil {
+			depth = max(depth, e.Depth())
+		}
+	}
+	// A message of someone never in the room.
+	proto := gomatrixserverlib.ProtoEvent{SenderID: r.user("eve"), RoomID: room, Type: "m.room.message", PrevEvents: edge, AuthEvents: []string{current[rooms_key(spec.MRoomCreate, "")], current[rooms_key(spec.MRoomPowerLevels, "")]}, Depth: depth + 1}
+	proto.SetContent(map[string]any{"msgtype": "m.text", "body": "not a member"})
+	event, err := r.version.NewEventBuilderFromProtoEvent(&proto).Build(time.Now(), r.name, r.key, r.private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		id, err := rooms_receive(t.Context(), r.name, event.JSON())
+		if rejection := (rooms_rejection{}); id != event.EventID() || !errors.As(err, &rejection) {
+			t.Errorf("THE POINT: a rejected event received %d times = %s %v, want it rejected", attempt+1, id, err)
+		}
+		if taken, rejected := rooms_standing(event.EventID()); !taken || !rejected {
+			t.Fatalf("CONTROL: the event was not kept rejected: taken %v, rejected %v", taken, rejected)
+		}
+	}
+}
+
 // TestMatrixDepth: an event of another server at the deepest a room's events
 // may be leaves the room's next event at that depth, not past it: in a room
 // whose JSON is canonical, 2^53-1, which a deeper event could not be built
@@ -2766,9 +2864,10 @@ func TestMatrixResolveKept(t *testing.T) {
 }
 
 // TestMatrixAnswerBounded: what another server answers is read only to a
-// size by the path asked - 1 MiB for most, 16 MiB for a room's state and its
-// runs of events - counted as decompressed, so an answer made small to send
-// is cut off too; and an error answer is kept once, and only its start.
+// size by the path asked - 1 MiB for most, more for a room's state, as
+// Synapse takes it, and for devices' keys - counted as decompressed, so an
+// answer made small to send is cut off too; and an error answer is kept once,
+// and only its start.
 func TestMatrixAnswerBounded(t *testing.T) {
 	create_matrix_test_env(t)
 	large := strings.Repeat("a", 2<<20)
@@ -2784,7 +2883,10 @@ func TestMatrixAnswerBounded(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasPrefix(req.URL.Path, "/_matrix/federation/v1/state/"):
-			w.Write([]byte(`{"pdus":[],"auth_chain":[],"padding":"` + large + `"}`))
+			// A room of tens of thousands of members' state.
+			w.Write([]byte(`{"pdus":[],"auth_chain":[],"padding":"` + strings.Repeat(large, 10) + `"}`))
+		case strings.HasPrefix(req.URL.Path, "/_matrix/federation/v1/user/keys/query"):
+			w.Write([]byte(`{"device_keys":{},"padding":"` + large + `"}`))
 		case req.URL.Query().Get("user_id") == "@large:oversized.example":
 			w.Write([]byte(`{"displayname":"` + large + `"}`))
 		case req.URL.Query().Get("user_id") == "@bomb:oversized.example":
@@ -2810,7 +2912,24 @@ func TestMatrixAnswerBounded(t *testing.T) {
 		}
 	}
 	if err := ask("/_matrix/federation/v1/state/" + url.PathEscape("!room:oversized.example") + "?event_id=" + url.QueryEscape("$event")); err != nil {
-		t.Errorf("THE POINT: a room's state under its bound = %v", err)
+		t.Errorf("THE POINT: a large room's state under its bound = %v", err)
+	}
+	if err := ask("/_matrix/federation/v1/user/keys/query"); err != nil {
+		t.Errorf("THE POINT: devices' keys under their bound = %v", err)
+	}
+	for path, want := range map[string]int64{
+		"/_matrix/federation/v2/send_join/!r:x/$e":   500 << 20,
+		"/_matrix/federation/v1/state_ids/!r:x":      100 << 20,
+		"/_matrix/federation/v1/event_auth/!r:x/$e":  100 << 20,
+		"/_matrix/federation/v1/backfill/!r:x":       16 << 20,
+		"/_matrix/federation/v1/user/keys/claim":     32 << 20,
+		"/_matrix/federation/v1/user/devices/@u:x":   32 << 20,
+		"/_matrix/federation/v1/query/profile":       1 << 20,
+		"/_matrix/federation/v1/make_join/!r:x/@u:x": 1 << 20,
+	} {
+		if got := federation_answer_maximum(path); got != want {
+			t.Errorf("THE POINT: the bound on %s = %d, want %d", path, got, want)
+		}
 	}
 	var remote gomatrix.HTTPError
 	if err := ask("/_matrix/federation/v1/query/profile?user_id=" + url.QueryEscape("@other:oversized.example")); !errors.As(err, &remote) || len(remote.Contents) > 64<<10 || strings.Contains(remote.Message, "aaaa") {

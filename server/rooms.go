@@ -1297,7 +1297,12 @@ func rooms_receive(ctx context.Context, origin spec.ServerName, raw json.RawMess
 	if !rooms_acl_allows(head.Room, origin) {
 		return event.EventID(), fmt.Errorf("the room's server access list denies %s", origin)
 	}
-	if rooms_known(event.EventID()) {
+	// One taken already is answered as it was taken: a rejected one is
+	// rejected again, as rooms_accept answers it.
+	if taken, rejected := rooms_standing(event.EventID()); taken {
+		if rejected {
+			return event.EventID(), rooms_rejection{fmt.Errorf("rejected when it was first sent")}
+		}
 		return event.EventID(), nil
 	}
 	if err := gomatrixserverlib.VerifyEventSignatures(ctx, event, federation_keyring(), federation_sender); err != nil {
@@ -2844,13 +2849,16 @@ func rooms_older(ctx context.Context, local spec.ServerName, server spec.ServerN
 	}
 	// Held only to put the history below the timeline, so no event the room
 	// takes meanwhile is put among it. A message a redaction held here
-	// redacted as it was kept is not told.
+	// redacted as it was kept is not told, nor one the user may not read by
+	// the state before it, as a client of theirs would be shown it: the
+	// other server answered as for every member here, and the user joins
+	// after it.
 	var told []map[string]any
 	rooms_hold(room, func() {
 		current, _ := rooms_current(room)
 		stored := rooms_events(fresh)
 		for _, id := range fresh {
-			if event := stored[id]; event != nil && !event.Redacted() {
+			if event := stored[id]; event != nil && !event.Redacted() && clients_standing_in(after[id], user).readable(true) {
 				told = append(told, rooms_conversation(user, event, current)...)
 			}
 		}

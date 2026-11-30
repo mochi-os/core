@@ -118,6 +118,85 @@ func TestServiceCallUndeclaredFunctionAnswersNoOtherApp(t *testing.T) {
 	}
 }
 
+// service_test_released registers the released notifications, chat and forums
+// manifests' shape: the contracts other apps called while undeclared, a gated
+// function, and functions only core's engines call.
+func service_test_released(t *testing.T) {
+	t.Helper()
+	provider, _ := service_test_apps(t)
+	source := provider.internal.Execute
+	for service, functions := range map[string][]string{
+		"notifications": {"send", "clear/app", "clear/object", "delete/object", "topics", "topic/remove", "clear/all"},
+		"chat":          {"directory", "reachable", "activitypub/receive", "linked/receive", "bridge/receive", "direct/send"},
+		"forums":        {"history", "activitypub/receive", "lemmy/posts"},
+	} {
+		av := &AppVersion{Version: "1.0", Execute: source, Services: []string{service}, Functions: map[string]AppFunction{}}
+		for _, function := range functions {
+			av.Functions[function] = AppFunction{Function: "function_caller"}
+		}
+		if service == "notifications" {
+			av.Functions["clear/all"] = AppFunction{Function: "function_caller", Permission: "notifications/write"}
+		}
+		av.Architecture.Engine = "starlark"
+		av.Architecture.Version = 4
+		app := &App{id: service, internal: av}
+		av.app = app
+		apps[service] = app
+	}
+	resolution_invalidate()
+	service_released_logged.Clear()
+	t.Cleanup(service_released_logged.Clear)
+}
+
+// TestServiceCallReleasedContracts: the functions the released providers
+// offered other apps before a call needed a mark answer other apps for one
+// release, each logged once per calling app; an undeclared function off that
+// list, core's engine functions among them, stays closed, and a gated one
+// still needs its permission.
+func TestServiceCallReleasedContracts(t *testing.T) {
+	service_test_released(t)
+	caller := create_external_app("caller")
+	other := create_external_app("other")
+	user := create_permission_test_user(t, "u1")
+	buffer := capture_log(t)
+
+	call := func(app *App, service string, function string) (sl.Value, error) {
+		return api_service_call(create_test_thread(user, app), sl.NewBuiltin("mochi.service.call", nil), sl.Tuple{sl.String(service), sl.String(function)}, nil)
+	}
+
+	for contract := range service_released {
+		got, err := call(caller, contract.service, contract.function)
+		if err != nil || got != sl.String("caller") {
+			t.Errorf("THE POINT: released contract %s/%s refused another app: %v, %v", contract.service, contract.function, got, err)
+		}
+	}
+	if _, err := call(caller, "notifications", "send"); err != nil {
+		t.Errorf("a second call to notifications/send failed: %v", err)
+	}
+	if _, err := call(other, "notifications", "send"); err != nil {
+		t.Errorf("another app's call to notifications/send failed: %v", err)
+	}
+	if count := strings.Count(buffer.String(), `Service notifications/send declares neither permission nor open; app "caller"`); count != 1 {
+		t.Errorf("the caller's reliance on notifications/send was logged %d times; want once:\n%s", count, buffer.String())
+	}
+	if !strings.Contains(buffer.String(), `Service notifications/send declares neither permission nor open; app "other"`) {
+		t.Errorf("a second calling app's reliance was not logged:\n%s", buffer.String())
+	}
+
+	for _, closed := range []service_contract{
+		{"chat", "activitypub/receive"}, {"chat", "linked/receive"}, {"chat", "bridge/receive"}, {"chat", "direct/send"},
+		{"forums", "activitypub/receive"}, {"forums", "lemmy/posts"}, {"provider", "closed"},
+	} {
+		if _, err := call(caller, closed.service, closed.function); err == nil || !strings.Contains(err.Error(), "not open to other apps") {
+			t.Errorf("THE POINT: core-only function %s/%s answered another app: %v", closed.service, closed.function, err)
+		}
+	}
+
+	if _, err := call(caller, "notifications", "clear/all"); err == nil || !strings.Contains(err.Error(), `permission "notifications/write" required`) {
+		t.Errorf("a gated function of a released provider answered an app without its permission: %v", err)
+	}
+}
+
 // TestServiceCallGatedFunction: a function declaring a permission answers
 // another app once that app holds it.
 func TestServiceCallGatedFunction(t *testing.T) {
@@ -171,6 +250,43 @@ func TestServiceCallKeepsTheCallersStorage(t *testing.T) {
 	}
 	if service_test_database(visitor, provider) {
 		t.Error("the function wrote the visitor's database")
+	}
+}
+
+// TestServiceCallGatedOnTheStorageAccountsGrant: a signed-in visitor's site
+// action, and an OpenGraph render, work on the owner's storage, so a gated
+// function they call reads the owner's data; the visitor's own grant is not
+// the owner's consent, and the call is refused until the owner grants it.
+func TestServiceCallGatedOnTheStorageAccountsGrant(t *testing.T) {
+	_, caller := service_test_apps(t)
+	visitor := create_permission_test_user(t, "visitor")
+	owner := create_permission_test_user(t, "owner")
+	permission_grant(visitor, caller.id, "friends/read")
+
+	site := create_test_thread(visitor, caller)
+	site.SetLocal("owner", owner)
+	site.SetLocal("action", &Action{domain: &DomainInfo{route: &DomainRouteInfo{context: "site"}}, definition: &AppAction{Site: true}})
+	render := create_test_thread(visitor, caller)
+	render.SetLocal("owner", owner)
+	render.SetLocal("storage", owner)
+
+	if got, err := service_test_call(create_test_thread(visitor, caller), "gated"); err != nil || got != sl.String("caller") {
+		t.Fatalf("CONTROL: the visitor's own call refused with the visitor's grant: %v, %v", got, err)
+	}
+	for name, thread := range map[string]*sl.Thread{"a site action": site, "an OpenGraph render": render} {
+		if _, err := service_test_call(thread, "gated"); err == nil || !strings.Contains(err.Error(), "has not granted it") {
+			t.Errorf("THE POINT: %s on the owner's storage called a gated function on the visitor's grant: %v", name, err)
+		}
+		if got, err := service_test_call(thread, "open"); err != nil || got != sl.String("caller") {
+			t.Errorf("%s's call to an open function answered %v, %v", name, got, err)
+		}
+	}
+
+	permission_grant(owner, caller.id, "friends/read")
+	for name, thread := range map[string]*sl.Thread{"a site action": site, "an OpenGraph render": render} {
+		if got, err := service_test_call(thread, "gated"); err != nil || got != sl.String("caller") {
+			t.Errorf("%s refused once the owner granted the permission: %v, %v", name, got, err)
+		}
 	}
 }
 

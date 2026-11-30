@@ -262,6 +262,70 @@ func TestPeerStallIgnoresABurstOfTimeouts(t *testing.T) {
 	}
 }
 
+// TestPeerStallNeedsContinuousEvidence is a Low finding against 41d8818d: the
+// first evidence of no progress was kept until an ack, so one inflight timeout,
+// and another hours later with nothing sent between, stalled a working peer
+// for an hour; a peer answering every frame with a refusal never cleared it;
+// and a stall left no ack behind it, so evidence days later re-stalled at once.
+// Evidence must run unbroken for peer_stall_after, any answer clears it, and a
+// stall is forgotten once its trial has passed with nothing since.
+func TestPeerStallNeedsContinuousEvidence(t *testing.T) {
+	setup_replication_test(t)
+	peer_progress = map[string]PeerProgress{}
+	backdate := func(id string, age int64) {
+		peer_progress_lock.Lock()
+		p := peer_progress[id]
+		p.Since -= age
+		p.Last -= age
+		peer_progress[id] = p
+		peer_progress_lock.Unlock()
+	}
+	evidence := func(id string) bool {
+		peer_progress_lock.Lock()
+		defer peer_progress_lock.Unlock()
+		_, held := peer_progress[id]
+		return held
+	}
+
+	apart := "peer-apart"
+	peer_mark_no_progress(apart)
+	backdate(apart, 2*3600)
+	peer_mark_no_progress(apart)
+	if peer_is_stalled(apart) {
+		t.Error("THE POINT: two timeouts two hours apart stalled the peer")
+	}
+	peer_mark_no_progress(apart)
+	backdate(apart, peer_stall_after()/2)
+	peer_mark_no_progress(apart)
+	backdate(apart, peer_stall_after()/2)
+	peer_mark_no_progress(apart)
+	if !peer_is_stalled(apart) {
+		t.Error("control: evidence unbroken for peer_stall_after did not stall the peer")
+	}
+
+	for _, reason := range []string{fail_transient, fail_buffer_full} {
+		refusing := "peer-refusing-" + reason
+		peer_mark_no_progress(refusing)
+		s := &Sender{peer: refusing, inflight: map[string]*pending{"refused": {sent: now()}}}
+		s.handle_inbound(&Frame{Type: frame_type_fail, Replies: []string{"refused"}, Reason: reason})
+		if evidence(refusing) {
+			t.Errorf("THE POINT: a peer answering with %s kept its evidence of no progress", reason)
+		}
+	}
+
+	forgotten := "peer-forgotten"
+	peer_mark_no_progress(forgotten)
+	peer_progress_lock.Lock()
+	p := peer_progress[forgotten]
+	p.StalledUntil = now() - peer_stall_window - 1
+	peer_progress[forgotten] = p
+	peer_progress_lock.Unlock()
+	peer_mark_no_progress(forgotten)
+	if peer_is_stalled(forgotten) {
+		t.Error("THE POINT: one timeout re-stalled a peer whose stall ended over a window ago")
+	}
+}
+
 func TestQueueDeferTargetParksWholeBacklog(t *testing.T) {
 	setup_replication_test(t)
 	db := queue_test_table()

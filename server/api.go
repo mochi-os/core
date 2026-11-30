@@ -16,12 +16,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	gotime "time"
 
 	cbor "github.com/fxamacker/cbor/v2"
@@ -342,6 +344,48 @@ func api_service_exists(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	return sl.Bool(app_for_service(user, service) != nil), nil
 }
 
+// service_contract names one function of a service.
+type service_contract struct {
+	service  string
+	function string
+}
+
+// service_released holds the functions the last released providers
+// (notifications 3.94, chat 3.1, forums 9.2) offered other apps while
+// declaring neither permission nor open, from before a call needed one. They
+// stay callable by other apps for one release, so a server still running
+// those versions keeps working. Remove the list in the release after
+// notifications, chat and forums ship their explicit marks.
+var service_released = map[service_contract]bool{
+	{"notifications", "send"}:          true,
+	{"notifications", "clear/app"}:     true,
+	{"notifications", "clear/object"}:  true,
+	{"notifications", "delete/object"}: true,
+	{"notifications", "topics"}:        true,
+	{"notifications", "topic/remove"}:  true,
+	{"chat", "directory"}:              true,
+	{"chat", "reachable"}:              true,
+	{"forums", "history"}:              true,
+}
+
+// service_released_logged records each calling app, service and function
+// already logged as relying on service_released.
+var service_released_logged sync.Map
+
+// service_released_allow reports whether an undeclared function is one of the
+// released contracts, logging the first call from each app to each, so the
+// operator sees which apps still rely on the allowance. It writes the line
+// directly: the throttle info() keys on its format would hide some of them.
+func service_released_allow(caller string, service string, function string) bool {
+	if !service_released[service_contract{service, function}] {
+		return false
+	}
+	if _, logged := service_released_logged.LoadOrStore(caller+"\n"+service+"\n"+function, true); !logged {
+		log.Printf("Service %s/%s declares neither permission nor open; app %q calls it under the one-release allowance\n", service, function, caller)
+	}
+	return true
+}
+
 // mochi.service.call(service, function, params...) -> any: Call a function in
 // another app, which must declare a permission the calling app holds or be open
 func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -397,26 +441,33 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "unknown function %q for service %q", function, service)
 	}
 
-	// Another app calls a function only as the manifest allows: holding the
-	// permission the function declares, or any app where it is open. One that
-	// declares neither answers its own app and core's engines
-	// (app_call_as_server) alone, so a function left undeclared fails closed.
-	if caller_id != a.id {
-		if f.Permission != "" {
-			if !permission_granted(user, caller_id, f.Permission) {
-				return sl_error(fn, "permission %q required to call %s/%s", f.Permission, service, function)
-			}
-		} else if !f.Open {
-			return sl_error(fn, "%s/%s is not open to other apps", service, function)
-		}
-	}
-
 	// The function works on the account its caller works on: the caller's
 	// storage local where a dispatcher set one, else what principal_storage
 	// decides from the caller's action, which the nested thread does not have.
 	storage, err := principal_storage(t)
 	if err != nil && !errors.Is(err, storage_absent) {
 		return sl_error(fn, "%v", err)
+	}
+
+	// Another app calls a function only as the manifest allows: holding the
+	// permission the function declares, or any app where it is open. One that
+	// declares neither answers its own app and core's engines
+	// (app_call_as_server) alone, so a function left undeclared fails closed,
+	// bar the released contracts in service_released.
+	if caller_id != a.id {
+		if f.Permission != "" {
+			if !permission_granted(user, caller_id, f.Permission) {
+				return sl_error(fn, "permission %q required to call %s/%s", f.Permission, service, function)
+			}
+			// A site action or an OpenGraph render works on the owner's
+			// storage, so the function reads the owner's data: the grant that
+			// stands for consent to that is the owner's.
+			if storage != nil && user != nil && storage.UID != user.UID && !permission_granted(storage, caller_id, f.Permission) {
+				return sl_error(fn, "permission %q required to call %s/%s, and the account the call works on has not granted it", f.Permission, service, function)
+			}
+		} else if !f.Open && !service_released_allow(caller_id, service, function) {
+			return sl_error(fn, "%s/%s is not open to other apps", service, function)
+		}
 	}
 
 	// Refuse service calls into an account whose per-user replication

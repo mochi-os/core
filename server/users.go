@@ -575,31 +575,51 @@ func user_create(username string) (*User, string) {
 // anywhere until it is reactivated or its closure cancelled, when they are
 // found again.
 func user_owning_entity(id string) *User {
+	u, err := user_owner(id)
+	if err != nil {
+		info("Unable to read the owner of entity %q: %v", id, err)
+	}
+	return u
+}
+
+// user_owner is user_owning_entity with the one answer it cannot give: an
+// error when users.db would not say, rather than nil as for no such entity. A
+// caller deciding a delivery refuses it for a retry on an error, where it
+// drops a message to an entity not hosted here.
+func user_owner(id string) (*User, error) {
 	if id == "" {
-		return nil
+		return nil, nil
 	}
 
 	db := db_open("db/users.db")
-	var i Entity
-	if !db.scan(&i, "select * from entities where id=?", id) {
-		return nil
+	var entities []Entity
+	if err := db.scans(&entities, "select * from entities where id=?", id); err != nil {
+		return nil, err
+	}
+	if len(entities) == 0 {
+		return nil, nil
 	}
 
-	var u User
-	if !db.scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", i.User) {
-		return nil
+	var users []User
+	if err := db.scans(&users, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", entities[0].User); err != nil {
+		return nil, err
 	}
-	if user_hidden(&u) {
-		return nil
+	if len(users) == 0 || user_hidden(&users[0]) {
+		return nil, nil
 	}
+	u := users[0]
 
 	u.Preferences = user_preferences_load(&u)
-	u.Identity = u.identity()
+	var err error
+	u.Identity, err = u.identity_read()
+	if err != nil {
+		return nil, err
+	}
 	if u.Identity == nil {
-		return nil
+		return nil, nil
 	}
 
-	return &u
+	return &u, nil
 }
 
 func (u *User) administrator() bool {
@@ -1994,12 +2014,24 @@ func sessions_revoke_all(uid string) int {
 }
 
 func (u *User) identity() *Entity {
-	db := db_open("db/users.db")
-	var i Entity
-	if db.scan(&i, "select * from entities where user=? and class='person' order by id limit 1", u.UID) {
-		return &i
+	i, err := u.identity_read()
+	if err != nil {
+		info("Unable to read the identity of user %q: %v", u.UID, err)
 	}
-	return nil
+	return i
+}
+
+// identity_read is identity with an error when users.db would not say, rather
+// than nil as for a user with no identity.
+func (u *User) identity_read() (*Entity, error) {
+	var identities []Entity
+	if err := db_open("db/users.db").scans(&identities, "select * from entities where user=? and class='person' order by id limit 1", u.UID); err != nil {
+		return nil, err
+	}
+	if len(identities) == 0 {
+		return nil, nil
+	}
+	return &identities[0], nil
 }
 
 // Starlark methods

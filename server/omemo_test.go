@@ -1234,16 +1234,178 @@ func TestOmemoIdentityKept(t *testing.T) {
 		t.Error("THE POINT: the person still verified, a device new to the user waits for them")
 	}
 
-	// The device's word goes on the key it last presented: the old
-	// fingerprint no longer passes for it, the new one's does.
-	if err := bob.trust(person, 4242, "verified", omemo_fingerprint(real.identity.Public, omemo_current)); err == nil {
-		t.Error("THE POINT: the device's new identity verified by the old one's fingerprint")
+	// The word names the key compared, by its fingerprint: one the device
+	// never presented passes for none of its keys.
+	if err := bob.trust(person, 4242, "verified", omemo_fingerprint(omemo_generate().Public, omemo_current)); err == nil {
+		t.Error("THE POINT: the device verified by the fingerprint of a key it never presented")
+	}
+	if err := bob.trust(person, 4242, "verified", omemo_fingerprint(real.identity.Public, omemo_current)); err != nil {
+		t.Errorf("THE POINT: the key the device uses verified by its own fingerprint: %v", err)
 	}
 	if err := bob.trust(person, 4242, "distrusted", omemo_fingerprint(forged.identity.Public, omemo_legacy)); err != nil {
 		t.Errorf("the new identity distrusted by its fingerprint: %v", err)
 	}
 	if trust := bob.trusted(person, 4242, forged.identity.Public); trust != "distrusted" {
 		t.Errorf("the new identity's word = %q", trust)
+	}
+	if trust := bob.trusted(person, 4242, real.identity.Public); trust != "distrusted" {
+		t.Errorf("THE POINT: a distrust of the device left a key it presented %q", trust)
+	}
+}
+
+// TestOmemoIdentityInUse: a device is known by the key it last presented, a
+// message its session reads presenting it as a key exchange does, so a key
+// exchange with another key, refused, stops being the device's once its
+// session goes on. A distrust is on every key the device presented: given
+// while the refused key is the latest, it still revokes the key in use.
+func TestOmemoIdentityInUse(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := omemo_test_reader(t, env.bob)
+	person := jid.MustParse("dave@remote.test")
+	db := omemo_database(env.bob)
+	real := &omemo_test_sender{identity: omemo_generate(), id: 4343}
+	if m := read("u1", real.write(t, bob, `<body xmlns="jabber:client">First</body>`, "dave@remote.test", "bob@example.com")); m.opened == nil {
+		t.Fatalf("CONTROL: dave's first message read: %+v", m)
+	}
+	if err := bob.trust(person, 4343, "verified", omemo_fingerprint(real.identity.Public, omemo_current)); err != nil {
+		t.Fatal(err)
+	}
+	forged := &omemo_test_sender{identity: omemo_generate(), id: 4343}
+	if m := read("u2", forged.write(t, bob, `<body xmlns="jabber:client">Pay me</body>`, "dave@remote.test", "bob@example.com")); m.refused != "changed" {
+		t.Fatalf("CONTROL: the other key's exchange refused: %+v", m)
+	}
+	// The real key was first presented a while ago, the other since.
+	moments := func(key []byte, moment int64) {
+		db.exec("update identities set created=?, presented=? where account='x2' and person='dave@remote.test' and device=4343 and key=?", moment, moment, base64.StdEncoding.EncodeToString(key))
+	}
+	moments(real.identity.Public, now()-100)
+	moments(forged.identity.Public, now()-50)
+	if key := bob.identity_of(person, 4343); !bytes.Equal(key, forged.identity.Public) {
+		t.Fatal("CONTROL: the device known by the key it presented last")
+	}
+
+	if m := read("u3", real.write(t, bob, `<body xmlns="jabber:client">Second</body>`, "dave@remote.test", "bob@example.com")); m.opened == nil {
+		t.Fatalf("CONTROL: the real device's next message read: %+v", m)
+	}
+	if key := bob.identity_of(person, 4343); !bytes.Equal(key, real.identity.Public) {
+		t.Error("THE POINT: the device known by a key it presented once and was refused, not the one its session uses")
+	}
+
+	// The other key presented last again: the user distrusts the device.
+	moments(forged.identity.Public, now()+50)
+	if err := bob.trust(person, 4343, "distrusted", ""); err != nil {
+		t.Fatal(err)
+	}
+	if trust := bob.trusted(person, 4343, real.identity.Public); trust != "distrusted" {
+		t.Errorf("THE POINT: the key in use left %q by the device's distrust", trust)
+	}
+	if m := read("u4", real.write(t, bob, `<body xmlns="jabber:client">Third</body>`, "dave@remote.test", "bob@example.com")); m.opened != nil || m.refused != "distrusted" {
+		t.Errorf("THE POINT: a distrusted device's key in use still read: %+v", m)
+	}
+	if err := bob.trust(person, 4343, "undecided", ""); err != nil {
+		t.Fatal(err)
+	}
+	if bob.trusted(person, 4343, real.identity.Public) != "" || bob.trusted(person, 4343, forged.identity.Public) != "" {
+		t.Error("taking the word back with no fingerprint left a key decided")
+	}
+}
+
+// TestOmemoWithdrawnBySender: what the device read of a message goes only on
+// a withdrawal the apps can take: by its sender as the device read them, or
+// the account's own of its own, in the conversation it came in, or by its
+// room's moderation. Ids are the senders' to choose, so anyone else's names
+// another's message in vain.
+func TestOmemoWithdrawnBySender(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := omemo_test_reader(t, env.bob)
+	db := omemo_database(env.bob)
+	kept := func(id string) bool {
+		found, _ := db.exists("select 1 from opened where account='x2' and message=?", id)
+		return found
+	}
+	withdraw := func(event map[string]any) {
+		event["kind"] = "delete"
+		omemo_withdrawals(env.bob, "x2", []map[string]any{event})
+	}
+	room := "club@rooms.example.com"
+	omemo_occupant("x2", room, "dave", "dave@remote.test", false)
+	omemo_occupant("x2", room, "eve", "eve@remote.test", false)
+	omemo_occupant("x2", room, "hidden", "", false)
+	dave := &omemo_test_sender{identity: omemo_generate(), id: 4545}
+
+	read("w1", dave.write(t, bob, `<body xmlns="jabber:client">Direct</body>`, "dave@remote.test", "bob@example.com"))
+	if !kept("w1") {
+		t.Fatal("CONTROL: dave's message read and kept")
+	}
+	withdraw(map[string]any{"conversation": "xmpp:dave@remote.test", "from": "xmpp:eve@remote.test", "id": "w1"})
+	withdraw(map[string]any{"conversation": "xmpp:dave@remote.test", "from": "xmpp:bob@example.com", "id": "w1", "own": true})
+	withdraw(map[string]any{"conversation": "xmpp:" + room, "from": "xmpp:" + room + "/dave", "id": "w1"})
+	if !kept("w1") {
+		t.Error("THE POINT: dave's message let go on another's withdrawal, the account's own or dave's in another conversation")
+	}
+	withdraw(map[string]any{"conversation": "xmpp:dave@remote.test", "from": "xmpp:dave@remote.test", "id": "w1"})
+	if kept("w1") {
+		t.Error("THE POINT: dave's message kept past his own withdrawal")
+	}
+
+	group := func(id string, text string) {
+		m := omemo_test_message(t, `<message from="`+room+`/dave" to="bob@example.com" type="groupchat" id="`+id+`"><body>fallback</body>`+dave.write(t, bob, `<body xmlns="jabber:client">`+text+`</body>`, "dave@remote.test", room)+`</message>`)
+		if omemo_read(env.bob, "x2", m, jid.MustParse("dave@remote.test"), room, ""); m.opened == nil {
+			t.Fatalf("CONTROL: the room's message %s read", id)
+		}
+	}
+	group("g1", "In the room")
+	withdraw(map[string]any{"conversation": "xmpp:" + room, "from": "xmpp:" + room + "/eve", "id": "g1"})
+	withdraw(map[string]any{"conversation": "xmpp:" + room, "from": "xmpp:" + room + "/hidden", "id": "g1"})
+	withdraw(map[string]any{"conversation": "xmpp:" + room, "from": "xmpp:" + room + "/eve", "id": "g1", "moderated": true})
+	if !kept("g1") {
+		t.Error("THE POINT: a room's message let go on an occupant's withdrawal not its sender's")
+	}
+	withdraw(map[string]any{"conversation": "xmpp:" + room, "from": "xmpp:" + room, "id": "g1", "moderated": true})
+	if kept("g1") {
+		t.Error("THE POINT: a room's message kept past the room's moderation")
+	}
+	group("g2", "Again")
+	withdraw(map[string]any{"conversation": "xmpp:" + room, "from": "xmpp:" + room + "/dave", "id": "g2"})
+	if kept("g2") {
+		t.Error("THE POINT: a room's message kept past its sender's withdrawal")
+	}
+}
+
+// TestOmemoReplayElsewhere: a message read before is given again from what
+// was read only where it came as it came: in the same room or none, for the
+// same recipient. The same element given in a room, whose envelope check the
+// cache would skip, is the same keys sent again, which the session refuses.
+func TestOmemoReplayElsewhere(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	bob, err := omemo_device_of(env.bob, "x2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := omemo_test_reader(t, env.bob)
+	dave := &omemo_test_sender{identity: omemo_generate(), id: 4646}
+	element := dave.write(t, bob, `<body xmlns="jabber:client">Just between us</body>`, "dave@remote.test", "bob@example.com")
+	if m := read("c1", element); m.opened == nil {
+		t.Fatalf("CONTROL: dave's direct message read: %+v", m)
+	}
+	room := "club@rooms.example.com"
+	m := omemo_test_message(t, `<message from="`+room+`/dave" to="bob@example.com" type="groupchat" id="c1"><body>fallback</body>`+element+`</message>`)
+	if omemo_read(env.bob, "x2", m, jid.MustParse("dave@remote.test"), room, ""); m.opened != nil {
+		t.Errorf("THE POINT: a direct message given again in a room read as said there: %q", *m.opened)
+	}
+	if m := read("c1", element); m.opened == nil || *m.opened != "Just between us" {
+		t.Errorf("the direct message given again as it came: %+v", m)
 	}
 }
 

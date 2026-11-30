@@ -117,6 +117,12 @@ var (
 	// encryption_retrying are the linked accounts whose device an opening
 	// begun by encryption_matrix_retry is opening, by user and account.
 	encryption_retrying = map[string]bool{}
+	// encryption_openings cancel the devices' openings under way, by user
+	// and account, for an account going (encryption_forget).
+	encryption_openings = map[string]context.CancelFunc{}
+	// encryption_forgotten are the accounts gone, by user and account, whose
+	// devices are not opened again; an account's id is never another's.
+	encryption_forgotten = map[string]bool{}
 	// encryption_running counts the devices' work under way away from what
 	// asked for it.
 	encryption_running sync.WaitGroup
@@ -132,6 +138,16 @@ const encryption_backlog_maximum = 1 << 20
 type encryption_failure struct {
 	err   error
 	until int64
+}
+
+// encryption_gone is the opening of a device of an account that went.
+var encryption_gone = errors.New("the account is gone")
+
+// encryption_gone_of says whether an account, by user and account, went.
+func encryption_gone_of(key string) bool {
+	encryption_lock.Lock()
+	defer encryption_lock.Unlock()
+	return encryption_forgotten[key]
 }
 
 // encryption_opening_deadline bounds the opening of a device, whose requests
@@ -199,7 +215,7 @@ func encryption_database(user *User) *DB {
 }
 
 // encryption_steps are encryption.db's versioned steps (db_upgrade_file).
-var encryption_steps = []func(*DB) error{encryption_upgrade_1, encryption_upgrade_2, encryption_upgrade_3}
+var encryption_steps = []func(*DB) error{encryption_upgrade_1, encryption_upgrade_2, encryption_upgrade_3, encryption_upgrade_4}
 
 // encryption_upgrade_1 lays encryption.db's own tables as they were when it
 // gained a version.
@@ -361,11 +377,13 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	if d, err := encryption_held(key); d != nil || err != nil {
 		return d, err
 	}
-	// A user's devices are opened one at a time: their accounts share one
-	// store, and two machines over it would each make and upload keys.
-	// Another user's opening waits on none of this user's, whose account's
-	// server may be slow to answer.
-	l := lock("encryption " + user.UID)
+	// An account's device is opened one opening at a time: two machines
+	// would each make and upload keys. No other account's opening waits on
+	// this one, whose server may be slow to answer: not another user's, nor
+	// another of this user's, whose hosted account's events are read with
+	// their room held. The store the user's accounts share is laid under the
+	// user's own lock (encryption_open).
+	l := lock("encryption " + key)
 	l.Lock()
 	defer l.Unlock()
 	if d, err := encryption_held(key); d != nil || err != nil {
@@ -373,12 +391,26 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), encryption_opening_deadline)
 	defer cancel()
+	// An account going cancels the opening under way and waits for it, and
+	// none begins after (encryption_forget).
+	encryption_lock.Lock()
+	if encryption_forgotten[key] {
+		encryption_lock.Unlock()
+		return nil, encryption_gone
+	}
+	encryption_openings[key] = cancel
+	encryption_lock.Unlock()
 	d, err := encryption_open(ctx, user, account)
 	encryption_lock.Lock()
+	delete(encryption_openings, key)
+	if err == nil && encryption_forgotten[key] {
+		d.end()
+		err = encryption_gone
+	}
 	if err != nil {
 		// A hosted account's device is opened here, in process: a failure
 		// passes and is tried again at once.
-		if d != nil && d.linked != nil {
+		if d != nil && d.linked != nil && !encryption_forgotten[key] {
 			encryption_failures[key] = encryption_failure{err: err, until: now() + encryption_failure_seconds}
 		}
 		encryption_lock.Unlock()
@@ -408,7 +440,7 @@ func encryption_matrix_retry(user *User, account string) *encryption_matrix {
 	}
 	encryption_lock.Lock()
 	defer encryption_lock.Unlock()
-	if encryption_retrying[key] {
+	if encryption_retrying[key] || encryption_forgotten[key] {
 		return nil
 	}
 	encryption_retrying[key] = true
@@ -442,8 +474,9 @@ func encryption_miss(user *User, account string, raw []byte) {
 		} `json:"device_lists"`
 	}
 	json.Unmarshal(raw, &brought)
+	// A session that outlived its account's going keeps nothing for it.
 	db := encryption_database(user)
-	if db == nil {
+	if db == nil || encryption_gone_of(user.UID+"|"+account) {
 		return
 	}
 	failed := func(err error) {
@@ -595,7 +628,13 @@ func encryption_open(ctx context.Context, user *User, account string) (*encrypti
 	d.client = client
 
 	cryptostore := crypto.NewSQLCryptoStore(store, dbutil.NoopLogger, account, id.DeviceID(d.device), encryption_pickle(user))
-	if err := cryptostore.DB.Upgrade(ctx); err != nil {
+	// The store the user's accounts share is laid by one opening at a time;
+	// nothing under this lock asks another server.
+	shared := lock("encryption " + user.UID)
+	shared.Lock()
+	err = cryptostore.DB.Upgrade(ctx)
+	shared.Unlock()
+	if err != nil {
 		return d, err
 	}
 	memory, _ := mautrix.NewMemoryStateStore().(*mautrix.MemoryStateStore)
@@ -640,6 +679,11 @@ func encryption_drop_user(uid string) {
 			delete(encryption_failures, key)
 		}
 	}
+	for key := range encryption_forgotten {
+		if strings.HasPrefix(key, uid+"|") {
+			delete(encryption_forgotten, key)
+		}
+	}
 	delete(encryption_stores, uid)
 	encryption_lock.Unlock()
 	omemo_lock.Lock()
@@ -655,14 +699,28 @@ func encryption_drop_user(uid string) {
 // its keys, its sessions, what waited for it, what its syncs brought it
 // while closed and the rooms it found encrypted, and a hosted Matrix
 // account's device in the key store, of which the account's rooms are told.
+// The account is marked gone first, so no opening of its device begins after,
+// and one under way - its session's, or one encryption_matrix_retry began
+// apart from any session - is cancelled and waited for, so none puts its
+// device back, or writes its rows, after they go.
 func encryption_forget(user *User, row map[string]any) {
 	account := row_string(row, "id")
+	key := user.UID + "|" + account
 	encryption_lock.Lock()
-	if d := encryption_matrices[user.UID+"|"+account]; d != nil {
+	encryption_forgotten[key] = true
+	if cancel := encryption_openings[key]; cancel != nil {
+		cancel()
+	}
+	encryption_lock.Unlock()
+	l := lock("encryption " + key)
+	l.Lock()
+	defer l.Unlock()
+	encryption_lock.Lock()
+	if d := encryption_matrices[key]; d != nil {
 		d.end()
 	}
-	delete(encryption_matrices, user.UID+"|"+account)
-	delete(encryption_failures, user.UID+"|"+account)
+	delete(encryption_matrices, key)
+	delete(encryption_failures, key)
 	encryption_lock.Unlock()
 	omemo_device_close(user, account)
 	db := encryption_database(user)
@@ -765,7 +823,9 @@ func (d *encryption_matrix) request(ctx context.Context, method string, address 
 	if address.RawQuery != "" {
 		path += "?" + address.RawQuery
 	}
-	answer := keyring_request(ctx, d.account, d.address, d.device, method, path, body)
+	// Core's own device is not asked for the account's password: it asks
+	// in process, for what core decided.
+	answer := keyring_request(ctx, d.account, d.address, d.device, method, path, body, true)
 	return answer.status, []byte(json_encode(answer.body)), nil
 }
 
@@ -1079,14 +1139,19 @@ func encryption_wait(user *User, account string, room string, e *matrix_event) {
 // and the device is marked as having missed an event (encryption_miss), so
 // that once open it reads again every event that waited, its key held or
 // not. A device opened meanwhile is answered instead, keeping nothing, for
-// the caller to read the event with. Kept under the lock the user's devices
-// open under, an opening either came first or finds the mark.
+// the caller to read the event with. Kept under the lock the account's device
+// opens under, an opening either came first or finds the mark; an account
+// gone keeps nothing.
 func encryption_closed(user *User, account string, room string, e *matrix_event) *encryption_matrix {
-	l := lock("encryption " + user.UID)
+	key := user.UID + "|" + account
+	l := lock("encryption " + key)
 	l.Lock()
 	defer l.Unlock()
-	if d, _ := encryption_held(user.UID + "|" + account); d != nil {
+	if d, _ := encryption_held(key); d != nil {
 		return d
+	}
+	if encryption_gone_of(key) {
+		return nil
 	}
 	encryption_wait(user, account, room, e)
 	encryption_miss(user, account, nil)
@@ -2180,7 +2245,7 @@ func api_account_encryption_devices(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	return sl_encode(found), nil
 }
 
-// mochi.account.encryption.trust(account, person, device, trust, fingerprint="") -> None or dict: Record the user's word on a device of a person's, having compared its fingerprint: "verified", "distrusted", or "undecided" to take it back. On XMPP the word is on the identity the device last presented, and fingerprint, where given, is the one the user compared: where the device's identity is no longer that one nothing is recorded and {refused: "changed"} answered. An XMPP person's devices are trusted blindly until one is verified, after which only those verified are encrypted to; a distrusted device is neither encrypted to nor read; and a device presenting an identity other than the one the user verified or distrusted for it is refused until the user decides on the new one. Requires the account's permission
+// mochi.account.encryption.trust(account, person, device, trust, fingerprint="") -> None or dict: Record the user's word on a device of a person's, having compared its fingerprint: "verified", "distrusted", or "undecided" to take it back. On XMPP a distrust is on every identity the device has presented, and "undecided" with no fingerprint takes the word back on all of them; any other word is on the identity whose fingerprint is given, the one the user compared, or with none on the identity the device last presented: where the device has presented no identity with the fingerprint given nothing is recorded and {refused: "changed"} answered. An XMPP person's devices are trusted blindly until one is verified, after which only those verified are encrypted to; a distrusted device is neither encrypted to nor read; and a device presenting an identity other than the one the user verified or distrusted for it is refused until the user decides on the new one. Requires the account's permission
 func api_account_encryption_trust(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var account, person, device, trust, fingerprint string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "account", &account, "person", &person, "device", &device, "trust", &trust, "fingerprint?", &fingerprint); err != nil {

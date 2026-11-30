@@ -627,6 +627,159 @@ func TestEncryptionOpenedApart(t *testing.T) {
 	}
 }
 
+// TestEncryptionOpenedApartWithinAUser: a linked account's device whose
+// server does not answer its opening holds up none of the same user's other
+// accounts: an event of their hosted account's room, read with the room
+// held, is kept for its closed device, and that device opens, without
+// waiting on the stalled server.
+func TestEncryptionOpenedApartWithinAUser(t *testing.T) {
+	alice, _, _, room, _, _ := encryption_pair(t)
+	reached := make(chan struct{}, 16)
+	gone := make(chan struct{})
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+		io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-gone:
+		}
+	}))
+	t.Cleanup(func() {
+		close(gone)
+		stalled.Close()
+	})
+	host := fake_host(stalled)
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": stalled.URL, "token": "mt1", "device": "LINKED"}))
+	saved := encryption_opening_deadline
+	encryption_opening_deadline = 3 * time.Second
+	t.Cleanup(func() { encryption_opening_deadline = saved })
+	failed := make(chan error, 1)
+	go func() {
+		_, err := encryption_matrix_of(alice, "l1")
+		failed <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the stalled server was never asked")
+	}
+	// Alice's hosted device is let go, as at a restart.
+	encryption_lock.Lock()
+	encryption_matrices[alice.UID+"|m1"].end()
+	delete(encryption_matrices, alice.UID+"|m1")
+	encryption_lock.Unlock()
+	kept := make(chan *encryption_matrix, 1)
+	go func() { kept <- encryption_closed(alice, "m1", room, &matrix_event{}) }()
+	select {
+	case d := <-kept:
+		if d != nil {
+			t.Error("CONTROL: a device not open was answered")
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Error("THE POINT: an event of the user's hosted room waited on their linked account's stalled opening")
+	}
+	opened := make(chan error, 1)
+	go func() {
+		_, err := encryption_matrix_of(alice, "m1")
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Error("THE POINT: the user's hosted device's opening waited on their linked account's stalled one")
+	}
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stalled opening outlived its deadline")
+	}
+}
+
+// TestEncryptionForgottenWhileOpening: an account removed while its device
+// opens cancels the opening and waits for it, so the device is neither kept
+// nor writes its rows after they go, and it is not opened again.
+func TestEncryptionForgottenWhileOpening(t *testing.T) {
+	_, root := create_clients_test_env(t)
+	var asked atomic.Int64
+	reached := make(chan struct{}, 16)
+	release := make(chan struct{})
+	var released sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/keys/upload") {
+			reached <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+			}
+		}
+		c, _ := gin.CreateTestContext(w)
+		r.Host = "example.com"
+		c.Request = r
+		if !clients_route(c) {
+			http.NotFound(w, r)
+			return
+		}
+		c.Writer.WriteHeaderNow()
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { released.Do(func() { close(release) }) })
+	minted, _ := signin_mint(root, "", "Linked", "matrix", "m2", clients_api_scopes[0], "", "", false, "")
+	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', 'Root', '@root:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"id": "@root:example.com", "server": "example.com", "base": server.URL, "token": minted.token, "device": minted.device}))
+	saved := encryption_opening_deadline
+	encryption_opening_deadline = time.Minute
+	t.Cleanup(func() { encryption_opening_deadline = saved })
+	opened := make(chan error, 1)
+	go func() {
+		_, err := encryption_matrix_of(root, "m3")
+		opened <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the opening never uploaded the device's keys")
+	}
+	row, _ := db_user(root, "user").row("select * from accounts where id='m3'")
+	forgotten := make(chan struct{})
+	go func() {
+		encryption_forget(root, row)
+		close(forgotten)
+	}()
+	select {
+	case <-forgotten:
+	case <-time.After(10 * time.Second):
+		t.Fatal("THE POINT: the account's going waited out its device's opening")
+	}
+	// An opening still under way goes on.
+	released.Do(func() { close(release) })
+	select {
+	case <-opened:
+	case <-time.After(time.Minute):
+		t.Fatal("the opening did not end")
+	}
+	encryption_lock.Lock()
+	held := encryption_matrices[root.UID+"|m3"]
+	encryption_lock.Unlock()
+	db := encryption_database(root)
+	if accounts := db.integer("select count(*) from crypto_account where account_id='m3'"); held != nil || accounts != 0 {
+		t.Errorf("THE POINT: the device of an account gone came back: held %v, %d accounts in its store", held != nil, accounts)
+	}
+	before := asked.Load()
+	if _, err := encryption_matrix_of(root, "m3"); err == nil || asked.Load() != before {
+		t.Errorf("THE POINT: the device of an account gone opened again: %v, %d requests", err, asked.Load()-before)
+	}
+	before = asked.Load()
+	encryption_matrix_retry(root, "m3")
+	encryption_settle()
+	if asked.Load() != before {
+		t.Errorf("THE POINT: the device of an account gone was retried: %d requests", asked.Load()-before)
+	}
+}
+
 // TestEncryptionLinkedFailsClosed: a linked Matrix room is sent to in the
 // clear only where its server answers that it has no encryption; any other
 // answer - a failure, a limit, a page that is not Matrix's, encryption with no

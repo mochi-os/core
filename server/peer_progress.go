@@ -29,7 +29,8 @@ const (
 )
 
 type PeerProgress struct {
-	Since        int64 // first evidence of no progress since the peer last acked anything
+	Since        int64 // first evidence of the current run of no progress
+	Last         int64 // latest evidence of no progress
 	StalledUntil int64 // end of the current stall's trial window; 0 when not stalled
 }
 
@@ -66,9 +67,10 @@ func peer_stall_until(id string) int64 {
 }
 
 // peer_mark_progress clears any stall and the evidence towards one - the peer
-// acked something, so it is applying. Called for every ack frame from the
-// Sender read loop, those for messages the sweeper has already timed out
-// included: they are the acks that show a slow peer was never stuck.
+// answered something, so it is reading and deciding. Called for every ack and
+// refusal from the Sender read loop and every answer to a prove, those for
+// messages the sweeper has already timed out included: they are the answers
+// that show a slow peer was never stuck.
 // Resurrects the deferred backlog only on the stalled->recovered transition (a
 // cheap no-op for the common, never-stalled peer), in the background
 // (peer_resurrect).
@@ -133,22 +135,33 @@ var peer_resurrect_backlog = queue_resurrect_peer
 // peer_mark_no_progress records evidence that a peer whose connection is up is
 // not making progress: an inflight frame timed out without an ack, a stream
 // would not open on the live connection, or the far side withheld its hello.
-// Once such evidence has run for peer_stall_after with no ack in between, it
-// opens a stall window; past that window the first new evidence re-stalls at
-// once, which is the trial failing.
+// Once such evidence has run for peer_stall_after with no answer in between,
+// it opens a stall window. The run must be continuous: evidence that follows
+// the last by more than peer_stall_after starts a new one, so two events hours
+// apart are not a stalled peer. Within peer_stall_window after a stall's
+// window, the first new evidence re-stalls at once, which is the trial failing;
+// a stall that old with nothing since is forgotten, and evidence then starts
+// afresh.
 func peer_mark_no_progress(id string) {
 	if id == "" || id == net_id || peer_is_bootstrap(id) {
 		return
 	}
 	t := now()
+	after := peer_stall_after()
 	peer_progress_lock.Lock()
 	p := peer_progress[id]
-	if p.Since == 0 {
-		p.Since = t
+	if p.StalledUntil > 0 && t >= p.StalledUntil+peer_stall_window {
+		p = PeerProgress{}
 	}
-	if t-p.Since >= peer_stall_after() {
+	switch {
+	case p.StalledUntil > 0:
+		p.StalledUntil = t + peer_stall_window
+	case p.Since == 0 || t-p.Last > after:
+		p.Since = t
+	case t-p.Since >= after:
 		p.StalledUntil = t + peer_stall_window
 	}
+	p.Last = t
 	peer_progress[id] = p
 	peer_progress_lock.Unlock()
 }

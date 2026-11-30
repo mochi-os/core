@@ -2072,7 +2072,7 @@ func queue_send_direct(q *QueueEntry) bool {
 		if send_error := peer_send(peer, q.ID, f); send_error != nil {
 			// peer_send failed before queueing. Roll back 'sending' so
 			// queue_process re-pends the row for a later retry.
-			queue_unsending(q.ID)
+			queue_handback(q.ID, send_error)
 		}
 		return false
 	}
@@ -2089,12 +2089,25 @@ func queue_send_direct(q *QueueEntry) bool {
 		case sender_refused(send_error):
 			// Draining for shutdown, or closed under the open: nothing was
 			// attempted.
-			queue_unsending(q.ID)
+			queue_handback(q.ID, send_error)
 		default:
 			queue_fail(q.ID, "send failed")
 		}
 	})
 	return false
+}
+
+// queue_handback returns a row a Sender would not take (sender_refused): as it
+// was, unless the Sender's far side closed it before answering anything
+// (error_sender_unanswered), when it goes back as sent unanswered
+// (queue_return), so a peer that resets every stream it takes backs the row off
+// rather than having it open one a second.
+func queue_handback(id string, err error) {
+	if errors.Is(err, error_sender_unanswered) {
+		queue_return(id)
+		return
+	}
+	queue_unsending(id)
 }
 
 // queue_busy_defer is how long a self-loop row whose worker's inbox is full is
@@ -2144,10 +2157,9 @@ func queue_send_self_loop_fast(q *QueueEntry) (busy bool) {
 	// as it keys a remote frame's, so the two serialise. One that will not be
 	// delivered is dropped as the receiver of a remote one would answer it, and
 	// the sending app told.
-	to, user, local := target_resolve(q.ToEntity)
-	reason := fail_unknown_user
+	to, user, reason := target_resolve(q.ToEntity)
 	var a *App
-	if local {
+	if reason == "" {
 		a, reason = event_admit(user, to, q.Service, q.Event, q.FromEntity)
 	}
 	reply := queue_reply{id: q.ID}
@@ -2678,17 +2690,55 @@ func queue_restore() {
 	db.exec_bg("queue restore", "update queue set status='pending' where status='sending'")
 }
 
-// queue_check_entity is called when an entity's location is discovered. Its
-// rows with no target - waiting out their backoff, or parked after a retry
-// budget with no host found - are made due at once, so the next pass spreads
-// them over the hosts now known. One update, which reads no row's content.
-func queue_check_entity(entity string) {
-	if entity == "" {
-		return
-	}
+// queue_unrouted_waiting is the condition of a row with no target that waits:
+// out its backoff, or parked after a retry budget with no host found. Its one
+// parameter is the time now.
+const queue_unrouted_waiting = "target='' and (status='parked' or (status='pending' and next_retry>?))"
+
+// queue_check_entity is called when the directory learns where entities are.
+// Their rows with no target that wait (queue_unrouted_waiting) are made due at
+// once, so the next pass spreads them over the hosts now known. Each entity is
+// looked up along queue_unrouted, which covers the lookup, and only one with
+// such rows is written: most have none, and take no write lock. A lookup per
+// entity rather than one over them all, which the planner takes along
+// queue_target, the walk of every row with no target this replaces. Nothing
+// reads a row's content.
+func queue_check_entity(entities ...string) {
 	db := db_open("db/queue.db")
 	moment := now()
-	db.exec_bg("queue check entity", "update queue set status='pending', next_retry=? where target='' and to_entity=? and (status='parked' or (status='pending' and next_retry>?))", moment, entity, moment)
+	woken := false
+	for _, entity := range entities {
+		if entity == "" {
+			continue
+		}
+		waiting, err := db.exists("select 1 from queue where "+queue_unrouted_waiting+" and to_entity=? limit 1", moment, entity)
+		if err != nil {
+			info("Queue unable to read the rows waiting for %q: %v", entity, err)
+			continue
+		}
+		if !waiting {
+			continue
+		}
+		db.exec_bg("queue check entity", "update queue set status='pending', next_retry=? where "+queue_unrouted_waiting+" and to_entity=?", moment, moment, entity)
+		woken = true
+	}
+	if woken {
+		queue_wake()
+	}
+}
+
+// queue_check_unrouted makes every waiting row with no target due, a
+// queue_batch at a time: queue_checks' answer to more located entities than it
+// holds, so none of their rows is left waiting.
+func queue_check_unrouted() {
+	db := db_open("db/queue.db")
+	moment := now()
+	for {
+		changed := queue_batch_exec(db, "queue check unrouted", "update queue set status='pending', next_retry=? where rowid in (select rowid from queue where "+queue_unrouted_waiting+" limit ?)", moment, moment, queue_batch)
+		if changed < queue_batch {
+			break
+		}
+	}
 	queue_wake()
 }
 

@@ -12,7 +12,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -202,50 +201,42 @@ func TestPeerIsSilentSelf(t *testing.T) {
 // TestPeerAdmitBoundsUnprovenPeers is #600. peer_record_event applies any
 // validly self-signed record, and minting a keypair is free, so without a
 // ceiling a flood of invented ids grows `peers` and peers.db at the inbound
-// pubsub rate - and the rows survive until the unproven prune days later.
+// pubsub rate - and the rows survive until the unproven prune days later. The
+// strangers stay at the ceiling however many arrive; a peer proven since, and
+// one connected, is never the one that gives way.
 func TestPeerAdmitBoundsUnprovenPeers(t *testing.T) {
+	setup_peer_discovery_test(t)
+	peer_discovery_fill(t)
 	peers_lock.Lock()
-	saved := peers
-	peers = map[string]Peer{}
+	connected := peers["unproven-peer-0"]
+	connected.state = peer_state_connected
+	peers["unproven-peer-0"] = connected
 	peers_lock.Unlock()
-	t.Cleanup(func() {
-		peers_lock.Lock()
-		peers = saved
-		peers_lock.Unlock()
-	})
+	peer_proven("unproven-peer-1")
 
-	if !peer_admit("a-brand-new-peer") {
-		t.Fatal("a new peer was refused with the table empty")
+	// The first takes the slot the proven peer left; each after it displaces.
+	for i := 0; i < 4; i++ {
+		id, _ := test_host(t)
+		peer_introduced(id, "/ip4/192.0.2.120/tcp/1443/p2p/"+id, peer_flood)
+	}
+	if count, _ := peer_strangers_count(peer_flood); count != peer_unproven_maximum {
+		t.Errorf("THE POINT: %d strangers, want the ceiling of %d", count, peer_unproven_maximum)
+	}
+	for _, id := range []string{"unproven-peer-0", "unproven-peer-1"} {
+		if !peer_held(id) {
+			t.Errorf("%s, connected or proven, gave way to a newcomer", id)
+		}
+	}
+	for _, id := range []string{"unproven-peer-2", "unproven-peer-3", "unproven-peer-4"} {
+		if peer_held(id) {
+			t.Errorf("%s, among the least recently seen strangers, did not give way", id)
+		}
 	}
 
-	// Fill to the ceiling with never-connected peers, the shape a record flood
-	// produces: an address, no success.
-	peers_lock.Lock()
-	for i := 0; i < peer_unproven_maximum; i++ {
-		id := fmt.Sprintf("unproven-peer-%d", i)
-		peers[id] = Peer{ID: id, addresses: []PeerAddress{{Address: "/ip4/10.0.0.1/tcp/1"}}}
-	}
-	peers_lock.Unlock()
-
-	if peer_admit("one-peer-too-many") {
-		t.Error("a new unproven peer was admitted at the ceiling: the table grows at the inbound record rate")
-	}
-
-	// A peer already held keeps receiving address updates - those are for
-	// something this host has a reason to know about.
-	if !peer_admit("unproven-peer-0") {
-		t.Error("an already-held peer was refused: address updates for known peers must not be collateral")
-	}
-
-	// And a peer that has actually connected does not count toward the ceiling,
-	// so proving one frees a slot for a new arrival.
-	peers_lock.Lock()
-	proven := peers["unproven-peer-0"]
-	proven.addresses = []PeerAddress{{Address: "/ip4/10.0.0.1/tcp/1", Success: 1}}
-	peers["unproven-peer-0"] = proven
-	peers_lock.Unlock()
-	if !peer_admit("a-different-new-peer") {
-		t.Error("proving a peer did not free a slot: the ceiling counts connected peers, which it must not")
+	// A peer already held keeps receiving address updates.
+	peer_introduced("unproven-peer-5", "/ip4/10.0.0.2/tcp/1/p2p/unproven-peer-5", peer_flood)
+	if n := peer_addresses_count("unproven-peer-5"); n != 2 {
+		t.Errorf("a held stranger's update applied %d addresses, want 2", n)
 	}
 }
 

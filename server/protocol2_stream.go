@@ -24,6 +24,7 @@ import (
 	"io"
 	"time"
 
+	cbor "github.com/fxamacker/cbor/v2"
 	p2p_network "github.com/libp2p/go-libp2p/core/network"
 )
 
@@ -92,7 +93,7 @@ func receive_stream_guarded(s p2p_network.Stream) {
 		s.Reset()
 		return
 	}
-	peer_greet(peer)
+	peer_hello(peer)
 
 	claimed := map[string]bool{}
 	var open *Frame
@@ -149,16 +150,16 @@ func receive_stream_guarded(s p2p_network.Stream) {
 	}
 
 	// Resolve target entity (may be a fingerprint) and the owning user.
-	to, user, ok := target_resolve(open.To)
-	if ok && user != nil {
+	to, user, reason := target_resolve(open.To)
+	if reason != "" {
+		_ = frame_write(s, &Frame{Type: frame_type_fail, Replies: []string{open.ID}, Reason: reason})
+		s.Close()
+		return
+	}
+	if user != nil {
 		// Same learning as the messages path: open.From passed the claim
 		// check above, so record its verified location for the recipient.
 		directory_user_learn(user, open.From, peer)
-	}
-	if !ok {
-		_ = frame_write(s, &Frame{Type: frame_type_fail, Replies: []string{open.ID}, Reason: fail_unknown_user})
-		s.Close()
-		return
 	}
 	// Decided before the ack, and so before anything of the request is read: an
 	// open no app takes, or from no one to an event that wants a sender, is
@@ -208,29 +209,58 @@ func receive_stream_guarded(s p2p_network.Stream) {
 
 // target_resolve maps an inbound target - a stream open's, a message frame's,
 // a self-loop row's - to its entity id, a fingerprint resolved, and owning
-// user. ok is false when a non-empty target has no local owner; an empty target
-// resolves to ("", nil, true). The one resolution every dispatcher and
-// Event.route use, so they cannot drift.
-func target_resolve(to string) (string, *User, bool) {
+// user. reason is "" when it resolves, fail_unknown_user when a non-empty
+// target has no local owner, and fail_transient when users.db would not say:
+// a sender retries that, where it drops a message to an unknown user, tells its
+// app and forgets the route. An empty target resolves to ("", nil, ""). The one
+// resolution every dispatcher and Event.route use, so they cannot drift.
+func target_resolve(to string) (string, *User, string) {
 	if to == "" {
-		return "", nil, true
+		return "", nil, ""
 	}
 	if valid(to, "fingerprint") {
-		if ent := entity_by_any(to); ent != nil {
-			to = ent.ID
+		var ids []string
+		if err := db_open("db/users.db").scans(&ids, "select id from entities where fingerprint=? limit 1", to); err != nil {
+			info("Unable to resolve fingerprint %q: %v", to, err)
+			return to, nil, fail_transient
+		}
+		if len(ids) > 0 {
+			to = ids[0]
 		}
 	}
-	user := user_owning_entity(to)
-	if user == nil {
-		return to, nil, false
+	user, err := user_owner(to)
+	if err != nil {
+		info("Unable to read the owner of entity %q: %v", to, err)
+		return to, nil, fail_transient
 	}
-	return to, user, true
+	if user == nil {
+		return to, nil, fail_unknown_user
+	}
+	return to, user, ""
 }
 
 // stream_content_maximum caps the first segment of a /mochi/2/stream request,
 // read before any handler runs: the request's own content, not its body, which
 // the handler reads afterwards under the stream's whole budget.
 const stream_content_maximum = 1024 * 1024
+
+// error_stream_content is a request whose first segment is over
+// stream_content_maximum, which no receiver reads: refused before anything of
+// the request is sent.
+var error_stream_content = fmt.Errorf("stream: request content over %d bytes", stream_content_maximum)
+
+// stream_request is a request's content encoded as the first segment it is
+// sent as, or error_stream_content.
+func stream_request(content any) (cbor.RawMessage, error) {
+	encoded, err := cbor.Marshal(content)
+	if err != nil {
+		return nil, fmt.Errorf("stream: request content: %w", err)
+	}
+	if len(encoded) > stream_content_maximum {
+		return nil, fmt.Errorf("%w: %d bytes", error_stream_content, len(encoded))
+	}
+	return cbor.RawMessage(encoded), nil
+}
 
 // stream_dispatch runs the post-handshake half of a /mochi/2/stream session:
 // read the first post-ack CBOR segment as e.content, route the Event with the
@@ -242,6 +272,11 @@ func stream_dispatch(st *Stream, open *Frame, user *User, to, peer string) {
 	if err := st.read_segment(&content, 0, stream_content_maximum); err != nil {
 		info("Stream dispatch: content read failed from=%q service=%q event=%q: %v",
 			open.From, open.Service, open.Event, err)
+		// Said in-band, for an opener of an earlier build, which sends content of
+		// any size: a bare close tells it nothing.
+		if errors.Is(err, error_segment_size) {
+			stream_answer_error(st, map[string]any{"error": error_stream_content.Error(), "code": 413, "transport": true})
+		}
 		st.close()
 		return
 	}
@@ -319,11 +354,11 @@ func stream_self_loop(from, to, service, event, from_app string, services []stri
 	// process. The far end is reset and closed so the near end is not left
 	// waiting on a pipe nobody will close.
 	go guard("stream_self_loop", func() { far.reset(); far.close() }, func() {
-		resolved, user, ok := target_resolve(open.To)
-		if !ok {
-			debug("Stream self-loop: unknown user for to=%q service=%q event=%q",
-				open.To, open.Service, open.Event)
-			stream_self_refuse(far, fail_unknown_user)
+		resolved, user, reason := target_resolve(open.To)
+		if reason != "" {
+			debug("Stream self-loop: %s for to=%q service=%q event=%q",
+				reason, open.To, open.Service, open.Event)
+			stream_self_refuse(far, reason)
 			return
 		}
 		// Admitted before the request is read, in the order the wire receiver
@@ -345,8 +380,12 @@ func stream_self_loop(from, to, service, event, from_app string, services []stri
 // request is read: its read side closes first, so a near end writing one fails
 // at once rather than waiting on an answer it is not yet reading.
 func stream_self_refuse(far *Stream, reason string) {
+	code := 404
+	if reason == fail_transient {
+		code = 503
+	}
 	far.close_read()
-	stream_answer_error(far, map[string]any{"error": reason, "code": 404, "transport": true})
+	stream_answer_error(far, map[string]any{"error": reason, "code": code, "transport": true})
 	far.close()
 }
 
@@ -491,7 +530,7 @@ func stream_open(ctx context.Context, peer, from, to, service, event, from_app s
 			}
 			return end("", fmt.Errorf("stream: hello read failed peer=%q: %w", peer, err))
 		}
-		peer_greet(peer)
+		peer_hello(peer)
 		// The claim went over the challenge recorded for this connection; a
 		// receiver that gives another has broken the promise its feature made.
 		if !bytes.Equal(hello.Challenge, record.challenge) || !contains_string(hello.Features, feature_connection) {
@@ -586,7 +625,7 @@ func stream_hello(rawstream p2p_network.Stream, peer string) (*Frame, error) {
 		}
 		return nil, fmt.Errorf("stream: hello read failed peer=%q: %w", peer, err)
 	}
-	peer_greet(peer)
+	peer_hello(peer)
 	return hello, nil
 }
 
@@ -613,6 +652,13 @@ func stream_self_refusal(s *Stream, written error) error {
 func stream_open_or_self(ctx context.Context, peer, from, to, service, event, from_app string,
 	services []string, content any) (*Stream, error) {
 
+	if content != nil {
+		request, err := stream_request(content)
+		if err != nil {
+			return nil, err
+		}
+		content = request
+	}
 	if peer == net_id {
 		if err := ctx.Err(); err != nil {
 			return nil, err

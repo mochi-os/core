@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -187,6 +188,32 @@ func TestRoomsSnapshotsHandOutCopies(t *testing.T) {
 	}
 	if _, found := rooms_snapshot_view(id)["changed"]; found {
 		t.Error("a change to one caller's state reached the kept one")
+	}
+}
+
+// TestClientsJudgeReadsStateUncopied pins that judging an accepted state
+// event reads the state before it where it is kept, without a copy of it per
+// event: a page of a large room's joins and leaves cost a copy of its whole
+// state for each.
+func TestClientsJudgeReadsStateUncopied(t *testing.T) {
+	snapshots_test_store(t)
+	const room = "!judge:example.org"
+	const size = 20000
+	before := rooms_snapshot_save(room, snapshots_test_state(size))
+	judge := clients_judging(room, "@reader:example.org")
+	if judge.decide(1, "$message", "m.room.message", nil, before, false) {
+		t.Fatal("CONTROL: a message before the reader joined was readable")
+	}
+	var start, end runtime.MemStats
+	runtime.ReadMemStats(&start)
+	for i := range 20 {
+		if judge.decide(int64(i+2), "$state"+strconv.Itoa(i), spec.MRoomMember, "@u1:example.org", before, false) {
+			t.Fatal("THE POINT: another member's state event before the reader joined was readable")
+		}
+	}
+	runtime.ReadMemStats(&end)
+	if grown := end.TotalAlloc - start.TotalAlloc; grown > size*20 {
+		t.Errorf("THE POINT: judging 20 state events allocated %d bytes, copying a state of %d keys", grown, size)
 	}
 }
 

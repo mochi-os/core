@@ -28,6 +28,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"fmt"
@@ -205,20 +206,34 @@ type conference struct {
 	// seats it changes.
 	kept map[string]conference_seat
 	// asked is the requests passed on from one occupant to another waiting
-	// for their answers, by the session asked and the id the room gave it.
-	asked map[string]conference_ask
+	// for their answers, by the session asked and the id the room gave it;
+	// waiting holds them oldest first, and asking how many each session
+	// that asked waits on.
+	asked   map[string]*conference_ask
+	waiting *list.List
+	asking  map[string]int
 	// invited is who the room has invited lately and on whose behalf, by
 	// the bare address of the invited.
 	invited map[string]conference_invitation
 }
 
 // A conference_ask is a request the room passed on to an occupant: the
-// session that asked, the id it asked under, and when.
+// session that asked, the id it asked under, and when; and where the room
+// keeps it.
 type conference_ask struct {
 	session string
 	id      string
 	at      time.Time
+	key     string
+	element *list.Element
 }
+
+// The most requests passed on that the room keeps waiting for answers: for
+// one session that asked, and in all.
+const (
+	conference_asking  = 16
+	conference_waiting = 512
+)
 
 // A conference_invitation is an invitation the room sent: who it was on
 // behalf of, and when.
@@ -1270,9 +1285,10 @@ func (c *conference) iq_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *confer
 			// An occupant's answer to another's request goes to the session
 			// that asked, under the id it asked with; an answer to nothing
 			// the room passed on goes nowhere.
-			key := from.String() + " " + s.get("id")
-			asked, found := c.asked[key]
-			delete(c.asked, key)
+			asked, found := c.asked[from.String()+" "+s.get("id")]
+			if found {
+				c.settle(asked)
+			}
 			if o != nil && found && c.holds(asked.session) {
 				answer := s.copy()
 				answer.set("id", asked.id)
@@ -1292,7 +1308,7 @@ func (c *conference) iq_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *confer
 		case target.bare == "":
 			c.refuse(s, from, to, "service-unavailable", "cancel", out)
 		default:
-			c.ask(s, from, o, target, out)
+			c.ask(s, from, to, o, target, out)
 		}
 		return
 	}
@@ -1331,8 +1347,10 @@ func (c *conference) iq_in(s *xmpp_stanza, from jid.JID, to jid.JID, out *confer
 
 // ask passes an occupant's request on to another, as from the asker's nick:
 // to the session the target last showed itself from, under an id of the
-// room's, by which its answer is taken back to the session that asked.
-func (c *conference) ask(s *xmpp_stanza, from jid.JID, o *conference_occupant, target *conference_occupant, out *conference_outbox) {
+// room's, by which its answer is taken back to the session that asked. One
+// past the most the room keeps waiting, for the asking session or in all, is
+// refused for now.
+func (c *conference) ask(s *xmpp_stanza, from jid.JID, to jid.JID, o *conference_occupant, target *conference_occupant, out *conference_outbox) {
 	session := target.latest
 	if _, found := target.sessions[session]; !found {
 		session = ""
@@ -1345,18 +1363,33 @@ func (c *conference) ask(s *xmpp_stanza, from jid.JID, o *conference_occupant, t
 		return
 	}
 	if c.asked == nil {
-		c.asked = map[string]conference_ask{}
+		c.asked, c.waiting, c.asking = map[string]*conference_ask{}, list.New(), map[string]int{}
 	}
-	for key, waiting := range c.asked {
-		if time.Since(waiting.at) > conference_answer {
-			delete(c.asked, key)
-		}
+	for front := c.waiting.Front(); front != nil && time.Since(front.Value.(*conference_ask).at) > conference_answer; front = c.waiting.Front() {
+		c.settle(front.Value.(*conference_ask))
+	}
+	if c.asking[from.String()] >= conference_asking || len(c.asked) >= conference_waiting {
+		c.refuse(s, from, to, "resource-constraint", "wait", out)
+		return
 	}
 	id := uid()
-	c.asked[session+" "+id] = conference_ask{session: from.String(), id: s.get("id"), at: time.Now()}
+	a := &conference_ask{session: from.String(), id: s.get("id"), at: time.Now(), key: session + " " + id}
+	a.element = c.waiting.PushBack(a)
+	c.asked[a.key] = a
+	c.asking[a.session]++
 	request := s.copy()
 	request.set("id", id)
 	out.add(request, c.occupant_address(o.nick), session)
+}
+
+// settle lets go a request passed on, answered or waited for too long.
+func (c *conference) settle(a *conference_ask) {
+	delete(c.asked, a.key)
+	c.waiting.Remove(a.element)
+	c.asking[a.session]--
+	if c.asking[a.session] <= 0 {
+		delete(c.asking, a.session)
+	}
 }
 
 // holds reports whether a session is in the room.

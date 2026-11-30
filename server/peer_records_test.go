@@ -74,7 +74,7 @@ func TestPeerRecordRoundTrip(t *testing.T) {
 	id, key := test_host(t)
 	encoded := test_signed_record(t, key, id, []string{"/ip4/192.0.2.10/tcp/1443", "/ip4/192.0.2.10/udp/1443/quic-v1"}, 100)
 
-	if !peer_record_apply(id, encoded) {
+	if !peer_record_apply(id, encoded, id) {
 		t.Fatal("valid record rejected")
 	}
 	addresses := peer_stored_addresses(id)
@@ -102,7 +102,7 @@ func TestPeerRecordRejectsWrongOrigin(t *testing.T) {
 	b, _ := test_host(t)
 	encoded := test_signed_record(t, akey, a, []string{"/ip4/192.0.2.20/tcp/1443"}, 1)
 
-	if peer_record_apply(b, encoded) {
+	if peer_record_apply(b, encoded, b) {
 		t.Error("record for A applied under origin B")
 	}
 }
@@ -127,7 +127,7 @@ func TestPeerRecordRejectsForgedKey(t *testing.T) {
 	data, _ := env.Marshal()
 	encoded := base64.StdEncoding.EncodeToString(data)
 
-	if peer_record_apply(victim, encoded) {
+	if peer_record_apply(victim, encoded, victim) {
 		t.Error("record signed by the wrong key was accepted")
 	}
 }
@@ -138,16 +138,16 @@ func TestPeerRecordReplayRejected(t *testing.T) {
 
 	id, key := test_host(t)
 
-	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.30/tcp/1443"}, 100)) {
+	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.30/tcp/1443"}, 100), id) {
 		t.Fatal("first record rejected")
 	}
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.31/tcp/1443"}, 100)) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.31/tcp/1443"}, 100), id) {
 		t.Error("same-sequence replay accepted")
 	}
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.32/tcp/1443"}, 50)) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.32/tcp/1443"}, 50), id) {
 		t.Error("older-sequence rollback accepted")
 	}
-	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.33/tcp/1443"}, 101)) {
+	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.33/tcp/1443"}, 101), id) {
 		t.Error("newer sequence rejected")
 	}
 }
@@ -157,7 +157,7 @@ func TestPeerRecordRejectsGarbage(t *testing.T) {
 
 	id, _ := test_host(t)
 	for _, bad := range []string{"", "not base64 !!!", base64.StdEncoding.EncodeToString([]byte("random bytes not an envelope"))} {
-		if peer_record_apply(id, bad) {
+		if peer_record_apply(id, bad, id) {
 			t.Errorf("garbage %q accepted", bad)
 		}
 	}
@@ -200,7 +200,7 @@ func TestPeerRecordsLoad(t *testing.T) {
 	setup_peer_discovery_test(t)
 
 	id, key := test_host(t)
-	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.50/tcp/1443"}, 200)) {
+	if !peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.50/tcp/1443"}, 200), id) {
 		t.Fatal("record rejected")
 	}
 
@@ -210,7 +210,7 @@ func TestPeerRecordsLoad(t *testing.T) {
 	peer_records_lock.Unlock()
 	peer_records_load()
 
-	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.51/tcp/1443"}, 150)) {
+	if peer_record_apply(id, test_signed_record(t, key, id, []string{"/ip4/192.0.2.51/tcp/1443"}, 150), id) {
 		t.Error("rollback accepted after reload — sequence not persisted")
 	}
 }
@@ -309,7 +309,7 @@ func TestPeerRequestEventRelaysThirdParty(t *testing.T) {
 	subject, subject_key := test_host(t)
 	asker, _ := test_host(t)
 	encoded := test_signed_record(t, subject_key, subject, []string{"/ip4/192.0.2.90/tcp/1443"}, 1)
-	if !peer_record_apply(subject, encoded) {
+	if !peer_record_apply(subject, encoded, subject) {
 		t.Fatal("seed record rejected")
 	}
 
@@ -324,26 +324,51 @@ func TestPeerRequestEventRelaysThirdParty(t *testing.T) {
 // TestPeerRecordEventAdmitsBeforeStoring is #127. A relayed record was stored
 // in memory and peers.db, and stamped in the relay-suppression map, before the
 // admission ceiling was asked - the ceiling whose own comment names this flood
-// - so each minted id left a record behind for fourteen days.
+// - so each minted id left a record behind for fourteen days. A record is kept
+// only for a subject the registry takes, and goes with the stranger a newcomer
+// displaces, so the records stay as bounded as the strangers.
 func TestPeerRecordEventAdmitsBeforeStoring(t *testing.T) {
 	setup_peer_discovery_test(t)
+
+	unusable, key := test_host(t)
+	peer_record_event(&Event{origin: "12D3KooWSomeCarrier", content: map[string]any{
+		"record": test_signed_record(t, key, unusable, nil, 1),
+	}})
+	if peer_held(unusable) {
+		t.Fatal("CONTROL: a record with no address registered its subject")
+	}
+	if peer_record_envelope(unusable) != nil || record_answered(unusable) {
+		t.Error("THE POINT: a record whose subject the registry did not take was kept, or took an entry in the suppression map")
+	}
+	if found, _ := db_open("db/peers.db").exists("select 1 from records where id=?", unusable); found {
+		t.Error("a record whose subject the registry did not take was written to peers.db")
+	}
+
+	first, key := test_host(t)
+	carrier := &Event{origin: "12D3KooWSomeCarrier", peer: peer_flood, content: map[string]any{
+		"record": test_signed_record(t, key, first, []string{"/ip4/192.0.2.80/tcp/1443"}, 1),
+	}}
+	peer_record_event(carrier)
+	if !peer_held(first) || peer_record_envelope(first) == nil {
+		t.Fatal("CONTROL: a relayed record under the ceiling was not taken")
+	}
+	peers_lock.Lock()
+	peer_strangers[first] = peer_stranger{source: peer_flood, seen: 0}
+	peers_lock.Unlock()
 	peer_discovery_fill(t)
 
-	subject, key := test_host(t)
-	peer_record_event(&Event{origin: "12D3KooWSomeCarrier", content: map[string]any{
-		"record": test_signed_record(t, key, subject, []string{"/ip4/192.0.2.80/tcp/1443"}, 1),
+	next, key := test_host(t)
+	peer_record_event(&Event{origin: "12D3KooWSomeCarrier", peer: peer_flood, content: map[string]any{
+		"record": test_signed_record(t, key, next, []string{"/ip4/192.0.2.81/tcp/1443"}, 1),
 	}})
-	if peer_record_envelope(subject) != nil {
-		t.Error("THE POINT: a record for a peer refused admission was kept in memory")
+	if !peer_held(next) || peer_record_envelope(next) == nil {
+		t.Error("a relayed record at the ceiling was refused")
 	}
-	if found, _ := db_open("db/peers.db").exists("select 1 from records where id=?", subject); found {
-		t.Error("a record for a peer refused admission was written to peers.db")
+	if peer_held(first) || peer_record_envelope(first) != nil {
+		t.Error("THE POINT: the stranger displaced kept its record")
 	}
-	if record_answered(subject) {
-		t.Error("a record for a peer refused admission took an entry in the suppression map")
-	}
-	if peer_held(subject) {
-		t.Error("a peer refused admission was registered")
+	if found, _ := db_open("db/peers.db").exists("select 1 from records where id=?", first); found {
+		t.Error("the stranger displaced kept its record in peers.db")
 	}
 }
 
@@ -394,7 +419,7 @@ func TestPeerRecordEventRestoresAnUnheldPeer(t *testing.T) {
 
 	subject, key := test_host(t)
 	record := test_signed_record(t, key, subject, []string{"/ip4/192.0.2.82/tcp/1443"}, 5)
-	if !peer_record_apply(subject, record) {
+	if !peer_record_apply(subject, record, subject) {
 		t.Fatal("seed record rejected")
 	}
 	peers_lock.Lock()

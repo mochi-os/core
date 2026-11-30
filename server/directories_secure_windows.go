@@ -18,8 +18,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
+	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
@@ -60,49 +64,10 @@ func directories_guard() {
 // directory, down to SYSTEM, Administrators, the account the server runs as
 // and the account the installed Mochi service runs as (directories_descriptor).
 // contents says what a first lock does with what is beneath dir: the cache's
-// is cleared, the data directory's replaced, and that of a directory within
-// the data directory left as it is (directories_contents). report, when it is
-// set, is called every few seconds while the lock works (directories_pending).
-//
-// Every directory from the volume's root down to dir is opened through the one
-// above it, as itself, and judged first (directories_walk), and a missing one
-// is made by the server, so no account but a trusted one can put a junction
-// anywhere on the way; a volume's or a share's root is refused. The lock is
-// set through the handle the walk opened and judged dir by, so it lands on
-// that directory whatever has happened to its name since.
-//
-// When dir already carries the lock, an ordinary start, only its top level is
-// judged (directories_check): below a locked directory only the accounts its
-// DACL names, and any a trusted account has named on an entry since, can add
-// anything. directories_marker is made when it is missing, and what an
-// interrupted replacement left is finished (directories_recover).
-//
-// Otherwise the lock goes on first, before anything beneath is judged, so a
-// refusal leaves dir locked and no other account can go on adding to it
-// while the operator looks. It goes on as directories_unfinished's DACL, which
-// marks it unfinished, and the next start does all its work again whatever
-// stopped it, a crash during the propagation included. Then the marker is
-// made, dir judged again, and the whole tree below judged (directories_tree):
-// the lock replaces only what a DACL inherits, so an entry another account
-// made keeps the owner and entries of its own through it, and is refused.
-// Only once the work is done does dir carry the lock's own DACL.
-//
-// Nor does the lock take back a handle an account opened before it, since
-// Windows checks access only when a handle is opened. So a first lock
-// (directories_first), of a directory never locked or one whose lock did not
-// finish, leaves nothing beneath dir that such a handle reaches. The cache is
-// cleared (directories_empty): everything in it but the marker is deleted, and
-// the server fetches or makes it again. The data directory's contents are
-// replaced by new objects made under the lock: what an interrupted
-// replacement left is finished, then each entry directly in dir is put aside
-// under its name with directories_suffix (directories_aside) and moved into a
-// new object of its own name (directories_recover), each file copied and each
-// directory made again, so such a handle reaches only what the server leaves
-// behind and deletes. The tree is then judged again. Clearing judges nothing
-// first: it deletes each entry as itself, following nothing. A directory
-// within the data directory is left as it is. dir itself keeps its object,
-// and is never empty once locked, so a handle to it from before the lock
-// cannot make it a junction.
+// is cleared, the data directory's carried into a new directory, and that of
+// a directory within the data directory left as it is (directories_contents).
+// A lock asked to stop meanwhile ends at the next step it can stop at, which
+// a later start finishes (directories_stopped).
 //
 // Every run locks, as the service, under another service wrapper or from a
 // console. Naming the service's account as well as its own keeps a run as an
@@ -116,7 +81,7 @@ func directories_guard() {
 // <Permission> and the WiX-only <PermissionEx>. This is the Windows
 // counterpart of the UMask=0077 / chmod go-rwx the Linux packaging applies to
 // the same tree.
-func directories_secure(dir string, contents directories_contents, report func()) (bool, error) {
+func directories_secure(dir string, contents directories_contents) (bool, error) {
 	if dir == "" {
 		return true, nil
 	}
@@ -124,90 +89,889 @@ func directories_secure(dir string, contents directories_contents, report func()
 	if err != nil {
 		return false, err
 	}
+	return directories_lock(dir, contents, accounts, trust)
+}
+
+// directories_lock is directories_secure for accounts, the accounts the lock
+// names, and trust, what its checks trust.
+//
+// Every directory from the volume's root down to the one holding dir is opened
+// through the one above it, as itself, and judged first (directories_reach),
+// and a missing one is made by the server, so no account but a trusted one can
+// put a junction anywhere on the way; a volume's or a share's root is refused.
+// dir is opened through the handle of the directory holding it, kept open, and
+// judged (directories_summit); so, before anything is changed, are a directory
+// Windows keeps for itself or its users (directories_system), and a cache that
+// is or holds the data directory or mochi.conf's (directories_overlap). It is
+// then locked, made locked, or replaced (directories_settle), always through
+// handles, so the lock lands on the object judged whatever has happened to its
+// name since; and the walk to it is made again, and must reach what was locked
+// (directories_same).
+func directories_lock(dir string, contents directories_contents, accounts []string, trust *directories_trust) (bool, error) {
+	protected, err := directories_fasten(dir, contents, accounts, trust)
+	// What the server moved out refuses the start, named all at once, with
+	// whatever else refused it; the next start goes ahead without it.
+	if errors.Is(err, directories_evicted) && len(trust.moved) > 0 {
+		err = nil
+	}
+	err = directories_announced(err, trust)
+	trust.release()
+	return protected, err
+}
+
+// directories_fasten is directories_lock, but for naming what it moved out.
+func directories_fasten(dir string, contents directories_contents, accounts []string, trust *directories_trust) (bool, error) {
 	absolute, err := filepath.Abs(dir)
 	if err != nil {
 		return false, fmt.Errorf("resolve %s: %w", dir, err)
 	}
 	key := directories_key(dir)
-	stop := directories_pending(report)
-	defer stop()
-	handle, object, err := directories_walk(absolute, key, true, windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY, trust)
+	// What is not the server's is moved out beside the data or cache
+	// directory, the data directory for a directory within it.
+	trust.kept = absolute
+	if contents == directories_within && data_dir != "" {
+		if data, err := filepath.Abs(data_dir); err == nil {
+			trust.kept = data
+		}
+	}
+	way, err := directories_reach(absolute, key, true, false, 0, trust)
 	if err != nil {
 		return false, err
 	}
-	defer windows.CloseHandle(handle)
-	if !object.persistent {
-		return false, nil
+	defer windows.CloseHandle(way.handle)
+	if !way.object.persistent {
+		return false, directories_unlockable(way, absolute, key, trust)
 	}
-	dacl, target, err := directories_parse(directories_descriptor(accounts...))
+	// Moves an earlier start made beside it but stopped before it named are
+	// named with this start's.
+	if contents != directories_within {
+		directories_recall(way.handle, way.path, way.name, trust)
+	}
+	top, object, found, err := directories_summit(way, absolute, key, contents, trust)
 	if err != nil {
 		return false, err
 	}
-	if directories_locked(object, target) {
-		if err := directories_check(handle, absolute, trust); err != nil {
-			return false, err
-		}
-		if err := directories_keep(handle, absolute); err != nil {
-			return false, err
-		}
-		if err := directories_recover(handle, absolute, trust); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	unfinished, _, err := directories_parse(directories_unfinished(accounts...))
-	if err != nil {
-		return false, err
-	}
-	first := directories_first(object)
-	clearing := first && contents == directories_clear
-	replacing := first && contents == directories_replace
-	if err := directories_set(handle, absolute, unfinished); err != nil {
-		return false, err
-	}
-	if err := directories_same(handle, absolute, key, trust); err != nil {
-		return false, err
-	}
-	if err := directories_keep(handle, absolute); err != nil {
-		return false, err
-	}
-	again, err := directories_examine(handle, trust)
-	if err != nil {
-		return false, fmt.Errorf("read %s: %w", absolute, err)
-	}
-	if err := directories_component(absolute, key, again, "", directories_object{}, trust.accounts, trust.owners); err != nil {
-		return false, err
-	}
-	if !clearing {
-		if err := directories_tree(handle, absolute, trust); err != nil {
-			return false, err
-		}
-	}
-	if clearing || replacing {
-		if clearing {
-			err = directories_empty(handle, absolute)
-		} else {
-			err = directories_replacement(handle, absolute, trust)
+	if found {
+		err = directories_system(top, absolute, key)
+		if err == nil && contents == directories_clear {
+			err = directories_overlap(top, absolute, trust)
 		}
 		if err != nil {
-			return false, err
-		}
-		if err := directories_tree(handle, absolute, trust); err != nil {
+			windows.CloseHandle(top)
 			return false, err
 		}
 	}
-	if err := directories_set(handle, absolute, dacl); err != nil {
+	top, err = directories_settle(way, top, object, found, absolute, key, contents, accounts, trust)
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	defer windows.CloseHandle(top)
+	return true, directories_same(top, absolute, key, trust)
+}
+
+// directories_securing is what dir is opened with to be locked: what it is
+// judged by, FILE_LIST_DIRECTORY and WRITE_DAC. DELETE, which a rename needs,
+// is asked for only when the directory is to be replaced (directories_swap),
+// since a process that holds it open without sharing deletion would
+// otherwise stop every start.
+const directories_securing = directories_reading | windows.FILE_LIST_DIRECTORY | windows.WRITE_DAC
+
+// directories_unlockable opens dir, named way.name in the directory way has
+// open, or makes it when it is missing, on a volume that keeps no access
+// control lists, and judges it as directories_locking does: there nothing is
+// locked, but a junction is still refused.
+func directories_unlockable(way directories_way, dir, key string, trust *directories_trust) error {
+	handle, _, err := directories_make(way.handle, way.name, directories_reading, directories_sharing, nil)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	defer windows.CloseHandle(handle)
+	object, err := directories_examine(handle, trust)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	return directories_locking(dir, key, object, way.path, way.object, trust.accounts, trust.owners)
+}
+
+// directories_refused is the refusal for dir, the directory the server keeps,
+// named way.name in the directory way has open, when Windows denies the server
+// opening it, err, judged by what the listing of the directory holding it
+// says it is, never through it: a junction or link, which the account that
+// made it may replace with another, is refused naming no command
+// (directories_replaceable); anything else may hold what the server keeps,
+// and is never removed: a server run as an account every lock grants full
+// control moves it out whole itself, since Mochi did not lock it, so the
+// next start makes a new one locked (directories_evict), but only from the
+// server's own default path (directories_default), since what it holds
+// cannot be read to tell it from another account's own directory a setting
+// names by mistake, and never when it is or holds what Windows or another
+// program keeps (directories_spared); any other server is told to run as
+// one (directories_unreached).
+func directories_refused(way directories_way, dir, key string, contents directories_contents, err error, trust *directories_trust) error {
+	if attributes, listed := directories_attributes(way.handle, way.name, dir); listed && attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return directories_replaceable(dir, key)
+	}
+	if !trust.elevated {
+		return directories_unreached(dir, err)
+	}
+	alien := &directories_alien{path: dir, reason: directories_denied(err), restore: true}
+	if err := directories_spared(way, 0, dir, key, contents, trust); err != nil {
+		return err
+	}
+	if !directories_default(dir, key) {
+		return directories_unmovable(alien, key)
+	}
+	top, opened := directories_relative(way.handle, way.name, directories_relocating, windows.FILE_OPEN, 0)
+	if opened != nil {
+		return directories_unmoved(alien, opened, directories_held(opened), directories_forbidden(opened))
+	}
+	defer windows.CloseHandle(top)
+	return directories_evict(top, way.name, alien, trust)
+}
+
+// directories_spared refuses dir, the directory the [directories] setting key
+// names, way.name in the directory way has open, before it is moved out,
+// which would take a directory from Windows or another program: one Windows
+// keeps for itself or its users, or Mochi's in Program Files
+// (directories_reserved), and a cache that is or holds the data directory or
+// mochi.conf's (directories_overlapping). It is judged by the final name
+// Windows gives what top has open, or, with top 0, what an open asking only
+// for FILE_READ_ATTRIBUTES, which the directory holding it grants, reaches,
+// or, when even that is refused, the final name of the directory holding it
+// with way.name.
+func directories_spared(way directories_way, top windows.Handle, dir, key string, contents directories_contents, trust *directories_trust) error {
+	if top == 0 {
+		node, err := directories_relative(way.handle, way.name, windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN, 0)
+		if err == nil {
+			defer windows.CloseHandle(node)
+			top = node
+		}
+	}
+	final, err := "", error(nil)
+	if top != 0 {
+		final, err = directories_final(top)
+	} else if final, err = directories_final(way.handle); err == nil {
+		final = directories_join(final, way.name)
+	}
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	if err := directories_reserved(dir, key, final, directories_known()); err != nil {
+		return err
+	}
+	if contents == directories_clear {
+		return directories_covers(dir, final, trust)
+	}
+	return nil
+}
+
+// directories_default reports whether dir is the directory the [directories]
+// setting key names when mochi.conf does not set it, under %ProgramData%,
+// which no setting names by mistake: the installed layout's own.
+func directories_default(dir, key string) bool {
+	if key != "data" && key != "cache" {
+		return false
+	}
+	shared, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	if err != nil {
+		return false
+	}
+	own, err := directories_long(filepath.Join(shared, "Mochi", key))
+	if err != nil {
+		return false
+	}
+	given, err := directories_long(dir)
+	return err == nil && strings.EqualFold(own, given)
+}
+
+// directories_movable reports whether dir, the directory the [directories]
+// setting key names, open as top, refused as another account's, may be moved
+// out: a setting may name another account's own directory by mistake,
+// holding its documents, so only one at the server's own default path
+// (directories_default), or one holding nothing but names the server writes
+// there (directories_written), listed through top, is. One that cannot be
+// listed cannot be known to be either, and is not.
+func directories_movable(top windows.Handle, dir, key string) bool {
+	if directories_default(dir, key) {
+		return true
+	}
+	listed, err := directories_list(top, dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range listed {
+		if !directories_written(key, entry.name) {
+			return false
+		}
+	}
+	return true
+}
+
+// directories_watch takes Ctrl+C in a console, and Ctrl+Break, while the
+// directories are locked: the first ends the lock at its next step
+// (directories_stopping), as a service's stop does, and gives the signal back
+// to Windows, so a second ends the process at once, as it would have. Its
+// answer, called once the directories are locked, stops the watch, gives the
+// signals back, and reports whether one was taken.
+func directories_watch() func() bool {
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	ended, watched := make(chan struct{}), make(chan struct{})
+	taken := false
+	go func() {
+		defer close(watched)
+		select {
+		case <-interrupts:
+			taken = true
+			directories_stopping.Store(true)
+			signal.Stop(interrupts)
+		case <-ended:
+		}
+	}()
+	return func() bool {
+		close(ended)
+		<-watched
+		signal.Stop(interrupts)
+		return taken
+	}
+}
+
+// directories_evicted is what a judgement of the directory the server keeps
+// answers once it has moved that directory out (directories_evict): the
+// start is refused naming what it moved (directories_lock), and the next one
+// makes a new directory, locked.
+var directories_evicted = errors.New("the directory the server keeps was moved out")
+
+// directories_evict moves out top, the directory the server keeps, open with
+// DELETE, named name, refused as alien, into a directory of its own beside it
+// (directories_expel), answering directories_evicted, or why it could not.
+// The move, the last expel recorded, is marked as the directory itself, so
+// the refusal says the next start makes it again (directories_recovering).
+func directories_evict(top windows.Handle, name string, alien *directories_alien, trust *directories_trust) error {
+	if err := directories_expel(top, name, alien, trust); err != nil {
+		return err
+	}
+	trust.moved[len(trust.moved)-1].top = true
+	return directories_evicted
+}
+
+// directories_summit opens dir, named way.name in the directory way has open,
+// relative to it, as itself, with directories_securing, and judges it
+// (directories_topmost, saying whether contents has a first lock replace
+// it); found is false, and nothing opened, when it is missing.
+func directories_summit(way directories_way, dir, key string, contents directories_contents, trust *directories_trust) (windows.Handle, directories_object, bool, error) {
+	top, err := directories_relative(way.handle, way.name, directories_securing, windows.FILE_OPEN, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, directories_object{}, false, nil
+	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return 0, directories_object{}, false, directories_refused(way, dir, key, contents, err, trust)
+	}
+	if err != nil {
+		return 0, directories_object{}, false, directories_opening(dir, err)
+	}
+	object, err := directories_examine(top, trust)
+	if err != nil {
+		err = fmt.Errorf("read %s: %w", dir, err)
+	} else {
+		err = directories_topmost(dir, key, object, way.path, way.object, contents != directories_within, trust.accounts, trust.owners)
+	}
+	// One another account made is never taken as the server's: it is moved
+	// out whole, claimed as the object judged, so the next start makes a new
+	// one locked, when it may be moved at all.
+	var usurper *directories_usurper
+	if errors.As(err, &usurper) && usurper.path == dir {
+		err = directories_displace(way, top, dir, key, contents, usurper, trust)
+	}
+	if err != nil {
+		windows.CloseHandle(top)
+		return 0, directories_object{}, false, err
+	}
+	return top, object, true, nil
+}
+
+// directories_displace moves out dir, the directory the server keeps, named
+// way.name in the directory way has open, open as top, which usurper says
+// another account made (directories_evict), claimed again as the object top
+// has open, with directories_relocating alone: only after what Windows or
+// another program keeps is refused (directories_spared), and only when it
+// cannot be another account's own (directories_movable); one that may be is
+// refused with no command, naming its owner, and left as it is.
+func directories_displace(way directories_way, top windows.Handle, dir, key string, contents directories_contents, usurper *directories_usurper, trust *directories_trust) error {
+	alien := &directories_alien{path: dir, reason: "is owned by " + usurper.made + ", " + directories_owners, made: usurper.made, restore: true}
+	if err := directories_spared(way, top, dir, key, contents, trust); err != nil {
+		return err
+	}
+	if !directories_movable(top, dir, key) {
+		return directories_unmovable(alien, key)
+	}
+	identifier, err := directories_identify(top)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	claimed, err := directories_claim(way.handle, way.name, dir, identifier, directories_relocating)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(claimed)
+	return directories_evict(claimed, way.name, alien, trust)
+}
+
+// directories_settle locks dir, open as top when found is true and otherwise
+// to be made as way.name in the directory way has open, read as object, and
+// returns the handle of the directory then at its name, which the caller
+// closes; top is closed or returned.
+//
+// When dir already carries the lock, an ordinary start, only its top level is
+// judged (directories_ordinary): below a locked directory only the accounts
+// its DACL names, and any a trusted account has named on an entry since, can
+// add anything. A missing one is made with the lock's descriptor, so it is
+// locked from the start. A directory never locked (directories_unlocked), the
+// data directory or the cache, is replaced by a new one made locked
+// (directories_swap): the lock does not take back a handle an account opened
+// before it, since Windows checks access only when a handle is opened, so
+// nothing such a handle reaches may hold what the server keeps from now on.
+// Before any of that, the directory holding it is looked through for what an
+// interrupted first lock left (directories_survey): a new directory found
+// while the old one is still there, or in place of a missing one, is the one
+// the lock goes on with, and the new directory renamed into place carries its
+// own mark, and has its lock finished (directories_begin). Any other
+// directory, and a directory within the data directory, is re-locked in place
+// (directories_relock).
+func directories_settle(way directories_way, top windows.Handle, object directories_object, found bool, dir, key string, contents directories_contents, accounts []string, trust *directories_trust) (windows.Handle, error) {
+	fail := func(err error) (windows.Handle, error) {
+		if found {
+			windows.CloseHandle(top)
+		}
+		return 0, err
+	}
+	descriptor, dacl, target, err := directories_parse(directories_descriptor(accounts...))
+	if err != nil {
+		return fail(err)
+	}
+	if found && directories_locked(object, target) {
+		if err := directories_ordinary(top, dir, key, trust); err != nil {
+			return fail(err)
+		}
+		return top, nil
+	}
+	replaced := contents != directories_within
+	if found && replaced && directories_unlocked(object) {
+		// Claimed before anything is looked for or made, so a second process
+		// locking it at once is refused here, and one new directory at most is
+		// ever made for it, the claim ending with the process however it ends.
+		identifier, err := directories_identify(top)
+		if err != nil {
+			return fail(fmt.Errorf("read %s: %w", dir, err))
+		}
+		old, err := directories_claim(way.handle, way.name, dir, identifier, directories_securing|windows.DELETE)
+		if err != nil {
+			return fail(err)
+		}
+		windows.CloseHandle(top)
+		top = old
+	}
+	var remnants directories_remnants
+	if replaced && (!found || directories_first(object)) {
+		if remnants, err = directories_survey(way, trust); err != nil {
+			return fail(err)
+		}
+	}
+	successor, called := remnants.successor, remnants.called
+	// The data directory carrying an old directory's mark, or, missing, an
+	// old one renamed aside or anything named as a new one beside it, says a
+	// new one holds what was carried out of it: with none the server takes
+	// for its own, nothing is made in its place, which would leave what was
+	// carried behind. The cache carries nothing.
+	mark := directories_marked(object)
+	if successor == 0 && contents != directories_clear && (found && (mark == directories_discarding || mark == directories_discarded) || !found && len(remnants.discarded)+len(remnants.unclaimed) > 0) {
+		return fail(directories_stranded(dir, remnants.unclaimed, found && mark == directories_discarding))
+	}
+	switch {
+	case successor != 0 && !found:
+		if err := directories_rename(successor, way.handle, way.name); err != nil {
+			err = directories_placing(way, called, dir, err, trust)
+			windows.CloseHandle(successor)
+			return 0, err
+		}
+		if err := directories_sweep(way, remnants.discarded, descriptor, trust); err != nil {
+			windows.CloseHandle(successor)
+			return 0, err
+		}
+		return directories_begin(successor, dir, key, descriptor, dacl, target, trust)
+	case successor != 0 && directories_unlocked(object):
+		if err := directories_sweep(way, remnants.discarded, descriptor, trust); err != nil {
+			windows.CloseHandle(successor)
+			return fail(err)
+		}
+		return directories_swap(way, top, successor, called, dir, key, contents, accounts, trust)
+	case successor != 0:
+		windows.CloseHandle(successor) // the lock it was made for went on with another
+	}
+	if err := directories_sweep(way, remnants.discarded, descriptor, trust); err != nil {
+		return fail(err)
+	}
+	if !found {
+		made, created, err := directories_make(way.handle, way.name, directories_securing, directories_sharing, descriptor)
+		if err == nil && !created {
+			windows.CloseHandle(made)
+			err = fmt.Errorf("%s was made by another process as the server made it; start Mochi again", dir)
+		}
+		if err == nil {
+			if err = directories_rejudge(way, key, trust); err == nil {
+				err = directories_ordinary(made, dir, key, trust)
+			}
+			if err != nil {
+				windows.CloseHandle(made)
+			}
+		}
+		if err != nil {
+			return 0, err
+		}
+		return made, nil
+	}
+	if err := directories_step(); err != nil {
+		return fail(err)
+	}
+	if replaced && directories_unlocked(object) {
+		called = way.name + directories_successor + directories_unique()
+		fresh := directories_join(way.path, called)
+		initial, _, _, err := directories_parse(directories_unfinished(directories_initial, accounts...))
+		if err != nil {
+			return fail(err)
+		}
+		made, created, err := directories_make(way.handle, called, directories_securing|windows.DELETE, directories_claiming, initial)
+		if err == nil && !created {
+			windows.CloseHandle(made)
+			err = fmt.Errorf("%s was made by another process as the server made it; start Mochi again", fresh)
+		}
+		if err != nil {
+			return fail(fmt.Errorf("create %s: %w", fresh, err))
+		}
+		if _, err := directories_keep(made, fresh, trust); err != nil {
+			windows.CloseHandle(made)
+			return fail(err)
+		}
+		if err := directories_rejudge(way, key, trust); err != nil {
+			windows.CloseHandle(made)
+			return fail(err)
+		}
+		return directories_swap(way, top, made, called, dir, key, contents, accounts, trust)
+	}
+	if directories_marked(object) == directories_initial {
+		return directories_begin(top, dir, key, descriptor, dacl, target, trust)
+	}
+	if err := directories_relock(top, dir, key, accounts, descriptor, dacl, target, trust); err != nil {
+		return fail(err)
+	}
+	return top, nil
+}
+
+// directories_ordinary judges dir, open as top and carrying the lock already,
+// as an ordinary start does: its top level (directories_check) and its marker
+// (directories_keep). A marker made again leaves dir empty for a moment, so
+// dir is then judged again, refusing it if it has been made a junction
+// meanwhile.
+func directories_ordinary(top windows.Handle, dir, key string, trust *directories_trust) error {
+	if err := directories_check(top, dir, trust); err != nil {
+		return err
+	}
+	remade, err := directories_keep(top, dir, trust)
+	if err != nil || !remade {
+		return err
+	}
+	again, err := directories_examine(top, trust)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	return directories_locking(dir, key, again, "", directories_object{}, trust.accounts, trust.owners)
+}
+
+// directories_relock locks dir, open as top, in place, a re-lock, which
+// replaces nothing: the lock goes on first, before anything beneath is judged,
+// so a refusal leaves dir locked and no other account can go on adding to it
+// while the operator looks. It goes on as directories_unfinished's DACL with
+// a re-lock's mark, and the next start does it all again whatever stopped it,
+// a crash during the propagation included. Then the marker is made at once,
+// dir judged again, and the whole tree below judged (directories_tree): the
+// lock replaces only what a DACL inherits, so an entry another account made
+// keeps the owner and entries of its own through it, and is refused. Only
+// once that is done does dir carry the lock's own DACL (directories_finish).
+func directories_relock(top windows.Handle, dir, key string, accounts []string, descriptor *windows.SECURITY_DESCRIPTOR, dacl *windows.ACL, target []directories_rule, trust *directories_trust) error {
+	_, unfinished, _, err := directories_parse(directories_unfinished(directories_renewal, accounts...))
+	if err != nil {
+		return err
+	}
+	if err := directories_step(); err != nil {
+		return err
+	}
+	if err := directories_set(top, dir, unfinished); err != nil {
+		return err
+	}
+	if _, err := directories_keep(top, dir, trust); err != nil {
+		return err
+	}
+	again, err := directories_examine(top, trust)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	if err := directories_locking(dir, key, again, "", directories_object{}, trust.accounts, trust.owners); err != nil {
+		return err
+	}
+	if err := directories_tree(top, dir, nil, trust); err != nil {
+		return err
+	}
+	return directories_finish(top, dir, descriptor, dacl, target, trust)
+}
+
+// directories_begin finishes the lock of dir, a new directory a first lock
+// made and put in place, open as top, which carries that lock's mark: the
+// marker made, its top level and its tree judged, though only the server has
+// put anything there, and the lock's own DACL set (directories_finish). top
+// may be claimed (directories_claim), held without sharing its deletion: it is
+// opened again through itself, sharing everything, and closed, so nothing the
+// lock's last step may open of it again, as SetSecurityInfo can, meets a hold
+// of the server's own. It returns the handle it finished the lock through, or
+// nothing on a failure; top is closed either way.
+func directories_begin(top windows.Handle, dir, key string, descriptor *windows.SECURITY_DESCRIPTOR, dacl *windows.ACL, target []directories_rule, trust *directories_trust) (windows.Handle, error) {
+	shared, err := directories_again(top, directories_securing, directories_sharing)
+	windows.CloseHandle(top)
+	if err != nil {
+		return 0, directories_opening(dir, err)
+	}
+	top = shared
+	_, err = directories_keep(top, dir, trust)
+	if err == nil {
+		err = directories_check(top, dir, trust)
+	}
+	if err == nil {
+		err = directories_tree(top, dir, nil, trust)
+	}
+	if err == nil {
+		err = directories_finish(top, dir, descriptor, dacl, target, trust)
+	}
+	if err != nil {
+		windows.CloseHandle(top)
+		return 0, err
+	}
+	return top, nil
+}
+
+// directories_remnants is what an interrupted first lock left beside the
+// directory it was replacing (directories_survey): successor, the new
+// directory, claimed, named called, or 0; discarded, the old directories,
+// emptied of what the server keeps, to be deleted once the new one is in
+// place; and unclaimed, entries named as new directories that are not the
+// server's, or that it cannot read, with who made each.
+type directories_remnants struct {
+	successor windows.Handle
+	called    string
+	discarded []directories_remnant
+	unclaimed []directories_claimant
+}
+
+// directories_remnant is an old directory a survey found: its name, and the
+// object it was, which is all that is deleted by that name.
+type directories_remnant struct {
+	name       string
+	identifier directories_identifier
+}
+
+// directories_survey looks through the directory way has open, which holds
+// the directory the server keeps named way.name, for what a first lock
+// interrupted there left (directories_leftover), and returns it
+// (directories_remnants). Each is opened first to be read alone, asking
+// nothing another process's open could stop, so a look-alike another account
+// made and holds open blocks nothing; only the new directory is opened again,
+// by its name, claimed, and must be the object read. Nothing is deleted here:
+// the old directories are deleted after the new one is put in place
+// (directories_sweep).
+func directories_survey(way directories_way, trust *directories_trust) (directories_remnants, error) {
+	var remnants directories_remnants
+	listed, err := directories_enumerate(way.handle, way.path)
+	if err != nil {
+		return remnants, err
+	}
+	for _, entry := range listed {
+		lowered, stem := strings.ToLower(entry.name), strings.ToLower(way.name)
+		successor := strings.HasPrefix(lowered, stem+directories_successor)
+		if !successor && !strings.HasPrefix(lowered, stem+directories_aside) {
+			continue
+		}
+		object, identifier, err := directories_inspect(way.handle, entry.name, trust)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // removed since it was listed
+		}
+		kind := directories_unrelated
+		if err == nil {
+			kind = directories_leftover(entry.name, way.name, object, trust.owners)
+		}
+		switch {
+		case kind == directories_new && remnants.successor == 0:
+			path := directories_join(way.path, entry.name)
+			if remnants.successor, err = directories_claim(way.handle, entry.name, path, identifier, directories_securing|windows.DELETE); err != nil {
+				return remnants, err
+			}
+			remnants.called = entry.name
+		case kind == directories_old:
+			remnants.discarded = append(remnants.discarded, directories_remnant{name: entry.name, identifier: identifier})
+		case kind == directories_unrelated && successor:
+			made := ""
+			if err == nil {
+				made = directories_proprietor(object.owner, object.account)
+			}
+			remnants.unclaimed = append(remnants.unclaimed, directories_claimant{path: directories_join(way.path, entry.name), made: made})
+		}
+	}
+	return remnants, nil
+}
+
+// directories_sweep deletes each old directory discarded names in the
+// directory way has open, claimed again as the object the survey read, with
+// everything in it (directories_purge), each directory below sealed with
+// sealed's DACL before it is listed, so nothing more can be made in it by
+// name while it is cleared.
+func directories_sweep(way directories_way, discarded []directories_remnant, sealed *windows.SECURITY_DESCRIPTOR, trust *directories_trust) error {
+	for _, remnant := range discarded {
+		if err := directories_step(); err != nil {
+			return err
+		}
+		path := directories_join(way.path, remnant.name)
+		old, err := directories_claim(way.handle, remnant.name, path, remnant.identifier, directories_reading|windows.FILE_LIST_DIRECTORY|windows.DELETE)
+		if err == nil {
+			err = directories_purge(old, path, sealed, trust)
+			windows.CloseHandle(old)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// directories_inspect reads name, an entry of the directory parent has open,
+// through a handle of its own that asks only what it is judged by
+// (directories_examine), and the identifier of the object it is.
+func directories_inspect(parent windows.Handle, name string, trust *directories_trust) (directories_object, directories_identifier, error) {
+	handle, err := directories_relative(parent, name, directories_reading, windows.FILE_OPEN, 0)
+	if err != nil {
+		return directories_object{}, directories_identifier{}, err
+	}
+	defer windows.CloseHandle(handle)
+	object, err := directories_examine(handle, trust)
+	if err != nil {
+		return directories_object{}, directories_identifier{}, err
+	}
+	identifier, err := directories_identify(handle)
+	return object, identifier, err
+}
+
+// directories_claim opens name, at path in the directory parent has open,
+// again, with access, sharing all but deleting (directories_claiming), and
+// refuses it unless it is the object identifier names: one put in its place
+// since is not the one judged. While the handle is open, no other process can
+// open it to rename or delete it, nor can it be claimed again, and another
+// process that holds it open to do either refuses the claim, another start
+// of Mochi included (directories_contended); one being deleted is held until
+// a restart (directories_opening).
+func directories_claim(parent windows.Handle, name, path string, identifier directories_identifier, access uint32) (windows.Handle, error) {
+	handle, err := directories_create(parent, name, access, windows.FILE_OPEN, 0, directories_claiming, nil)
+	if directories_held(err) && !errors.Is(err, windows.STATUS_DELETE_PENDING) && !errors.Is(err, windows.ERROR_DELETE_PENDING) {
+		return 0, directories_contended(path, err)
+	}
+	if err != nil {
+		return 0, directories_opening(path, err)
+	}
+	found, err := directories_identify(handle)
+	if err != nil {
+		windows.CloseHandle(handle)
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	if found != identifier {
+		windows.CloseHandle(handle)
+		return 0, fmt.Errorf("%s was replaced while it was examined; start Mochi again", path)
+	}
+	return handle, nil
+}
+
+// directories_swap replaces dir, a directory the server keeps that was never
+// locked, open as old, claimed (directories_claim), whose name is way.name in
+// the directory way has open, with successor, the new directory a first lock
+// made beside it, named called, claimed too, locked as it was made and holding
+// the marker, so that no handle another account opened before the lock, to
+// dir or to anything in it, reaches what the server keeps from now on.
+//
+// dir is given directories_unfinished's DACL with the old directory's mark, on
+// itself alone, protected, so no other account can open it by name; nothing
+// is passed down, so each file below keeps the entries it had before the lock,
+// inherited ones too. For the data directory each directory below is then
+// judged and given the lock's DACL on itself alone, and each file judged by
+// the entries it brought (directories_tree), so one moved in from a tree that
+// let other accounts change it is refused here, at every start until it is
+// put right, and what dir holds is carried into successor as new objects
+// (directories_emptied); the cache's is not, and goes with dir. dir is then
+// given the mark of an old directory emptied of what the server keeps, the
+// only one by which a start finds it to delete, renamed aside, to way.name
+// and directories_aside, successor put at way.name, and dir, with anything
+// another account put there meanwhile through a handle opened before, cleared
+// and deleted (directories_purge).
+// successor's lock is then finished (directories_begin), and it returned. A
+// start interrupted at any point is finished by the next
+// (directories_survey): dir and successor carry their marks, and each entry
+// is in one of them, or, for a file, in both, the copy deleted and made again
+// since it is not known to be whole. old is closed, and successor closed or
+// returned.
+func directories_swap(way directories_way, old, successor windows.Handle, called, dir, key string, contents directories_contents, accounts []string, trust *directories_trust) (windows.Handle, error) {
+	fresh := directories_join(way.path, called)
+	descriptor, dacl, target, err := directories_parse(directories_descriptor(accounts...))
+	var discarding, discarded *windows.SECURITY_DESCRIPTOR
+	if err == nil {
+		discarding, _, _, err = directories_parse(directories_unfinished(directories_discarding, accounts...))
+	}
+	if err == nil {
+		discarded, _, _, err = directories_parse(directories_unfinished(directories_discarded, accounts...))
+	}
+	if err == nil {
+		err = directories_seal(old, dir, discarding)
+	}
+	if err == nil && contents == directories_replace {
+		if err = directories_tree(old, dir, descriptor, trust); err == nil {
+			err = directories_emptied(old, dir, successor, fresh, trust)
+		}
+	}
+	if err == nil {
+		err = directories_step()
+	}
+	if err == nil {
+		err = directories_seal(old, dir, discarded)
+	}
+	aside := way.name + directories_aside + directories_unique()
+	if err == nil {
+		// dir is the server's own, marked: a denied rename is something held
+		// open in it, never what is not the server's.
+		if err = directories_rename(old, way.handle, aside); errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			err = directories_inhabited(dir, err)
+		} else if err != nil {
+			err = directories_renamed(way, way.name, dir, err, trust)
+		}
+	}
+	if err == nil {
+		if err = directories_rename(successor, way.handle, way.name); err != nil {
+			err = directories_placing(way, called, dir, err, trust)
+		}
+	}
+	if err == nil {
+		err = directories_purge(old, directories_join(way.path, aside), descriptor, trust)
+	}
+	windows.CloseHandle(old)
+	if err != nil {
+		windows.CloseHandle(successor)
+		return 0, err
+	}
+	return directories_begin(successor, dir, key, descriptor, dacl, target, trust)
+}
+
+// directories_placing is the refusal for err, met putting the new directory
+// called in the directory way has open in place of dir: another process made
+// an entry at dir meanwhile (directories_taken), or directories_failure's.
+func directories_placing(way directories_way, called, dir string, err error, trust *directories_trust) error {
+	if errors.Is(err, fs.ErrExist) {
+		return directories_taken(dir, directories_join(way.path, called))
+	}
+	return directories_renamed(way, called, directories_join(way.path, called), err, trust)
+}
+
+// directories_renamed is the refusal for err, met renaming name, at path in
+// the directory way has open: a rename opens that directory again to change
+// it, so another process that holds it open without sharing writing stops the
+// rename, and the refusal then names that directory (directories_busy), not
+// the one renamed; anything else is directories_failure's.
+func directories_renamed(way directories_way, name, path string, err error, trust *directories_trust) error {
+	if directories_held(err) {
+		probe, failed := directories_again(way.handle, directories_write|directories_append, directories_sharing)
+		if failed == nil {
+			windows.CloseHandle(probe)
+		} else if directories_held(failed) {
+			return directories_busy(way.path, err, "renaming what it holds")
+		}
+	}
+	return directories_failure(way.handle, name, path, "rename", err, trust)
+}
+
+// directories_emptied carries everything old, open as dir, holds into
+// successor, open as fresh, as new objects (directories_move), passing over
+// nothing by its name: a marker there is copied over successor's own, and a
+// directory named as the marker is refused where successor's marker is
+// (directories_fresh), rather than left to be deleted with old.
+func directories_emptied(old windows.Handle, dir string, successor windows.Handle, fresh string, trust *directories_trust) error {
+	listed, err := directories_list(old, dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range listed {
+		if err := directories_step(); err != nil {
+			return err
+		}
+		path := directories_join(dir, entry.name)
+		if err := directories_dispose(old, entry.name, path, directories_move(old, entry.name, path, successor, entry.name, directories_join(fresh, entry.name), trust), trust); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// directories_purge deletes everything below handle, a directory open as path
+// with DELETE and FILE_LIST_DIRECTORY, each entry as itself, following
+// nothing, each directory below sealed with sealed's DACL before it is listed
+// (directories_discard), and then handle itself: the old directory a first
+// lock replaced, once what the server keeps was carried out of it. handle
+// keeps the mark it carries, by which a start interrupted here finds it.
+func directories_purge(handle windows.Handle, path string, sealed *windows.SECURITY_DESCRIPTOR, trust *directories_trust) error {
+	listed, err := directories_list(handle, path)
+	if err != nil {
+		return err
+	}
+	for _, entry := range listed {
+		if err := directories_step(); err != nil {
+			return err
+		}
+		inner := directories_join(path, entry.name)
+		if err := directories_dispose(handle, entry.name, inner, directories_discard(handle, entry, inner, sealed, trust), trust); err != nil {
+			return err
+		}
+	}
+	if err := directories_remove(handle); err != nil {
+		return directories_failure(0, "", path, "delete", err, trust)
+	}
+	return nil
+}
+
+// directories_rejudge reads the directory way has open again, through its
+// handle, and judges it as the walk did, once something has been made in it.
+func directories_rejudge(way directories_way, key string, trust *directories_trust) error {
+	again, err := directories_examine(way.handle, trust)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", way.path, err)
+	}
+	return directories_component(way.path, key, again, way.above, way.upper, trust.accounts, trust.owners)
+}
+
+// directories_seal gives what handle, path, has open descriptor's DACL on
+// itself alone, protected: SetKernelObjectSecurity sets the descriptor of the
+// one object it is given, where SetSecurityInfo would pass what it lets be
+// inherited to everything beneath.
+func directories_seal(handle windows.Handle, path string, descriptor *windows.SECURITY_DESCRIPTOR) error {
+	if err := windows.SetKernelObjectSecurity(handle, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, descriptor); err != nil {
+		return fmt.Errorf("set the DACL of %s: %w", path, err)
+	}
+	return nil
 }
 
 // directories_same refuses dir, just locked through handle, unless the walk
 // to it, made again from its volume's root now that the lock lets no other
-// account move it, passes and reaches the object handle has open: the first
-// walk passed a DACL that let other accounts move dir, since the lock replaces
-// it (directories_locking), and one of them could have moved it before the
-// lock went on (directories_moved).
+// account move it, passes and reaches the object handle has open: a handle
+// opened with DELETE while an earlier DACL allowed it keeps that right, and
+// could have moved dir before the lock went on (directories_moved).
 func directories_same(handle windows.Handle, dir, key string, trust *directories_trust) error {
 	found, _, err := directories_walk(dir, key, false, 0, trust)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -227,6 +991,94 @@ func directories_same(handle windows.Handle, dir, key string, trust *directories
 	}
 	if reached != locked {
 		return directories_moved(dir)
+	}
+	return nil
+}
+
+// directories_system refuses dir, the directory the [directories] setting key
+// names, open as handle, when it is one Windows keeps for itself or its users,
+// or Mochi's own in Program Files (directories_reserved), compared by the
+// final name Windows gives handle, which the walk reached following nothing,
+// before a lock changes anything there. Each folder's name is read from
+// Windows and compared as it is, never resolved through a link another
+// account could have made; one it cannot give is not compared.
+func directories_system(handle windows.Handle, dir, key string) error {
+	final, err := directories_final(handle)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	return directories_reserved(dir, key, final, directories_known())
+}
+
+// directories_known is where Windows keeps its own directories and its
+// users', and where Mochi is installed (directories_folders), each as Windows
+// names it.
+func directories_known() directories_folders {
+	known := func(folder *windows.KNOWNFOLDERID) string {
+		path, err := windows.KnownFolderPath(folder, 0)
+		if err != nil {
+			return ""
+		}
+		long, err := directories_long(path)
+		if err != nil {
+			return ""
+		}
+		return long
+	}
+	installed := known(windows.FOLDERID_ProgramFiles)
+	if installed != "" {
+		installed = directories_join(installed, "Mochi")
+	}
+	return directories_folders{
+		system:    known(windows.FOLDERID_Windows),
+		shared:    known(windows.FOLDERID_ProgramData),
+		profiles:  known(windows.FOLDERID_UserProfiles),
+		public:    known(windows.FOLDERID_Public),
+		installed: installed,
+	}
+}
+
+// directories_overlap refuses dir, the cache directory, open as handle, when
+// it is or holds the data directory or the directory mochi.conf is in, which
+// its first lock would clear with the rest (directories_overlapping), compared
+// by the final names Windows gives each, the cache's through handle and the
+// others' through the handle a walk to each opens, which takes a substituted
+// drive to the directory it stands for. One that is missing is not compared;
+// one the walk refuses is compared by its name as given.
+func directories_overlap(handle windows.Handle, dir string, trust *directories_trust) error {
+	cache, err := directories_final(handle)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	return directories_covers(dir, cache, trust)
+}
+
+// directories_covers is directories_overlap for cache, the final name of dir,
+// the cache directory.
+func directories_covers(dir, cache string, trust *directories_trust) error {
+	for _, other := range []struct{ path, what string }{
+		{data_dir, "the data directory"},
+		{filepath.Dir(config_file), "the directory mochi.conf is in"},
+	} {
+		if other.path == "" || other.path == "." {
+			continue
+		}
+		absolute, err := filepath.Abs(other.path)
+		if err != nil {
+			continue
+		}
+		final, err := directories_long(absolute)
+		found, _, walked := directories_walk(absolute, "", false, 0, trust)
+		if errors.Is(walked, fs.ErrNotExist) {
+			continue
+		}
+		if walked == nil {
+			final, err = directories_final(found)
+			windows.CloseHandle(found)
+		}
+		if err == nil && directories_holds(cache, final) {
+			return directories_overlapping(dir, absolute, other.what)
+		}
 	}
 	return nil
 }
@@ -259,37 +1111,48 @@ func directories_identify(handle windows.Handle) (directories_identifier, error)
 	return identifier, nil
 }
 
-// directories_replacement replaces everything beneath dir, open as handle,
-// with new objects: it finishes what an interrupted replacement left first,
-// whose entries putting aside would otherwise refuse, then puts every entry
-// aside and moves each into a new object (directories_aside,
-// directories_recover).
-func directories_replacement(handle windows.Handle, dir string, trust *directories_trust) error {
-	if err := directories_recover(handle, dir, trust); err != nil {
-		return err
-	}
-	if err := directories_aside(handle, dir); err != nil {
-		return err
-	}
-	return directories_recover(handle, dir, trust)
-}
-
-// directories_parse reads descriptor, an SDDL string, into its DACL and what
-// directories_rules reads of it.
-func directories_parse(descriptor string) (*windows.ACL, []directories_rule, error) {
+// directories_parse reads descriptor, an SDDL string, into the security
+// descriptor it is, its DACL and what directories_rules reads of that.
+func directories_parse(descriptor string) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, []directories_rule, error) {
 	parsed, err := windows.SecurityDescriptorFromString(descriptor)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse the directory security descriptor: %w", err)
+		return nil, nil, nil, fmt.Errorf("parse the directory security descriptor: %w", err)
 	}
 	dacl, _, err := parsed.DACL()
 	if err != nil {
-		return nil, nil, fmt.Errorf("read the directory DACL: %w", err)
+		return nil, nil, nil, fmt.Errorf("read the directory DACL: %w", err)
 	}
 	rules, err := directories_rules(dacl)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read the directory DACL: %w", err)
+		return nil, nil, nil, fmt.Errorf("read the directory DACL: %w", err)
 	}
-	return dacl, rules, nil
+	return parsed, dacl, rules, nil
+}
+
+// directories_finish gives dir, open as handle and carrying
+// directories_unfinished's DACL, the lock's own, descriptor, whose DACL is
+// dacl and reads as target: the step that ends a lock. It removes the one
+// entry of dir's own the two differ by, which applies to dir alone, so
+// nothing beneath changes, and it is set on dir alone (directories_seal),
+// since what the first step or the directory's making passed on already is
+// what the lock passes on. descriptor carries SE_DACL_PROTECTED and
+// SE_DACL_AUTO_INHERITED, as directories_set leaves them. Either dir keeps
+// the unfinished DACL or it has the lock's, so a start after a crash at any
+// point finds one or the other. Should that fail, or what is read back through
+// handle not be the lock's DACL, the lock is set as directories_set sets it,
+// which passes it on again.
+func directories_finish(handle windows.Handle, dir string, descriptor *windows.SECURITY_DESCRIPTOR, dacl *windows.ACL, target []directories_rule, trust *directories_trust) error {
+	if directories_seal(handle, dir, descriptor) != nil {
+		return directories_set(handle, dir, dacl)
+	}
+	object, err := directories_examine(handle, trust)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", dir, err)
+	}
+	if directories_locked(object, target) {
+		return nil
+	}
+	return directories_set(handle, dir, dacl)
 }
 
 // directories_set gives dir, open as handle, dacl, protected, through the
@@ -319,30 +1182,94 @@ func directories_hint(err error) error {
 // token, unless that is SYSTEM or an elevated administrator, and the account
 // the installed Mochi service runs as, when that can be read.
 func directories_accounts() ([]string, error) {
+	user, memberships, err := directories_token()
+	if err != nil {
+		return nil, err
+	}
+	return directories_naming(user, memberships, directories_service()), nil
+}
+
+// directories_token is the SID of the account this process runs as, and the
+// groups its token holds.
+func directories_token() (string, []directories_membership, error) {
 	token := windows.GetCurrentProcessToken()
 	user, err := token.GetTokenUser()
 	if err != nil {
-		return nil, fmt.Errorf("read this server's account: %w", err)
+		return "", nil, fmt.Errorf("read this server's account: %w", err)
 	}
 	groups, err := token.GetTokenGroups()
 	if err != nil {
-		return nil, fmt.Errorf("read this server's groups: %w", err)
+		return "", nil, fmt.Errorf("read this server's groups: %w", err)
 	}
 	var memberships []directories_membership
 	for _, group := range groups.AllGroups() {
 		memberships = append(memberships, directories_membership{identity: group.Sid.String(), attributes: group.Attributes})
 	}
-	return directories_naming(user.User.Sid.String(), memberships, directories_service()), nil
+	return user.User.Sid.String(), memberships, nil
 }
 
-// directories_creator is the SID this process's token makes the owner of what
-// it creates (TokenOwner): BUILTIN\Administrators for an elevated
-// administrator by default, or the administrator's own account where a policy
-// says so, and otherwise the account the process runs as. The directories, the
-// marker and mochi.conf the server makes are owned by it, so the checks trust
-// it as an owner, though no lock names it.
-func directories_creator() (string, error) {
-	token := windows.GetCurrentProcessToken()
+// directories_assign makes the Administrators group the owner of what this
+// process creates from now on, when its token gives that ownership to an
+// account the checks do not trust as an owner and holds the group as one it
+// may make an owner (directories_reassign): an elevated administrator under
+// the policy that makes what an administrator creates the administrator's
+// own. The directories, the marker and mochi.conf the server makes are then
+// owned by an owner the checks trust, which they do not trust the
+// administrator's own account as. It runs first in main, after
+// directories_guard, before anything is created. A failure is warned of: the
+// checks then refuse what the server made, naming the command that makes the
+// Administrators group its owner.
+func directories_assign() {
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT, &token); err != nil {
+		warn("Unable to make the Administrators group the owner of what this server creates: open this process's token: %v", err)
+		return
+	}
+	defer token.Close()
+	if err := directories_reown(token); err != nil {
+		warn("Unable to make the Administrators group the owner of what this server creates: %v", err)
+	}
+}
+
+// directories_reown makes the Administrators group the owner token, opened
+// with TOKEN_QUERY and TOKEN_ADJUST_DEFAULT, gives what its process creates,
+// when directories_reassign says so (directories_assign).
+func directories_reown(token windows.Token) error {
+	owner, err := directories_creator(token)
+	if err != nil {
+		return err
+	}
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		return fmt.Errorf("read this process's groups: %w", err)
+	}
+	var memberships []directories_membership
+	for _, group := range groups.AllGroups() {
+		memberships = append(memberships, directories_membership{identity: group.Sid.String(), attributes: group.Attributes})
+	}
+	if !directories_reassign(owner, memberships) {
+		return nil
+	}
+	administrators, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return err
+	}
+	// TOKEN_OWNER: a pointer to the SID.
+	assigned := struct{ identity *windows.SID }{administrators}
+	err = windows.SetTokenInformation(token, windows.TokenOwner, (*byte)(unsafe.Pointer(&assigned)), uint32(unsafe.Sizeof(assigned)))
+	runtime.KeepAlive(administrators)
+	if err != nil {
+		return fmt.Errorf("what it creates stays owned by %s: %w", owner, err)
+	}
+	return nil
+}
+
+// directories_creator is the SID token makes the owner of what its process
+// creates (TokenOwner): BUILTIN\Administrators for an elevated administrator
+// by default, or the administrator's own account where a policy says so until
+// directories_assign has made it the group, and otherwise the account the
+// process runs as. Empty when the token names none.
+func directories_creator(token windows.Token) (string, error) {
 	size := uint32(64)
 	for {
 		buffer := make([]byte, size)
@@ -363,18 +1290,17 @@ func directories_creator() (string, error) {
 }
 
 // directories_present is what this server's checks trust: the accounts
-// directories_descriptor names (directories_accounts), and those and
-// directories_creator's owner as the owners they accept.
+// directories_descriptor names (directories_accounts), as owners and in DACL
+// entries alike, besides the well-known ones; and whether it runs elevated.
 func directories_present() ([]string, *directories_trust, error) {
-	accounts, err := directories_accounts()
+	user, memberships, err := directories_token()
 	if err != nil {
 		return nil, nil, err
 	}
-	creator, err := directories_creator()
-	if err != nil {
-		return nil, nil, err
-	}
-	return accounts, directories_trusting(accounts, creator), nil
+	accounts := directories_naming(user, memberships, directories_service())
+	trust := directories_trusting(accounts)
+	trust.elevated = directories_elevated(user, memberships)
+	return accounts, trust, nil
 }
 
 // ini_folder refuses the directory that holds path, mochi.conf at the
@@ -393,47 +1319,206 @@ func ini_folder(path string) error {
 	return nil
 }
 
-// ini_check refuses path, a file the server reads its configuration from
-// (mochi.conf at the installer's path, the default it is made from, or the
-// file of certificates [files] domains names, and each certificate in it), as
-// ini_judge does.
+// ini_check refuses path, mochi.conf at the installer's path or the default
+// it is made from, as ini_judge does.
 func ini_check(path string) error {
-	return ini_judge(path, false)
+	return ini_judge(path, false, "")
 }
 
-// ini_secret refuses path, a private key a file [files] domains names, as
-// ini_judge does, and also when another account may read it
-// (directories_secret).
-func ini_secret(path string) error {
-	return ini_judge(path, true)
+// ini_served refuses path, the file of certificates [files] domains names, or
+// a certificate or, secret true, a private key it names, as ini_judge does,
+// setting saying what names it, and a key also when another account may read
+// it (directories_secret).
+func ini_served(path string, secret bool, setting string) error {
+	return ini_judge(path, secret, setting)
 }
 
 // ini_judge refuses path when directories_walk refuses the way to it or
 // ini_refusal refuses what is read of it as itself through one handle, opened
 // through the handle the walk judged its directory by, and, when secret is
-// true, when directories_secret refuses it. A missing file is fs.ErrNotExist
-// rather than nothing to refuse, so nothing is read from a path another
-// account may fill between this check and the read.
-func ini_judge(path string, secret bool) error {
+// true, when directories_secret refuses it. setting is what names path when
+// it is a file [files] domains names, and empty for mochi.conf and its
+// default. A missing file is fs.ErrNotExist rather than nothing to refuse, so
+// nothing is read from a path another account may fill between this check
+// and the read.
+func ini_judge(path string, secret bool, setting string) error {
 	_, trust, err := directories_present()
 	if err != nil {
 		return err
 	}
+	return ini_judged(path, secret, setting, trust)
+}
+
+// ini_judged is ini_judge for trust, what the checks trust. A directory on
+// the way to a file [files] domains names that another account owns is
+// refused saying where to keep the file instead, since it may be a user's
+// own profile (directories_sheltered). What is not the server's is moved out
+// through the handle of the directory holding it, into a directory the
+// server makes beside it, and the start refused naming it, but only where
+// another account could have put it, its directory letting such an account
+// make a file (directories_plantable): elsewhere it may be that account's own
+// file a setting names by mistake, and it is refused, naming its owner, and
+// left as it is (directories_settled). A move an earlier start made beside it
+// but did not name is named with this one's (directories_recall).
+func ini_judged(path string, secret bool, setting string, trust *directories_trust) error {
 	absolute, folder, handle, above, err := ini_walk(path, trust)
+	var usurper *directories_usurper
+	if err != nil && setting != "" && errors.As(err, &usurper) {
+		return directories_sheltered(usurper, path, setting)
+	}
 	if err != nil {
 		return err
 	}
 	defer windows.CloseHandle(handle)
-	object, err := directories_read(handle, filepath.Base(absolute), trust)
+	name := filepath.Base(absolute)
+	object, err := directories_read(handle, name, trust)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	if secret {
+	trust.kept = absolute
+	defer trust.release()
+	directories_recall(handle, folder, name, trust)
+	// mochi.conf, and its default, the server's own, that another account
+	// could delete or write to, are moved out as what is not the server's is,
+	// to be copied back to the path they were at, a new object (ini_exposed).
+	refusal := ini_refusal(path, object, folder, above, trust.accounts, trust.owners, setting == "")
+	var exposed *ini_exposed
+	if errors.As(refusal, &exposed) {
+		before := len(trust.moved)
+		err := directories_dispose(handle, name, path, directories_stranger(path, exposed.reason, directories_proprietor(object.owner, object.account), true), trust)
+		if moved := len(trust.moved); moved > before {
+			// mochi.conf goes back to its path; a file [files] domains
+			// names, into the data directory, the setting pointed at it.
+			move := &trust.moved[moved-1]
+			move.checked = ini_frozen(trust.places[len(trust.places)-1], move.place, name, trust)
+			move.copy, move.setting = absolute, setting
+			if setting != "" {
+				move.copy = ""
+				if move.checked != "" {
+					move.copy = ini_destination(name, trust)
+				}
+			}
+		}
+		return directories_announced(err, trust)
+	}
+	var alien *directories_alien
+	if errors.As(refusal, &alien) && !directories_plantable(above, trust.accounts) {
+		return directories_announced(directories_settled(alien, ini_elsewhere(path, setting, trust)), trust)
+	}
+	before := len(trust.moved)
+	if err := directories_dispose(handle, name, path, refusal, trust); err != nil {
+		return directories_announced(err, trust)
+	}
+	switch moved := len(trust.moved); {
+	case moved > before && setting != "":
+		trust.moved[moved-1].setting = setting
+		trust.moved[moved-1].copy = ini_destination(name, trust)
+	case moved == before && secret:
 		if err := directories_secret(path, object, trust.accounts); err != nil {
-			return err
+			return directories_announced(err, trust)
 		}
 	}
-	return ini_refusal(path, object, folder, above, trust.accounts, trust.owners)
+	return directories_announced(nil, trust)
+}
+
+// ini_frozen copies name, moved into place, the place open as handle, at
+// path, into a new file beside it, name with -checked after it, read through
+// a handle of its own on what was moved, which must be a regular file, and
+// returns the copy's path; empty when it is anything else, as a junction put
+// at mochi.conf's name before the move would be, or the copy fails. The
+// account the refusal names may still hold what was moved open, and so
+// change it after the operator checks it; the copy, made in the place, which
+// only the server's accounts can change, cannot be, and is what the operator
+// checks and copies back.
+func ini_frozen(handle windows.Handle, place, name string, trust *directories_trust) string {
+	source, err := directories_relative(handle, name, directories_reading|windows.FILE_READ_DATA, windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(source)
+	object, err := directories_examine(source, trust)
+	if err != nil || object.reparse() || object.directory() || object.attributes&ini_device != 0 {
+		return ""
+	}
+	frozen := name + "-checked"
+	destination := directories_join(place, frozen)
+	if err := directories_copy(source, directories_join(place, name), handle, frozen, destination, trust); err != nil {
+		return ""
+	}
+	return destination
+}
+
+// ini_elsewhere is what the operator uses instead of path, a configured file
+// another account owns that ini_judged leaves as it is: a file of the
+// operator's own, somewhere only the server's accounts can read or change,
+// named where path was, never a copy over path, which keeps the other
+// account's object, its owner, DACL and every handle open to it. A file
+// [files] domains names, setting saying what names it, goes into the data
+// directory, locked at this start (ini_destination); mochi.conf, read only at
+// the installer's path, is renamed aside and copied back as the operator's
+// own (ini_replacing); and with its default refused, mochi.conf is written
+// beside it, a new file, which the server reads in place of the default.
+func ini_elsewhere(path, setting string, trust *directories_trust) string {
+	switch {
+	case setting != "" && ini_destination(directories_base(path), trust) != "":
+		absolute, _ := filepath.Abs(data_dir)
+		return fmt.Sprintf("copy a file of your own from an elevated command prompt into the data directory, %s, never over this one, and point %s at that copy", absolute, setting)
+	case setting != "":
+		return fmt.Sprintf("copy a file of your own from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, never over this one, and point %s at that copy", setting)
+	case strings.HasSuffix(strings.ToLower(path), ".default"):
+		return fmt.Sprintf("write %s yourself from an elevated command prompt, which makes Administrators its owner, and Mochi reads it and leaves this one as it is", path[:len(path)-len(".default")])
+	}
+	return ini_replacing(path, directories_base(path)+"-replaced-"+directories_unique())
+}
+
+// ini_destination is the path in the data directory a moved file [files]
+// domains names, called name, is copied back to: name, or name with a number
+// before its extension, the first free there that is not a name the server
+// writes (directories_written), so a copy never meets what the server keeps;
+// empty when the data directory does not carry this start's lock, so other
+// accounts could read the copy, cannot be walked to, or has no such name
+// free.
+func ini_destination(name string, trust *directories_trust) string {
+	if data_dir == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(data_dir)
+	if err != nil {
+		return ""
+	}
+	_, _, target, err := directories_parse(directories_descriptor(trust.accounts...))
+	if err != nil {
+		return ""
+	}
+	handle, object, err := directories_walk(absolute, "data", false, 0, trust)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(handle)
+	if !directories_locked(object, target) {
+		return ""
+	}
+	extension := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, extension)
+	for attempt := range 8 {
+		candidate := name
+		if attempt > 0 {
+			candidate = stem + "-" + strconv.Itoa(attempt) + extension
+		}
+		if directories_written("data", candidate) {
+			continue
+		}
+		node, err := directories_relative(handle, candidate, windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN, 0)
+		if err == nil {
+			windows.CloseHandle(node)
+			continue
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return directories_join(absolute, candidate)
+		}
+		return ""
+	}
+	return ""
 }
 
 // ini_walk applies directories_walk to the directory that holds path, and
@@ -541,26 +1626,55 @@ const directories_replacing = directories_reading | windows.FILE_READ_DATA | win
 // a share, a substituted drive's or a mapped one's, the walk starts again from
 // the root Windows names for it (directories_restart). When locking is true,
 // for a directory the server keeps and is about to lock, a missing directory
-// is made, by the server and only in one that has passed, through that one's
-// handle; the one it was made in is judged again, and the new one as one that
-// was there would be: it inherits its parent's entries. Such a directory must
-// not be a volume's or a share's root (directories_rooted), and it is judged
-// as directories_locking judges it, a DACL a lock replaces not refused for
-// what it lets other accounts do to it. key is the [directories] setting path
-// comes from, for a refusal, empty for mochi.conf's directory.
+// on the way is made, by the server and only in one that has passed, through
+// that one's handle; the one it was made in is judged again, and the new one
+// as one that was there would be: it inherits its parent's entries. Such a
+// directory must not be a volume's or a share's root (directories_rooted).
+// key is the [directories] setting path comes from, for a refusal, empty for
+// mochi.conf's directory.
 func directories_walk(path, key string, locking bool, access uint32, trust *directories_trust) (windows.Handle, directories_object, error) {
+	way, err := directories_reach(path, key, locking, true, access, trust)
+	return way.handle, way.object, err
+}
+
+// directories_way is where directories_reach stopped: handle, the directory
+// open there, path, its path, object, what was read of it, above, the path of
+// the directory holding it, and upper, what was read of that one, empty at a
+// volume's root; and name, the last name of the path walked to when the walk
+// stopped at the directory holding it, empty when it did not.
+type directories_way struct {
+	handle windows.Handle
+	path   string
+	object directories_object
+	above  string
+	upper  directories_object
+	name   string
+}
+
+// directories_reach is directories_walk, stopping at the directory holding
+// path when whole is false, with path's last name in what it returns: a
+// directory the server keeps is opened, made or replaced relative to the
+// handle of the one holding it (directories_lock), which stays open while a
+// new one is put in its place. That directory is opened with access.
+func directories_reach(path, key string, locking, whole bool, access uint32, trust *directories_trust) (directories_way, error) {
+	walked := func(names []string) []string {
+		if whole || len(names) == 0 {
+			return names
+		}
+		return names[:len(names)-1]
+	}
 	long, plain, names, err := directories_volume(path)
 	if err != nil {
-		return 0, directories_object{}, err
+		return directories_way{}, err
 	}
-	handle, err := directories_root(long, plain, names, access)
+	handle, err := directories_root(long, plain, walked(names), access)
 	if err != nil {
-		return 0, directories_object{}, err
+		return directories_way{}, err
 	}
 	final, err := directories_final(handle)
 	if err != nil {
 		windows.CloseHandle(handle)
-		return 0, directories_object{}, fmt.Errorf("read %s: %w", plain, err)
+		return directories_way{}, fmt.Errorf("read %s: %w", plain, err)
 	}
 	identity := ""
 	if directories_guid(long) {
@@ -572,32 +1686,36 @@ func directories_walk(path, key string, locking bool, access uint32, trust *dire
 		windows.CloseHandle(handle)
 		substituted := plain
 		if long, plain, names, err = directories_volume(beneath); err != nil {
-			return 0, directories_object{}, fmt.Errorf("%s leads to %s: %w", substituted, beneath, err)
+			return directories_way{}, fmt.Errorf("%s leads to %s: %w", substituted, beneath, err)
 		}
-		if handle, err = directories_root(long, plain, names, access); err != nil {
-			return 0, directories_object{}, err
+		if handle, err = directories_root(long, plain, walked(names), access); err != nil {
+			return directories_way{}, err
 		}
 		if final, err = directories_final(handle); err != nil {
 			windows.CloseHandle(handle)
-			return 0, directories_object{}, fmt.Errorf("read %s: %w", plain, err)
+			return directories_way{}, fmt.Errorf("read %s: %w", plain, err)
 		}
 		if directories_beneath(long, final, nil) != "" {
 			windows.CloseHandle(handle)
-			return 0, directories_object{}, fmt.Errorf("%s, which %s leads to, is not the root of a volume or a share: Windows names it %s", plain, substituted, final)
+			return directories_way{}, fmt.Errorf("%s, which %s leads to, is not the root of a volume or a share: Windows names it %s", plain, substituted, final)
 		}
 	}
-	if locking && len(names) == 0 {
+	if (locking || !whole) && len(names) == 0 {
 		windows.CloseHandle(handle)
-		return 0, directories_object{}, directories_rooted(plain, key)
+		return directories_way{}, directories_rooted(plain, key)
+	}
+	last := ""
+	if !whole {
+		last, names = names[len(names)-1], names[:len(names)-1]
 	}
 	object, err := directories_examine(handle, trust)
 	if err != nil {
 		windows.CloseHandle(handle)
-		return 0, directories_object{}, fmt.Errorf("read %s: %w", plain, err)
+		return directories_way{}, fmt.Errorf("read %s: %w", plain, err)
 	}
 	if err := directories_component(plain, key, object, "", directories_object{}, trust.accounts, trust.owners); err != nil {
 		windows.CloseHandle(handle)
-		return 0, directories_object{}, err
+		return directories_way{}, err
 	}
 	current, parent, above := plain, "", directories_object{}
 	for index, name := range names {
@@ -609,11 +1727,11 @@ func directories_walk(path, key string, locking bool, access uint32, trust *dire
 		next, err := directories_relative(handle, name, rights, windows.FILE_OPEN, 0)
 		made := false
 		if locking && errors.Is(err, fs.ErrNotExist) {
-			next, made, err = directories_make(handle, name, rights)
+			next, made, err = directories_make(handle, name, rights, directories_sharing, nil)
 		}
 		if err != nil {
 			windows.CloseHandle(handle)
-			return 0, directories_object{}, fmt.Errorf("read %s: %w", child, err)
+			return directories_way{}, fmt.Errorf("read %s: %w", child, err)
 		}
 		if made {
 			again, err := directories_examine(handle, trust)
@@ -626,28 +1744,24 @@ func directories_walk(path, key string, locking bool, access uint32, trust *dire
 			if err != nil {
 				windows.CloseHandle(next)
 				windows.CloseHandle(handle)
-				return 0, directories_object{}, err
+				return directories_way{}, err
 			}
-		}
-		judge := directories_component
-		if locking && index == len(names)-1 {
-			judge = directories_locking
 		}
 		below, err := directories_examine(next, trust)
 		if err != nil {
 			err = fmt.Errorf("read %s: %w", child, err)
 		} else {
-			err = judge(child, key, below, current, object, trust.accounts, trust.owners)
+			err = directories_component(child, key, below, current, object, trust.accounts, trust.owners)
 		}
 		windows.CloseHandle(handle)
 		if err != nil {
 			windows.CloseHandle(next)
-			return 0, directories_object{}, err
+			return directories_way{}, err
 		}
 		parent, above = current, object
 		current, object, handle = child, below, next
 	}
-	return handle, object, nil
+	return directories_way{handle: handle, path: current, object: object, above: parent, upper: above, name: last}, nil
 }
 
 // directories_root opens long, the \\?\ form of the root of plain's volume or
@@ -713,41 +1827,66 @@ func directories_check(handle windows.Handle, dir string, trust *directories_tru
 		if err != nil {
 			return fmt.Errorf("read %s: %w", path, err)
 		}
-		if err := directories_entry(path, object, trust.owners); err != nil {
+		// The marker, the server's own, with other names is made again, a
+		// file of one name (directories_keep).
+		refusal := directories_entry(path, object, trust.owners)
+		var linked *directories_linked
+		if errors.As(refusal, &linked) && strings.EqualFold(entry.name, directories_marker) {
+			continue
+		}
+		if err := directories_dispose(handle, entry.name, path, refusal, trust); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// directories_tree refuses dir, a directory just locked, for the first time or
-// with other accounts, and open as handle, when anything at any depth below it
-// is one directories_entry or directories_explicit refuses, or a file
-// directories_writable refuses. Each directory is listed through its handle,
-// and each entry opened as itself relative to it; a reparse point is refused,
-// never followed.
-func directories_tree(handle windows.Handle, dir string, trust *directories_trust) error {
+// directories_tree refuses dir, a directory locked or about to be replaced,
+// open as handle, when anything at any depth below it is one directories_entry
+// or directories_explicit refuses, or a file directories_writable refuses.
+// What directories_entry refuses, or the server cannot open, is not the
+// server's (directories_alien), and is moved out (directories_dispose); what
+// the others refuse is the server's, owned as it is: at a first lock, sealed
+// set, they are not asked, since it is carried into a new object that takes
+// the lock's DACL (directories_move), and at a re-lock it is refused where it
+// is, so nothing of the server's is taken out for its permissions.
+// Each directory is listed through its handle, and each entry opened as itself
+// relative to it; a reparse point is refused, never followed. When sealed is
+// set, each directory below, once judged and before what is in it is, is given
+// its DACL on itself alone (directories_seal), protected, so no other account
+// can open it, or make anything in it, by name from then on, and nothing is
+// passed down to what it holds: the old directory a first lock replaces is
+// judged so (directories_swap), each file by the entries it has had since
+// before the lock.
+func directories_tree(handle windows.Handle, dir string, sealed *windows.SECURITY_DESCRIPTOR, trust *directories_trust) error {
 	listed, err := directories_list(handle, dir)
 	if err != nil {
 		return err
 	}
 	for _, entry := range listed {
+		if err := directories_step(); err != nil {
+			return err
+		}
 		path := directories_join(dir, entry.name)
 		listable := entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0
 		access := uint32(directories_reading)
 		if listable {
 			access |= windows.FILE_LIST_DIRECTORY
+			if sealed != nil {
+				access |= windows.WRITE_DAC
+			}
 		}
 		child, err := directories_relative(handle, entry.name, access, windows.FILE_OPEN, 0)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // removed since it was listed: nothing to refuse
 		}
 		if err != nil {
-			return fmt.Errorf("read %s: %w", path, err)
+			err = directories_failure(handle, entry.name, path, "open", err, trust)
+		} else {
+			err = directories_branch(child, path, listable, sealed, trust)
+			windows.CloseHandle(child)
 		}
-		err = directories_branch(child, path, listable, trust)
-		windows.CloseHandle(child)
-		if err != nil {
+		if err := directories_dispose(handle, entry.name, path, err, trust); err != nil {
 			return err
 		}
 	}
@@ -755,135 +1894,171 @@ func directories_tree(handle windows.Handle, dir string, trust *directories_trus
 }
 
 // directories_branch applies directories_tree's refusals to path, open as
-// handle, and, when it is a directory, to what is below it. listable is
-// whether its listing called it a directory, and so whether handle may list
-// it: one listed as anything else that is a directory now was replaced while
-// it was examined.
-func directories_branch(handle windows.Handle, path string, listable bool, trust *directories_trust) error {
+// handle, and, when it is a directory, to what is below it, giving it sealed's
+// DACL first when that is set. listable is whether its listing called it a
+// directory, and so whether handle may list it: one listed as anything else
+// that is a directory now was replaced while it was examined.
+func directories_branch(handle windows.Handle, path string, listable bool, sealed *windows.SECURITY_DESCRIPTOR, trust *directories_trust) error {
 	object, err := directories_examine(handle, trust)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
+	// The server's own entry is carried at a first lock, sealed set, into a
+	// new object that takes the lock's DACL whatever its own grants
+	// (directories_move); a re-lock leaves it in place, so what it grants
+	// another account is refused there. A file with other names is refused
+	// at either (directories_linked).
 	if err := directories_entry(path, object, trust.owners); err != nil {
 		return err
 	}
-	if err := directories_explicit(path, object, trust.accounts); err != nil {
-		return err
+	if sealed == nil {
+		if err := directories_explicit(path, object, trust.accounts); err != nil {
+			return err
+		}
 	}
 	if !object.directory() {
+		if sealed != nil {
+			return nil
+		}
 		return directories_writable(path, object, trust.accounts)
 	}
 	if !listable {
 		return fmt.Errorf("%s was replaced while it was examined; start Mochi again", path)
 	}
-	return directories_tree(handle, path, trust)
+	if sealed != nil {
+		if err := directories_seal(handle, path, sealed); err != nil {
+			return err
+		}
+	}
+	return directories_tree(handle, path, sealed, trust)
 }
 
 // directories_keep makes directories_marker directly in dir, open as handle,
-// when it is missing, so dir is not empty.
-func directories_keep(handle windows.Handle, dir string) error {
-	marker, err := directories_relative(handle, directories_marker, windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN_IF, 0)
+// when it is missing, so dir is not empty, and reports whether it made one
+// again. One already there is judged first (directories_kept): one another
+// account owns, may change or holds a handle to, a hard link, a reparse point,
+// or one whose permissions keep the server from reading them, is deleted, as
+// itself, and made again, and a directory there is refused
+// (directories_crowded). So is one spelt in another case (directories_spelt),
+// which Windows would open as the marker and the server's other walks would
+// not take for it. dir may be empty for a moment while a marker is made
+// again, so the caller judges dir once more when one was, refusing it if it
+// has been made a junction meanwhile (directories_ordinary).
+func directories_keep(handle windows.Handle, dir string, trust *directories_trust) (bool, error) {
+	path := directories_join(dir, directories_marker)
+	listed, err := directories_list(handle, dir)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", directories_join(dir, directories_marker), err)
+		return false, err
+	}
+	remade := false
+	for _, entry := range listed {
+		if directories_spelt(entry.name) {
+			if err := directories_unkeep(handle, entry.name, directories_join(dir, entry.name), trust); err != nil {
+				return false, err
+			}
+			remade = true
+		}
+	}
+	// Opened to be judged, asking nothing another process's open could stop;
+	// DELETE is asked only of one to be deleted (directories_unkeep).
+	marker, err := directories_relative(handle, directories_marker, directories_reading, windows.FILE_OPEN_IF, 0)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		if err := directories_unkeep(handle, directories_marker, path, trust); err != nil {
+			return false, err
+		}
+		remade = true
+		marker, err = directories_relative(handle, directories_marker, directories_reading, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	}
+	if err != nil {
+		if err := directories_dispose(handle, directories_marker, path, directories_failure(handle, directories_marker, path, "create", err, trust), trust); err != nil {
+			return false, err
+		}
+		return true, directories_remark(handle, path, trust)
+	}
+	object, err := directories_examine(marker, trust)
+	windows.CloseHandle(marker)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", path, err)
+	}
+	if directories_kept(object, trust.owners, trust.accounts) {
+		return remade, nil
+	}
+	if object.directory() && !object.reparse() {
+		if err := directories_dispose(handle, directories_marker, path, directories_crowded(path, directories_proprietor(object.owner, object.account)), trust); err != nil {
+			return false, err
+		}
+		return true, directories_remark(handle, path, trust)
+	}
+	if err := directories_unkeep(handle, directories_marker, path, trust); err != nil {
+		return false, err
+	}
+	return true, directories_remark(handle, path, trust)
+}
+
+// directories_remark makes directories_marker, at path, in the directory
+// handle has open, once what was at its name is gone.
+func directories_remark(handle windows.Handle, path string, trust *directories_trust) error {
+	marker, err := directories_relative(handle, directories_marker, directories_reading, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
+	if err != nil {
+		return directories_failure(handle, directories_marker, path, "create", err, trust)
 	}
 	windows.CloseHandle(marker)
 	return nil
 }
 
-// directories_aside renames each entry directly in dir, open as handle, to its
-// name with directories_suffix, for directories_recover to replace, once dir
-// carries directories_unfinished's DACL: after the lock, no other account can
-// make an entry there under the name an entry leaves. An entry put aside
-// already (directories_leftover) is left for directories_recover; one whose
-// name with the suffix is taken is refused.
-func directories_aside(handle windows.Handle, dir string) error {
-	listed, err := directories_list(handle, dir)
+// directories_unkeep deletes name, at path in the directory parent has open,
+// which is not the marker directories_keep keeps, as itself, through a handle
+// that asks only DELETE and FILE_READ_ATTRIBUTES, both of which the lock on
+// parent grants whatever the entry's own permissions say. A directory there,
+// and one that cannot be deleted for what it is, is moved out
+// (directories_crowded, directories_dispose). One already gone is nothing to
+// delete.
+func directories_unkeep(parent windows.Handle, name, path string, trust *directories_trust) error {
+	handle, err := directories_relative(parent, name, directories_relocating, windows.FILE_OPEN, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return directories_dispose(parent, name, path, directories_failure(parent, name, path, "open", err, trust), trust)
 	}
-	for _, entry := range listed {
-		if _, found := directories_leftover(entry.name); found {
-			continue
-		}
-		path := directories_join(dir, entry.name)
-		old, err := directories_relative(handle, entry.name, windows.DELETE|windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN, 0)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue // removed since it was listed
-		}
-		if err == nil {
-			err = directories_rename(old, handle, entry.name+directories_suffix)
-			windows.CloseHandle(old)
-		}
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%s and %s are both there; remove the one Mochi did not make, then start Mochi", path, path+directories_suffix)
-		}
-		if err != nil {
-			return directories_failure(path, "rename", err)
-		}
+	defer windows.CloseHandle(handle)
+	var information windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &information); err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
 	}
-	return nil
-}
-
-// directories_recover moves each entry directly in dir, open as handle, that
-// a first lock put aside (directories_leftover) into a new object under its
-// name without the suffix, in dir, and deletes it (directories_move): the rest
-// of a first lock, and at every start, before anything is put aside, what a
-// crash left of one. Moving copies each file before deleting it, never keeping
-// both, so it can be interrupted at any point and run again.
-func directories_recover(handle windows.Handle, dir string, trust *directories_trust) error {
-	listed, err := directories_list(handle, dir)
-	if err != nil {
-		return err
+	if information.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && information.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+		var alien *directories_alien
+		errors.As(directories_crowded(path, directories_maker(parent, name, trust)), &alien)
+		return directories_expel(handle, name, alien, trust)
 	}
-	for _, entry := range listed {
-		original, found := directories_leftover(entry.name)
-		if !found {
-			continue
-		}
-		if err := directories_move(handle, entry.name, directories_join(dir, entry.name), handle, original, directories_join(dir, original), trust); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// directories_empty deletes everything directly in dir, open as handle, but
-// directories_marker, and everything beneath it (directories_discard): a first
-// lock of the cache, which holds nothing the server cannot fetch or make
-// again. Interrupted, it leaves dir marked unfinished, and the next start
-// clears what is left.
-func directories_empty(handle windows.Handle, dir string) error {
-	listed, err := directories_list(handle, dir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range listed {
-		if entry.name == directories_marker {
-			continue
-		}
-		if err := directories_discard(handle, entry, directories_join(dir, entry.name)); err != nil {
-			return err
-		}
+	if err := directories_remove(handle); err != nil {
+		return directories_dispose(parent, name, path, directories_failure(parent, name, path, "delete", err, trust), trust)
 	}
 	return nil
 }
 
 // directories_discard deletes entry, listed in the directory parent has open,
 // at path, through a handle opened relative to parent, as itself: a reparse
-// point of any kind is deleted, never followed, and a directory is emptied
-// first, the same way. One already gone is nothing to delete.
-func directories_discard(parent windows.Handle, entry directories_listed, path string) error {
+// point of any kind is deleted, never followed, and a directory is sealed
+// with sealed's DACL, when it is given, so no other account can make anything
+// more in it by name, and emptied first, the same way, asking whether to stop
+// before each entry (directories_step). One already gone is nothing to
+// delete.
+func directories_discard(parent windows.Handle, entry directories_listed, path string, sealed *windows.SECURITY_DESCRIPTOR, trust *directories_trust) error {
 	listable := entry.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && entry.attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0
 	access := uint32(windows.DELETE | windows.FILE_READ_ATTRIBUTES)
 	if listable {
 		access |= windows.FILE_LIST_DIRECTORY
+		if sealed != nil {
+			access |= windows.WRITE_DAC
+		}
 	}
 	handle, err := directories_relative(parent, entry.name, access, windows.FILE_OPEN, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return directories_failure(path, "open", err)
+		return directories_failure(parent, entry.name, path, "open", err, trust)
 	}
 	defer windows.CloseHandle(handle)
 	var information windows.ByHandleFileInformation
@@ -894,18 +2069,27 @@ func directories_discard(parent windows.Handle, entry directories_listed, path s
 		if !listable {
 			return fmt.Errorf("%s was replaced while it was cleared; start Mochi again", path)
 		}
+		if sealed != nil {
+			if err := directories_seal(handle, path, sealed); err != nil {
+				return err
+			}
+		}
 		listed, err := directories_list(handle, path)
 		if err != nil {
 			return err
 		}
 		for _, child := range listed {
-			if err := directories_discard(handle, child, directories_join(path, child.name)); err != nil {
+			if err := directories_step(); err != nil {
+				return err
+			}
+			inner := directories_join(path, child.name)
+			if err := directories_dispose(handle, child.name, inner, directories_discard(handle, child, inner, sealed, trust), trust); err != nil {
 				return err
 			}
 		}
 	}
 	if err := directories_remove(handle); err != nil {
-		return directories_failure(path, "delete", err)
+		return directories_failure(parent, entry.name, path, "delete", err, trust)
 	}
 	return nil
 }
@@ -919,17 +2103,22 @@ func directories_discard(parent windows.Handle, entry directories_listed, path s
 // handle from before the first lock could have done since the tree was
 // judged, is deleted as itself, never followed, and an empty directory made in
 // its place. Any other reparse point holds what the server cannot copy, and is
-// refused (directories_entry). Anything else is refused as directories_entry
-// and directories_explicit refuse it, so what another account made is never
-// given the server's ownership by a copy. An entry already gone is nothing to
-// move.
+// refused (directories_entry). Anything else directories_entry refuses, by
+// what it has been since before the lock, is not the server's, so what
+// another account made is never given the server's ownership by a copy, and
+// it is moved out (directories_dispose); a file of theirs with other names is
+// refused where it is (directories_linked), never carried, since another
+// account may have linked it in. What the server's accounts own is carried
+// whatever its own DACL grants: the new object takes the lock's DACL
+// instead, which is what a lock gives it, so nothing of the server's is moved
+// out for its permissions. An entry already gone is nothing to move.
 func directories_move(from windows.Handle, name, path string, into windows.Handle, again, destination string, trust *directories_trust) error {
 	old, err := directories_relative(from, name, directories_replacing, windows.FILE_OPEN, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return directories_failure(path, "open", err)
+		return directories_failure(from, name, path, "open", err, trust)
 	}
 	defer windows.CloseHandle(old)
 	object, err := directories_examine(old, trust)
@@ -948,7 +2137,7 @@ func directories_move(from windows.Handle, name, path string, into windows.Handl
 			return directories_entry(path, object, trust.owners)
 		}
 		if err := directories_remove(old); err != nil {
-			return directories_failure(path, "delete", err)
+			return directories_failure(from, name, path, "delete", err, trust)
 		}
 		fresh, err := directories_fresh(into, again, destination, trust)
 		if err != nil {
@@ -958,9 +2147,6 @@ func directories_move(from windows.Handle, name, path string, into windows.Handl
 		return nil
 	}
 	if err := directories_entry(path, object, trust.owners); err != nil {
-		return err
-	}
-	if err := directories_explicit(path, object, trust.accounts); err != nil {
 		return err
 	}
 	if object.directory() {
@@ -974,15 +2160,19 @@ func directories_move(from windows.Handle, name, path string, into windows.Handl
 			return err
 		}
 		for _, entry := range listed {
-			if err := directories_move(old, entry.name, directories_join(path, entry.name), fresh, entry.name, directories_join(destination, entry.name), trust); err != nil {
+			if err := directories_step(); err != nil {
+				return err
+			}
+			inner := directories_join(path, entry.name)
+			if err := directories_dispose(old, entry.name, inner, directories_move(old, entry.name, inner, fresh, entry.name, directories_join(destination, entry.name), trust), trust); err != nil {
 				return err
 			}
 		}
-	} else if err := directories_copy(old, path, into, again, destination); err != nil {
+	} else if err := directories_copy(old, path, into, again, destination, trust); err != nil {
 		return err
 	}
 	if err := directories_remove(old); err != nil {
-		return directories_failure(path, "delete", err)
+		return directories_failure(from, name, path, "delete", err, trust)
 	}
 	return nil
 }
@@ -990,26 +2180,43 @@ func directories_move(from windows.Handle, name, path string, into windows.Handl
 // directories_fresh makes name, a directory, in into, at path, where it
 // inherits the lock, and returns its handle for the caller to close. One there
 // already, which an interrupted replacement made, is opened as found, and must
-// be a directory directories_entry and directories_explicit accept.
+// be a directory directories_entry and directories_explicit accept: what is
+// not the server's there is moved out (directories_dispose), and the
+// directory made again, and one directories_explicit refuses is refused.
 func directories_fresh(into windows.Handle, name, path string, trust *directories_trust) (windows.Handle, error) {
-	handle, made, err := directories_make(into, name, directories_reading)
+	handle, made, err := directories_make(into, name, directories_reading, directories_sharing, nil)
 	if err != nil {
-		return 0, directories_failure(path, "create", err)
+		return 0, directories_failure(into, name, path, "create", err, trust)
 	}
 	if made {
 		return handle, nil
 	}
 	object, err := directories_examine(handle, trust)
 	if err != nil {
-		err = fmt.Errorf("read %s: %w", path, err)
-	} else if err = directories_entry(path, object, trust.owners); err == nil {
-		if err = directories_explicit(path, object, trust.accounts); err == nil && !object.directory() {
-			err = fmt.Errorf("%s is not a directory, so what is to be moved into it cannot be; remove it", path)
-		}
+		windows.CloseHandle(handle)
+		return 0, fmt.Errorf("read %s: %w", path, err)
+	}
+	err = directories_entry(path, object, trust.owners)
+	if err == nil {
+		err = directories_explicit(path, object, trust.accounts)
+	}
+	if err == nil && !object.directory() {
+		err = directories_stranger(path, "is not a directory, where the server makes one", directories_proprietor(object.owner, object.account), false)
+	}
+	if err == nil {
+		return handle, nil
+	}
+	windows.CloseHandle(handle)
+	if err := directories_dispose(into, name, path, err, trust); err != nil {
+		return 0, err
+	}
+	handle, made, err = directories_make(into, name, directories_reading, directories_sharing, nil)
+	if err == nil && !made {
+		windows.CloseHandle(handle)
+		err = fmt.Errorf("%s was made by another process as the server made it; start Mochi again", path)
 	}
 	if err != nil {
-		windows.CloseHandle(handle)
-		return 0, err
+		return 0, directories_failure(into, name, path, "create", err, trust)
 	}
 	return handle, nil
 }
@@ -1018,23 +2225,28 @@ func directories_fresh(into windows.Handle, name, path string, trust *directorie
 // into, at destination, with old's times and attributes, and flushes it. A
 // file there already is a copy an interrupted replacement made, not known to
 // be whole: it is deleted and copied again.
-func directories_copy(old windows.Handle, path string, into windows.Handle, name, destination string) error {
+func directories_copy(old windows.Handle, path string, into windows.Handle, name, destination string, trust *directories_trust) error {
 	fresh, err := directories_relative(into, name, windows.GENERIC_WRITE|directories_reading, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
 	if errors.Is(err, fs.ErrExist) {
-		if err := directories_stale(into, name, destination); err != nil {
+		if err := directories_stale(into, name, destination, trust); err != nil {
 			return err
 		}
 		fresh, err = directories_relative(into, name, windows.GENERIC_WRITE|directories_reading, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE)
 	}
 	if err != nil {
-		return directories_failure(destination, "create", err)
+		return directories_failure(into, name, destination, "create", err, trust)
 	}
 	defer windows.CloseHandle(fresh)
 	buffer := make([]byte, 1<<16)
 	for {
+		// A stop is taken between chunks: the copy left is deleted and made
+		// again by the next start, since it is not known to be whole.
+		if err := directories_step(); err != nil {
+			return err
+		}
 		var read uint32
 		if err := windows.ReadFile(old, buffer, &read, nil); err != nil {
-			return directories_failure(path, "read", err)
+			return directories_failure(0, "", path, "read", err, trust)
 		}
 		if read == 0 {
 			break
@@ -1042,6 +2254,14 @@ func directories_copy(old windows.Handle, path string, into windows.Handle, name
 		for written := uint32(0); written < read; {
 			var count uint32
 			if err := windows.WriteFile(fresh, buffer[written:read], &count, nil); err != nil {
+				if errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL) {
+					var information windows.ByHandleFileInformation
+					size := int64(-1)
+					if windows.GetFileInformationByHandle(old, &information) == nil {
+						size = int64(information.FileSizeHigh)<<32 | int64(information.FileSizeLow)
+					}
+					return directories_full(path, destination, size, err)
+				}
 				return fmt.Errorf("write %s: %w", destination, err)
 			}
 			if count == 0 {
@@ -1065,11 +2285,12 @@ func directories_copy(old windows.Handle, path string, into windows.Handle, name
 }
 
 // directories_stale deletes name, at destination in into, a file an
-// interrupted copy left; a directory there is refused.
-func directories_stale(into windows.Handle, name, destination string) error {
-	stale, err := directories_relative(into, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN, 0)
+// interrupted copy left; a directory there, and what cannot be deleted for
+// what it is, is moved out (directories_dispose).
+func directories_stale(into windows.Handle, name, destination string, trust *directories_trust) error {
+	stale, err := directories_relative(into, name, directories_relocating, windows.FILE_OPEN, 0)
 	if err != nil {
-		return directories_failure(destination, "open", err)
+		return directories_dispose(into, name, destination, directories_failure(into, name, destination, "open", err, trust), trust)
 	}
 	defer windows.CloseHandle(stale)
 	var information windows.ByHandleFileInformation
@@ -1077,38 +2298,131 @@ func directories_stale(into windows.Handle, name, destination string) error {
 		return fmt.Errorf("read %s: %w", destination, err)
 	}
 	if information.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 && information.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-		return fmt.Errorf("%s is a directory, so a file cannot be moved there; remove it", destination)
+		return directories_expel(stale, name, &directories_alien{path: destination, reason: "is a directory, where the server copies a file", made: directories_maker(into, name, trust)}, trust)
 	}
 	if err := directories_remove(stale); err != nil {
-		return directories_failure(destination, "delete", err)
+		return directories_dispose(into, name, destination, directories_failure(into, name, destination, "delete", err, trust), trust)
 	}
 	return nil
 }
 
-// directories_failure is err, why path could not be opened, created, renamed,
-// read or deleted (doing) to replace or clear it, as a refusal:
-// directories_occupied when what stopped it is another process's hold on it.
-// Windows reports that as a sharing violation (open without the sharing asked
-// for), a lock violation (a byte range locked, as SQLite locks its
-// databases), a mapped section, a pending delete, or access denied, which is
-// what an open, a create or a delete of an entry another process's handle
-// keeps delete-pending gets, and a delete of a file mapped as an image. A
-// directory not empty after what was in it was deleted holds an entry another
-// process keeps delete-pending, or made since.
-func directories_failure(path, doing string, err error) error {
+// directories_failure is err, why path, name in the directory parent has
+// open, below a directory the server keeps, could not be opened, created,
+// renamed, read or deleted (doing) to replace or clear it, as a refusal with
+// the remedy for what stopped it. Another process's hold on it is
+// directories_occupied (directories_held). Access denied and a directory not
+// empty are judged by what is there (directories_cause); parent 0, a read of a
+// file already open, judges nothing and takes them for a hold.
+func directories_failure(parent windows.Handle, name, path, doing string, err error, trust *directories_trust) error {
+	if directories_held(err) {
+		return directories_occupied(path, err)
+	}
+	if errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL) {
+		return directories_exhausted(doing, path, err)
+	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
+		if parent == 0 {
+			return directories_occupied(path, err)
+		}
+		return directories_cause(parent, name, path, err, trust)
+	}
+	return fmt.Errorf("%s %s: %w", doing, path, err)
+}
+
+// directories_held reports whether err says another process keeps what the
+// server opened, renamed or deleted from it, which restarting the computer
+// ends: a sharing violation (open without the sharing asked for), a lock
+// violation (a byte range locked, as SQLite locks its databases), a mapped
+// section, a pending delete, or a delete of a file a process runs as a
+// program, which Windows reports as access denied with its own status.
+func directories_held(err error) bool {
 	for _, held := range []error{
 		windows.ERROR_SHARING_VIOLATION,
 		windows.ERROR_LOCK_VIOLATION,
 		windows.ERROR_USER_MAPPED_FILE,
 		windows.ERROR_DELETE_PENDING,
-		windows.ERROR_ACCESS_DENIED,
-		windows.ERROR_DIR_NOT_EMPTY,
+		windows.STATUS_DELETE_PENDING,
+		windows.STATUS_CANNOT_DELETE,
 	} {
 		if errors.Is(err, held) {
-			return directories_occupied(path, err)
+			return true
 		}
 	}
-	return fmt.Errorf("%s %s: %w", doing, path, err)
+	return false
+}
+
+// directories_opening is err, why path, a directory the server keeps or one
+// a first lock left beside it, could not be opened, as a refusal: held by
+// another process (directories_held), or as it is, which says when the server
+// is denied it how to run it (directories_hint). Its remedy never removes it:
+// what the server keeps is there.
+func directories_opening(path string, err error) error {
+	if directories_held(err) {
+		return directories_occupied(path, err)
+	}
+	return fmt.Errorf("open %s: %w", path, err)
+}
+
+// directories_standard is FILE_STANDARD_INFO: a file's sizes, its number of
+// names, and whether it is delete-pending or a directory.
+type directories_standard struct {
+	allocation int64
+	end        int64
+	links      uint32
+	pending    bool
+	directory  bool
+	_          [2]byte
+}
+
+// directories_cause is the refusal for path, name in the directory parent has
+// open, which Windows refused the server access to or would not delete since
+// it is not empty, err, judged by what is there, read through a handle that
+// asks only FILE_READ_ATTRIBUTES, which the lock on parent grants whatever its
+// own permissions say, or, when even that is refused, by what parent's
+// listing says it is. One delete-pending, or gone, is held by another process
+// (directories_occupied); so is a directory not empty that is not a reparse
+// point, which holds an entry another process keeps delete-pending or made
+// since. A reparse point of any kind, and anything else the server is denied,
+// which it did not make, since it can always read what it made, is not the
+// server's, and is moved out whole, as itself, never through it
+// (directories_alien, directories_barred): a running program's file, which
+// is held, Windows reports with its own status (directories_held).
+func directories_cause(parent windows.Handle, name, path string, err error, trust *directories_trust) error {
+	handle, open := directories_relative(parent, name, windows.FILE_READ_ATTRIBUTES, windows.FILE_OPEN, 0)
+	if errors.Is(open, windows.STATUS_DELETE_PENDING) || errors.Is(open, fs.ErrNotExist) {
+		return directories_occupied(path, err)
+	}
+	if open != nil {
+		attributes, listed := directories_attributes(parent, name, path)
+		switch {
+		case !listed:
+			return directories_unknown(path, err)
+		case attributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0:
+			return directories_stranger(path, "is a reparse point (a junction or link)", "", false)
+		}
+		return directories_barred(path, err)
+	}
+	defer windows.CloseHandle(handle)
+	var standard directories_standard
+	if windows.GetFileInformationByHandleEx(handle, windows.FileStandardInfo, (*byte)(unsafe.Pointer(&standard)), uint32(unsafe.Sizeof(standard))) == nil && standard.pending {
+		return directories_occupied(path, err)
+	}
+	var information windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &information); err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if information.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		var tagged directories_tagged
+		windows.GetFileInformationByHandleEx(handle, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&tagged)), uint32(unsafe.Sizeof(tagged)))
+		if tagged.tag&directories_surrogate != 0 {
+			return directories_stranger(path, "is a reparse point (a junction or link)", "", false)
+		}
+		return directories_stranger(path, fmt.Sprintf("is a reparse point (tag 0x%08x) that the server does not follow", tagged.tag), "", false)
+	}
+	if errors.Is(err, windows.ERROR_DIR_NOT_EMPTY) {
+		return directories_occupied(path, err)
+	}
+	return directories_barred(path, err)
 }
 
 // directories_basic is FILE_BASIC_INFO: a file's four times and its
@@ -1164,8 +2478,55 @@ func directories_open(path string, access uint32) (windows.Handle, error) {
 // component (directories_single) is refused before anything is opened, a
 // missing entry is fs.ErrNotExist and one FILE_CREATE finds is fs.ErrExist.
 func directories_relative(parent windows.Handle, name string, access, disposition, options uint32) (windows.Handle, error) {
+	return directories_create(parent, name, access, disposition, options, directories_sharing, nil)
+}
+
+// What an open lets other opens of the same object do: directories_sharing,
+// everything, so nothing the server opens stops another process; and
+// directories_claiming, all but deleting, which a lock asks of a directory it
+// is to rename or delete (directories_claim), so a second process locking the
+// same directory at once, which asks for DELETE, is refused until the first
+// is done.
+const (
+	directories_sharing  = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	directories_claiming = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE
+)
+
+// directories_create is directories_relative, sharing as share says, and
+// giving what it creates descriptor, when that is set, in place of what it
+// would inherit from parent. The error of a call that failed is a
+// directories_status.
+func directories_create(parent windows.Handle, name string, access, disposition, options, share uint32, descriptor *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
 	if err := directories_single(name); err != nil {
 		return 0, err
+	}
+	return directories_native(parent, name, access, disposition, options, share, descriptor)
+}
+
+// directories_again opens what handle, a directory, has open again, relative
+// to itself with no name, with access and share: such an open is of the
+// directory it is relative to, so nothing by name comes between the two.
+func directories_again(handle windows.Handle, access, share uint32) (windows.Handle, error) {
+	return directories_native(handle, "", access, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, share, nil)
+}
+
+// directories_relocating is what an open of something the server moves out
+// asks for, and all it asks for: DELETE, which a rename needs, and
+// FILE_READ_ATTRIBUTES, which tells a file from a directory, both of which the
+// directory holding it grants, by FILE_DELETE_CHILD and FILE_LIST_DIRECTORY,
+// whatever its own DACL says, so no DACL another account gave it keeps it in
+// place. Such an open is made without SYNCHRONIZE, which only that DACL can
+// grant, and so without synchronous I/O, which needs it (directories_native).
+const directories_relocating = windows.DELETE | windows.FILE_READ_ATTRIBUTES
+
+// directories_native is directories_create without the check of name, which
+// directories_again leaves empty. Every open but one asking for
+// directories_relocating alone also asks for SYNCHRONIZE, for synchronous
+// I/O.
+func directories_native(parent windows.Handle, name string, access, disposition, options, share uint32, descriptor *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+	if access != directories_relocating {
+		access |= windows.SYNCHRONIZE
+		options |= windows.FILE_SYNCHRONOUS_IO_NONALERT
 	}
 	unicode, err := windows.NewNTUnicodeString(name)
 	if err != nil {
@@ -1173,15 +2534,15 @@ func directories_relative(parent windows.Handle, name string, access, dispositio
 	}
 	quality := windows.SECURITY_QUALITY_OF_SERVICE{ImpersonationLevel: windows.SecurityIdentification}
 	quality.Length = uint32(unsafe.Sizeof(quality))
-	attributes := windows.OBJECT_ATTRIBUTES{RootDirectory: parent, ObjectName: unicode, Attributes: windows.OBJ_CASE_INSENSITIVE, SecurityQoS: &quality}
+	attributes := windows.OBJECT_ATTRIBUTES{RootDirectory: parent, ObjectName: unicode, Attributes: windows.OBJ_CASE_INSENSITIVE, SecurityDescriptor: descriptor, SecurityQoS: &quality}
 	attributes.Length = uint32(unsafe.Sizeof(attributes))
 	var handle windows.Handle
 	var block windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&handle, access|windows.SYNCHRONIZE, &attributes, &block, nil, windows.FILE_ATTRIBUTE_NORMAL,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, disposition,
-		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	err = windows.NtCreateFile(&handle, access, &attributes, &block, nil, windows.FILE_ATTRIBUTE_NORMAL,
+		share, disposition,
+		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT, 0, 0)
 	if status, ok := err.(windows.NTStatus); ok {
-		return 0, status.Errno()
+		return 0, directories_status{status}
 	}
 	if err != nil {
 		return 0, err
@@ -1189,11 +2550,28 @@ func directories_relative(parent windows.Handle, name string, access, dispositio
 	return handle, nil
 }
 
+// directories_status is an NTSTATUS a call failed with: errors.Is finds it,
+// and the Windows error it maps to, by which a caller tells a missing entry
+// or one that exists, and it reads as that error. Windows maps a pending
+// delete to access denied, which the status tells apart (directories_cause).
+type directories_status struct {
+	status windows.NTStatus
+}
+
+func (status directories_status) Error() string {
+	return status.status.Errno().Error()
+}
+
+func (status directories_status) Unwrap() []error {
+	return []error{status.status.Errno(), status.status}
+}
+
 // directories_make makes name, a directory, in the directory parent has open,
+// with descriptor when that is set, sharing as share says (directories_create),
 // and returns a handle to it with access, and true. One another process made
 // first is opened as found, and judged as that, and false.
-func directories_make(parent windows.Handle, name string, access uint32) (windows.Handle, bool, error) {
-	handle, err := directories_relative(parent, name, access, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE)
+func directories_make(parent windows.Handle, name string, access, share uint32, descriptor *windows.SECURITY_DESCRIPTOR) (windows.Handle, bool, error) {
+	handle, err := directories_create(parent, name, access, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE, share, descriptor)
 	if errors.Is(err, fs.ErrExist) {
 		handle, err = directories_relative(parent, name, access, windows.FILE_OPEN, 0)
 		return handle, false, err
@@ -1235,7 +2613,7 @@ func directories_rename(handle, parent windows.Handle, name string) error {
 	var block windows.IO_STATUS_BLOCK
 	err = windows.NtSetInformationFile(handle, &block, (*byte)(unsafe.Pointer(renaming)), uint32(size), windows.FileRenameInformation)
 	if status, ok := err.(windows.NTStatus); ok {
-		return status.Errno()
+		return directories_status{status}
 	}
 	return err
 }
@@ -1249,11 +2627,22 @@ var directories_reopen = directories_kernel.NewProc("ReOpenFile")
 // a read-only one goes too. Where Windows or the file system lacks those
 // semantics, the read-only attribute is cleared, through a handle reopened
 // from this one for that alone, and it goes once the last handle to it is
-// closed.
+// closed. The delete is asked of NtSetInformationFile, whose error is a
+// directories_status, so a delete Windows refuses because a process runs the
+// file as a program is told from one refused for its permissions
+// (directories_held).
 func directories_remove(handle windows.Handle) error {
+	dispose := func(class uint32, information unsafe.Pointer, size uintptr) error {
+		var block windows.IO_STATUS_BLOCK
+		err := windows.NtSetInformationFile(handle, &block, (*byte)(information), uint32(size), class)
+		if status, ok := err.(windows.NTStatus); ok {
+			return directories_status{status}
+		}
+		return err
+	}
 	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
-	err := windows.SetFileInformationByHandle(handle, windows.FileDispositionInfoEx, (*byte)(unsafe.Pointer(&flags)), uint32(unsafe.Sizeof(flags)))
-	if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) && !errors.Is(err, windows.ERROR_NOT_SUPPORTED) && !errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+	err := dispose(windows.FileDispositionInformationEx, unsafe.Pointer(&flags), unsafe.Sizeof(flags))
+	if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) && !errors.Is(err, windows.ERROR_NOT_SUPPORTED) && !errors.Is(err, windows.ERROR_INVALID_FUNCTION) && !errors.Is(err, windows.STATUS_INVALID_INFO_CLASS) {
 		return err
 	}
 	var basic directories_basic
@@ -1281,7 +2670,42 @@ func directories_remove(handle windows.Handle) error {
 		}
 	}
 	remove := byte(1)
-	return windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &remove, 1)
+	return dispose(windows.FileDispositionInformation, unsafe.Pointer(&remove), 1)
+}
+
+// directories_attributes is what the listing of the directory parent has open
+// says name, at path, is, its attributes, read without opening it, and whether
+// it is listed at all: false when it is not, or when the listing fails.
+func directories_attributes(parent windows.Handle, name, path string) (uint32, bool) {
+	listed, err := directories_enumerate(parent, filepath.Dir(path))
+	if err != nil {
+		return 0, false
+	}
+	for _, entry := range listed {
+		if strings.EqualFold(entry.name, name) {
+			return entry.attributes, true
+		}
+	}
+	return 0, false
+}
+
+// directories_enumerate lists what handle, a directory open as path, holds,
+// whatever handle was opened with, through a second handle to the same
+// object, opened relative to it with no name, so nothing can come between
+// them, and asking FILE_LIST_DIRECTORY only for as long as the listing takes:
+// the walk opens the directories it passes with no access another process's
+// open can stop (directories_reading), so a handle another account holds on
+// one of them without sharing reading stops only what must list it.
+func directories_enumerate(handle windows.Handle, path string) ([]directories_listed, error) {
+	listing, err := directories_again(handle, directories_reading|windows.FILE_LIST_DIRECTORY, directories_sharing)
+	if directories_held(err) {
+		return nil, directories_busy(path, err, "listing it")
+	}
+	if err != nil {
+		return nil, directories_opening(path, err)
+	}
+	defer windows.CloseHandle(listing)
+	return directories_list(listing, path)
 }
 
 // directories_list lists what handle, a directory open with
@@ -1345,6 +2769,13 @@ func directories_examine(handle windows.Handle, trust *directories_trust) (direc
 			return object, fmt.Errorf("read its reparse tag: %w", err)
 		}
 		object.tag = tagged.tag
+		if object.tag == directories_mount {
+			buffer := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+			var returned uint32
+			if windows.DeviceIoControl(handle, windows.FSCTL_GET_REPARSE_POINT, nil, 0, &buffer[0], uint32(len(buffer)), &returned, nil) == nil {
+				object.volume = directories_mounted(buffer[:returned])
+			}
+		}
 	}
 	var flags uint32
 	if err := windows.GetVolumeInformationByHandle(handle, nil, 0, nil, nil, &flags, nil, 0); err != nil {
@@ -1407,24 +2838,293 @@ func directories_rules(dacl *windows.ACL) ([]directories_rule, error) {
 }
 
 // directories_trust is what a check trusts: accounts, the SIDs
-// directories_trusted accepts as owners and in DACL entries, owners, those and
-// the owner this process gives what it makes, accepted as owners only, and the
-// names of the SIDs it has looked up.
+// directories_trusted accepts in DACL entries, owners, those it accepts as
+// owners, and the names of the SIDs it has looked up; and what its refusals
+// say: elevated, whether the server runs as SYSTEM or an elevated
+// administrator (directories_elevated), kept, the data or cache directory a
+// lock is at work in, or the file a check judges, beside which what is not
+// the server's is moved out, moved, what has been (directories_expel), and
+// haven, the directory it was moved into, open, at refuge, which the start
+// keeps open until it is done (release).
 type directories_trust struct {
 	accounts []string
 	owners   []string
 	names    map[string]string
+	elevated bool
+	kept     string
+	moved    []directories_movement
+	places   []windows.Handle
+	haven    windows.Handle
+	refuge   string
+}
+
+// release closes the directory what was moved out went into, and the places
+// in it moves went into, once the start is done with them; a place still
+// marked pending is named by the next start (directories_recall).
+func (trust *directories_trust) release() {
+	if trust.haven != 0 {
+		windows.CloseHandle(trust.haven)
+		trust.haven, trust.refuge = 0, ""
+	}
+	for _, place := range trust.places {
+		windows.CloseHandle(place)
+	}
+	trust.places = nil
+}
+
+// shelter opens the directory beside trust.kept that what is not the
+// server's is moved into (directories_expel), and gives its path: one an
+// earlier start made, found in the directory holding kept by what marks it as
+// the server's, its exact DACL among them (directories_keeper), never by its
+// name alone, or one made now, through the handle of that directory, walked
+// to as every walk is, with that DACL, the lock's with the mark
+// directories_keeping, protected, set as it is made, under a random name, so
+// no other account can make anything in it, nor have made it in advance at a
+// name it could know. A move into it is a rename on kept's volume. The
+// operator deletes it once what was moved there has been dealt with. The
+// start keeps the one it found or made open, and moves everything into it.
+func (trust *directories_trust) shelter() (windows.Handle, string, error) {
+	if trust.haven != 0 {
+		return trust.haven, trust.refuge, nil
+	}
+	haven, refuge, err := trust.harbour()
+	if err == nil {
+		trust.haven, trust.refuge = haven, refuge
+	}
+	return haven, refuge, err
+}
+
+// harbour finds or makes the directory shelter gives.
+func (trust *directories_trust) harbour() (windows.Handle, string, error) {
+	if trust.kept == "" {
+		return 0, "", errors.New("no data or cache directory is being locked")
+	}
+	descriptor, _, target, err := directories_parse(directories_unfinished(directories_keeping, trust.accounts...))
+	if err != nil {
+		return 0, "", err
+	}
+	way, err := directories_reach(trust.kept, "", false, false, 0, trust)
+	if err != nil {
+		return 0, "", err
+	}
+	defer windows.CloseHandle(way.handle)
+	listed, err := directories_enumerate(way.handle, way.path)
+	if err != nil {
+		return 0, "", err
+	}
+	for _, entry := range listed {
+		if !strings.HasPrefix(strings.ToLower(entry.name), strings.ToLower(way.name)+directories_removal) {
+			continue
+		}
+		object, identifier, err := directories_inspect(way.handle, entry.name, trust)
+		if err != nil || !directories_keeper(entry.name, way.name, object, trust.owners, target) {
+			continue
+		}
+		path := directories_join(way.path, entry.name)
+		if shelter, err := directories_claim(way.handle, entry.name, path, identifier, directories_reading); err == nil {
+			return shelter, path, nil
+		}
+	}
+	name := way.name + directories_removal + directories_unique()
+	path := directories_join(way.path, name)
+	made, created, err := directories_make(way.handle, name, directories_reading, directories_sharing, descriptor)
+	if err != nil {
+		return 0, "", fmt.Errorf("create %s: %w", path, err)
+	}
+	if !created {
+		windows.CloseHandle(made)
+		return 0, "", fmt.Errorf("%s was made by another process as the server made it", path)
+	}
+	return made, path, nil
+}
+
+// directories_dispose is err, met judging name, at path in the directory
+// parent has open, which is locked or sealed: when it refuses that entry as
+// what is not the server's (directories_alien), the entry is moved out
+// (directories_expel) and nil returned, so the judging goes on past it, and
+// otherwise err as it is.
+func directories_dispose(parent windows.Handle, name, path string, err error, trust *directories_trust) error {
+	var alien *directories_alien
+	if !errors.As(err, &alien) || !strings.EqualFold(alien.path, path) {
+		return err
+	}
+	entry, opened := directories_relative(parent, name, directories_relocating, windows.FILE_OPEN, 0)
+	if errors.Is(opened, fs.ErrNotExist) {
+		return nil // gone since it was judged: nothing to move
+	}
+	if opened != nil {
+		return directories_unmoved(alien, opened, directories_held(opened), directories_forbidden(opened))
+	}
+	defer windows.CloseHandle(entry)
+	return directories_expel(entry, name, alien, trust)
+}
+
+// directories_forbidden reports whether err is Windows denying the account
+// the server runs as what it asked, rather than another process holding
+// what it asked for (directories_held), which Windows reports as a denial
+// too.
+func directories_forbidden(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) && !directories_held(err)
+}
+
+// directories_maker is how a refusal names who made name, in the directory
+// parent has open, read as itself through a handle of its own, or empty when
+// that cannot be read.
+func directories_maker(parent windows.Handle, name string, trust *directories_trust) string {
+	object, _, err := directories_inspect(parent, name, trust)
+	if err != nil {
+		return ""
+	}
+	return directories_proprietor(object.owner, object.account)
+}
+
+// directories_expel moves what entry has open, opened with
+// directories_relocating alone, named name, refused as alien, as itself, into
+// a directory of its own the server makes for it in the shelter beside the
+// directory it keeps (shelter), with the lock's DACL, protected, and a random
+// name, so that what it moves meets nothing of the same name and nothing
+// another account chose, and records the move for the start's refusal
+// (directories_reported), with whether entry is a directory, whose files
+// alone are copied back, read through entry first: what cannot be read so is
+// not moved, since its refusal could not say how to put it back. A rename
+// follows no junction or link and touches nothing in what it moves. The
+// directory made for it is deleted again when the move fails. It carries
+// directories_pending's mark until the refusal naming the move is made
+// (announce), kept open until then in trust.places, so a start that stops
+// between the two leaves a place the next one names (directories_recall).
+// It is made and held sharing no deletion, so another start looking for
+// such places at once cannot open it to name or delete it as an earlier
+// start's.
+func directories_expel(entry windows.Handle, name string, alien *directories_alien, trust *directories_trust) error {
+	var information windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(entry, &information); err != nil {
+		return directories_unmoved(alien, err, directories_held(err), directories_forbidden(err))
+	}
+	directory := information.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	shelter, holding, err := trust.shelter()
+	if err != nil {
+		return directories_homeless(alien, filepath.Dir(trust.kept), err, directories_held(err), directories_forbidden(err))
+	}
+	descriptor, _, _, err := directories_parse(directories_unfinished(directories_pending, trust.accounts...))
+	if err != nil {
+		return err
+	}
+	called := directories_unique()
+	place := directories_join(holding, called)
+	made, created, err := directories_make(shelter, called, directories_reading|windows.DELETE|windows.WRITE_DAC, directories_claiming, descriptor)
+	if err == nil && !created {
+		windows.CloseHandle(made)
+		err = fmt.Errorf("%s was made by another process as the server made it", place)
+	}
+	if err != nil {
+		return directories_homeless(alien, holding, err, directories_held(err), directories_forbidden(err))
+	}
+	if err := directories_rename(entry, made, name); err != nil {
+		directories_remove(made)
+		windows.CloseHandle(made)
+		return directories_unmoved(alien, err, directories_held(err), directories_forbidden(err))
+	}
+	trust.places = append(trust.places, made)
+	trust.moved = append(trust.moved, directories_movement{path: alien.path, reason: alien.reason, made: alien.made, place: place, restore: alien.restore, directory: directory})
+	return nil
+}
+
+// directories_announced is the refusal of the start trust judged when it
+// moved what is not the server's out (directories_reported), err leading, or
+// err as it is when it moved nothing. Each place a move went into is given
+// the lock's DACL first, its directories_pending mark taken off, so the next
+// start does not name it again (directories_recall); a place it cannot be
+// taken off is named again then.
+func directories_announced(err error, trust *directories_trust) error {
+	if len(trust.moved) == 0 {
+		return err
+	}
+	descriptor, _, _, failed := directories_parse(directories_descriptor(trust.accounts...))
+	for _, place := range trust.places {
+		if failed == nil {
+			directories_seal(place, "", descriptor)
+		}
+		windows.CloseHandle(place)
+	}
+	trust.places = nil
+	return directories_reported(trust.moved, err)
+}
+
+// directories_recall looks through the directory parent has open, at path,
+// for the directories a refusal moves what is not the server's into, beside
+// stem, the directory the server keeps or the file it reads there, as shelter
+// finds them, for a place an earlier start made, and moved what was not the
+// server's into, but stopped before the refusal naming it was made, which
+// still carries directories_pending's mark: each that holds what it moved is
+// named with this start's moves, an earlier one (directories_movement), and
+// kept open in trust.places until they are (directories_announced); one
+// holding nothing, made by a start that stopped before it moved anything
+// into it, is deleted. What it cannot read is passed over, for a later start
+// to name: looking stops no start.
+func directories_recall(parent windows.Handle, path, stem string, trust *directories_trust) {
+	_, _, target, err := directories_parse(directories_unfinished(directories_keeping, trust.accounts...))
+	if err != nil {
+		return
+	}
+	listed, err := directories_enumerate(parent, path)
+	if err != nil {
+		return
+	}
+	for _, entry := range listed {
+		if !strings.HasPrefix(strings.ToLower(entry.name), strings.ToLower(stem)+directories_removal) {
+			continue
+		}
+		object, identifier, err := directories_inspect(parent, entry.name, trust)
+		if err != nil || !directories_keeper(entry.name, stem, object, trust.owners, target) {
+			continue
+		}
+		holding := directories_join(path, entry.name)
+		shelter, err := directories_claim(parent, entry.name, holding, identifier, directories_reading)
+		if err != nil {
+			continue
+		}
+		places, _ := directories_enumerate(shelter, holding)
+		for _, place := range places {
+			directories_recalled(shelter, holding, place.name, trust)
+		}
+		windows.CloseHandle(shelter)
+	}
+}
+
+// directories_recalled names, or deletes when it holds nothing, the place
+// called name in shelter, at holding, when it still carries
+// directories_pending's mark and is the server's (directories_recall),
+// opened asking DELETE and sharing none: one the start that made it still
+// holds, sharing no deletion, is that start's to name, and is passed over.
+func directories_recalled(shelter windows.Handle, holding, name string, trust *directories_trust) {
+	object, _, err := directories_inspect(shelter, name, trust)
+	if err != nil || !object.directory() || object.reparse() || !directories_trusted(object.owner, trust.owners) || !object.protected || directories_marked(object) != directories_pending {
+		return
+	}
+	place := directories_join(holding, name)
+	handle, err := directories_create(shelter, name, directories_reading|windows.FILE_LIST_DIRECTORY|windows.DELETE|windows.WRITE_DAC, windows.FILE_OPEN, windows.FILE_DIRECTORY_FILE, directories_claiming, nil)
+	if err != nil {
+		return // held by the start that made it, which names it itself
+	}
+	held, err := directories_list(handle, place)
+	if err != nil || len(held) == 0 {
+		if err == nil {
+			directories_remove(handle)
+		}
+		windows.CloseHandle(handle)
+		return
+	}
+	moved := held[0]
+	trust.places = append(trust.places, handle)
+	trust.moved = append(trust.moved, directories_movement{path: moved.name, place: place, made: directories_maker(handle, moved.name, trust), directory: moved.attributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0, earlier: true})
 }
 
 // directories_trusting is a directories_trust for accounts, the accounts
-// directories_accounts reads, and creator, directories_creator's SID, or
-// empty to trust no owner but those.
-func directories_trusting(accounts []string, creator string) *directories_trust {
-	owners := slices.Clone(accounts)
-	if creator != "" && !slices.Contains(owners, creator) {
-		owners = append(owners, creator)
-	}
-	return &directories_trust{accounts: slices.Clone(accounts), owners: owners, names: map[string]string{}}
+// directories_accounts reads, trusted as owners and in DACL entries alike:
+// what the server creates is owned by one of them or a well-known owner
+// (directories_trusted).
+func directories_trusting(accounts []string) *directories_trust {
+	return &directories_trust{accounts: slices.Clone(accounts), owners: slices.Clone(accounts), names: map[string]string{}}
 }
 
 // learn names object's owner and each account its DACL grants to that is not

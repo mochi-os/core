@@ -1329,10 +1329,21 @@ func TestClientsHistoryVisibility(t *testing.T) {
 	if _, err := a.SendStateEvent(ctx, room, event.StateTopic, "", map[string]any{"topic": "After"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.SendStateEvent(ctx, room, event.StateMember, "@alice:example.com", map[string]any{"membership": "join", "displayname": "Renamed after"}); err != nil {
+		t.Fatal(err)
+	}
 	bob := r.user("bob")
 	matrix_remote_join(t, r, string(room), bob)
 	if content := clients_state_of(t, o, room, "m.room.topic", ""); content["topic"] != "Before" {
 		t.Errorf("THE POINT: root, who left, reads the topic as %v, want it as it was when they left", content)
+	}
+	// A page with its senders' members, as a client loading them lazily
+	// asks: as they were when root left.
+	status, body = clients_request(t, o, "GET", path(room, "messages")+"?dir=b&filter="+url.QueryEscape(`{"lazy_load_members":true}`), nil)
+	if members := fmt.Sprint(body["state"]); status != 200 || !strings.Contains(members, "@alice:example.com") || !strings.Contains(members, "@root:example.com") {
+		t.Errorf("CONTROL: root's page of the room he left, with its senders' members = %d %v", status, body)
+	} else if strings.Contains(members, "Renamed after") {
+		t.Errorf("THE POINT: root, who left, is given a sender's member event from after his leaving: %s", members)
 	}
 	request := httptest.NewRequest("GET", "http://example.com"+path(room, "state"), nil)
 	request.Header.Set("Authorization", "Bearer "+o.AccessToken)
@@ -2314,6 +2325,80 @@ func TestClientsSigningReplaced(t *testing.T) {
 	}
 }
 
+// TestClientsSigningReplacedAsUploaded: whether an upload replaces the
+// account's master key is decided by what the key store reads of it, so
+// neither a trailing slash on the path nor a second master key in another
+// case replaces it without the password, and a key object holding its keys
+// twice in two cases is refused.
+func TestClientsSigningReplacedAsUploaded(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	password := password_mint(alice, "m1", "matrix", "Laptop")
+	stored := func() string {
+		row, _ := networks_database().row("select key from signing where user='@alice:example.com' and purpose='master'")
+		return row_string(row, "key")
+	}
+	first, second := create_olm_key(t), create_olm_key(t)
+	key := func(k *olm_key) json.RawMessage {
+		return mustjson(k.signing_key("@alice:example.com", "master"))
+	}
+	if status, body := clients_request(t, a, "POST", "/_matrix/client/v3/keys/device_signing/upload", map[string]any{"master_key": key(first)}); status != 200 {
+		t.Fatalf("the first master key: %d %v", status, body)
+	}
+	held := stored()
+	// Each attempt starts from the first key held.
+	attempt := func(path string, body any) (int, map[string]any) {
+		t.Helper()
+		networks_database().exec("update signing set key=? where user='@alice:example.com' and purpose='master'", held)
+		return clients_request(t, a, "POST", path, body)
+	}
+	if status, body := attempt("/_matrix/client/v3/keys/device_signing/upload/", map[string]any{"master_key": key(second)}); status != 401 || body["flows"] == nil || stored() != held {
+		t.Errorf("THE POINT: the master key replaced on a path ending in a slash without the password: %d %v", status, body)
+	}
+	for _, body := range []string{
+		`{"master_key":` + string(key(second)) + `,"Master_Key":` + string(key(first)) + `}`,
+		`{"master_key":` + string(key(second)) + `,"MASTER_KEY":null}`,
+	} {
+		if status, answer := attempt("/_matrix/client/v3/keys/device_signing/upload", json.RawMessage(body)); status == 200 || stored() != held {
+			t.Errorf("THE POINT: the master key replaced without the password by %s: %d %v", body, status, answer)
+		}
+	}
+	// Go reads the second keys into the first, so the key would be checked
+	// as the one held while a client is shown the other.
+	twice := `{"user_id":"@alice:example.com","usage":["master"],"keys":{"ed25519:` + second.public + `":"` + second.public + `"},"Keys":{"ed25519:` + second.public + `":"` + first.public + `"}}`
+	if status, answer := attempt("/_matrix/client/v3/keys/device_signing/upload", json.RawMessage(`{"master_key":`+twice+`}`)); status != 400 || stored() != held {
+		t.Errorf("THE POINT: a master key holding its keys in two cases was taken: %d %v %s", status, answer, stored())
+	}
+	// The key store decides, whatever path a request came by.
+	networks_database().exec("update signing set key=? where user='@alice:example.com' and purpose='master'", held)
+	if answer := keyring_request(t.Context(), "m1", "@alice:example.com", string(a.DeviceID), "POST", "keys/device_signing/upload", json.RawMessage(`{"master_key":`+string(key(second))+`}`), false); !answer.interactive || answer.status != 401 || stored() != held {
+		t.Errorf("THE POINT: the key store replaced the master key unapproved: %+v", answer)
+	}
+	networks_database().exec("update signing set key=? where user='@alice:example.com' and purpose='master'", held)
+	if status, body := clients_request(t, a, "POST", "/_matrix/client/v3/keys/device_signing/upload/", map[string]any{"master_key": key(second), "auth": map[string]any{"type": "m.login.password", "password": password}}); status != 200 || keyring_public(stored()) != second.public {
+		t.Errorf("THE POINT: the master key replaced with the password: %d %v", status, body)
+	}
+}
+
+// TestClientsParts: a client path's trailing slash is dropped, and one with
+// an empty part within it is not a route.
+func TestClientsParts(t *testing.T) {
+	for path, want := range map[string][]string{
+		"/_matrix/client/v3/keys/device_signing/upload/":       {"keys", "device_signing", "upload"},
+		"/_matrix/client/v3/keys/device_signing/upload//":      {"keys", "device_signing", "upload"},
+		"/_matrix/client/v3/rooms/%21r%3Ax/state/m.room.name/": {"rooms", "!r:x", "state", "m.room.name"},
+		"/_matrix/client/v3/rooms/%21r%3Ax/state/a%2Fb":        {"rooms", "!r:x", "state", "a/b"},
+		"/_matrix/client/v3/keys//device_signing/upload":       nil,
+		"/_matrix/client/v3/rooms//state":                      nil,
+	} {
+		area, parts := clients_parts(path)
+		if !slices.Equal(parts, want) || (want == nil) != (area == "") {
+			t.Errorf("THE POINT: the parts of %s = %q %q, want %q", path, area, parts, want)
+		}
+	}
+}
+
 // TestClientsFederation: another server is answered what room one of this
 // server's aliases names, this server's directory, a walk of a space here,
 // and a knock of its user's on a room whose rule is to knock - which the
@@ -2660,6 +2745,44 @@ func TestClientsRedactions(t *testing.T) {
 	}
 	if _, err := a.RedactEvent(ctx, room, id.EventID(kept)); err != nil || !redacted(kept) {
 		t.Errorf("alice's redaction of bob's = %v, applied %v", err, redacted(kept))
+	}
+}
+
+// TestClientsRedactedBecause: an event redacted is shown with the redaction
+// applied to it, not one before it that its sender could not apply.
+func TestClientsRedactedBecause(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", Name: "Redacted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := made.RoomID
+	bob := r.user("bob")
+	matrix_remote_join(t, r, string(room), bob)
+	sent, err := a.SendText(ctx, room, "from alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unapplied := r.redaction(string(room), bob, string(sent.EventID))
+	r.push(t, "redaction-"+unapplied.EventID(), unapplied)
+	if stored := rooms_event(string(sent.EventID)); !rooms_known(unapplied.EventID()) || stored == nil || stored.Redacted() {
+		t.Fatal("CONTROL: bob's redaction was not taken unapplied")
+	}
+	applied, err := a.RedactEvent(ctx, room, sent.EventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body := clients_request(t, a, "GET", "/_matrix/client/v3/rooms/"+url.PathEscape(string(room))+"/event/"+url.PathEscape(string(sent.EventID)), nil)
+	unsigned, _ := body["unsigned"].(map[string]any)
+	because, _ := unsigned["redacted_because"].(map[string]any)
+	if status != 200 || because == nil {
+		t.Fatalf("CONTROL: the redacted event = %d %v", status, body)
+	}
+	if because["event_id"] != string(applied.EventID) {
+		t.Errorf("THE POINT: the event was shown redacted by %v, want %s, the one applied", because["event_id"], applied.EventID)
 	}
 }
 

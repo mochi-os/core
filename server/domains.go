@@ -374,7 +374,7 @@ func domains_load_certs() error {
 		return nil
 	}
 
-	err := ini_check(path)
+	err := ini_served(path, false, "domains in the [files] section of mochi.conf")
 	if err == nil {
 		_, err = os.Stat(path)
 	}
@@ -404,11 +404,11 @@ func domains_load_certs() error {
 		if cert_path == "" || key_path == "" {
 			return fmt.Errorf("domain %s: certificate and key required", name)
 		}
-		if err := ini_check(cert_path); err != nil {
-			return fmt.Errorf("domain %s: %v", name, err)
+		if err := ini_served(cert_path, false, fmt.Sprintf("certificate in the [%s] section of %s", name, path)); err != nil {
+			return fmt.Errorf("domain %s: %w", name, err)
 		}
-		if err := ini_secret(key_path); err != nil {
-			return fmt.Errorf("domain %s: %v", name, err)
+		if err := ini_served(key_path, true, fmt.Sprintf("key in the [%s] section of %s", name, path)); err != nil {
+			return fmt.Errorf("domain %s: %w", name, err)
 		}
 
 		cert, err := tls.LoadX509KeyPair(cert_path, key_path)

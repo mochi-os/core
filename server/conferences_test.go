@@ -612,6 +612,81 @@ func TestXMPPRoomAnswerToAsker(t *testing.T) {
 	}
 }
 
+// TestXMPPRoomAsksBounded: the requests the room passes on and keeps waiting
+// for answers are bounded, for each session that asked and in all; one past
+// either is refused for now, an answer gives its place back, and one waited
+// on too long goes, oldest first.
+func TestXMPPRoomAsksBounded(t *testing.T) {
+	sessions := []string{"Carol", "carol@example.com", "none", "participant"}
+	for i := range conference_waiting/conference_asking + 1 {
+		sessions = append(sessions, "carol@example.com/"+itoa(i))
+	}
+	c := conference_test_room(
+		[]string{"Alice", "alice@example.com", "owner", "moderator", "alice@example.com/phone", "alice@example.com/tablet"},
+		[]string{"Bob", "bob@example.com", "none", "participant", "bob@example.com/desk"},
+		sessions,
+	)
+	room := c.address
+	ask := func(asker string, id string) *xmpp_stanza {
+		t.Helper()
+		var out conference_outbox
+		request := conference_test_stanza(t, `<iq xmlns="jabber:client" type="get" id="`+id+`" from="`+asker+`" to="`+room+`/Bob"><query xmlns="jabber:iq:version"/></iq>`)
+		c.iq_in(request, mustjid(asker), mustjid(room+"/Bob"), &out)
+		if len(out.stanzas) != 1 {
+			t.Fatalf("the request answered %+v", out.stanzas)
+		}
+		return out.stanzas[0].s
+	}
+	passed := func(s *xmpp_stanza) bool { return s.get("type") == "get" }
+
+	first := ""
+	for i := range conference_asking {
+		s := ask("alice@example.com/phone", "a"+itoa(i))
+		if !passed(s) {
+			t.Fatalf("CONTROL: request %d passed on: %s", i, s.text(xmpp_ns_client))
+		}
+		if i == 0 {
+			first = s.get("id")
+		}
+	}
+	refused := ask("alice@example.com/phone", "over")
+	if passed(refused) || !strings.Contains(refused.text(xmpp_ns_client), "resource-constraint") {
+		t.Errorf("THE POINT: a session's request past those it may keep waiting: %s", refused.text(xmpp_ns_client))
+	}
+	if !passed(ask("alice@example.com/tablet", "t1")) {
+		t.Error("another session refused for the first's requests")
+	}
+
+	var out conference_outbox
+	answer := conference_test_stanza(t, `<iq xmlns="jabber:client" type="result" id="`+first+`" from="bob@example.com/desk" to="`+room+`/Alice"/>`)
+	c.iq_in(answer, mustjid("bob@example.com/desk"), mustjid(room+"/Alice"), &out)
+	if len(out.stanzas) != 1 {
+		t.Fatalf("CONTROL: the answer went %+v", out.stanzas)
+	}
+	if !passed(ask("alice@example.com/phone", "again")) {
+		t.Error("THE POINT: an answer did not give its request's place back")
+	}
+
+	// The room in all.
+	for i := range conference_waiting/conference_asking - 1 {
+		for j := range conference_asking {
+			ask("carol@example.com/"+itoa(i), "c"+itoa(j))
+		}
+	}
+	if s := ask("carol@example.com/"+itoa(conference_waiting/conference_asking), "last"); passed(s) {
+		t.Errorf("THE POINT: a request past those the room may keep waiting passed on, with %d waiting", len(c.asked))
+	}
+
+	// The oldest, waited on too long, go.
+	c.waiting.Front().Value.(*conference_ask).at = time.Now().Add(-2 * conference_answer)
+	if s := ask("carol@example.com/"+itoa(conference_waiting/conference_asking), "late"); !passed(s) {
+		t.Errorf("THE POINT: a request waited on too long kept its place: %s", s.text(xmpp_ns_client))
+	}
+	if len(c.asked) != c.waiting.Len() {
+		t.Errorf("the room keeps %d requests and %d in order", len(c.asked), c.waiting.Len())
+	}
+}
+
 // TestXMPPRoomDeclines: a decline is passed on to the one who invited the
 // decliner through the room, its reason cut short; and, in a room for
 // members, from a member to someone in the room or of it. From anyone else,

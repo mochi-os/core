@@ -440,7 +440,9 @@ func clients_base(domain spec.ServerName) string {
 // clients_parts splits a request's path after /_matrix/client/ or
 // /_matrix/media/ and its version - v1, v3, r0, or unstable with or without
 // its namespace - into its parts, each unescaped as a part, so an escaped
-// slash in an id stays in it.
+// slash in an id stays in it. A trailing slash is dropped, an empty state key
+// being the same as none; a path with an empty part within it is not one, so
+// no two readers of a route can disagree about it.
 func clients_parts(path string) (string, []string) {
 	area := ""
 	rest := ""
@@ -460,6 +462,12 @@ func clients_parts(path string) (string, []string) {
 		case parts[0] == "v1", parts[0] == "v3", parts[0] == "r0", parts[0] == "unstable":
 			parts = parts[1:]
 		}
+	}
+	for len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if slices.Contains(parts, "") {
+		return "", nil
 	}
 	for i, part := range parts {
 		if unescaped, err := url.PathUnescape(part); err == nil {
@@ -665,22 +673,6 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 		if !ok {
 			return
 		}
-		// Replacing the account's master cross-signing key replaces its
-		// identity, so one access token is not enough: the account's
-		// password is asked for, as the specification has it. A device
-		// signed in through the sign-in server has no password to give and
-		// is refused, until the specification's m.oauth stage, which
-		// approves the reset at the account's management page, is offered.
-		// Core's own device asks the key store in process and is not asked.
-		if route == "POST keys/device_signing/upload" && keyring_replacing(s.h.address, body) {
-			var request struct {
-				Auth json.RawMessage `json:"auth"`
-			}
-			json.Unmarshal(body, &request)
-			if !clients_interactive(c, s, request.Auth) {
-				return
-			}
-		}
 		escaped := make([]string, len(parts))
 		for i, part := range parts {
 			escaped[i] = url.PathEscape(part)
@@ -689,7 +681,25 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 		if c.Request.URL.RawQuery != "" {
 			path += "?" + c.Request.URL.RawQuery
 		}
-		clients_answer(c, keyring_request(c.Request.Context(), s.h.id, s.h.address, s.device, method, path, body))
+		answer := keyring_request(c.Request.Context(), s.h.id, s.h.address, s.device, method, path, body, false)
+		// What the key store refuses until the account's password confirms
+		// it - replacing the master cross-signing key, which replaces the
+		// account's identity - is asked again with the password, as the
+		// specification has it. A device signed in through the sign-in
+		// server has no password to give and is refused, until the
+		// specification's m.oauth stage, which approves the reset at the
+		// account's management page, is offered.
+		if answer.interactive {
+			var request struct {
+				Auth json.RawMessage `json:"auth"`
+			}
+			json.Unmarshal(body, &request)
+			if !clients_interactive(c, s, request.Auth) {
+				return
+			}
+			answer = keyring_request(c.Request.Context(), s.h.id, s.h.address, s.device, method, path, body, true)
+		}
+		clients_answer(c, answer)
 		return
 	}
 	clients_error(c, http.StatusNotFound, "M_UNRECOGNIZED", "Unrecognised request")

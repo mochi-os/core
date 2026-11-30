@@ -170,15 +170,16 @@ func peer_record_newer(id string, sequence uint64) bool {
 // peer_record_apply applies a record announced by its own subject: the record's
 // PeerID must equal the GossipSub-verified origin, the binding that separates
 // this from a relayed record, which any peer may carry. A record newer than the
-// one held has its addresses applied, and is kept once they have made its
-// subject a peer the registry holds, so a record counts under the same ceiling
-// as its peer. Reports whether the record was valid and newer.
-func peer_record_apply(origin string, encoded string) bool {
+// one held has its addresses applied, as source introduced them, and is kept
+// once they have made its subject a peer the registry holds, so a record counts
+// under the same ceiling as its peer. Reports whether the record was valid and
+// newer.
+func peer_record_apply(origin, encoded, source string) bool {
 	id, addresses, sequence, data, ok := peer_record_verify(encoded)
 	if !ok || id != origin || !peer_record_newer(id, sequence) {
 		return false
 	}
-	peer_apply_addresses(id, addresses)
+	peer_apply_addresses(id, addresses, source)
 	if peer_held(id) {
 		peer_record_store(id, sequence, data)
 	}

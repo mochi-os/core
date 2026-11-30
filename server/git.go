@@ -838,11 +838,38 @@ func git_writers(settings *config.Config) string {
 
 // git_writers_save stores a repository's writers setting.
 func git_writers_save(store storage.Storer, writers string) error {
+	return git_config_change(store, func(settings *config.Config) {
+		settings.Raw.Section("mochi").SetOption("writers", writers)
+	})
+}
+
+// git_config_locks serialise each repository's config changes: every change
+// reads the whole config and renames a rewritten file over it, so two at once
+// keep only the later one's. Striped by the repository's directory, as
+// git_push_locks are by owner; a repack's mark takes no push lock.
+var git_config_locks [64]sync.Mutex
+
+// git_config_change applies change to a repository's config and saves it,
+// holding the repository's config lock from the read to the rename.
+func git_config_change(store storage.Storer, change func(*config.Config)) error {
+	directory, err := git_filesystem(store)
+	if err != nil {
+		return err
+	}
+	root := filepath.Clean(directory.Root())
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	sum := fnv.New32a()
+	sum.Write([]byte(root))
+	lock := &git_config_locks[sum.Sum32()%uint32(len(git_config_locks))]
+	lock.Lock()
+	defer lock.Unlock()
 	settings, err := store.Config()
 	if err != nil {
 		return err
 	}
-	settings.Raw.Section("mochi").SetOption("writers", writers)
+	change(settings)
 	return git_config_save(store, settings)
 }
 
@@ -872,36 +899,33 @@ func git_creators_record(store storage.Storer, creators map[plumbing.ReferenceNa
 	if len(creators) == 0 {
 		return nil
 	}
-	settings, err := store.Config()
-	if err != nil {
-		return err
-	}
-	records := settings.Raw.Section("mochi").Subsection("creators")
-	kept := []string{}
-	for _, value := range records.OptionAll("reference") {
-		_, name, _ := strings.Cut(value, " ")
-		if _, changed := creators[plumbing.ReferenceName(name)]; !changed {
-			kept = append(kept, value)
+	return git_config_change(store, func(settings *config.Config) {
+		records := settings.Raw.Section("mochi").Subsection("creators")
+		kept := []string{}
+		for _, value := range records.OptionAll("reference") {
+			_, name, _ := strings.Cut(value, " ")
+			if _, changed := creators[plumbing.ReferenceName(name)]; !changed {
+				kept = append(kept, value)
+			}
 		}
-	}
-	names := make([]string, 0, len(creators))
-	for name, identity := range creators {
-		if identity != "" {
-			names = append(names, name.String())
+		names := make([]string, 0, len(creators))
+		for name, identity := range creators {
+			if identity != "" {
+				names = append(names, name.String())
+			}
 		}
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		kept = append(kept, creators[plumbing.ReferenceName(name)]+" "+name)
-	}
-	records.RemoveOption("reference")
-	for _, value := range kept {
-		records.AddOption("reference", value)
-	}
-	if len(kept) == 0 {
-		settings.Raw.Section("mochi").RemoveSubsection("creators")
-	}
-	return git_config_save(store, settings)
+		sort.Strings(names)
+		for _, name := range names {
+			kept = append(kept, creators[plumbing.ReferenceName(name)]+" "+name)
+		}
+		records.RemoveOption("reference")
+		for _, value := range kept {
+			records.AddOption("reference", value)
+		}
+		if len(kept) == 0 {
+			settings.Raw.Section("mochi").RemoveSubsection("creators")
+		}
+	})
 }
 
 // git_person answers the identity a user acts as: the one an action, service or
@@ -1657,17 +1681,33 @@ func api_git_branch_default_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 		return sl_error(fn, "no app")
 	}
 
-	// Which branch is the default is the owner's to decide, as the writers
-	// setting is: with "creator" the default branch is the owner's alone.
-	if !git_owning(t, owner) {
-		return sl_error(fn, "permission denied: only the repository's owner may set the default branch")
+	owning := git_owning(t, owner)
+	if !owning && !git_can_write(t, owner, app, entity) {
+		return sl_error(fn, "permission denied: repository write required to set the default branch")
 	}
+
+	lock := git_push_lock(owner.UID)
+	lock.Lock()
+	defer lock.Unlock()
 
 	repo, err := git_open(owner, app, entity)
 	if err != nil {
 		return sl_error(fn, "failed to open repository: %v", err)
 	}
 	defer git_close(repo.Storer)
+
+	// With "creator" the default branch is the owner's alone, as git_writable
+	// keeps it; with "access" anyone who may write may push to it, and so
+	// choose it.
+	if !owning {
+		settings, err := repo.Storer.Config()
+		if err != nil {
+			return sl_error(fn, "failed to read the repository's settings: %v", err)
+		}
+		if git_writers(settings) == git_writers_creator {
+			return sl_error(fn, "permission denied: only the repository's owner may set the default branch")
+		}
+	}
 
 	// Verify the branch exists
 	branch_name, err := git_branch_reference(name)
@@ -7803,12 +7843,9 @@ func git_searched(storage storage.Storer) bool {
 
 // git_searched_mark records that git_searched holds for a repository.
 func git_searched_mark(storage storage.Storer) error {
-	settings, err := storage.Config()
-	if err != nil {
-		return err
-	}
-	settings.Raw.Section("mochi").SetOption("deltas", "paths")
-	return git_config_save(storage, settings)
+	return git_config_change(storage, func(settings *config.Config) {
+		settings.Raw.Section("mochi").SetOption("deltas", "paths")
+	})
 }
 
 // git_config_save writes a repository's config whole to a new file and renames

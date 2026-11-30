@@ -113,7 +113,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 47
+	schema_version = 48
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -482,6 +482,10 @@ func db_create(names ...string) {
 		// earlier one along it (queue_earlier). Its condition names
 		// queue_order_attempts.
 		queue.exec("create index if not exists queue_holders on queue (from_entity, to_entity, service, priority, target, sequence) where type='direct' and status in ('pending', 'sending') and attempts<7")
+		// The rows no host is yet known for, by recipient, covering the lookup
+		// of those a directory row for the recipient makes due
+		// (queue_check_entity).
+		queue.exec("create index if not exists queue_unrouted on queue (to_entity, status, next_retry) where target=''")
 		// journal_inflight bridges send->ack for the per-peer journal delivery
 		// cursor (#28): one row per shipped journal op, resolved when the
 		// transport ACK lands so journal_delivery can advance. Co-located with
@@ -2274,6 +2278,8 @@ func db_upgrade() {
 			db_upgrade_46()
 		case 47:
 			db_upgrade_47()
+		case 48:
+			db_upgrade_48()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -4832,6 +4838,22 @@ func db_upgrade_46() {
 func db_upgrade_47() {
 	directory := db_open("db/directory.db")
 	directory.exec("create table if not exists withdrawals ( entity text not null primary key, time integer not null )")
+}
+
+// db_upgrade_48 indexes queue.db's rows with no target by recipient. A
+// directory row stored for an entity makes its rows due (queue_check_entity),
+// which no index served: each check walked every row no host was known for,
+// holding the write lock. A queue.db with no queue table has nothing to index.
+func db_upgrade_48() {
+	queue := db_open("db/queue.db")
+	found, err := queue.exists("select 1 from sqlite_master where type='table' and name='queue'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 48: queue table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	queue.exec("create index if not exists queue_unrouted on queue (to_entity, status, next_retry) where target=''")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

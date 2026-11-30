@@ -645,6 +645,51 @@ func sender_test_hosts(t *testing.T, handler p2p_network.StreamHandler, options 
 	return near, far
 }
 
+// TestSenderResetAfterTheHandshakeBacksTheRowOff is a Low finding against
+// 41d8818d: a peer that took each new messages stream, wrote its hello, read
+// the caps and reset it had the row that opened the Sender handed back as it
+// was, with no attempt counted, so the next pass opened another stream a second
+// later for as long as the row lived. Handed back as sent unanswered, it goes
+// again once at no cost and then backs off.
+func TestSenderResetAfterTheHandshakeBacksTheRowOff(t *testing.T) {
+	_, far := sender_test_hosts(t, func(stream p2p_network.Stream) {
+		challenge, err := hello_challenge()
+		if err == nil && hello_write(stream, 2, "reset", challenge, receiver_codecs(), receiver_features()) == nil {
+			_, _ = caps_read(stream)
+		}
+		stream.Reset()
+	})
+	peer := far.ID().String()
+	db := queue_test_table()
+	id := "reset-" + uid()
+	db.exec(`insert into queue (id, target, from_entity, to_entity, service, event, next_retry, created)
+		values (?, ?, '', ?, 'test', 'msg', 0, ?)`, id, peer, test_entity_id('r'), now())
+	send := func() (int64, int64) {
+		t.Helper()
+		rows := queue_rows(db, []any{id})
+		if len(rows) != 1 {
+			t.Fatal("the row is gone")
+		}
+		queue_send_direct(&rows[0])
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			row, _ := db.row("select status, attempts, next_retry from queue where id=?", id)
+			if row_string(row, "status") == "pending" {
+				return row_int(row, "attempts"), row_int(row, "next_retry")
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("the row is still %v", row)
+			}
+		}
+	}
+
+	if attempts, next := send(); attempts != 0 || next > now() {
+		t.Errorf("control: the first reset counted %d attempts, due at %d; one dropped connection should cost nothing", attempts, next-now())
+	}
+	if attempts, next := send(); attempts != 1 || next <= now() {
+		t.Errorf("THE POINT: the second reset left the row with %d attempts, due in %ds: a peer resetting every stream holds it reopening one a second", attempts, next-now())
+	}
+}
+
 // TestSenderCountsAWithheldHelloAsNoProgress is #150: a peer that opened the
 // stream and never sent its hello cost the queue a full stream_open_timeout per
 // open with nothing recorded, so it was never stalled and every row it was owed

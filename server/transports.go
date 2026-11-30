@@ -138,7 +138,7 @@ var xmpp_dropped = errors.New("the connection closed without the stream")
 // browser's cookies. One from an address with as many streams not yet signed
 // in as it may have is refused.
 func xmpp_websocket_serve(c *gin.Context) {
-	admission := xmpp_admit(c.ClientIP())
+	admission := xmpp_admit(c.ClientIP(), xmpp_unproven_clients)
 	if admission == nil {
 		c.AbortWithStatus(http.StatusTooManyRequests)
 		return
@@ -148,6 +148,7 @@ func xmpp_websocket_serve(c *gin.Context) {
 	if err != nil {
 		return
 	}
+	admission.closing(func() { conn.CloseNow() })
 	if conn.Subprotocol() != "xmpp" {
 		conn.Close(websocket.StatusPolicyViolation, "the xmpp subprotocol is required")
 		return
@@ -274,6 +275,10 @@ var (
 	xmpp_bosh_wait       = 60 * time.Second
 	xmpp_bosh_inactivity = 60 * time.Second
 )
+
+// xmpp_bosh_requests is how many requests a session's client may have open
+// at once, as a session's first answer tells it.
+const xmpp_bosh_requests = 2
 
 // An xmpp_bosh_item is what a request brings the stream: a stanza, the
 // session's start or a restart with its attributes, or the session's end.
@@ -440,12 +445,14 @@ func xmpp_bosh_serve(c *gin.Context) {
 	b, err := xmpp_bosh_read(string(data))
 	if err != nil {
 		// A session's stream is ended with the error what it carried calls
-		// for.
+		// for, by a request of the session's: one whose rid is in its
+		// window, which the sid alone does not tell.
 		if condition := xmpp_condition_of(err); condition != "" && b != nil && b.attrs["sid"] != "" {
 			xmpp_bosh_sessions_lock.Lock()
 			session := xmpp_bosh_sessions[b.attrs["sid"]]
 			xmpp_bosh_sessions_lock.Unlock()
-			if session != nil {
+			rid, failure := strconv.ParseInt(b.attrs["rid"], 10, 64)
+			if session != nil && failure == nil && session.window(rid) {
 				session.finish("remote-stream-error", io.EOF)
 				xmpp_bosh_answer(c, `<body xmlns="`+xmpp_ns_bosh+`" xmlns:stream="`+xmpp_ns_stream+`" type="terminate" condition="remote-stream-error"><stream:error><`+condition+` xmlns="`+xmpp_ns_streams+`"/></stream:error></body>`)
 				return
@@ -484,7 +491,7 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 		return
 	}
 	ip := c.ClientIP()
-	admission := xmpp_admit(ip)
+	admission := xmpp_admit(ip, xmpp_unproven_clients)
 	if admission == nil {
 		xmpp_bosh_answer(c, xmpp_bosh_ended("policy-violation"))
 		return
@@ -500,6 +507,7 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 	session := &xmpp_bosh{sid: random_alphanumeric(32), inbound: make(chan xmpp_bosh_item, 64), changed: make(chan struct{}), rid: rid, wait: wait, hold: hold, answers: map[int64]string{}}
 	session.until = time.Now().Add(xmpp_negotiate_timeout)
 	session.idle = time.AfterFunc(xmpp_bosh_inactivity, session.expire)
+	admission.closing(func() { session.finish("policy-violation", io.EOF) })
 	xmpp_bosh_sessions_lock.Lock()
 	xmpp_bosh_sessions[session.sid] = session
 	xmpp_bosh_sessions_lock.Unlock()
@@ -516,12 +524,27 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 	session.hold_request(c, rid)
 }
 
+// window reports whether rid is one the session's client may send next: past
+// the last taken, by no more than the requests it may have open.
+func (b *xmpp_bosh) window(rid int64) bool {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	return rid > b.rid && rid <= b.rid+xmpp_bosh_requests
+}
+
 // request takes a session's request in order: its elements handed to the
 // stream, then held for what the stream sends. A request asked again is
-// answered as before; one out of order waits for those before it.
+// answered as before; one out of order waits for those before it. One past
+// the window is answered as unknown and ends nothing, since a sid alone,
+// without the rid only the client knows, is no proof of the session.
 func (b *xmpp_bosh) request(c *gin.Context, body *xmpp_bosh_body, rid int64) {
 	deadline := time.Now().Add(b.wait + 5*time.Second)
 	b.lock.Lock()
+	if rid > b.rid+xmpp_bosh_requests {
+		b.lock.Unlock()
+		xmpp_bosh_answer(c, xmpp_bosh_ended("item-not-found"))
+		return
+	}
 	for rid > b.rid+1 && time.Now().Before(deadline) && !b.ended {
 		changed := b.changed
 		b.lock.Unlock()
@@ -635,7 +658,7 @@ func (b *xmpp_bosh) hold_request(c *gin.Context, rid int64) {
 	text := `<body xmlns="` + xmpp_ns_bosh + `" xmlns:stream="` + xmpp_ns_stream + `"`
 	if !b.started {
 		b.started = true
-		text += ` sid="` + b.sid + `" wait="` + strconv.Itoa(int(b.wait/time.Second)) + `" inactivity="` + strconv.Itoa(int(xmpp_bosh_inactivity/time.Second)) + `" polling="2" requests="2" hold="` + strconv.Itoa(b.hold) + `" ver="1.11" maxpause="60" xmlns:xmpp="` + xmpp_ns_xbosh + `" xmpp:version="1.0" xmpp:restartlogic="true"`
+		text += ` sid="` + b.sid + `" wait="` + strconv.Itoa(int(b.wait/time.Second)) + `" inactivity="` + strconv.Itoa(int(xmpp_bosh_inactivity/time.Second)) + `" polling="2" requests="` + strconv.Itoa(xmpp_bosh_requests) + `" hold="` + strconv.Itoa(b.hold) + `" ver="1.11" maxpause="60" xmlns:xmpp="` + xmpp_ns_xbosh + `" xmpp:version="1.0" xmpp:restartlogic="true"`
 		if b.from != "" {
 			text += ` from="` + xmpp_escape(b.from) + `"`
 		}

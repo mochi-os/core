@@ -107,6 +107,8 @@ func encryption_reset() {
 	encryption_stores = map[string]*dbutil.Database{}
 	encryption_failures = map[string]encryption_failure{}
 	encryption_retrying = map[string]bool{}
+	encryption_openings = map[string]context.CancelFunc{}
+	encryption_forgotten = map[string]bool{}
 	encryption_lock.Unlock()
 	omemo_lock.Lock()
 	omemo_devices = map[string]*omemo_device{}

@@ -420,7 +420,8 @@ type refuse_input struct {
 }
 
 func (r *refuse_input) caps() *refuse_input {
-	if err := caps_write(&r.buffer, receiver_codecs(), nil, must_challenge(r.t)); err != nil {
+	// The caps a sender of this build writes to a receiver of this build.
+	if err := caps_write(&r.buffer, receiver_codecs(), features_intersect(receiver_features(), receiver_features()), must_challenge(r.t)); err != nil {
 		r.t.Fatalf("caps_write: %v", err)
 	}
 	return r

@@ -194,10 +194,9 @@ func sync_filter_read(s *clients_session, value string) *sync_filter {
 	return filter
 }
 
-// sync_lazy is the membership of the senders of events, and the user's own,
-// for a client that loads members lazily.
-func sync_lazy(room string, events []gomatrixserverlib.PDU, self string) []gomatrixserverlib.PDU {
-	state, _ := rooms_current(room)
+// sync_lazy is the membership in a state of the senders of events, and the
+// user's own, for a client that loads members lazily.
+func sync_lazy(state rooms_state, events []gomatrixserverlib.PDU, self string) []gomatrixserverlib.PDU {
 	wanted := map[string]bool{self: true}
 	for _, event := range events {
 		wanted[string(event.SenderID())] = true

@@ -150,26 +150,114 @@ func entry_store(en *Entry, source string) bool {
 	db.exec("replace into entries (entity, peer, name, class, data, fingerprint, version, created, seen, message, expires, signature) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		en.Entity, en.Peer, en.Name, en.Class, en.Data, fingerprint(en.Entity), en.Version, en.Created, en.Seen, en.Message, en.Expires, en.Signature)
 
-	if queue_checks.start() {
-		go guard("queue check entity", nil, func() {
-			defer queue_checks.end()
-			queue_check_entity(en.Entity)
-		})
-	}
+	queue_checks.add(en.Entity)
 	return true
 }
 
-// queue_checks counts the queue_check_entity calls entry_store has running in
-// the background, off the path that stores directory rows, so a test can wait
-// for them before its databases go and start no more until they have.
-var queue_checks queue_checking
+// queue_checks holds the entities entry_store has stored a row for since its
+// worker last looked, whose queued rows the row may make due
+// (queue_check_entity). One worker at a time drains them off the path that
+// stores directory rows, a batch per read, so a burst of rows - a directory
+// sync catching up, or publishes from minted entities - costs one goroutine and
+// a read a batch rather than a goroutine and a write lock each. A test waits
+// for it before its databases go and starts none until they have.
+var queue_checks = queue_checking{waiting: map[string]bool{}}
 
-// queue_checking is a count of the checks running, and whether new ones may
-// start: always in a server, and in a test except while its databases go.
+// queue_checking is the entities waiting for a check, whether the worker is
+// running, a count of the checks running, and whether new ones may start:
+// always in a server, and in a test except while its databases go. full is set
+// when an entity arrived with queue_checks_maximum already waiting: the next
+// pass then checks every recipient's rows (queue_check_unrouted), so none is
+// missed.
 type queue_checking struct {
 	lock    sync.Mutex
+	waiting map[string]bool
+	full    bool
+	working bool
 	running int
 	stopped bool
+}
+
+const (
+	// queue_checks_maximum bounds the entities waiting for their check.
+	queue_checks_maximum = 4096
+	// queue_checks_batch is how many entities one read checks.
+	queue_checks_batch = 256
+)
+
+// add has entity's rows checked, starting the worker when none is running.
+// Nothing is checked while checks are stopped.
+func (c *queue_checking) add(entity string) {
+	c.lock.Lock()
+	if c.stopped {
+		c.lock.Unlock()
+		return
+	}
+	switch {
+	case c.waiting[entity]:
+	case len(c.waiting) < queue_checks_maximum:
+		c.waiting[entity] = true
+	default:
+		c.full = true
+	}
+	if c.working {
+		c.lock.Unlock()
+		return
+	}
+	c.working = true
+	c.lock.Unlock()
+	if !c.start() {
+		// Stopped meanwhile: what waits is checked by the next worker.
+		c.lock.Lock()
+		c.working = false
+		c.lock.Unlock()
+		return
+	}
+	go guard("queue checks", c.finish, c.work)
+}
+
+// work drains the entities waiting, a batch at a time, and ends when none is
+// left, deciding so under the lock add takes, so an entity added as it ends
+// starts another. What was added before checks stopped is still checked: only
+// adding stops.
+func (c *queue_checking) work() {
+	for {
+		c.lock.Lock()
+		if len(c.waiting) == 0 && !c.full {
+			c.working = false
+			c.lock.Unlock()
+			c.end()
+			return
+		}
+		full := c.full
+		c.full = false
+		batch := make([]string, 0, min(len(c.waiting), queue_checks_batch))
+		for entity := range c.waiting {
+			if len(batch) == queue_checks_batch {
+				break
+			}
+			batch = append(batch, entity)
+			delete(c.waiting, entity)
+		}
+		c.lock.Unlock()
+		if full {
+			queue_check_unrouted()
+		}
+		queue_checker(batch...)
+	}
+}
+
+// queue_checker is what the worker checks a batch with: queue_check_entity, a
+// var so a test can see the batches.
+var queue_checker = queue_check_entity
+
+// finish counts out a worker a fault ended. What it left waiting is checked by
+// the worker the next add starts.
+func (c *queue_checking) finish() {
+	c.lock.Lock()
+	c.working = false
+	c.lock.Unlock()
+	c.end()
 }
 
 // start counts in a check about to run, or answers false, and counts in none,

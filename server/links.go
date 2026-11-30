@@ -917,7 +917,7 @@ func xmpp_links_manager() {
 		xmpp_push_prune()
 		xmpp_uploads_prune()
 		rate_limit_dialback.cleanup()
-		rate_limit_subscription_account.cleanup()
+		rate_limit_subscription_sender.cleanup()
 		rate_limit_subscription_domain.cleanup()
 		xmpp_peers_lock.Lock()
 		keys := make([]string, 0, len(xmpp_peers))

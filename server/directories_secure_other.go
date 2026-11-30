@@ -15,22 +15,31 @@ import "os"
 // directories_guard does nothing off Windows.
 func directories_guard() {}
 
+// directories_assign does nothing off Windows.
+func directories_assign() {}
+
+// directories_watch leaves signals as they are off Windows, where there is no
+// lock for one to stop: its answer reports that none was taken.
+func directories_watch() func() bool {
+	return func() bool { return false }
+}
+
 // directories_secure does nothing off Windows, and reports nothing to warn of.
-func directories_secure(_ string, _ directories_contents, _ func()) (bool, error) {
+func directories_secure(_ string, _ directories_contents) (bool, error) {
 	return true, nil
 }
 
 // directories_hint adds nothing off Windows.
 func directories_hint(err error) error { return err }
 
-// ini_folder, ini_check and ini_secret refuse nothing off Windows, where the
+// ini_folder, ini_check and ini_served refuse nothing off Windows, where the
 // packages install mochi.conf with the owner and mode the package manager
 // gives it.
 func ini_folder(_ string) error { return nil }
 
 func ini_check(_ string) error { return nil }
 
-func ini_secret(_ string) error { return nil }
+func ini_served(_ string, _ bool, _ string) error { return nil }
 
 // ini_same reports whether path and installer, an absolute path, name one
 // existing file.

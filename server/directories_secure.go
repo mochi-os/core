@@ -11,12 +11,15 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
+	"sync/atomic"
+	"unicode"
 	"unicode/utf16"
 )
 
@@ -57,41 +60,140 @@ func directories_entries(accounts []string) string {
 // directories_null is the NULL SID, a group no token holds.
 const directories_null = "S-1-0-0"
 
-// directories_unfinished is the DACL every lock that changes a directory's
-// DACL sets while it works (directories_secure): directories_descriptor's,
-// with one entry ahead of them, a deny of everything to the NULL SID on the
-// directory alone. No token holds that SID, so the entry denies nothing; and
-// no lock names it, so no other entry can be merged into it. A start that
-// finds it (directories_marked) knows the lock did not finish, whichever
-// accounts the interrupted start named, and does all its work again. The lock's
-// own DACL is set only once that work is done. The deny entry comes first, as
-// Windows orders a DACL.
-func directories_unfinished(accounts ...string) string {
-	return "D:PAI(D;;FA;;;" + directories_null + ")" + directories_entries(accounts)
+// The rights the deny entry for the NULL SID an unfinished lock carries
+// (directories_unfinished) denies, which say which lock it is: the new
+// directory a first lock makes, a re-lock, the old directory a first lock
+// replaces while what it holds is carried out, and that old directory once
+// everything is, about to be renamed aside and deleted; the directory a
+// refusal moves what is not the server's into (directories_keeper), which no
+// lock ever finishes; and a place in it a move is made into, until the
+// refusal naming that move is made (directories_recall).
+const (
+	directories_initial    = 0x001F01FF // FILE_ALL_ACCESS, FA in SDDL
+	directories_renewal    = 0x00010000 // DELETE, SD in SDDL
+	directories_discarding = 0x00120116 // FILE_GENERIC_WRITE, FW in SDDL
+	directories_discarded  = 0x00120089 // FILE_GENERIC_READ, FR in SDDL
+	directories_keeping    = 0x00020000 // READ_CONTROL, RC in SDDL
+	directories_pending    = 0x00040000 // WRITE_DAC, WD in SDDL
+)
+
+// directories_unfinished is the DACL a lock that changes a directory's DACL
+// sets while it works (directories_secure): directories_descriptor's, with one
+// entry ahead of them, a deny to the NULL SID on the directory alone of mark's
+// rights, directories_initial's, directories_renewal's,
+// directories_discarding's or directories_discarded's. No token holds that
+// SID, so the entry denies
+// nothing; no lock names it, so no other entry can be merged into it; and it
+// applies to the directory alone, so nothing beneath inherits it. A start that
+// finds it (directories_marked) knows which lock did not finish, whichever
+// accounts the interrupted start named, and finishes it: a re-lock that did
+// not finish never becomes a first lock. The lock's own DACL is set only once
+// that work is done. The deny entry comes first, as Windows orders a DACL.
+func directories_unfinished(mark uint32, accounts ...string) string {
+	rights := map[uint32]string{directories_initial: "FA", directories_renewal: "SD", directories_discarding: "FW", directories_discarded: "FR", directories_keeping: "RC", directories_pending: "WD"}[mark]
+	return "D:PAI(D;;" + rights + ";;;" + directories_null + ")" + directories_entries(accounts)
 }
 
-// directories_marked reports whether object's DACL holds the entry
-// directories_unfinished adds: a deny entry for the NULL SID.
-func directories_marked(object directories_object) bool {
+// directories_marked is what the entry directories_unfinished adds to
+// object's DACL, a deny entry for the NULL SID, denies: one of the marks, or
+// 0 when there is no such entry.
+func directories_marked(object directories_object) uint32 {
 	for _, rule := range object.rules {
 		if !directories_allows(rule.kind) && rule.identity == directories_null {
-			return true
+			return rule.mask
 		}
 	}
-	return false
+	return 0
+}
+
+// directories_unlocked reports whether object, a directory the server keeps
+// as read before it is locked, was never locked, so that a first lock replaces
+// it with a new directory (directories_swap): its DACL is not protected, so it
+// still takes entries from its parent's, and any account those let in, such
+// as %ProgramData%'s Users, could hold a handle to it or to anything in it; it
+// is NULL, which lets every account in; or it is the old directory an
+// interrupted first lock was replacing. Any other DACL was set by a lock or an
+// administrator, and only an administrator or SYSTEM can change one a lock has
+// protected, so changing it to the lock's is a re-lock, which replaces
+// nothing.
+func directories_unlocked(object directories_object) bool {
+	mark := directories_marked(object)
+	return !object.protected || object.null || mark == directories_discarding || mark == directories_discarded
 }
 
 // directories_first reports whether locking a directory read as object is a
-// first lock, which replaces or clears everything beneath it
-// (directories_secure): its DACL is not protected, so it still takes entries
-// from its parent's, as a directory never locked does, or it is NULL, or it
-// carries the mark of a lock that did not finish (directories_marked). Any
-// other DACL is a re-lock, which only changes the accounts it names: only an
-// administrator or SYSTEM can add an entry to a directory once it is locked,
-// so an entry found there, such as one Explorer adds for an administrator's
-// own account, is that administrator's doing, and the lock removes it.
+// first lock: it was never locked (directories_unlocked), or it is the new
+// directory a first lock made, which carries that lock's mark. Only that mark
+// says so; a re-lock's, or any other, never does.
 func directories_first(object directories_object) bool {
-	return !object.protected || object.null || directories_marked(object)
+	return directories_unlocked(object) || directories_marked(object) == directories_initial
+}
+
+// The names a first lock gives, in the directory holding a directory the
+// server keeps named name, the new directory it makes to replace it,
+// name~new-<random>, and the old one once it is out of the way,
+// name~old-<random> (directories_swap): random, since local accounts may make
+// entries in the directory holding the data and cache directories, so none
+// can take a name first; and found again after an interruption by what marks
+// them as the server's (directories_leftover), never by their names alone.
+const (
+	directories_successor = "~new-"
+	directories_aside     = "~old-"
+	directories_removal   = "~removed-"
+)
+
+// directories_unique is a name no account can guess, for directories_successor
+// and directories_aside; a variable, so a test can name them.
+var directories_unique = func() string {
+	data := make([]byte, 8)
+	_, _ = rand.Read(data)
+	return hex.EncodeToString(data)
+}
+
+// What an entry in the directory holding a directory the server keeps is to an
+// interrupted first lock (directories_leftover).
+const (
+	directories_unrelated = iota // nothing the server made
+	directories_new              // the new directory, to go on with
+	directories_old              // the old directory, everything the server keeps carried out of it
+)
+
+// directories_leftover is what name, an entry in the directory holding one
+// named stem that the server keeps, read as object, is to a first lock that
+// did not finish: named as the new or the old directory is, without regard to
+// case, and known as the server's only by what no other account can give it,
+// a directory, not a reparse point, owned by an owner directories_trusted
+// accepts among owners, with a protected DACL that is not NULL, carrying a
+// first lock's mark for the new one, or, for the old one, the mark it is
+// given once everything it held was carried out of it, never the one it
+// carries while it still holds what the server keeps. Anything else so named
+// another account made, or an administrator renamed, and is left as it is,
+// blocking nothing.
+func directories_leftover(name, stem string, object directories_object, owners []string) int {
+	lowered, prefix := strings.ToLower(name), strings.ToLower(stem)
+	ours := object.directory() && !object.reparse() && directories_trusted(object.owner, owners) && object.protected && !object.null
+	switch {
+	case !ours:
+	case strings.HasPrefix(lowered, prefix+directories_successor) && directories_marked(object) == directories_initial:
+		return directories_new
+	case strings.HasPrefix(lowered, prefix+directories_aside) && directories_marked(object) == directories_discarded:
+		return directories_old
+	}
+	return directories_unrelated
+}
+
+// directories_keeper reports whether name, an entry in the directory holding
+// one named stem that the server keeps, read as object, is the directory a
+// refusal moves what is not the server's into, which an earlier start made
+// (directories_expel): named stem~removed-<random>, and known as the
+// server's as directories_leftover knows its own, by its owner and its
+// protected DACL, which must be exactly target, the one it was made with,
+// carrying the mark directories_keeping: an entry another account was given
+// since, as Explorer's "Continue" gives one, would let that account make
+// entries in it, or change what was moved there before it is copied back.
+func directories_keeper(name, stem string, object directories_object, owners []string, target []directories_rule) bool {
+	ours := object.directory() && !object.reparse() && directories_trusted(object.owner, owners) && directories_locked(object, target)
+	return ours && strings.HasPrefix(strings.ToLower(name), strings.ToLower(stem)+directories_removal) && directories_marked(object) == directories_keeping
 }
 
 // directories_contents is what a first lock does with what is already beneath
@@ -99,12 +201,14 @@ func directories_first(object directories_object) bool {
 type directories_contents int
 
 const (
-	// directories_replace gives every entry a new object, made under the lock
+	// directories_replace carries every entry into a new directory, as new
+	// objects made under the lock, which takes the directory's place
 	// (directories_secure): the data directory, which holds what the server
 	// cannot fetch again.
 	directories_replace directories_contents = iota
-	// directories_clear deletes every entry but directories_marker: the cache,
-	// whose contents the server fetches or makes again.
+	// directories_clear puts a new directory in its place and deletes every
+	// entry with the old one: the cache, whose contents the server fetches or
+	// makes again.
 	directories_clear
 	// directories_within leaves every entry as it is: a directory in the data
 	// directory, which this start has locked already, so nothing in it
@@ -114,38 +218,26 @@ const (
 	directories_within
 )
 
-// directories_interval is how often a lock still at work reports that it is
-// (directories_pending). var so tests can lower it.
-var directories_interval = 3 * time.Second
+// directories_stopping is set when the Windows service is asked to stop, or
+// the computer to shut down, while the server may be locking its directories:
+// the service reports itself running before a lock starts, so the service
+// manager passes such a request on rather than refusing it, and a lock still
+// at work ends at the next step it can stop at (directories_step).
+var directories_stopping atomic.Bool
 
-// directories_pending calls report every directories_interval until the
-// function it returns is called, which waits for a report in progress to
-// finish; with no report it does nothing. A Windows service still starting
-// reports its progress to the service manager this way while a lock works
-// through a large tree, which no single call it makes can show.
-func directories_pending(report func()) func() {
-	if report == nil {
-		return func() {}
+// directories_stopped is what a lock ended by directories_stopping returns:
+// every step it stops between is one a later start finishes, so the start
+// ends there, cleanly, and the next one goes on with the lock.
+var directories_stopped = errors.New("the server was asked to stop while it locked its directories, which its next start finishes")
+
+// directories_step is directories_stopped once directories_stopping is set,
+// and nil until then, as each step of a lock asks before it begins; a
+// variable, so a test can stop a lock at any of them.
+var directories_step = func() error {
+	if directories_stopping.Load() {
+		return directories_stopped
 	}
-	done := make(chan struct{})
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		ticker := time.NewTicker(directories_interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				report()
-			}
-		}
-	}()
-	return func() {
-		close(done)
-		<-finished
-	}
+	return nil
 }
 
 // directories_membership is one group a token holds, and its attributes.
@@ -154,11 +246,33 @@ type directories_membership struct {
 	attributes uint32
 }
 
-// The attributes of a token's group directories_naming reads.
+// The attributes of a token's group directories_naming and
+// directories_reassign read.
 const (
+	directories_owning  = 0x00000008 // SE_GROUP_OWNER: the token may make the group an object's owner
 	directories_enabled = 0x00000004 // SE_GROUP_ENABLED
 	directories_denying = 0x00000010 // SE_GROUP_USE_FOR_DENY_ONLY
 )
+
+// directories_reassign reports whether a token whose default owner of what it
+// creates is owner, a SID string, and which holds groups, is to give the
+// Administrators group that ownership instead (directories_assign): when owner
+// is not a well-known owner directories_trusted accepts, and the token holds
+// the group enabled, for use and not only to deny, as one it may make an
+// owner. That is an elevated administrator under the policy that makes what
+// an administrator creates the administrator's own, whose account the checks
+// do not trust as an owner, so the server would refuse what it made itself.
+func directories_reassign(owner string, groups []directories_membership) bool {
+	if directories_trusted(owner, nil) {
+		return false
+	}
+	for _, group := range groups {
+		if group.identity == "S-1-5-32-544" && group.attributes&directories_enabled != 0 && group.attributes&directories_denying == 0 && group.attributes&directories_owning != 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // directories_naming is the accounts a lock names and a check trusts besides
 // the well-known ones: user, the SID of the account the server runs as, holding
@@ -172,19 +286,28 @@ const (
 // well-known owners and its own accounts, refuses.
 func directories_naming(user string, groups []directories_membership, service string) []string {
 	var accounts []string
-	named := user != "" && user != "S-1-5-18"
-	for _, group := range groups {
-		if group.identity == "S-1-5-32-544" && group.attributes&directories_enabled != 0 && group.attributes&directories_denying == 0 {
-			named = false
-		}
-	}
-	if named {
+	if user != "" && !directories_elevated(user, groups) {
 		accounts = append(accounts, user)
 	}
 	if service != "" {
 		accounts = append(accounts, service)
 	}
 	return accounts
+}
+
+// directories_elevated reports whether user, holding groups, is SYSTEM or
+// holds the Administrators group enabled, for use and not only to deny: an
+// account every lock grants full control.
+func directories_elevated(user string, groups []directories_membership) bool {
+	if user == "S-1-5-18" {
+		return true
+	}
+	for _, group := range groups {
+		if group.identity == "S-1-5-32-544" && group.attributes&directories_enabled != 0 && group.attributes&directories_denying == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // directories_service_account reads the account a Windows service is set to
@@ -231,12 +354,13 @@ func directories_key(dir string) string {
 }
 
 // directories_trusted reports whether owner, a SID string, is SYSTEM,
-// TrustedInstaller, the Administrators group, or one of accounts. As the
-// owners a check accepts (directories_owner), accounts are those
-// directories_descriptor names and the owner this server's process gives what
-// it makes; as the accounts a DACL entry may grant to (directories_trustee),
-// those directories_descriptor names alone. An object with no owner is not
-// trusted.
+// TrustedInstaller, the Administrators group, or one of accounts, those
+// directories_descriptor names, both as the owners a check accepts
+// (directories_owner) and as the accounts a DACL entry may grant to
+// (directories_trustee). An object with no owner is not trusted. What the
+// server creates is owned by one of them: an elevated administrator's token
+// gives the Administrators group that ownership, made so at start-up where a
+// policy says otherwise (directories_assign), and any other account is named.
 //
 // A user in the Administrators group is not trusted as an owner: under User
 // Account Control that user's processes that are not elevated carry the same
@@ -300,6 +424,7 @@ type directories_rule struct {
 type directories_object struct {
 	attributes uint32             // its Windows file attributes
 	tag        uint32             // its reparse tag, when it is a reparse point
+	volume     bool               // a mount point that leads to a volume's root, as only an administrator sets, rather than to a directory, as a junction does
 	links      uint32             // its number of names, hard links included
 	persistent bool               // on a volume that keeps access control lists
 	owner      string             // its owner's SID; empty when it has none, is a reparse point or its volume keeps no owners
@@ -330,14 +455,42 @@ const (
 	directories_mount     = 0xA0000003 // IO_REPARSE_TAG_MOUNT_POINT: a junction, or a volume mounted in a folder
 )
 
-// directories_unfollowed is the refusal for path, a reparse point the server
-// does not follow (link) whose tag is tag, within a directory the server
-// keeps. Such a reparse point holds data of its own, so the remedy keeps it:
-// a copy is a new file holding the contents alone. fsutil's removal of the
-// reparse point is not offered here: for a deduplicated or compressed file it
-// leaves the file without its contents.
-func directories_unfollowed(path string, tag uint32) error {
-	return fmt.Errorf("%s is a reparse point (tag 0x%08x) that the server does not follow; replace it with a copy of its contents: copy it elsewhere, delete it, and copy the copy back", path, tag)
+// directories_mounted reports whether data, a mount point's reparse data as
+// FSCTL_GET_REPARSE_POINT reads it, leads to a volume's root, \??\Volume{...}\,
+// as mountvol sets, rather than to a directory, as a junction does; false
+// when it is malformed.
+func directories_mounted(data []byte) bool {
+	// The tag at 0, the length of what follows at 4, then the substitute name's
+	// offset and length at 8 and 10, measured from the names at 16.
+	if len(data) < 16 {
+		return false
+	}
+	offset, length := int(binary.LittleEndian.Uint16(data[8:10])), int(binary.LittleEndian.Uint16(data[10:12]))
+	if length%2 != 0 || 16+offset+length > len(data) {
+		return false
+	}
+	units := make([]uint16, length/2)
+	for index := range units {
+		units[index] = binary.LittleEndian.Uint16(data[16+offset+2*index:])
+	}
+	name := string(utf16.Decode(units))
+	return strings.HasPrefix(name, `\??\Volume{`) && strings.HasSuffix(name, `}\`)
+}
+
+// directories_untagged is the refusal for path, a directory that is a reparse
+// point the server does not follow (link) whose tag is tag, at or within a
+// directory the server keeps: a copy of a directory whose tag no filter on
+// this computer handles fails, so the remedy removes the reparse point,
+// leaving the directory and what is in it. again says that a program that
+// opened it before the server locked it could set a reparse point on it
+// again, as it can on the directory the server locks, which keeps its object:
+// the computer is then restarted first, which closes every such handle.
+func directories_untagged(path string, tag uint32, again bool) error {
+	restart := ""
+	if again {
+		restart = ", restart the computer, since a program that opened it before Mochi locked it can set it again"
+	}
+	return fmt.Errorf(`%s is a reparse point (tag 0x%08x) that the server does not follow; remove the reparse point from an elevated command prompt with: fsutil reparsepoint delete "%s"%s, then start Mochi again`, path, tag, path, restart)
 }
 
 // directory reports whether object is a directory.
@@ -458,7 +611,7 @@ func directories_holder(identity, name string) string {
 // directories_unlisted is the refusal for path, read with no DACL or a NULL
 // one, which grants every account everything.
 func directories_unlisted(path string) error {
-	return fmt.Errorf("%s has no access control list, so every account has full control of it; give it one that grants only SYSTEM and the Administrators group full control", path)
+	return fmt.Errorf("%s %s; give it one that grants only SYSTEM and the Administrators group full control", path, directories_listless)
 }
 
 // directories_rights is the refusal for path, read as object, when its DACL
@@ -495,35 +648,56 @@ func directories_holding(object directories_object, wanted uint32, accounts []st
 	return directories_rule{}, 0, false
 }
 
+// directories_exposed is the rights over a file no account directories_trustee
+// does not accept may hold, by any entry: to write to it, append to it, delete
+// it, or change its DACL or owner.
+const directories_exposed = directories_write | directories_append | directories_delete | directories_permissions | directories_ownership
+
 // directories_writable is the refusal for path, a file below a directory being
-// locked, read as object, when its DACL lets an account directories_trustee
-// does not accept write to it, append to it, delete it or change its DACL or
-// owner, by an entry given or inherited, or nil. A lock replaces an inherited
-// entry only where its parent passes it on, so a file moved in beneath a
-// directory whose DACL is protected keeps the entries it brought, marked
-// inherited, from wherever it was. A copy of the file takes the directory's
-// entries instead, and so does one whose own are reset.
+// locked, read as object, an owner directories_trusted accepts, when its DACL
+// lets an account directories_trustee does not accept hold any of
+// directories_exposed, by an entry given or inherited, or nil. A lock replaces
+// an inherited entry only where its parent passes it on, so a file moved in
+// beneath a directory whose DACL is protected keeps the entries it brought,
+// marked inherited, from wherever it was. Such a file is the server's, owned
+// as it is, so it is refused in place, never moved out: a copy of it made in
+// the directory, or its permissions reset, gives it the directory's entries.
 func directories_writable(path string, object directories_object, accounts []string) error {
 	if object.null {
 		return directories_unlisted(path)
 	}
-	rule, held, found := directories_holding(object, directories_write|directories_append|directories_delete|directories_permissions|directories_ownership, accounts)
+	rule, held, found := directories_holding(object, directories_exposed, accounts)
 	if !found {
 		return nil
 	}
-	return fmt.Errorf(`%s lets %s %s; replace it with a copy of itself, which takes the permissions of the directory it is in, or reset its permissions from an elevated command prompt with: icacls "%s" /reset`, path, directories_holder(rule.identity, rule.name), directories_describe(held), path)
+	remedy := "replace it with a copy of itself made in the directory from an elevated command prompt, which takes the permissions of the directory it is in"
+	if directories_quotable(path) {
+		remedy += fmt.Sprintf(`, or reset its permissions from an elevated command prompt with: icacls "%s" /reset /l`, path)
+	}
+	return fmt.Errorf("%s lets %s %s; %s, then start Mochi", path, directories_holder(rule.identity, rule.name), directories_describe(held), remedy)
 }
 
-// directories_explicit is the refusal for path, read as object, below a
-// directory about to be locked for the first time, when its DACL keeps an
-// entry granting an account directories_trustee does not accept anything, or
-// nil. The lock replaces only what a DACL inherits, and nothing in a protected
-// one, so every other entry would survive it. An inherit-only entry counts:
-// what is created beneath inherits it.
+// directories_listless is the reason an entry with no access control list is
+// refused for (directories_unlisted).
+const directories_listless = "has no access control list, so every account has full control of it"
+
+// directories_explicit is the refusal for path, read as object, an entry an
+// owner directories_trusted accepts owns below a directory being locked, when
+// its DACL keeps entries granting accounts directories_trustee does not accept
+// anything, naming each, what it may do, and what removes it, or nil. The
+// lock replaces only what a DACL inherits, and nothing in a protected one, so
+// every other entry would survive it. An inherit-only entry counts: what is
+// created beneath inherits it. Such an entry is the server's, as its owner
+// says, and only an elevated administrator gives it an entry of its own, as
+// Explorer's "Continue" does for the administrator's own account, so it is
+// refused in place, never moved out: moving the db directory would take the
+// server's data with it.
 func directories_explicit(path string, object directories_object, accounts []string) error {
 	if object.null {
 		return directories_unlisted(path)
 	}
+	var holders, identities []string
+	unread := false
 	for _, rule := range object.rules {
 		if !directories_allows(rule.kind) || (!object.protected && rule.flags&directories_inherited != 0) {
 			continue
@@ -532,9 +706,60 @@ func directories_explicit(path string, object directories_object, accounts []str
 		if held == 0 || directories_trustee(rule.identity, accounts) {
 			continue
 		}
-		return fmt.Errorf("%s lets %s %s through an entry of its own, which locking the directory would keep; remove that entry from its permissions", path, directories_holder(rule.identity, rule.name), directories_describe(held))
+		holders = append(holders, directories_holder(rule.identity, rule.name)+" "+directories_describe(held))
+		if rule.identity == "" {
+			unread = true
+		} else if !slices.Contains(identities, rule.identity) {
+			identities = append(identities, rule.identity)
+		}
 	}
-	return nil
+	if len(holders) == 0 {
+		return nil
+	}
+	through := "through an entry of its own"
+	if len(holders) > 1 {
+		through = "through entries of its own"
+	}
+	return fmt.Errorf("%s lets %s %s, which locking the directory would keep; %s, then start Mochi", path, strings.Join(holders, ", and lets "), through, directories_revocation(path, identities, unread))
+}
+
+// directories_revocation is what removes from path's DACL what it grants
+// identities, the SIDs of accounts the checks do not trust, and, unread true,
+// what entries whose SID cannot be read grant: an icacls command for each
+// SID, run elevated, when path can stand in one (directories_quotable), and
+// otherwise path's Security properties, opened elevated.
+func directories_revocation(path string, identities []string, unread bool) string {
+	var remedies []string
+	switch {
+	case len(identities) > 0 && directories_quotable(path):
+		commands := []string{}
+		for _, identity := range identities {
+			commands = append(commands, fmt.Sprintf(`icacls "%s" /remove:g *%s /l`, path, identity))
+		}
+		remedies = append(remedies, "remove what it grants them from an elevated command prompt with: "+strings.Join(commands, ", then: "))
+	case len(identities) > 0:
+		remedies = append(remedies, "remove the entries for them in its Security properties, opened elevated")
+	}
+	if unread {
+		remedies = append(remedies, "remove each entry whose SID cannot be read in its Security properties")
+	}
+	return strings.Join(remedies, ", and ")
+}
+
+// directories_quotable reports whether path may stand double-quoted in a
+// command a refusal names: it holds only letters, digits, spaces and
+// characters neither PowerShell nor the command prompt gives a meaning inside
+// double quotes, so no name in it, whoever chose it, can make the command do
+// more than it says. PowerShell runs $( ) and takes a backtick as an escape
+// there, and the command prompt expands % and !; a quote of any kind, [ ] and
+// ' are left out too.
+func directories_quotable(path string) bool {
+	for _, character := range path {
+		if !unicode.IsLetter(character) && !unicode.IsDigit(character) && !unicode.IsMark(character) && !strings.ContainsRune(` \:._-~()+,=#@`, character) {
+			return false
+		}
+	}
+	return path != ""
 }
 
 // directories_readable is FILE_READ_DATA, the right to read a file's contents,
@@ -551,7 +776,7 @@ const directories_readable = 0x00000001
 // A file moved into the data directory keeps the entries it had, so the remedy
 // is a copy, or a move and a reset of its entries.
 func directories_secret(path string, object directories_object, accounts []string) error {
-	remedy := `; copy it into the data directory and delete the original, since a file moved there keeps the permissions it has now, or move it there and then reset its permissions from an elevated command prompt with: icacls "<its new path>" /reset`
+	remedy := `; copy it into the data directory and delete the original, since a file moved there keeps the permissions it has now, or move it there and then reset its permissions from an elevated command prompt with: icacls "<its new path>" /reset /l`
 	if !object.persistent || object.null {
 		return fmt.Errorf("%s holds a private key and every account may read it%s", path, remedy)
 	}
@@ -597,14 +822,17 @@ func directories_remedy(key, setting, otherwise string) string {
 // a share is judged as a root: a substituted or mapped drive's root is walked
 // to from the root it is really on (directories_beneath).
 //
-// A junction or link leads somewhere the setting can name instead. A volume
-// mounted in a folder is one too, and is named by its \\?\Volume{...}\ path,
-// which the walk takes as that volume's root. Any other reparse point leads
-// nowhere, and the remedy removes it.
+// A junction or link on the way leads somewhere the setting can name instead.
+// A volume mounted in a folder is one too, and is named by its
+// \\?\Volume{...}\ path, which the walk takes as that volume's root. Any other
+// reparse point on the way, such as a cloud folder, leads nowhere, and holds
+// what removing its reparse point could lose, so the remedy names a path that
+// does not pass through it. The directory the walk leads to is judged by
+// directories_locking.
 func directories_component(path, key string, object directories_object, parent string, above directories_object, accounts, owners []string) error {
 	if object.link() {
 		remedy := directories_remedy(key, "the directory it leads to instead of using a link", "replace it with the directory it leads to")
-		if object.tag == directories_mount && key != "" {
+		if object.volume && key != "" {
 			remedy += `; a volume mounted in a folder is named by the \\?\Volume{...}\ path mountvol lists for it`
 		}
 		return fmt.Errorf("%s is a reparse point (a junction or link); %s", path, remedy)
@@ -613,7 +841,7 @@ func directories_component(path, key string, object directories_object, parent s
 		return fmt.Errorf("%s is not a directory; %s", path, directories_remedy(key, "a directory", "replace it with a directory"))
 	}
 	if object.reparse() {
-		return fmt.Errorf(`%s is a reparse point (tag 0x%08x) that the server does not follow; remove the reparse point from an elevated command prompt with: fsutil reparsepoint delete "%s"`, path, object.tag, path)
+		return fmt.Errorf("%s is a reparse point (tag 0x%08x) that the server does not follow; %s", path, object.tag, directories_remedy(key, "a directory whose path does not pass through it", "replace it with an ordinary directory holding what it holds"))
 	}
 	if !object.persistent {
 		return nil
@@ -632,20 +860,91 @@ func directories_component(path, key string, object directories_object, parent s
 
 // directories_locking is the refusal for path, the directory a walk leads to
 // that is about to be locked, read as object, or nil: as directories_component
-// judges it, except that when its DACL is protected and not NULL, so a lock or
-// an administrator has set it, what that DACL lets other accounts do to path
-// itself is not refused. The lock about to be set replaces that DACL, removing
-// an entry an administrator's Explorer adds for the administrator's own
-// account; until then such an account could move path, so the walk is made
-// again once the lock is set, and must reach the object locked
-// (directories_secure). Its owner, its kind and what its parent lets other
-// accounts do are judged as anywhere on the way, and a DACL that still takes
-// entries from its parent's, a directory never locked, is judged whole.
+// judges a directory on the way, with the remedies for the directory itself. A
+// junction or link there is never followed: one set on an empty directory
+// nobody had locked leads where whoever set it chose, and whoever made it may
+// replace it by the time an operator acts, so the remedy names no command
+// (directories_replaceable), and the server makes the directory again once it
+// is gone, locked from the start. A volume mounted there is named by its own path, as
+// on the way. Any other reparse point is removed, keeping the directory, and
+// the computer restarted, since the directory keeps its object
+// (directories_untagged). A DACL a lock or an administrator set, protected,
+// that lets another account delete path or change its DACL or owner is refused
+// as directories_granted refuses it: a handle that account opened while the
+// entry was there keeps those rights after the lock, which no lock can take
+// back. An entry granting less, such as one letting an account read, is
+// removed by the lock.
 func directories_locking(path, key string, object directories_object, parent string, above directories_object, accounts, owners []string) error {
-	if object.protected && !object.null {
-		object.rules = nil
+	if object.link() && !object.volume {
+		return directories_replaceable(path, key)
 	}
-	return directories_component(path, key, object, parent, above, accounts, owners)
+	if object.reparse() && !object.link() && object.directory() {
+		return directories_untagged(path, object.tag, true)
+	}
+	if !object.protected || object.null || !object.persistent || object.reparse() {
+		return directories_component(path, key, object, parent, above, accounts, owners)
+	}
+	rules := object.rules
+	object.rules = nil
+	if err := directories_component(path, key, object, parent, above, accounts, owners); err != nil {
+		return err
+	}
+	object.rules = rules
+	return directories_granted(path, object, accounts)
+}
+
+// directories_topmost is directories_locking's judgement of path, the
+// directory a walk leads to, read as object, except that when replaced is
+// true, so a first lock replaces it with a new directory made locked
+// (directories_secure), what a DACL no lock set (directories_unlocked) grants
+// is not refused: no handle opened through it reaches what the server keeps
+// once it is replaced. Its kind, its owner and what parent, read as above,
+// lets other accounts do to it are judged as ever.
+func directories_topmost(path, key string, object directories_object, parent string, above directories_object, replaced bool, accounts, owners []string) error {
+	if replaced && directories_unlocked(object) {
+		object.rules, object.null = nil, false
+	}
+	return directories_locking(path, key, object, parent, above, accounts, owners)
+}
+
+// directories_granted is the refusal for path, a directory whose DACL is
+// protected, read as object, when that DACL lets accounts directories_trustee
+// does not accept delete it or change its DACL or owner, naming each, what it
+// may do, and the icacls command that removes what that account is granted;
+// nil when none may. An entry whose SID cannot be read is removed in the
+// directory's Security properties. Resetting the DACL is not offered: the
+// directory would then take entries from its parent again, and the next start
+// would take it for one never locked.
+func directories_granted(path string, object directories_object, accounts []string) error {
+	var holders, commands, seen []string
+	unread := false
+	for _, rule := range object.rules {
+		if !directories_allows(rule.kind) || rule.flags&directories_descendants != 0 {
+			continue
+		}
+		held := directories_specific(rule.mask) & (directories_delete | directories_permissions | directories_ownership)
+		if held == 0 || directories_trustee(rule.identity, accounts) {
+			continue
+		}
+		holders = append(holders, directories_holder(rule.identity, rule.name)+" "+directories_describe(held))
+		if rule.identity == "" {
+			unread = true
+		} else if !slices.Contains(seen, rule.identity) {
+			seen = append(seen, rule.identity)
+			commands = append(commands, fmt.Sprintf(`icacls "%s" /remove:g *%s /l`, path, rule.identity))
+		}
+	}
+	if len(holders) == 0 {
+		return nil
+	}
+	var remedies []string
+	if len(commands) > 0 {
+		remedies = append(remedies, "remove what it grants them from an elevated command prompt with: "+strings.Join(commands, ", then: "))
+	}
+	if unread {
+		remedies = append(remedies, "remove each entry whose SID cannot be read in the directory's Security properties")
+	}
+	return fmt.Errorf("%s lets %s, which a program that opened it while it did keeps after Mochi locks it; %s, then %s", path, strings.Join(holders, ", and lets "), strings.Join(remedies, ", and "), directories_reboot)
 }
 
 // directories_moved is the refusal of path when the walk to it made again once
@@ -655,46 +954,383 @@ func directories_moved(path string) error {
 	return fmt.Errorf("%s is no longer the directory that was locked: another account moved it before the lock took that right away; start Mochi again", path)
 }
 
+// directories_taken is the refusal of path when the new directory a first
+// lock made, at fresh, could not be put in its place because another process
+// made an entry there meanwhile, which a rename never replaces.
+func directories_taken(path, fresh string) error {
+	return fmt.Errorf("%s was made by another process as the server put its locked directory, %s, in its place; remove it, then start Mochi again", path, fresh)
+}
+
 // directories_entry is the refusal for path, read as object, an entry in a
 // directory the server keeps, or nil when the server may use it. A reparse
 // point, a junction or link, would carry the server's writes wherever it
 // points now, and whoever may write to the link may point it elsewhere later.
-// A file with other names (hard links) takes the owner of the file they name,
-// which a trusted account may own and the account that made the link may
-// write to, and carries the server's writes to it. Anything else must have an
-// owner directories_trusted accepts among owners. A reparse point of another
-// kind (link) holds data the server does not read, and is refused with a
-// remedy that keeps it (directories_unfollowed).
+// A reparse point of another kind holds data the server does not read.
+// Anything else must have an owner directories_trusted accepts among owners.
+// Each is refused as what is not the server's (directories_alien), which the
+// server moves out itself, and so is a file with other names (hard links)
+// another account owns. One the server's accounts own that has other names is
+// never moved out, but neither is it taken as the server's: a hard link takes
+// the owner of the file it names, so it may be a file another account could
+// write to, linked in under a name the server reads. It is refused where it
+// is at every lock, the first included (directories_linked).
 func directories_entry(path string, object directories_object, owners []string) error {
-	if object.link() {
-		return fmt.Errorf("%s is a reparse point (a junction or link); remove it", path)
+	made := directories_proprietor(object.owner, object.account)
+	trusted := directories_trusted(object.owner, owners)
+	switch {
+	case object.link():
+		return directories_stranger(path, "is a reparse point (a junction or link)", made, false)
+	case object.reparse():
+		return directories_stranger(path, fmt.Sprintf("is a reparse point (tag 0x%08x) that the server does not follow", object.tag), made, false)
+	case !object.directory() && object.links > 1 && !trusted:
+		return directories_stranger(path, "has other names (hard links)", made, false)
+	case !object.directory() && object.links > 1:
+		return &directories_linked{path: path}
+	case trusted:
+		return nil
 	}
-	if object.reparse() {
-		return directories_unfollowed(path, object.tag)
-	}
-	if !object.directory() && object.links > 1 {
-		return fmt.Errorf("%s has other names (hard links); remove it", path)
-	}
-	return directories_owner(path, object.owner, object.account, owners)
+	return directories_stranger(path, "is owned by "+made+", "+directories_owners, made, true)
 }
 
-// directories_owner is the refusal for path when owner, its SID, is not one
-// directories_trusted accepts among owners, naming account, the owner's name,
-// empty when the SID does not resolve, and the command that makes the
-// Administrators group its owner; nil when it is.
+// directories_linked is the refusal of path, a file the server's accounts own
+// that has other names (hard links), which share what is in it wherever they
+// are. A hard link takes the owner of the file it names, so another account
+// may have linked in a file it can write to, under a name the server reads:
+// it is never carried into a lock as the server's, nor moved out, which
+// would take the server's own file away, but refused where it is at every
+// lock, the first included, with what to do said in words, since its name
+// may be that account's choice: delete it, from cmd or Explorer, where a name
+// is only a name, or, for a file Mochi made, put a copy of it, of one name,
+// in its place.
+type directories_linked struct {
+	path string
+}
+
+func (linked *directories_linked) Error() string {
+	return fmt.Sprintf("%s has other names (hard links), which share what is in it wherever they are, and another account may have linked it in; delete it, from an elevated cmd prompt or in Explorer, never PowerShell, which runs what a name holds, unless it is a file Mochi made, in which case replace it with a copy of itself made in its directory, which has one name, then start Mochi", linked.path)
+}
+
+// directories_alien is the refusal of path, an entry in a directory the
+// server keeps, or a file it reads its configuration from, that is not the
+// server's: reason says why, as a predicate of it, made names the account
+// that owns it, empty when it cannot be read, and restore says whether
+// whoever put it there may copy it back as the server's own. No command is
+// named for it: its name is another account's choice, and a command carrying
+// it could do what that account chose, as PowerShell does with $( ) in a
+// quoted argument. Once what holds it is locked or sealed, so no other
+// account can change what is at its name, the server moves it out itself, as
+// itself, into a directory only the server's accounts can change
+// (directories_expel), and names what it moved (directories_reported).
+type directories_alien struct {
+	path    string
+	reason  string
+	made    string
+	restore bool
+}
+
+// directories_stranger is the refusal of path as what is not the server's
+// (directories_alien).
+func directories_stranger(path, reason, made string, restore bool) error {
+	return &directories_alien{path: path, reason: reason, made: made, restore: restore}
+}
+
+// Error is the refusal of what could not be moved out, which a later start
+// moves once nothing holds it.
+func (alien *directories_alien) Error() string {
+	return fmt.Sprintf("%s %s, so it is not the server's, and could not be moved out; restart the computer, then start Mochi", alien.path, alien.reason)
+}
+
+// directories_movement is one entry the server moved out (directories_alien):
+// what it was, why, who made it, the directory it was moved into, whether
+// whoever put it there may copy it back, whether it is a directory, of which
+// only files are copied back, and whether that directory is the data or
+// cache directory itself, which only the next start makes again. A file
+// [files] domains names (ini_served) carries setting, what names it, to be
+// pointed at a copy of the operator's own, and copy, the free name in the
+// locked data directory the copy goes to, empty when there is none; the
+// server's own mochi.conf, moved out for what another account could do to it
+// (ini_exposed), carries copy alone, the path it is copied back to, and
+// checked, the copy the server made of it in its place (ini_frozen). earlier
+// is a move an earlier start made but stopped before it named
+// (directories_recall): path is then only the name it had.
+type directories_movement struct {
+	path      string
+	reason    string
+	made      string
+	place     string
+	restore   bool
+	directory bool
+	top       bool
+	setting   string
+	copy      string
+	checked   string
+	earlier   bool
+}
+
+// directories_report is the refusal of a start that moved what is not the
+// server's out of a directory it keeps or a file it reads
+// (directories_reported): text, and err, what else refused the start, which
+// errors.Is and errors.As find. A refusal of this kind always stops the start.
+type directories_report struct {
+	text string
+	err  error
+}
+
+func (report *directories_report) Error() string {
+	if report.err != nil {
+		return report.err.Error() + "; " + report.text
+	}
+	return report.text
+}
+
+func (report *directories_report) Unwrap() error {
+	return report.err
+}
+
+// directories_restoring is what follows the report of a file moved out that
+// its owner may have put there: a copy made elevated is owned by
+// Administrators, and so taken as the server's.
+const directories_restoring = "if you put it there yourself, copy it back from an elevated command prompt, which makes Administrators its owner"
+
+// directories_remaking is what follows the report of a directory moved out of
+// one the server keeps that its owner may have put there: it is made again
+// elevated, so Administrators own it, and only the files in it are copied
+// back, never the directory, which would take whatever its new parent passes
+// down, and could carry a junction another account put in it.
+const directories_remaking = "if it is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself"
+
+// directories_recovering is what follows the report of the data or cache
+// directory itself moved out (directories_evict): the next start makes a new
+// one, locked, and only once it is stopped are the files copied back into it,
+// as directories_remaking says why.
+const directories_recovering = "if it is yours, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise (such as the files of its db directory), never the directory itself"
+
+// directories_reported is the refusal of a start that moved moves out, each
+// into a directory of its own the server made for it: what it moved, where,
+// who made it and why, and what to do with each: delete the directory made
+// for it, with all it holds (directories_deleting), never naming what was
+// moved, whose name another account may have chosen; or restore it, a file,
+// a directory and the data or cache directory each its own way, a file
+// [files] domains names as a copy of the operator's own in the data
+// directory (directories_serving). err, when the start was refused for
+// something else too, or stopped, leads, and errors.Is finds it.
+func directories_reported(moves []directories_movement, err error) error {
+	lines, places, file, directory := []string{}, []string{}, false, false
+	for _, move := range moves {
+		made := move.made
+		if made == "" {
+			made = "an account the server cannot read"
+		}
+		if move.earlier {
+			lines = append(lines, fmt.Sprintf("an earlier start moved %s into %s, made by %s, and stopped before it said so", move.path, move.place, made))
+		} else {
+			lines = append(lines, fmt.Sprintf("moved %s into %s, made by %s, since it %s", move.path, move.place, made, move.reason))
+		}
+		places = append(places, move.place)
+		if directories_own(move) == "" {
+			file = file || move.restore && !move.directory
+			directory = directory || move.restore && move.directory
+		}
+	}
+	remedy := directories_deleting(places)
+	switch move := moves[0]; {
+	case len(moves) > 1:
+		joining := "; or"
+		if file {
+			remedy += "; or if you put one there yourself, copy it back from an elevated command prompt, which makes Administrators its owner"
+			joining = ", or"
+		}
+		if directory {
+			remedy += joining + " for a directory that is yours, make it again from an elevated command prompt and copy back into it only the files you recognise, never the directory itself"
+		}
+		// A move with a way back of its own keeps it among others.
+		for _, move := range moves {
+			if own := directories_own(move); own != "" {
+				remedy += "; for " + move.path + ", " + own
+			}
+		}
+	case !move.restore:
+	case move.setting == "" && move.copy != "":
+		remedy = directories_returning(move)
+	case move.setting != "":
+		remedy += "; or if you put it there yourself, " + directories_serving(move)
+	case move.directory && move.top:
+		remedy += "; or " + directories_recovering
+	case move.directory:
+		remedy += "; or " + directories_remaking
+	default:
+		remedy += "; or " + directories_restoring
+	}
+	return &directories_report{text: "the server moved out what is not its own: " + strings.Join(lines, "; ") + "; " + remedy + "; then start Mochi", err: err}
+}
+
+// directories_deleting is how places, directories the server made for what
+// it moved, are deleted with all they hold: cmd's rmdir, which removes a link
+// it meets as itself, run through cmd /c so a PowerShell prompt runs it as
+// the command prompt does, for each, when each can stand in a command
+// (directories_quotable), and otherwise in words. PowerShell's Remove-Item
+// has followed a junction into what it leads to.
+func directories_deleting(places []string) string {
+	commands := []string{}
+	for _, place := range places {
+		if !directories_quotable(place) {
+			if len(places) > 1 {
+				return "delete each directory they were moved into, with all each holds, from an elevated command prompt"
+			}
+			return "delete the directory it was moved into, with all it holds, from an elevated command prompt"
+		}
+		commands = append(commands, fmt.Sprintf(`cmd /c rmdir /s /q "%s"`, place))
+	}
+	if len(places) > 1 {
+		return "delete each with: " + strings.Join(commands, ", then ")
+	}
+	return "delete it with: " + commands[0]
+}
+
+// directories_serving is how move, a file [files] domains names, is put back
+// when it is the operator's own: never over the path it was moved from, where
+// another account may make a file or a link again, but as a copy in the data
+// directory, which no other account can read or change, at move.copy, a name
+// free there, and the setting that named it pointed at that copy; with no
+// such name, or a path that cannot stand in a command, in words.
+func directories_serving(move directories_movement) string {
+	source := move.place + `\` + directories_base(move.path)
+	if move.checked != "" {
+		source = move.checked
+	}
+	if move.copy != "" && directories_quotable(source) && directories_quotable(move.copy) {
+		return fmt.Sprintf(`check what it holds, then copy it into the data directory from an elevated command prompt with: copy "%s" "%s", and point %s at that copy`, source, move.copy, move.setting)
+	}
+	return fmt.Sprintf("check what it holds, then copy it from an elevated command prompt into a directory only SYSTEM, Administrators and the server's accounts can read, and point %s at that copy", move.setting)
+}
+
+// directories_returning is how move, mochi.conf or its default, the server's
+// own, moved out because another account could delete it or write to it
+// (ini_exposed), is put back: move.checked, the copy the server made of it in
+// its place, which no other account can change, as what was moved may still
+// be, is checked, then copied back to move.copy, the path it was at, from an
+// elevated cmd prompt, a new file the copy gives Administrators, and nothing
+// deleted or renamed at that path, where the account could have put a
+// junction; in words when a path cannot stand in a command.
+func directories_returning(move directories_movement) string {
+	switch {
+	case move.checked == "":
+		return fmt.Sprintf("what was at %s is in %s: check it, then copy it back from an elevated cmd prompt if it is a file of yours, or write %s anew from an elevated cmd prompt with what it should hold", move.copy, move.place, move.copy)
+	case directories_quotable(move.checked) && directories_quotable(move.copy):
+		return fmt.Sprintf(`check "%s", then from an elevated cmd prompt: copy "%s" "%s"`, move.checked, move.checked, move.copy)
+	}
+	return fmt.Sprintf("check %s, then from an elevated cmd prompt copy it back to %s", move.checked, move.copy)
+}
+
+// directories_own is the way back of move when it has one of its own, as
+// mochi.conf the server moved out for what another account could do to it
+// (directories_returning) and a file [files] domains names
+// (directories_serving) have, which a report of several moves names for
+// each; empty for any other.
+func directories_own(move directories_movement) string {
+	switch {
+	case !move.restore:
+		return ""
+	case move.setting == "" && move.copy != "":
+		return directories_returning(move)
+	case move.setting != "":
+		return "if you put it there yourself, " + directories_serving(move)
+	}
+	return ""
+}
+
+// directories_base is the last name in path, a Windows path, which
+// filepath.Base reads only on Windows.
+func directories_base(path string) string {
+	return path[strings.LastIndexAny(path, `\/`)+1:]
+}
+
+// directories_homeless is the refusal of alien when no directory to move it
+// into can be made in dir, err saying why, held whether another process holds
+// dir open, which a restart ends, and denied whether the account the server
+// runs as may not, which running it as its service or elevated mends: no
+// move is named, so none is improvised into somewhere another account chose.
+func directories_homeless(alien *directories_alien, dir string, err error, held, denied bool) error {
+	why := fmt.Sprintf(" (%v)", err)
+	if held {
+		why = ", which another process holds open"
+	}
+	return fmt.Errorf("%s %s, so it is not the server's, and no directory to move it into can be made in %s%s; %s", alien.path, alien.reason, dir, why, directories_moving(denied))
+}
+
+// directories_unmoved is the refusal of alien when moving it failed, err:
+// held whether another process holds it open, which a restart ends, and
+// denied whether the account the server runs as may not move it, which
+// running it as its service or elevated mends.
+func directories_unmoved(alien *directories_alien, err error, held, denied bool) error {
+	if held {
+		return fmt.Errorf("%s %s, so it is not the server's, and cannot be moved out, since another process holds it open (%v); %s", alien.path, alien.reason, err, directories_moving(false))
+	}
+	return fmt.Errorf("%s %s, so it is not the server's, and cannot be moved out (%v); %s", alien.path, alien.reason, err, directories_moving(denied))
+}
+
+// directories_moving is what to do when what is not the server's could not
+// be moved out: denied, start the server as an account the lock grants full
+// control, which can; otherwise restart the computer, which ends what holds
+// it open.
+func directories_moving(denied bool) string {
+	if denied {
+		return "start Mochi as its service, or elevated, which can move it out"
+	}
+	return directories_reboot
+}
+
+// directories_owners is the owners the checks trust, as a refusal names them.
+const directories_owners = "not by SYSTEM, TrustedInstaller, the Administrators group, this server's account or the Mochi service's account"
+
+// directories_proprietor is how a refusal names owner, a SID, and account,
+// its name, empty when the SID does not resolve.
+func directories_proprietor(owner, account string) string {
+	switch {
+	case account != "":
+		return account + " (" + owner + ")"
+	case owner != "":
+		return owner
+	}
+	return "no account"
+}
+
+// directories_owner is the refusal for path, a data or cache directory or one
+// on the way to it, when owner, its SID, is not one directories_trusted
+// accepts among owners, naming account, the owner's name, empty when the SID
+// does not resolve (directories_usurper); nil when it is.
 func directories_owner(path, owner, account string, owners []string) error {
 	if directories_trusted(owner, owners) {
 		return nil
 	}
-	name := "no account"
-	if owner != "" {
-		name = owner
-	}
-	if account != "" {
-		name = account + " (" + owner + ")"
-	}
-	return fmt.Errorf(`%s is owned by %s, not by SYSTEM, TrustedInstaller, the Administrators group, this server's account or the Mochi service's account; remove it, or make the Administrators group its owner from an elevated command prompt with: icacls "%s" /setowner *S-1-5-32-544`, path, name, path)
+	return &directories_usurper{path: path, made: directories_proprietor(owner, account)}
 }
+
+// directories_usurper is the refusal of path, a directory another account
+// made, made naming it, on the way to one the server keeps, or that directory
+// itself. Its ownership is never offered to be taken: an owner's handle opened
+// before keeps what it was opened with, so a taken directory would stay
+// another account's to change. A directory on the way is the operator's to
+// replace with a new one, made elevated, into which the directory the server
+// keeps is moved back, which keeps its own permissions, and only files the
+// operator recognises copied: a directory tree copied back takes the new
+// directory's permissions, and its maker may have put links in it. The
+// directory the server keeps is moved out by the server itself
+// (directories_summit), so the next start makes a new one locked.
+type directories_usurper struct {
+	path string
+	made string
+}
+
+// Error is the refusal of a directory on the way to one the server keeps.
+func (usurper *directories_usurper) Error() string {
+	return fmt.Sprintf("%s is owned by %s, %s; rename it aside from an elevated command prompt and make it again, then move back into it the directories the server keeps there, which keep their own permissions, and copy back only files you recognise, then start Mochi again", usurper.path, usurper.made, directories_owners)
+}
+
+// directories_reboot ends the remedy for what another account owned or could
+// change the permissions of: a handle that account opened before keeps the
+// rights it was opened with, and only a restart closes it.
+const directories_reboot = "restart the computer, then start Mochi"
 
 // directories_volume splits path, an absolute Windows path as filepath.Abs
 // makes it, into the root of its volume and the names below it. The root is
@@ -866,20 +1502,6 @@ func directories_listing(data []byte) ([]directories_listed, bool) {
 // server never removes it.
 const directories_marker = ".keep"
 
-// directories_suffix marks an entry directly in a locked directory that a
-// first lock has put aside to replace (directories_secure): no name the server
-// gives an entry there ends in it.
-const directories_suffix = "~replaced"
-
-// directories_leftover is the name an entry named name had before a first lock
-// put it aside, and true, when name is that name with directories_suffix; an
-// entry named the suffix alone was not put aside, and is replaced like any
-// other.
-func directories_leftover(name string) (string, bool) {
-	original, found := strings.CutSuffix(name, directories_suffix)
-	return original, found && original != ""
-}
-
 // directories_settable is attributes, a file's Windows attributes, reduced to
 // those a copy of it can be given: read-only, hidden, system, archive,
 // temporary, offline and not content indexed, or FILE_ATTRIBUTE_NORMAL when it
@@ -897,6 +1519,317 @@ func directories_settable(attributes uint32) uint32 {
 // holds it open, or it is being deleted.
 func directories_occupied(path string, err error) error {
 	return fmt.Errorf("%s cannot be replaced, since another process holds it open (%v); restart the computer, then start Mochi", path, err)
+}
+
+// directories_busy is the refusal for path, a directory the server must list
+// or rename what it holds in, doing, when another process holds it open
+// without sharing that, err.
+func directories_busy(path string, err error, doing string) error {
+	return fmt.Errorf("%s is held open by another process (%v), which keeps the server from %s; close what holds it, or restart the computer, then start Mochi", path, err, doing)
+}
+
+// directories_contended is the refusal for path, a directory a first lock
+// claims, when another process holds it open to rename or delete it, or
+// without sharing its deletion, err: another start of Mochi locking it at
+// once, or a program with it open, either of which ends without a restart.
+func directories_contended(path string, err error) error {
+	return fmt.Errorf("%s is held open by another process (%v), which may be another start of Mochi; close what holds it, or let that start finish, then start Mochi again", path, err)
+}
+
+// directories_full is the refusal for path, a file a first lock carries into
+// destination, size bytes long, or -1 when that could not be read, when the
+// volume has no room for its copy, err: what is carried is deleted file by
+// file once its copy is whole, so the copy of this one is what needs the
+// room. The partial copy is deleted and made again by the next start.
+func directories_full(path, destination string, size int64, err error) error {
+	needed := "the size of that file"
+	if size >= 0 {
+		needed += ", " + directories_size(size) + ","
+	}
+	return fmt.Errorf("%s could not be copied to %s, since its volume is full (%v); free at least %s on it, then start Mochi again", path, destination, err, needed)
+}
+
+// directories_size is size, a number of bytes, as a refusal names it, in the
+// largest binary unit that leaves at least one of it, to one decimal place.
+func directories_size(size int64) string {
+	units := []string{"bytes", "KiB", "MiB", "GiB", "TiB"}
+	value, unit := float64(size), 0
+	for value >= 1024 && unit < len(units)-1 {
+		value, unit = value/1024, unit+1
+	}
+	if unit == 0 {
+		return fmt.Sprintf("%d bytes", size)
+	}
+	return fmt.Sprintf("%.1f %s", value, units[unit])
+}
+
+// directories_exhausted is the refusal when the server could not do doing to
+// path, making a directory or a file, since its volume is full, err.
+func directories_exhausted(doing, path string, err error) error {
+	return fmt.Errorf("could not %s %s, since its volume is full (%v); free space on it, then start Mochi again", doing, path, err)
+}
+
+// directories_inhabited is the refusal for path, the server's own old
+// directory a first lock renames aside, when Windows denies the rename, err:
+// a directory with anything in it held open by another process cannot be
+// renamed, and only a restart is sure to end that hold.
+func directories_inhabited(path string, err error) error {
+	return fmt.Errorf("%s cannot be renamed aside, since another process holds something in it open (%v); restart the computer, then start Mochi", path, err)
+}
+
+// directories_claimant is an entry named as the new directory a first lock
+// makes that the server does not take for its own (directories_survey): its
+// path, and who made it, as a refusal names it, empty when that cannot be
+// read.
+type directories_claimant struct {
+	path string
+	made string
+}
+
+// directories_stranded is the refusal for path, a directory a first lock was
+// replacing, carrying what it held into a new one beside it, when no new
+// directory there is one the server takes for its own, unclaimed naming those
+// that look like one, and who made each: making another would leave what was
+// carried behind. Their ownership is never offered to be taken, which would
+// have the server take what another account planted for its own; a start run
+// as the account that made one takes it for its own and finishes the
+// replacement. With none there, remaining says path still holds what had not
+// been carried when the replacement stopped: renamed aside, it is the
+// operator's to copy what they recognise back from into the new one the next
+// start makes.
+func directories_stranded(path string, unclaimed []directories_claimant, remaining bool) error {
+	if len(unclaimed) > 0 {
+		named := []string{}
+		for _, claimant := range unclaimed {
+			made := claimant.made
+			if made == "" {
+				made = "an account the server cannot read"
+			}
+			named = append(named, claimant.path+", made by "+made)
+		}
+		return fmt.Errorf("%s was being replaced by a new directory beside it, which holds what was carried out of it, but the server does not take %s, for its own, and finishes no replacement another account may have begun; rename %s, if it is there, and that new directory aside from an elevated command prompt, to names of your own, start Mochi, which makes a new directory, stop it, and copy back into the new directory from an elevated command prompt only the files you recognise, never a directory itself; then start Mochi", path, strings.Join(named, ", or "), path)
+	}
+	if remaining {
+		return fmt.Errorf("%s still holds what had not been carried out of it when a first lock replacing it stopped, but the new directory it was carrying into is gone, and with it what had been carried; rename %s aside from an elevated command prompt, start Mochi, which makes a new directory, stop it, and copy back into the new directory from the one renamed aside only the files you recognise, never a directory itself; then start Mochi", path, path)
+	}
+	return fmt.Errorf("%s was being replaced by a new directory beside it, which held what was carried out of it, and none is there; restore it from a backup, then start Mochi again", path)
+}
+
+// directories_barred is the refusal for path, an entry in the data or cache
+// directory, which a lock could not open, copy or delete because Windows
+// denied the server access, err, by its owner or its permissions: the server
+// can always read what it made, so an entry it cannot is another account's,
+// planted with permissions of its own, and whoever planted it controls what
+// is in it, junctions included. It is moved out whole (directories_alien),
+// never taken ownership of or reset, which would act through such a
+// junction, and never kept, which would give what another account wrote a
+// place among what the server trusts. Who made it cannot be read, and what
+// is in it is unknown, so no copy back is offered.
+func directories_barred(path string, err error) error {
+	return directories_stranger(path, fmt.Sprintf("keeps the server out (%v)", err), "", false)
+}
+
+// directories_unknown is the refusal for path, an entry Windows denied the
+// server, err, that the listing of the directory holding it no longer shows,
+// or could not be read: what it is cannot be told, so no remedy is offered
+// that could act through a junction or link put there since.
+func directories_unknown(path string, err error) error {
+	return fmt.Errorf("%s keeps the server out (%v), and what it is cannot be told, since it is no longer listed where it was; start Mochi again", path, err)
+}
+
+// directories_unreached is the refusal for path, a directory the server keeps,
+// itself not a junction or link, that Windows denied the server opening, err,
+// when the server runs as neither SYSTEM nor an elevated administrator: the
+// directory may be a lock made for another account, holding what the server
+// keeps, so it is never moved, and the server is to be run as its service or
+// elevated. Every lock grants those accounts full control, so to a server
+// run as one of them it is no lock of Mochi's, and the server moves it out
+// itself (directories_denied).
+func directories_unreached(path string, err error) error {
+	return fmt.Errorf("%s does not let the account the server runs as open it (%v), so that account is not one its lock grants; run Mochi as its service, or elevated", path, err)
+}
+
+// directories_denied is the reason a directory the server keeps that keeps
+// out a server every lock grants full control is moved out, err the denial.
+func directories_denied(err error) string {
+	return fmt.Sprintf("does not let the account the server runs as open it (%v), though every lock grants that account full control, so Mochi did not lock it", err)
+}
+
+// directories_replaceable is the refusal for path, a directory the server
+// keeps, key's, that is a junction or link: the directory holding it lets
+// other accounts make entries in it, as %ProgramData%\Mochi and a volume's
+// root do, and nothing locks a link, so whoever made it may replace it with
+// another kind of link by the time an operator acts, which a command naming
+// it could then act through (del, given a directory junction, deletes what is
+// in its target), and none is named.
+func directories_replaceable(path, key string) error {
+	return fmt.Errorf("%s is a reparse point (a junction or link), which the account that made it may still replace with another, so no command is named for it; %s, then start Mochi again", path, directories_remedy(key, "a directory of its own, or remove the link itself, not what it leads to", "remove the link itself, not what it leads to"))
+}
+
+// directories_written reports whether name, at the top of the directory the
+// [directories] setting key names, is one only Mochi writes there, whatever
+// case it is spelled in: the marker, and in the data directory its peer key's
+// directory, its audit log, the probe of whether it can write there and what
+// an earlier version kept media in. Names any directory may hold, such as db,
+// users, apps, tmp, logs or certs, are not, though the server writes them
+// too: a directory holding them may be another account's own.
+func directories_written(key, name string) bool {
+	name = strings.ToLower(name)
+	if name == directories_marker {
+		return true
+	}
+	return key == "data" && slices.Contains([]string{"p2p", "pictrs", "audit.log", ".mochi_write_check"}, name)
+}
+
+// directories_unmovable is the refusal of alien, the directory the
+// [directories] setting key names, which is not the server's, when it may be
+// another account's own that the setting names by mistake, holding its
+// documents: it is left as it is, and no command is named for it.
+func directories_unmovable(alien *directories_alien, key string) error {
+	return fmt.Errorf("%s %s, so it is not the server's, and Mochi moves no directory that may be another account's own; %s, then start Mochi", alien.path, alien.reason, directories_remedy(key, "a directory of its own, or remove that one", "remove it"))
+}
+
+// directories_plantable reports whether object, read from the directory a
+// configured file is in, lets an account directories_trustee does not accept
+// among accounts make a file there, change the directory's DACL or take it,
+// so that another account could have put the file there: only then is a file
+// there that another account owns moved out (ini_served). One on a volume
+// that keeps no lists, or with a NULL DACL, lets every account. Deny entries
+// count, in the order Windows reads a DACL: what one denies an account, or
+// Everyone or Authenticated Users, the groups every account that can make a
+// file is in, is not granted it by an entry after it. A deny for any other
+// group, such as Users or Interactive, is not counted, since an account
+// outside it is not denied: the judgement fails toward moving the file. An
+// inherit-only entry does not apply to the directory itself.
+func directories_plantable(object directories_object, accounts []string) bool {
+	if !object.persistent || object.null {
+		return true
+	}
+	denied := map[string]uint32{}
+	for _, rule := range object.rules {
+		if rule.flags&directories_descendants != 0 {
+			continue
+		}
+		held := directories_specific(rule.mask) & (directories_write | directories_permissions | directories_ownership)
+		if !directories_allows(rule.kind) {
+			denied[rule.identity] |= held
+			continue
+		}
+		held &^= denied[rule.identity] | denied["S-1-1-0"] | denied["S-1-5-11"]
+		if held != 0 && !directories_trustee(rule.identity, accounts) {
+			return true
+		}
+	}
+	return false
+}
+
+// directories_settled is the refusal of alien, a file [files] domains or
+// mochi.conf's path names, that is not the server's, when no account the
+// checks do not trust can make a file in the directory it is in
+// (directories_plantable): it may be another account's own that the setting
+// names by mistake, so it is left as it is, never moved and never copied
+// over, which would keep that account's object, its owner, DACL and every
+// handle open to it. elsewhere is what to use instead.
+func directories_settled(alien *directories_alien, elsewhere string) error {
+	return fmt.Errorf("%s %s, so it is not the server's, and Mochi moves no file another account may keep as its own; %s, then start Mochi", alien.path, alien.reason, elsewhere)
+}
+
+// directories_sheltered is the refusal of path, a file [files] domains names,
+// when the way to it passes usurper, a directory another account owns, which
+// that account may change: a setting may name a file in a user's profile, so
+// no directory on the way is offered to be renamed or made again; the file
+// is kept where only the server's accounts can change it, and setting, what
+// names it, pointed there.
+func directories_sheltered(usurper *directories_usurper, path, setting string) error {
+	return fmt.Errorf("%s is owned by %s, %s, so that account may change what is in it, %s among it; keep the file in a directory only SYSTEM, Administrators and the server's accounts own, and point %s at it, then start Mochi", usurper.path, usurper.made, directories_owners, path, setting)
+}
+
+// directories_kept reports whether object, read through the handle
+// directories_marker was opened by, is the marker the server keeps: an
+// ordinary file, not a reparse point, with no other names, owned by an owner
+// directories_trusted accepts among owners, and which no account
+// directories_trustee does not accept among accounts may write, delete, or
+// change the DACL or owner of (directories_writable). Any other an account
+// may hold a handle to that deletes it, after which the directory, empty, could
+// be made a junction.
+func directories_kept(object directories_object, owners, accounts []string) bool {
+	return !object.directory() && !object.reparse() && object.links == 1 && directories_trusted(object.owner, owners) && directories_writable("", object, accounts) == nil
+}
+
+// directories_crowded is the refusal for path, where the server keeps
+// directories_marker in the data or cache directory, when a directory made
+// by made is there: what is in it is not the server's to delete, and it is
+// moved out whole (directories_alien).
+func directories_crowded(path, made string) error {
+	return directories_stranger(path, "is a directory, where the server keeps an empty file of that name", made, false)
+}
+
+// directories_spelt reports whether name is directories_marker spelt in
+// another case, which Windows opens as the marker: only the ASCII letters of
+// the marker's name can differ.
+func directories_spelt(name string) bool {
+	return name != directories_marker && strings.EqualFold(name, directories_marker) && len(name) == len(directories_marker)
+}
+
+// directories_holds reports whether inner, a path, is outer, another, or lies
+// beneath it, compared without regard to case, as Windows compares names.
+func directories_holds(outer, inner string) bool {
+	outer, inner = strings.ToUpper(strings.TrimSuffix(outer, `\`)), strings.ToUpper(strings.TrimSuffix(inner, `\`))
+	return outer != "" && (inner == outer || strings.HasPrefix(inner, outer+`\`))
+}
+
+// directories_folders is where Windows keeps its own directories and its
+// users', and where Mochi is installed, each in the \\?\ form of its name,
+// empty when it cannot be read: the Windows directory, %ProgramData%, the
+// directory user profiles are made in, the Public profile, and Mochi's
+// directory in Program Files, whose bin holds the running server.
+type directories_folders struct {
+	system    string
+	shared    string
+	profiles  string
+	public    string
+	installed string
+}
+
+// directories_reserved is the refusal of path, the directory the
+// [directories] setting key names, whose final name is final, when it is one
+// of folders, whose DACL a lock would replace and whose entries a first lock
+// would replace or clear, before any of that is done: the Windows directory or
+// one in it, %ProgramData% itself, the directory user profiles are made in, a
+// profile in it, or the Public profile; nil when it is none of them.
+func directories_reserved(path, key, final string, folders directories_folders) error {
+	same := func(one, other string) bool {
+		return directories_holds(one, other) && directories_holds(other, one)
+	}
+	parent := ""
+	if index := strings.LastIndex(strings.TrimSuffix(final, `\`), `\`); index > 0 {
+		parent = final[:index]
+	}
+	var what string
+	switch {
+	case directories_holds(folders.system, final):
+		what = "the Windows directory or one in it"
+	case directories_holds(folders.installed, final):
+		what = "the directory Mochi is installed in or one in it"
+	case same(folders.shared, final):
+		what = "%ProgramData%"
+	case same(folders.profiles, final):
+		what = "the directory user profiles are made in"
+	case same(folders.public, final):
+		what = "the Public profile"
+	case same(folders.profiles, parent):
+		what = "a user's profile"
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s is %s, which holds what is not the server's; %s", path, what, directories_remedy(key, "a directory of its own", "use a directory of its own"))
+}
+
+// directories_overlapping is the refusal of path, the cache directory, when
+// it is or holds inner, what is named, the data directory or mochi.conf's
+// directory: the first lock of the cache deletes everything in it.
+func directories_overlapping(path, inner, what string) error {
+	return fmt.Errorf("%s, the cache directory, is or holds %s, %s, which Mochi would delete when it first empties the cache; set cache in the [directories] section of mochi.conf to a directory of its own", path, what, inner)
 }
 
 // directories_denial is err, why the data or cache directory could not be

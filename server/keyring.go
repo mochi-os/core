@@ -26,6 +26,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -73,20 +74,24 @@ const keyring_body_maximum = 4 << 20
 // keyring_delivered is how long what was sent a device waits for it.
 const keyring_delivered = 30 * 86400
 
-// A keyring_answer is a request's answer: its status and its JSON.
+// A keyring_answer is a request's answer: its status and its JSON. An
+// interactive answer refuses a request until the account's password
+// confirms it: the client interface asks for the password and sends the
+// request again, approved (clients_dispatch).
 type keyring_answer struct {
-	status int
-	body   any
+	status      int
+	body        any
+	interactive bool
 }
 
 // keyring_error is a Matrix error answer.
 func keyring_error(status int, code string, message string) keyring_answer {
-	return keyring_answer{status, map[string]any{"errcode": code, "error": message}} // i18n-ok: Matrix error codes and their text are protocol, read by clients
+	return keyring_answer{status: status, body: map[string]any{"errcode": code, "error": message}} // i18n-ok: Matrix error codes and their text are protocol, read by clients
 }
 
 // keyring_ok is a successful answer.
 func keyring_ok(body any) keyring_answer {
-	return keyring_answer{http.StatusOK, body}
+	return keyring_answer{status: http.StatusOK, body: body}
 }
 
 // === Devices ===
@@ -255,7 +260,10 @@ func keyring_name(user string, device string) string {
 // path under /_matrix/client/v3/ it would take on the client interface:
 // uploading, querying and claiming keys, signing them, sending to devices,
 // the key backup, and the account's data. The body is the request's JSON.
-func keyring_request(ctx context.Context, account string, user string, device string, method string, path string, body json.RawMessage) keyring_answer {
+// Approved is whether the account's password confirmed the request, or core's
+// own device asks in process; replacing the account's master cross-signing
+// key is answered interactive without it.
+func keyring_request(ctx context.Context, account string, user string, device string, method string, path string, body json.RawMessage, approved bool) keyring_answer {
 	if !keyring_known(user, device) {
 		return keyring_error(http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "This device is not signed in")
 	}
@@ -290,7 +298,7 @@ func keyring_request(ctx context.Context, account string, user string, device st
 	case route == "POST keys/signatures/upload":
 		return keyring_sign(user, body)
 	case route == "POST keys/device_signing/upload":
-		return keyring_signing_upload(user, body)
+		return keyring_signing_upload(user, body, approved)
 	case method == "PUT" && len(parts) == 3 && parts[0] == "sendToDevice":
 		return keyring_send(user, device, parts[1], parts[2], body)
 	case parts[0] == "room_keys":
@@ -570,11 +578,12 @@ func keyring_query(ctx context.Context, user string, body json.RawMessage) keyri
 		}
 	}
 	for server, wanted := range remote {
+		// What the server answered of some of its users is kept where it
+		// did not answer for the rest.
 		answer, err := keyring_remote_query(ctx, user, server, wanted)
 		if err != nil {
 			debug("Matrix key query to %s failed: %v", server, err)
 			failures[server] = map[string]any{"status": 503, "message": "The server did not answer"} // i18n-ok: protocol text read by clients
-			continue
 		}
 		for person, keys := range answer.Devices {
 			devices[person] = keys
@@ -597,32 +606,56 @@ type keyring_remote struct {
 	Selves  map[string]json.RawMessage            `json:"self_signing_keys"`
 }
 
+// keyring_query_batch is how many users' keys one query to another server
+// asks for: the members of a large room on one server, each with several
+// devices, would make one answer of them all larger than any bound.
+var keyring_query_batch = 100
+
 // keyring_remote_query asks another server for its users' keys, from the
-// asker's domain.
+// asker's domain, keyring_query_batch users at a time. It answers what the
+// server gave, and the error of a batch it did not answer.
 func keyring_remote_query(ctx context.Context, user string, server string, wanted map[string][]string) (*keyring_remote, error) {
-	for person, devices := range wanted {
-		if devices == nil {
-			wanted[person] = []string{}
+	people := slices.Sorted(maps.Keys(wanted))
+	out := &keyring_remote{Devices: map[string]map[string]json.RawMessage{}, Masters: map[string]json.RawMessage{}, Selves: map[string]json.RawMessage{}}
+	var failure error
+	for batch := range slices.Chunk(people, keyring_query_batch) {
+		asked := map[string][]string{}
+		for _, person := range batch {
+			asked[person] = wanted[person]
+			if asked[person] == nil {
+				asked[person] = []string{}
+			}
 		}
-	}
-	var answer keyring_remote
-	if err := keyring_federation(ctx, user, server, "/_matrix/federation/v1/user/keys/query", map[string]any{"device_keys": wanted}, &answer); err != nil {
-		return nil, err
-	}
-	// Only the server's own users' keys are taken from it.
-	for person := range answer.Devices {
-		if id, err := spec.NewUserID(person, true); err != nil || !strings.EqualFold(string(id.Domain()), server) {
-			delete(answer.Devices, person)
+		var answer keyring_remote
+		if err := keyring_federation(ctx, user, server, "/_matrix/federation/v1/user/keys/query", map[string]any{"device_keys": asked}, &answer); err != nil {
+			failure = err
+			continue
 		}
-	}
-	for _, keys := range []map[string]json.RawMessage{answer.Masters, answer.Selves} {
-		for person := range keys {
-			if id, err := spec.NewUserID(person, true); err != nil || !strings.EqualFold(string(id.Domain()), server) {
-				delete(keys, person)
+		// Only the server's own users' keys are taken from it.
+		for _, got := range []struct {
+			from map[string]json.RawMessage
+			into map[string]json.RawMessage
+		}{{answer.Masters, out.Masters}, {answer.Selves, out.Selves}} {
+			for person, key := range got.from {
+				if keyring_remote_user(person, server) {
+					got.into[person] = key
+				}
+			}
+		}
+		for person, keys := range answer.Devices {
+			if keyring_remote_user(person, server) {
+				out.Devices[person] = keys
 			}
 		}
 	}
-	return &answer, nil
+	return out, failure
+}
+
+// keyring_remote_user says whether a user another server answered for is one
+// of its own.
+func keyring_remote_user(person string, server string) bool {
+	id, err := spec.NewUserID(person, true)
+	return err == nil && strings.EqualFold(string(id.Domain()), server)
 }
 
 // keyring_federation sends a signed POST to another server from the domain
@@ -704,29 +737,48 @@ func keyring_take(user string, wanted map[string]string) map[string]map[string]j
 
 // === Signing ===
 
-// keyring_replacing reports whether a cross-signing upload replaces the
-// account's master key with another: the account's identity, which its
-// contacts are shown changing, and the one upload a client must confirm with
-// the account's password (clients_dispatch). A first master key, and the same
-// one uploaded again, are not.
-func keyring_replacing(user string, body json.RawMessage) bool {
-	var request struct {
-		Master json.RawMessage `json:"master_key"`
-	}
-	if json.Unmarshal(body, &request) != nil || len(request.Master) == 0 || string(request.Master) == "null" {
+// keyring_colliding reports whether a JSON object, or one within it, holds two
+// keys equal but for case. Go reads a key into a struct's field whatever its
+// case, and a client reads only the exact one, so such a key object would be
+// checked here as one key and shown to the account's contacts as another.
+func keyring_colliding(raw json.RawMessage) bool {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) == nil {
+		folded := map[string]bool{}
+		for key := range object {
+			if folded[strings.ToLower(key)] {
+				return true
+			}
+			folded[strings.ToLower(key)] = true
+		}
+		for _, value := range object {
+			if keyring_colliding(value) {
+				return true
+			}
+		}
 		return false
 	}
-	row, _ := networks_database().row("select key from signing where user=? and purpose='master'", user)
-	return row != nil && keyring_public(row_string(row, "key")) != keyring_public(string(request.Master))
+	var array []json.RawMessage
+	if json.Unmarshal(raw, &array) == nil {
+		for _, value := range array {
+			if keyring_colliding(value) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // keyring_signing_upload keeps the account's cross-signing keys: its master
 // key, the self-signing key it signs, which signs the account's devices, and
 // the user-signing key, which signs other people's master keys. A new master
-// key drops the signatures on the old one.
-func keyring_signing_upload(user string, body json.RawMessage) keyring_answer {
+// key drops the signatures on the old one. Replacing the master key replaces
+// the account's identity, which its contacts are shown changing, so it is
+// answered interactive unless approved; a first master key, and the same one
+// uploaded again, are not.
+func keyring_signing_upload(user string, body json.RawMessage, approved bool) keyring_answer {
 	var request map[string]json.RawMessage
-	if json.Unmarshal(body, &request) != nil {
+	if json.Unmarshal(body, &request) != nil || keyring_colliding(body) {
 		return keyring_error(http.StatusBadRequest, "M_NOT_JSON", "Invalid keys")
 	}
 	db := networks_database()
@@ -735,16 +787,16 @@ func keyring_signing_upload(user string, body json.RawMessage) keyring_answer {
 		Usage []string          `json:"usage"`
 		Keys  map[string]string `json:"keys"`
 	}
+	holding, _ := db.row("select key from signing where user=? and purpose='master'", user)
+	held := keyring_public(row_string(holding, "key"))
 	master := request["master_key"]
-	public := ""
+	public := held
 	if len(master) > 0 {
 		var key uploaded
 		if json.Unmarshal(master, &key) != nil || key.User != user || !slices.Contains(key.Usage, "master") || len(key.Keys) != 1 {
 			return keyring_error(http.StatusBadRequest, "M_INVALID_PARAM", "Invalid master key")
 		}
 		public = keyring_public(string(master))
-	} else if row, _ := db.row("select key from signing where user=? and purpose='master'", user); row != nil {
-		public = keyring_public(row_string(row, "key"))
 	}
 	for _, purpose := range []string{"self_signing", "user_signing"} {
 		raw := request[purpose+"_key"]
@@ -759,10 +811,13 @@ func keyring_signing_upload(user string, body json.RawMessage) keyring_answer {
 			return keyring_error(http.StatusBadRequest, "M_INVALID_SIGNATURE", "The "+purpose+" key is not signed by the master key")
 		}
 	}
-	if len(master) > 0 {
-		if row, _ := db.row("select key from signing where user=? and purpose='master'", user); row != nil && keyring_public(row_string(row, "key")) != public {
-			db.exec("delete from signatures where user=? and target=?", user, keyring_public(row_string(row, "key")))
+	if len(master) > 0 && holding != nil && held != public {
+		if !approved {
+			return keyring_answer{status: http.StatusUnauthorized, body: map[string]any{"errcode": "M_FORBIDDEN", "error": "Replacing the master key needs the account's password"}, interactive: true} // i18n-ok: Matrix error codes and their text are protocol, read by clients
 		}
+		db.exec("delete from signatures where user=? and target=?", user, held)
+	}
+	if len(master) > 0 {
 		db.exec("insert into signing (user, purpose, key) values (?, 'master', ?) on conflict(user, purpose) do update set key=excluded.key", user, string(keyring_strip(master)))
 	}
 	for _, purpose := range []string{"self_signing", "user_signing"} {

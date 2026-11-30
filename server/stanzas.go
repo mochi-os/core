@@ -33,6 +33,7 @@ package main
 
 import (
 	"bufio"
+	"container/list"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -46,6 +47,7 @@ import (
 	"hash"
 	"io"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -194,11 +196,16 @@ func xmpp_accept(listener net.Listener, name string) {
 			continue
 		}
 		address, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-		admission := xmpp_admit(address)
+		pool := xmpp_unproven_clients
+		if name == "server" {
+			pool = xmpp_unproven_servers
+		}
+		admission := xmpp_admit(address, pool)
 		if admission == nil {
 			conn.Close()
 			continue
 		}
+		admission.closing(func() { conn.Close() })
 		switch name {
 		case "client":
 			xmpp_running.Go(func() { xmpp_client_serve(conn, false, admission) })
@@ -210,41 +217,166 @@ func xmpp_accept(listener net.Listener, name string) {
 	}
 }
 
-// The most streams not yet signed in - a client's before its sign-in, another
-// server's before a domain is authenticated on it - from one address, and in
-// all, whatever carries them.
-var (
-	xmpp_unproven_each    = 20
-	xmpp_unproven_maximum = 1000
-)
-
-// The streams not yet signed in, by address, and their count.
-var (
-	xmpp_unproven       = map[string]int{}
-	xmpp_unproven_count = 0
-	xmpp_unproven_lock  sync.Mutex
-)
-
-// An xmpp_admission is a stream's place among those not yet signed in, held
-// until it signs in or ends.
-type xmpp_admission struct {
-	address string
-	once    sync.Once
+// An xmpp_breadth is a network an address is counted in, by the bits of its
+// prefix, and the most streams not yet signed in the network may hold.
+type xmpp_breadth struct {
+	bits    int
+	maximum int
 }
 
-// xmpp_admit gives a stream from an address a place among those not yet
-// signed in, or nil where the address or the server has as many as it may.
-func xmpp_admit(address string) *xmpp_admission {
-	key := rate_limit_prefix(address)
+// The networks a stream not yet signed in - a client's before its sign-in,
+// another server's before a domain is authenticated on it - is counted in,
+// narrowest first: an IPv4 address and its /24, an IPv6 /64, /56 and /48. A
+// stream is held to each, so a network holding many addresses holds no more
+// than its broadest share.
+var (
+	xmpp_unproven_four = []xmpp_breadth{{32, 20}, {24, 50}}
+	xmpp_unproven_six  = []xmpp_breadth{{64, 20}, {56, 50}, {48, 100}}
+)
+
+// An xmpp_pool is the streams not yet signed in of one kind - clients,
+// whatever carries them, or other servers' links - oldest first, how many each
+// network holds, and the most it may hold in all.
+type xmpp_pool struct {
+	maximum int
+	order   *list.List
+	counts  map[string]int
+}
+
+// xmpp_pool_new makes an empty pool holding at most maximum streams.
+func xmpp_pool_new(maximum int) *xmpp_pool {
+	return &xmpp_pool{maximum: maximum, order: list.New(), counts: map[string]int{}}
+}
+
+// The pools of streams not yet signed in, kept apart so clients cannot crowd
+// out the links of other servers, nor those links the clients.
+var (
+	xmpp_unproven_clients = xmpp_pool_new(1000)
+	xmpp_unproven_servers = xmpp_pool_new(500)
+	xmpp_unproven_lock    sync.Mutex
+)
+
+// An xmpp_admission is a stream's place in a pool of those not yet signed in,
+// held until it signs in or ends, or until a full pool sheds it: the networks
+// it is counted in, narrowest first, and how its stream is ended.
+type xmpp_admission struct {
+	pool     *xmpp_pool
+	networks []string
+	element  *list.Element
+	close    func()
+	released bool
+	shed     bool
+}
+
+// xmpp_networks answers the networks an address is counted in, narrowest
+// first, with the most each may hold; something not an address is counted
+// as one.
+func xmpp_networks(address string) ([]string, []int) {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil {
+		return []string{address}, []int{xmpp_unproven_four[0].maximum}
+	}
+	parsed = parsed.Unmap().WithZone("")
+	breadths := xmpp_unproven_six
+	if parsed.Is4() {
+		breadths = xmpp_unproven_four
+	}
+	networks, maximums := []string{}, []int{}
+	for _, breadth := range breadths {
+		if prefix, err := parsed.Prefix(breadth.bits); err == nil {
+			networks = append(networks, prefix.String())
+			maximums = append(maximums, breadth.maximum)
+		}
+	}
+	if len(networks) == 0 {
+		return []string{address}, []int{xmpp_unproven_four[0].maximum}
+	}
+	return networks, maximums
+}
+
+// xmpp_admit gives a stream from an address a place in a pool of those not yet
+// signed in, or nil where a network the address is in holds as many as it may.
+// A full pool sheds the oldest stream of the broadest network it holds most
+// of, unless that is the newcomer's own, which is refused instead.
+func xmpp_admit(address string, pool *xmpp_pool) *xmpp_admission {
+	networks, maximums := xmpp_networks(address)
 	xmpp_unproven_lock.Lock()
-	defer xmpp_unproven_lock.Unlock()
-	if xmpp_unproven[key] >= xmpp_unproven_each || xmpp_unproven_count >= xmpp_unproven_maximum {
-		debug("XMPP stream from %s refused: too many not yet signed in", address)
+	for i, network := range networks {
+		if pool.counts[network] >= maximums[i] {
+			xmpp_unproven_lock.Unlock()
+			debug("XMPP stream from %s refused: too many from %s not yet signed in", address, network)
+			return nil
+		}
+	}
+	var shed func()
+	if pool.order.Len() >= pool.maximum {
+		crowded := pool.crowded(networks[len(networks)-1])
+		if crowded == nil {
+			xmpp_unproven_lock.Unlock()
+			debug("XMPP stream from %s refused: too many not yet signed in", address)
+			return nil
+		}
+		pool.remove(crowded)
+		crowded.shed = true
+		shed = crowded.close
+	}
+	a := &xmpp_admission{pool: pool, networks: networks}
+	a.element = pool.order.PushBack(a)
+	for _, network := range networks {
+		pool.counts[network]++
+	}
+	xmpp_unproven_lock.Unlock()
+	if shed != nil {
+		shed()
+	}
+	return a
+}
+
+// crowded answers the oldest stream of the broadest network the pool holds
+// most of, or nil where that is no more than the newcomer's network, own,
+// holds. The lock is held.
+func (p *xmpp_pool) crowded(own string) *xmpp_admission {
+	var oldest *xmpp_admission
+	most := 0
+	for element := p.order.Front(); element != nil; element = element.Next() {
+		a := element.Value.(*xmpp_admission)
+		if count := p.counts[a.networks[len(a.networks)-1]]; count > most {
+			oldest, most = a, count
+		}
+	}
+	if oldest == nil || most <= p.counts[own] {
 		return nil
 	}
-	xmpp_unproven[key]++
-	xmpp_unproven_count++
-	return &xmpp_admission{address: key}
+	return oldest
+}
+
+// remove takes an admission out of its pool. The lock is held.
+func (p *xmpp_pool) remove(a *xmpp_admission) {
+	a.released = true
+	p.order.Remove(a.element)
+	for _, network := range a.networks {
+		p.counts[network]--
+		if p.counts[network] <= 0 {
+			delete(p.counts, network)
+		}
+	}
+}
+
+// closing gives the admission the way to end its stream, should a full pool
+// shed it; a stream shed before it had one is ended at once.
+func (a *xmpp_admission) closing(close func()) {
+	if a == nil {
+		return
+	}
+	xmpp_unproven_lock.Lock()
+	shed := a.shed
+	if !shed {
+		a.close = close
+	}
+	xmpp_unproven_lock.Unlock()
+	if shed {
+		close()
+	}
 }
 
 // release gives the stream's place up, once, as it signs in or ends.
@@ -252,15 +384,12 @@ func (a *xmpp_admission) release() {
 	if a == nil {
 		return
 	}
-	a.once.Do(func() {
-		xmpp_unproven_lock.Lock()
-		defer xmpp_unproven_lock.Unlock()
-		xmpp_unproven[a.address]--
-		if xmpp_unproven[a.address] <= 0 {
-			delete(xmpp_unproven, a.address)
-		}
-		xmpp_unproven_count--
-	})
+	xmpp_unproven_lock.Lock()
+	defer xmpp_unproven_lock.Unlock()
+	if !a.released {
+		a.pool.remove(a)
+	}
+	a.close = nil
 }
 
 // xmpp_tls_config is the TLS a stream is secured with: the certificate of the

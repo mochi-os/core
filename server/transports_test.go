@@ -263,6 +263,57 @@ func TestXMPPBoshNoWait(t *testing.T) {
 	}
 }
 
+// TestXMPPBoshEndedOnlyByItsClient: a session is ended by a request carrying
+// its sid only where its rid is in the session's window, which only the
+// client knows: a malformed body or a body past the window, from whoever
+// learned the sid, is refused and the session goes on; a malformed body in
+// the window ends it.
+func TestXMPPBoshEndedOnlyByItsClient(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	saved := xmpp_bosh_wait
+	xmpp_bosh_wait = time.Second
+	t.Cleanup(func() { xmpp_bosh_wait = saved })
+	web := xmpp_web(t)
+	b := &xmpp_bosh_client{address: web.URL + "/xmpp/bosh", rid: 4000}
+	first := b.post(t, `to="example.com" wait="1" hold="1" ver="1.6" xmlns:xmpp="urn:xmpp:xbosh" xmpp:version="1.0"`, "")
+	match := regexp.MustCompile(`sid="([^"]+)"`).FindStringSubmatch(first)
+	if match == nil {
+		t.Fatalf("the session's first answer: %s", first)
+	}
+	b.sid = match[1]
+	raw := func(rid int, inner string) string {
+		t.Helper()
+		response, err := http.Post(b.address, "text/xml; charset=utf-8", strings.NewReader(`<body xmlns="http://jabber.org/protocol/httpbind" rid="`+itoa(rid)+`" sid="`+b.sid+`">`+inner+`</body>`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		data, _ := io.ReadAll(response.Body)
+		return string(data)
+	}
+
+	for _, rid := range []int{1, b.rid, b.rid + 100} {
+		if answer := raw(rid, `<!-- forged -->`); strings.Contains(answer, "remote-stream-error") || !strings.Contains(answer, "bad-request") {
+			t.Errorf("THE POINT: a malformed body of rid %d out of the window answered %s", rid, answer)
+		}
+	}
+	if answer := raw(b.rid+100, ""); !strings.Contains(answer, "item-not-found") {
+		t.Errorf("a body past the window answered %s", answer)
+	}
+	if answer := b.post(t, "", ""); strings.Contains(answer, `type="terminate"`) {
+		t.Fatalf("THE POINT: the session ended by requests out of its window: %s", answer)
+	}
+
+	if answer := raw(b.rid+1, `<!-- broken -->`); !strings.Contains(answer, "remote-stream-error") || !strings.Contains(answer, "restricted-xml") {
+		t.Errorf("THE POINT: a malformed body in the window answered %s", answer)
+	}
+	b.rid++
+	if answer := b.post(t, "", ""); !strings.Contains(answer, `type="terminate"`) {
+		t.Errorf("the session went on after its client's malformed body: %s", answer)
+	}
+}
+
 // TestXMPPBoshBytes: a session whose client has let more wait than any client
 // may is ended.
 func TestXMPPBoshBytes(t *testing.T) {

@@ -40,8 +40,8 @@ import (
 func yamux_upload(t *testing.T, entity string) *Stream {
 	t.Helper()
 	opened, answering := yamux_pair(t)
-	to, user, ok := target_resolve(entity)
-	if !ok {
+	to, user, reason := target_resolve(entity)
+	if reason != "" {
 		t.Fatalf("CONTROL: entity %q does not resolve", entity)
 	}
 	open := &Frame{Type: frame_type_open, ID: uid(), To: entity, Service: "uploadtest", Event: "upload", FromApp: "market"}

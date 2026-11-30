@@ -226,11 +226,11 @@ func event_refuse(reason, format string, args ...any) error {
 // id and e.user to its owner, and it is not looked up again.
 func (e *Event) route() error {
 	if e.to != "" && e.user == nil {
-		to, user, ok := target_resolve(e.to)
+		to, user, reason := target_resolve(e.to)
 		e.to = to
-		if !ok {
-			debug("Event dropping to unknown user %q", e.to)
-			return event_refuse(fail_unknown_user, "unknown user %q", e.to)
+		if reason != "" {
+			debug("Event dropping to user %q: %s", e.to, reason)
+			return event_refuse(reason, "user %q: %s", e.to, reason)
 		}
 		e.user = user
 	}

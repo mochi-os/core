@@ -351,23 +351,23 @@ func xmpp_subscription_out(a *xmpp_account, kind string, contact jid.JID) {
 }
 
 // The most subscription requests an account keeps waiting for the user, how
-// long one waits before it goes, and how many one domain may ask of one
-// account and of all of them in a minute.
+// long one waits before it goes, how many one sender may ask of the accounts
+// here in a minute, and, behind that, how many all of one domain may.
 var (
-	xmpp_pending_maximum            = 100
-	xmpp_pending_age                = int64(30 * 86400)
-	rate_limit_subscription_account = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
-	rate_limit_subscription_domain  = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
+	xmpp_pending_maximum           = 100
+	xmpp_pending_age               = int64(30 * 86400)
+	rate_limit_subscription_sender = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 10, window: 60}
+	rate_limit_subscription_domain = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 60}
 )
 
 // xmpp_request_taken reports whether a subscription request from someone the
-// account has nothing with is kept for the user: not past what the sender's
-// domain may ask in a minute, of the account and of all, nor past the
-// requests the account keeps.
+// account has nothing with is kept for the user: not past what the sender
+// may ask in a minute, nor all of the sender's domain, nor past the requests
+// the account keeps.
 func xmpp_request_taken(a *xmpp_account, contact jid.JID) bool {
 	domain := strings.ToLower(contact.Domainpart())
-	if !rate_limit_subscription_account.allow(a.id+" "+domain) || !rate_limit_subscription_domain.allow(domain) {
-		debug("XMPP subscription request from %s to %s refused: %s asks too often", contact, a.address, domain)
+	if !rate_limit_subscription_sender.allow(strings.ToLower(contact.Bare().String())) || !rate_limit_subscription_domain.allow(domain) {
+		debug("XMPP subscription request from %s to %s refused: %s asks too often", contact, a.address, contact)
 		return false
 	}
 	row, _ := db_user_brief(a.user, "networks").row("select count(*) as count from roster where account=? and pending=1", a.id)
@@ -403,11 +403,12 @@ func xmpp_subscription_in(a *xmpp_account, kind string, contact jid.JID, s *xmpp
 			return
 		}
 		if item == nil || !item.pending {
+			// Refused for now, not denied: the sender may ask again later.
 			if !xmpp_request_taken(a, contact) {
-				xmpp_route(xmpp_make("presence", "", "type", "unsubscribed"), a.address, contact)
+				xmpp_route(xmpp_make("presence", `<error type="wait"><resource-constraint xmlns="`+xmpp_ns_stanzas+`"/></error>`, "type", "error"), a.address, contact)
 				return
 			}
-		} else if !rate_limit_subscription_account.allow(a.id + " " + strings.ToLower(contact.Domainpart())) {
+		} else if !rate_limit_subscription_sender.allow(address) {
 			// The same request again, faster than a person would ask it.
 			return
 		}

@@ -212,7 +212,7 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		xmpp_written_lock.Lock()
 		xmpp_written = map[string]time.Time{}
 		xmpp_written_lock.Unlock()
-		for _, limiter := range []*rate_limiter{rate_limit_dialback, rate_limit_subscription_account, rate_limit_subscription_domain} {
+		for _, limiter := range []*rate_limiter{rate_limit_dialback, rate_limit_subscription_sender, rate_limit_subscription_domain} {
 			limiter.lock.Lock()
 			limiter.entries = map[string]*rate_limit_entry{}
 			limiter.lock.Unlock()
@@ -1128,43 +1128,196 @@ func TestXMPPStanzaCheckedEndsStreams(t *testing.T) {
 	}
 }
 
+// TestXMPPStreamsAdmittedByNetwork: a stream not yet signed in is held to the
+// cap of every network its address is in, an IPv6 /64, /56 and /48 and an
+// IPv4 address and /24, so many addresses of one network take no more than its
+// broadest share; a stream that ends gives its place back at each.
+func TestXMPPStreamsAdmittedByNetwork(t *testing.T) {
+	pool := xmpp_pool_new(10000)
+	admit := func(count int, format string, start int) []*xmpp_admission {
+		t.Helper()
+		admitted := []*xmpp_admission{}
+		for i := 0; i < count; i++ {
+			a := xmpp_admit(fmt.Sprintf(format, start+i), pool)
+			if a == nil {
+				t.Fatalf("CONTROL: %s refused", fmt.Sprintf(format, start+i))
+			}
+			admitted = append(admitted, a)
+		}
+		return admitted
+	}
+
+	admit(20, "2001:db8:0:100::%x", 1)
+	if xmpp_admit("2001:db8:0:100::ff", pool) != nil {
+		t.Error("a /64 took more than its streams")
+	}
+	admit(20, "2001:db8:0:101::%x", 1)
+	admit(10, "2001:db8:0:102::%x", 1)
+	if xmpp_admit("2001:db8:0:103::1", pool) != nil {
+		t.Error("THE POINT: a /56's fresh /64 took more than the /56's streams")
+	}
+	admit(20, "2001:db8:0:200::%x", 1)
+	admit(20, "2001:db8:0:201::%x", 1)
+	admit(10, "2001:db8:0:202::%x", 1)
+	if xmpp_admit("2001:db8:0:300::1", pool) != nil {
+		t.Error("THE POINT: a /48's fresh /56 took more than the /48's streams")
+	}
+	if xmpp_admit("2001:db8:1::1", pool) == nil {
+		t.Error("another /48 was refused")
+	}
+
+	same := []*xmpp_admission{}
+	for i := 0; i < 20; i++ {
+		a := xmpp_admit("198.51.100.1", pool)
+		if a == nil {
+			t.Fatalf("CONTROL: stream %d from one address refused", i+1)
+		}
+		same = append(same, a)
+	}
+	if xmpp_admit("198.51.100.1", pool) != nil {
+		t.Error("an IPv4 address took more than its streams")
+	}
+	admit(30, "198.51.100.%d", 100)
+	if xmpp_admit("198.51.100.200", pool) != nil {
+		t.Error("THE POINT: a /24's fresh address took more than the /24's streams")
+	}
+	same[0].release()
+	same[0].release()
+	if xmpp_admit("198.51.100.200", pool) == nil {
+		t.Error("THE POINT: a stream that ended did not give its /24's place back")
+	}
+	if xmpp_admit("198.51.100.201", pool) != nil {
+		t.Error("a stream released twice gave its place back twice")
+	}
+	if xmpp_admit("203.0.113.1", pool) == nil {
+		t.Error("another /24 was refused")
+	}
+}
+
+// TestXMPPStreamsShedWhenFull: a full pool takes a newcomer by shedding the
+// oldest stream of the network it holds most of, ending it, rather than
+// refusing; a newcomer from that network itself is refused, and a stream shed
+// before it could be ended is ended as soon as it can be.
+func TestXMPPStreamsShedWhenFull(t *testing.T) {
+	pool := xmpp_pool_new(6)
+	ended := map[string]bool{}
+	admit := func(address string) *xmpp_admission {
+		t.Helper()
+		a := xmpp_admit(address, pool)
+		if a != nil {
+			a.closing(func() { ended[address] = true })
+		}
+		return a
+	}
+	for _, address := range []string{"198.51.100.1", "203.0.113.1", "203.0.113.2", "198.51.100.2", "203.0.113.3", "203.0.113.4"} {
+		if admit(address) == nil {
+			t.Fatalf("CONTROL: %s refused below the cap", address)
+		}
+	}
+
+	newcomer := admit("192.0.2.1")
+	if newcomer == nil {
+		t.Fatal("THE POINT: a full pool refused a newcomer from a network it holds none of")
+	}
+	if !ended["203.0.113.1"] || len(ended) != 1 {
+		t.Errorf("THE POINT: the pool shed %v, want the oldest of 203.0.113.0/24 alone", ended)
+	}
+	if pool.order.Len() != 6 || pool.counts["203.0.113.0/24"] != 3 {
+		t.Errorf("the pool holds %d, %d of the shed network", pool.order.Len(), pool.counts["203.0.113.0/24"])
+	}
+	if admit("203.0.113.9") != nil {
+		t.Error("a newcomer from the network the pool holds most of shed its own")
+	}
+	newcomer.release()
+	if pool.order.Len() != 5 {
+		t.Errorf("a release left %d in the pool, want 5", pool.order.Len())
+	}
+
+	early := xmpp_pool_new(1)
+	first := xmpp_admit("10.0.0.1", early)
+	if xmpp_admit("10.1.0.1", early) == nil {
+		t.Fatal("CONTROL: the second stream was refused")
+	}
+	shed := false
+	first.closing(func() { shed = true })
+	if !shed {
+		t.Error("THE POINT: a stream shed before it could be ended kept running")
+	}
+}
+
 // TestXMPPStreamsAdmitted: an address may hold only so many streams not yet
 // signed in, whatever carries them: one more is closed at once, a stream
 // that signs in gives its place up, and one that ends gives it back.
 func TestXMPPStreamsAdmitted(t *testing.T) {
-	saved := xmpp_unproven_each
-	xmpp_unproven_each = 2
-	t.Cleanup(func() { xmpp_unproven_each = saved })
+	saved := xmpp_unproven_four
+	xmpp_unproven_four = []xmpp_breadth{{32, 2}, {24, 50}}
+	t.Cleanup(func() { xmpp_unproven_four = saved })
 	env := create_xmpp_server_env(t)
-	unproven := func() int {
+	unproven := func(pool *xmpp_pool) int {
 		xmpp_unproven_lock.Lock()
 		defer xmpp_unproven_lock.Unlock()
-		return xmpp_unproven["127.0.0.1"]
+		return pool.counts["127.0.0.1/32"]
 	}
-	open := func() net.Conn {
-		conn, err := net.Dial("tcp", env.client)
+	open := func(address string, local string) net.Conn {
+		dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(local)}}
+		conn, err := dialer.Dial("tcp", address)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
 		return conn
 	}
-	first, second := open(), open()
-	wait(t, "the two streams taken", func() bool { return unproven() == 2 })
-	third := open()
-	third.SetReadDeadline(time.Now().Add(3 * time.Second))
-	if _, err := third.Read(make([]byte, 1)); err != io.EOF {
-		t.Errorf("THE POINT: a third stream not yet signed in was taken: %v", err)
+	closed := func(conn net.Conn) bool {
+		conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, err := conn.Read(make([]byte, 1))
+		return err == io.EOF
 	}
+	first, second := open(env.client, "127.0.0.1"), open(env.client, "127.0.0.1")
+	wait(t, "the two streams taken", func() bool { return unproven(xmpp_unproven_clients) == 2 })
+	if third := open(env.client, "127.0.0.1"); !closed(third) {
+		t.Error("THE POINT: a third stream not yet signed in was taken")
+	}
+	link := open(env.server, "127.0.0.1")
+	wait(t, "THE POINT: a server's link taken from its own pool while the address's clients are full", func() bool { return unproven(xmpp_unproven_servers) == 1 })
+	link.Close()
 	second.Close()
-	wait(t, "THE POINT: the place of a stream that ended given back", func() bool { return unproven() == 1 })
+	wait(t, "THE POINT: the place of a stream that ended given back", func() bool { return unproven(xmpp_unproven_clients) == 1 })
 	env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Desk"), "desk")
-	if n := unproven(); n != 1 {
+	if n := unproven(xmpp_unproven_clients); n != 1 {
 		t.Errorf("THE POINT: a stream that signed in kept its place: %d", n)
 	}
-	first.Close()
 
-	xmpp_unproven_each = 0
+	// A full pool sheds the oldest stream of the network it holds most of to
+	// take a newcomer from another.
+	xmpp_unproven_lock.Lock()
+	maximum := xmpp_unproven_clients.maximum
+	xmpp_unproven_clients.maximum = xmpp_unproven_clients.order.Len()
+	xmpp_unproven_lock.Unlock()
+	t.Cleanup(func() {
+		xmpp_unproven_lock.Lock()
+		xmpp_unproven_clients.maximum = maximum
+		xmpp_unproven_lock.Unlock()
+	})
+	newcomer := open(env.client, "127.0.1.1")
+	if !closed(first) {
+		t.Error("THE POINT: a full pool did not shed the oldest stream of the network it holds most of")
+	}
+	wait(t, "the newcomer taken", func() bool {
+		xmpp_unproven_lock.Lock()
+		defer xmpp_unproven_lock.Unlock()
+		return xmpp_unproven_clients.counts["127.0.1.1/32"] == 1
+	})
+	newcomer.Close()
+	wait(t, "the newcomer's place given back", func() bool {
+		xmpp_unproven_lock.Lock()
+		defer xmpp_unproven_lock.Unlock()
+		return xmpp_unproven_clients.counts["127.0.1.1/32"] == 0
+	})
+	xmpp_unproven_lock.Lock()
+	xmpp_unproven_clients.maximum = maximum
+	xmpp_unproven_lock.Unlock()
+
+	xmpp_unproven_four = []xmpp_breadth{{32, 0}, {24, 50}}
 	web := xmpp_web(t)
 	bosh := &xmpp_bosh_client{address: web.URL + "/xmpp/bosh", rid: 10}
 	if answer := bosh.post(t, `to="example.com" wait="2" hold="1" xmlns:xmpp="urn:xmpp:xbosh" xmpp:version="1.0"`, ""); !strings.Contains(answer, "policy-violation") {

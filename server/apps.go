@@ -2537,6 +2537,8 @@ func app_read(id string, base string) (*AppVersion, error) {
 
 // Load all installed apps
 func apps_start() {
+	apps_removed_sweep()
+
 	// Load development apps first (unversioned, constant IDs)
 	if dev_apps_dir != "" {
 		apps_load_dev()
@@ -4788,13 +4790,14 @@ func api_app_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	return sl.True, nil
 }
 
-// app_remove unregisters a published app and every version of it, clears the
-// rows naming it in apps.db and in each user's bindings, deletes the entity
-// mochi.app.package.create made for it, settles the paths it held on the apps
-// left, and deletes its directory after apps_removal_delay, as an unused
-// version's is. An entity core did not make - a publisher's own app, an
-// install before the entities table - is left to its owner. False when the
-// app was no longer registered.
+// app_remove unregisters a published app and every version of it, moves its
+// directory into apps_removed at once, so a restart does not load it again,
+// clears the rows naming it in apps.db and in each user's bindings, deletes the
+// entity mochi.app.package.create made for it, and settles the paths it held
+// on the apps left. The moved files are deleted after apps_removal_delay, as
+// an unused version's are. An entity core did not make - a publisher's own
+// app, an install before the entities table - is left to its owner. False
+// when the app was no longer registered.
 func app_remove(a *App) bool {
 	apps_lock.Lock()
 	if apps[a.id] != a {
@@ -4807,6 +4810,17 @@ func app_remove(a *App) bool {
 		versions = append(versions, v)
 	}
 	apps_lock.Unlock()
+
+	if valid(a.id, "entity") {
+		dirs := app_version_directories(a.id, versions)
+		if area := app_directory_remove(filepath.Join(data_dir, "apps", a.id), dirs); area != "" {
+			time.AfterFunc(apps_removal_delay(), func() {
+				if err := os.RemoveAll(area); err != nil {
+					warn("Failed to delete removed app directory %s: %v", area, err)
+				}
+			})
+		}
+	}
 
 	db := db_apps()
 	made, _ := db.exists("select app from entities where app=?", a.id)
@@ -4835,34 +4849,78 @@ func app_remove(a *App) bool {
 	}
 
 	apps_paths_settle()
-	if valid(a.id, "entity") {
-		dirs := app_version_directories(a.id, versions)
-		path := filepath.Join(data_dir, "apps", a.id)
-		time.AfterFunc(apps_removal_delay(), func() { app_directory_delete(path, dirs) })
-	}
 	return true
 }
 
-// app_directory_delete removes a removed app's version directories, each only
-// while it is still the directory that was (apps_versions_delete), then the
-// app's own directory, at path, once no version directory is left in it: an
-// install since puts its version's directory there under compressed_lock
-// before the app is registered again. The paths are those of the removal.
-func app_directory_delete(path string, dirs []app_version_directory) {
-	apps_versions_delete(dirs)
+// apps_removed is the directory under apps/ holding removed apps' files until
+// their grace has passed. The loader and the daily pass take only entity ids
+// from apps/, and its leading dot is none, so a removal survives a restart;
+// apps_start empties it.
+func apps_removed() string {
+	return filepath.Join(apps_dir(), ".removed")
+}
+
+// app_directory_remove moves a removed app's directory, at path, into a fresh
+// directory under apps_removed, and answers that directory, or "" when there
+// was nothing to move. It runs under compressed_lock, where an install puts a
+// version's directory in place. While every version directory in path is one
+// the removal recorded - still the same directory, holding the same install's
+// mark - the whole of path moves in one rename. Otherwise an install has come
+// since: only the recorded ones move, and path stays with the new install.
+func app_directory_remove(path string, dirs []app_version_directory) string {
 	compressed_lock.Lock()
 	defer compressed_lock.Unlock()
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		return
+		return ""
 	}
+
+	recorded := func(directory string) bool {
+		for _, dir := range dirs {
+			if filepath.Clean(dir.path) != directory {
+				continue
+			}
+			current, err := os.Stat(directory)
+			return err == nil && os.SameFile(current, dir.information) && app_version_marked(directory) == dir.mark
+		}
+		return false
+	}
+	whole := true
 	for _, entry := range entries {
-		if entry.IsDir() {
-			return
+		if entry.IsDir() && !recorded(filepath.Join(path, entry.Name())) {
+			whole = false
+			break
 		}
 	}
-	if err := os.RemoveAll(path); err != nil {
-		warn("Failed to delete app directory %s: %v", path, err)
+
+	area := filepath.Join(apps_removed(), uid())
+	target := filepath.Join(area, filepath.Base(path))
+	if whole {
+		err = os.MkdirAll(area, 0o700)
+		if err == nil {
+			err = os.Rename(path, target)
+		}
+	} else if err = os.MkdirAll(target, 0o700); err == nil {
+		for _, dir := range dirs {
+			if !recorded(filepath.Clean(dir.path)) {
+				continue
+			}
+			if failure := os.Rename(dir.path, filepath.Join(target, filepath.Base(dir.path))); failure != nil {
+				err = failure
+			}
+		}
+	}
+	if err != nil {
+		warn("Failed to move removed app directory %s: %v", path, err)
+	}
+	return area
+}
+
+// apps_removed_sweep deletes what removals left in apps_removed: at a start no
+// request is running in a removed app, so its grace is over.
+func apps_removed_sweep() {
+	if err := os.RemoveAll(apps_removed()); err != nil {
+		warn("Failed to delete removed app directories %s: %v", apps_removed(), err)
 	}
 }
 

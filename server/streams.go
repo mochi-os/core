@@ -180,6 +180,9 @@ type cbor_segments struct {
 	remaining int64  // bytes the stream may still read through it
 }
 
+// error_segment_size is a segment longer than its reader takes.
+var error_segment_size = errors.New("cbor: segment over its size")
+
 // next returns the next whole segment, of at most size bytes. The slice is the
 // caller's: later reads never write over it.
 func (c *cbor_segments) next(size int64) ([]byte, error) {
@@ -198,7 +201,7 @@ func (c *cbor_segments) next(size int64) ([]byte, error) {
 		}
 		want := size - int64(len(c.buffer))
 		if want <= 0 {
-			return nil, fmt.Errorf("cbor: segment over %d bytes", size)
+			return nil, fmt.Errorf("%w of %d bytes", error_segment_size, size)
 		}
 		if want > c.remaining {
 			want = c.remaining

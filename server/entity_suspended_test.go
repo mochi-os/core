@@ -111,7 +111,7 @@ func TestSuspendedOwnersEntitiesAreNotFound(t *testing.T) {
 				t.Errorf("%s, %s: %d %.200s, want the feed's view", when, route.name, code, body)
 			}
 		}
-		if _, user, ok := target_resolve(feed.ID); !ok || user == nil || user.UID != "feed-owner" {
+		if _, user, reason := target_resolve(feed.ID); reason != "" || user == nil || user.UID != "feed-owner" {
 			t.Errorf("%s: an inbound message to the feed did not resolve its owner", when)
 		}
 	}
@@ -130,7 +130,7 @@ func TestSuspendedOwnersEntitiesAreNotFound(t *testing.T) {
 				t.Errorf("THE POINT: %s, %s: %d %.200s, want 404", state.name, route.name, code, body)
 			}
 		}
-		if _, _, ok := target_resolve(feed.ID); ok {
+		if _, _, reason := target_resolve(feed.ID); reason != fail_unknown_user {
 			t.Errorf("THE POINT: an inbound message to a %s account's feed resolved its owner", state.name)
 		}
 

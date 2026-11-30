@@ -32,19 +32,83 @@ output, so the effective configuration is safe to copy into bug reports.
 **cache** = *path*
 :   Cache directory. Defaults to */var/cache/mochi*. Safe to delete; will
     be recreated. On Windows the server empties it the first time it
-    locks it.
+    locks it, and refuses a cache directory that is or holds the data
+    directory or the directory *mochi.conf* is in.
 
 **data** = *path*
 :   Data directory. Defaults to */var/lib/mochi*. Holds peer identity,
     the ACME account key and issued TLS certificates, SQLite databases,
     attachments, and installed app code. Treat as essential for backups.
     On Windows it defaults to *%ProgramData%\Mochi\data*, and the server
-    refuses one that is a junction or link: name the directory it leads to
-    here instead, and a volume mounted in a folder by its
-    *\\\\?\\Volume{...}\\* path. It refuses the root of a volume or a share,
-    for the data and the cache directory alike. The server keeps an empty
-    file, *.keep*, in it on Windows, and in the cache directory; leave it
-    there.
+    refuses one reached through a junction or link: name the directory it
+    leads to here instead, and a volume mounted in a folder by its
+    *\\\\?\\Volume{...}\\* path. A junction or link at the path itself is
+    refused naming no command, since whoever made it may replace it with
+    another: remove the link itself, after which the server makes the
+    directory again. For the data and the cache directory alike, it
+    refuses the root of a volume or a share; the Windows directory or one in
+    it, *%ProgramData%* itself, the directory user profiles are made in, a
+    user's profile, the Public profile, and Mochi's directory in Program
+    Files or one in it; and a directory whose permissions, set by an earlier
+    lock or an administrator, let another account delete it or change its
+    permissions or owner, naming the **icacls** command that removes that
+    account's entries. The first time it locks a directory, it puts a new
+    directory in its place, *name*~new-*random*, made locked, carries the
+    data directory's contents into it as new files, and deletes the old one
+    once it is renamed *name*~old-*random*; an interrupted start, or a stop
+    of the service or Ctrl+C in a console, is finished by the next start,
+    run as the same account. Leave both alone. A file
+    the server refuses while it does so keeps the permissions it had before,
+    so the refusal recurs at every start until it is put right. An entry
+    in either directory that is not the server's, one that keeps the server
+    out, that another account owns, or that is a junction or link, is moved
+    out by the server itself,
+    whole and as it is, a rename that follows no junction or link, into a
+    directory of its own in *name*~removed-*random*, which the server makes
+    beside the data or cache directory, locked as it is made so no other
+    account can make anything in it. That start is refused, naming each
+    entry moved, where it went and who made it; the next start goes ahead,
+    and names any move a start stopped before naming. Delete what was
+    moved with the directory made for it, **cmd /c rmdir /s /q**
+    "*place*", or copy back what you put there yourself from an elevated
+    command prompt, which makes the Administrators group its owner, then
+    delete *name*~removed-*random*. Of a directory, make it again from an
+    elevated command prompt and copy back into it only the files you
+    recognise, never the directory itself: it would take the permissions
+    of where it is copied to, and could carry a junction another account
+    put in it. A data or cache directory another account made is moved
+    there the same way, but only when it holds nothing, or nothing but
+    names only Mochi writes there (*.keep*, and in the data directory
+    *p2p*, *pictrs*, *audit.log*), or is at its default path; so is one
+    that keeps out a
+    server run as SYSTEM or elevated, which every lock grants full
+    control, at its default path alone. Any other may be another account's
+    own directory named by mistake, and is refused as it is: set the
+    setting to a directory of its own. The next start makes a new one; to
+    keep what a moved one held, start Mochi, stop it, then copy back into
+    the new directory only the files you recognise. A directory on the
+    way to it that another account made is refused: rename it aside, make
+    it again from an elevated command prompt, move back into it the
+    directories the server keeps there, and copy back only files you
+    recognise. Below the directory itself, the server judges permissions
+    during a first lock and during a re-lock, which a change to the
+    directory's own permissions brings about, never at an ordinary start.
+    An entry the server's accounts own is never moved for its permissions.
+    A first lock carries it into a new one, which takes the lock's
+    permissions; a re-lock refuses one that grants another account rights
+    of its own, as Explorer's "Continue" does for an administrator's own
+    account on a folder, naming the command that removes the entry,
+    **icacls** "*path*" **/remove:g** \**SID* **/l**, and a file another
+    account may change, naming **icacls** "*path*" **/reset /l**, both to
+    be run elevated; a path no command can name safely is named alone. A
+    file with other names (hard links) is refused where it is at every
+    lock, the first included, and never moved or copied: delete it, from
+    an elevated **cmd** or in Explorer, never PowerShell, which runs what a
+    name holds in double quotes, unless it is a file Mochi made, in which
+    case replace it with a copy of itself. One another account owns is
+    moved out. The
+    server keeps an empty file, *.keep*, in it on Windows, and in the cache
+    directory; leave it there.
 
 **ensure** = **true** | **false**
 :   When **true**, the server starts as root, creates and chowns the
@@ -225,7 +289,20 @@ the sending host, or the mail will be filed as spam.
     the keys in the data directory, or in a directory only SYSTEM and the
     Administrators group may read. Copy a key there rather than moving it: a
     moved file keeps the permissions it had, until **icacls** "*path*"
-    **/reset** gives it those of its new directory.
+    **/reset /l** gives it those of its new directory. One of your own with
+    other names (hard links) is refused: replace it with a copy of itself
+    made in its directory. One of your own that another account may change,
+    or with no access control list, is moved out as *mochi.conf* is, and a
+    copy of it made beside it, to be copied into the data directory under a
+    name free there, the setting pointed at that copy. One of these files
+    that is not the server's is moved out as *mochi.conf* is, and the start
+    refused, only where another account could have put it; elsewhere it is
+    refused as it is, naming its owner. Copy back one you put there
+    yourself into the data directory, under a name free there, and point
+    the setting that named it at the copy, never back over the path it was
+    moved from. A directory on the way to one that another account owns,
+    such as a user's profile, is refused: keep the file in a directory only
+    SYSTEM, the Administrators group and the server's accounts own.
 
 ## [starlark]
 
@@ -390,16 +467,36 @@ Local-relay config (host postfix on loopback with snake-oil cert):
     removal changes it after that. Any local account may create either file
     while it is missing, so at each start the server refuses to start if
     *mochi.conf*, or the default when it is about to copy it, is a junction
-    or link, is not a regular file, has other names (hard links), or is
-    owned by an account other than SYSTEM, TrustedInstaller, the
-    Administrators group, the account the Mochi service runs as, the
-    account the server runs as when it runs neither as LocalSystem nor
-    elevated, and the owner the server's process gives what it creates,
-    naming the file and its owner. A user in the Administrators group is
-    not otherwise trusted as an owner. Remove the file, or make the
-    Administrators group its owner from an elevated command prompt with
-    **icacls** "*path*" **/setowner \*S-1-5-32-544**, and start the server
-    again. A configuration named with **-f** elsewhere is not checked.
+    or link, is not a regular file, has other names (hard links), lets
+    another account change it, or is owned by an account other than SYSTEM,
+    TrustedInstaller, the Administrators group, the account the Mochi
+    service runs as, and the account the server runs as when it runs
+    neither as LocalSystem nor elevated. A user in the Administrators group
+    is not trusted as an owner; an elevated server makes the Administrators
+    group the owner of what it creates, whatever the policy for
+    administrators' objects says. One those accounts own that another
+    account may change, that has no access control list, or that has other
+    names (hard links), is moved out by the server into a directory of its
+    own in *mochi.conf*~removed-*random*, locked, as a file not the
+    server's is, and that start refused, since a file kept keeps every
+    handle another account opened to write to it. The server also makes a
+    copy of it there, its name with *-checked* after it, when it is a
+    regular file, which no other account can change: check that copy, then
+    copy it back with
+    **copy** from an elevated **cmd**, a new file of one name, deleting or
+    renaming nothing at the installer's path. Any other is never
+    taken as the server's: where another account could have put it, its
+    directory letting such an account make a file, the server moves it,
+    through the directory holding it, into a directory of its own in
+    *mochi.conf*~removed-*random*, which it makes beside it, locked, and
+    refuses that start, naming the file, where it went and who made it. The
+    next start makes *mochi.conf* again from the default; copy back into
+    it, from an elevated command prompt, the settings you recognise.
+    Elsewhere it may be another account's own, and is refused as it is,
+    naming its owner: from an elevated command prompt, rename it aside with
+    **ren**, copy it back with **copy**, which makes the Administrators group
+    the copy's owner, and check what the copy holds. A configuration named
+    with **-f** elsewhere is not checked.
 
 # SEE ALSO
 

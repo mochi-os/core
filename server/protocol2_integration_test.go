@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -575,6 +576,40 @@ func TestStreamOpenSelfLoopUsesV2Native(t *testing.T) {
 	var discard map[string]any
 	_ = s.read(&discard)
 	s.close()
+}
+
+// TestStreamRequestOverItsLimitIsRefused is a Quality finding against
+// 41d8818d: a request whose content was over the stream_content_maximum its
+// receiver reads before any handler was sent anyway, and the receiver closed
+// the stream on it, so the caller heard only that the far end closed without
+// answering. The opener refuses it before opening anything, saying why; and a
+// receiver given one by an opener of an earlier build answers why in-band.
+func TestStreamRequestOverItsLimitIsRefused(t *testing.T) {
+	setup_replication_test(t)
+	request := func(size int) map[string]any {
+		// A map of one three-letter key and a long string encodes in ten
+		// bytes more than the string.
+		return map[string]any{"pad": strings.Repeat("p", size-10)}
+	}
+	if encoded, err := stream_request(request(stream_content_maximum)); err != nil || len(encoded) != stream_content_maximum {
+		t.Fatalf("CONTROL: a request of exactly stream_content_maximum was %d bytes, refused: %v", len(encoded), err)
+	}
+	_, err := stream_open_or_self(context.Background(), "12D3KooWNowhere", "", "", "market", "search", "market", nil, request(stream_content_maximum+1))
+	if !errors.Is(err, error_stream_content) {
+		t.Errorf("THE POINT: a request over stream_content_maximum was answered %v, not refused for its size", err)
+	}
+
+	near, far := new_stream_pair()
+	go stream_dispatch(stream_rw(far, far), &Frame{Type: frame_type_open, ID: uid(), Service: "market", Event: "search"}, nil, "", "earlier")
+	opener := stream_rw(near, near)
+	go func() { _ = opener.write(request(stream_content_maximum + 1)) }()
+	var answer map[string]any
+	if err := opener.read(&answer); err != nil {
+		t.Fatalf("THE POINT: the receiver answered an oversized request with no answer: %v", err)
+	}
+	if code, _ := answer["code"].(uint64); code != 413 {
+		t.Errorf("the receiver answered %v, want 413", answer)
+	}
 }
 
 // --- Unreachable peer ---------------------------------------------------

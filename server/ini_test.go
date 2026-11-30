@@ -405,6 +405,10 @@ func TestIniRefusal(t *testing.T) {
 	accounts := []string{user, service}
 	path := `C:\ProgramData\Mochi\mochi.conf`
 	folder := `C:\ProgramData\Mochi`
+	// The server's own that another account could delete or write to is
+	// moved out by the server (ini_judged) and copied back by the operator, a
+	// new object.
+	keeping := ", so the server moves it out, to be checked and copied back from an elevated cmd prompt, then start Mochi"
 	const (
 		normal   = 0x00000080 // FILE_ATTRIBUTE_NORMAL
 		archive  = 0x00000020 // FILE_ATTRIBUTE_ARCHIVE
@@ -434,19 +438,19 @@ func TestIniRefusal(t *testing.T) {
 		{"TrustedInstaller's", normal, 1, directories_test_installer, "", reading, above, nil},
 		{"the server's own, read-only and hidden", ordinary, 1, user, "", reading, above, nil},
 		{"the service's", archive, 1, service, "", nil, above, nil},
-		{"another account's", archive, 1, other, `HOST\mallory`, reading, above, []string{path + ` is owned by HOST\mallory (` + other + `), not by SYSTEM, TrustedInstaller, the Administrators group, this server's account or the Mochi service's account; remove it, or make the Administrators group its owner from an elevated command prompt with: icacls "` + path + `" /setowner *S-1-5-32-544`}},
+		{"another account's", archive, 1, other, `HOST\mallory`, reading, above, []string{path + ` is owned by HOST\mallory (` + other + `), not by SYSTEM, TrustedInstaller, the Administrators group, this server's account or the Mochi service's account, so it is not the server's`}},
 		{"an unresolved owner's", archive, 1, other, "", reading, above, []string{path + " is owned by " + other + ","}},
 		{"the Users group's", archive, 1, "S-1-5-32-545", "", reading, above, []string{"owned by S-1-5-32-545,"}},
 		{"no one's", archive, 1, "", "", reading, above, []string{"owned by no account"}},
-		{"a link SYSTEM owns", archive | ini_reparse, 1, "S-1-5-18", "", reading, above, []string{path + " is a reparse point (a junction or link); remove it"}},
+		{"a link SYSTEM owns", archive | ini_reparse, 1, "S-1-5-18", "", reading, above, []string{path + " is a reparse point (a junction or link), so it is not the server's"}},
 		{"a junction", ini_directory | ini_reparse, 1, "", "", nil, above, []string{path + " is a reparse point"}},
-		{"a directory SYSTEM owns", ini_directory, 1, "S-1-5-18", "", reading, above, []string{path + " is not a regular file; remove it"}},
+		{"a directory SYSTEM owns", ini_directory, 1, "S-1-5-18", "", reading, above, []string{path + " is not a regular file, so it is not the server's"}},
 		{"a device", ini_device, 1, "S-1-5-18", "", reading, above, []string{path + " is not a regular file"}},
-		{"a hard link to SYSTEM's file", archive, 2, "S-1-5-18", "", reading, above, []string{path + " has other names (hard links); remove it and create it again"}},
-		{"one of many names of the server's file", archive, 5, user, "", reading, above, []string{path + " has other names (hard links)"}},
-		{"a hard link to another account's file", archive, 2, other, `HOST\mallory`, reading, above, []string{path + " has other names (hard links)"}},
-		{"Everyone:F inherited", archive, 1, "S-1-5-18", "", append(reading[:3:3], directories_allowing(directories_test_everyone, directories_test_full, 0x10)), above, []string{path + " lets S-1-1-0 write to it (FILE_WRITE_DATA), append to it (FILE_APPEND_DATA), delete it (DELETE), change its permissions (WRITE_DAC), take ownership of it (WRITE_OWNER); remove that entry from its permissions or take those rights from it"}},
-		{"Users writing by GENERIC_WRITE", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x40000000, 0)}, above, []string{"lets S-1-5-32-545 write to it (FILE_WRITE_DATA), append to it (FILE_APPEND_DATA);"}},
+		{"a hard link to SYSTEM's file, the server's", archive, 2, "S-1-5-18", "", reading, above, []string{path + " has other names (hard links), which share what is in it wherever they are" + keeping}},
+		{"one of many names of the server's file, the server's", archive, 5, user, "", reading, above, []string{path + " has other names (hard links)"}},
+		{"a hard link to another account's file", archive, 2, other, `HOST\mallory`, reading, above, []string{path + " has other names (hard links), so it is not the server's"}},
+		{"Everyone:F inherited", archive, 1, "S-1-5-18", "", append(reading[:3:3], directories_allowing(directories_test_everyone, directories_test_full, 0x10)), above, []string{path + ` lets S-1-1-0 write to it (FILE_WRITE_DATA), append to it (FILE_APPEND_DATA), delete it (DELETE), change its permissions (WRITE_DAC), take ownership of it (WRITE_OWNER), which a program it let open the file keeps` + keeping}},
+		{"Users writing by GENERIC_WRITE", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x40000000, 0)}, above, []string{"lets S-1-5-32-545 write to it (FILE_WRITE_DATA), append to it (FILE_APPEND_DATA), which a program it let open the file keeps, so the server moves it out"}},
 		{"Users appending", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x4, 0x10)}, above, []string{"lets S-1-5-32-545 append to it"}},
 		{"Users deleting", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x00010000, 0)}, above, []string{"lets S-1-5-32-545 delete it (DELETE)"}},
 		{"Users re-permissioning", archive, 1, "S-1-5-18", "", []directories_rule{directories_allowing(directories_test_users, 0x00040000, 0)}, above, []string{"change its permissions (WRITE_DAC)"}},
@@ -455,7 +459,7 @@ func TestIniRefusal(t *testing.T) {
 	} {
 		object := directories_fixture(c.attributes, c.owner, c.rules...)
 		object.links, object.account = c.links, c.account
-		err := ini_refusal(path, object, folder, c.above, accounts, accounts)
+		err := ini_refusal(path, object, folder, c.above, accounts, accounts, true)
 		if c.want == nil {
 			if err != nil {
 				t.Errorf("%s: refused: %v", c.name, err)
@@ -471,11 +475,65 @@ func TestIniRefusal(t *testing.T) {
 				t.Errorf("%s: the refusal %q does not say %q", c.name, err, want)
 			}
 		}
+		// What is not the server's at path is moved out by the server and
+		// replaced by a fresh copy, never taken as the server's by a change of
+		// owner or permissions (directories_alien). The server's own, the
+		// operator's configuration, that another account may change or that
+		// has other names, is never kept with its permissions reset, which
+		// keeps a handle another account opened to write to it: the server
+		// moves it out too (ini_exposed), to be copied back, a new object.
+		// The directory holding it is the operator's to fix.
+		var alien *directories_alien
+		var exposed *ini_exposed
+		own := strings.HasPrefix(c.name, "Users ") || strings.HasPrefix(c.name, "Everyone") || strings.HasSuffix(c.name, ", the server's")
+		parent := strings.HasPrefix(c.name, "a directory Users")
+		if moved := errors.As(err, &alien); moved == (own || parent) || errors.As(err, &exposed) != own || strings.Contains(err.Error(), "setowner") || strings.Contains(err.Error(), "/reset") {
+			t.Errorf("%s: the refusal %v is moved out as not the server's %v", c.name, err, moved)
+		}
 	}
 	unlisted := directories_fixture(archive, "S-1-5-18")
 	unlisted.null = true
-	if err := ini_refusal(path, unlisted, folder, above, accounts, accounts); err == nil || !strings.Contains(err.Error(), path+" has no access control list") {
-		t.Errorf("a NULL DACL: err = %v, want a refusal", err)
+	var alien *directories_alien
+	var exposed *ini_exposed
+	if err := ini_refusal(path, unlisted, folder, above, accounts, accounts, true); err == nil || errors.As(err, &alien) || !errors.As(err, &exposed) || err.Error() != path+" has no access control list, so every account has full control of it"+keeping {
+		t.Errorf("a NULL DACL on the server's own: err = %v, want it moved out and copied back", err)
+	}
+	// A file [files] domains names with other names is replaced by a copy of
+	// itself; one others may change, or with no list, is moved out as
+	// mochi.conf is, never kept with its permissions reset, which keeps a
+	// handle another account opened to write to it.
+	linked := directories_fixture(archive, "S-1-5-18", reading...)
+	linked.links = 2
+	if err := ini_refusal(path, linked, folder, above, accounts, accounts, false); err == nil || errors.As(err, &alien) || err.Error() != path+" has other names (hard links), which share what is in it wherever they are; replace it with a copy of itself made in its directory from an elevated command prompt, which has one name, then start Mochi" {
+		t.Errorf("a certificate of the server's with other names: %v, want it refused in place", err)
+	}
+	open := directories_fixture(archive, "S-1-5-18", directories_allowing(directories_test_users, 0x40000000, 0))
+	if err := ini_refusal(path, open, folder, above, accounts, accounts, false); err == nil || errors.As(err, &alien) || !errors.As(err, &exposed) || strings.Contains(err.Error(), "/reset") {
+		t.Errorf("a certificate of the server's others may change: %v, want it moved out", err)
+	}
+	if err := ini_refusal(path, unlisted, folder, above, accounts, accounts, false); err == nil || !errors.As(err, &exposed) {
+		t.Errorf("a certificate of the server's with no list: %v, want it moved out", err)
+	}
+}
+
+// mochi.conf at the installer's path that another account owns where no such
+// account can make a file is replaced by renaming it aside and copying it
+// back elevated, never by a configuration named with -f, which no start
+// judges and which an upgrade or repair sets back; a path no command can name
+// safely is said in words.
+func TestIniReplacingNamesNoOtherConfiguration(t *testing.T) {
+	path := `C:\ProgramData\Mochi\mochi.conf`
+	aside := "mochi.conf-replaced-0123456789abcdef"
+	if got := ini_replacing(path, aside); got != `rename it aside and write a new one from an elevated command prompt, which makes Administrators its owner, never over this one, with: ren "C:\ProgramData\Mochi\mochi.conf" "mochi.conf-replaced-0123456789abcdef", then: copy "C:\ProgramData\Mochi\mochi.conf-replaced-0123456789abcdef" "C:\ProgramData\Mochi\mochi.conf", and check what the copy holds` {
+		t.Errorf("the replacement of mochi.conf is %q", got)
+	}
+	if got := ini_replacing(`C:\Mochi$(x)\mochi.conf`, aside); strings.Contains(got, `"`) || strings.Contains(got, "-f") || !strings.HasPrefix(got, "rename it aside and write a new one") {
+		t.Errorf("the replacement of mochi.conf at a path no command can name is %q", got)
+	}
+	for _, got := range []string{ini_replacing(path, aside), ini_replacing(`C:\Mochi$(x)\mochi.conf`, aside)} {
+		if strings.Contains(got, "-f ") || strings.Contains(got, "sc.exe") {
+			t.Errorf("the replacement of mochi.conf names another configuration: %q", got)
+		}
 	}
 }
 

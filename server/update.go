@@ -446,7 +446,7 @@ func update_install_launch(path, msi_log string, release update_release) error {
 	// The directory is in the data directory, locked since this start: a
 	// first lock of it neither clears it, which would take the installer about
 	// to run, nor replaces what the running server holds open in it.
-	protected, err := directories_secure(filepath.Dir(path), directories_within, nil)
+	protected, err := directories_secure(filepath.Dir(path), directories_within)
 	if err != nil {
 		return fmt.Errorf("secure %s: %v", filepath.Dir(path), err)
 	}

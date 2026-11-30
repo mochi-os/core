@@ -12,10 +12,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrix-org/gomatrixserverlib"
 	"github.com/matrix-org/gomatrixserverlib/spec"
@@ -69,7 +72,7 @@ func keys_request(t *testing.T, account string, user string, device string, meth
 	if body != nil {
 		raw = mustjson(body)
 	}
-	answer := keyring_request(context.Background(), account, user, device, method, path, raw)
+	answer := keyring_request(context.Background(), account, user, device, method, path, raw, false)
 	var decoded map[string]any
 	json.Unmarshal(mustjson(answer.body), &decoded)
 	return answer.status, decoded
@@ -657,4 +660,59 @@ func TestKeyringFederation(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// TestKeyringRemoteQueryBatched: the keys of many users of another server are
+// asked for keyring_query_batch users at a time, each answer read to the
+// bound on devices' keys, and what the server answered is kept where it did
+// not answer for some.
+func TestKeyringRemoteQueryBatched(t *testing.T) {
+	create_matrix_test_env(t)
+	const server = "keys.example"
+	var lock sync.Mutex
+	var asked []int
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var query struct {
+			Keys map[string][]string `json:"device_keys"`
+		}
+		json.NewDecoder(req.Body).Decode(&query)
+		lock.Lock()
+		asked = append(asked, len(query.Keys))
+		lock.Unlock()
+		if _, found := query.Keys["@u150:"+server]; found {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		// Twenty devices each, as many accounts have, so a hundred users'
+		// answer is over a megabyte.
+		devices := map[string]any{}
+		for person := range query.Keys {
+			mine := map[string]any{}
+			for d := range 20 {
+				device := fmt.Sprintf("DEVICE%02d", d)
+				mine[device] = map[string]any{"user_id": person, "device_id": device, "algorithms": []string{"m.olm.v1.curve25519-aes-sha2"}, "keys": map[string]any{"ed25519:" + device: strings.Repeat("k", 43), "curve25519:" + device: strings.Repeat("c", 43)}, "signatures": map[string]any{person: map[string]any{"ed25519:" + device: strings.Repeat("s", 86)}}, "unsigned": map[string]any{"device_display_name": strings.Repeat("n", 300)}}
+			}
+			devices[person] = mine
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"device_keys": devices})
+	}))
+	t.Cleanup(remote.Close)
+	federation_targets.put(server, federation_target{address: fake_host(remote), tls: server, host: server}, time.Hour)
+	wanted := map[string][]string{}
+	for i := range 250 {
+		wanted[fmt.Sprintf("@u%03d:%s", i, server)] = nil
+	}
+	answer, err := keyring_remote_query(t.Context(), "@alice:example.com", server, wanted)
+	if err == nil {
+		t.Error("CONTROL: the batch the server did not answer was not failed")
+	}
+	if len(answer.Devices) != 150 || answer.Devices["@u000:"+server] == nil || answer.Devices["@u249:"+server] == nil || answer.Devices["@u150:"+server] != nil {
+		t.Errorf("THE POINT: the server's answers for %d users kept, want the 150 of the batches it answered (%v)", len(answer.Devices), err)
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	if len(asked) != 3 || slices.Max(asked) > keyring_query_batch {
+		t.Errorf("THE POINT: the 250 users were asked for in queries of %v users", asked)
+	}
 }

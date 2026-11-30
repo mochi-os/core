@@ -600,20 +600,37 @@ func (federation_transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return response, nil
 }
 
+// federation_answers bounds another server's answers by the path asked, by
+// what the protocol has them carry: a room's whole state and its auth chain -
+// send_join and state - up to 500 MiB, as Synapse takes them; the ids of a
+// whole state, or an auth chain, up to 100 MiB, Synapse's bound on any
+// answer; a run of events asked by count up to 16 MiB; and the keys of
+// devices, which a large room's members on one server hold thousands of, up
+// to 32 MiB.
+var federation_answers = []struct {
+	prefixes []string
+	maximum  int64
+}{
+	{[]string{"/_matrix/federation/v1/send_join/", "/_matrix/federation/v2/send_join/", "/_matrix/federation/v1/state/"}, 500 << 20},
+	{[]string{"/_matrix/federation/v1/state_ids/", "/_matrix/federation/v1/event_auth/"}, 100 << 20},
+	{[]string{"/_matrix/federation/v1/backfill/", "/_matrix/federation/v1/get_missing_events/"}, 16 << 20},
+	{[]string{"/_matrix/federation/v1/user/keys/query", "/_matrix/federation/v1/user/keys/claim", "/_matrix/federation/v1/user/devices/"}, 32 << 20},
+}
+
 // federation_answer_maximum is the most of an answer another server may
-// send to a request on a path: a room's state or a run of its events -
-// state, state_ids, backfill, get_missing_events, send_join, event_auth -
-// up to 16 MiB, a file what one may hold with its multipart framing, and
-// anything else up to 1 MiB.
+// send to a request on a path: as federation_answers has it, a file what one
+// may hold with its multipart framing, and anything else up to 1 MiB.
 func federation_answer_maximum(path string) int64 {
 	for _, prefix := range []string{"/_matrix/federation/v1/media/", "/_matrix/media/"} {
 		if strings.HasPrefix(path, prefix) {
 			return int64(media_maximum) + 64<<10
 		}
 	}
-	for _, prefix := range []string{"/_matrix/federation/v1/state/", "/_matrix/federation/v1/state_ids/", "/_matrix/federation/v1/backfill/", "/_matrix/federation/v1/get_missing_events/", "/_matrix/federation/v1/send_join/", "/_matrix/federation/v2/send_join/", "/_matrix/federation/v1/event_auth/"} {
-		if strings.HasPrefix(path, prefix) {
-			return 16 << 20
+	for _, class := range federation_answers {
+		for _, prefix := range class.prefixes {
+			if strings.HasPrefix(path, prefix) {
+				return class.maximum
+			}
 		}
 	}
 	return 1 << 20

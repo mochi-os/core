@@ -156,7 +156,8 @@ func TestUserConstructorsNeverYieldANilIdentity(t *testing.T) {
 	}
 	source := string(body)
 
-	for _, name := range []string{"func user_by_uid(", "func user_owning_entity("} {
+	// user_owning_entity answers what user_owner does.
+	for name, populate := range map[string]string{"func user_by_uid(": "u.Identity = u.identity()", "func user_owner(": "u.Identity, err = u.identity_read()"} {
 		start := strings.Index(source, name)
 		if start < 0 {
 			t.Errorf("%s no longer exists in users.go; the identity invariant this guard relies on cannot be checked", name)
@@ -166,7 +167,7 @@ func TestUserConstructorsNeverYieldANilIdentity(t *testing.T) {
 		if end := strings.Index(fn, "\n}\n"); end > 0 {
 			fn = fn[:end]
 		}
-		if !strings.Contains(fn, "u.Identity = u.identity()") {
+		if !strings.Contains(fn, populate) {
 			t.Errorf("%s no longer populates u.Identity; mochi.entity.info would treat every event handler as anonymous", name)
 		}
 		if !strings.Contains(fn, "if u.Identity == nil {") {

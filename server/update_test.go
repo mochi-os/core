@@ -260,7 +260,7 @@ func TestUpdateInstallLaunchRefusesAnUnprotectedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := static_function_source(t, string(source), "func update_install_launch(")
-	secure := strings.Index(body, "protected, err := directories_secure(filepath.Dir(path), directories_within, nil)")
+	secure := strings.Index(body, "protected, err := directories_secure(filepath.Dir(path), directories_within)")
 	refuse := strings.Index(body, "if !protected {\n\t\treturn fmt.Errorf(")
 	spawn := strings.Index(body, "update_install_spawn(")
 	if secure < 0 || refuse < secure || spawn < refuse {

@@ -19,10 +19,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v5/storage"
 	sl "go.starlark.net/starlark"
 )
 
@@ -616,6 +618,126 @@ func TestWritersCreatorRecords(t *testing.T) {
 	}
 	if got := writers_creator(t, user, "records", plain); got != writers_bob {
 		t.Errorf("forgetting a tag lost the branch of its short name: %q", got)
+	}
+}
+
+// TestWritersDefaultBranch. With "access" anyone with write may push to the
+// default branch, and so may choose it, as the released repositories app asks
+// whenever a writer saves its settings; with "creator" it is the owner's alone.
+// Without write, nobody but the owner may choose it.
+func TestWritersDefaultBranch(t *testing.T) {
+	id, owner, thread, alice, _ := writers_env(t, "writersdefault")
+	repo, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	defer git_close(repo.Storer)
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "topic", base)
+	nobody := &sl.Thread{}
+	nobody.SetLocal("user", &User{UID: "u4", Identity: &Entity{ID: read_id("writersnobody")}})
+	nobody.SetLocal("owner", owner)
+	nobody.SetLocal("app", test_app)
+	head := func() plumbing.ReferenceName {
+		t.Helper()
+		reference, err := repo.Storer.Reference(plumbing.HEAD)
+		if err != nil {
+			t.Fatalf("read HEAD: %v", err)
+		}
+		return reference.Target()
+	}
+	set := func(as *sl.Thread, name string) error {
+		_, err := read_call(t, as, api_git_branch_default_set, sl.String(id), sl.String(name))
+		return err
+	}
+	topic := plumbing.NewBranchReferenceName("topic")
+
+	if err := set(alice, "topic"); err != nil {
+		t.Errorf("THE POINT: with access writers a collaborator could not set the default branch: %v", err)
+	}
+	if got := head(); got != topic {
+		t.Errorf("the collaborator's default branch left HEAD on %s", got)
+	}
+	if err := set(nobody, "main"); err == nil {
+		t.Error("an identity without write set the default branch")
+	}
+
+	if _, err := read_call(t, thread, api_git_writers_set, sl.String(id), sl.String("creator")); err != nil {
+		t.Fatalf("writers.set: %v", err)
+	}
+	if err := set(alice, "main"); err == nil {
+		t.Error("with creator writers a collaborator set the default branch")
+	}
+	if got := head(); got != topic {
+		t.Errorf("the refused change moved HEAD to %s", got)
+	}
+	if err := set(thread, "main"); err != nil {
+		t.Errorf("the owner could not set the default branch: %v", err)
+	}
+}
+
+// TestGitConfigChangesKeepEachOther. A repack's mark, a push's creator records
+// and the owner's writers setting each rewrite the whole config, the mark from
+// a repack's goroutine that holds no push lock; run at once, none may undo
+// another's change.
+func TestGitConfigChangesKeepEachOther(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "config"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	path := git_repo_path(user, test_app, "config")
+	topic := plumbing.NewBranchReferenceName("topic")
+	change := func(apply func(storage.Storer) error) func() error {
+		return func() error {
+			store := git_kept(path)
+			defer git_close(store)
+			return apply(store)
+		}
+	}
+	changes := []func() error{
+		change(git_searched_mark),
+		change(func(store storage.Storer) error { return git_writers_save(store, git_writers_creator) }),
+		change(func(store storage.Storer) error {
+			return git_creators_record(store, map[plumbing.ReferenceName]string{topic: writers_alice})
+		}),
+	}
+	for round := 0; round < 100; round++ {
+		store := git_kept(path)
+		settings, err := store.Config()
+		if err != nil {
+			t.Fatalf("read the config: %v", err)
+		}
+		settings.Raw.RemoveSection("mochi")
+		if err := git_config_save(store, settings); err != nil {
+			t.Fatalf("reset the config: %v", err)
+		}
+		git_close(store)
+
+		start := make(chan struct{})
+		var group sync.WaitGroup
+		for _, apply := range changes {
+			group.Add(1)
+			go func() {
+				defer group.Done()
+				<-start
+				if err := apply(); err != nil {
+					t.Errorf("a config change failed: %v", err)
+				}
+			}()
+		}
+		close(start)
+		group.Wait()
+
+		store = git_kept(path)
+		settings, err = store.Config()
+		git_close(store)
+		if err != nil {
+			t.Fatalf("read the config: %v", err)
+		}
+		if settings.Raw.Section("mochi").Option("deltas") != "paths" || git_writers(settings) != git_writers_creator || git_creator(settings, topic) != writers_alice {
+			t.Fatalf("THE POINT: round %d lost a change: deltas %q, writers %q, creator %q", round, settings.Raw.Section("mochi").Option("deltas"), git_writers(settings), git_creator(settings, topic))
+		}
 	}
 }
 

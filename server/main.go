@@ -7,6 +7,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -47,15 +48,17 @@ var (
 
 func main() {
 	// Before anything is opened, the service's run included: on Windows, a
-	// junction an account other than an administrator made is not followed.
+	// junction an account other than an administrator made is not followed,
+	// and what the server creates is owned by an owner its checks trust.
 	directories_guard()
+	directories_assign()
 	server_started_at = time.Now()
 	if windows_service_run() {
 		// Ran as a Windows service via the SCM. service_windows.go drove
 		// main_serve() to completion already.
 		return
 	}
-	code := main_serve(nil, nil)
+	code := main_serve()
 	if code != 0 {
 		os.Exit(code)
 	}
@@ -99,12 +102,11 @@ func main_failure(format string, values ...any) {
 // warn e-mails no one, since the mail names the host from the settings.
 var data_secured atomic.Bool
 
-// main_serve runs the full server lifecycle and returns the exit code. The
-// optional ready callback fires once the server is serving, and the optional
-// pending one every few seconds while the data and cache directories are
-// locked; the Windows service handler uses them to reach Running and to report
-// its progress while it starts. Pass nil for both in interactive mode.
-func main_serve(ready, pending func()) int {
+// main_serve runs the full server lifecycle and returns the exit code. A
+// Windows service asked to stop while the data or cache directory is being
+// locked ends the lock at a step its next start finishes, and main_serve then
+// returns 0 (directories_stopped).
+func main_serve() int {
 	// Platform-aware default paths, shared with mochictl
 	default_config := paths.Config()
 	default_cache := paths.Cache()
@@ -157,7 +159,15 @@ func main_serve(ready, pending func()) int {
 		main_failure("directories.ensure failed: %v", err)
 		return 1
 	}
-	protected, err := directories_secure(data_dir, directories_replace, pending)
+	// On Windows, Ctrl+C in a console while the directories are locked ends
+	// the lock at its next step, as a service's stop does, and a second one
+	// ends the process at once; elsewhere signals are left as they are.
+	watched := directories_watch()
+	protected, err := directories_secure(data_dir, directories_replace)
+	if errors.Is(err, directories_stopped) {
+		info("%v", err)
+		return 0
+	}
 	if err != nil {
 		main_failure("Unable to secure the data directory: %v", directories_hint(err))
 		return 1
@@ -166,10 +176,20 @@ func main_serve(ready, pending func()) int {
 	// The cache holds what apps fetch and what uploads spool to, which a link
 	// planted there would carry wherever it points, so it is secured as the data
 	// directory is, before anything writes there. A first lock clears it.
-	cached, err := directories_secure(cache_dir, directories_clear, pending)
+	cached, err := directories_secure(cache_dir, directories_clear)
+	if errors.Is(err, directories_stopped) {
+		info("%v", err)
+		return 0
+	}
 	if err != nil {
 		main_failure("Unable to secure the cache directory: %v", directories_hint(err))
 		return 1
+	}
+	// The directories are locked: signals go back to what they were, and one
+	// taken while they were being locked stops the start here.
+	if watched() {
+		info("The server was asked to stop while it locked its directories, so it stops before serving")
+		return 0
 	}
 
 	// Redirect stdout/stderr to a file when running as a Windows service -
@@ -269,12 +289,26 @@ func main_serve(ready, pending func()) int {
 	// Before anything can claim a row: those a previous run left sending have
 	// no holder now.
 	queue_restore()
+	// A file [files] domains names that the server moved out, as not its own,
+	// stops the start, naming it; any other failure leaves the domains
+	// without their certificates.
 	if err := domains_load_certs(); err != nil {
+		var report *directories_report
+		if errors.As(err, &report) {
+			main_failure("Unable to load domain certificates: %v", err)
+			return 1
+		}
 		warn("Failed to load domain certificates: %v", err)
 	}
 	domains_init_acme()
 	apps_start()
 	go git_placeholder_sweep()
+	// A Windows service asked to stop once its directories were locked stops
+	// here, before it listens on any port or serves anything.
+	if directories_stopping.Load() {
+		info("The server was asked to stop while it started, so it stops before serving")
+		return 0
+	}
 	net_start()
 	setting_set("server_started", itoa(int(now())))
 	if err := admin_start(); err != nil {
@@ -319,10 +353,6 @@ func main_serve(ready, pending func()) int {
 	go web_start()
 	go apps_manager()
 	go schedule_start()
-
-	if ready != nil {
-		ready()
-	}
 
 	// Wait for a shutdown trigger: os.Interrupt, SIGTERM, or shutdown_request
 	// (mochictl stop / restart, carrying the exit code). SIGHUP is registered only

@@ -132,9 +132,12 @@ func TestPeerProgressResurrectsInTheBackground(t *testing.T) {
 // TestResurrectStopsOnceThePeerStallsAgain: a peer's backlog brought back
 // batch by batch went on when the peer stalled again meanwhile, walking onto
 // the rows the new stall had put off to the end of its window and making them
-// due again, for the queue to put off once more. It stops at its next batch,
-// and a stalled peer reconnecting has none of its rows brought back, parked or
-// put off, until the ack that clears the stall.
+// due again, for the queue to put off once more. It stops before its next
+// write: the stall was checked only between batches, so one that opened while
+// a batch was read had that batch, up to a thousand rows, made due again,
+// for the Sender to claim and time out. A stalled peer reconnecting has none
+// of its rows brought back, parked or put off, until the ack that clears the
+// stall.
 func TestResurrectStopsOnceThePeerStallsAgain(t *testing.T) {
 	setup_replication_test(t)
 	db := queue_test_table()
@@ -158,8 +161,8 @@ func TestResurrectStopsOnceThePeerStallsAgain(t *testing.T) {
 		once.Do(func() { peer_stall_test(stream_test_peer) })
 	})
 	queue_resurrect_peer(stream_test_peer)
-	if count := due(); count != int(queue_batch) {
-		t.Errorf("THE POINT: a resurrection the peer stalled during made %d of its %d rows due; want only the batch it was bringing back, %d", count, len(ids), queue_batch)
+	if count := due(); count != 0 {
+		t.Errorf("THE POINT: a resurrection the peer stalled during made %d of its %d rows due; want none, the batch it was reading among them", count, len(ids))
 	}
 
 	// Stalled, the peer reconnects: nothing comes back.
@@ -178,6 +181,53 @@ func TestResurrectStopsOnceThePeerStallsAgain(t *testing.T) {
 	peer_resurrect_wait_test(t)
 	if count := due(); count != len(ids) {
 		t.Errorf("CONTROL: once the peer acked, %d of its %d rows were due", count, len(ids))
+	}
+}
+
+// TestStalledBacklogWaitsForAResurrectWrite: a stalled peer's backlog is put
+// off whenever the queue next screens its rows (queue_screen), which could
+// fall between a resurrection's check for a stall and its write, the write
+// then making due again what had just been put off. Putting the backlog off
+// waits for a write under way, which holds queue_resurrecting, and the write
+// checks for the stall under it.
+func TestStalledBacklogWaitsForAResurrectWrite(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	setup_users_test_schema()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username) values ('sender', 'sender@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', '', 'sender', 'person', 'Sender')", stream_test_sender)
+	stream_test_progress(t)
+	stream_test_add_to(t, "a", stream_test_peer, "a", "games", priority_interactive)
+	due := func() int {
+		return db.integer("select count(*) from queue where target=? and status='pending' and next_retry<=?", stream_test_peer, now())
+	}
+	peer_stall_test(stream_test_peer)
+	head := stream_test_row(t, db, "a")
+
+	// A resurrection's write is under way.
+	queue_resurrecting.Lock()
+	screened := make(chan struct{})
+	go func() {
+		defer close(screened)
+		queue_screen(db, users, &head)
+	}()
+	select {
+	case <-screened:
+		t.Error("THE POINT: the stalled peer's backlog was put off beside a resurrection's write")
+	case <-time.After(500 * time.Millisecond):
+	}
+	if count := due(); count != 1 {
+		t.Errorf("THE POINT: %d of the stalled peer's rows were due during a resurrection's write, want 1, the write's to decide", count)
+	}
+	queue_resurrecting.Unlock()
+	select {
+	case <-screened:
+	case <-time.After(30 * time.Second):
+		t.Fatal("CONTROL: the screen did not finish once the write had")
+	}
+	if count := due(); count != 0 {
+		t.Errorf("CONTROL: once the write was done %d of the stalled peer's rows were due, want none", count)
 	}
 }
 

@@ -508,6 +508,11 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if visibility_checking(t) {
 		s.set("visibility", true)
 	}
+	// Carried so a function a signed-in user's own action reaches still works
+	// for them as the action would (principal_interactive).
+	if principal_interactive(t) != nil {
+		s.set("interactive", true)
+	}
 
 	// Build call args based on target app's architecture version
 	var call_args sl.Tuple
@@ -960,7 +965,7 @@ func api_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) 
 		return sl_error(fn, err)
 	}
 
-	s, err := stream(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), headers["from"], headers["to"], headers["service"], headers["event"], from_app, services, stream_content(sl_decode(args[1])))
+	s, err := stream(remote_quieted(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), t), headers["from"], headers["to"], headers["service"], headers["event"], from_app, services, stream_content(sl_decode(args[1])))
 	if err != nil {
 		// An unreachable peer is a runtime condition, not a caller mistake, and
 		// Starlark cannot catch an error, so the dial reports by value. Validation

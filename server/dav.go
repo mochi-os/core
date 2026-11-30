@@ -150,7 +150,10 @@ type dav_backend struct {
 // hrefs are fetched one call per page of names in each collection; this
 // refuses a body naming hundreds of different collections. A listing makes
 // one call per collection and, carrying content, one per page of it, as does
-// a query without a time range, and one with a range on a paged route.
+// a query without a time range, and one with a range on a paged route; those
+// pages are not counted (see each), since they read one collection the names
+// call already listed, as many as it holds, and a collection of 50,000
+// objects would otherwise be refused where one call read it whole.
 const dav_calls_maximum = 500
 
 // dav_hrefs_maximum bounds the hrefs one report may name. Clients ask in
@@ -737,6 +740,12 @@ func (b *dav_backend) invoke(function string, args Map) (any, error) {
 	if b.calls > dav_calls_maximum {
 		return nil, webdav.NewHTTPError(http.StatusServiceUnavailable, errors.New("too many operations in one request"))
 	}
+	return b.run(function, args)
+}
+
+// run is invoke without the count against dav_calls_maximum, for the pages
+// of one collection each reads.
+func (b *dav_backend) run(function string, args Map) (any, error) {
 	result, err := b.call(function, args)
 	if err != nil {
 		info("DAV %s: %v", function, path_scrub(err.Error()))
@@ -861,6 +870,11 @@ func (b *dav_backend) collection(slug string) (*dav_collection, error) {
 // limit). data asks for each object's content; without it the app answers
 // names, etags and times alone.
 func (b *dav_backend) objects(collection string, names []string, extra Map, data bool) ([]dav_object, error) {
+	return b.read(collection, names, extra, data, true)
+}
+
+// read is objects, the call counted against dav_calls_maximum or not.
+func (b *dav_backend) read(collection string, names []string, extra Map, data bool, counted bool) ([]dav_object, error) {
 	args := Map{"collection": collection, "data": data}
 	if names != nil {
 		args["names"] = names
@@ -868,7 +882,11 @@ func (b *dav_backend) objects(collection string, names []string, extra Map, data
 	for k, v := range extra {
 		args[k] = v
 	}
-	result, err := b.invoke("dav/objects", args)
+	invoke := b.run
+	if counted {
+		invoke = b.invoke
+	}
+	result, err := invoke("dav/objects", args)
 	if err != nil {
 		return nil, err
 	}
@@ -1065,6 +1083,8 @@ func (b *dav_backend) object(collection string, name string) (*dav_object, error
 // while the rest are read is visited as it then is or not at all, never
 // skipped as a page's boundary moves; the content then comes dav_page names
 // per call. extra narrows the names, to a query's time range on a paged route.
+// The pages are not counted against dav_calls_maximum: they are as many as
+// the names call listed, a page each, and read the one collection it named.
 func (b *dav_backend) each(collection string, extra Map, visit func(o *dav_object) (bool, error)) error {
 	list, err := b.objects(collection, nil, extra, false)
 	if err != nil {
@@ -1075,7 +1095,7 @@ func (b *dav_backend) each(collection string, extra Map, visit func(o *dav_objec
 		for _, o := range list[start:min(start+dav_page, len(list))] {
 			names = append(names, o.name)
 		}
-		page, err := b.objects(collection, names, nil, true)
+		page, err := b.read(collection, names, nil, true, false)
 		if err != nil {
 			return err
 		}

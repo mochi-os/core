@@ -215,7 +215,11 @@ func wall(layout, value string, loc *time.Location) (time.Time, error) {
 // holds. Only a name a zone source holds is loaded, and a name in another
 // case is kept as the source spells it, so the cache holds no more names than
 // the sources do however a text spells them; at most zonesMaximum are kept all
-// the same, and once it is full a name loaded takes the place of one kept.
+// the same, and once it is full a name loaded takes the place of one kept. A
+// zone is loaded again once it has been kept sourcesInterval, so the rules a
+// tzdata upgrade changes are read within the hour without a restart, as the
+// zones it adds are (see sources), and as time.LoadLocation, which reads the
+// file at every call, reads them for the user's own clock.
 var zones = struct {
 	sync.RWMutex
 	loaded map[string]zone
@@ -226,6 +230,8 @@ const zonesMaximum = 4096
 type zone struct {
 	location *time.Location
 	err      error
+	// at is when the zone was loaded.
+	at time.Time
 }
 
 // Changed for Mochi: sources holds the name of every zone a zone source
@@ -455,7 +461,7 @@ func loadLocation(name string) (*time.Location, error) {
 	zones.RLock()
 	z, ok := zones.loaded[spelt]
 	zones.RUnlock()
-	if ok {
+	if ok && time.Since(z.at) < sourcesInterval {
 		return z.location, z.err
 	}
 	lookups.loads.Add(1)
@@ -469,7 +475,7 @@ func loadLocation(name string) (*time.Location, error) {
 			break
 		}
 	}
-	zones.loaded[spelt] = zone{location: location, err: err}
+	zones.loaded[spelt] = zone{location: location, err: err, at: time.Now()}
 	zones.Unlock()
 	return location, err
 }

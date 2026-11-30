@@ -190,11 +190,30 @@ func (r *RRule) built(occurrence time.Time, year int, month time.Month, day, hou
 	r.readings[occurrence.Unix()] = time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC)
 }
 
-// Changed for Mochi: intervalMaximum is longer than the seconds from the year
-// 0 to the year 9999, the most periods of any frequency between them. On a
-// 32-bit build an int holds no such interval, and it is an eighth of the
-// largest one there, so that seven times it added to a day still fits.
-const intervalMaximum = min(1<<40, math.MaxInt/8)
+// Changed for Mochi: intervalPast is longer than the seconds from the year 0
+// to the year 9999, the most periods of any frequency between them, so a rule
+// stepping by it, of whatever frequency, steps past the year 9999 from its
+// first period. On a 32-bit build an int holds no such interval.
+const intervalPast = min(1<<40, math.MaxInt)
+
+// Changed for Mochi: intervalMaximum(freq) -> int: the longest interval the
+// iterator can add to a period of freq without an int wrapping negative:
+// seven times it to a day for WEEKLY, it to the seconds of a day for
+// SECONDLY, and to the minutes, hours, days, months or years of a period,
+// none past a day's worth, for the others. Only a 32-bit build holds an
+// interval past it. There, one of HOURLY or longer steps past the year 9999
+// from its first period, so holding it to this keeps the rule's occurrences;
+// one of MINUTELY or SECONDLY does not, and the rule is refused
+// (validateBounds) rather than stepping by a shorter one.
+func intervalMaximum(freq Frequency) int {
+	switch freq {
+	case WEEKLY:
+		return math.MaxInt / 8
+	case SECONDLY:
+		return math.MaxInt - 86400
+	}
+	return math.MaxInt - 1440
+}
 
 // Changed for Mochi: yearday reports whether day, counted from the start of
 // the year or, negative, back from its end, is one of BYYEARDAY's. The lookup
@@ -237,14 +256,18 @@ func buildRRule(arg ROption) RRule {
 	if arg.Interval < 1 {
 		arg.Interval = 1
 	}
-	// Changed for Mochi: an interval is held to intervalMaximum. Any longer
-	// one, of whatever frequency, steps past the year 9999 from its first
-	// period, as that one does, so the rule's occurrences are the same; and
+	// Changed for Mochi: an interval is held to intervalPast and to
+	// intervalMaximum. Any longer one steps past the year 9999 from its first
+	// period, as that one does, so the rule's occurrences are the same (one
+	// of MINUTELY or SECONDLY past intervalMaximum is refused first); and
 	// adding it to a month, or seven times it to a day, can no longer wrap
 	// negative, which indexed the month masks out of range or walked the
 	// past.
-	if arg.Interval > intervalMaximum {
-		arg.Interval = intervalMaximum
+	if arg.Interval > intervalPast {
+		arg.Interval = intervalPast
+	}
+	if limit := intervalMaximum(arg.Freq); arg.Interval > limit {
+		arg.Interval = limit
 	}
 	r.interval = arg.Interval
 
@@ -445,6 +468,13 @@ func validateBounds(arg ROption) error {
 
 	if arg.Interval < 0 {
 		return errors.New("interval must be greater than 0")
+	}
+	// Changed for Mochi: a MINUTELY or SECONDLY interval past
+	// intervalMaximum and short of the years (intervalPast), which only a
+	// 32-bit build holds, still recurs before the year 9999, so no shorter
+	// one stands in for it.
+	if (arg.Freq == MINUTELY || arg.Freq == SECONDLY) && arg.Interval > intervalMaximum(arg.Freq) && float64(arg.Interval) < 1<<40 {
+		return errors.New("interval is too long")
 	}
 
 	return nil

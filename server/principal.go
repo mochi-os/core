@@ -41,6 +41,29 @@ func principal_caller(t *sl.Thread) *User {
 	return user
 }
 
+// principal_interactive returns the caller when the call serves a request the
+// caller made: an action a signed-in user called, which the action runner
+// binds with its caller, or a service call made from one, which carries the
+// answer ("interactive") since the nested thread has no action of its own.
+// nil for an anonymous request, and for an event handler, a schedule and every
+// other call the server makes for a user: a handler runs as its recipient on
+// what a sender chose, and a schedule on what was stored, often from remote
+// input. Work charged to a user's own share is done for this caller alone, so
+// no stranger can spend the share.
+func principal_interactive(t *sl.Thread) *User {
+	user := principal_caller(t)
+	if user == nil {
+		return nil
+	}
+	if interactive, _ := t.Local("interactive").(bool); interactive {
+		return user
+	}
+	if action, _ := t.Local("action").(*Action); action != nil {
+		return user
+	}
+	return nil
+}
+
 // principal_owner returns the owner of the addressed entity, or nil where the
 // request addressed no entity.
 func principal_owner(t *sl.Thread) *User {

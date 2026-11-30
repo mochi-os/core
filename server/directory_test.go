@@ -659,11 +659,11 @@ func directory_request_test(id string) *Event {
 	return &Event{content: map[string]any{"entity": id}}
 }
 
-// TestDirectoryRequestAnsweredOnceAMinute: every request for a public entity
-// here was answered with a fresh broadcast, so K servers each asking once a
-// minute had its row flood the network K times a minute, where one answer
-// reaches every one of them that asked before it.
-func TestDirectoryRequestAnsweredOnceAMinute(t *testing.T) {
+// TestDirectoryRequestAnsweredOnceAWindow: every request for a public entity
+// here was answered with a fresh broadcast, so K servers each asking had its
+// row flood the network K times, where one answer reaches every one of them
+// that asked before it.
+func TestDirectoryRequestAnsweredOnceAWindow(t *testing.T) {
 	setup_directory_test(t)
 	id, _ := new_entity_keys(t)
 	answered, _ := directory_answer_test(t)
@@ -674,13 +674,58 @@ func TestDirectoryRequestAnsweredOnceAMinute(t *testing.T) {
 	}
 	directory_request_event(directory_request_test(id))
 	if answered[id] != 1 {
-		t.Error("THE POINT: a second request within the minute was answered with another broadcast")
+		t.Error("THE POINT: a second request within the window was answered with another broadcast")
 	}
 	rate_limit_directory_answer.reset(id)
 	directory_request_event(directory_request_test(id))
 	if answered[id] != 2 {
-		t.Error("a request the minute after was not answered")
+		t.Error("a request the window after was not answered")
 	}
+}
+
+// TestDirectoryAnswerComesBackToARequestAskedAgain: a caller asks again five
+// seconds on (rate_limit_entity_lookup), but the host answered each entity
+// once a minute, so when the answer was what was lost, every request asked
+// again within the minute reached the host and was refused: "not found" stood
+// for the minute, and each request was a wasted flood. The host answers as
+// often as a caller asks again.
+func TestDirectoryAnswerComesBackToARequestAskedAgain(t *testing.T) {
+	setup_directory_test(t)
+	id, _ := new_entity_keys(t)
+	answered, _ := directory_answer_test(t)
+	asked, _ := entity_locate_test(t)
+	// The network carries each request to the host, which answers it; the
+	// answer is lost on its way back.
+	entity_request = func(entity string) bool {
+		asked[entity]++
+		directory_request_event(directory_request_test(entity))
+		return true
+	}
+
+	entity_locate(id, "user one")
+	if asked[id] != 1 || answered[id] != 1 {
+		t.Fatalf("CONTROL: the first request was asked %d times and answered %d", asked[id], answered[id])
+	}
+	// Five seconds on, the caller asks again.
+	entity_locate_age(rate_limit_entity_lookup, id, rate_limit_entity_lookup.window)
+	entity_locate_age(rate_limit_directory_answer, id, rate_limit_entity_lookup.window)
+	entity_locate_second()
+	directory_answer_fresh_second()
+	entity_locate(id, "user one")
+	if asked[id] != 2 {
+		t.Fatalf("CONTROL: the caller asked %d times, five seconds apart; want 2", asked[id])
+	}
+	if answered[id] != 2 {
+		t.Errorf("THE POINT: a request asked again five seconds after an answer was lost was answered %d times in all; want 2", answered[id])
+	}
+}
+
+// directory_answer_fresh_second opens a fresh window of the server's answers
+// that lasts out the test.
+func directory_answer_fresh_second() {
+	rate_limit_directory_answers.lock.Lock()
+	rate_limit_directory_answers.entries["server"] = &rate_limit_entry{reset: now() + 60}
+	rate_limit_directory_answers.lock.Unlock()
 }
 
 // TestDirectoryRequestAnswersKeepToTheServerBudget: answers were limited per
@@ -1026,6 +1071,114 @@ func TestDirectoryRepublishKeepsToItsPace(t *testing.T) {
 	}
 	if overlapped != 0 {
 		t.Errorf("THE POINT: another republish could start during %d of the waits", overlapped)
+	}
+}
+
+// TestDirectoryRepublishLaysTheEntityAsItIsNow: the republishes read every
+// public entity once and laid each row from that copy in its turn, minutes
+// later on a large host, so a rename in between was laid again under the old
+// name, at a version newer than the rename's, announced to every peer, and
+// stood for an hour. The row is laid from the entity as it is when its turn
+// comes, and a rename already laid keeps its own version and created.
+func TestDirectoryRepublishLaysTheEntityAsItIsNow(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 1)
+	stale, renamed := entities[0], entities[0]
+	if err := entity_name_set(&renamed, "Renamed"); err != nil {
+		t.Fatal(err)
+	}
+	directory := db_open("db/directory.db")
+	// The rename was laid a while before the republish reaches the entity.
+	directory.exec("update entries set version=version-100, created=created-100 where entity=? and peer=?", stale.ID, net_id)
+	var before Entry
+	if !directory.scan(&before, "select * from entries where entity=? and peer=?", stale.ID, net_id) || before.Name != "Renamed" {
+		t.Fatalf("CONTROL: the rename laid %+v", before)
+	}
+
+	directory_republish(&stale, false)
+	var after Entry
+	if !directory.scan(&after, "select * from entries where entity=? and peer=?", stale.ID, net_id) {
+		t.Fatal("CONTROL: the republish left no row")
+	}
+	if after.Name != "Renamed" {
+		t.Errorf("THE POINT: a republish of a copy read before a rename laid the name %q again", after.Name)
+	}
+	if after.Version != before.Version || after.Created != before.Created {
+		t.Errorf("THE POINT: the republish laid version %d created %d over the rename's %d and %d", after.Version, after.Created, before.Version, before.Created)
+	}
+	if after.Seen < before.Seen {
+		t.Errorf("CONTROL: the republish did not refresh the row's seen: %d, was %d", after.Seen, before.Seen)
+	}
+}
+
+// TestDirectoryStartupKeepsItsRepublishToThePace: the startup republish
+// queued each row's broadcast while no peers were up, for the queue to send
+// every one at once when they came, past what neighbours meter this host at;
+// and the first sync, which pushes this host's rows to its bootstrap peer, and
+// the daily cleanup waited out the whole paced loop, twenty minutes on a host
+// with ten thousand public entities. The start lays every row at once and
+// returns, and announces them in the background once peers are up, each in
+// its share of the pace, queueing nothing.
+func TestDirectoryStartupKeepsItsRepublishToThePace(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	const count = 5
+	for range count {
+		new_entity_keys(t)
+	}
+	var lock sync.Mutex
+	waits := 0
+	paced := func() int {
+		lock.Lock()
+		defer lock.Unlock()
+		return waits
+	}
+	up := make(chan struct{})
+	saved_pause, saved_wait := directory_pause, directory_peers_wait
+	directory_pause = func(time.Duration) {
+		lock.Lock()
+		waits++
+		lock.Unlock()
+	}
+	directory_peers_wait = func() { <-up }
+	t.Cleanup(func() { directory_pause, directory_peers_wait = saved_pause, saved_wait })
+	queued := func() int {
+		return db_open("db/queue.db").integer("select count(*) from queue")
+	}
+
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		directory_startup()
+	}()
+	select {
+	case <-started:
+	case <-time.After(30 * time.Second):
+		close(up)
+		t.Fatal("THE POINT: the start waited for peers before going on to the first sync")
+	}
+	if laid := db_open("db/directory.db").integer("select count(*) from entries where peer=?", net_id); laid != count {
+		t.Errorf("THE POINT: the start laid %d of %d rows before the first sync", laid, count)
+	}
+	if n := paced(); n != 0 {
+		t.Errorf("THE POINT: the start waited out %d shares of the pace before the first sync", n)
+	}
+	if n := queued(); n != 0 {
+		t.Errorf("THE POINT: with no peers up the start queued %d broadcasts, for the queue to send at once", n)
+	}
+
+	// Peers come up: each row is announced in its share of the pace.
+	close(up)
+	deadline := time.Now().Add(30 * time.Second)
+	for paced() < count {
+		if time.Now().After(deadline) {
+			t.Fatalf("THE POINT: once peers were up %d of %d rows were announced", paced(), count)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := queued(); n != 0 {
+		t.Errorf("THE POINT: the announcements queued %d broadcasts", n)
 	}
 }
 

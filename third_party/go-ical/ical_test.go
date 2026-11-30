@@ -747,6 +747,92 @@ func TestSourcesAreReadAgainAfterAnInterval(t *testing.T) {
 	}
 }
 
+// Changed for Mochi: a zone whose rules the sources change while the process
+// runs, as a tzdata upgrade changes a country's, is read again once it has
+// been kept an interval: a zone once loaded was kept for the life of the
+// process, so its events kept the old offsets until a restart while the
+// user's own clock, read by time.LoadLocation, moved. Within the interval it
+// is not read again. The process run has $ZONEINFO from its start.
+func TestZoneRulesAreReadAgainAfterAnInterval(t *testing.T) {
+	directory := os.Getenv("MOCHI_ZONE_CHANGED")
+	if directory == "" {
+		directory = t.TempDir()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestZoneRulesAreReadAgainAfterAnInterval$", "-test.count=1", "-test.timeout=50s")
+		command.Env = append(os.Environ(), "MOCHI_ZONE_CHANGED="+directory, "ZONEINFO="+directory)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, output)
+		}
+		return
+	}
+	release := func(name string) []byte {
+		archive, err := zip.OpenReader(filepath.Join(runtime.GOROOT(), "lib", "time", "zoneinfo.zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer archive.Close()
+		for _, file := range archive.File {
+			if file.Name == name {
+				reader, err := file.Open()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				data, err := io.ReadAll(reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+		}
+		t.Fatalf("no %s in the Go release's zones", name)
+		return nil
+	}
+	const name = "Mochi/Changed"
+	path := filepath.Join(directory, "Mochi", "Changed")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, release("Europe/Berlin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	summer := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	offset := func() int {
+		location, err := loadLocation(name)
+		if err != nil {
+			t.Fatalf("loadLocation(%s): %v", name, err)
+		}
+		_, seconds := summer.In(location).Zone()
+		return seconds
+	}
+	if got := offset(); got != 2*3600 {
+		t.Fatalf("%s in summer is %d seconds from UTC, want Berlin's 7200", name, got)
+	}
+	if err := os.WriteFile(path, release("Asia/Tokyo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loads, _ := Lookups()
+	if got := offset(); got != 2*3600 {
+		t.Errorf("%s within the interval is %d seconds from UTC, want the rules it loaded with", name, got)
+	}
+	if got, _ := Lookups(); got != loads {
+		t.Errorf("%s was loaded again %d times within the interval", name, got-loads)
+	}
+	zones.Lock()
+	for spelt, z := range zones.loaded {
+		z.at = z.at.Add(-sourcesInterval)
+		zones.loaded[spelt] = z
+	}
+	zones.Unlock()
+	if got := offset(); got != 9*3600 {
+		t.Errorf("THE POINT: %s an interval on is %d seconds from UTC, want the changed rules' 32400", name, got)
+	}
+	if got, _ := Lookups(); got != loads+1 {
+		t.Errorf("%s was loaded %d times an interval on, want once", name, got-loads)
+	}
+}
+
 // Changed for Mochi: callers meeting names none holds at once, an interval
 // after the sources were read, read them once between them: the rest wait for
 // that read and answer from it.

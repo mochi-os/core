@@ -10,12 +10,27 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
+
+	sl "go.starlark.net/starlark"
 )
 
 // entity_locate_limiters are the budgets entity_locate draws on.
 func entity_locate_limiters() []*rate_limiter {
-	return []*rate_limiter{rate_limit_entity_request, rate_limit_entity_lookup, rate_limit_directory_request, rate_limit_directory_queue, rate_limit_directory_callers, rate_limit_directory_caller, rate_limit_directory_burst}
+	return []*rate_limiter{rate_limit_entity_request, rate_limit_entity_lookup, rate_limit_directory_request, rate_limit_directory_queue, rate_limit_directory_sender, rate_limit_directory_callers, rate_limit_directory_caller, rate_limit_directory_burst}
+}
+
+// entity_locate_spent is how much of key's window in limiter has been spent.
+func entity_locate_spent(limiter *rate_limiter, key string) int {
+	limiter.lock.Lock()
+	defer limiter.lock.Unlock()
+	if entry := limiter.entries[key]; entry != nil {
+		return entry.count
+	}
+	return 0
 }
 
 // entity_locate_second starts a fresh second of the server's requests, as if
@@ -71,6 +86,31 @@ func entity_locate_run(asked map[string]int, caller string, name string, n int) 
 	return count
 }
 
+// entity_locate_queue_run is entity_locate_run for the queue's requests for
+// rows sender sends.
+func entity_locate_queue_run(asked map[string]int, sender string, name string, n int) int {
+	count := 0
+	for i := range n {
+		id := entity_locate_id(name, i)
+		entity_locate_second()
+		entity_locate_queue(id, sender)
+		count += asked[id]
+	}
+	return count
+}
+
+// entity_locate_queue_all has the queue ask about n fresh entities named after
+// name for as many senders as it takes, each asking its share, and answers how
+// many were asked about.
+func entity_locate_queue_all(asked map[string]int, name string, n int) int {
+	share := rate_limit_directory_sender.limit
+	count := 0
+	for i := 0; i*share < n; i++ {
+		count += entity_locate_queue_run(asked, fmt.Sprintf("user %s%d", name, i), fmt.Sprintf("%s%d", name, i), min(share, n-i*share))
+	}
+	return count
+}
+
 // TestEntityLocateKeepsEachCallerToItsShare: every caller drew on the one
 // budget the queue drew on too, so one user, or an app passing fresh entity
 // ids as the peer to reach, took all of it at the start of every minute and
@@ -98,7 +138,7 @@ func TestEntityLocateKeepsTheQueueAndCallersApart(t *testing.T) {
 	server := rate_limit_directory_request.limit
 
 	queue := rate_limit_directory_queue.limit
-	if count := entity_locate_run(asked, "queue", "queue", server); count != queue {
+	if count := entity_locate_queue_all(asked, "queue", server); count != queue {
 		t.Errorf("THE POINT: the queue asking about %d entities was asked about %d; want its own budget of %d", server, count, queue)
 	}
 	if count := entity_locate_run(asked, "user a", "a", 1); count != 1 {
@@ -115,7 +155,7 @@ func TestEntityLocateKeepsTheQueueAndCallersApart(t *testing.T) {
 	if count != callers {
 		t.Errorf("THE POINT: callers asking about %d entities were asked about %d; want the callers' budget of %d", server, count, callers)
 	}
-	if count := entity_locate_run(asked, "queue", "queueafter", 1); count != 1 {
+	if count := entity_locate_queue_run(asked, "user after", "queueafter", 1); count != 1 {
 		t.Error("THE POINT: the callers' requests left the queue none")
 	}
 }
@@ -132,7 +172,7 @@ func TestEntityLocateKeepsToTheServerBudget(t *testing.T) {
 	queue := rate_limit_directory_queue.limit
 	share := rate_limit_directory_caller.limit
 
-	count := entity_locate_run(asked, "queue", "queue", queue)
+	count := entity_locate_queue_all(asked, "queue", queue)
 	for i := 0; queue+i*share < limit; i++ {
 		count += entity_locate_run(asked, fmt.Sprintf("user %d", i), fmt.Sprintf("caller%d", i), share)
 	}
@@ -178,13 +218,17 @@ func TestEntityLocateKeepsToTheSecond(t *testing.T) {
 		rate_limit_directory_burst.entries["server"] = &rate_limit_entry{reset: now() + 60}
 		rate_limit_directory_burst.lock.Unlock()
 	}
-	callers := []string{"queue", "user a", "user b"}
+	callers := []func(id string){
+		func(id string) { entity_locate_queue(id, "user q") },
+		func(id string) { entity_locate(id, "user a") },
+		func(id string) { entity_locate(id, "user b") },
+	}
 
 	second()
 	count := 0
 	for i := range burst + 2 {
 		id := entity_locate_id("second", i)
-		entity_locate(id, callers[i%len(callers)])
+		callers[i%len(callers)](id)
 		count += asked[id]
 	}
 	if count != burst {
@@ -193,7 +237,7 @@ func TestEntityLocateKeepsToTheSecond(t *testing.T) {
 
 	second()
 	late := entity_locate_id("second", burst)
-	entity_locate(late, callers[burst%len(callers)])
+	callers[burst%len(callers)](late)
 	if asked[late] != 1 {
 		t.Errorf("THE POINT: refused by the second, the entity was not asked about in the next: %d requests", asked[late])
 	}
@@ -303,16 +347,16 @@ func TestEntityLookupAsksAgainAfterAFewSeconds(t *testing.T) {
 	}
 
 	queued := entity_locate_id("queued", 0)
-	entity_locate(queued, "queue")
+	entity_locate_queue(queued, "user one")
 	entity_locate_age(rate_limit_entity_request, queued, 5)
 	entity_locate_second()
-	entity_locate(queued, "queue")
+	entity_locate_queue(queued, "user one")
 	if asked[queued] != 1 {
 		t.Errorf("THE POINT: the queue asked %d times about an entity within the minute, want 1", asked[queued])
 	}
 	entity_locate_age(rate_limit_entity_request, queued, 60)
 	entity_locate_second()
-	entity_locate(queued, "queue")
+	entity_locate_queue(queued, "user one")
 	if asked[queued] != 2 {
 		t.Errorf("CONTROL: the queue asked %d times about an entity a minute on, want 2", asked[queued])
 	}
@@ -371,5 +415,307 @@ func TestRemoteDialChargesTheCallingUser(t *testing.T) {
 	}
 	if asked[publisher] != 1 {
 		t.Error("THE POINT: the server's lookup of a publisher was charged to the calls made for no one")
+	}
+
+	// The same function's stream to an app nobody places, from no entity, is
+	// the server's lookup too, and the visitors' share spent above does not
+	// refuse it.
+	app := entity_locate_id("app", 0)
+	entity_locate_second()
+	if _, err := stream(context.Background(), "", app, "publisher", "version", "", nil, map[string]any{}); err == nil {
+		t.Fatal("CONTROL: a stream to an app nobody places opened")
+	}
+	if asked[app] != 1 {
+		t.Error("THE POINT: the server's stream to an app's publisher was charged to the visitors' share")
+	}
+	if spent := entity_locate_spent(rate_limit_directory_caller, "server"); spent != 2 {
+		t.Errorf("THE POINT: the server's two lookups spent %d of its share, want 2", spent)
+	}
+}
+
+// TestLookupsAskWhereAnUnplacedEntityIs: only a call naming an entity as the
+// peer to reach asked the network where it was. The ordinary call, naming it
+// as the entity with no peer, and mochi.directory.get answered "not found" and
+// asked nothing, so they went on failing until the entity's host next
+// announced it. Each asks, charged to the user the call is made for, and
+// neither asks about an entity a directory row places or one of this
+// server's own.
+func TestLookupsAskWhereAnUnplacedEntityIs(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	setup_directory_test_schema()
+	asked, _ := entity_locate_test(t)
+	users := db_open("db/users.db")
+	identity := entity_locate_id("identity", 0)
+	users.exec("insert into users (uid, username) values ('first', 'first@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'first', 'person', 'First')", identity, fingerprint(identity))
+
+	unplaced := entity_locate_id("unplaced", 0)
+	entity_locate_second()
+	if _, err := remote_dial(context.Background(), identity, unplaced, ""); err == nil {
+		t.Fatal("CONTROL: an entity nobody places was reached")
+	}
+	if asked[unplaced] != 1 {
+		t.Errorf("THE POINT: a call to an entity nobody places asked %d times where it is, want 1", asked[unplaced])
+	}
+	if spent := entity_locate_spent(rate_limit_directory_caller, "user first"); spent != 1 {
+		t.Errorf("THE POINT: the call's request spent %d of the calling user's share, want 1", spent)
+	}
+
+	// A stream (mochi.remote.stream) likewise.
+	streamed := entity_locate_id("streamed", 0)
+	entity_locate_second()
+	if _, err := stream(context.Background(), identity, streamed, "service", "event", "", nil, nil); err == nil {
+		t.Fatal("CONTROL: a stream to an entity nobody places opened")
+	}
+	if asked[streamed] != 1 {
+		t.Errorf("THE POINT: a stream to an entity nobody places asked %d times where it is, want 1", asked[streamed])
+	}
+
+	// The user's own action (principal_interactive).
+	thread := &sl.Thread{}
+	thread.SetLocal("action", &Action{})
+	thread.SetLocal("user", &User{UID: "first", Identity: &Entity{ID: identity}})
+	get := func(id string) sl.Value {
+		t.Helper()
+		entity_locate_second()
+		found, err := api_directory_get(thread, sl.NewBuiltin("mochi.directory.get", nil), sl.Tuple{sl.String(id)}, nil)
+		if err != nil {
+			t.Fatalf("mochi.directory.get: %v", err)
+		}
+		return found
+	}
+	looked := entity_locate_id("looked", 0)
+	if found := get(looked); found != sl.None {
+		t.Fatalf("CONTROL: an entity nobody places was found: %v", found)
+	}
+	if asked[looked] != 1 {
+		t.Errorf("THE POINT: mochi.directory.get of an entity nobody places asked %d times where it is, want 1", asked[looked])
+	}
+	if spent := entity_locate_spent(rate_limit_directory_caller, "user first"); spent != 3 {
+		t.Errorf("THE POINT: the lookups spent %d of the calling user's share, want 3", spent)
+	}
+
+	placed := entity_locate_id("placed", 0)
+	add_directory_location(t, placed, "peer-a", now())
+	if found := get(placed); found == sl.None {
+		t.Fatal("CONTROL: an entity a directory row places was not found")
+	}
+	if found := get(identity); found != sl.None {
+		t.Fatalf("CONTROL: an entity of this server's with no row was found: %v", found)
+	}
+	if asked[placed] != 0 || asked[identity] != 0 {
+		t.Errorf("THE POINT: asked where an entity is that a row places (%d) or that is this server's own (%d)", asked[placed], asked[identity])
+	}
+}
+
+// entity_locate_provider registers an app providing the service "provider",
+// whose open function "look" answers mochi.directory.get of the id it is
+// given, as the only installed app, and answers an app to call it from.
+func entity_locate_provider(t *testing.T) *App {
+	t.Helper()
+	if starlark_semaphore == nil {
+		starlark_semaphore = make(chan struct{}, 32)
+	}
+	timeout := starlark_default_timeout
+	starlark_default_timeout = 30 * time.Second
+	star := filepath.Join(t.TempDir(), "provider.star")
+	if err := os.WriteFile(star, []byte("def function_look(context, id):\n    return mochi.directory.get(id)\n"), 0o600); err != nil {
+		t.Fatalf("writing the providing app: %v", err)
+	}
+	av := &AppVersion{Version: "1.0", Execute: []string{star}, Services: []string{"provider"}, Functions: map[string]AppFunction{
+		"look": {Function: "function_look", Open: true},
+	}}
+	av.Architecture.Engine = "starlark"
+	av.Architecture.Version = 4
+	provider := &App{id: "provider", internal: av}
+	av.app = provider
+	saved := apps
+	apps = map[string]*App{"provider": provider}
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps = saved
+		resolution_invalidate()
+		starlark_default_timeout = timeout
+		db_purge_prefix("users")
+	})
+	return create_external_app("caller")
+}
+
+// TestDirectoryGetAsksForTheCallersOwnRequestAlone: mochi.directory.get asked
+// the network about every id nothing placed, charged to the user the call ran
+// for, and apps look up ids a stranger names - an event handler the sender of
+// a submit, a public page an id in a visitor's request, a schedule what an
+// event stored - so a stranger sending from freshly minted entities kept a
+// user's share, or the visitors' one, at nothing, and the user's own calls to
+// an entity nobody placed then asked nothing. Only a signed-in user's own
+// request asks: an action, or a service call one makes.
+func TestDirectoryGetAsksForTheCallersOwnRequestAlone(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	setup_directory_test_schema()
+	asked, _ := entity_locate_test(t)
+	caller := entity_locate_provider(t)
+	users := db_open("db/users.db")
+	identity := entity_locate_id("identity", 0)
+	users.exec("insert into users (uid, username) values ('first', 'first@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'first', 'person', 'First')", identity, fingerprint(identity))
+	if err := os.MkdirAll(filepath.Join(data_dir, "users", "first"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	user := &User{UID: "first", Identity: &Entity{ID: identity}}
+	stranger := entity_locate_id("stranger", 0)
+
+	thread := func(locals map[string]any) *sl.Thread {
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("app", caller)
+		for key, value := range locals {
+			thread.SetLocal(key, value)
+		}
+		return thread
+	}
+	// get looks up a fresh entity on thread, directly or through a service
+	// call, and answers how often the network was asked where it is.
+	get := func(thread *sl.Thread, name string, service bool) int {
+		t.Helper()
+		id := entity_locate_id(name, 0)
+		entity_locate_second()
+		var found sl.Value
+		var err error
+		if service {
+			found, err = api_service_call(thread, sl.NewBuiltin("mochi.service.call", nil), sl.Tuple{sl.String("provider"), sl.String("look"), sl.String(id)}, nil)
+		} else {
+			found, err = api_directory_get(thread, sl.NewBuiltin("mochi.directory.get", nil), sl.Tuple{sl.String(id)}, nil)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if found != sl.None {
+			t.Fatalf("CONTROL: %s found an entity nobody places: %v", name, found)
+		}
+		return asked[id]
+	}
+
+	action := map[string]any{"action": &Action{}, "user": user, "owner": user}
+	if n := get(thread(action), "action", false); n != 1 {
+		t.Errorf("CONTROL: a signed-in user's own action asked %d times where an entity is, want 1", n)
+	}
+	if n := get(thread(action), "service", true); n != 1 {
+		t.Errorf("THE POINT: a service call made from a signed-in user's own action asked %d times where an entity is, want 1", n)
+	}
+
+	refused := []struct {
+		name   string
+		locals map[string]any
+	}{
+		{"handler", map[string]any{"event": &Event{from: stranger, peer: "peer-stranger"}, "user": user, "owner": user}},
+		{"schedule", map[string]any{"event": &ScheduledEventWrapper{source: "schedule", user: user}, "user": user, "owner": user}},
+		{"visitor", map[string]any{"action": &Action{}, "owner": user}},
+	}
+	for _, c := range refused {
+		if n := get(thread(c.locals), c.name, false); n != 0 {
+			t.Errorf("THE POINT: mochi.directory.get in a %s asked %d times where an entity is, want none", c.name, n)
+		}
+		if n := get(thread(c.locals), c.name+"service", true); n != 0 {
+			t.Errorf("THE POINT: a service call made from a %s asked %d times where an entity is, want none", c.name, n)
+		}
+	}
+	if spent := entity_locate_spent(rate_limit_directory_caller, "user first"); spent != 2 {
+		t.Errorf("THE POINT: the user's share spent %d, want the 2 asked for their own action", spent)
+	}
+	if spent := entity_locate_spent(rate_limit_directory_caller, "anonymous"); spent != 0 {
+		t.Errorf("THE POINT: the visitors' share spent %d, want none", spent)
+	}
+}
+
+// TestRemoteCallsAskForTheCallersOwnRequestAlone: mochi.remote.request, its
+// stream, streams and ping forms, and mochi.stream asked the network about an
+// entity nothing placed, charged to the user the call ran for, from an event
+// handler, a schedule or an anonymous request as from the user's own action,
+// so a stranger's events naming fresh entities spent the recipient's share as
+// mochi.directory.get's did. Only a signed-in user's own request asks; the
+// server's own lookups still do (TestRemoteDialChargesTheCallingUser).
+func TestRemoteCallsAskForTheCallersOwnRequestAlone(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	setup_directory_test_schema()
+	asked, _ := entity_locate_test(t)
+	users := db_open("db/users.db")
+	identity := entity_locate_id("identity", 0)
+	users.exec("insert into users (uid, username) values ('first', 'first@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'first', 'person', 'First')", identity, fingerprint(identity))
+	user := &User{UID: "first", Identity: &Entity{ID: identity}}
+	stranger := entity_locate_id("stranger", 0)
+
+	text := func(s string) sl.Value { return sl.String(s) }
+	calls := []struct {
+		name string
+		call func(thread *sl.Thread, id string)
+	}{
+		{"mochi.remote.request", func(thread *sl.Thread, id string) {
+			api_remote_request(thread, sl.NewBuiltin("mochi.remote.request", nil), sl.Tuple{text(id), text("service"), text("event"), sl.None}, nil)
+		}},
+		{"mochi.remote.stream", func(thread *sl.Thread, id string) {
+			api_remote_stream(thread, sl.NewBuiltin("mochi.remote.stream", nil), sl.Tuple{text(id), text("service"), text("event"), sl.None}, nil)
+		}},
+		{"mochi.remote.streams", func(thread *sl.Thread, id string) {
+			ask := sl.NewDict(4)
+			ask.SetKey(text("entity"), text(id))
+			ask.SetKey(text("service"), text("service"))
+			ask.SetKey(text("event"), text("event"))
+			ask.SetKey(text("payload"), sl.None)
+			api_remote_streams(thread, sl.NewBuiltin("mochi.remote.streams", nil), sl.Tuple{sl.NewList([]sl.Value{ask})}, nil)
+		}},
+		{"mochi.remote.ping", func(thread *sl.Thread, id string) {
+			api_remote_ping(thread, sl.NewBuiltin("mochi.remote.ping", nil), sl.Tuple{text(id)}, nil)
+		}},
+		{"mochi.remote.ping naming the peer", func(thread *sl.Thread, id string) {
+			api_remote_ping(thread, sl.NewBuiltin("mochi.remote.ping", nil), sl.Tuple{text(identity), text(id)}, nil)
+		}},
+		{"mochi.stream", func(thread *sl.Thread, id string) {
+			headers := sl.NewDict(4)
+			headers.SetKey(text("from"), text(identity))
+			headers.SetKey(text("to"), text(id))
+			headers.SetKey(text("service"), text("service"))
+			headers.SetKey(text("event"), text("event"))
+			api_stream(thread, sl.NewBuiltin("mochi.stream", nil), sl.Tuple{headers, sl.None}, nil)
+		}},
+	}
+	kinds := []struct {
+		name   string
+		asks   bool
+		locals map[string]any
+	}{
+		{"action", true, map[string]any{"action": &Action{}, "user": user, "owner": user}},
+		{"handler", false, map[string]any{"event": &Event{from: stranger, peer: "peer-stranger"}, "user": user, "owner": user}},
+		{"schedule", false, map[string]any{"event": &ScheduledEventWrapper{source: "schedule", user: user}, "user": user, "owner": user}},
+		{"visitor", false, map[string]any{"action": &Action{}, "owner": user}},
+	}
+	for _, kind := range kinds {
+		// Each kind on fresh budgets, so none is refused for a share another
+		// spent.
+		entity_locate_fresh()
+		for i, c := range calls {
+			thread := &sl.Thread{Name: "test"}
+			for key, value := range kind.locals {
+				thread.SetLocal(key, value)
+			}
+			id := entity_locate_id(kind.name, i)
+			entity_locate_second()
+			c.call(thread, id)
+			switch {
+			case kind.asks && asked[id] != 1:
+				t.Errorf("CONTROL: %s in a signed-in user's own action asked %d times where an entity is, want 1", c.name, asked[id])
+			case !kind.asks && asked[id] != 0:
+				t.Errorf("THE POINT: %s in a %s asked %d times where an entity is, want none", c.name, kind.name, asked[id])
+			}
+		}
+		spent := entity_locate_spent(rate_limit_directory_caller, "user first") + entity_locate_spent(rate_limit_directory_caller, "anonymous")
+		if kind.asks && spent != len(calls) {
+			t.Errorf("CONTROL: the user's own action spent %d of the shares, want %d", spent, len(calls))
+		}
+		if !kind.asks && spent != 0 {
+			t.Errorf("THE POINT: calls in a %s spent %d of the user's or the visitors' share, want none", kind.name, spent)
+		}
 	}
 }

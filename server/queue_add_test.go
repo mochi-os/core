@@ -435,6 +435,70 @@ func TestQueueAsksWithinItsOwnBudget(t *testing.T) {
 	}
 }
 
+// TestQueueAsksWithinItsSendersShare: every queued row's request drew on the
+// queue's one budget, so one user's post fanned out to recipients nobody
+// places spent it on every pass, and another user's message to a recipient a
+// request would place in seconds was refused at each retry, backing off for up
+// to an hour. Each sending user has a share of the queue's budget, whichever
+// of the user's entities sends.
+func TestQueueAsksWithinItsSendersShare(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	db := db_open("db/queue.db")
+	asked := map[string]int{}
+	saved := entity_request
+	entity_request = func(id string) bool {
+		asked[id]++
+		return true
+	}
+	entity_locate_fresh()
+	t.Cleanup(func() {
+		entity_request = saved
+		entity_locate_fresh()
+	})
+	users := db_open("db/users.db")
+	sender := func(user string, name string) string {
+		id := entity_locate_id(name, 0)
+		users.exec("insert or ignore into users (uid, username) values (?, ?)", user, user+"@example.com")
+		users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'person', ?)", id, fingerprint(id), user, name)
+		return id
+	}
+	person, feed, other := sender("a", "person"), sender("a", "feed"), sender("b", "other")
+	// send queues a row from from to a recipient nobody places, and has its
+	// turn ask where the recipient is, answering whether it asked.
+	sent := 0
+	send := func(from string) bool {
+		sent++
+		recipient := entity_locate_id("recipient", sent)
+		root := uid()
+		if err := queue_add_direct(root, "", from, recipient, "s", "e", "", nil, nil, nil, "", 0); err != nil {
+			t.Fatalf("queue_add_direct: %v", err)
+		}
+		q, held := queue_test_load(db, root)
+		if !held {
+			t.Fatal("setup: the row is not queued")
+		}
+		entity_locate_second()
+		queue_expand_empty_target(&q)
+		return asked[recipient] == 1
+	}
+
+	share := rate_limit_directory_sender.limit
+	count := 0
+	for i := range rate_limit_directory_queue.limit {
+		// One user's fan-out, from two of the user's entities.
+		if send([]string{person, feed}[i%2]) {
+			count++
+		}
+	}
+	if count != share {
+		t.Errorf("THE POINT: one user's rows to %d recipients nobody places asked where %d of them are; want the user's share of %d", rate_limit_directory_queue.limit, count, share)
+	}
+	if !send(other) {
+		t.Error("THE POINT: one user's fan-out left another user's row no request")
+	}
+}
+
 // Retargeting a row whose message already has a copy at a live peer queues
 // every live peer the message once, through a spread cut short and retried.
 func TestQueueRetargetQueuesEachPeerOnce(t *testing.T) {

@@ -181,7 +181,7 @@ var (
 	}
 
 	// Directory requests the queue makes for an entity no directory row
-	// places: 1 per minute per entity (entity_locate). A request is a
+	// places: 1 per minute per entity (entity_locate_queue). A request is a
 	// broadcast, and every pass of the queue retries a row with no known
 	// host; once a minute asks again after a lost answer without flooding the
 	// network for an entity nobody hosts.
@@ -196,8 +196,10 @@ var (
 	// answer, and an answer can be lost - dropped by a neighbour's meter
 	// while the host asked floods withdrawals - so a minute's wait turned one
 	// lost answer into a minute of "not found" however often they tried. The
-	// caller budgets (rate_limit_directory_caller, rate_limit_directory_callers)
-	// and the server's bound the flood.
+	// host holding the entity answers as often (rate_limit_directory_answer),
+	// so a request asked again brings the answer again. The caller budgets
+	// (rate_limit_directory_caller, rate_limit_directory_callers) and the
+	// server's bound the flood.
 	rate_limit_entity_lookup = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1,
@@ -205,7 +207,7 @@ var (
 	}
 
 	// Directory requests across every entity: 60 per minute for the whole
-	// server, one key (entity_locate). The per-entity limit above leaves N
+	// server, one key (entity_locate_within). The per-entity limit above leaves N
 	// recipients nobody places - a fan-out to subscribers whose directory rows
 	// aged out - N floods on every retry, and neighbours meter this server's
 	// application plane, its own announcements included, at 20 a second. The
@@ -218,7 +220,7 @@ var (
 	}
 
 	// Directory requests across every entity in any one second: 4 for the
-	// whole server, one key (entity_locate), beside the 60 a minute above,
+	// whole server, one key (entity_locate_within), beside the 60 a minute above,
 	// which one pass of the queue over a fan-out could otherwise send in a
 	// second. The 4 are this host's requests in the sum of what it originates
 	// on the application plane (directory_republish_rate). A request refused
@@ -232,11 +234,21 @@ var (
 	}
 
 	// The queue's directory requests, for rows whose recipient no directory
-	// row places: 40 per minute, one key (entity_locate), leaving the callers
-	// at least 20 of the server's 60.
+	// row places: 40 per minute, one key (entity_locate_queue), leaving the
+	// callers at least 20 of the server's 60.
 	rate_limit_directory_queue = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   40,
+		window:  60,
+	}
+
+	// Each sender's share of the queue's directory requests: 10 per minute,
+	// keyed on the user the row's sending entity is one of (entity_caller),
+	// so one user's fan-out to recipients no directory row places cannot
+	// spend every sender's share and hold back the first deliveries of all.
+	rate_limit_directory_sender = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   10,
 		window:  60,
 	}
 
@@ -258,18 +270,22 @@ var (
 		window:  60,
 	}
 
-	// Answers to directory requests: 1 per minute per local entity. The answer
-	// is a broadcast, which reaches every server that asked before it; one
-	// asking after it within the minute waits for a fresh window.
+	// Answers to directory requests: 1 per local entity in the window a caller
+	// asks again after (rate_limit_entity_lookup). The answer is a broadcast,
+	// which reaches every server that asked before it; one asking after it
+	// within the window waits for a fresh one. A window as long as a minute
+	// refused every request asked again after an answer was lost, so the lost
+	// answer meant a minute of "not found" and each request asked again a
+	// wasted flood. The server's budget below bounds what the requests cost.
 	rate_limit_directory_answer = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   1,
-		window:  60,
+		window:  rate_limit_entity_lookup.window,
 	}
 
 	// Answers to directory requests across every local entity: 4 a second for
 	// the whole server, one key. The per-entity limit above leaves a peer
-	// asking after each of N public entities N broadcasts a minute, and the
+	// asking after each of N public entities N broadcasts a window, and the
 	// requests reach this server at up to 20 a second a neighbour, the meter
 	// neighbours hold its application plane to. A second's window rather than
 	// a minute's, which those requests would spend in its first seconds; the 4
@@ -1260,6 +1276,7 @@ func ratelimit_sweep() {
 	rate_limit_directory_request.cleanup()
 	rate_limit_directory_burst.cleanup()
 	rate_limit_directory_queue.cleanup()
+	rate_limit_directory_sender.cleanup()
 	rate_limit_directory_callers.cleanup()
 	rate_limit_directory_caller.cleanup()
 	rate_limit_directory_answer.cleanup()

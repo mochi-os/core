@@ -4232,6 +4232,44 @@ func TestIntervalPastTheYears(t *testing.T) {
 	}
 }
 
+// Changed for Mochi: an interval short of the years steps by itself on every
+// build: on a 32-bit one a SECONDLY interval of ten years was held to eight
+// and a half, as if it stepped past the year 9999. One that int arithmetic
+// there cannot step by, and that recurs before the year 9999, is refused; one
+// that steps past the years answers its start alone.
+func TestIntervalWithinTheYears(t *testing.T) {
+	start := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+	decade := 10 * 365 * 24 * 60 * 60
+	got, _ := rruleWalk(t, "every ten years of seconds", ROption{Freq: SECONDLY, Interval: decade, Count: 3, Dtstart: start}, 100000)
+	want := []time.Time{start, start.Add(time.Duration(decade) * time.Second), start.Add(2 * time.Duration(decade) * time.Second)}
+	if !timesEqual(got, want) {
+		t.Errorf("THE POINT: every ten years of seconds = %v, want %v", got, want)
+	}
+	// A rule with no UNTIL ends about 290 years after its start (see
+	// Until), so the longer interval is a century.
+	century := 100 * 365 * 24 * 60
+	got, _ = rruleWalk(t, "every century of minutes", ROption{Freq: MINUTELY, Interval: century, Count: 2, Dtstart: start}, 100000)
+	if len(got) != 2 || !got[1].Equal(time.Unix(start.Unix()+int64(century)*60, 0)) {
+		t.Errorf("every century of minutes = %v", got)
+	}
+	if math.MaxInt >= 1<<40 {
+		return
+	}
+	// A 32-bit build only from here.
+	for _, freq := range []Frequency{MINUTELY, SECONDLY} {
+		if _, err := NewRRule(ROption{Freq: freq, Interval: math.MaxInt, Dtstart: start}); err == nil {
+			t.Errorf("%v every %d: taken, want refused", freq, math.MaxInt)
+		}
+	}
+	for _, freq := range []Frequency{YEARLY, MONTHLY, WEEKLY, DAILY, HOURLY} {
+		name := fmt.Sprintf("%v every %d", freq, math.MaxInt)
+		got, _ := rruleWalk(t, name, ROption{Freq: freq, Interval: math.MaxInt, Dtstart: start}, 100000)
+		if len(got) != 1 || got[0] != start {
+			t.Errorf("%s: occurrences %v, want the start alone", name, got)
+		}
+	}
+}
+
 // Changed for Mochi: each day a period examines is a step, so a rule whose
 // days all fail its filters spends its steps a day at a time and ends, where
 // a yearly one spent one step a year, and a bounded walk that never matched

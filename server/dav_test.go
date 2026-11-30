@@ -1871,6 +1871,24 @@ func TestDavListingReadsContentByPage(t *testing.T) {
 		}
 	}
 
+	// A collection of more pages than the request's call budget is read
+	// whole: the pages read the one collection its names call listed, where
+	// a listing past 49,800 objects was refused with a 503 that one call
+	// answered before paging.
+	many := (dav_calls_maximum + 2) * dav_page
+	fake = new_dav_fake_app("main")
+	for i := 0; i < many; i++ {
+		name := fmt.Sprintf("e%05d", i)
+		fake.objects["main"][name] = map[string]any{"name": name, "etag": "e", "updated": int64(1), "ics": dav_test_event}
+	}
+	b, record = dav_test_backend(t, "caldav", fake, "PROPFIND", collection, propfind)
+	if list, err := b.ListCalendarObjects(ctx, collection, nil); err != nil || len(list) != many {
+		t.Errorf("THE POINT: a listing of %d objects, %d pages: %d objects, %v", many, dav_calls_maximum+2, len(list), err)
+	}
+	if len(record.names) != dav_calls_maximum+3 {
+		t.Errorf("a listing of %d pages made %d app calls, want the names and each page", dav_calls_maximum+2, len(record.names))
+	}
+
 	// A collection larger than an answer may hold is refused having read no
 	// more than the page that filled it.
 	large := dav_test_large_event(1 << 20)

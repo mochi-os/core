@@ -236,6 +236,18 @@ func (e *Entity) delete() {
 // it, in which case the network is asked where it is for caller, the key its
 // request is charged to (entity_locate).
 func entity_peer(id string, caller string) string {
+	if peer := entity_placed(id); peer != "" {
+		return peer
+	}
+
+	// Not found. Ask the network where it is and return failure.
+	entity_locate(id, caller)
+	return ""
+}
+
+// entity_placed is the peer an entity is at, or "" when no directory row
+// places it: entity_peer without the ask.
+func entity_placed(id string) string {
 	// Check if local
 	var e Entity
 	if db_open("db/users.db").scan(&e, "select * from entities where id=?", id) {
@@ -250,15 +262,13 @@ func entity_peer(id string, caller string) string {
 			return peer
 		}
 	}
-
-	// Not found. Ask the network where it is and return failure.
-	entity_locate(id, caller)
 	return ""
 }
 
 // entity_caller is the caller a directory request made for from, an entity of
-// this server's, is charged to (entity_locate): the user the entity is one of,
-// "anonymous" for no entity at all, as for a visitor not signed in.
+// this server's, is charged to (entity_locate), or the sender a queue row from
+// it is (entity_locate_queue): the user the entity is one of, "anonymous" for
+// no entity at all, as for a visitor not signed in.
 func entity_caller(from string) string {
 	if from == "" {
 		return "anonymous"
@@ -271,25 +281,35 @@ func entity_caller(from string) string {
 }
 
 // entity_locate asks the network where an entity is held (entity_request) for
-// caller: "queue" for the queue's retries, otherwise the key entity_caller
-// gives, or "server" for the server's own lookups. It asks at most once a
-// minute an entity for the queue (rate_limit_entity_request) and once every
-// five seconds for anyone else (rate_limit_entity_lookup), whose answer
-// someone waits on, within the caller's budgets - the queue's own, or the
-// caller's and every caller's together - and the whole server's, a minute's
+// caller - the key entity_caller gives, or "server" for the server's own
+// lookups - whose answer someone waits on: at most once every five seconds an
+// entity (rate_limit_entity_lookup), within the caller's share and every
+// caller's together (rate_limit_directory_caller, rate_limit_directory_callers)
+// and the whole server's (entity_locate_within).
+func entity_locate(id string, caller string) {
+	entity_locate_within(id, []rate_limit_charge{{rate_limit_entity_lookup, id}, {rate_limit_directory_caller, caller}, {rate_limit_directory_callers, "callers"}})
+}
+
+// entity_locate_queue asks the same for the queue's retries of a row sender
+// sends - the key entity_caller gives the row's sending entity - to a
+// recipient no directory row places: at most once a minute an entity
+// (rate_limit_entity_request), within the sender's share and every sender's
+// together (rate_limit_directory_sender, rate_limit_directory_queue), so one
+// sender's fan-out to recipients nobody places leaves the others theirs, and
+// the whole server's (entity_locate_within).
+func entity_locate_queue(id string, sender string) {
+	entity_locate_within(id, []rate_limit_charge{{rate_limit_entity_request, id}, {rate_limit_directory_sender, sender}, {rate_limit_directory_queue, "queue"}})
+}
+
+// entity_locate_within asks the network where an entity is held within
+// charges, a source's budgets, and the whole server's, a minute's
 // (rate_limit_directory_request) and a second's (rate_limit_directory_burst),
 // so no one source spends another's and no pass of the queue floods. Refused
 // by a budget, or with the request not gone out (too few peers to flood it
 // to), every turn it took is given back, and the entity is asked about at its
 // caller's next try - a queue row's next retry (queue_next_retry), an app's
-// next call - rather than a minute after it.
-func entity_locate(id string, caller string) {
-	var charges []rate_limit_charge
-	if caller == "queue" {
-		charges = []rate_limit_charge{{rate_limit_entity_request, id}, {rate_limit_directory_queue, caller}}
-	} else {
-		charges = []rate_limit_charge{{rate_limit_entity_lookup, id}, {rate_limit_directory_caller, caller}, {rate_limit_directory_callers, "callers"}}
-	}
+// next call - rather than a window after it.
+func entity_locate_within(id string, charges []rate_limit_charge) {
 	charges = append(charges, rate_limit_charge{rate_limit_directory_request, "server"}, rate_limit_charge{rate_limit_directory_burst, "server"})
 	if rate_limit_take(charges) && !entity_request(id) {
 		rate_limit_refund(charges)

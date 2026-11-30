@@ -778,6 +778,22 @@ var (
 func stream(ctx context.Context, from string, to string, service string, event string, from_app string, services []string, content any) (*Stream, error) {
 	peers := entity_peers_failover_for(from, to)
 	if len(peers) == 0 {
+		// Nothing places it: ask the network where it is, charged to the user
+		// the stream is opened for, as remote_dial does, so a stream opened
+		// again once the answer has come reaches it. A stream from no entity
+		// is the server's own (app_publisher_open): mochi.stream's from is an
+		// entity its user holds (stream_headers_validate), so no visitor's
+		// stream is one, and the lookup is charged to the server's share, as
+		// the same function's lookup of a publisher entity is. A call an app
+		// makes for no signed-in user's own request asks nothing
+		// (remote_quieted).
+		if valid(to, "entity") && !remote_quiet(ctx) {
+			caller := "server"
+			if from != "" {
+				caller = entity_caller(from)
+			}
+			entity_locate(to, caller)
+		}
 		return nil, fmt.Errorf("stream unable to determine location of entity %q", to)
 	}
 

@@ -226,19 +226,52 @@ func remote_reach(ctx context.Context, candidates []string) string {
 
 // Connect to a remote entity, returning the peer ID. An explicit `peer` (libp2p
 // or entity id) is resolved once and used; otherwise each location from
-// entity_peers_failover is tried in order, same policy as stream().
+// entity_peers_failover is tried in order, same policy as stream(). An entity
+// nothing places is asked after on the network (entity_locate), either way,
+// and the call fails.
 func remote_connect(from string, entity_id string, peer string) (string, error) {
 	return remote_dial(context.Background(), from, entity_id, peer)
 }
 
-// remote_dial is remote_connect giving up once ctx ends.
+// remote_quiet_context is the context key that marks a call made for no
+// signed-in user's own request (remote_quieted).
+type remote_quiet_context struct{}
+
+// remote_quieted is ctx for a call an app makes on t, marked, when the call
+// serves no signed-in user's own request (principal_interactive), so that
+// neither remote_dial nor stream asks the network where an entity nothing
+// places is. An event handler runs as its recipient on ids a sender chose, a
+// schedule on what was stored, often from remote input, and an anonymous
+// request on what a visitor chose, and their asks would let a stranger spend
+// the user's share, or the visitors' one, and refuse their own lookups. The
+// server's own lookups (app_publisher_open) carry no mark and ask.
+func remote_quieted(ctx context.Context, t *sl.Thread) context.Context {
+	if principal_interactive(t) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, remote_quiet_context{}, true)
+}
+
+// remote_quiet reports whether ctx is marked to ask the network nothing
+// (remote_quieted).
+func remote_quiet(ctx context.Context) bool {
+	quiet, _ := ctx.Value(remote_quiet_context{}).(bool)
+	return quiet
+}
+
+// remote_dial is remote_connect giving up once ctx ends, and asking the
+// network nothing when ctx is marked quiet (remote_quieted).
 func remote_dial(ctx context.Context, from string, entity_id string, peer string) (string, error) {
 	if peer != "" {
 		// If peer is an entity ID, resolve it first (single shot —
 		// caller asked for that specific entity's location). A request to the
 		// network for it is charged to the user the call is made for.
 		if valid(peer, "entity") {
-			peer = entity_peer(peer, entity_caller(from))
+			if remote_quiet(ctx) {
+				peer = entity_placed(peer)
+			} else {
+				peer = entity_peer(peer, entity_caller(from))
+			}
 			if peer == "" {
 				return "", fmt.Errorf("entity not found in directory")
 			}
@@ -255,6 +288,12 @@ func remote_dial(ctx context.Context, from string, entity_id string, peer string
 	// user's learned rows) and try peers in failover order.
 	peers := entity_peers_failover_for(from, entity_id)
 	if len(peers) == 0 {
+		// Nothing places it: ask the network where it is, charged to the user
+		// the call is made for as with a peer naming it above, so a call made
+		// again once the answer has come reaches it.
+		if valid(entity_id, "entity") && !remote_quiet(ctx) {
+			entity_locate(entity_id, entity_caller(from))
+		}
 		return "", fmt.Errorf("entity not found in directory")
 	}
 	if p := remote_reach(ctx, peers); p != "" {
@@ -318,7 +357,7 @@ func api_remote_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 
 	// Connect to remote
-	peer, err := remote_connect(user.Identity.ID, entity_id, peer)
+	peer, err := remote_dial(remote_quieted(context.Background(), t), user.Identity.ID, entity_id, peer)
 	if err != nil {
 		return sl_encode(map[string]any{"error": err.Error(), "code": 502, "transport": true}), nil
 	}
@@ -401,7 +440,7 @@ func api_remote_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		caller = user.Identity.ID
 	}
 
-	s, err := remote_open(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), caller, entity_id, peer, service, event, from_app, services, sl_decode(payload), false)
+	s, err := remote_open(remote_quieted(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), t), caller, entity_id, peer, service, event, from_app, services, sl_decode(payload), false)
 	if err != nil {
 		return sl.None, nil
 	}
@@ -552,7 +591,7 @@ func remote_together(t *sl.Thread, asks []remote_ask, limit time.Duration, use f
 		caller = user.Identity.ID
 	}
 
-	ctx, cancel := context.WithCancel(context.WithValue(thread_context(t), remote_payer_context{}, remote_caller(t)))
+	ctx, cancel := context.WithCancel(remote_quieted(context.WithValue(thread_context(t), remote_payer_context{}, remote_caller(t)), t))
 	defer cancel()
 	var lock sync.Mutex
 	results := make([]any, len(asks))
@@ -764,7 +803,7 @@ func api_remote_ping(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}
 
 	// Try to connect
-	peer, err := remote_connect(caller, entity_id, peer)
+	peer, err := remote_dial(remote_quieted(context.Background(), t), caller, entity_id, peer)
 	if err != nil {
 		return sl_encode(map[string]any{"reachable": false, "error": err.Error()}), nil
 	}

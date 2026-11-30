@@ -67,12 +67,17 @@ type encryption_matrix struct {
 	helper  *verificationhelper.VerificationHelper
 
 	// lock holds the device while it takes what was sent to it, so a hosted
-	// device's deliveries are read once.
+	// device's deliveries are read once. Every sync the machine processes
+	// (ProcessSyncResponse, through the syncer) is processed under it, by
+	// poll and sync, and the machine saves its account there unguarded:
+	// after taking an Olm session's first message, and in sharing new
+	// one-time keys. So what else saves the account holds it too
+	// (backup_version_set).
 	lock sync.Mutex
 	// versioning holds the version of the account's key backup the machine
 	// keeps in a field of its own, unguarded: a restore and a recovery set
 	// it on an app's action while the backup of new room keys reads it on
-	// the sync's goroutine (backup_version).
+	// another (backup_version).
 	versioning sync.Mutex
 	// The verifications under way, as the apps are shown them, and those in
 	// rooms this device takes part in: one it asked for or accepted. guard
@@ -2048,8 +2053,13 @@ func (d *encryption_matrix) backup_version() id.KeyBackupVersion {
 }
 
 // backup_version_set records the version of the account's key backup the
-// device puts room keys in, under versioning.
+// device puts room keys in, under versioning, and saves the account with it
+// under lock, where the syncs save it: one saving it beside a sync would
+// pickle the Olm account while the sync changes it, and the sync's save,
+// having read the version before, could land after this one and keep none.
 func (d *encryption_matrix) backup_version_set(ctx context.Context, version id.KeyBackupVersion) {
+	d.lock.Lock()
+	defer d.lock.Unlock()
 	d.versioning.Lock()
 	defer d.versioning.Unlock()
 	d.machine.SetKeyBackupVersion(ctx, version)

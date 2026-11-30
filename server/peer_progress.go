@@ -103,7 +103,7 @@ var (
 // and acks left unread meanwhile time frames out and stall the peer again. One
 // runs at a time a peer; asked again while it runs, it runs once more after it,
 // for rows a stall in between deferred behind where it had reached. A stall
-// still standing stops it at its next batch (queue_resurrect_peer).
+// still standing stops it before its next write (queue_resurrect_peer).
 func peer_resurrect(id string) {
 	peer_resurrections_lock.Lock()
 	if _, running := peer_resurrections[id]; running {

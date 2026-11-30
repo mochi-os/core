@@ -1347,6 +1347,41 @@ func TestEncryptionMatrixRecovery(t *testing.T) {
 	}
 }
 
+// TestEncryptionBackupVersionWaitsForASync: the key backup's version was set
+// under a lock of its own, which only core's readers of the version took, but
+// the machine saves the account it is a field of from a sync too - after
+// taking an Olm session's first message, and in sharing new one-time keys -
+// so a recovery beside a sync pickled the Olm account while the sync changed
+// it, and the sync's save, holding the version it had read before, could
+// land after the recovery's and keep none. A sync is processed holding the
+// device (poll, sync), and the version is set holding it too.
+func TestEncryptionBackupVersionWaitsForASync(t *testing.T) {
+	_, _, _, _, ad, _ := encryption_pair(t)
+	ctx := context.Background()
+
+	// A sync is under way.
+	ad.lock.Lock()
+	set := make(chan struct{})
+	go func() {
+		defer close(set)
+		ad.backup_version_set(ctx, "7")
+	}()
+	select {
+	case <-set:
+		t.Error("THE POINT: the key backup's version was set, and the account saved, beside a sync")
+	case <-time.After(time.Second):
+	}
+	ad.lock.Unlock()
+	select {
+	case <-set:
+	case <-time.After(30 * time.Second):
+		t.Fatal("CONTROL: the version was not set once the sync was done")
+	}
+	if version := ad.backup_version(); version != "7" {
+		t.Errorf("CONTROL: the key backup's version is %q, want 7", version)
+	}
+}
+
 // TestEncryptionMatrixVerification: a device without the account's
 // cross-signing keys verifies nobody, asking or accepting, until recovery is
 // set up; then alice asks root to compare emoji in their room, root is

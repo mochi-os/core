@@ -1702,10 +1702,14 @@ func queue_defer_target(target string, until int64) {
 // set, but the rows held behind earlier ones of their streams, called from
 // peer_connect so a reviving peer's backlog drains at once instead of waiting
 // out the deferred next_retry, and once a stalled peer acks again
-// (peer_resurrect). A peer that is stalled stops it at its next batch: a stall
-// puts the peer's backlog off to the end of its window (queue_screen), and a
-// resurrection going on would walk onto those rows and make them due again.
-// A reconnect leaves a stall standing, so a stalled peer reconnecting has none
+// (peer_resurrect). A peer that is stalled stops it before its next write: a
+// stall puts the peer's backlog off to the end of its window (queue_screen),
+// and a resurrection going on would walk onto those rows and make them due
+// again. Each write checks for a stall under queue_resurrecting, which putting
+// a stalled peer's backlog off holds too, so a stall that opens while a batch
+// is read either is found by the batch's write, which then makes nothing due,
+// or puts the backlog off after it, the rows the write made due among it. A
+// reconnect leaves a stall standing, so a stalled peer reconnecting has none
 // of its rows brought back; the ack that clears the stall brings them.
 func queue_resurrect_peer(target string) {
 	if target == "" {
@@ -1718,7 +1722,7 @@ func queue_resurrect_peer(target string) {
 	// waited for. Attempts stay — if the peer is back but deliveries
 	// still fail, the first failure re-parks instead of re-grinding. Revived
 	// first, so the rows behind them stay held.
-	for !peer_is_stalled(target) && queue_batch_exec(db, "queue resurrect parked", queue_revive_query, t, target, queue_batch) == queue_batch {
+	for queue_resurrect_write(db, target, "queue resurrect parked", queue_revive_query, t, target, queue_batch) == queue_batch {
 	}
 	// A row held behind an earlier row of its stream stays held: the earlier
 	// one lets it go when it is settled (queue_advance). A held row stays in
@@ -1743,7 +1747,9 @@ func queue_resurrect_peer(target string) {
 			for _, b := range batch {
 				values = append(values, b.ID)
 			}
-			queue_batch_exec(db, "queue resurrect peer", queue_resurrect_query(len(batch)), append(values, t)...)
+			if queue_resurrect_write(db, target, "queue resurrect peer", queue_resurrect_query(len(batch)), append(values, t)...) < 0 {
+				break
+			}
 			if int64(len(batch)) < queue_batch {
 				break
 			}
@@ -1751,6 +1757,24 @@ func queue_resurrect_peer(target string) {
 		}
 	}
 	queue_wake()
+}
+
+// queue_resurrecting holds a write bringing a batch of a peer's backlog back
+// (queue_resurrect_write) and the putting off of a stalled peer's backlog
+// (queue_screen) to one at a time.
+var queue_resurrecting sync.Mutex
+
+// queue_resurrect_write runs one of queue_resurrect_peer's batch writes on
+// target's rows, answering the rows it changed, or -1, changing none, when
+// target is stalled: checked under queue_resurrecting, so no stall's putting
+// off of the backlog comes between the check and the write.
+func queue_resurrect_write(db *DB, target string, context string, query string, values ...any) int64 {
+	queue_resurrecting.Lock()
+	defer queue_resurrecting.Unlock()
+	if peer_is_stalled(target) {
+		return -1
+	}
+	return queue_batch_exec(db, context, query, values...)
 }
 
 // queue_revive_query brings a batch of a target's parked rows back to pending.
@@ -1862,14 +1886,15 @@ func queue_fail(id string, err string) {
 // (queue_spread), and then dropped, since the copies carry its message. A
 // spread cut short by queue.db leaves the row for its next turn, which queues
 // only the copies still missing. With no peer found it asks the network where
-// the recipient is (entity_locate), at most once a minute an entity and within
-// the queue's budget and the server's, rather than wait for its host's next
-// announcement or the five-minute directory sync.
+// the recipient is (entity_locate_queue), at most once a minute an entity and
+// within the sender's share of the queue's budget and the server's, rather
+// than wait for its host's next announcement or the five-minute directory
+// sync.
 func queue_expand_empty_target(q *QueueEntry) {
 	peers := entity_peers_for(q.FromEntity, q.ToEntity)
 	if len(peers) == 0 {
 		if q.ToEntity != "" {
-			entity_locate(q.ToEntity, "queue")
+			entity_locate_queue(q.ToEntity, entity_caller(q.FromEntity))
 		}
 		return
 	}
@@ -2532,7 +2557,13 @@ func queue_screen(db *DB, udb *DB, q *QueueEntry) bool {
 		if until <= now() {
 			until = now() + peer_stall_window
 		}
-		queue_defer_target(q.Target, until)
+		// Not beside a resurrection's write, which would make due again
+		// what this puts off (queue_resurrect_write).
+		func() {
+			queue_resurrecting.Lock()
+			defer queue_resurrecting.Unlock()
+			queue_defer_target(q.Target, until)
+		}()
 		return true
 	}
 	return false

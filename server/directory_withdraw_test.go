@@ -543,3 +543,253 @@ func TestDirectoryWithdrawalsOfAPrivateEntity(t *testing.T) {
 		t.Errorf("THE POINT: the withdrawal of an entity listed again went out after its new row: %v", network.sent)
 	}
 }
+
+// TestDirectoryWithdrawalsLeaveAnEntityListedAgain: the sender read a page of
+// withdrawals and sent each in its turn, a record taken back since by the
+// entity's being listed again among them, so an entity made private and public
+// again within a second had its new row deleted from every peer by the
+// withdrawal arriving after it, and stayed unlisted for up to an hour. The
+// record is read again, and the withdrawal sent, under the lock the entity's
+// row is laid under.
+func TestDirectoryWithdrawalsLeaveAnEntityListedAgain(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 2)
+	network := withdrawals_test_stand_in(t)
+	first, again := &entities[0], &entities[1]
+	for _, e := range []*Entity{first, again} {
+		if err := entity_privacy_set(e, "private"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directory := db_open("db/directory.db")
+	directory.exec("update withdrawals set time=time-1 where entity=?", first.ID)
+
+	// Once the sender has read the page and sent the first withdrawal, the
+	// second entity is made public again, in the same second as its record.
+	pause := directory_pause
+	directory_pause = func(wait time.Duration) {
+		pause(wait)
+		if len(network.sent) == 1 && again.Privacy == "private" {
+			if err := entity_privacy_set(again, "public"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	directory_withdrawals_send()
+	if !withdrawals_test_listed(again.ID) {
+		t.Fatal("CONTROL: the entity made public again is not listed")
+	}
+	if !slices.Equal(network.sent, []string{first.ID}) {
+		t.Errorf("THE POINT: the sender broadcast %d withdrawals, the one of an entity listed again since it read the record among them; want only the first's", len(network.sent))
+	}
+	if waiting := withdrawals_test_waiting(t); len(waiting) != 0 {
+		t.Errorf("withdrawals still recorded: %v", waiting)
+	}
+}
+
+// TestEntryDeleteSelfLeavesAPublicEntityListed: the ghost withdrawal and the
+// sweep of this host's rows decided an entity was gone or private before the
+// lock its row is laid under, so one restored or made public in between had
+// the row just laid removed and a withdrawal recorded, and the entity was
+// public but unlisted. The entity is read again where its row is removed.
+func TestEntryDeleteSelfLeavesAPublicEntityListed(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 2)
+	withdrawals_test_stand_in(t)
+	public, gone := entities[0], entities[1]
+	db_open("db/users.db").exec("delete from entities where id=?", gone.ID)
+
+	// Each found its entity gone; one was restored, its row laid, since.
+	entry_delete_self(public.ID)
+	entry_delete_self(gone.ID)
+	if !withdrawals_test_listed(public.ID) {
+		t.Error("THE POINT: a public entity's row was withdrawn")
+	}
+	if waiting := withdrawals_test_waiting(t); !slices.Equal(waiting, []string{gone.ID}) {
+		t.Errorf("THE POINT: withdrawals recorded for %v, want the gone entity's alone", waiting)
+	}
+	if withdrawals_test_listed(gone.ID) {
+		t.Error("CONTROL: the gone entity's row is still listed")
+	}
+}
+
+// TestDirectoryWithdrawalsGoOnPastOneRecordedAgain: a withdrawal recorded
+// again in the second one was just sent - a ghost echo of the row, an entity
+// made private, public and private again - looked like one sent whose record
+// had not gone: the sender warned the administrator and stopped the round,
+// leaving every withdrawal behind it waiting. A round takes each record once,
+// and one recorded again goes in the next.
+func TestDirectoryWithdrawalsGoOnPastOneRecordedAgain(t *testing.T) {
+	setup_directory_test(t)
+	network := withdrawals_test_stand_in(t)
+	directory := db_open("db/directory.db")
+	first, later := withdraw_test_entity(t), withdraw_test_entity(t)
+	when := now() - 100
+	directory.exec("insert into withdrawals (entity, time) values (?, ?)", first, when)
+
+	// As the first goes, it is recorded again in its second, and another
+	// behind it.
+	pause := directory_pause
+	directory_pause = func(wait time.Duration) {
+		pause(wait)
+		if len(network.sent) == 1 {
+			directory.exec("insert into withdrawals (entity, time) values (?, ?)", first, when)
+			directory.exec("insert into withdrawals (entity, time) values (?, ?)", later, when+1)
+		}
+	}
+	directory_withdrawals_send()
+	if !slices.Equal(network.sent, []string{first, later}) {
+		t.Errorf("THE POINT: the round sent %d withdrawals; want the first's, then the one recorded behind it", len(network.sent))
+	}
+	if waiting := withdrawals_test_waiting(t); !slices.Equal(waiting, []string{first}) {
+		t.Fatalf("THE POINT: the withdrawal recorded again is not waiting for the next round: %v", waiting)
+	}
+	directory_withdrawals_send()
+	if !slices.Equal(network.sent, []string{first, later, first}) {
+		t.Errorf("THE POINT: the next round sent %v, want the withdrawal recorded again", network.sent[2:])
+	}
+	if waiting := withdrawals_test_waiting(t); len(waiting) != 0 {
+		t.Errorf("withdrawals still recorded: %v", waiting)
+	}
+}
+
+// withdrawals_test_queued is how many publishes of an entity's directory row
+// wait in the queue.
+func withdrawals_test_queued(queue *DB, id string) int {
+	return queue.integer("select count(*) from queue where type='broadcast' and from_entity=? and service='directory' and event='publish'", id)
+}
+
+// TestEntryDeleteSelfDropsAQueuedPublish: an entity's row published while no
+// peers were up (an entity created, renamed or made public) waited in the
+// queue, and an entity made private meanwhile had its withdrawal go out first,
+// since the withdrawal sender tries again every minute and the queue backs
+// off further: the late publish then listed the private entity on every peer
+// for up to 30 days. The withdrawal takes the queued publish with it.
+func TestEntryDeleteSelfDropsAQueuedPublish(t *testing.T) {
+	setup_directory_test(t)
+	queue := setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 2)
+	withdrawals_test_stand_in(t)
+	private, other := &entities[0], &entities[1]
+
+	// Renamed while no peers are up: each publish waits in the queue.
+	for _, e := range []*Entity{private, other} {
+		if err := entity_name_set(e, e.Name+" renamed"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A broadcast of the entity's that is not its directory row.
+	if err := queue_add_broadcast(uid(), private.ID, "", "feeds", "post", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if withdrawals_test_queued(queue, private.ID) != 1 || withdrawals_test_queued(queue, other.ID) != 1 {
+		t.Fatalf("CONTROL: publishes queued with no peers up: %d and %d, want 1 each", withdrawals_test_queued(queue, private.ID), withdrawals_test_queued(queue, other.ID))
+	}
+
+	if err := entity_privacy_set(private, "private"); err != nil {
+		t.Fatal(err)
+	}
+	if n := withdrawals_test_queued(queue, private.ID); n != 0 {
+		t.Errorf("THE POINT: %d publishes of the row of an entity made private wait to go out after its withdrawal", n)
+	}
+	if waiting := withdrawals_test_waiting(t); !slices.Equal(waiting, []string{private.ID}) {
+		t.Errorf("CONTROL: withdrawals recorded for %v, want the private entity's", waiting)
+	}
+	if withdrawals_test_queued(queue, other.ID) != 1 {
+		t.Error("another entity's queued publish went with the withdrawal")
+	}
+	if n := queue.integer("select count(*) from queue where from_entity=? and service='feeds'", private.ID); n != 1 {
+		t.Errorf("the entity's other broadcasts went with its row's publish: %d left, want 1", n)
+	}
+}
+
+// TestEntryStoreWithdrawsAnEchoOfAPrivateEntity: a row naming this host for an
+// entity it holds was dropped without a withdrawal whenever the entity existed,
+// so one made private whose announcement reached peers after its withdrawal -
+// a publish queued while no peers were up, or two floods delivered out of
+// order - stayed listed on them until the row aged out, though their syncs
+// echoed it back here. An echo of a private entity's row is withdrawn as a
+// gone entity's is.
+func TestEntryStoreWithdrawsAnEchoOfAPrivateEntity(t *testing.T) {
+	create_test_directory_db(t)
+
+	private, key := withdraw_test_signer(t)
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username) values ('u-private', 'private@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name, privacy) values (?, '', ?, 'u-private', 'person', 'Private', 'private')", private, fingerprint(private))
+
+	if entry_store(withdraw_test_row(t, private, key), "sync") {
+		t.Error("self-row echo must not be stored")
+	}
+	if waiting := withdrawals_test_waiting(t); !slices.Equal(waiting, []string{private}) {
+		t.Errorf("THE POINT: an echo of a private entity's row recorded withdrawals for %v, want the entity's", waiting)
+	}
+}
+
+// TestDirectoryRelistingPassesTheWithdrawalSent: an entity made public again
+// in the second its withdrawal went out was laid at the withdrawal's own time,
+// and a peer deletes the rows a withdrawal names up to its time
+// (directory_delete_event), in whichever order the two floods reach it:
+// wherever the withdrawal came second the new row went, and the entity was
+// public but unlisted there until the next hourly republish. The row is laid
+// past the last withdrawal sent for the entity.
+func TestDirectoryRelistingPassesTheWithdrawalSent(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 2)
+	network := withdrawals_test_stand_in(t)
+	again, late := &entities[0], &entities[1]
+	for _, e := range []*Entity{again, late} {
+		if err := entity_privacy_set(e, "private"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One recorded two seconds on stands for the same second whichever second
+	// the steps below fall in; the other long before it is sent.
+	directory := db_open("db/directory.db")
+	directory.exec("update withdrawals set time=? where entity=?", now()+2, again.ID)
+	directory.exec("update withdrawals set time=? where entity=?", now()-100, late.ID)
+	directory_withdrawals_send()
+	if len(network.sent) != 2 {
+		t.Fatalf("CONTROL: %d withdrawals sent, want 2", len(network.sent))
+	}
+	sent := map[string]int64{}
+	for i, id := range network.sent {
+		sent[id] = network.times[i]
+	}
+
+	for _, e := range []*Entity{again, late} {
+		if err := entity_privacy_set(e, "public"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var row Entry
+	if !directory.scan(&row, "select * from entries where entity=? and peer=?", again.ID, net_id) {
+		t.Fatal("CONTROL: the entity made public again is not listed")
+	}
+	if row.Seen <= sent[again.ID] {
+		t.Errorf("THE POINT: the entity was listed again at seen %d, whose row the withdrawal sent at %d deletes on every peer it reaches second", row.Seen, sent[again.ID])
+	}
+	if !entry_verify(&row) {
+		t.Error("THE POINT: the row laid past the withdrawal does not verify")
+	}
+	if row.Seen > now()+3600 {
+		t.Errorf("the row was laid at seen %d, further ahead than receivers take", row.Seen)
+	}
+
+	var later Entry
+	if !directory.scan(&later, "select * from entries where entity=? and peer=?", late.ID, net_id) {
+		t.Fatal("CONTROL: the entity whose withdrawal went long ago is not listed")
+	}
+	if later.Seen > now() {
+		t.Errorf("CONTROL: an entity listed long after its withdrawal's time was laid at seen %d, ahead of now", later.Seen)
+	}
+	directory_listing.Lock()
+	_, kept := directory_withdrawn[late.ID]
+	directory_listing.Unlock()
+	if kept {
+		t.Error("a withdrawal sent long after its time is still held")
+	}
+}

@@ -776,7 +776,7 @@ func TestSignatureKeyFetchApart(t *testing.T) {
 	create_activitypub_test_env(t)
 	saved, saved_unverified, saved_wait := resolve_fetch, network_unverified, network_share_wait
 	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
-	network_share_wait = 500 * time.Millisecond
+	network_share_wait = 3 * time.Second
 	t.Cleanup(func() { network_unverified, network_share_wait = saved_unverified, saved_wait })
 	public, _, err := key_generate(key_rsa)
 	if err != nil {
@@ -802,7 +802,7 @@ func TestSignatureKeyFetchApart(t *testing.T) {
 	// A stranger's share held by a request of theirs under way, their lookup
 	// of the key waits for it.
 	blocking := network_sender(context.Background(), stranger)
-	if err := network_admit(blocking, host, host, false); err != nil {
+	if err := network_admit(blocking, host, host, 0); err != nil {
 		t.Fatal(err)
 	}
 	leader := network_sender(context.Background(), stranger)
@@ -824,17 +824,79 @@ func TestSignatureKeyFetchApart(t *testing.T) {
 	}
 
 	own := network_sender(context.Background(), "198.51.100.41")
+	started := time.Now()
 	got, err := signature_key_fetch(own, id+"#main-key", false)
 	if err != nil || got != public {
 		t.Errorf("THE POINT: the host's own server's lookup, joining a stranger's that waited on their share: %v, want the key", err)
 	}
+	if took := time.Since(started); took >= network_share_wait/3 {
+		t.Errorf("THE POINT: the host's own server's lookup was held %v by a stranger's share", took)
+	}
+	network_settled(own)
+	network_settled(blocking)
 	var limited *RateLimitError
 	if err := <-waited; !errors.As(err, &limited) {
 		t.Errorf("CONTROL: the stranger's lookup, their share held: %v, want refused", err)
 	}
-	network_settled(own)
-	network_settled(blocking)
 	network_settled(leader)
+}
+
+// TestSignatureKeyFetchPastDeadline: a lookup of a key joining one a stranger
+// provoked, whose fetch then passes its own deadline, fetches under its own
+// rather than taking the stranger's failure.
+func TestSignatureKeyFetchPastDeadline(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved, saved_timeout := resolve_fetch, signature_key_timeout
+	signature_key_timeout = 300 * time.Millisecond
+	t.Cleanup(func() { signature_key_timeout = saved_timeout })
+	public, _, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asked.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + id + `","type":"Person","publicKey":{"id":"` + id + `#main-key","owner":"` + id + `","publicKeyPem":` + json_encode(public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	id = server.URL + "/u/late"
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+
+	stranger := network_sender(context.Background(), "198.51.100.45")
+	defer network_settled(stranger)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := signature_key_fetch(stranger, id+"#main-key", false)
+		failed <- err
+	}()
+	for deadline := time.Now().Add(2 * time.Second); asked.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the stranger's lookup never reached the host")
+		}
+	}
+	own := network_sender(context.Background(), "198.51.100.46")
+	defer network_settled(own)
+	if got, err := signature_key_fetch(own, id+"#main-key", false); err != nil || got != public {
+		t.Errorf("THE POINT: the host's own server's lookup, joining a stranger's that passed its deadline: %v, want the key", err)
+	}
+	if err := <-failed; err == nil {
+		t.Error("CONTROL: the stranger's lookup that passed its deadline answered a key")
+	}
 }
 
 // TestSignatureKeyFetchShared: a new key that a server delivering from

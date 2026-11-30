@@ -968,9 +968,12 @@ func TestNetworkVerifiedDisowns(t *testing.T) {
 	}
 	network_settled(verified)
 
+	// Another address, whose share nothing has spent: the refusal is the
+	// disowns', with their window to come back after.
+	address = "198.51.100.61"
 	for range 2 {
 		disowned := network_sender(context.Background(), address)
-		network_signed(disowned, host)
+		network_signed(disowned, host, 0)
 		network_disowned(disowned, host)
 		network_settled(disowned)
 	}
@@ -978,6 +981,8 @@ func TestNetworkVerifiedDisowns(t *testing.T) {
 	network_verified(after, host)
 	if err := send(after); !errors.As(err, &limited) {
 		t.Errorf("THE POINT: a verified request's fetch from an address past its share of keys that were nobody's: %v, want refused", err)
+	} else if !strings.Contains(err.Error(), "not their actors'") || limited.Retry < 1 {
+		t.Errorf("THE POINT: a verified request refused for keys that were nobody's was told %q, to come back in %ds, want the disowns' refusal and window", err.Error(), limited.Retry)
 	}
 	network_settled(after)
 }
@@ -997,7 +1002,23 @@ func TestNetworkRedirectShare(t *testing.T) {
 	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
 	t.Cleanup(func() { rate_limit_provoked, network_unverified = saved, saved_unverified })
 	var chained, burst atomic.Int32
-	release := make(chan struct{})
+	// The first requests of five lookups are answered together, once all
+	// five are under way, so each has taken its unit before any redirect,
+	// and so are their first redirects on /burst.
+	gate := func() func() {
+		var arrived atomic.Int32
+		all := make(chan struct{})
+		return func() {
+			if arrived.Add(1) == 5 {
+				close(all)
+			}
+			select {
+			case <-all:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}
+	bursting, redirected, once := gate(), gate(), gate()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/key":
@@ -1018,21 +1039,21 @@ func TestNetworkRedirectShare(t *testing.T) {
 			if step := strings.TrimPrefix(r.URL.Path, "/burst/"); step != r.URL.Path {
 				next, _ = strconv.Atoi(step)
 				next++
+				if next == 2 {
+					redirected()
+				}
+			} else {
+				bursting()
 			}
 			http.Redirect(w, r, "/burst/"+strconv.Itoa(next), http.StatusFound)
 		case "/burst/4":
 			burst.Add(1)
-			<-release
+		case "/once":
+			once()
+			http.Redirect(w, r, "/once/end", http.StatusFound)
 		}
 	}))
 	t.Cleanup(server.Close)
-	t.Cleanup(func() {
-		select {
-		case <-release:
-		default:
-			close(release)
-		}
-	})
 	follow := func(ctx context.Context, path string, redirects int) error {
 		request, _ := http.NewRequestWithContext(ctx, "GET", server.URL+path, nil)
 		response, err := network_request(ctx, nil, "", request, redirects)
@@ -1103,52 +1124,53 @@ func TestNetworkRedirectShare(t *testing.T) {
 		t.Errorf("THE POINT: a lookup whose second redirect the host's budget refused spent %d of its share, want 2", got)
 	}
 
-	// Five lookups at once from one address, each redirected four times on
-	// the host, on a share of five: the first's redirects are held as they
-	// are followed, so the rest wait for it and are refused, rather than each
-	// taking a unit before any redirect is counted.
+	// Five lookups at once from one address, on a share of five, each first
+	// request answered once all five have taken their units.
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
-	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
-	saved_wait := network_share_wait
-	network_share_wait = 5 * time.Second
-	t.Cleanup(func() { network_share_wait = saved_wait })
-	address := "198.51.100.34"
-	errs := make(chan error, 5)
-	lookup := func() {
-		ctx := network_sender(context.Background(), address)
-		err := follow(ctx, "/burst", 5)
-		network_settled(ctx)
-		errs <- err
+	at_once := func(address string, path string) []error {
+		t.Helper()
+		network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
+		errs := make([]error, 5)
+		contexts := make([]context.Context, 5)
+		var wait sync.WaitGroup
+		for i := range errs {
+			contexts[i] = network_sender(context.Background(), address)
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				errs[i] = follow(contexts[i], path, 5)
+			}()
+		}
+		wait.Wait()
+		for _, ctx := range contexts {
+			if path == "/once" {
+				network_verified(ctx, "127.0.0.1")
+			}
+			network_settled(ctx)
+		}
+		return errs
 	}
-	go lookup()
-	for deadline := time.Now().Add(3 * time.Second); burst.Load() < 5; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("CONTROL: the first lookup asked the host %d times, want its five", burst.Load())
+
+	// Each redirected once, as a genuine server's keys may be: every lookup
+	// follows its redirect, whatever the others hold.
+	for i, err := range at_once("198.51.100.36", "/once") {
+		if err != nil {
+			t.Errorf("THE POINT: lookup %d of five at once, each redirected once on the host, on a share of five: %v, want made", i+1, err)
 		}
 	}
-	for range 4 {
-		go lookup()
-	}
-	waiting := func() int {
-		network_pending.lock.Lock()
-		defer network_pending.lock.Unlock()
-		return network_pending.waiting["127.0.0.1|"+address]
-	}
-	for deadline := time.Now().Add(3 * time.Second); burst.Load() < 25 && waiting() < 4 && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-	}
-	close(release)
-	limited := 0
-	for range 5 {
+
+	// Each redirected four times, their first redirects followed together:
+	// past its allowance a redirect takes a unit only where the others' units
+	// leave room, so the five ask the host no more than twice the share
+	// between them.
+	for _, err := range at_once("198.51.100.34", "/burst") {
 		var refusal *RateLimitError
-		if errors.As(<-errs, &refusal) {
-			limited++
+		if !errors.As(err, &refusal) {
+			t.Errorf("CONTROL: a lookup of five at once, each redirected four times on a full share: %v, want refused", err)
 		}
 	}
-	if got := burst.Load(); got > 5 {
+	if got := int(burst.Load()); got > 2*network_unverified.limit {
 		t.Errorf("THE POINT: five lookups at once, redirected four times each, asked the host %d times on a share of five", got)
-	}
-	if limited != 4 {
-		t.Errorf("THE POINT: %d of the four lookups behind the first were refused, want all", limited)
 	}
 }
 

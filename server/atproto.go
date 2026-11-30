@@ -309,8 +309,17 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	atproto_register(did, id, user)
 	r := repository_create(user, id, did)
 
-	stream_append(did, "#identity", map[string]any{"did": did, "handle": address})
-	stream_append(did, "#account", map[string]any{"did": did, "active": true})
+	// The relays are told of the account as of its other changes of
+	// standing, held to its share and the server's budget; past them the
+	// account is made all the same, and the hourly repair announces it once
+	// the relay is found not to hold it (atproto_repair).
+	if held, refused := atproto_budget_reserve(did, 2, false, true); refused == nil {
+		stream_append(did, "#identity", map[string]any{"did": did, "handle": address})
+		stream_append(did, "#account", map[string]any{"did": did, "active": true})
+		held()
+	} else {
+		info("Bluesky account %s made; the relays are told later, the budget spent for now", did)
+	}
 	row = account_hosted_get(user, id)
 	// The record is built, asking the apps, before the repository's writer is
 	// taken: an app may publish through the account meanwhile.
@@ -336,9 +345,15 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 // to move (atproto_restoring) never was this server's: its identity is left
 // to the old server, which holds the same rotation key, and the account goes
 // whole with the move kept for the directory and the name its restore
-// reserved (restore_abandon). The account is read under the identity's hold,
-// which a move takes until it has made the account this server's
-// (restore_retry), so it goes as the move left it.
+// reserved (restore_abandon) - unless the directory does not say so: one whose
+// identity names this server already, as a move the directory took with its
+// answer lost leaves it, or that cannot be read to say it does not, is ended
+// as an account of this server's is, against this server's endpoint. The
+// account is read under the identity's hold, which a move takes until it has
+// made the account this server's (restore_retry), so it goes as the move left
+// it. A removal is never refused: its event goes past the server's budget,
+// held to the account's share (atproto_budget_status), and past that the
+// tombstone alone tells the relays.
 func atproto_account_remove(user *User, id string) {
 	unlock := plc_hold(user, id)
 	defer unlock()
@@ -347,15 +362,23 @@ func atproto_account_remove(user *User, id string) {
 		return
 	}
 	did := atproto_did(row)
+	domain, _ := account_data(row)["domain"].(string)
+	ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
+	defer cancel()
 	if did != "" && atproto_restoring(row) {
-		restore_abandon(user, row)
-		return
+		if here, read := restore_here(ctx, user, id, did); read && !here {
+			restore_abandon(user, row)
+			return
+		}
+		domain = server_domain()
 	}
 	if did != "" {
-		stream_append(did, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
-		ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
-		defer cancel()
-		domain, _ := account_data(row)["domain"].(string)
+		if held, refused := atproto_budget_status(did, 1); refused == nil {
+			stream_append(did, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
+			held()
+		} else {
+			info("Bluesky account %s removed; the relays learn it from its tombstone, the account's share spent", did)
+		}
 		if err := plc_tombstone(ctx, user, id, did, atproto_endpoint(domain)); err != nil {
 			warn("Bluesky account %s: identity not tombstoned: %v", did, err)
 		}
@@ -596,13 +619,15 @@ func atproto_key_later(user *User, row map[string]any) {
 // of an account gone or an identity the directory no longer has. A recovery
 // key held unconfirmed (atproto_recovery_added) is settled from the same
 // read: kept in place of the one before it where the identity lists it, and
-// dropped where it does not, the one before it staying. Nothing is settled on
-// an account taken down, which could not be re-signed, nor on one still
-// waiting to move here, whose identity is the old server's (restore_moved
-// settles it once moved). Nil once the identity has been read, or with
-// nothing pending; the error is a directory not to be read now, or an account
-// not to be settled yet, everything kept for the next try. The caller holds
-// plc_hold.
+// dropped where it does not, the one before it staying. A signing key the
+// identity names is not made the account's while the account is taken down,
+// whose repository could not be re-signed - a recovery key, which needs no
+// re-signing, is settled all the same - and nothing is settled on an account
+// still waiting to move here, whose identity is the old server's
+// (restore_moved settles it once moved). Nil once the identity has been read,
+// or with nothing pending; the error is a directory not to be read now, or an
+// account not to be settled yet, what waits kept for the next try. The caller
+// holds plc_hold.
 func atproto_key_settle(ctx context.Context, user *User, id string) error {
 	pending := keypair_get(user, id, key_pending)
 	unconfirmed := keypair_get(user, id, key_unconfirmed)
@@ -615,9 +640,6 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 		keypair_pending_forget(user, id)
 		keypair_unconfirmed_forget(user, id)
 		return nil
-	}
-	if atproto_down(row) {
-		return atproto_takendown
 	}
 	if atproto_restoring(row) {
 		return atproto_moving
@@ -647,6 +669,11 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 		info("Bluesky identity %s: the pending signing key was not taken, and is dropped", did)
 		keypair_pending_forget(user, id)
 		return nil
+	}
+	// Taken down, the repository could not be re-signed with it: the key
+	// waits until the account is restored.
+	if atproto_down(row) {
+		return atproto_takendown
 	}
 	key := *pending
 	key.Kind = key_signing
@@ -1663,8 +1690,9 @@ func atproto_limit(c *gin.Context, fallback int, maximum int) int {
 }
 
 // atproto_sync_repo answers the whole repository as an archive, written as it
-// is read; a few at once for each repository, and one deactivated to the
-// account itself and the administrator alone (atproto_withheld). The archive
+// is read; a few at once for each repository, one for each address
+// (repository_reading), and one deactivated to the account itself and the
+// administrator alone (atproto_withheld). The archive
 // is paced (atproto_paced_writer), so a client that stops reading, or reads
 // a few bytes at a time, gives back its place and the read it holds open.
 func atproto_sync_repo(c *gin.Context) {
@@ -1677,7 +1705,7 @@ func atproto_sync_repo(c *gin.Context) {
 	if !ok || atproto_withheld(c, row, reader) {
 		return
 	}
-	done, allowed := repository_reading(user, r.account)
+	done, allowed := repository_reading(user, r.account, c.ClientIP())
 	if !allowed {
 		c.Header("Retry-After", "1")
 		atproto_error(c, http.StatusTooManyRequests, "RateLimitExceeded")
@@ -1728,15 +1756,17 @@ func atproto_sync_repo(c *gin.Context) {
 // atproto_archive_grace and atproto_archive_rate bound how long an archive
 // may take to go either way, to a client (atproto_paced_writer) or from one
 // (xrpc_paced_reader): the grace, and a second more for each
-// atproto_archive_rate bytes moved, about 256 kbit/s, far below what a relay,
-// a person's own export or a moving client sends at. Vars so a test can
+// atproto_archive_rate bytes moved, about 32 kbit/s, so a slow link still
+// finishes while a client a few bytes at a time does not. Vars so a test can
 // shorten them.
 var atproto_archive_grace = time.Minute
-var atproto_archive_rate int64 = 32 << 10
+var atproto_archive_rate int64 = 4 << 10
 
 // atproto_paced is the deadline of the next move of size bytes of an archive
 // begun at started, moved bytes in: the pace the archive must keep, or idle
-// from now if sooner.
+// from now if sooner. A write counts the bytes it sends; a read counts none
+// until they have come, since what a reader asks for says nothing of what
+// the client will send.
 func atproto_paced(started time.Time, moved int64, size int, idle time.Duration) time.Time {
 	paced := started.Add(atproto_archive_grace + time.Duration(float64(moved+int64(size))/float64(atproto_archive_rate)*float64(time.Second)))
 	if deadline := time.Now().Add(idle); deadline.Before(paced) {

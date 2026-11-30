@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1338,6 +1339,116 @@ func TestXrpcImportPaced(t *testing.T) {
 	}
 }
 
+// TestXrpcImportPacedDeclared: an import whose archive declares a large block
+// and then sends it a byte at a time is paced on the bytes that came, not on
+// what the reader asked for, so it is given up as soon as it falls behind.
+func TestXrpcImportPacedDeclared(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	// The archive's header, then a block declared 16 MiB long.
+	var prefix bytes.Buffer
+	root, _ := cid.Decode(repository_get(alice, "b1").head)
+	if err := car.WriteHeader(&car.CarHeader{Roots: []cid.Cid{root}, Version: 1}, &prefix); err != nil {
+		t.Fatal(err)
+	}
+	length := make([]byte, binary.MaxVarintLen64)
+	prefix.Write(length[:binary.PutUvarint(length, 16<<20)])
+	idle, grace, rate := xrpc_import_idle, atproto_archive_grace, atproto_archive_rate
+	xrpc_import_idle, atproto_archive_grace, atproto_archive_rate = 30*time.Second, time.Second, 1<<20
+	t.Cleanup(func() { xrpc_import_idle, atproto_archive_grace, atproto_archive_rate = idle, grace, rate })
+	done := make(chan struct{}, 1)
+	engine := gin.New()
+	engine.POST("/xrpc/*name", func(c *gin.Context) {
+		atproto_route(c)
+		done <- struct{}{}
+	})
+	server := httptest.NewServer(engine)
+	t.Cleanup(server.Close)
+	t.Cleanup(server.CloseClientConnections)
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	request := fmt.Sprintf("POST /xrpc/com.atproto.repo.importRepo HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer %s\r\nContent-Type: application/vnd.ipld.car\r\nContent-Length: %d\r\n\r\n", access, prefix.Len()+16<<20)
+	if _, err := conn.Write(append([]byte(request), prefix.Bytes()...)); err != nil {
+		t.Fatal(err)
+	}
+	sending := make(chan struct{})
+	go func() {
+		defer close(sending)
+		for {
+			if _, err := conn.Write([]byte{0}); err != nil {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		conn.Close()
+		<-sending
+		t.Fatal("THE POINT: the import still reads 10s on from a client sending a declared 16 MiB block a byte every 100 ms, with a 1 MB/s pace and a 1s grace")
+	}
+	conn.Close()
+	<-sending
+}
+
+// TestAtprotoPacedFloor: the pace an archive must keep lets a slow link
+// finish: one moving 5 KB a second is never behind, however long it takes.
+func TestAtprotoPacedFloor(t *testing.T) {
+	started := time.Now()
+	for seconds := range 3600 {
+		at := started.Add(time.Duration(seconds) * time.Second)
+		if deadline := atproto_paced(started, int64(seconds)*5<<10, 0, 2*time.Hour); deadline.Before(at) {
+			t.Fatalf("THE POINT: a transfer at 5 KB a second is cut %d seconds in", seconds)
+		}
+	}
+}
+
+// TestRepositoryTransferPerAddress: an address holds one transfer of a
+// repository at once, an export or an import, so one client cannot take
+// every place; another address takes the place left.
+func TestRepositoryTransferPerAddress(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	// What httptest's requests come from.
+	address := "192.0.2.1"
+	held, allowed := repository_reading(alice, "b1", address)
+	if !allowed {
+		t.Fatal("CONTROL: a first reader was refused")
+	}
+	if _, again := repository_reading(alice, "b1", address); again {
+		t.Error("THE POINT: one address took a second place among a repository's readers")
+	}
+	if w := repository_test_read(t, "/xrpc/com.atproto.sync.getRepo?did="+did, ""); w.Code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: getRepo from an address exporting the repository already = %d", w.Code)
+	}
+	other, allowed := repository_reading(alice, "b1", "198.51.100.7")
+	if !allowed {
+		t.Error("THE POINT: another address was refused the place left")
+	} else {
+		other()
+	}
+
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	archive := repository_test_car(t, did, map[string][]byte{}, "")
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.importRepo", access, archive); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: an import from an address exporting the repository = %d %v", code, answer)
+	}
+	held()
+	if code, answer, _ := repository_test_xrpc("POST", "com.atproto.repo.importRepo", access, archive); code != http.StatusOK {
+		t.Errorf("CONTROL: an import once the address's export was done = %d %v", code, answer)
+	}
+}
+
 // TestXrpcImportRecordsBounded: an import that would take the repository past
 // repository_import_records - counting the records it holds already - is
 // refused before anything is written, however small the archive, as one whose
@@ -1525,8 +1636,8 @@ func TestAtprotoSyncRepoOwnCommitsWaiting(t *testing.T) {
 	used, _ = atproto_budget_used()
 	atproto_budget_hour = used
 	var releases []func()
-	for range repository_readers_maximum {
-		release, allowed := repository_reading(alice, "b1")
+	for i := range repository_readers_maximum {
+		release, allowed := repository_reading(alice, "b1", fmt.Sprintf("198.51.100.%d", i))
 		if !allowed {
 			t.Fatal("CONTROL: a reader within the bound was refused")
 		}
@@ -1647,8 +1758,8 @@ func TestAtprotoArchiveSnapshot(t *testing.T) {
 	}
 
 	var releases []func()
-	for range repository_readers_maximum {
-		release, allowed := repository_reading(alice, "b1")
+	for i := range repository_readers_maximum {
+		release, allowed := repository_reading(alice, "b1", fmt.Sprintf("198.51.100.%d", i))
 		if !allowed {
 			t.Fatal("CONTROL: an archive within the bound was refused")
 		}

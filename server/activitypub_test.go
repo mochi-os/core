@@ -1331,9 +1331,52 @@ func TestActivityPubSignerDisownedAtOnce(t *testing.T) {
 	}
 }
 
+// TestActivityPubSignedOwnKey: of a request's signatures, only reading the
+// key that verified has its unit of the sender's share given back once it
+// does: another signature naming a key on the host that is not there leaves
+// what reading it took spent, where the key that verified then proves
+// nobody's.
+func TestActivityPubSignedOwnKey(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	p, _, _ := activitypub_test_disowned(t, real)
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 5, window: 60}
+	address := "198.51.100.55"
+	r := httptest.NewRequest("GET", "https://example.com/~f1/p1", nil)
+	r.Header.Set("Accept", activitypub_type)
+	r.RemoteAddr = address + ":4000"
+	components := [][2]string{{"@method", "GET"}, {"@target-uri", "https://example.com/~f1/p1"}}
+	sign := func(base []byte) []byte {
+		signature, err := key_sign_rsa(p.private, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signature
+	}
+	missing := strings.TrimSuffix(p.id, "/u/victim") + "/u/missing#main-key"
+	signature_message_test_sign(r, "sig1", components, fmt.Sprintf(`;created=%d;keyid="%s";alg="rsa-v1_5-sha256"`, time.Now().Unix(), missing), sign)
+	signature_message_test_sign(r, "sig2", components, fmt.Sprintf(`;created=%d;keyid="%s";alg="rsa-v1_5-sha256"`, time.Now().Unix(), p.key_id), sign)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = r
+	if got := activitypub_signer(c); got != "" {
+		t.Fatalf("CONTROL: a GET signed with a key that is not the person's was taken as %q", got)
+	}
+	network_unverified.lock.Lock()
+	spent := 0
+	if entry := network_unverified.entries[activitypub_host_of(p.id)+"|"+address]; entry != nil {
+		spent = entry.count
+	}
+	network_unverified.lock.Unlock()
+	if spent != 2 {
+		t.Errorf("THE POINT: a request whose other signature named a key not there spent %d of its share, want that key's and the owner's reads", spent)
+	}
+}
+
 // TestActivityPubDisownedDefinite: a key is counted as nobody's only where
-// the person's document says so; where their server could not answer for
-// now, the key is not counted, though what reading it took stays spent.
+// the person's document was read and does not list it, or their server
+// answers that there is no such person (404, 410); where it would not say
+// (401, 403) or could not for now (503), the key is not counted, though what
+// reading it took stays spent.
 func TestActivityPubDisownedDefinite(t *testing.T) {
 	real := resolve_fetch
 	create_activitypub_test_env(t)
@@ -1347,15 +1390,23 @@ func TestActivityPubDisownedDefinite(t *testing.T) {
 		}
 		return 0
 	}
-	status.Store(http.StatusServiceUnavailable)
-	activitypub_test_signer(t, p, "198.51.100.53")
-	if got := disowns("198.51.100.53"); got != 0 {
-		t.Errorf("THE POINT: a key whose owner's server answered 503 was counted %d times as nobody's", got)
-	}
-	status.Store(0)
-	activitypub_test_signer(t, p, "198.51.100.54")
-	if got := disowns("198.51.100.54"); got != 1 {
-		t.Errorf("CONTROL: a key the person's document does not list was counted %d times as nobody's, want once", got)
+	for i, test := range []struct {
+		status int
+		want   int
+	}{
+		{http.StatusServiceUnavailable, 0},
+		{http.StatusUnauthorized, 0},
+		{http.StatusForbidden, 0},
+		{http.StatusNotFound, 1},
+		{http.StatusGone, 1},
+		{0, 1},
+	} {
+		address := fmt.Sprintf("198.51.100.%d", 70+i)
+		status.Store(int32(test.status))
+		activitypub_test_signer(t, p, address)
+		if got := disowns(address); got != test.want {
+			t.Errorf("THE POINT: a key whose owner's document was answered %d was counted %d times as nobody's, want %d", test.status, got, test.want)
+		}
 	}
 }
 

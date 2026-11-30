@@ -1191,20 +1191,26 @@ func signature_host_key(ctx context.Context, key_id string) string {
 // for the one fetch, under signature_keys_lock, by key id and by whether the
 // fetch is signed and fresh, so a waiter never takes an unsigned fetch's
 // refusal for a signed one's answer. A waiter the fetch was not provoked by
-// never takes its refusal by this server's limits either, which may be the
-// provoker's own share of the host's budget (network_admit) or the strangers'
-// budget where the waiter's request is the server's: it fetches under its
-// own, with any others of its own waiting, once the refusal comes. The fetch
-// has a deadline of its own and outlives no caller's interest past it: a key
+// never waits on, nor takes a failure of, what is its provoker's alone: the
+// provoker's own share of the host's budget (network_admit), the strangers'
+// budget where the waiter's request is the server's, or the fetch's
+// deadline. It fetches under its own, with any others of its own waiting, as
+// soon as the fetch begins to wait for its provoker's share, or once such a
+// failure comes, so a stranger asking first holds the host's own server
+// back no longer than a fetch of its own would. The fetch has a deadline of
+// its own and outlives no caller's interest past it: a key
 // server that never answers holds an inbox request signature_key_timeout,
 // not the client's whole timeout, and the failure is kept as the cache keeps
 // any.
 var signature_key_timeout = 10 * time.Second
 
 // A signature_key_call is a fetch of a key under way, with who provoked it,
-// as signature_key_join names them.
+// as signature_key_join names them, and stalled, closed once (stall) when
+// the fetch begins to wait for its provoker's share.
 type signature_key_call struct {
 	done     chan struct{}
+	stalled  chan struct{}
+	stall    sync.Once
 	provoker string
 	public   string
 	err      error
@@ -1251,21 +1257,34 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 	who := fmt.Sprintf("%t\x00%s", provoked, address)
 	pending := fmt.Sprintf("%s\x00%t\x00%t", key_id, signed, fresh)
 	public, by, err := signature_key_join(ctx, pending, who, key_id, fresh, signed, entry, found, now)
-	var limited *RateLimitError
-	if by != who && errors.As(err, &limited) {
+	if by != who && ctx.Err() == nil && signature_key_theirs(err) {
 		public, _, err = signature_key_join(ctx, pending+"\x00"+who, who, key_id, fresh, signed, entry, found, now)
 	}
 	return public, err
 }
 
+// signature_key_stalled is what a waiter on another's fetch is told when that
+// fetch begins to wait for its provoker's share.
+var signature_key_stalled = errors.New("the fetch waits for its provoker's share")
+
+// signature_key_theirs says whether a fetch failed for what was its
+// provoker's alone: it waited for their share, this server's limits refused
+// it, or its own deadline passed.
+func signature_key_theirs(err error) bool {
+	var limited *RateLimitError
+	return errors.Is(err, signature_key_stalled) || errors.As(err, &limited) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // signature_key_join waits for the fetch of a key under way by pending,
 // beginning it where there is none, and answers its outcome and who provoked
-// the fetch it waited for (network_provoked_by), as who names them.
+// the fetch it waited for (network_provoked_by), as who names them. A waiter
+// another provoked the fetch for stops waiting as soon as the fetch waits for
+// its provoker's share, told so (signature_key_stalled).
 func signature_key_join(ctx context.Context, pending string, who string, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, string, error) {
 	signature_keys_lock.Lock()
 	call := signature_key_calls[pending]
 	if call == nil {
-		call = &signature_key_call{done: make(chan struct{}), provoker: who}
+		call = &signature_key_call{done: make(chan struct{}), stalled: make(chan struct{}), provoker: who}
 		signature_key_calls[pending] = call
 		go func() {
 			// Off the request's goroutine, so out of reach of its recovery:
@@ -1281,13 +1300,27 @@ func signature_key_join(ctx context.Context, pending string, who string, key_id 
 			}()
 			fetch, cancel := context.WithTimeout(context.WithoutCancel(ctx), signature_key_timeout)
 			defer cancel()
+			fetch = network_stalling(fetch, func() {
+				call.stall.Do(func() { close(call.stalled) })
+			})
 			call.public, call.err = signature_key_keep(fetch, key_id, fresh, signed, entry, found, now)
 		}()
 	}
 	signature_keys_lock.Unlock()
+	var stalled <-chan struct{}
+	if call.provoker != who {
+		stalled = call.stalled
+	}
 	select {
 	case <-call.done:
 		return call.public, call.provoker, call.err
+	case <-stalled:
+		select {
+		case <-call.done:
+			return call.public, call.provoker, call.err
+		default:
+			return "", call.provoker, signature_key_stalled
+		}
 	case <-ctx.Done():
 		return "", call.provoker, ctx.Err()
 	}

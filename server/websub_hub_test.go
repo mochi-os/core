@@ -598,8 +598,7 @@ func TestWebsubHubSupersededCounted(t *testing.T) {
 }
 
 // TestWebsubClaimUnclaimable: a delivery whose claim matches nothing is
-// looked past for the next, and a claim that fails ends the search, so
-// neither holds the round.
+// looked past for the next, so it never holds the round.
 func TestWebsubClaimUnclaimable(t *testing.T) {
 	_, topic := create_websub_hub_topic(t)
 	db := networks_database()
@@ -626,13 +625,6 @@ func TestWebsubClaimUnclaimable(t *testing.T) {
 		t.Errorf("THE POINT: a claim past a delivery whose claim matched nothing took %+v, want the next one", d)
 	}
 	db.exec("drop trigger dispatches_held")
-
-	db.exec("update dispatches set next=?", now()-10)
-	db.exec("create trigger dispatches_failing before update on dispatches begin select raise(abort, 'failing'); end")
-	if d := claim(); d != nil {
-		t.Errorf("THE POINT: a claim that failed took %+v", d)
-	}
-	db.exec("drop trigger dispatches_failing")
 }
 
 // TestWebsubClaimRegistered: a subscriber kept before hosts were counted by

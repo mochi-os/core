@@ -1639,20 +1639,95 @@ func TestXrpcActivationPastServerBudget(t *testing.T) {
 	}
 
 	before := stream_last()
-	if code := call("com.atproto.server.deactivateAccount"); code != http.StatusTooManyRequests || atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() != before {
-		t.Errorf("THE POINT: a deactivation with the server's budget spent = %d, and went past it", code)
+	if code := call("com.atproto.server.deactivateAccount"); code != http.StatusOK || !atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() == before {
+		t.Errorf("THE POINT: a deactivation with the server's budget spent by others = %d, the account kept from leaving", code)
 	}
 
+	// An account arriving afresh: its identifier has sent nothing here.
+	networks_database().exec("delete from firehose where did=?", did)
+	used, _ = atproto_budget_used()
+	atproto_budget_hour = used
 	set(map[string]any{"deactivated": true, "arriving": true})
 	before = stream_last()
 	if code := call("com.atproto.server.activateAccount"); code != http.StatusOK || atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() == before {
 		t.Errorf("THE POINT: an arriving account's first activation with the server's budget spent = %d, the account left dark", code)
 	}
 
-	set(map[string]any{"deactivated": true})
+	// Removed and added again, arriving once more within the day.
+	set(map[string]any{"deactivated": true, "arriving": true})
+	before = stream_last()
+	if code := call("com.atproto.server.activateAccount"); code != http.StatusTooManyRequests || !atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() != before {
+		t.Errorf("THE POINT: an arriving account's second first activation with the server's budget spent = %d, and went past it", code)
+	}
+
+	set(map[string]any{"deactivated": true, "arriving": nil})
 	before = stream_last()
 	if code := call("com.atproto.server.activateAccount"); code != http.StatusTooManyRequests || !atproto_deactivated(account_hosted_get(alice, "b1")) || stream_last() != before {
 		t.Errorf("THE POINT: an activation of an account arrived already, with the server's budget spent = %d, and went past it", code)
+	}
+}
+
+// TestAtprotoAccountEventsBudgeted: with the server's relay budget spent by
+// others, a new account is made all the same, the relays told of it later
+// rather than past the budget; a removal tells them past it, held to the
+// account's share, and with that share spent too still removes the account,
+// its tombstone telling them.
+func TestAtprotoAccountEventsBudgeted(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	ctx := context.Background()
+	other := "did:plc:" + strings.Repeat("o", 24)
+	for range 40 {
+		stream_append(other, "#account", map[string]any{"did": other, "active": true})
+	}
+	used, _ := atproto_budget_used()
+	atproto_budget_hour = used
+	told := func(did string, kind string) bool {
+		n := networks_database().integer("select count(*) from firehose where did=? and kind=?", did, kind)
+		return n > 0
+	}
+
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatalf("THE POINT: a new account with the server's budget spent = %v", err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	if did == "" || repository_get(alice, "b1") == nil {
+		t.Fatal("THE POINT: the new account was not made")
+	}
+	if told(did, "#identity") || told(did, "#account") {
+		t.Error("THE POINT: the new account's events went past the server's budget")
+	}
+
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !told(did, "#account") {
+		t.Error("THE POINT: a removal with the server's budget spent by others did not tell the relays")
+	}
+
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b2', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
+	if err := keypairs_create(alice, "b2", "bluesky"); err != nil {
+		t.Fatal(err)
+	}
+	atproto_budget_hour = 1500
+	if err := atproto_account_create(ctx, alice, "b2"); err != nil {
+		t.Fatal(err)
+	}
+	second := atproto_did(account_hosted_get(alice, "b2"))
+	if !told(second, "#identity") {
+		t.Error("CONTROL: a new account within the budget was not announced")
+	}
+	saved := atproto_budget_share
+	atproto_budget_share = 0
+	t.Cleanup(func() { atproto_budget_share = saved })
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b2")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if account_hosted_get(alice, "b2") != nil {
+		t.Error("THE POINT: a removal with the account's share spent was refused")
+	}
+	if kind, _ := plc.last(second)["type"].(string); kind != "plc_tombstone" {
+		t.Errorf("THE POINT: the identity of an account removed with its share spent was not ended: %v", kind)
 	}
 }
 

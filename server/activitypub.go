@@ -1161,9 +1161,11 @@ func activitypub_signer(c *gin.Context) string {
 	if domain_ours(activitypub_host(c)) {
 		ctx = activitypub_server_signing(ctx, activitypub_host(c))
 	}
-	verified := map[string]string{}
+	verified, took := map[string]string{}, map[string]int{}
 	fetch := func(ctx context.Context, key_id string, fresh bool) (string, error) {
+		before := network_holding(ctx, activitypub_host_of(key_id))
 		public, err := signature_key_fetch(ctx, key_id, fresh)
+		took[key_id] += network_holding(ctx, activitypub_host_of(key_id)) - before
 		if err == nil {
 			verified[key_id] = public
 		}
@@ -1171,17 +1173,18 @@ func activitypub_signer(c *gin.Context) string {
 	}
 	// Each request the check makes takes a unit of the sender's share of the
 	// stranger budget for its host (network_unverified). What reading the key
-	// took is given back once the signature verifies with it (network_signed);
-	// what reading its owner takes, once the key is the requester's
-	// (network_verified), and a key that is definitely nobody's on its host
-	// leaves it spent and is counted (network_disowned).
+	// the signature verifies with took is given back then (network_signed),
+	// while what reading other keys a request's other signatures name took
+	// stays spent; what reading its owner takes, once the key is the
+	// requester's (network_verified), and a key that is definitely nobody's on
+	// its host leaves it spent and is counted (network_disowned).
 	key_id, err := signature_verify(ctx, c.Request, nil, fetch)
 	if err != nil {
 		debug("ActivityPub request for %s not signed as anyone: %v", c.Request.URL.Path, err)
 		return ""
 	}
 	host := activitypub_host_of(key_id)
-	network_signed(ctx, host)
+	network_signed(ctx, host, took[key_id])
 	public := verified[key_id]
 	owner, claimed, err := signature_key_owner(ctx, key_id, public)
 	requester := owner
@@ -1205,11 +1208,14 @@ func activitypub_signer(c *gin.Context) string {
 }
 
 // activitypub_definite says whether a check of a key's owner that failed with
-// err found the key not to be the actor's, rather than could not tell for
-// now: the owner's server failing or not answering, the request ending, or
-// this server's own limit.
+// err found the key not to be the actor's: the document was read and does not
+// list it, or the host answered that there is no such document (404 or 410).
+// Anything else could not tell: a refusal to say, a document not read to its
+// end, a key rotated as it was read, the host failing or not answering, the
+// request ending, or this server's own limit.
 func activitypub_definite(err error) bool {
-	return err == nil || !(resolve_transient(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+	var refusal *resolve_refusal
+	return err == nil || (errors.As(err, &refusal) && (refusal.Status == http.StatusNotFound || refusal.Status == http.StatusGone))
 }
 
 // activitypub_featured answers the account's pinned posts, which servers ask
@@ -1483,13 +1489,17 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	// A key on another host than the actor's is refused before it is fetched,
 	// or anyone could have this server fetch any address, signed as the
 	// account following the actor named. The key each keyId gave is kept for
-	// the owner's check: the last one given is the one that verified.
-	verified := map[string]string{}
+	// the owner's check: the last one given is the one that verified. So is
+	// what reading each took of the sender's share, of which only the key that
+	// verified has its own given back.
+	verified, took := map[string]string{}, map[string]int{}
 	fetch := func(ctx context.Context, key_id string, fresh bool) (string, error) {
 		if activitypub_host_of(key_id) != host {
 			return "", fmt.Errorf("key %s is not on %s: %w", key_id, host, activitypub_key_elsewhere)
 		}
+		before := network_holding(ctx, host)
 		public, err := signature_key_fetch(ctx, key_id, fresh)
+		took[key_id] += network_holding(ctx, host) - before
 		if err == nil {
 			verified[key_id] = public
 		}
@@ -1532,7 +1542,7 @@ func activitypub_inbox(c *gin.Context, user *User, a *actor) {
 	}
 	key_id, err := signature_verify(ctx, c.Request, body, fetch)
 	if err == nil && activitypub_host_of(key_id) == host {
-		network_signed(base, host)
+		network_signed(base, host, took[key_id])
 	}
 	if err != nil && departed {
 		unchecked(err)

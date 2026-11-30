@@ -1477,23 +1477,65 @@ var repository_readers = map[string]int{}
 var repository_readers_lock sync.Mutex
 var repository_readers_maximum = 2
 
+// repository_transfers holds, for each repository, the addresses moving an
+// archive of it now, to a client (repository_reading) or from one
+// (xrpc_import): one transfer each, so one client cannot take every place.
+var repository_transfers = map[string]map[string]bool{}
+
 // repository_reading takes a place among the archives being written of a
-// repository, answering its release, or false when they are all taken.
-func repository_reading(user *User, account string) (func(), bool) {
+// repository, and the reader's address's one transfer of it
+// (repository_transfers), answering their release, or false when the places
+// are all taken or the address holds its own already.
+func repository_reading(user *User, account string, address string) (func(), bool) {
 	key := repository_tree_key(user, account)
 	repository_readers_lock.Lock()
 	defer repository_readers_lock.Unlock()
-	if repository_readers[key] >= repository_readers_maximum {
+	if repository_readers[key] >= repository_readers_maximum || repository_transfers[key][address] {
 		return nil, false
 	}
 	repository_readers[key]++
+	done := repository_transfer_take(key, address)
 	return func() {
 		repository_readers_lock.Lock()
 		defer repository_readers_lock.Unlock()
+		done()
 		if repository_readers[key]--; repository_readers[key] <= 0 {
 			delete(repository_readers, key)
 		}
 	}, true
+}
+
+// repository_transfer takes an address's one transfer of a repository
+// (repository_transfers), answering its release, or false when it holds its
+// own already.
+func repository_transfer(user *User, account string, address string) (func(), bool) {
+	key := repository_tree_key(user, account)
+	repository_readers_lock.Lock()
+	defer repository_readers_lock.Unlock()
+	if repository_transfers[key][address] {
+		return nil, false
+	}
+	done := repository_transfer_take(key, address)
+	return func() {
+		repository_readers_lock.Lock()
+		defer repository_readers_lock.Unlock()
+		done()
+	}, true
+}
+
+// repository_transfer_take marks an address as moving an archive of a
+// repository, answering the unmarking. The caller holds
+// repository_readers_lock for both.
+func repository_transfer_take(key string, address string) func() {
+	if repository_transfers[key] == nil {
+		repository_transfers[key] = map[string]bool{}
+	}
+	repository_transfers[key][address] = true
+	return func() {
+		if delete(repository_transfers[key], address); len(repository_transfers[key]) == 0 {
+			delete(repository_transfers, key)
+		}
+	}
 }
 
 // === Importing ===
@@ -1922,12 +1964,23 @@ func atproto_budget_reserve(did string, count int64, sourced bool, share bool) (
 	return atproto_budget_hold(did, count, fraction, share)
 }
 
-// atproto_budget_status reserves the events that tell the relays an account
-// arriving from another server is active, its first activation: held to the
-// account's share, but past the server's budget, as a takedown's are, so the
-// account is not left dark because others have spent it.
+// atproto_budget_status reserves the events of a change of an account's
+// standing that must not wait on others: its leaving - deactivated or
+// removed - and an arriving account's first activation
+// (atproto_budget_first). Held to the account's share, but past the server's
+// budget, as a takedown's are, so others having spent it neither keeps the
+// account from leaving nor leaves it dark.
 func atproto_budget_status(did string, count int64) (func(), *atproto_budget_refusal) {
 	return atproto_budget_hold(did, count, 0, true)
+}
+
+// atproto_budget_first says whether an identifier has sent nothing on the
+// stream within the day, as an account arriving here for the first time has
+// not: removing it and adding it again does not earn it another first
+// activation past the server's budget.
+func atproto_budget_first(did string) bool {
+	_, day := atproto_budget_spent(did)
+	return day == 0
 }
 
 // atproto_budget_hold reserves count events for an identifier within the

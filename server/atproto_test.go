@@ -1412,6 +1412,43 @@ func TestAtprotoRecoveryUnconfirmedHeld(t *testing.T) {
 	}
 }
 
+// TestAtprotoRecoveryTakenDown: an unconfirmed recovery key of an account
+// taken down is settled all the same, needing no re-signing, so the next
+// recovery key takes its place in the identity's rotation keys rather than
+// leaving it there untracked.
+func TestAtprotoRecoveryTakenDown(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	atproto_takedown(alice, account_hosted_get(alice, "b1"), true)
+	recovery := func(mode func(f *plc_fake)) string {
+		t.Helper()
+		plc.set(mode)
+		made, err := api_account_key_recovery(thread, fn, sl.Tuple{sl.String("b1")}, nil)
+		plc.set(func(f *plc_fake) { f.blind, f.unreadable = false, false })
+		if err != nil {
+			t.Fatalf("a recovery key: %v", err)
+		}
+		public, _ := sl_decode_map(made)["public"].(string)
+		return public
+	}
+	unconfirmed := recovery(func(f *plc_fake) { f.blind = true })
+	if held := keypair_get(alice, "b1", key_unconfirmed); held == nil || held.Public != unconfirmed {
+		t.Fatal("CONTROL: the recovery key is not held unconfirmed")
+	}
+	next := recovery(func(f *plc_fake) {})
+	keys := object_strings(plc.last(did)["rotationKeys"])
+	if slices.Contains(keys, unconfirmed) || !slices.Contains(keys, next) {
+		t.Errorf("THE POINT: the identity lists rotation keys %v: the unconfirmed %s left untracked beside %s", keys, unconfirmed, next)
+	}
+	if kept := keypair_get(alice, "b1", key_recovery); kept == nil || kept.Public != next || keypair_get(alice, "b1", key_unconfirmed) != nil {
+		t.Errorf("the recovery key kept is %+v", kept)
+	}
+}
+
 // TestAtprotoRemove: removing the account ends it on the stream, tombstones
 // the identity and drops the repository.
 func TestAtprotoRemove(t *testing.T) {
@@ -2941,6 +2978,14 @@ func restore_test_taken(t *testing.T) (*User, *User, *plc_fake, string) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
 	restore_test_waiting(t, alice, plc, did)
+	return alice, restore_test_take_name(t, alice), plc, did
+}
+
+// restore_test_take_name has alice, an administrator, who may release any
+// name, release alice@example.com, and root take it with an account of his
+// on it.
+func restore_test_take_name(t *testing.T, alice *User) *User {
+	t.Helper()
 	db_open("db/users.db").exec("update users set role='administrator' where uid=?", alice.UID)
 	alice.Role = "administrator"
 	if err := handle_release(alice, "example.com", "alice"); err != nil {
@@ -2953,7 +2998,7 @@ func restore_test_taken(t *testing.T) (*User, *User, *plc_fake, string) {
 	db := db_user(root, "user")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('r1', 'fediverse', '', '@alice@example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
 	db.close()
-	return alice, root, plc, did
+	return root
 }
 
 // restore_test_untouched checks root still holds alice@example.com with his
@@ -2997,21 +3042,95 @@ func TestRestoreBlueskyNameTakenRetried(t *testing.T) {
 	restore_test_untouched(t, root, "trying the move again")
 }
 
-// TestRestoreBlueskyNameTakenMoved: an account whose identity has moved here
-// is not made the account of a name another user reserved meanwhile: nothing
-// of it is recorded or registered, and false says so.
+// restore_test_moved restores alice's b1 from old.example while the
+// directory takes the move but its answer and the read after are lost, so
+// the account waits though its identity names this server already.
+func restore_test_moved(t *testing.T, alice *User, plc *plc_fake, did string) {
+	t.Helper()
+	restore_test_away(t, alice, did)
+	plc.set(func(f *plc_fake) { f.blind = true })
+	restore_hosted(alice.UID)
+	plc.set(func(f *plc_fake) { f.blind, f.unreadable = false, false })
+	services, _ := plc.last(did)["services"].(map[string]any)
+	if pds, _ := services["atproto_pds"].(map[string]any); !atproto_restoring(account_hosted_get(alice, "b1")) || pds["endpoint"] != atproto_endpoint("example.com") {
+		t.Fatalf("CONTROL: the account does not wait with its identity moved here: %v", account_hosted_get(alice, "b1"))
+	}
+}
+
+// restore_test_kept checks alice's b1 still waits with what it needs to be
+// this server's account once it has a name: its keys and repository.
+func restore_test_kept(t *testing.T, alice *User, name string) {
+	t.Helper()
+	row := account_hosted_get(alice, "b1")
+	if row == nil || !atproto_restoring(row) || keypair_get(alice, "b1", key_rotation) == nil || keypair_get(alice, "b1", key_signing) == nil || repository_get(alice, "b1") == nil {
+		t.Errorf("THE POINT: %s, the account whose identity names this server was given up, or lost its keys or repository", name)
+	}
+}
+
+// TestRestoreBlueskyNameTakenMoved: an account whose identity names this
+// server already, a move taken with its answer lost, is not given up when
+// its name is released and taken by another user since: tried again, it
+// waits, keys, repository and all, and is not made the account of that
+// name; carried again, it is kept waiting too.
 func TestRestoreBlueskyNameTakenMoved(t *testing.T) {
-	alice, root, _, did := restore_test_taken(t)
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_moved(t, alice, plc, did)
+	root := restore_test_take_name(t, alice)
+
+	plc_test_resend()
+	restore_test_kept(t, alice, "tried again")
+	if n := networks_database().integer("select count(*) from operations where did=?", did); n != 1 {
+		t.Errorf("THE POINT: the waiting account's move is no longer tried: %d operations", n)
+	}
 	unlock := plc_hold(alice, "b1")
 	moved := restore_moved(context.Background(), alice, "b1", did, "alice")
 	unlock()
-	if moved {
+	if moved || networks_database().integer("select count(*) from identities where did=?", did) != 0 {
 		t.Error("THE POINT: the account was made the account of a name another user reserved")
 	}
-	if !atproto_restoring(account_hosted_get(alice, "b1")) || networks_database().integer("select count(*) from identities where did=?", did) != 0 {
-		t.Error("THE POINT: the account was recorded or registered on a name another user reserved")
+	restore_test_untouched(t, root, "trying the move again")
+
+	if !restore_carry(alice, account_hosted_get(alice, "b1"), "alice", false) {
+		t.Error("THE POINT: carried again without its name, the account whose identity names this server was given up")
 	}
-	restore_test_untouched(t, root, "the move made")
+	restore_test_kept(t, alice, "carried again")
+	restore_test_untouched(t, root, "carrying the account again")
+}
+
+// TestRestoreBlueskyCarryNameTaken: carrying an account onto a name another
+// user holds moves nothing: its identity, the old server's still, stays as
+// it is, and the account is given up.
+func TestRestoreBlueskyCarryNameTaken(t *testing.T) {
+	alice, root, plc, did := restore_test_taken(t)
+	before := json_encode(plc.last(did))
+	if restore_carry(alice, account_hosted_get(alice, "b1"), "alice", false) {
+		t.Error("an account whose identity is the old server's was kept without its name")
+	}
+	if json_encode(plc.last(did)) != before {
+		t.Errorf("THE POINT: the identity was moved onto a name another user holds: %v", plc.last(did))
+	}
+	restore_test_untouched(t, root, "carrying the account")
+}
+
+// TestRestoreBlueskyRemovedMoved: removing an account that waits though its
+// identity names this server already ends that identity, as any account of
+// this server's removed does, rather than leaving it naming this server with
+// no account and no keys.
+func TestRestoreBlueskyRemovedMoved(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_moved(t, alice, plc, did)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if account_hosted_get(alice, "b1") != nil {
+		t.Fatal("CONTROL: the account was not removed")
+	}
+	if kind, _ := plc.last(did)["type"].(string); kind != "plc_tombstone" {
+		t.Errorf("THE POINT: the identity naming this server was left as it was, its account and keys gone: %v", kind)
+	}
 }
 
 // TestRestoreBlueskyPendingKey: a signing key a replacement left pending on

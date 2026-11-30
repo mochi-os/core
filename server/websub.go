@@ -720,9 +720,10 @@ func websub_claim(hosts map[string]bool, topics map[string]int) *websub_dispatch
 			values = append(values, row_string(row, "host"))
 			continue
 		}
-		// A delivery changed since it was read is looked past, and a claim
-		// that fails ends the search, so a row that cannot be claimed never
-		// holds the round.
+		// A delivery whose claim matches nothing, changed since it was read
+		// or whose update fails as it runs (which reads as no row), is looked
+		// past, so a row that cannot be claimed never holds the round; an
+		// update that cannot be run at all ends the search.
 		claim, err := db.row("update dispatches set next=? where rowid=? and next<=? returning topic, callback, edition, attempts", claimed, row_int(row, "rowid"), t)
 		if err != nil {
 			return nil

@@ -818,10 +818,9 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 	if domain == "" || did == "" || name == "" {
 		return false
 	}
-	reserved, held := restore_name(user, domain, name)
-	if !held {
-		return false
-	}
+	// A name not to be had is decided by restore_carry, which keeps waiting
+	// an account whose identity names this server already.
+	reserved, _ := restore_name(user, domain, name)
 	if restore_carry(user, row, name, reserved) {
 		return true
 	}
@@ -836,16 +835,29 @@ func restore_bluesky(user *User, row map[string]any, name string) bool {
 // restore_carry moves a restored Bluesky account here onto a name of the
 // user's (restore_move, restore_moved), or keeps it waiting for the move
 // (restore_wait), as one change of the identity (plc_hold), which a removal
-// of the account takes too. Says whether the account stays.
+// of the account takes too. A name no longer the user's is not moved onto,
+// and the account is given up - unless its identity names this server
+// already (restore_unnamed), when it waits too. Says whether the account
+// stays.
 func restore_carry(user *User, row map[string]any, name string, reserved bool) bool {
 	did, id := atproto_did(row), row_string(row, "id")
 	ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
 	defer cancel()
 	unlock := plc_hold(user, id)
 	defer unlock()
+	if !restore_named(user, name) {
+		if restore_unnamed(ctx, user, id, did) {
+			return restore_wait(user, row, name, reserved)
+		}
+		info("Restore %s: Bluesky account %s not moved here, its name %s no longer the user's", user.UID, did, name)
+		return false
+	}
 	err := restore_move(ctx, user, id, did, name)
 	if err == nil {
-		return restore_moved(ctx, user, id, did, name)
+		if restore_moved(ctx, user, id, did, name) {
+			return true
+		}
+		return restore_wait(user, row, name, reserved)
 	}
 	if !plc_settled(err) && restore_wait(user, row, name, reserved) {
 		info("Restore %s: Bluesky account %s waits to move here: %v", user.UID, did, err)
@@ -859,6 +871,32 @@ func restore_carry(user *User, row map[string]any, name string, reserved bool) b
 func restore_named(user *User, name string) bool {
 	h := handle_get(server_domain(), handle_normalise(name))
 	return h != nil && h.User == user.UID
+}
+
+// restore_unnamed says whether a restored account whose name is no longer
+// the user's must still wait rather than be given up: its identity names
+// this server already, as a move the directory took, its answer lost, leaves
+// it - giving it up would take the keys it needs and leave it dark - or the
+// directory cannot be read to say it does not. False is an identity still
+// the old server's, safe to give up.
+func restore_unnamed(ctx context.Context, user *User, id string, did string) bool {
+	here, read := restore_here(ctx, user, id, did)
+	if here {
+		info("Restore %s: Bluesky account %s waits for a name, its identity naming this server already", user.UID, did)
+	}
+	return here || !read
+}
+
+// restore_here says whether a restored account's identity names this server
+// and the account's rotation key already, and whether the directory could be
+// read to say.
+func restore_here(ctx context.Context, user *User, id string, did string) (bool, bool) {
+	rotation := keypair_get(user, id, key_rotation)
+	last, _, _, status, err := plc_read(ctx, did)
+	if err != nil {
+		return false, !plc_unread(status)
+	}
+	return rotation != nil && plc_holds(last, rotation.Public, atproto_endpoint(server_domain())), true
 }
 
 // restore_move asks the directory to move a restored Bluesky account's
@@ -905,11 +943,12 @@ func restore_move(ctx context.Context, user *User, id string, did string, name s
 // repository's writer, as a takedown is; then a signing key a replacement on
 // the old server left pending is settled (atproto_key_settle). A name no
 // longer the user's - released, and perhaps another's by now - is not taken:
-// the account is left as it was, for the caller to give up, and false says
-// so. The caller holds plc_hold.
+// the account is left as it was, and false says so; the caller keeps it
+// waiting, keys and all, since its identity names this server now. The caller
+// holds plc_hold.
 func restore_moved(ctx context.Context, user *User, id string, did string, name string) bool {
 	if !restore_named(user, name) {
-		warn("Restore %s: Bluesky account %s moved, but its name %s is no longer the user's; given up", user.UID, did, name)
+		warn("Restore %s: Bluesky account %s moved, but its name %s is no longer the user's; it waits for one", user.UID, did, name)
 		return false
 	}
 	restore_arrived(user, id, did, name)
@@ -986,19 +1025,23 @@ func restore_retry(ctx context.Context, did string, op map[string]any) bool {
 	}
 	name, _ := restoring["name"].(string)
 	// A name released since the restore, and perhaps another's by now, is
-	// not moved onto: the account is given up.
+	// not moved onto: the account is given up - unless its identity names
+	// this server already, when it waits, keys and all, and is tried again.
 	if !restore_named(user, name) {
+		if restore_unnamed(ctx, user, id, did) {
+			return false
+		}
 		info("Restore %s: Bluesky account %s not moved here, its name %s no longer the user's", user.UID, did, name)
 		restore_abandon(user, row)
 		return true
 	}
 	err := restore_move(ctx, user, id, did, name)
 	if err == nil {
-		if restore_moved(ctx, user, id, did, name) {
-			info("Restore %s: Bluesky account %s moved here", user.UID, did)
-		} else {
-			restore_abandon(user, row)
+		if !restore_moved(ctx, user, id, did, name) {
+			// Moved, but its name lost meanwhile: it waits as above.
+			return false
 		}
+		info("Restore %s: Bluesky account %s moved here", user.UID, did)
 		return true
 	}
 	if !plc_settled(err) {

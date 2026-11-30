@@ -670,6 +670,26 @@ func network_pending_hold(key string) {
 // made. A variable so tests can lower it.
 var network_disowns = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: network_share, window: 60}
 
+// network_pending_room takes a unit of key's share for a request under way
+// that holds own units of it already, where the units the others count leave
+// room for it; it says whether one was taken.
+func network_pending_room(key string, own int) bool {
+	network_pending.lock.Lock()
+	defer network_pending.lock.Unlock()
+	network_unverified.lock.Lock()
+	count := 0
+	if entry := network_unverified.entries[key]; entry != nil && now() < entry.reset {
+		count = entry.count
+	}
+	network_unverified.lock.Unlock()
+	if count-own >= network_unverified.limit {
+		return false
+	}
+	network_unverified.spend(key, 1)
+	network_pending.held[key]++
+	return true
+}
+
 // network_pending_retry is the Retry-After for a request key's share refused:
 // a wait for those under way where some hold it, else the share's window.
 func network_pending_retry(key string) int {
@@ -680,6 +700,38 @@ func network_pending_retry(key string) int {
 		return int((network_share_wait + time.Second - 1) / time.Second)
 	}
 	return network_unverified.retry(key)
+}
+
+// network_pending_refusal is the refusal of a sender's request to host past
+// the address's share.
+func network_pending_refusal(host string, address string) error {
+	return &RateLimitError{Retry: network_pending_retry(host + "|" + address), detail: strconv.Itoa(network_unverified.limit) + " unverified requests per minute from " + address + " to " + host}
+}
+
+// network_hop_allowance is how many redirects on its own host one fetch of a
+// sender's follows whether or not the share has room: the one a genuine
+// server's key or actor address takes it on, to a canonical path, so a burst
+// of its requests that each redirect once is never refused for its own
+// redirects. Past it a redirect takes a unit only where the others' units
+// leave room (network_pending_room), so lookups made at once redirect no
+// more than the allowance each once the share is full. A variable so tests
+// can change it.
+var network_hop_allowance = 1
+
+type network_stall_key struct{}
+
+// network_stalling returns a context whose sender's requests call stall when
+// they begin to wait for their share (network_reservation.take), so those
+// waiting on what such a request fetches for another can go their own way.
+func network_stalling(ctx context.Context, stall func()) context.Context {
+	return context.WithValue(ctx, network_stall_key{}, stall)
+}
+
+// network_stalled calls the stall a context carries, if any.
+func network_stalled(ctx context.Context) {
+	if stall, _ := ctx.Value(network_stall_key{}).(func()); stall != nil {
+		stall()
+	}
 }
 
 // A network_reservation is what one sender's request has taken of its
@@ -699,16 +751,17 @@ type network_reservation struct {
 	settled  bool
 }
 
-// take takes a unit for a request to host: refused where the share is spent.
-// held says whether a unit was taken, which none is for a host the request
-// has verified as, though one is refused while keys that verified but were
-// nobody's have spent the address's disowns for the host (network_disowns). A
-// request holding no unit waits, up to network_share_wait and its context,
-// for one under way from its address to end where those hold the share; one
-// holding units never waits, or two could wait on each other's. After the
-// request has ended nothing verifies what it takes, so a unit taken then is
-// spent at once.
-func (r *network_reservation) take(ctx context.Context, host string) (bool, bool) {
+// take takes a unit for a request to host, saying whether one was taken, or
+// refuses it with a *RateLimitError where the share is spent. None is taken
+// for a host the request has verified as, though the request is refused while
+// keys that verified but were nobody's have spent the address's disowns for
+// the host (network_disowns). A request holding no unit waits, up to
+// network_share_wait and its context, for one under way from its address to
+// end where those hold the share, telling its context it waits
+// (network_stalled); one holding units never waits, or two could wait on
+// each other's. After the request has ended nothing verifies what it takes,
+// so a unit taken then is spent at once.
+func (r *network_reservation) take(ctx context.Context, host string) (bool, error) {
 	key := host + "|" + r.address
 	// The wait is one span from the first refusal, however often the request
 	// is woken, and its timer is stopped once, when take returns.
@@ -722,12 +775,18 @@ func (r *network_reservation) take(ctx context.Context, host string) (bool, bool
 		r.lock.Lock()
 		if r.verified[host] {
 			r.lock.Unlock()
-			return !network_disowns.exhausted(key), false
+			if network_disowns.exhausted(key) {
+				return false, rate_limit_refuse(network_disowns, key, "keys per minute from "+r.address+" that "+host+" serves and that were not their actors'")
+			}
+			return false, nil
 		}
 		if r.settled {
 			allowed := network_unverified.allow(key)
 			r.lock.Unlock()
-			return allowed, allowed
+			if !allowed {
+				return false, network_pending_refusal(host, r.address)
+			}
+			return true, nil
 		}
 		holding := false
 		for _, n := range r.taken {
@@ -739,13 +798,14 @@ func (r *network_reservation) take(ctx context.Context, host string) (bool, bool
 		}
 		r.lock.Unlock()
 		if taken {
-			return true, true
+			return true, nil
 		}
 		if changed == nil {
-			return false, false
+			return false, network_pending_refusal(host, r.address)
 		}
 		if timer == nil {
 			timer = time.NewTimer(network_share_wait)
+			network_stalled(ctx)
 		}
 		woken := false
 		select {
@@ -756,7 +816,7 @@ func (r *network_reservation) take(ctx context.Context, host string) (bool, bool
 		}
 		network_pending_waited(key)
 		if !woken {
-			return false, false
+			return false, network_pending_refusal(host, r.address)
 		}
 	}
 }
@@ -774,14 +834,25 @@ func (r *network_reservation) give(host string) {
 	}
 }
 
-// signed gives back what the request took for host so far, its signature
-// having verified with a key the host serves; what it takes next is held as
-// before, until the key is known to be the actor's (verify).
-func (r *network_reservation) signed(host string) {
+// signed gives back n of the units the request took for host, those reading
+// the key its signature verified with took; what it took for other keys, and
+// what it takes next, is held as before, until the key is known to be the
+// actor's (verify).
+func (r *network_reservation) signed(host string, n int) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	network_pending_end(host+"|"+r.address, r.taken[host], true)
-	delete(r.taken, host)
+	n = min(n, r.taken[host])
+	network_pending_end(host+"|"+r.address, n, true)
+	if r.taken[host] -= n; r.taken[host] <= 0 {
+		delete(r.taken, host)
+	}
+}
+
+// holding is how many units the request holds for host.
+func (r *network_reservation) holding(host string) int {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	return r.taken[host]
 }
 
 // verify gives back what the request took for host, now that it has
@@ -795,26 +866,30 @@ func (r *network_reservation) verify(host string) {
 }
 
 // hop takes a unit for a redirect followed on a host the request was admitted
-// to, whether or not the share has room: the request holds one of the host's
-// already, and one holding units never waits for another, so a server whose
-// keys redirect on its own host is not refused its burst. Held at once, so
-// the other requests from the address see it; given back with the request's
-// units where it verifies, spent with them where it ends without. Nothing for
-// a host it has verified as. It says whether a unit was taken.
-func (r *network_reservation) hop(host string) bool {
+// to, saying whether one was taken: whether or not the share has room where
+// allowed (network_hop_allowance), and otherwise where the units the other
+// requests count leave room, refused at once where they do not, since a
+// request holding units never waits. Held at once, so the other requests from
+// the address see it; given back with the request's units where it verifies,
+// spent with them where it ends without. Nothing for a host it has verified
+// as.
+func (r *network_reservation) hop(host string, allowed bool) (bool, error) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	key := host + "|" + r.address
 	switch {
 	case r.verified[host]:
-		return false
+		return false, nil
 	case r.settled:
 		network_unverified.spend(key, 1)
-	default:
+		return true, nil
+	case allowed:
 		network_pending_hold(key)
-		r.taken[host]++
+	case !network_pending_room(key, r.taken[host]):
+		return false, network_pending_refusal(host, r.address)
 	}
-	return true
+	r.taken[host]++
+	return true, nil
 }
 
 // disown counts a request whose signature verified with a key host serves,
@@ -841,14 +916,25 @@ func (r *network_reservation) settle() {
 }
 
 // network_signed says a sender's request's signature has verified with a key
-// host serves: what it took of the address's share for the host to read the
-// key is given back, while what it reads next to tell whose the key is takes
+// host serves: the n units of the address's share for the host that reading
+// that key took (network_holding) are given back, while what reading other
+// keys took stays held and what it reads next to tell whose the key is takes
 // its units as any request does, until network_verified or network_disowned.
 // Nothing for a context that is no sender's.
-func network_signed(ctx context.Context, host string) {
+func network_signed(ctx context.Context, host string, n int) {
 	if provoker, _ := network_provoker_of(ctx); provoker.reservation != nil && url_host(host) != "" {
-		provoker.reservation.signed(url_host(host))
+		provoker.reservation.signed(url_host(host), n)
 	}
+}
+
+// network_holding is how many units of the address's share for host a
+// sender's request holds, so a caller can tell what one fetch took; none for
+// a context that is no sender's.
+func network_holding(ctx context.Context, host string) int {
+	if provoker, _ := network_provoker_of(ctx); provoker.reservation != nil && url_host(host) != "" {
+		return provoker.reservation.holding(url_host(host))
+	}
+	return 0
 }
 
 // network_verified says a sender's request has verified as host's own server:
@@ -1142,7 +1228,7 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 		return nil, err
 	}
 	host := url_host(r.URL.Hostname())
-	if err := network_admit(ctx, host, key, false); err != nil {
+	if err := network_admit(ctx, host, key, 0); err != nil {
 		return nil, err
 	}
 	if r.Header.Get("User-Agent") == "" {
@@ -1152,6 +1238,7 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 	if _, bounded := ctx.Deadline(); bounded {
 		client.Timeout = 0
 	}
+	hops := 0
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) >= redirects {
 			return fmt.Errorf("too many redirects")
@@ -1167,9 +1254,10 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 		}
 		hop := url_host(request.URL.Hostname())
 		if hop == host {
-			return network_admit(ctx, hop, key, true)
+			hops++
+			return network_admit(ctx, hop, key, hops)
 		}
-		return network_admit(ctx, hop, hop, false)
+		return network_admit(ctx, hop, hop, 0)
 	}
 	return client.Do(r)
 }
@@ -1181,10 +1269,11 @@ func network_send(ctx context.Context, user *User, network string, key string, r
 // own share first, so one refused there leaves the host's budget as it was;
 // a sender's request takes a unit of it, given back where the host's budget
 // refuses the request after all, or the request verifies as the host's own.
-// A redirect on the host a fetch was admitted to (hop) takes its unit of a
-// sender's share without being refused there (network_reservation.hop), and
-// is charged to the host's budget as any request is.
-func network_admit(ctx context.Context, host string, key string, hop bool) error {
+// A redirect on the host a fetch was admitted to, the fetch's hop-th there
+// (zero for the fetch's own request), takes its unit of a sender's share as
+// network_reservation.hop does, and is charged to the host's budget as any
+// request is.
+func network_admit(ctx context.Context, host string, key string, hop int) error {
 	if domain_served(host) {
 		return nil
 	}
@@ -1195,15 +1284,16 @@ func network_admit(ctx context.Context, host string, key string, hop bool) error
 		limiter, key, what = rate_limit_provoked, key+"|provoked", "requests per minute others caused to "+host
 	}
 	held := false
+	var err error
 	switch share := key + "|" + address; {
 	case !provoked || address == "":
-	case provoker.reservation != nil && hop:
-		held = provoker.reservation.hop(host)
+	case provoker.reservation != nil && hop > 0:
+		if held, err = provoker.reservation.hop(host, hop <= network_hop_allowance); err != nil {
+			return err
+		}
 	case provoker.reservation != nil:
-		var taken bool
-		if taken, held = provoker.reservation.take(ctx, host); !taken {
-			unverified := host + "|" + address
-			return &RateLimitError{Retry: network_pending_retry(unverified), detail: strconv.Itoa(network_unverified.limit) + " unverified requests per minute from " + address + " to " + host}
+		if held, err = provoker.reservation.take(ctx, host); err != nil {
+			return err
 		}
 	case !limiter.admit(share, network_share):
 		return &RateLimitError{Retry: limiter.retry(share), detail: strconv.Itoa(network_share) + " requests per minute " + address + " caused to " + host}

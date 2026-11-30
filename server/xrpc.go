@@ -1219,9 +1219,9 @@ func xrpc_missing_blobs(c *gin.Context) {
 // taken-down account does neither: only the owner restores it. A request for
 // the state the account is in already changes nothing and tells the relays
 // nothing; the events of a change are held to the account's share of the
-// relay's budget and to the server's, as a client's writes are, but for an
-// arriving account's first activation, which passes the server's
-// (atproto_budget_status). The change is made under the
+// relay's budget and to the server's, as a client's writes are, but for a
+// deactivation and an arriving account's first activation, which pass the
+// server's (atproto_budget_status). The change is made under the
 // repository's writer, which a takedown takes too, from the account as it
 // stands then: so no commit goes out between the account's status and the
 // events that tell it, and a takedown made while the directory was read is
@@ -1271,13 +1271,14 @@ func xrpc_activation(c *gin.Context, active bool) {
 	if active {
 		events = 3
 	}
-	// An account arriving from another server is dark until its first
-	// activation, so that one goes past the server's budget
-	// (atproto_budget_status); every other change of status is held to the
+	// A deactivation, one event, goes past the server's budget, held to the
+	// account's share (atproto_budget_status), so an account can always
+	// leave; so does an arriving account's first activation, dark until
+	// then (atproto_budget_first). Every other activation is held to the
 	// server's budget as well, so toggling an account cannot spend past it.
 	var held func()
 	var refused *atproto_budget_refusal
-	if arriving, _ := account_data(row)["arriving"].(bool); active && arriving {
+	if arriving, _ := account_data(row)["arriving"].(bool); !active || arriving && atproto_budget_first(s.did) {
 		held, refused = atproto_budget_status(s.did, events)
 	} else {
 		held, refused = atproto_budget_reserve(s.did, events, false, true)
@@ -1631,7 +1632,7 @@ type xrpc_paced_reader struct {
 }
 
 func (r *xrpc_paced_reader) Read(p []byte) (int, error) {
-	_ = r.controller.SetReadDeadline(atproto_paced(r.started, r.read, len(p), xrpc_import_idle))
+	_ = r.controller.SetReadDeadline(atproto_paced(r.started, r.read, 0, xrpc_import_idle))
 	defer r.controller.SetReadDeadline(time.Time{})
 	n, err := r.reader.Read(p)
 	r.read += int64(n)
@@ -1662,6 +1663,15 @@ func xrpc_import(c *gin.Context) {
 		return
 	}
 	defer xrpc_importing.Delete(key)
+	// The address takes its one transfer of the repository, which an
+	// export of it takes too (repository_transfers).
+	transferred, free := repository_transfer(s.user, s.id, c.ClientIP())
+	if !free {
+		c.Header("Retry-After", "60")
+		xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "The repository is being moved from this address already")
+		return
+	}
+	defer transferred()
 	select {
 	case xrpc_import_slots <- struct{}{}:
 		defer func() { <-xrpc_import_slots }()

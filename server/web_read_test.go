@@ -319,3 +319,56 @@ func TestReadInputsFromTheQuery(t *testing.T) {
 		}
 	}
 }
+
+// An app whose version marks no action read predates the field: a GET or HEAD
+// runs its functions as before cores refused unmarked reads, so an app
+// released before its marks keeps working until it is released with them.
+// One mark anywhere in the version makes every unmarked function refuse a
+// read again.
+func TestReadRunsAnAppThatMarksNothing(t *testing.T) {
+	app, calls, _ := read_app(t)
+	for name, aa := range app.internal.Actions {
+		aa.Read = false
+		app.internal.Actions[name] = aa
+	}
+
+	for _, method := range []string{"GET", "HEAD"} {
+		before := calls["write"]
+		w := read_request(t, app, method, "-/write", "application/json", "", "")
+		if w.Code != http.StatusOK || calls["write"] != before+1 {
+			t.Errorf("THE POINT: %s of an app that marks nothing got %d %s and ran it %d times; want it run once", method, w.Code, w.Body.String(), calls["write"]-before)
+		}
+	}
+
+	echo := app.internal.Actions["-/echo"]
+	echo.Read = true
+	app.internal.Actions["-/echo"] = echo
+	before := calls["write"]
+	w := read_request(t, app, "GET", "-/write", "application/json", "", "")
+	if w.Code != http.StatusMethodNotAllowed || calls["write"] != before {
+		t.Errorf("GET of an unmarked action, in an app that marks another, got %d %s and ran it %d times; want 405 and no run", w.Code, w.Body.String(), calls["write"]-before)
+	}
+}
+
+// The table a version stores when it loads, and the one a reload swaps in,
+// carry the same mark as a table built for one call: a version that marks no
+// action read is unmarked there too, and a reload that adds the first mark
+// takes the allowance away.
+func TestReadStoredTableCarriesTheMark(t *testing.T) {
+	av := &AppVersion{Actions: map[string]AppAction{
+		"-/write": {Function: "action_write"},
+		"-/view":  {Function: "action_view"},
+	}}
+	av.app = &App{id: "readstored", latest: av, versions: map[string]*AppVersion{"1.0": av}}
+	av.table.Store(av.actions_index(av.Actions))
+	if aa := av.find_action("-/write"); aa == nil || !aa.unmarked {
+		t.Fatalf("THE POINT: the stored table of a version that marks nothing answered %+v; want the action unmarked", aa)
+	}
+	av.table.Store(av.actions_index(map[string]AppAction{
+		"-/write": {Function: "action_write"},
+		"-/view":  {Function: "action_view", Read: true},
+	}))
+	if aa := av.find_action("-/write"); aa == nil || aa.unmarked {
+		t.Errorf("the stored table after a reload that marks -/view answered %+v for -/write; want it gated", aa)
+	}
+}

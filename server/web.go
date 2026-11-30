@@ -1769,12 +1769,15 @@ func web_serves_file(c *gin.Context, aa *AppAction) bool {
 // comment id ("../delete?x=") would otherwise be a GET of the app's delete
 // action, its inputs read from the query string. An asset action is what an
 // <img> reads, a declared file or files directory answers before any function
-// runs, and the git and DAV engines answer their own methods.
+// runs, and the git and DAV engines answer their own methods. An app whose
+// version marks no action read predates the field: refusing its reads would
+// break every page it serves, so it keeps the reads it had until it is
+// released with its marks.
 func web_read_refused(c *gin.Context, aa *AppAction, git bool) bool {
 	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
 		return false
 	}
-	if aa.Read || aa.Asset || git || aa.Feature == "git" || dav_served(aa.Feature) {
+	if aa.Read || aa.Asset || aa.unmarked || git || aa.Feature == "git" || dav_served(aa.Feature) {
 		return false
 	}
 	if web_serves_file(c, aa) || aa.Files != "" {

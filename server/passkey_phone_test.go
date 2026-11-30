@@ -2,7 +2,8 @@
 // origin: the Mochi Android client signs for its certificate, which every
 // Mochi server would have to accept, so a server could hand on another's
 // ceremony until the client checks the site it is asked to sign for. A
-// refused registration is a refusal, not a server error.
+// refused registration is a refusal, not a server error, and so is a ceremony
+// left open past its five minutes or answered with what does not parse.
 //
 // Copyright © 2026 Mochisoft OU
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -18,6 +19,8 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
@@ -140,4 +143,92 @@ func TestRefusedPasskeyRegistrationIsARefusal(t *testing.T) {
 			t.Errorf("%s: a refused passkey was stored", origin)
 		}
 	}
+}
+
+// passkey_test_refused checks that err is a 400 refusal under key: answered in
+// the reader's language and logged at info, where a plain error is a server
+// fault that mails the administrator.
+func passkey_test_refused(t *testing.T, what string, err error, key string) {
+	t.Helper()
+	var refusal *Refusal
+	if !errors.As(err, &refusal) {
+		t.Errorf("THE POINT: %s failed as a server error: %v", what, err)
+		return
+	}
+	if refusal.Status != http.StatusBadRequest || refusal.Key != key {
+		t.Errorf("%s was refused %d %s, want 400 %s", what, refusal.Status, refusal.Key, key)
+	}
+	if english := refusal.Error(); english == key || english == "" {
+		t.Errorf("%s: %s has no English label", what, key)
+	}
+}
+
+// passkey_test_expire ends a ceremony's five minutes.
+func passkey_test_expire(ceremony string) {
+	db_open("db/sessions.db").exec("update ceremonies set expires=? where id=?", now()-1, ceremony)
+}
+
+func TestPasskeyRegistrationPastItsCeremonyIsARefusal(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	ceremony, credential := passkey_test_registration(t, thread, passkey_test_site)
+	passkey_test_expire(ceremony)
+
+	_, err := passkey_test_finish(thread, ceremony, credential)
+	passkey_test_refused(t, "a registration past its ceremony", err, "errors.passkey_expired")
+	if passkey_test_stored(t) != 0 {
+		t.Error("a passkey was stored for an expired ceremony")
+	}
+}
+
+func TestPasskeyRegistrationThatDoesNotParseIsARefusal(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	ceremony, _ := passkey_test_registration(t, thread, passkey_test_site)
+
+	_, err := passkey_test_finish(thread, ceremony, "{}")
+	passkey_test_refused(t, "a registration that does not parse", err, "errors.invalid_credential")
+	if passkey_test_stored(t) != 0 {
+		t.Error("a passkey was stored for a credential that does not parse")
+	}
+}
+
+// passkey_test_stepup registers a passkey and begins a step-up with it.
+func passkey_test_stepup(t *testing.T) (*sl.Thread, string) {
+	t.Helper()
+	thread := passkey_test_thread(t)
+	ceremony, credential := passkey_test_registration(t, thread, passkey_test_site)
+	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result == sl.None {
+		t.Fatalf("CONTROL: registering the passkey to step up with failed: %v %v", result, err)
+	}
+	begun, err := api_user_passkey_verify_begin(thread, sl.NewBuiltin("mochi.user.passkey.verify.begin", api_user_passkey_verify_begin), nil, nil)
+	if err != nil {
+		t.Fatalf("verify.begin: %v", err)
+	}
+	value, _, _ := begun.(*sl.Dict).Get(sl.String("ceremony"))
+	stepup, _ := sl.AsString(value)
+	return thread, stepup
+}
+
+// passkey_test_verify answers a step-up ceremony through verify.finish.
+func passkey_test_verify(thread *sl.Thread, ceremony string, assertion string) (sl.Value, error) {
+	return api_user_passkey_verify_finish(thread, sl.NewBuiltin("mochi.user.passkey.verify.finish", api_user_passkey_verify_finish),
+		sl.Tuple{sl.String(ceremony), sl.String(assertion)}, nil)
+}
+
+func TestPasskeyStepUpPastItsCeremonyIsARefusal(t *testing.T) {
+	load_core_labels()
+	thread, ceremony := passkey_test_stepup(t)
+	passkey_test_expire(ceremony)
+
+	_, err := passkey_test_verify(thread, ceremony, "{}")
+	passkey_test_refused(t, "a step-up past its ceremony", err, "errors.reauthentication_required")
+}
+
+func TestPasskeyStepUpThatDoesNotParseIsARefusal(t *testing.T) {
+	load_core_labels()
+	thread, ceremony := passkey_test_stepup(t)
+
+	_, err := passkey_test_verify(thread, ceremony, "{}")
+	passkey_test_refused(t, "a step-up that does not parse", err, "errors.invalid_credential")
 }

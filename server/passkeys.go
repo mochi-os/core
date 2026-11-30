@@ -405,10 +405,11 @@ func api_user_passkey_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 	}), nil
 }
 
-// mochi.user.passkey.verify.finish(ceremony, assertion) -> dict: complete a
-// step-up passkey assertion. Returns the re-authentication result
+// mochi.user.passkey.verify.finish(ceremony, assertion) -> dict | None:
+// complete a step-up passkey assertion. Returns the re-authentication result
 // ({"token": ...} or {"remaining": [...]}), or None if the assertion fails
-// (the action maps None to a translated error). Creates no session.
+// (the action maps None to a translated error). An expired ceremony or an
+// assertion that does not parse is refused with a 400. Creates no session.
 func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/sign"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -457,7 +458,9 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	row, _ := db.row("select data from ceremonies where id=? and type='reauthentication' and user=? and expires>?",
 		ceremony, user.UID, now())
 	if row == nil {
-		return sl_error(fn, "ceremony expired")
+		// Left open past its five minutes, or already used: the user tries
+		// again, and nothing broke.
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
 	db.exec("delete from ceremonies where id=?", ceremony)
 
@@ -466,7 +469,8 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 
 	parsed, err := protocol.ParseCredentialRequestResponseBody(strings.NewReader(assertion_json))
 	if err != nil {
-		return sl_error(fn, "invalid assertion: %v", err)
+		info("Passkey step-up refused: %v", err)
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.invalid_credential", nil))
 	}
 
 	wu := &WebAuthnUser{user: user}
@@ -583,7 +587,7 @@ func api_user_passkey_register_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	}), nil
 }
 
-// mochi.user.passkey.register.finish(ceremony, credential, name?) -> dict | None: Complete registration; None when the credential is refused
+// mochi.user.passkey.register.finish(ceremony, credential, name?) -> dict | None: Complete registration; None when the credential is refused, a 400 refusal when the ceremony has expired or the credential does not parse
 func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -638,7 +642,9 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 	row, _ := db.row("select data from ceremonies where id=? and type='register' and user=? and expires>?",
 		ceremony, user.UID, now())
 	if row == nil {
-		return sl_error(fn, "ceremony expired")
+		// Left open past its five minutes, or already used: the user tries
+		// again, and nothing broke.
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.passkey_expired", nil))
 	}
 
 	// Delete ceremony session
@@ -650,7 +656,8 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 	// Parse the credential response
 	parsed, err := protocol.ParseCredentialCreationResponseBody(strings.NewReader(credential_json))
 	if err != nil {
-		return sl_error(fn, "invalid credential: %v", err)
+		info("Passkey registration refused: %v", err)
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.invalid_credential", nil))
 	}
 
 	wu := &WebAuthnUser{user: user}

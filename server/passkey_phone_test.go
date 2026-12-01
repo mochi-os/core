@@ -3,7 +3,8 @@
 // Mochi server would have to accept, so a server could hand on another's
 // ceremony until the client checks the site it is asked to sign for. A
 // refused registration is a refusal, not a server error, and so is a ceremony
-// left open past its five minutes or answered with what does not parse.
+// left open past its five minutes or answered with what does not parse; a
+// ceremony the server cannot read back is its own fault, and stays an error.
 //
 // Copyright © 2026 Mochisoft OU
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -21,8 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
 	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	sl "go.starlark.net/starlark"
@@ -201,13 +205,19 @@ func passkey_test_stepup(t *testing.T) (*sl.Thread, string) {
 	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result == sl.None {
 		t.Fatalf("CONTROL: registering the passkey to step up with failed: %v %v", result, err)
 	}
+	return thread, passkey_test_begin(t, thread)
+}
+
+// passkey_test_begin begins a step-up, answering its ceremony.
+func passkey_test_begin(t *testing.T, thread *sl.Thread) string {
+	t.Helper()
 	begun, err := api_user_passkey_verify_begin(thread, sl.NewBuiltin("mochi.user.passkey.verify.begin", api_user_passkey_verify_begin), nil, nil)
 	if err != nil {
 		t.Fatalf("verify.begin: %v", err)
 	}
 	value, _, _ := begun.(*sl.Dict).Get(sl.String("ceremony"))
-	stepup, _ := sl.AsString(value)
-	return thread, stepup
+	ceremony, _ := sl.AsString(value)
+	return ceremony
 }
 
 // passkey_test_verify answers a step-up ceremony through verify.finish.
@@ -231,4 +241,116 @@ func TestPasskeyStepUpThatDoesNotParseIsARefusal(t *testing.T) {
 
 	_, err := passkey_test_verify(thread, ceremony, "{}")
 	passkey_test_refused(t, "a step-up that does not parse", err, "errors.invalid_credential")
+}
+
+// passkey_test_fault checks that err is a server fault, which mails the
+// administrator, and not a refusal, which tells the user to try again.
+func passkey_test_fault(t *testing.T, what string, err error) {
+	t.Helper()
+	var refusal *Refusal
+	if err == nil {
+		t.Errorf("THE POINT: %s answered no error", what)
+	} else if errors.As(err, &refusal) {
+		t.Errorf("THE POINT: %s was refused as the user's doing (%s), hiding the fault from the administrator", what, refusal.Key)
+	}
+}
+
+// passkey_test_unreadable makes reading a ceremony fail while call runs. The
+// statement prepares and fails as it is stepped, as it does on a busy or
+// damaged database; a missing table would fail before that.
+func passkey_test_unreadable(call func() error) error {
+	sessions := db_open("db/sessions.db")
+	sessions.exec("alter table ceremonies rename to ceremonies_away")
+	sessions.exec("create view ceremonies as select id, type, user, challenge, abs(-9223372036854775807 - id_overflow) as data, expires from (select *, 1 as id_overflow from ceremonies_away)")
+	defer sessions.exec("alter table ceremonies_away rename to ceremonies")
+	defer sessions.exec("drop view ceremonies")
+	return call()
+}
+
+// passkey_test_undecodable spoils a ceremony's stored data.
+func passkey_test_undecodable(ceremony string) {
+	db_open("db/sessions.db").exec("update ceremonies set data='{' where id=?", ceremony)
+}
+
+func TestPasskeyRegistrationWhoseCeremonyFailsIsAFault(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	ceremony, credential := passkey_test_registration(t, thread, passkey_test_site)
+	err := passkey_test_unreadable(func() error {
+		_, err := passkey_test_finish(thread, ceremony, credential)
+		return err
+	})
+	passkey_test_fault(t, "a registration whose ceremony could not be read", err)
+
+	ceremony, credential = passkey_test_registration(t, thread, passkey_test_site)
+	passkey_test_undecodable(ceremony)
+	_, err = passkey_test_finish(thread, ceremony, credential)
+	passkey_test_fault(t, "a registration whose ceremony could not be decoded", err)
+
+	if passkey_test_stored(t) != 0 {
+		t.Error("a passkey was stored for a ceremony that failed")
+	}
+}
+
+func TestPasskeyStepUpWhoseCeremonyFailsIsAFault(t *testing.T) {
+	load_core_labels()
+	thread, ceremony := passkey_test_stepup(t)
+	err := passkey_test_unreadable(func() error {
+		_, err := passkey_test_verify(thread, ceremony, "{}")
+		return err
+	})
+	passkey_test_fault(t, "a step-up whose ceremony could not be read", err)
+
+	ceremony = passkey_test_begin(t, thread)
+	passkey_test_undecodable(ceremony)
+	_, err = passkey_test_verify(thread, ceremony, "{}")
+	passkey_test_fault(t, "a step-up whose ceremony could not be decoded", err)
+}
+
+// passkey_test_login answers the status of finishing a sign-in ceremony.
+func passkey_test_login(ceremony string) int {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/finish", strings.NewReader(`{"ceremony": "`+ceremony+`"}`))
+	web_passkey_login_finish(c)
+	return recorder.Code
+}
+
+func TestPasskeyLoginWhoseCeremonyFailsIsAFault(t *testing.T) {
+	load_core_labels()
+	passkey_test_thread(t)
+	begin := func() {
+		db_open("db/sessions.db").exec("replace into ceremonies (id, type, user, challenge, data, expires) values ('signin', 'login', '', '', '{}', ?)", now()+300)
+	}
+
+	if status := passkey_test_login("signin"); status != http.StatusBadRequest {
+		t.Errorf("CONTROL: a sign-in with no ceremony answered %d, want 400", status)
+	}
+
+	begin()
+	passkey_test_unreadable(func() error {
+		if status := passkey_test_login("signin"); status != http.StatusInternalServerError {
+			t.Errorf("THE POINT: a sign-in whose ceremony could not be read answered %d, want 500", status)
+		}
+		return nil
+	})
+
+	begin()
+	passkey_test_undecodable("signin")
+	if status := passkey_test_login("signin"); status != http.StatusInternalServerError {
+		t.Errorf("THE POINT: a sign-in whose ceremony could not be decoded answered %d, want 500", status)
+	}
+}
+
+// db.row tells no row from a read that failed: a statement that prepares and
+// fails as it is stepped is an error, not an absent row.
+func TestRowReportsAReadThatFails(t *testing.T) {
+	passkey_test_thread(t)
+	sessions := db_open("db/sessions.db")
+	if row, err := sessions.row("select id from ceremonies where id='none'"); row != nil || err != nil {
+		t.Errorf("CONTROL: no row answered %v %v", row, err)
+	}
+	if row, err := sessions.row("select abs(-9223372036854775807 - n) as value from (select 1 as n)"); row != nil || err == nil {
+		t.Errorf("THE POINT: a read that failed answered %v %v", row, err)
+	}
 }

@@ -2735,7 +2735,8 @@ func (db *DB) row(query string, values ...any) (map[string]any, error) {
 	defer r.Close()
 
 	if !r.Next() {
-		return nil, nil
+		// No row, unless reading for one failed.
+		return nil, r.Err()
 	}
 
 	row := make(map[string]any)

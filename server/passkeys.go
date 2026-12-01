@@ -241,8 +241,13 @@ func web_passkey_login_finish(c *gin.Context) {
 
 	// Load ceremony session
 	db := db_open("db/sessions.db")
-	row, _ := db.row("select data from ceremonies where id=? and type='login' and expires>?",
+	row, err := db.row("select data from ceremonies where id=? and type='login' and expires>?",
 		input.Ceremony, now())
+	if err != nil {
+		warn("Passkey login ceremony not read: %v", err)
+		respond_error(c, http.StatusInternalServerError, "webauthn_error", "errors.webauthn_error", nil)
+		return
+	}
 	if row == nil {
 		respond_error(c, http.StatusBadRequest, "ceremony_expired", "errors.ceremony_expired", nil)
 		return
@@ -252,7 +257,11 @@ func web_passkey_login_finish(c *gin.Context) {
 	db.exec("delete from ceremonies where id=?", input.Ceremony)
 
 	var session webauthn.SessionData
-	json.Unmarshal([]byte(row["data"].(string)), &session)
+	if err := json.Unmarshal([]byte(row["data"].(string)), &session); err != nil {
+		warn("Passkey login ceremony not decoded: %v", err)
+		respond_error(c, http.StatusInternalServerError, "webauthn_error", "errors.webauthn_error", nil)
+		return
+	}
 
 	// Parse the credential response from the request body
 	parsed, err := protocol.ParseCredentialRequestResponseBody(strings.NewReader(string(body)))
@@ -455,8 +464,11 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	}
 
 	db := db_open("db/sessions.db")
-	row, _ := db.row("select data from ceremonies where id=? and type='reauthentication' and user=? and expires>?",
+	row, err := db.row("select data from ceremonies where id=? and type='reauthentication' and user=? and expires>?",
 		ceremony, user.UID, now())
+	if err != nil {
+		return sl_error(fn, "ceremony not read: %v", err)
+	}
 	if row == nil {
 		// Left open past its five minutes, or already used: the user tries
 		// again, and nothing broke.
@@ -465,7 +477,9 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	db.exec("delete from ceremonies where id=?", ceremony)
 
 	var session webauthn.SessionData
-	json.Unmarshal([]byte(row["data"].(string)), &session)
+	if err := json.Unmarshal([]byte(row["data"].(string)), &session); err != nil {
+		return sl_error(fn, "ceremony not decoded: %v", err)
+	}
 
 	parsed, err := protocol.ParseCredentialRequestResponseBody(strings.NewReader(assertion_json))
 	if err != nil {
@@ -639,8 +653,11 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 
 	// Load ceremony session
 	db := db_open("db/sessions.db")
-	row, _ := db.row("select data from ceremonies where id=? and type='register' and user=? and expires>?",
+	row, err := db.row("select data from ceremonies where id=? and type='register' and user=? and expires>?",
 		ceremony, user.UID, now())
+	if err != nil {
+		return sl_error(fn, "ceremony not read: %v", err)
+	}
 	if row == nil {
 		// Left open past its five minutes, or already used: the user tries
 		// again, and nothing broke.
@@ -651,7 +668,9 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 	db.exec("delete from ceremonies where id=?", ceremony)
 
 	var session webauthn.SessionData
-	json.Unmarshal([]byte(row["data"].(string)), &session)
+	if err := json.Unmarshal([]byte(row["data"].(string)), &session); err != nil {
+		return sl_error(fn, "ceremony not decoded: %v", err)
+	}
 
 	// Parse the credential response
 	parsed, err := protocol.ParseCredentialCreationResponseBody(strings.NewReader(credential_json))

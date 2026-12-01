@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
@@ -36,6 +37,9 @@ const (
 	qid_search_empty_ttl = time.Hour
 	qid_backoff_base     = 60 * time.Second
 	qid_backoff_maximum  = 30 * time.Minute
+	// The longest search worth asking, in characters: no Wikidata label is
+	// longer.
+	qid_query_maximum = 250
 	// Wikimedia's User-Agent policy throttles/blocks generic or missing UAs
 	// hard (the cause of the 429 storm in #35); a descriptive UA with a
 	// contact URL gets far higher limits.
@@ -92,23 +96,23 @@ func qid_rate_wait() bool {
 	return true
 }
 
-// qid_handle_429 records a 429 response and sets an exponential backoff window.
-// Respects the Retry-After header if present.
-func qid_handle_429(resp *http.Response, context string) {
+// qid_backoff sets an exponential backoff window after Wikidata said it is
+// rate limiting or overloaded, or could not be reached: while it lasts, every
+// caller is answered at once rather than asking again. retry is a Retry-After
+// header's value, honoured when it is a number of seconds.
+func qid_backoff(retry string, context string) {
 	qid_backoff_lock.Lock()
 	defer qid_backoff_lock.Unlock()
 	wait := qid_backoff_cur
-	if ra := resp.Header.Get("Retry-After"); ra != "" {
-		if secs, err := strconv.Atoi(strings.TrimSpace(ra)); err == nil && secs > 0 {
-			wait = time.Duration(secs) * time.Second
-		}
+	if secs, err := strconv.Atoi(strings.TrimSpace(retry)); err == nil && secs > 0 {
+		wait = time.Duration(secs) * time.Second
 	}
 	qid_backoff_until = time.Now().Add(wait)
 	qid_backoff_cur *= 2
 	if qid_backoff_cur > qid_backoff_maximum {
 		qid_backoff_cur = qid_backoff_maximum
 	}
-	info("mochi.qid: Wikidata 429 on %s, backing off for %v", context, wait)
+	info("mochi.qid: Wikidata busy or out of reach on %s, backing off for %v", context, wait)
 }
 
 // qid_request_ok is called after a successful Wikidata response to decay backoff
@@ -251,15 +255,14 @@ func qid_fetch_labels(qids []string, lang string) map[string]string {
 			break
 		}
 
-		// Build Wikidata API URL
+		// Build Wikidata API URL. Values of a list are joined with "|": one
+		// joined with "," is a single value Wikidata does not know, and it then
+		// answers every language's label.
 		ids := strings.Join(batch, "|")
-		languages := lang
-		if lang != "en" {
-			languages = lang + ",en"
-		}
+		wanted := qid_languages(lang)
 
 		u := fmt.Sprintf("%s?action=wbgetentities&ids=%s&languages=%s&props=labels&format=json",
-			qid_endpoint, url.QueryEscape(ids), url.QueryEscape(languages))
+			qid_endpoint, url.QueryEscape(ids), url.QueryEscape(strings.Join(wanted, "|")))
 
 		req, err := http.NewRequest("GET", u, nil)
 		if err != nil {
@@ -277,7 +280,7 @@ func qid_fetch_labels(qids []string, lang string) map[string]string {
 		resp.Body.Close()
 
 		if resp.StatusCode == 429 {
-			qid_handle_429(resp, "wbgetentities")
+			qid_backoff(resp.Header.Get("Retry-After"), "wbgetentities")
 			continue
 		}
 		if resp.StatusCode != 200 {
@@ -309,26 +312,34 @@ func qid_fetch_labels(qids []string, lang string) map[string]string {
 				continue
 			}
 
-			// Try requested language first, then English, then QID itself
-			if lang_object, ok := labels[lang].(map[string]any); ok {
-				if val, ok := lang_object["value"].(string); ok {
-					result[qid] = val
-					continue
-				}
-			}
-			if lang != "en" {
-				if en_object, ok := labels["en"].(map[string]any); ok {
-					if val, ok := en_object["value"].(string); ok {
+			// The label in the most wanted language that has one, else the QID
+			result[qid] = qid
+			for _, language := range wanted {
+				if object, ok := labels[language].(map[string]any); ok {
+					if val, ok := object["value"].(string); ok {
 						result[qid] = val
-						continue
+						break
 					}
 				}
 			}
-			result[qid] = qid
 		}
 	}
 
 	return result
+}
+
+// qid_languages is the languages a label is taken in, most wanted first: the
+// language asked, its base language when it is a regional variant (Wikidata
+// carries pt-br but not es-ar), and English.
+func qid_languages(lang string) []string {
+	wanted := []string{lang}
+	if base, _, regional := strings.Cut(lang, "-"); regional && base != "en" {
+		wanted = append(wanted, base)
+	}
+	if lang != "en" {
+		wanted = append(wanted, "en")
+	}
+	return wanted
 }
 
 // mochi.qid.search(query, lang) -> list|None: Search Wikidata for entities.
@@ -349,6 +360,11 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	lang, ok := sl.AsString(args[1])
 	if !ok || !qid_language_regex.MatchString(lang) {
 		return sl_error(fn, "invalid language")
+	}
+
+	// No label is that long, so nothing matches: nothing is asked or kept.
+	if utf8.RuneCountInString(query) > qid_query_maximum {
+		return sl_encode([]map[string]any{}), nil
 	}
 
 	db := qid_db()
@@ -376,47 +392,21 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		}
 	}
 
-	// From here a search Wikidata does not answer is None and is not cached,
-	// so a later call asks again.
-	if !qid_rate_wait() {
-		// A 429 backoff: skip rather than block the caller (#35).
-		return sl.None, nil
+	search, outcome := qid_search_ask(query, lang)
+	if outcome == qid_language {
+		// A regional variant Wikidata does not carry: ask in its base language.
+		if base, _, regional := strings.Cut(lang, "-"); regional {
+			search, outcome = qid_search_ask(query, base)
+		}
 	}
-
-	u := fmt.Sprintf("%s?action=wbsearchentities&search=%s&language=%s&limit=10&format=json",
-		qid_endpoint, url.QueryEscape(query), url.QueryEscape(lang))
-
-	req, err := http.NewRequest("GET", u, nil)
-	if err != nil {
+	switch outcome {
+	case qid_unanswered, qid_busy:
+		// Not cached, so a later call asks again.
 		return sl.None, nil
-	}
-	req.Header.Set("User-Agent", qid_user_agent)
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		info("mochi.qid: wbsearchentities request failed: %v", err)
-		return sl.None, nil
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		info("mochi.qid: wbsearchentities answer not read: %v", err)
-		return sl.None, nil
-	}
-
-	if resp.StatusCode == 429 {
-		qid_handle_429(resp, "wbsearchentities")
-		return sl.None, nil
-	}
-	search, answered := qid_search_answer(resp.StatusCode, body)
-	if !answered {
-		info("mochi.qid: wbsearchentities did not answer %q (status %d)", query, resp.StatusCode)
-		return sl.None, nil
-	}
-	if resp.StatusCode == 200 {
-		qid_request_ok()
+	case qid_found:
+	default:
+		// The request refused as such: nothing will ever match it.
+		search = nil
 	}
 
 	now := time.Now().Unix()
@@ -457,35 +447,103 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	return sl_encode(results), nil
 }
 
+// What a wbsearchentities request came to.
+const (
+	qid_found      = iota // a search: its entities, perhaps none
+	qid_refused           // the request refused as such: nothing will match it
+	qid_language          // the language refused, as a regional variant Wikidata does not carry is
+	qid_unanswered        // no answer: the same request may yet succeed
+	qid_busy              // no answer, Wikidata overloaded or out of reach: every caller backs off
+)
+
+// qid_search_ask asks Wikidata for a search, paced and within any backoff,
+// and answers its entities and what the request came to.
+func qid_search_ask(query, language string) ([]any, int) {
+	if !qid_rate_wait() {
+		// A backoff: skip rather than block the caller (#35).
+		return nil, qid_unanswered
+	}
+
+	u := fmt.Sprintf("%s?action=wbsearchentities&search=%s&language=%s&limit=10&format=json",
+		qid_endpoint, url.QueryEscape(query), url.QueryEscape(language))
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, qid_unanswered
+	}
+	req.Header.Set("User-Agent", qid_user_agent)
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		// Out of reach, or too slow: so would any other request be.
+		info("mochi.qid: wbsearchentities request failed: %v", err)
+		qid_backoff("", "wbsearchentities")
+		return nil, qid_busy
+	}
+	defer resp.Body.Close()
+
+	// The status decides a backoff even when the body cannot be read.
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		info("mochi.qid: wbsearchentities answer not read: %v", err)
+		body = nil
+	}
+	search, outcome := qid_search_answer(resp.StatusCode, body)
+	switch outcome {
+	case qid_found:
+		qid_request_ok()
+	case qid_busy:
+		qid_backoff(resp.Header.Get("Retry-After"), "wbsearchentities")
+	case qid_unanswered:
+		info("mochi.qid: wbsearchentities did not answer %q (status %d)", query, resp.StatusCode)
+	}
+	return search, outcome
+}
+
 // qid_search_answer reads what wbsearchentities answered: its entities, and
-// whether Wikidata answered the search at all. A request Wikidata refuses as
-// such (a malformed or oversized request, an API error naming a parameter)
-// answers no entities, as it would every time. Anything else that is not a
-// search - a server error, a block, a timeout, a page that is not the API's,
-// an API error raised because Wikidata is busy - is no answer: the same
-// request may yet succeed.
-func qid_search_answer(status int, body []byte) ([]any, bool) {
+// what the request came to.
+//   - A request Wikidata refuses as such (a malformed or oversized request,
+//     an API error naming a parameter) answers no entities, as it would every
+//     time.
+//   - Rate limiting, overload and gateway failures are Wikidata's as a whole,
+//     and back every caller off.
+//   - Anything else that is not a search is no answer for this request
+//     alone: a server error or an API error one query can raise, a block, a
+//     page that is not the API's.
+//
+// A code not known to be about the request is no answer: taking an outage for
+// "no match" loses what waits on it, where taking a refusal for an outage only
+// asks again.
+func qid_search_answer(status int, body []byte) ([]any, int) {
 	switch status {
 	case http.StatusOK:
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return nil, qid_busy
 	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusRequestURITooLong:
-		return nil, true
+		return nil, qid_refused
 	default:
-		return nil, false
+		return nil, qid_unanswered
 	}
 	var data map[string]any
 	if json.Unmarshal(body, &data) != nil {
-		return nil, false
+		return nil, qid_unanswered
 	}
 	if search, ok := data["search"].([]any); ok {
-		return search, true
+		return search, qid_found
 	}
 	failure, _ := data["error"].(map[string]any)
 	code, _ := failure["code"].(string)
+	detail, _ := failure["info"].(string)
 	switch {
-	case code == "", code == "ratelimited", code == "maxlag", code == "readonly", strings.HasPrefix(code, "internal_api_error"):
-		return nil, false
+	case code == "badvalue" && strings.Contains(detail, `"language"`):
+		return nil, qid_language
+	case code == "badvalue", code == "missingparam", code == "paramempty", code == "toomanyvalues",
+		code == "baddatatype", code == "badinteger", strings.HasPrefix(code, "unknown_"), strings.HasPrefix(code, "unrecognized"):
+		return nil, qid_refused
+	case code == "ratelimited", code == "maxlag", code == "readonly", code == "cirrussearch-too-busy-error":
+		return nil, qid_busy
 	}
-	return nil, true
+	return nil, qid_unanswered
 }
 
 // qid_prune drops cache rows older than the retention window. external.db is
@@ -499,6 +557,8 @@ func qid_prune() {
 	moment := time.Now()
 	db.exec("delete from qids where fetched < ?", moment.Add(-qid_lookup_ttl).Unix())
 	db.exec("delete from qid_searches where fetched < ?", moment.Add(-qid_search_ttl).Unix())
+	// An empty search is served for a shorter time, and kept no longer.
+	db.exec("delete from qid_searches where results='[]' and fetched < ?", moment.Add(-qid_search_empty_ttl).Unix())
 }
 
 // qid_prune_due runs the cache prune at most once a day from db_manager's

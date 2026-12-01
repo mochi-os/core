@@ -9,6 +9,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,8 +152,10 @@ func TestQidPrunesEachTableAtItsOwnTtl(t *testing.T) {
 
 	fresh := time.Now().Add(-qid_search_ttl / 2).Unix()
 	stale := time.Now().Add(-qid_search_ttl - time.Hour).Unix()
-	db.exec("replace into qid_searches (query, lang, results, fetched) values ('fresh', 'en', '[]', ?)", fresh)
-	db.exec("replace into qid_searches (query, lang, results, fetched) values ('stale', 'en', '[]', ?)", stale)
+	// Searches with results: an empty one is kept only its hour
+	// (TestQidPrunesEmptySearchesAtTheirOwnTtl).
+	db.exec("replace into qid_searches (query, lang, results, fetched) values ('fresh', 'en', '[{\"qid\":\"Q1\"}]', ?)", fresh)
+	db.exec("replace into qid_searches (query, lang, results, fetched) values ('stale', 'en', '[{\"qid\":\"Q1\"}]', ?)", stale)
 
 	qid_prune()
 
@@ -224,20 +227,32 @@ func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
 		return have
 	}
 
+	backing := func() bool { return time.Now().Before(qid_backoff_until) }
+
+	// busy: Wikidata as a whole is overloaded, rate limiting or out of reach,
+	// so every caller backs off. Otherwise the failure may be this query's
+	// alone, and backing everyone off for it would let one query block all.
 	unanswered := []struct {
 		why    string
 		status int
 		body   string
+		busy   bool
 	}{
-		{"a server error", 503, "Service Unavailable"},
-		{"a timeout at the front end", 408, ""},
-		{"a block", 403, "Forbidden"},
-		{"a page that is not the API's", 200, "<html>maintenance</html>"},
-		{"an answer with neither a search nor an error", 200, `{"searchinfo":{}}`},
-		{"the API rate-limiting", 200, `{"error":{"code":"ratelimited"}}`},
-		{"the API lagging", 200, `{"error":{"code":"maxlag"}}`},
-		{"the API read-only", 200, `{"error":{"code":"readonly"}}`},
-		{"an internal API error", 200, `{"error":{"code":"internal_api_error_DBQueryError"}}`},
+		{"an overloaded server", 503, "Service Unavailable", true},
+		{"a gateway failing", 502, "Bad Gateway", true},
+		{"a gateway timing out", 504, "Gateway Timeout", true},
+		{"a server error", 500, "Internal Server Error", false},
+		{"a timeout at the front end", 408, "", false},
+		{"a block", 403, "Forbidden", false},
+		{"a page that is not the API's", 200, "<html>maintenance</html>", false},
+		{"an answer with neither a search nor an error", 200, `{"searchinfo":{}}`, false},
+		{"the API rate-limiting", 200, `{"error":{"code":"ratelimited"}}`, true},
+		{"the API lagging", 200, `{"error":{"code":"maxlag"}}`, true},
+		{"the API read-only", 200, `{"error":{"code":"readonly"}}`, true},
+		{"the search cluster too busy", 200, `{"error":{"code":"cirrussearch-too-busy-error"}}`, true},
+		{"the search cluster failing", 200, `{"error":{"code":"cirrussearch-backend-error"}}`, false},
+		{"an internal API error", 200, `{"error":{"code":"internal_api_error_DBQueryError"}}`, false},
+		{"an API error not known to be the request's", 200, `{"error":{"code":"something-new"}}`, false},
 	}
 	for _, c := range unanswered {
 		qid_backoff_until = time.Now().Add(-time.Hour)
@@ -248,6 +263,9 @@ func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
 		}
 		if cached(query) {
 			t.Errorf("%s was cached, so the term reads as no match for an hour", c.why)
+		}
+		if backing() != c.busy {
+			t.Errorf("%s left a backoff %v, want %v", c.why, backing(), c.busy)
 		}
 	}
 
@@ -264,14 +282,34 @@ func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
 		t.Error("a search Wikidata was not asked or refused for its rate was cached")
 	}
 
-	// Asking a server that is not there.
+	// A 429 whose body cannot be read backs off all the same.
+	qid_backoff_until = time.Now().Add(-time.Hour)
+	cut := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte("cut"))
+	}))
+	previous := qid_endpoint
+	qid_endpoint = cut.URL
+	if value := qid_search_one(t, "rate limited and cut"); value != sl.None {
+		t.Errorf("a cut 429 answered %v, want None", value)
+	}
+	if !backing() {
+		t.Error("a 429 whose body could not be read started no backoff, so every caller asks again at once")
+	}
+	qid_endpoint = previous
+	cut.Close()
+
+	// Asking a server that is not there: so would any other request fail.
 	qid_backoff_until = time.Now().Add(-time.Hour)
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
-	previous := qid_endpoint
 	qid_endpoint = gone.URL
 	if value := qid_search_one(t, "nobody there"); value != sl.None {
 		t.Errorf("a failed request answered %v, want None", value)
+	}
+	if !backing() {
+		t.Error("a request that could not reach Wikidata started no backoff")
 	}
 	qid_endpoint = previous
 
@@ -303,6 +341,155 @@ func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
 		}
 		if !cached(query) {
 			t.Errorf("%s was not cached, so it is asked again on every call", c.why)
+		}
+	}
+}
+
+// qid_search_in is qid_search_one in a language of the caller's choosing.
+func qid_search_in(t *testing.T, query, lang string) sl.Value {
+	t.Helper()
+	qid_rate_last = time.Now().Add(-time.Hour)
+	value, err := api_qid_search(&sl.Thread{}, sl.NewBuiltin("mochi.qid.search", api_qid_search),
+		sl.Tuple{sl.String(query), sl.String(lang)}, nil)
+	if err != nil {
+		t.Fatalf("mochi.qid.search(%q, %q): %v", query, lang, err)
+	}
+	return value
+}
+
+// TestQidSearchAsksARegionalLanguageInItsBase: Wikidata refuses es-ar, fr-ca
+// and nl-be as languages (it carries pt-br), so a user on one of them found
+// nothing for any term. A refused regional variant is asked in its base
+// language; a refused language with no base is a refusal like any other.
+func TestQidSearchAsksARegionalLanguageInItsBase(t *testing.T) {
+	qid_cache_setup(t)
+	previous_until, previous_last := qid_backoff_until, qid_rate_last
+	t.Cleanup(func() { qid_backoff_until, qid_rate_last = previous_until, previous_last })
+	qid_backoff_until = time.Now().Add(-time.Hour)
+
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		language := r.URL.Query().Get("language")
+		asked = append(asked, language)
+		if language == "es" {
+			w.Write([]byte(`{"search":[{"id":"Q388","label":"Linux","description":"núcleo"}]}`))
+			return
+		}
+		w.Write([]byte(`{"error":{"code":"badvalue","info":"Unrecognized value for parameter \"language\": ` + language + `."}}`))
+	}))
+	previous := qid_endpoint
+	qid_endpoint = server.URL
+	t.Cleanup(func() { qid_endpoint = previous; server.Close() })
+
+	value := qid_search_in(t, "Linux", "es-ar")
+	list, ok := value.(sl.Indexable)
+	if !ok || list.Len() != 1 {
+		t.Fatalf("a search in es-ar answered %v (asked %v), want the match Wikidata has in es", value, asked)
+	}
+	if len(asked) != 2 || asked[0] != "es-ar" || asked[1] != "es" {
+		t.Errorf("asked %v, want es-ar and then es", asked)
+	}
+	if have, _ := qid_db().exists("select 1 from qid_searches where query='Linux' and lang='es-ar' and results!='[]'"); !have {
+		t.Error("the answer in es was not kept for es-ar, so every search asks twice")
+	}
+
+	asked = nil
+	value = qid_search_in(t, "Linux", "zz")
+	if list, ok := value.(sl.Indexable); !ok || list.Len() != 0 {
+		t.Errorf("a search in a language Wikidata refuses outright answered %v, want no match", value)
+	}
+	if len(asked) != 1 {
+		t.Errorf("a language with no base was asked %v, want once", asked)
+	}
+}
+
+// TestQidSearchAsksNothingLongerThanALabel: no Wikidata label is longer than
+// 250 characters, so a longer query matches nothing and is neither asked nor
+// kept; a query of any length could otherwise fill the shared cache.
+func TestQidSearchAsksNothingLongerThanALabel(t *testing.T) {
+	qid_cache_setup(t)
+	previous_until, previous_last := qid_backoff_until, qid_rate_last
+	t.Cleanup(func() { qid_backoff_until, qid_rate_last = previous_until, previous_last })
+	qid_backoff_until = time.Now().Add(-time.Hour)
+
+	asked := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		w.Write([]byte(`{"search":[]}`))
+	}))
+	previous := qid_endpoint
+	qid_endpoint = server.URL
+	t.Cleanup(func() { qid_endpoint = previous; server.Close() })
+
+	long := strings.Repeat("é", qid_query_maximum+1)
+	if value := qid_search_in(t, long, "en"); value == sl.None {
+		t.Error("a query longer than any label answered None, so a caller waits on it")
+	}
+	if asked != 0 {
+		t.Errorf("a query longer than any label was asked %d times", asked)
+	}
+	if have, _ := qid_db().exists("select 1 from qid_searches where query=?", long); have {
+		t.Error("a query longer than any label was kept")
+	}
+	if qid_search_in(t, strings.Repeat("é", qid_query_maximum), "en"); asked != 1 {
+		t.Errorf("a query as long as a label may be was asked %d times, want once", asked)
+	}
+}
+
+// TestQidPrunesEmptySearchesAtTheirOwnTtl: an empty search is served for an
+// hour, so it is kept no longer; a search with results keeps its week.
+func TestQidPrunesEmptySearchesAtTheirOwnTtl(t *testing.T) {
+	qid_cache_setup(t)
+	db := qid_db()
+	stale := time.Now().Add(-qid_search_empty_ttl - time.Minute).Unix()
+	fresh := time.Now().Add(-qid_search_empty_ttl / 2).Unix()
+	db.exec("replace into qid_searches (query, lang, results, fetched) values ('stale empty', 'en', '[]', ?)", stale)
+	db.exec("replace into qid_searches (query, lang, results, fetched) values ('fresh empty', 'en', '[]', ?)", fresh)
+	db.exec("replace into qid_searches (query, lang, results, fetched) values ('stale full', 'en', '[{\"qid\":\"Q1\"}]', ?)", stale)
+
+	qid_prune()
+
+	if have, _ := db.exists("select 1 from qid_searches where query='stale empty'"); have {
+		t.Error("an empty search past its hour survived the prune, though nothing will read it again")
+	}
+	if have, _ := db.exists("select 1 from qid_searches where query='fresh empty'"); !have {
+		t.Error("the prune deleted an empty search inside its hour")
+	}
+	if have, _ := db.exists("select 1 from qid_searches where query='stale full'"); !have {
+		t.Error("the prune deleted a search with results inside its week")
+	}
+}
+
+// TestQidLookupAsksForTheLabelsItCanUse: the languages are a list, which
+// Wikidata reads joined with "|" (joined with "," it is one value it does not
+// know, and it answers every language's label), and a regional variant falls
+// back to its base language before English.
+func TestQidLookupAsksForTheLabelsItCanUse(t *testing.T) {
+	qid_cache_setup(t)
+	previous_until, previous_last := qid_backoff_until, qid_rate_last
+	t.Cleanup(func() { qid_backoff_until, qid_rate_last = previous_until, previous_last })
+	qid_backoff_until = time.Now().Add(-time.Hour)
+	qid_rate_last = time.Now().Add(-time.Hour)
+
+	var asked string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = r.URL.Query().Get("languages")
+		w.Write([]byte(`{"entities":{"Q183":{"labels":{"es":{"value":"Alemania"},"en":{"value":"Germany"}}}}}`))
+	}))
+	previous := qid_endpoint
+	qid_endpoint = server.URL
+	t.Cleanup(func() { qid_endpoint = previous; server.Close() })
+
+	if label := qid_lookup_one(t, "Q183", "es-ar"); label != "Alemania" {
+		t.Errorf("a lookup in es-ar answered %q, want the es label", label)
+	}
+	if asked != "es-ar|es|en" {
+		t.Errorf("asked for languages %q, want es-ar|es|en", asked)
+	}
+	cases := map[string][]string{"en": {"en"}, "de": {"de", "en"}, "en-us": {"en-us", "en"}, "pt-br": {"pt-br", "pt", "en"}}
+	for lang, want := range cases {
+		if got := strings.Join(qid_languages(lang), "|"); got != strings.Join(want, "|") {
+			t.Errorf("qid_languages(%q) = %s, want %s", lang, got, strings.Join(want, "|"))
 		}
 	}
 }

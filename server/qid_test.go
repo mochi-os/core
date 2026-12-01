@@ -7,6 +7,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -178,5 +180,129 @@ func TestQidLabelsOutliveSearches(t *testing.T) {
 	}
 	if qid_search_empty_ttl >= qid_search_ttl {
 		t.Errorf("qid_search_empty_ttl (%v) is not shorter than qid_search_ttl (%v); an empty result is retried sooner so a transient glitch does not lock out a term that really has a match", qid_search_empty_ttl, qid_search_ttl)
+	}
+}
+
+// qid_search_one calls mochi.qid.search the way an app does, with Wikidata's
+// pacing out of the way, and answers its value.
+func qid_search_one(t *testing.T, query string) sl.Value {
+	t.Helper()
+	qid_rate_last = time.Now().Add(-time.Hour)
+	value, err := api_qid_search(&sl.Thread{}, sl.NewBuiltin("mochi.qid.search", api_qid_search),
+		sl.Tuple{sl.String(query), sl.String("en")}, nil)
+	if err != nil {
+		t.Fatalf("mochi.qid.search(%q): %v", query, err)
+	}
+	return value
+}
+
+// qid_wikidata stands in for Wikidata, answering every request with status
+// and body, for the length of a test.
+func qid_wikidata(t *testing.T, status int, body string) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		w.Write([]byte(body))
+	}))
+	previous := qid_endpoint
+	qid_endpoint = server.URL
+	t.Cleanup(func() { qid_endpoint = previous; server.Close() })
+}
+
+// TestQidSearchTellsNoAnswerFromNoMatch: a search Wikidata did not answer is
+// None and is not cached, so a caller holding a term back for it asks again;
+// only Wikidata's own answer, or its refusal of the request itself, is a list.
+// A feed's categories were lost for good when a backoff read as "no match".
+func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
+	qid_cache_setup(t)
+	previous_until, previous_last, previous_current := qid_backoff_until, qid_rate_last, qid_backoff_cur
+	t.Cleanup(func() {
+		qid_backoff_until, qid_rate_last, qid_backoff_cur = previous_until, previous_last, previous_current
+	})
+	cached := func(query string) bool {
+		have, _ := qid_db().exists("select 1 from qid_searches where query=?", query)
+		return have
+	}
+
+	unanswered := []struct {
+		why    string
+		status int
+		body   string
+	}{
+		{"a server error", 503, "Service Unavailable"},
+		{"a timeout at the front end", 408, ""},
+		{"a block", 403, "Forbidden"},
+		{"a page that is not the API's", 200, "<html>maintenance</html>"},
+		{"an answer with neither a search nor an error", 200, `{"searchinfo":{}}`},
+		{"the API rate-limiting", 200, `{"error":{"code":"ratelimited"}}`},
+		{"the API lagging", 200, `{"error":{"code":"maxlag"}}`},
+		{"the API read-only", 200, `{"error":{"code":"readonly"}}`},
+		{"an internal API error", 200, `{"error":{"code":"internal_api_error_DBQueryError"}}`},
+	}
+	for _, c := range unanswered {
+		qid_backoff_until = time.Now().Add(-time.Hour)
+		qid_wikidata(t, c.status, c.body)
+		query := "unanswered " + c.why
+		if value := qid_search_one(t, query); value != sl.None {
+			t.Errorf("%s answered %v, want None: the term may still have a match", c.why, value)
+		}
+		if cached(query) {
+			t.Errorf("%s was cached, so the term reads as no match for an hour", c.why)
+		}
+	}
+
+	// A 429 starts a backoff, during which nothing is asked at all.
+	qid_backoff_until = time.Now().Add(-time.Hour)
+	qid_wikidata(t, 429, "")
+	if value := qid_search_one(t, "rate limited"); value != sl.None {
+		t.Errorf("a 429 answered %v, want None", value)
+	}
+	if value := qid_search_one(t, "during the backoff"); value != sl.None {
+		t.Errorf("a search during the backoff answered %v, want None", value)
+	}
+	if cached("rate limited") || cached("during the backoff") {
+		t.Error("a search Wikidata was not asked or refused for its rate was cached")
+	}
+
+	// Asking a server that is not there.
+	qid_backoff_until = time.Now().Add(-time.Hour)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	previous := qid_endpoint
+	qid_endpoint = gone.URL
+	if value := qid_search_one(t, "nobody there"); value != sl.None {
+		t.Errorf("a failed request answered %v, want None", value)
+	}
+	qid_endpoint = previous
+
+	answered := []struct {
+		why    string
+		status int
+		body   string
+		count  int
+	}{
+		{"no match", 200, `{"search":[]}`, 0},
+		{"a match", 200, `{"search":[{"id":"Q388","label":"Linux","description":"kernel"}]}`, 1},
+		{"a parameter Wikidata refuses", 200, `{"error":{"code":"badvalue"}}`, 0},
+		{"a request Wikidata refuses", 400, "Bad Request", 0},
+		{"a request too long", 414, "URI Too Long", 0},
+	}
+	for _, c := range answered {
+		qid_backoff_until = time.Now().Add(-time.Hour)
+		qid_wikidata(t, c.status, c.body)
+		query := "answered " + c.why
+		value := qid_search_one(t, query)
+		// A list reaches Starlark as a tuple, as every encoded slice does.
+		list, ok := value.(sl.Indexable)
+		if !ok {
+			t.Errorf("%s answered %v, want a list", c.why, value)
+			continue
+		}
+		if list.Len() != c.count {
+			t.Errorf("%s answered %d entities, want %d", c.why, list.Len(), c.count)
+		}
+		if !cached(query) {
+			t.Errorf("%s was not cached, so it is asked again on every call", c.why)
+		}
 	}
 }

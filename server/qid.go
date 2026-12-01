@@ -331,7 +331,11 @@ func qid_fetch_labels(qids []string, lang string) map[string]string {
 	return result
 }
 
-// mochi.qid.search(query, lang) -> list: Search Wikidata for entities
+// mochi.qid.search(query, lang) -> list|None: Search Wikidata for entities.
+// None means Wikidata was not asked or did not answer (a rate-limit backoff, a
+// failed request, an answer that is not a search): the term may still have a
+// match, so a caller retries it later rather than taking it for none. An empty
+// list is Wikidata's own answer that nothing matches.
 func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 2 {
 		return sl_error(fn, "syntax: <query: string>, <lang: string>")
@@ -372,10 +376,11 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		}
 	}
 
+	// From here a search Wikidata does not answer is None and is not cached,
+	// so a later call asks again.
 	if !qid_rate_wait() {
-		// Wikidata is in a 429 backoff window; skip rather than block the
-		// caller. Empty + uncached so a later call retries once it clears (#35).
-		return sl_encode([]map[string]any{}), nil
+		// A 429 backoff: skip rather than block the caller (#35).
+		return sl.None, nil
 	}
 
 	u := fmt.Sprintf("%s?action=wbsearchentities&search=%s&language=%s&limit=10&format=json",
@@ -383,7 +388,7 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 
 	req, err := http.NewRequest("GET", u, nil)
 	if err != nil {
-		return sl_encode([]map[string]any{}), nil
+		return sl.None, nil
 	}
 	req.Header.Set("User-Agent", qid_user_agent)
 
@@ -391,31 +396,27 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	resp, err := client.Do(req)
 	if err != nil {
 		info("mochi.qid: wbsearchentities request failed: %v", err)
-		return sl_encode([]map[string]any{}), nil
+		return sl.None, nil
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		info("mochi.qid: wbsearchentities answer not read: %v", err)
+		return sl.None, nil
+	}
 
 	if resp.StatusCode == 429 {
 		qid_handle_429(resp, "wbsearchentities")
-		// Do not cache: return empty but allow retry next call
-		return sl_encode([]map[string]any{}), nil
+		return sl.None, nil
 	}
-	if resp.StatusCode != 200 {
-		info("mochi.qid: wbsearchentities returned %d for %q", resp.StatusCode, query)
-		return sl_encode([]map[string]any{}), nil
+	search, answered := qid_search_answer(resp.StatusCode, body)
+	if !answered {
+		info("mochi.qid: wbsearchentities did not answer %q (status %d)", query, resp.StatusCode)
+		return sl.None, nil
 	}
-	qid_request_ok()
-
-	var data map[string]any
-	if json.Unmarshal(body, &data) != nil {
-		return sl_encode([]map[string]any{}), nil
-	}
-
-	search, ok := data["search"].([]any)
-	if !ok {
-		return sl_encode([]map[string]any{}), nil
+	if resp.StatusCode == 200 {
+		qid_request_ok()
 	}
 
 	now := time.Now().Unix()
@@ -454,6 +455,37 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 
 	return sl_encode(results), nil
+}
+
+// qid_search_answer reads what wbsearchentities answered: its entities, and
+// whether Wikidata answered the search at all. A request Wikidata refuses as
+// such (a malformed or oversized request, an API error naming a parameter)
+// answers no entities, as it would every time. Anything else that is not a
+// search - a server error, a block, a timeout, a page that is not the API's,
+// an API error raised because Wikidata is busy - is no answer: the same
+// request may yet succeed.
+func qid_search_answer(status int, body []byte) ([]any, bool) {
+	switch status {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusRequestURITooLong:
+		return nil, true
+	default:
+		return nil, false
+	}
+	var data map[string]any
+	if json.Unmarshal(body, &data) != nil {
+		return nil, false
+	}
+	if search, ok := data["search"].([]any); ok {
+		return search, true
+	}
+	failure, _ := data["error"].(map[string]any)
+	code, _ := failure["code"].(string)
+	switch {
+	case code == "", code == "ratelimited", code == "maxlag", code == "readonly", strings.HasPrefix(code, "internal_api_error"):
+		return nil, false
+	}
+	return nil, true
 }
 
 // qid_prune drops cache rows older than the retention window. external.db is

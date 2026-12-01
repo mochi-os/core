@@ -990,6 +990,63 @@ func TestCacheDirectoryHoldKeepsTheSweepOut(t *testing.T) {
 	}
 }
 
+// TestCacheCleanupNestedDirectoriesInOneSweep: a nest of old empty directories
+// goes in one sweep, children first, though removing each child gives its
+// parent a new time; and old directories that hold something are passed over
+// without the lock, so a writer holding its own directory keeps no sweep
+// waiting for them.
+func TestCacheCleanupNestedDirectoriesInOneSweep(t *testing.T) {
+	original := cache_dir
+	cache_dir = t.TempDir()
+	defer func() { cache_dir = original }()
+
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	base := filepath.Join(cache_dir, "apps", cache_anonymous, "market")
+	deepest := filepath.Join(base, "photos", "one", "medium")
+	if err := os.MkdirAll(deepest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{deepest, filepath.Dir(deepest), filepath.Dir(filepath.Dir(deepest))} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache_directories_clear(time.Now().Add(-cache_age_maximum))
+	if directory_there(filepath.Join(base, "photos")) {
+		t.Error("THE POINT: a nest of empty directories was left after one sweep")
+	}
+	if !directory_there(base) {
+		t.Error("CONTROL: the app's own folder went")
+	}
+
+	full := filepath.Join(base, "full")
+	if err := os.MkdirAll(full, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(full, "entry"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(full, old, old); err != nil {
+		t.Fatal(err)
+	}
+	cache_directories.RLock()
+	swept := make(chan struct{})
+	go func() {
+		cache_directories_clear(time.Now().Add(-cache_age_maximum))
+		close(swept)
+	}()
+	select {
+	case <-swept:
+	case <-time.After(5 * time.Second):
+		t.Error("THE POINT: the sweep waited on a writer to pass over a directory holding an entry")
+	}
+	cache_directories.RUnlock()
+	<-swept
+	if !directory_there(full) {
+		t.Error("CONTROL: a directory holding an entry went")
+	}
+}
+
 // directory_there reports whether path is a directory.
 func directory_there(path string) bool {
 	information, err := os.Stat(path)

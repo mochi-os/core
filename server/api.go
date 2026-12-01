@@ -493,6 +493,11 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	// action to find an anonymous visitor's address in, nor the event whose
 	// sender provoked the call.
 	s.set("payer", remote_caller(t))
+	// Made for a web request as its caller was, so an anonymous visitor's call
+	// keeps the app's anonymous cache folder (cache_request).
+	if cache_request(t) {
+		s.set("request", true)
+	}
 	// The request's language, which a label resolves in for an anonymous caller.
 	if language, ok := t.Local("language").(string); ok && language != "" {
 		s.set("language", language)

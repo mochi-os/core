@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
@@ -108,6 +109,94 @@ func TestCacheEvictFairShare(t *testing.T) {
 	}
 	if total := cache_test_total(t); total > cache_budget {
 		t.Errorf("total %d still exceeds budget %d", total, cache_budget)
+	}
+}
+
+// cache_flood_count is how many entries holder keeps for app.
+func cache_flood_count(holder, app string) int {
+	entries, _ := os.ReadDir(filepath.Join(cache_dir, "apps", holder, app))
+	return len(entries)
+}
+
+// cache_flood_setup gives a test a cache of budget blocks, measured afresh.
+func cache_flood_setup(t *testing.T, blocks int64) {
+	orig_dir, orig_budget := cache_dir, cache_budget
+	t.Cleanup(func() { cache_dir, cache_budget = orig_dir, orig_budget; cache_total_set(-1) })
+	cache_dir, cache_budget = t.TempDir(), blocks*cache_block
+	cache_total_set(-1)
+}
+
+// TestCacheVisitorsTakeOnlyWhatUsersLeave: the anonymous folder holds what
+// users leave free, no more than its part, and a flood of it costs no user an
+// entry - written as the server writes, each entry admitted, or met by the
+// hourly sweep with a user near the budget.
+func TestCacheVisitorsTakeOnlyWhatUsersLeave(t *testing.T) {
+	now := time.Now()
+	for _, user := range []int{85, 95} {
+		cache_flood_setup(t, 100)
+		for i := 0; i < user; i++ {
+			cache_test_write(t, "user", "app", "entry"+strconv.Itoa(i), int(cache_block), now.Add(-time.Hour-time.Duration(i)*time.Second))
+		}
+		for i := 0; i < 50; i++ {
+			path := filepath.Join(cache_dir, "apps", cache_anonymous, "people", "entry"+strconv.Itoa(i))
+			if _, err := cache_write_file(path, bytes.NewReader(make([]byte, cache_block))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if kept := cache_flood_count("user", "app"); kept != user {
+			t.Errorf("THE POINT: a flood of visitors' entries, admitted one by one, cost a user at %d%% of the budget %d entries", user, user-kept)
+		}
+		if kept := cache_flood_count(cache_anonymous, "people"); kept > 100-user {
+			t.Errorf("the visitors keep %d entries beside a user at %d%%: more than the user leaves", kept, user)
+		}
+		cache_evict()
+		if kept := cache_flood_count("user", "app"); kept != user {
+			t.Errorf("THE POINT: the hourly sweep cost a user at %d%% of the budget %d entries", user, user-kept)
+		}
+	}
+
+	// A user over the budget alone is trimmed, as ever, and the visitors keep
+	// nothing.
+	cache_flood_setup(t, 100)
+	for i := 0; i < 110; i++ {
+		cache_test_write(t, "user", "app", "entry"+strconv.Itoa(i), int(cache_block), now.Add(-time.Hour-time.Duration(i)*time.Second))
+	}
+	for i := 0; i < 5; i++ {
+		cache_test_write(t, cache_anonymous, "people", "entry"+strconv.Itoa(i), int(cache_block), now.Add(-time.Minute))
+	}
+	cache_evict()
+	if kept := cache_flood_count("user", "app"); kept != 100 {
+		t.Errorf("CONTROL: a user over the budget alone keeps %d entries, want the budget's 100", kept)
+	}
+	if kept := cache_flood_count(cache_anonymous, "people"); kept != 0 {
+		t.Errorf("CONTROL: the visitors keep %d entries with no room left", kept)
+	}
+}
+
+// TestCacheVisitorsHeldBetweenSweeps: each anonymous entry written is charged
+// the block it takes, at least, so a flood of small ones is held to the
+// folder's part as it is written, not only at the next sweep; and an empty one
+// counts as a block there too.
+func TestCacheVisitorsHeldBetweenSweeps(t *testing.T) {
+	cache_flood_setup(t, 100)
+	for i := 0; i < 1000; i++ {
+		path := filepath.Join(cache_dir, "apps", cache_anonymous, "people", "missing"+strconv.Itoa(i))
+		if _, err := cache_write_file(path, bytes.NewReader(make([]byte, 16))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if kept := cache_flood_count(cache_anonymous, "people"); kept > 10 {
+		t.Errorf("THE POINT: %d entries of 16 bytes kept as they were written, against a part of 10 blocks", kept)
+	}
+
+	cache_flood_setup(t, 100)
+	now := time.Now()
+	for i := 0; i < 500; i++ {
+		cache_test_write(t, cache_anonymous, "people", "empty"+strconv.Itoa(i), 0, now.Add(-time.Minute-time.Duration(i)*time.Second))
+	}
+	cache_evict()
+	if kept := cache_flood_count(cache_anonymous, "people"); kept != 10 {
+		t.Errorf("THE POINT: %d empty entries survive the sweep, against a part of 10 blocks", kept)
 	}
 }
 
@@ -390,6 +479,21 @@ func TestCacheAnonymousRequestsShareTheAppsFolder(t *testing.T) {
 		thread.SetLocal("app", app)
 		thread.SetLocal("action", &Action{})
 		return thread
+	}
+	// A thread made for an anonymous request - a service call it makes, an
+	// OpenGraph render - carries the mark, and has the folder too.
+	marked := &sl.Thread{Name: "test"}
+	marked.SetLocal("app", app)
+	marked.SetLocal("request", true)
+	if _, err := api_cache_write(marked, sl.NewBuiltin("mochi.cache.write", api_cache_write), sl.Tuple{sl.String("photos/marked"), sl.String("bytes")}, nil); err != nil {
+		t.Errorf("THE POINT: a thread made for an anonymous request has no cache: %v", err)
+	} else if _, err := os.Stat(filepath.Join(cache_dir, "apps", cache_anonymous, app.id, "photos", "marked")); err != nil {
+		t.Errorf("THE POINT: a thread made for an anonymous request wrote outside the folder visitors share: %v", err)
+	}
+	// An OpenGraph render serves a request too (TestServiceCallKeepsAnAnonymousRequestsCache
+	// covers a service call by running one).
+	if !strings.Contains(function_body(t, "web.go", "func web_serve_file_with_opengraph("), `s.set("request", true)`) {
+		t.Error("THE POINT: an OpenGraph render's thread is not marked as a request's")
 	}
 	event := &sl.Thread{Name: "test"}
 	event.SetLocal("app", app)

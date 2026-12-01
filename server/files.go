@@ -1398,6 +1398,7 @@ func api_archive_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 				size = information.Size()
 			}
 			cache_admit(size - cache_previous)
+			cache_visit(cache_path, size)
 		}()
 	}
 

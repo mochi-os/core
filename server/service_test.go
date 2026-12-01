@@ -39,6 +39,9 @@ def function_revoke(context):
 
 def function_ping(context):
     return mochi.remote.ping("Comptroll")
+
+def function_keep(context):
+    return mochi.cache.write("kept", "bytes")
 `
 
 // service_test_apps registers a providing app with one function of each kind
@@ -65,6 +68,7 @@ func service_test_apps(t *testing.T) (provider *App, caller *App) {
 		"name":   {Function: "function_name", Open: true},
 		"revoke": {Function: "function_revoke", Open: true},
 		"ping":   {Function: "function_ping", Open: true},
+		"keep":   {Function: "function_keep", Open: true},
 	}}
 	av.Architecture.Engine = "starlark"
 	av.Architecture.Version = 4
@@ -89,6 +93,38 @@ func service_test_apps(t *testing.T) (provider *App, caller *App) {
 // service_test_call runs mochi.service.call("provider", function) on a thread.
 func service_test_call(thread *sl.Thread, function string) (sl.Value, error) {
 	return api_service_call(thread, sl.NewBuiltin("mochi.service.call", nil), sl.Tuple{sl.String("provider"), sl.String(function)}, nil)
+}
+
+// TestServiceCallKeepsAnAnonymousRequestsCache: a function an anonymous
+// visitor's request calls has the cache that request has, the providing app's
+// anonymous folder; a call made from an event for no one has none, so a
+// sender's bytes are never put where visitors read.
+func TestServiceCallKeepsAnAnonymousRequestsCache(t *testing.T) {
+	provider, caller := service_test_apps(t)
+	original := cache_dir
+	cache_dir = t.TempDir()
+	t.Cleanup(func() { cache_dir = original })
+
+	visitor := &sl.Thread{Name: "test"}
+	visitor.SetLocal("app", caller)
+	visitor.SetLocal("action", &Action{})
+	value, err := service_test_call(visitor, "keep")
+	if err != nil {
+		t.Fatalf("THE POINT: a function an anonymous request called could not use its cache: %v", err)
+	}
+	if value == sl.None {
+		t.Errorf("CONTROL: the function's write answered %v", value)
+	}
+	if _, err := os.Stat(filepath.Join(cache_dir, "apps", cache_anonymous, provider.id, "kept")); err != nil {
+		t.Errorf("THE POINT: the function's entry is not in the providing app's anonymous folder: %v", err)
+	}
+
+	sender := &sl.Thread{Name: "test"}
+	sender.SetLocal("app", caller)
+	sender.SetLocal("event", &Event{peer: "12D3KooWpeer"})
+	if _, err := service_test_call(sender, "keep"); err == nil || !strings.Contains(err.Error(), "no user") {
+		t.Errorf("CONTROL: a function an event for no one called used the folder visitors read: %v", err)
+	}
 }
 
 // TestServiceCallUndeclaredFunctionAnswersNoOtherApp: a function whose

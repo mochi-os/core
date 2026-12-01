@@ -1877,6 +1877,8 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 	// previews). Use Accept-Language to drive the meta-tag language; a
 	// logged-in viewer's specific preference can be wired in later if needed.
 	s.set("language", request_language(c, nil))
+	// A web request's, for the cache it may use (cache_request).
+	s.set("request", true)
 
 	// Build parameters dict for the function
 	params := sl.NewDict(len(aa.parameters))

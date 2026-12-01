@@ -55,11 +55,14 @@ var cache_read_maximum int64 = 64 << 20
 const cache_grace = time.Hour
 
 // cache_total is the running byte total of the apps namespace, so admission
-// does not walk the tree on every write. Negative means not yet measured; every
-// walk replaces it with an exact figure, so drift cannot outlive an hour.
+// does not walk the tree on every write, and cache_visitors what the anonymous
+// folder weighs (cache_weight), charged as entries are written there and never
+// less than they take. Negative means not yet measured; every walk replaces
+// both with exact figures, so drift cannot outlive an hour.
 var (
 	cache_total_lock sync.Mutex
 	cache_total      int64 = -1
+	cache_visitors   int64 = -1
 )
 
 // cache_headroom_divisor sets how far below the budget an admission eviction
@@ -105,9 +108,9 @@ func cache_configure() {
 // app's own path: one per app, shared by every such request. Entries are
 // re-obtainable and every such request gets the same answer, so sharing loses
 // nothing. Visitors choose what is asked for, so the folder is not a user's
-// equal: eviction holds it to a small part of the budget of its own
-// (cache_anonymous_divisor), before anything of a user's is considered. No uid
-// takes this name (storage_holder).
+// equal: it holds only what users leave free, and no more than a small part of
+// the budget (cache_anonymous_divisor), and is trimmed first. No uid takes
+// this name (storage_holder).
 const cache_anonymous = "anonymous"
 
 // cache_anonymous_divisor sets the part of the budget the anonymous folder may
@@ -116,8 +119,33 @@ const cache_anonymous_divisor = 10
 
 // cache_block is the least an anonymous entry counts for against that part: a
 // file takes a whole block and an inode however few bytes it holds, and an
-// answer that a thing is missing holds few.
+// answer that a thing is missing holds few, or none.
 const cache_block = 4 << 10
+
+// cache_weight is what an anonymous entry of size bytes counts for: the blocks
+// it takes, one at the least.
+func cache_weight(size int64) int64 {
+	return max(1, (size+cache_block-1)/cache_block) * cache_block
+}
+
+// cache_visitor reports whether path is in the anonymous folder.
+func cache_visitor(path string) bool {
+	relative, err := filepath.Rel(filepath.Join(cache_dir, "apps", cache_anonymous), path)
+	return err == nil && relative != "." && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+// cache_request reports whether a thread serves a web request: one an action
+// runs, or a thread made for one - a service call such a thread made, an
+// OpenGraph render, a visibility check - which carries the mark ("request").
+// An event's thread does not, so what a sender sends is never put where
+// visitors read.
+func cache_request(t *sl.Thread) bool {
+	if action, _ := t.Local("action").(*Action); action != nil {
+		return true
+	}
+	marked, _ := t.Local("request").(bool)
+	return marked
+}
 
 // cache_base resolves the calling app's cache directory, creating it. User
 // resolution is principal_storage, matching mochi.db, mochi.file and a.upload:
@@ -130,7 +158,7 @@ func cache_base(t *sl.Thread) (string, error) {
 	user, err := principal_storage(t)
 	if user != nil && err == nil {
 		holder = user.UID
-	} else if action, _ := t.Local("action").(*Action); action == nil || !errors.Is(err, storage_absent) {
+	} else if !cache_request(t) || !errors.Is(err, storage_absent) {
 		return "", fmt.Errorf("no user")
 	}
 	app, ok := t.Local("app").(*App)
@@ -513,6 +541,9 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 		if delta != 0 {
 			cache_admit(delta)
 		}
+		if delta > 0 {
+			cache_visit(path, delta)
+		}
 	}()
 	// Held for this append's length - its truncation, its bytes and its move
 	// into place - so a second appender is refused and a request for the
@@ -696,6 +727,7 @@ func cache_write_file(path string, reader io.Reader) (int64, error) {
 	}
 	// The rename replaces whatever was at path, so only the difference is new.
 	cache_admit(n - previous)
+	cache_visit(path, n)
 	return n, nil
 }
 
@@ -998,6 +1030,7 @@ func (ct *cache_tee) finish(complete bool) {
 		}
 		if information, err := os.Stat(ct.temporary); err == nil && os.Rename(ct.temporary, ct.target) == nil {
 			cache_admit(information.Size() - previous)
+			cache_visit(ct.target, information.Size())
 			return
 		}
 	}
@@ -1023,8 +1056,10 @@ func cache_directory_hold(directory string) (func(), error) {
 }
 
 // cache_directories_clear removes the directories an app's entries left empty
-// and nothing has been put in or taken from since cutoff. An app's own folder,
-// apps/<user>/<app>, and the ones above it stay.
+// and nothing had been put in or taken from by cutoff, when the walk found
+// them. Children go before their parents, so a nest of them goes in one sweep:
+// a parent's time moves when its child is removed, and it was judged before.
+// An app's own folder, apps/<user>/<app>, and the ones above it stay.
 func cache_directories_clear(cutoff time.Time) {
 	root := filepath.Join(cache_dir, "apps")
 	var directories []string
@@ -1038,19 +1073,34 @@ func cache_directories_clear(cutoff time.Time) {
 		}
 		return nil
 	})
-	for _, path := range directories {
-		cache_directory_clear(path, cutoff)
+	for i := len(directories) - 1; i >= 0; i-- {
+		cache_directory_clear(directories[i])
 	}
 }
 
-// cache_directory_clear removes one directory, if it is still one, untouched
-// since cutoff and empty; the removal itself refuses one holding anything.
-func cache_directory_clear(path string, cutoff time.Time) {
+// cache_directory_clear removes one directory if it is still one and empty.
+// One holding anything is passed over without the lock, so the many that are
+// not empty keep no writer waiting; the lock is for the look that decides.
+func cache_directory_clear(path string) {
+	if !cache_directory_empty(path) {
+		return
+	}
 	cache_directories.Lock()
 	defer cache_directories.Unlock()
-	if information, err := os.Lstat(path); err == nil && information.IsDir() && information.ModTime().Before(cutoff) {
+	if information, err := os.Lstat(path); err == nil && information.IsDir() && cache_directory_empty(path) {
 		os.Remove(path)
 	}
+}
+
+// cache_directory_empty reports whether path is a directory holding nothing.
+func cache_directory_empty(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return errors.Is(err, io.EOF)
 }
 
 // cache_evict enforces the budget over the apps namespace: least recently
@@ -1060,6 +1110,19 @@ func cache_evict() {
 		return
 	}
 	cache_total_set(cache_evict_to(cache_budget))
+}
+
+// cache_shed brings the namespace back within its budget once a write has put
+// it over, or the anonymous folder past its part: the visitors' entries first,
+// held to what users leave free below the headroom, and users' only when users
+// alone are over the budget.
+func cache_shed() {
+	target := cache_budget - cache_budget/cache_headroom_divisor
+	total := cache_trim_to(target, false)
+	if total > cache_budget {
+		total = cache_trim_to(target, true)
+	}
+	cache_total_set(total)
 }
 
 // cache_transient reports whether path is a .partial still inside
@@ -1118,15 +1181,23 @@ func cache_trim(entries []*cache_entry, limit int64, share int64, key func(*cach
 // cache_evict_to enforces a byte target over the apps namespace, least recently
 // used first, and returns the total that remains. Separate from cache_evict so
 // admission can clear headroom below the budget rather than exactly to it.
-// Transfers in flight are neither counted nor candidates. The anonymous
-// folder is held to its own part of the target first, whether or not the whole
-// is over, its apps sharing that part as users share the rest, so no flood of
-// visitors' requests costs a user an entry.
 func cache_evict_to(target int64) int64 {
+	return cache_trim_to(target, true)
+}
+
+// cache_trim_to holds the namespace to target and returns the total that
+// remains, recording what the anonymous folder then weighs. Transfers in flight
+// are neither counted nor candidates. The anonymous folder holds only what
+// users leave free of target, and no more than its part of it, whether or not
+// the whole is over, its apps sharing that as users share the target; so no
+// flood of visitors' requests costs a user an entry. users trims users' entries
+// to target as well, each user over a fair share first; without it only the
+// visitors' are.
+func cache_trim_to(target int64, users bool) int64 {
 	root := filepath.Join(cache_dir, "apps")
-	var entries, visitors []*cache_entry
-	var total int64
-	users, apps := map[string]bool{}, map[string]bool{}
+	var people, visitors []*cache_entry
+	var total, held_users int64
+	holders, apps := map[string]bool{}, map[string]bool{}
 	// A partial an append is filling is a transfer in flight: neither counted
 	// nor a candidate, since deleting it would break the transfer writing it.
 	// Each removal judges it again, as an append may have begun since.
@@ -1147,44 +1218,66 @@ func cache_evict_to(target int64) int64 {
 		if len(parts) > 1 {
 			e.app = parts[1]
 		}
-		entries = append(entries, e)
 		total += e.size
 		if e.user == cache_anonymous {
 			visitors = append(visitors, e)
 			apps[e.app] = true
 		} else {
-			users[e.user] = true
+			people = append(people, e)
+			holders[e.user] = true
+			held_users += e.size
 		}
 		return nil
 	})
-	limit := target / cache_anonymous_divisor
+	weight := func(e *cache_entry) int64 { return cache_weight(e.size) }
+	limit := min(target/cache_anonymous_divisor, max(0, target-held_users))
 	total -= cache_trim(visitors, limit, limit/int64(max(len(apps), 1)),
-		func(e *cache_entry) string { return e.app },
-		func(e *cache_entry) int64 { return (e.size + cache_block - 1) / cache_block * cache_block })
-	total -= cache_trim(entries, target, target/int64(max(len(users), 1)),
-		func(e *cache_entry) string { return e.user },
-		func(e *cache_entry) int64 { return e.size })
+		func(e *cache_entry) string { return e.app }, weight)
+	if users {
+		total -= cache_trim(people, target, target/int64(max(len(holders), 1)),
+			func(e *cache_entry) string { return e.user },
+			func(e *cache_entry) int64 { return e.size })
+	}
+	var left int64
+	for _, e := range visitors {
+		if !e.gone {
+			left += weight(e)
+		}
+	}
+	cache_total_lock.Lock()
+	cache_visitors = left
+	cache_total_lock.Unlock()
 	return total
 }
 
-// cache_total_set replaces the running total with a figure a walk just measured.
+// cache_total_set replaces the running total with a figure a walk just
+// measured; a negative one, not measured, forgets what the anonymous folder
+// weighs too, for the next admission to measure both.
 func cache_total_set(total int64) {
 	cache_total_lock.Lock()
 	cache_total = total
+	if total < 0 {
+		cache_visitors = -1
+	}
 	cache_total_lock.Unlock()
 }
 
 // cache_measure walks the apps namespace and returns its byte total, to seed
-// the running total on the first admission.
+// the running total on the first admission, and records what the anonymous
+// folder weighs. Called with cache_total_lock held, or by a test.
 func cache_measure() int64 {
-	var total int64
+	var total, visitors int64
 	held := cache_held_paths()
 	filepath.Walk(filepath.Join(cache_dir, "apps"), func(path string, information os.FileInfo, err error) error {
 		if err == nil && !information.IsDir() && !cache_transient(path, information.ModTime()) && !held[path] {
 			total += information.Size()
+			if cache_visitor(path) {
+				visitors += cache_weight(information.Size())
+			}
 		}
 		return nil
 	})
+	cache_visitors = visitors
 	return total
 }
 
@@ -1212,6 +1305,27 @@ func cache_admit(delta int64) {
 	cache_total_lock.Unlock()
 
 	if over {
-		cache_total_set(cache_evict_to(cache_budget - cache_budget/cache_headroom_divisor))
+		cache_shed()
+	}
+}
+
+// cache_visit charges an entry of size bytes written at path, after
+// cache_admit has counted its bytes, to the anonymous folder when it is there:
+// the blocks it takes, one at the least. Nothing is given back as entries are
+// replaced or deleted, so the count only runs ahead of what the folder holds,
+// until the next walk measures it; past the folder's part, the visitors' entries
+// are trimmed (cache_shed).
+func cache_visit(path string, size int64) {
+	if cache_budget < 0 || !cache_visitor(path) {
+		return
+	}
+	cache_total_lock.Lock()
+	if cache_visitors >= 0 {
+		cache_visitors += cache_weight(size)
+	}
+	crowded := cache_visitors > cache_budget/cache_anonymous_divisor
+	cache_total_lock.Unlock()
+	if crowded {
+		cache_shed()
 	}
 }

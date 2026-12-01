@@ -1247,10 +1247,11 @@ func cache_manager() {
 	}
 }
 
-// Remove cache files older than cache_age_maximum, then enforce the byte budget
-// over the apps namespace (cache_evict). The marker that keeps a locked
-// Windows cache directory from ever being empty (directories_marker) is left
-// however old it is.
+// Remove cache files older than cache_age_maximum and the directories apps'
+// entries left empty for as long, then enforce the byte budget over the apps
+// namespace (cache_evict). The marker that keeps a locked Windows cache
+// directory from ever being empty (directories_marker) is left however old it
+// is.
 func cache_cleanup() {
 	cutoff := time.Now().Add(-cache_age_maximum)
 	marker := filepath.Join(cache_dir, directories_marker)
@@ -1263,6 +1264,7 @@ func cache_cleanup() {
 		}
 		return nil
 	})
+	cache_directories_clear(cutoff)
 	cache_evict()
 }
 
@@ -1349,13 +1351,15 @@ func api_archive_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 			return sl_error(fn, "invalid destination %q", destination)
 		}
 		// The user's cache (storage_make), refused once they are removed.
-		if err := storage_make(filepath.Dir(path), 0755); err != nil {
+		release, err := cache_directory_hold(filepath.Dir(path))
+		if err != nil {
 			return sl_error(fn, "unable to create cache directory: %v", err)
 		}
 		if information, err := os.Stat(path); err == nil {
 			cache_previous = information.Size()
 		}
 		out, err = os.Create(path)
+		release()
 		if err != nil {
 			return sl_error(fn, "unable to write archive")
 		}

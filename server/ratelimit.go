@@ -357,6 +357,9 @@ var (
 	// rest: the pools are what bounds strangers. A pool holds two strangers'
 	// shares (remote_stranger_share), which stops one key filling it, not one
 	// client: a household's /56 is many /64 keys, and peer ids cost nothing.
+	// The exception is an event sender's own entity (remote_payer_own), whose
+	// whole share fills that target's pool, and which only its own sender's
+	// handlers call back.
 	rate_limit_remote_stranger = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   600,
@@ -522,8 +525,12 @@ func remote_rate_limit(t *sl.Thread, target string) error {
 // a signed-in caller's, so each strangers' pool (rate_limit_remote_stranger)
 // holds two of them while the two pools together stay within half the breaker.
 // An event handler's calls back to the sender's own entity draw a whole share
-// (remote_payer_own): they load no one but the sender, and a subscriber's pull
-// of a feed or forum is sized on it.
+// (remote_payer_own), the whole of that target's pool: they load no one but the
+// sender, and a subscriber's pull of a feed or forum is sized on it. They still
+// count in the senders' pools, the app-wide one among them
+// (rate_limit_remote_strangers), so two such pulls in a minute share it. A
+// tighter bound per sender would refuse the pull and hold no one hostile, whose
+// entities cost nothing.
 const remote_stranger_share = 300
 
 // remote_payer_own reports whether target is the payer's own entity: an event
@@ -552,8 +559,10 @@ func remote_target(target string) string {
 
 // remote_payer is who an outbound remote call is charged to. key names one
 // caller's share: "user <uid>", "address <prefix>", "sender <entity>", "peer
-// <id>" for an anonymous sender, or "" for calls made for no one (a schedule,
-// a sweep), which share one. A stranger is a caller this server holds no
+// <id>" for an anonymous sender, or "" for calls made for no one (an OpenGraph
+// render for a visitor; a schedule runs for its user), which share one. A self-loop
+// they open carries no payer, so its handler's calls are its sender's
+// (stream_open_or_self). A stranger is a caller this server holds no
 // account for, and draws on the strangers' pool its kind names as well as its
 // own share: "visitors" for an anonymous visitor, "senders" for the sender of
 // an event a handler answers; "" for anyone else.

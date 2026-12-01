@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -305,38 +306,135 @@ func TestSelfLoopGoAheadBeforeTheBody(t *testing.T) {
 	}
 }
 
+// TestSelfLoopGoAheadPastTheWindow: a go-ahead larger than the loopback's
+// window, from a handler that then reads the body, goes through as it does over
+// a peer's stream, whenever the body begins: the requester reads its answer as
+// it sends, so neither end waits on the other for good.
+func TestSelfLoopGoAheadPastTheWindow(t *testing.T) {
+	entity := upload_entity(t)
+	const size = 1 << 20
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = upload_byte(i)
+	}
+	for _, pad := range []int{pipe_window - 56<<10, pipe_window + 44<<10, 4 * pipe_window} {
+		for _, delay := range []time.Duration{0, 200 * time.Millisecond} {
+			for round := 0; round < 3; round++ {
+				t.Run(strconv.Itoa(pad>>10)+" KB after "+delay.String()+" "+strconv.Itoa(round), func(t *testing.T) {
+					test_service(t, "uploadtest", "upload", func(e *Event) {
+						e.stream.write(map[string]any{"status": "100", "pad": strings.Repeat("p", pad)})
+						digest := sha256.New()
+						if _, err := io.Copy(digest, e.stream.raw_reader()); err != nil {
+							e.stream.write(map[string]any{"status": "500", "error": err.Error()})
+							return
+						}
+						e.stream.write(map[string]any{"status": "200", "digest": hex.EncodeToString(digest.Sum(nil))})
+					})
+					s := upload_open(t, entity)
+					time.Sleep(delay)
+					value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(body)}, nil)
+					if err != nil || value != sl.True {
+						t.Fatalf("THE POINT: write.raw of a body the far end reads after a %d KB go-ahead answered %v, %v; want True", pad>>10, value, err)
+					}
+					s.close_write()
+					if answer := upload_answer(t, s, time.Second); answer["status"] != "100" || len(row_string(answer, "pad")) != pad {
+						t.Fatalf("the go-ahead read status %v and %d bytes, want 100 and %d", answer["status"], len(row_string(answer, "pad")), pad)
+					}
+					if answer := upload_answer(t, s, 5*time.Second); answer["digest"] != upload_digest(size) {
+						t.Errorf("THE POINT: the far end received %v, want the whole body", answer)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestSelfLoopLargeAnswerStillGivesWay: an answer larger than the loopback's
 // window, from a handler that never reads the body the requester is still
-// sending, leaves each end waiting on the other; the far end still gives way,
-// so the requester's write answers False at once and it reads the whole
-// answer.
+// sending, still gives way - as the handler returns, or, past what the
+// requester reads ahead, when each end waits on the other - so the requester's
+// write answers False at once and it reads the whole answer.
 func TestSelfLoopLargeAnswerStillGivesWay(t *testing.T) {
 	entity := upload_entity(t)
-	rest := make([]byte, 4*pipe_window)
-	for i := range rest {
-		rest[i] = upload_byte(i)
-	}
-	test_service(t, "uploadtest", "upload", func(e *Event) {
-		e.stream.write(map[string]any{"status": "403"})
-		e.stream.write_raw(rest)
-	})
-	s := upload_open(t, entity)
+	for _, size := range []int{4 * pipe_window, stream_ahead + 4*pipe_window} {
+		t.Run(strconv.Itoa(size>>20)+" MB", func(t *testing.T) {
+			rest := make([]byte, size)
+			for i := range rest {
+				rest[i] = upload_byte(i)
+			}
+			test_service(t, "uploadtest", "upload", func(e *Event) {
+				e.stream.write(map[string]any{"status": "403"})
+				e.stream.write_raw(rest)
+			})
+			s := upload_open(t, entity)
 
-	started := time.Now()
-	value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(make([]byte, 4<<20))}, nil)
-	if err != nil || value != sl.False {
-		t.Fatalf("THE POINT: write.raw to a far end answering without reading answered %v, %v; want False", value, err)
+			started := time.Now()
+			value, err := s.sl_write_raw(&sl.Thread{Name: "test"}, sl.NewBuiltin("write.raw", nil), sl.Tuple{sl.Bytes(make([]byte, 4<<20))}, nil)
+			if err != nil || value != sl.False {
+				t.Fatalf("THE POINT: write.raw to a far end answering without reading answered %v, %v; want False", value, err)
+			}
+			if waited := time.Since(started); waited > time.Second {
+				t.Errorf("THE POINT: write.raw waited %v for a far end that was answering", waited)
+			}
+			s.close_write()
+			if answer := upload_answer(t, s, time.Second); answer["status"] != "403" {
+				t.Fatalf("the answer read %v, want its 403", answer)
+			}
+			got, err := io.ReadAll(s.raw_reader())
+			if err != nil || !bytes.Equal(got, rest) {
+				t.Errorf("THE POINT: read %d bytes of the answer's %d (%v)", len(got), len(rest), err)
+			}
+		})
 	}
-	if waited := time.Since(started); waited > time.Second {
-		t.Errorf("THE POINT: write.raw waited %v for a far end that was answering", waited)
+}
+
+// TestPipeLoopGivesWayOnlyAtAStandstill: the far end gives way when the handler
+// waits for room in a full window, the requester waits for its write to be
+// read, and the requester is not reading its answer - whichever of the three
+// comes last, the requester's reading stopping among them - and not while any
+// of them is wanting.
+func TestPipeLoopGivesWayOnlyAtAStandstill(t *testing.T) {
+	loop := func() (*pipe_loop, *int) {
+		given := 0
+		l := &pipe_loop{refuse: func() { given++ }}
+		l.waiting, l.attended = true, true
+		l.held[pipe_request], l.held[pipe_answer] = stream_piece, pipe_window
+		return l, &given
 	}
-	s.close_write()
-	if answer := upload_answer(t, s, time.Second); answer["status"] != "403" {
-		t.Fatalf("the answer read %v, want its 403", answer)
+
+	l, given := loop()
+	l.offer(pipe_request, 1)
+	l.attend(true)
+	if *given != 0 {
+		t.Fatal("CONTROL: the far end gave way to a requester that is reading its answer")
 	}
-	got, err := io.ReadAll(s.raw_reader())
-	if err != nil || !bytes.Equal(got, rest) {
-		t.Errorf("THE POINT: read %d bytes of the answer's %d (%v)", len(got), len(rest), err)
+	l.attend(false)
+	if *given != 1 {
+		t.Error("THE POINT: the requester's reading stopped with each end waiting on the other, and the far end did not give way")
+	}
+	l.attend(true)
+	l.attend(false)
+	if *given != 1 {
+		t.Errorf("the far end gave way %d times", *given)
+	}
+
+	l, given = loop()
+	l.held[pipe_request] = 0
+	l.attend(false)
+	if *given != 0 {
+		t.Error("CONTROL: the far end gave way to a requester writing nothing")
+	}
+	l.offer(pipe_request, stream_piece)
+	if *given != 1 {
+		t.Error("THE POINT: the requester began to write at a standstill, and the far end did not give way")
+	}
+
+	l, given = loop()
+	l.held[pipe_answer]--
+	l.attend(false)
+	l.offer(pipe_request, 1)
+	if *given != 0 {
+		t.Error("THE POINT: the far end gave way with room in the window, which the handler had yet to take")
 	}
 }
 

@@ -104,21 +104,33 @@ func cache_configure() {
 // entries for a request with no storage account - an anonymous visitor on the
 // app's own path: one per app, shared by every such request. Entries are
 // re-obtainable and every such request gets the same answer, so sharing loses
-// nothing, and the budget, eviction and fair share treat the folder as one
-// user's, so these requests cannot crowd out a real user's entries. No uid
+// nothing. Visitors choose what is asked for, so the folder is not a user's
+// equal: eviction holds it to a small part of the budget of its own
+// (cache_anonymous_divisor), before anything of a user's is considered. No uid
 // takes this name (storage_holder).
 const cache_anonymous = "anonymous"
 
+// cache_anonymous_divisor sets the part of the budget the anonymous folder may
+// hold: budget/10.
+const cache_anonymous_divisor = 10
+
+// cache_block is the least an anonymous entry counts for against that part: a
+// file takes a whole block and an inode however few bytes it holds, and an
+// answer that a thing is missing holds few.
+const cache_block = 4 << 10
+
 // cache_base resolves the calling app's cache directory, creating it. User
 // resolution is principal_storage, matching mochi.db, mochi.file and a.upload:
-// the requesting user when there is one, otherwise the entity owner; a
-// request with neither has the app's shared folder (cache_anonymous).
+// the requesting user when there is one, otherwise the entity owner; a web
+// request with neither has the app's shared folder (cache_anonymous). Only a
+// request does: an event for no one has no account either, and its sender's
+// bytes are not for visitors to read.
 func cache_base(t *sl.Thread) (string, error) {
 	holder := cache_anonymous
 	user, err := principal_storage(t)
 	if user != nil && err == nil {
 		holder = user.UID
-	} else if !errors.Is(err, storage_absent) {
+	} else if action, _ := t.Local("action").(*Action); action == nil || !errors.Is(err, storage_absent) {
 		return "", fmt.Errorf("no user")
 	}
 	app, ok := t.Local("app").(*App)
@@ -492,9 +504,6 @@ var cache_append_refused = errors.New("append could not run")
 // and the copy uses a small buffer so every accepted chunk is on its way to
 // disk before the next is read.
 func cache_append_file(path string, reader io.Reader, offset int64, limit int64, destination string, restart bool, started func()) (int64, error) {
-	if err := storage_make(filepath.Dir(path), 0755); err != nil {
-		return 0, fmt.Errorf("%w: %v", cache_append_refused, err)
-	}
 	// The bytes this append adds or removes are admitted once its hold is let
 	// go and its entry is in place - deferred ahead of the release, so they run
 	// after it. Admitted while held, an eviction they set off would leave the
@@ -526,7 +535,12 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 	if information, err := os.Stat(path); err == nil {
 		previous = information.Size()
 	}
+	release, err := cache_directory_hold(filepath.Dir(path))
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", cache_append_refused, err)
+	}
 	f, err := os.OpenFile(path, flags, 0644)
+	release()
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", cache_append_refused, err)
 	}
@@ -584,10 +598,13 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 	}
 	switch {
 	case finished:
-		if err := storage_make(filepath.Dir(destination), 0755); err != nil {
+		release, err := cache_directory_hold(filepath.Dir(destination))
+		if err != nil {
 			return unfinished(err)
 		}
-		if err := os.Rename(path, destination); err != nil {
+		err = os.Rename(path, destination)
+		release()
+		if err != nil {
 			return unfinished(err)
 		}
 	case written >= limit:
@@ -635,10 +652,13 @@ func api_cache_rename(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if information, err := os.Stat(destination); err == nil {
 		previous = information.Size()
 	}
-	if err := storage_make(filepath.Dir(destination), 0755); err != nil {
+	release, err := cache_directory_hold(filepath.Dir(destination))
+	if err != nil {
 		return sl_error(fn, "unable to rename cache entry: %v", err)
 	}
-	if err := os.Rename(source, destination); err != nil {
+	err = os.Rename(source, destination)
+	release()
+	if err != nil {
 		return sl_error(fn, "unable to rename cache entry: %v", err)
 	}
 	// The rename replaces whatever was at the destination; the source's bytes
@@ -650,15 +670,17 @@ func api_cache_rename(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 // cache_write_file writes reader to path atomically: a temporary in the same
 // directory, renamed into place on success, removed on failure.
 func cache_write_file(path string, reader io.Reader) (int64, error) {
-	if err := storage_make(filepath.Dir(path), 0755); err != nil {
-		return 0, err
-	}
 	var previous int64
 	if information, err := os.Stat(path); err == nil {
 		previous = information.Size()
 	}
 	temporary := fmt.Sprintf("%s.%s.partial", path, uid())
+	release, err := cache_directory_hold(filepath.Dir(path))
+	if err != nil {
+		return 0, err
+	}
 	f, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	release()
 	if err != nil {
 		return 0, err
 	}
@@ -953,11 +975,13 @@ func cache_tee_start(t *sl.Thread, name string) (*cache_tee, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := storage_make(filepath.Dir(target), 0755); err != nil {
+	release, err := cache_directory_hold(filepath.Dir(target))
+	if err != nil {
 		return nil, err
 	}
 	temporary := fmt.Sprintf("%s.%s.partial", target, uid())
 	f, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	release()
 	if err != nil {
 		return nil, err
 	}
@@ -980,6 +1004,55 @@ func (ct *cache_tee) finish(complete bool) {
 	os.Remove(ct.temporary)
 }
 
+// cache_directories is held for reading while a writer makes an entry's
+// directory and puts a file in it, and for writing while the sweep removes an
+// empty directory, so none goes between a writer's two steps.
+var cache_directories sync.RWMutex
+
+// cache_directory_hold makes a directory for a cache entry and keeps the sweep
+// from removing it until the release it returns is called, once the entry's
+// file is in it. Held for no longer than that: a sweep waiting to remove a
+// directory keeps every other writer waiting too.
+func cache_directory_hold(directory string) (func(), error) {
+	cache_directories.RLock()
+	if err := storage_make(directory, 0755); err != nil {
+		cache_directories.RUnlock()
+		return nil, err
+	}
+	return cache_directories.RUnlock, nil
+}
+
+// cache_directories_clear removes the directories an app's entries left empty
+// and nothing has been put in or taken from since cutoff. An app's own folder,
+// apps/<user>/<app>, and the ones above it stay.
+func cache_directories_clear(cutoff time.Time) {
+	root := filepath.Join(cache_dir, "apps")
+	var directories []string
+	filepath.Walk(root, func(path string, information os.FileInfo, err error) error {
+		if err != nil || !information.IsDir() || !information.ModTime().Before(cutoff) {
+			return nil
+		}
+		relative, err := filepath.Rel(root, path)
+		if err == nil && strings.Count(filepath.ToSlash(relative), "/") >= 2 {
+			directories = append(directories, path)
+		}
+		return nil
+	})
+	for _, path := range directories {
+		cache_directory_clear(path, cutoff)
+	}
+}
+
+// cache_directory_clear removes one directory, if it is still one, untouched
+// since cutoff and empty; the removal itself refuses one holding anything.
+func cache_directory_clear(path string, cutoff time.Time) {
+	cache_directories.Lock()
+	defer cache_directories.Unlock()
+	if information, err := os.Lstat(path); err == nil && information.IsDir() && information.ModTime().Before(cutoff) {
+		os.Remove(path)
+	}
+}
+
 // cache_evict enforces the budget over the apps namespace: least recently
 // used first, users over their fair share first. Runs from cache_cleanup.
 func cache_evict() {
@@ -999,21 +1072,61 @@ func cache_transient(path string, modified time.Time) bool {
 	return time.Since(modified) < cache_grace
 }
 
+// cache_entry is one file of the apps namespace, as eviction weighs it.
+type cache_entry struct {
+	path string
+	size int64
+	used time.Time
+	user string
+	app  string
+	gone bool
+}
+
+// cache_trim removes entries, least recently used first, until those left weigh
+// no more than limit, and returns the bytes it removed. Entries whose key holds
+// more than share go before any other.
+func cache_trim(entries []*cache_entry, limit int64, share int64, key func(*cache_entry) string, weight func(*cache_entry) int64) int64 {
+	var sum, freed int64
+	holds := map[string]int64{}
+	for _, e := range entries {
+		if !e.gone {
+			sum += weight(e)
+			holds[key(e)] += weight(e)
+		}
+	}
+	if sum <= limit {
+		return 0
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].used.Before(entries[j].used) })
+	for _, over := range []bool{true, false} {
+		for _, e := range entries {
+			if sum <= limit {
+				return freed
+			}
+			if e.gone || over && holds[key(e)] <= share || !cache_remove_unheld(e.path) {
+				continue
+			}
+			e.gone = true
+			sum -= weight(e)
+			holds[key(e)] -= weight(e)
+			freed += e.size
+		}
+	}
+	return freed
+}
+
 // cache_evict_to enforces a byte target over the apps namespace, least recently
 // used first, and returns the total that remains. Separate from cache_evict so
 // admission can clear headroom below the budget rather than exactly to it.
-// Transfers in flight are neither counted nor candidates.
+// Transfers in flight are neither counted nor candidates. The anonymous
+// folder is held to its own part of the target first, whether or not the whole
+// is over, its apps sharing that part as users share the rest, so no flood of
+// visitors' requests costs a user an entry.
 func cache_evict_to(target int64) int64 {
-	type entry struct {
-		path string
-		size int64
-		used time.Time
-		user string
-	}
 	root := filepath.Join(cache_dir, "apps")
-	var entries []entry
+	var entries, visitors []*cache_entry
 	var total int64
-	users := map[string]int64{}
+	users, apps := map[string]bool{}, map[string]bool{}
 	// A partial an append is filling is a transfer in flight: neither counted
 	// nor a candidate, since deleting it would break the transfer writing it.
 	// Each removal judges it again, as an append may have begun since.
@@ -1029,37 +1142,28 @@ func cache_evict_to(target int64) int64 {
 		if held[path] {
 			return nil
 		}
-		u := strings.SplitN(filepath.ToSlash(relative), "/", 2)[0]
-		entries = append(entries, entry{path, information.Size(), file_accessed(information), u})
-		total += information.Size()
-		users[u] += information.Size()
+		parts := strings.SplitN(filepath.ToSlash(relative), "/", 3)
+		e := &cache_entry{path: path, size: information.Size(), used: file_accessed(information), user: parts[0]}
+		if len(parts) > 1 {
+			e.app = parts[1]
+		}
+		entries = append(entries, e)
+		total += e.size
+		if e.user == cache_anonymous {
+			visitors = append(visitors, e)
+			apps[e.app] = true
+		} else {
+			users[e.user] = true
+		}
 		return nil
 	})
-	if total <= target {
-		return total
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].used.Before(entries[j].used) })
-	share := target
-	if len(users) > 0 {
-		share = target / int64(len(users))
-	}
-	for _, e := range entries {
-		if total <= target {
-			return total
-		}
-		if users[e.user] > share && cache_remove_unheld(e.path) {
-			total -= e.size
-			users[e.user] -= e.size
-		}
-	}
-	for _, e := range entries {
-		if total <= target {
-			return total
-		}
-		if cache_remove_unheld(e.path) {
-			total -= e.size
-		}
-	}
+	limit := target / cache_anonymous_divisor
+	total -= cache_trim(visitors, limit, limit/int64(max(len(apps), 1)),
+		func(e *cache_entry) string { return e.app },
+		func(e *cache_entry) int64 { return (e.size + cache_block - 1) / cache_block * cache_block })
+	total -= cache_trim(entries, target, target/int64(max(len(users), 1)),
+		func(e *cache_entry) string { return e.user },
+		func(e *cache_entry) int64 { return e.size })
 	return total
 }
 

@@ -116,10 +116,18 @@ func TestResourceGuardSandboxesARedirect(t *testing.T) {
 // /-/redirect page is sandboxed with forms allowed; scripts stay blocked and
 // the origin opaque. Every other resource path keeps the bare sandbox.
 func TestResourceGuardLetsARedirectPageSubmitAForm(t *testing.T) {
-	page := `<form method="post" action="redirect/confirm"><button>Connect</button></form>`
-	w := resource_guard_response("/comptroller/-/redirect", "text/html; charset=utf-8", page)
-	if policy := w.Header().Get("Content-Security-Policy"); policy != "sandbox allow-forms" {
-		t.Errorf("THE POINT: a /-/redirect page was answered with Content-Security-Policy %q, want %q: its form could not be submitted", policy, "sandbox allow-forms")
+	page := `<form method="post" action="confirm"><button>Connect</button></form>`
+	// The page a redirector answers, and the one its form's answer is - shown
+	// again when Stripe, or the limit, stopped the Connect.
+	for _, path := range []string{"/comptroller/-/redirect", "/comptroller/-/redirect/confirm"} {
+		w := resource_guard_response(path, "text/html; charset=utf-8", page)
+		if policy := w.Header().Get("Content-Security-Policy"); policy != "sandbox allow-forms" {
+			t.Errorf("THE POINT: %s was answered with Content-Security-Policy %q, want %q: its form could not be submitted", path, policy, "sandbox allow-forms")
+		}
+	}
+	w := resource_guard_response("/comptroller/-/redirect/confirmed", "text/html; charset=utf-8", page)
+	if policy := w.Header().Get("Content-Security-Policy"); policy != "" {
+		t.Errorf("CONTROL: a path that only begins like the confirm page was answered with Content-Security-Policy %q, want none", policy)
 	}
 	for _, path := range []string{"/evil/git/page", "/evil/-/attachments/page"} {
 		w := resource_guard_response(path, "text/html", page)
@@ -154,8 +162,10 @@ func TestResourceGuardTracksTheShellExemption(t *testing.T) {
 		"/feeds/abcdef123",
 		"/feeds/abcdef123/-/posts",
 		"/market/-/redirect",
+		"/market/-/redirect/confirm",
 		"/market/-/redirector",
 		"/market/-/redirect/extra",
+		"/market/-/redirect/confirmed",
 		"/",
 	}
 	for _, path := range paths {

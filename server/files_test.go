@@ -874,6 +874,128 @@ func TestCacheCleanup(t *testing.T) {
 	}
 }
 
+// TestCacheCleanupEmptyDirectories: the folders an app's entries sat in go once
+// they have been empty for as long as an entry is kept, the ones inside them
+// with them over later sweeps; one holding an entry, one emptied since, the
+// app's own folder and the ones above it stay.
+func TestCacheCleanupEmptyDirectories(t *testing.T) {
+	original := cache_dir
+	cache_dir = t.TempDir()
+	defer func() { cache_dir = original }()
+
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	base := filepath.Join(cache_dir, "apps", cache_anonymous, "market")
+	make_directory := func(names ...string) string {
+		path := filepath.Join(append([]string{base}, names...)...)
+		if err := os.MkdirAll(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	empty := make_directory("photos", "empty")
+	recent := make_directory("photos", "recent")
+	held := make_directory("photos", "held")
+	emptied := make_directory("photos", "emptied")
+	outside := filepath.Join(cache_dir, "tmp", "deep", "empty")
+	if err := os.MkdirAll(outside, 0755); err != nil {
+		t.Fatal(err)
+	}
+	kept, expired := filepath.Join(held, "original"), filepath.Join(emptied, "original")
+	for _, path := range []string{kept, expired} {
+		if err := os.WriteFile(path, []byte("photo"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(expired, old, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{empty, held, emptied, outside, filepath.Dir(empty), base, filepath.Dir(base), filepath.Dir(filepath.Dir(base))} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cache_cleanup()
+
+	if file_exists(expired) {
+		t.Fatal("CONTROL: the old entry was kept")
+	}
+	if directory_there(empty) {
+		t.Error("THE POINT: a directory empty for longer than an entry is kept was left")
+	}
+	for _, path := range []string{recent, held, emptied, base, outside} {
+		if !directory_there(path) {
+			t.Errorf("%s was removed", path)
+		}
+	}
+	if !file_exists(kept) {
+		t.Error("an entry went with the directories around it")
+	}
+
+	// The app's own folder stays, empty and old as it is.
+	for _, path := range []string{kept, held, recent, emptied, filepath.Join(base, "photos")} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{base, filepath.Dir(base)} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache_cleanup()
+	if !directory_there(base) {
+		t.Error("THE POINT: the app's own folder was removed")
+	}
+}
+
+// TestCacheDirectoryHoldKeepsTheSweepOut: from the moment a writer makes its
+// entry's directory until its file is in it, the sweep removes none, even one
+// that looks long empty.
+func TestCacheDirectoryHoldKeepsTheSweepOut(t *testing.T) {
+	original := cache_dir
+	cache_dir = t.TempDir()
+	defer func() { cache_dir = original }()
+
+	directory := filepath.Join(cache_dir, "apps", cache_anonymous, "market", "photos", "one")
+	release, err := cache_directory_hold(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(directory, old, old); err != nil {
+		t.Fatal(err)
+	}
+	swept := make(chan struct{})
+	go func() {
+		cache_directories_clear(time.Now().Add(-cache_age_maximum))
+		close(swept)
+	}()
+	select {
+	case <-swept:
+		t.Error("THE POINT: the sweep finished while a writer held its directory")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := os.WriteFile(filepath.Join(directory, "entry"), nil, 0644); err != nil {
+		t.Errorf("THE POINT: the directory went before the writer's file was in it: %v", err)
+	}
+	release()
+	select {
+	case <-swept:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sweep never finished")
+	}
+	if !directory_there(directory) {
+		t.Error("the sweep removed a directory holding an entry")
+	}
+}
+
+// directory_there reports whether path is a directory.
+func directory_there(path string) bool {
+	information, err := os.Stat(path)
+	return err == nil && information.IsDir()
+}
+
 func TestArchiveRoundTrip(t *testing.T) {
 	base, thread := file_api_environment(t)
 

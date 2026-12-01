@@ -262,7 +262,8 @@ func variant_render(path string, variant string, destinations ...string) (string
 		t = fix_orientation(t, orientation)
 	}
 
-	if err := storage_make(filepath.Dir(thumb), 0755); err != nil {
+	hold, err := cache_directory_hold(filepath.Dir(thumb))
+	if err != nil {
 		warn("Unable to create %s variant directory %q: %v", variant, filepath.Dir(thumb), err)
 		return "", err
 	}
@@ -272,6 +273,7 @@ func variant_render(path string, variant string, destinations ...string) (string
 	// the second's half-written file into place. Named .partial so the cache
 	// counts it as a write in flight, and a crash's leftover ages out.
 	o, err := os.CreateTemp(filepath.Dir(thumb), filepath.Base(thumb)+".*.partial")
+	hold()
 	if err != nil {
 		warn("Unable to create temp %s variant file for %q: %v", variant, thumb, err)
 		return "", err
@@ -342,10 +344,6 @@ func variant_render(path string, variant string, destinations ...string) (string
 // source, so the variant is made again.
 func variant_own(source string, data []byte, i image.Image, destinations []string) (string, error) {
 	thumb := destinations[0]
-	if err := storage_make(filepath.Dir(thumb), 0755); err != nil {
-		warn("Unable to create variant directory %q: %v", filepath.Dir(thumb), err)
-		return "", err
-	}
 	if len(destinations) > 1 && variant_is_opaque(i) {
 		var lossy bytes.Buffer
 		if jpeg.Encode(&lossy, i, &jpeg.Options{Quality: 80}) == nil && variant_lossy_worth(int64(len(data)), int64(lossy.Len())) {
@@ -419,9 +417,14 @@ func variant_lossy_worth(lossless int64, lossy int64) bool {
 }
 
 // variant_temporary writes data to a temporary of its own beside destination,
-// returning its path.
+// making their directory, and returns its path.
 func variant_temporary(destination string, data []byte) (string, error) {
+	release, err := cache_directory_hold(filepath.Dir(destination))
+	if err != nil {
+		return "", err
+	}
 	o, err := os.CreateTemp(filepath.Dir(destination), filepath.Base(destination)+".*.partial")
+	release()
 	if err != nil {
 		return "", err
 	}

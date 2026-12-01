@@ -692,7 +692,33 @@ func TestRemoteRateLimitSenderCallsItsOwnEntity(t *testing.T) {
 		t.Errorf("THE POINT: the sender's fingerprint is its own entity too, refused (%v)", reason)
 	}
 	// The pull still counts in the senders' pools, which bound strangers in
-	// total, so the share for another target is measured afresh.
+	// total: a whole share fills its target's, which then refuses any other
+	// sender's handler, and with another sender's calls to its own entity
+	// exhausts the app's.
+	remote_limit_reset()
+	for i := 0; i < rate_limit_remote_caller.limit; i++ {
+		if reason := remote_rate_limit(handler, forum); reason != nil {
+			t.Fatalf("CONTROL: call %d of a whole share was refused (%v)", i+1, reason)
+		}
+	}
+	if reason := remote_rate_limit(handler, forum); reason == nil || !strings.Contains(reason.Error(), strconv.Itoa(rate_limit_remote_caller.limit)+" remote calls per minute per target and caller") {
+		t.Errorf("CONTROL: a call past the whole share answered %v", reason)
+	}
+	feed := test_entity_id('d')
+	second := remote_limit_handler("forums", feed, "")
+	if reason := remote_rate_limit(second, forum); reason == nil || !strings.Contains(reason.Error(), "per target from senders") {
+		t.Errorf("THE POINT: own-entity calls do not count in the target's pool; another sender's call to it answered %v", reason)
+	}
+	for i := 0; i < rate_limit_remote_strangers.limit-rate_limit_remote_caller.limit; i++ {
+		if reason := remote_rate_limit(second, feed); reason != nil {
+			t.Fatalf("CONTROL: call %d of the rest of the app's pool was refused (%v)", i+1, reason)
+		}
+	}
+	if reason := remote_rate_limit(second, feed); reason == nil || !strings.Contains(reason.Error(), strconv.Itoa(rate_limit_remote_strangers.limit)+" remote calls per minute from senders") {
+		t.Errorf("THE POINT: own-entity calls do not count in the app's senders' pool; the call past it answered %v", reason)
+	}
+
+	// The share for another target is measured afresh.
 	remote_limit_reset()
 	other := test_entity_id('o')
 	for i := 0; i < remote_stranger_share; i++ {

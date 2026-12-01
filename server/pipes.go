@@ -51,17 +51,20 @@ const pipe_window = 256 << 10
 // or to return after a refusal, which closes the stream under the requester,
 // whose write fails and who reads the answer. The answer direction here has a
 // window too (pipe_window): the handler's writes go into it at once, and a
-// pump passes them to the pipe as the requester reads. Only an answer that
-// fills the window while the requester is writing leaves each end waiting on
-// the other, and then the far end gives way: refuse closes its read side, the
-// requester's write fails at once, and the answer goes through.
+// pump passes them to the pipe as the requester reads. A requester sending a
+// body reads its answer as it arrives (stream_answer), and one that is doing
+// so (attend) empties the window while it writes. Only an answer that fills the
+// window while the requester is writing and not reading leaves each end waiting
+// on the other, and then the far end gives way: refuse closes its read side,
+// the requester's write fails at once, and the answer goes through.
 type pipe_loop struct {
 	lock sync.Mutex
 	// The bytes each direction's writer has offered that its reader has not
 	// taken: for the answer, what is in the window or the pipe.
-	held    [2]int64
-	refuse  func()
-	refused bool
+	held     [2]int64
+	attended bool // the requester reads its answer as it arrives
+	refuse   func()
+	refused  bool
 	// The window: what the pump has still to pass on, whether a write waits
 	// for room, and how it ended - closed by the handler, passed on before
 	// the pipe closes, or failed, by a reset or a requester that stopped
@@ -101,14 +104,38 @@ func (l *pipe_loop) offer(direction int, n int64) {
 	}
 	l.lock.Lock()
 	l.held[direction] += n
-	stuck := !l.refused && l.held[pipe_request] > 0 && l.waiting
-	if stuck {
-		l.refused = true
-	}
+	stuck := l.stuck()
 	l.lock.Unlock()
 	if stuck && l.refuse != nil {
 		l.refuse()
 	}
+}
+
+// attend records whether the requester is reading its answer as it arrives,
+// giving way when it no longer is, with each end waiting on the other.
+func (l *pipe_loop) attend(reading bool) {
+	if l == nil {
+		return
+	}
+	l.lock.Lock()
+	l.attended = reading
+	stuck := l.stuck()
+	l.lock.Unlock()
+	if stuck && l.refuse != nil {
+		l.refuse()
+	}
+}
+
+// stuck reports whether each end waits on the other - the handler for room in
+// the window, which the requester is not reading, and the requester for the
+// handler to read its write - recording that the far end gives way. Called with
+// the lock held.
+func (l *pipe_loop) stuck() bool {
+	if l.refused || l.attended || !l.waiting || l.held[pipe_request] <= 0 || l.held[pipe_answer] < pipe_window {
+		return false
+	}
+	l.refused = true
+	return true
 }
 
 // take records n bytes of direction that a read took, or that a write gave up
@@ -170,12 +197,10 @@ func (l *pipe_loop) send(w *pipe_writer, p []byte) (int, error) {
 			continue
 		}
 
-		// Full: the requester is not reading. Writing, it never will.
+		// Full: a requester that is writing, and not reading as it writes,
+		// never will.
 		l.waiting = true
-		stuck := !l.refused && l.held[pipe_request] > 0
-		if stuck {
-			l.refused = true
-		}
+		stuck := l.stuck()
 		room := l.room
 		l.lock.Unlock()
 		if stuck && l.refuse != nil {
@@ -265,6 +290,14 @@ func (l *pipe_loop) end(writer *io.PipeWriter, failure error) error {
 		return writer.Close()
 	}
 	return nil
+}
+
+// attend tells the loop whether a requester's answer, read here, is read as it
+// arrives (pipe_loop).
+func (r *pipe_reader) attend(reading bool) {
+	if r.direction == pipe_answer {
+		r.loop.attend(reading)
+	}
 }
 
 func (r *pipe_reader) SetReadDeadline(t time.Time) error {

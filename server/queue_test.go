@@ -942,14 +942,16 @@ func TestSelfLoopRowSentAgainRunsOnce(t *testing.T) {
 	test_service(t, "onceapp", "arrive", func(*Event) { runs.Add(1) })
 	recipient, _ := new_entity_keys(t)
 	from := test_entity_id('o')
+	// The dedup record outlives the test, so each run sends a message of its own.
+	id := uid()
 	db.exec(`insert into queue (id, target, from_entity, to_entity, service, event, next_retry, created)
-		values ('once-1', ?, ?, ?, 'onceapp', 'arrive', ?, ?)`, net_id, from, recipient, now()-1, now()-1)
+		values (?, ?, ?, ?, 'onceapp', 'arrive', ?, ?)`, id, net_id, from, recipient, now()-1, now()-1)
 	send := func() {
 		t.Helper()
-		if !queue_sending("once-1") {
+		if !queue_sending(id) {
 			t.Fatal("control: the row could not be claimed")
 		}
-		queue_send_self_loop_fast(&QueueEntry{ID: "once-1", Target: net_id, FromEntity: from, ToEntity: recipient, Service: "onceapp", Event: "arrive"})
+		queue_send_self_loop_fast(&QueueEntry{ID: id, Target: net_id, FromEntity: from, ToEntity: recipient, Service: "onceapp", Event: "arrive"})
 	}
 	ran := func(n int32, within time.Duration) bool {
 		for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
@@ -965,7 +967,7 @@ func TestSelfLoopRowSentAgainRunsOnce(t *testing.T) {
 	}
 	workers_drain_test(2 * time.Second)
 	// The acknowledgement never reached queue.db, and the row was handed back.
-	db.exec("update queue set status='pending' where id='once-1'")
+	db.exec("update queue set status='pending' where id=?", id)
 	send()
 	if ran(2, 500*time.Millisecond) {
 		t.Errorf("THE POINT: the handler ran %d times for one message", runs.Load())

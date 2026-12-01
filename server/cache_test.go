@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -107,6 +108,77 @@ func TestCacheEvictFairShare(t *testing.T) {
 	}
 	if total := cache_test_total(t); total > cache_budget {
 		t.Errorf("total %d still exceeds budget %d", total, cache_budget)
+	}
+}
+
+// TestCacheEvictHoldsTheAnonymousFolder: visitors choose what the anonymous
+// folder is asked to keep, so it is held to its own part of the budget: a flood
+// of it, newer than everything a user holds, costs no user an entry; it is
+// trimmed whether or not the whole cache is over; an entry of few bytes counts
+// as the block it takes; and one app's flood does not take another's entries.
+func TestCacheEvictHoldsTheAnonymousFolder(t *testing.T) {
+	orig_dir, orig_budget := cache_dir, cache_budget
+	defer func() { cache_dir, cache_budget = orig_dir, orig_budget }()
+	now := time.Now()
+	count := func(holder, app string) int {
+		entries, _ := os.ReadDir(filepath.Join(cache_dir, "apps", holder, app))
+		return len(entries)
+	}
+	fill := func(holder, app string, entries, size int, age time.Duration) {
+		for i := 0; i < entries; i++ {
+			cache_test_write(t, holder, app, "entry"+strconv.Itoa(i), size, now.Add(-age-time.Duration(i)*time.Second))
+		}
+	}
+	const block = int(cache_block)
+
+	// A user using most of the budget, and visitors asking for more than is
+	// left: only the visitors' entries go.
+	cache_dir, cache_budget = t.TempDir(), int64(100*block)
+	fill("user", "app", 85, block, time.Hour)
+	fill(cache_anonymous, "people", 50, block, time.Minute)
+	cache_evict()
+	if kept := count("user", "app"); kept != 85 {
+		t.Errorf("THE POINT: a flood of the anonymous folder cost a user %d of 85 entries", 85-kept)
+	}
+	if kept := count(cache_anonymous, "people"); kept != 10 {
+		t.Errorf("THE POINT: the anonymous folder keeps %d blocks of a 100-block budget, want its tenth", kept)
+	}
+
+	// Well under the budget as a whole, the folder is still held to its part,
+	// by the block an entry takes rather than its few bytes.
+	cache_dir = t.TempDir()
+	fill("user", "app", 5, block, time.Hour)
+	fill(cache_anonymous, "people", 40, 16, time.Minute)
+	cache_evict()
+	if kept := count(cache_anonymous, "people"); kept != 10 {
+		t.Errorf("THE POINT: the folder keeps %d entries of 16 bytes, want the 10 blocks of its part", kept)
+	}
+	if kept := count("user", "app"); kept != 5 {
+		t.Errorf("CONTROL: the user keeps %d of 5 entries", kept)
+	}
+
+	// One app's flood, newer than another's entries, takes none of them while
+	// the other is within its share.
+	cache_dir = t.TempDir()
+	fill(cache_anonymous, "market", 4, block, time.Hour)
+	fill(cache_anonymous, "people", 40, block, time.Minute)
+	cache_evict()
+	if kept := count(cache_anonymous, "market"); kept != 4 {
+		t.Errorf("THE POINT: another app's flood cost market %d of 4 entries", 4-kept)
+	}
+	if kept := count(cache_anonymous, "people"); kept != 6 {
+		t.Errorf("CONTROL: people keeps %d entries, want the rest of the part", kept)
+	}
+
+	// The folder is not counted among the users who share the budget: with two
+	// users each keeps half, not a third.
+	cache_dir = t.TempDir()
+	fill("small", "app", 45, block, 2*time.Hour)
+	fill("hog", "app", 60, block, time.Hour)
+	fill(cache_anonymous, "people", 5, block, time.Minute)
+	cache_evict()
+	if kept := count("small", "app"); kept != 45 {
+		t.Errorf("THE POINT: a user within half of the budget keeps %d of 45 entries", kept)
 	}
 }
 
@@ -306,14 +378,27 @@ func cache_read_thread(t *testing.T) *sl.Thread {
 // account - an anonymous visitor on an app's own path - had no cache at all,
 // every call raising "no user", so an app could not keep what it relays for
 // such visitors and asked the far end each time. Such requests share the
-// app's own folder, which belongs to no user and is not a signed-in user's.
+// app's own folder, which belongs to no user and is not a signed-in user's. An
+// event for no one has no account either, and its handler's bytes are a
+// sender's: it has no cache, so nothing it writes is there for a visitor to
+// read.
 func TestCacheAnonymousRequestsShareTheAppsFolder(t *testing.T) {
 	signed := cache_read_thread(t)
 	app := principal_app(signed)
 	anonymous := func() *sl.Thread {
 		thread := &sl.Thread{Name: "test"}
 		thread.SetLocal("app", app)
+		thread.SetLocal("action", &Action{})
 		return thread
+	}
+	event := &sl.Thread{Name: "test"}
+	event.SetLocal("app", app)
+	event.SetLocal("event", &Event{peer: "12D3KooWpeer"})
+	if _, err := api_cache_write(event, sl.NewBuiltin("mochi.cache.write", api_cache_write), sl.Tuple{sl.String("photos/sent"), sl.String("a sender's")}, nil); err == nil {
+		t.Error("THE POINT: an event for no one wrote to the folder visitors read")
+	}
+	if _, err := os.Stat(filepath.Join(cache_dir, "apps", cache_anonymous, app.id, "photos", "sent")); err == nil {
+		t.Error("THE POINT: the event's entry is in the folder visitors read")
 	}
 	write := sl.NewBuiltin("mochi.cache.write", api_cache_write)
 	if _, err := api_cache_write(anonymous(), write, sl.Tuple{sl.String("photos/one"), sl.String("bytes")}, nil); err != nil {

@@ -34,9 +34,16 @@ const shell_resource_policy = "sandbox"
 // SameSite cookie goes with it.
 const shell_redirect_policy = "sandbox allow-forms"
 
+// shell_redirect_path reports whether a path is an app's redirector or the
+// action a page of it submits its form to, whose answer may be that page
+// shown again.
+func shell_redirect_path(path string) bool {
+	return strings.HasSuffix(path, "/-/redirect") || strings.HasSuffix(path, "/-/redirect/confirm")
+}
+
 // shell_resource_policy_for is the sandbox a resource path's documents get.
 func shell_resource_policy_for(path string) string {
-	if strings.HasSuffix(path, "/-/redirect") {
+	if shell_redirect_path(path) {
 		return shell_redirect_policy
 	}
 	return shell_resource_policy
@@ -46,7 +53,7 @@ func shell_resource_policy_for(path string) string {
 // by both shell_wrap_candidate and the guard below, so the exemption and its
 // mitigation cannot drift apart.
 func shell_resource_path(path string) bool {
-	return strings.Contains(path, "/-/attachments/") || strings.Contains(path, "/git/") || strings.HasSuffix(path, "/-/redirect")
+	return strings.Contains(path, "/-/attachments/") || strings.Contains(path, "/git/") || shell_redirect_path(path)
 }
 
 // shell_resource_protocol is git's own smart-protocol types, which git answers

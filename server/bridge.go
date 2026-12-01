@@ -102,13 +102,16 @@ func bridge_standin(user *User, domain string, entity string, name string) strin
 	return id
 }
 
-// bridge_avatar is a member's avatar, asked of their people service.
+// bridge_avatar is a member's avatar, asked of their people service where the
+// member is placed. Members are seated by a chat's event handlers too, each
+// from an id its sender chose, so the network is never asked where one is
+// (remote_hush).
 var bridge_avatar = func(user *User, entity string) ([]byte, string) {
 	if user.Identity == nil {
 		return nil, ""
 	}
 	from := user.Identity.ID
-	peer, err := remote_connect(from, entity, "")
+	peer, err := remote_dial(remote_hush(context.Background()), from, entity, "")
 	if err != nil {
 		return nil, ""
 	}

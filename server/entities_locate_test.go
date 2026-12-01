@@ -596,7 +596,7 @@ func TestDirectoryGetAsksForTheCallersOwnRequestAlone(t *testing.T) {
 		return asked[id]
 	}
 
-	action := map[string]any{"action": &Action{}, "user": user, "owner": user}
+	action := map[string]any{"action": &Action{definition: &AppAction{}}, "user": user, "owner": user}
 	if n := get(thread(action), "action", false); n != 1 {
 		t.Errorf("CONTROL: a signed-in user's own action asked %d times where an entity is, want 1", n)
 	}
@@ -611,6 +611,7 @@ func TestDirectoryGetAsksForTheCallersOwnRequestAlone(t *testing.T) {
 		{"handler", map[string]any{"event": &Event{from: stranger, peer: "peer-stranger"}, "user": user, "owner": user}},
 		{"schedule", map[string]any{"event": &ScheduledEventWrapper{source: "schedule", user: user}, "user": user, "owner": user}},
 		{"visitor", map[string]any{"action": &Action{}, "owner": user}},
+		{"asset", map[string]any{"action": &Action{definition: &AppAction{Asset: true}}, "user": user, "owner": user}},
 	}
 	for _, c := range refused {
 		if n := get(thread(c.locals), c.name, false); n != 0 {
@@ -686,10 +687,11 @@ func TestRemoteCallsAskForTheCallersOwnRequestAlone(t *testing.T) {
 		asks   bool
 		locals map[string]any
 	}{
-		{"action", true, map[string]any{"action": &Action{}, "user": user, "owner": user}},
+		{"action", true, map[string]any{"action": &Action{definition: &AppAction{}}, "user": user, "owner": user}},
 		{"handler", false, map[string]any{"event": &Event{from: stranger, peer: "peer-stranger"}, "user": user, "owner": user}},
 		{"schedule", false, map[string]any{"event": &ScheduledEventWrapper{source: "schedule", user: user}, "user": user, "owner": user}},
 		{"visitor", false, map[string]any{"action": &Action{}, "owner": user}},
+		{"asset", false, map[string]any{"action": &Action{definition: &AppAction{Asset: true}}, "user": user, "owner": user}},
 	}
 	for _, kind := range kinds {
 		// Each kind on fresh budgets, so none is refused for a share another
@@ -717,5 +719,71 @@ func TestRemoteCallsAskForTheCallersOwnRequestAlone(t *testing.T) {
 		if !kind.asks && spent != 0 {
 			t.Errorf("THE POINT: calls in a %s spent %d of the user's or the visitors' share, want none", kind.name, spent)
 		}
+	}
+}
+
+// TestDirectoryGetLeavesALearnedEntityUnasked: mochi.directory.get read the
+// directory's rows alone, and asked the network for an entity only the user's
+// own learned rows place: a private friend, whom no host answers for, so every
+// ask was wasted, spent the user's share and told every server the friend's
+// id.
+func TestDirectoryGetLeavesALearnedEntityUnasked(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	setup_directory_test_schema()
+	asked, _ := entity_locate_test(t)
+	users := db_open("db/users.db")
+	identity := entity_locate_id("identity", 0)
+	users.exec("insert into users (uid, username) values ('first', 'first@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'first', 'person', 'First')", identity, fingerprint(identity))
+	user := &User{UID: "first", Identity: &Entity{ID: identity}}
+	friend, unknown := entity_locate_id("friend", 0), entity_locate_id("unknown", 0)
+	directory_user_learn(user, friend, "12D3KooWFriendPeer")
+	if len(directory_user_peers(user, friend)) != 1 {
+		t.Fatal("CONTROL: the friend was not learned")
+	}
+
+	thread := &sl.Thread{}
+	thread.SetLocal("action", &Action{definition: &AppAction{}})
+	thread.SetLocal("user", user)
+	for _, id := range []string{friend, unknown} {
+		entity_locate_second()
+		if found, err := api_directory_get(thread, sl.NewBuiltin("mochi.directory.get", nil), sl.Tuple{sl.String(id)}, nil); err != nil || found != sl.None {
+			t.Fatalf("CONTROL: mochi.directory.get(%q) = %v, %v", id, found, err)
+		}
+	}
+	if asked[friend] != 0 {
+		t.Errorf("THE POINT: the network was asked %d times for an entity the user's learned rows place", asked[friend])
+	}
+	if asked[unknown] != 1 {
+		t.Errorf("CONTROL: the network was asked %d times for an entity nothing places, want 1", asked[unknown])
+	}
+}
+
+// TestBridgeAvatarAsksNothing: a chat's event handler seats a member its
+// sender chose, whose stand-in's avatar was fetched by a dial that asked the
+// network for an unplaced member, charged to the recipient: adding and
+// removing minted ids kept the recipient's share spent.
+func TestBridgeAvatarAsksNothing(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	setup_directory_test_schema()
+	asked, _ := entity_locate_test(t)
+	users := db_open("db/users.db")
+	identity := entity_locate_id("identity", 0)
+	users.exec("insert into users (uid, username) values ('first', 'first@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'first', 'person', 'First')", identity, fingerprint(identity))
+	user := &User{UID: "first", Identity: &Entity{ID: identity}}
+
+	member := entity_locate_id("member", 0)
+	if data, _ := bridge_avatar(user, member); data != nil {
+		t.Fatal("CONTROL: an avatar was fetched of a member nothing places")
+	}
+	if spent := entity_locate_spent(rate_limit_directory_caller, "user first"); asked[member] != 0 || spent != 0 {
+		t.Errorf("THE POINT: a stand-in's avatar asked the network %d times where a member is, spending %d of the user's share", asked[member], spent)
+	}
+	entity_locate_second()
+	if _, err := remote_dial(context.Background(), identity, member, ""); err == nil || asked[member] != 1 {
+		t.Errorf("CONTROL: an unmarked dial asked %d times, want 1", asked[member])
 	}
 }

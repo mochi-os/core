@@ -411,7 +411,7 @@ func restore_panic_bundle(t *testing.T, uid string) (string, export_account, map
 	directory := purge_test_env(t, uid)
 	// The core tables the purge's entity tombstone writes to: the directory's
 	// rows, and the withdrawals each removed row records until it goes out.
-	db_open("db/directory.db").exec("create table if not exists entries (entity text not null, peer text not null, primary key (entity, peer))")
+	db_open("db/directory.db").exec("create table if not exists entries (entity text not null, peer text not null, seen integer not null, primary key (entity, peer))")
 	db_open("db/directory.db").exec(withdrawals_schema)
 	db_open("db/queue.db").exec("create table if not exists queue (id text primary key, from_entity text not null, to_entity text not null)")
 	bundle := filepath.Join(directory, "restore", "staging")

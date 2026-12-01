@@ -2252,8 +2252,26 @@ func queue_send_self_loop_fast(q *QueueEntry) (busy bool) {
 
 // Send a queued broadcast message, flooded over pubsub under the entity's
 // signature. False leaves the row for a retry: no mesh to flood to, or the
-// publish failed.
+// publish failed. True has the row deleted, and answers for a directory row's
+// announcement whose entity is no longer public too: its withdrawal takes the
+// queued announcement with it (directory_unqueue), and one it could not remove,
+// or one queued as the withdrawal was made (directory_publish), ends here
+// unsent. That is judged, and the announcement sent, under directory_listing,
+// so before the withdrawal or not at all.
 func queue_send_broadcast(q *QueueEntry) bool {
+	if q.Service == "directory" && q.Event == "publish" {
+		directory_listing.Lock()
+		defer directory_listing.Unlock()
+		public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", q.FromEntity)
+		if err != nil {
+			info("Queue unable to check that %q is still public; leaving its announcement: %v", q.FromEntity, err)
+			return false
+		}
+		if !public {
+			info("Queue dropping the directory announcement %q of %q, no longer public", q.ID, q.FromEntity)
+			return true
+		}
+	}
 	if !peers_sufficient() {
 		return false
 	}

@@ -173,17 +173,17 @@ func TestPeerConnectUrlNormalizesScheme(t *testing.T) {
 	}
 }
 
-// Test remote_connect logic without peer (directory lookup path)
+// Test remote_dial logic without peer (directory lookup path)
 func TestRemoteConnectDirectoryLookup(t *testing.T) {
 	// Skip this test if database subsystem isn't initialized
 	// (entity_peer requires database access)
 	t.Skip("requires database subsystem initialization")
 
-	// When no peer is provided, remote_connect should look up in directory
+	// When no peer is provided, remote_dial should look up in directory
 	// With a non-existent entity, entity_peer returns empty string
 
 	valid_entity_id := strings.Repeat("a", 50) // 50-char entity ID
-	_, err := remote_connect("", valid_entity_id, "")
+	_, err := remote_dial(context.Background(), "", valid_entity_id, "")
 
 	if err == nil {
 		t.Error("expected error for non-existent entity in directory")
@@ -194,14 +194,14 @@ func TestRemoteConnectDirectoryLookup(t *testing.T) {
 	}
 }
 
-// Test remote_connect with invalid peer
+// Test remote_dial with invalid peer
 func TestRemoteConnectInvalidPeer(t *testing.T) {
 	// Skip this test if Net subsystem isn't initialized
 	// (peer_connect will panic on nil config)
 	t.Skip("requires Net subsystem initialization")
 
 	valid_entity_id := strings.Repeat("a", 50)
-	_, err := remote_connect("", valid_entity_id, "invalid-peer-id")
+	_, err := remote_dial(context.Background(), "", valid_entity_id, "invalid-peer-id")
 
 	if err == nil {
 		t.Error("expected error for invalid peer")

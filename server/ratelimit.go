@@ -180,6 +180,22 @@ var (
 		window:  3600,
 	}
 
+	// Directory ghost-withdrawals of entities this server knows nothing of: 60
+	// per minute for the whole server, one key (entry_ghost). The per-entity
+	// limit above refuses nothing when each row names an entity its sender
+	// minted, and each costs a broadcast in the pace republishes share
+	// (directory_republish_rate), of which 60 a minute is an eighth. The cost
+	// is a host that lost its entities: its first sync echoes every row it
+	// listed, of which 60 are withdrawn, and each later sync, only those last
+	// attested within the hour before the newest row it holds, 60 more. The
+	// rest stay listed on its peers until they age out, and a stranger who
+	// spends the budget can keep any of them there.
+	rate_limit_entry_ghosts = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   60,
+		window:  60,
+	}
+
 	// Directory requests the queue makes for an entity no directory row
 	// places: 1 per minute per entity (entity_locate_queue). A request is a
 	// broadcast, and every pass of the queue retries a row with no known
@@ -1280,6 +1296,7 @@ func ratelimit_sweep() {
 	rate_limit_record_relay.cleanup()
 	rate_limit_relay_probe.cleanup()
 	rate_limit_entry_withdraw.cleanup()
+	rate_limit_entry_ghosts.cleanup()
 	rate_limit_entity_request.cleanup()
 	rate_limit_entity_lookup.cleanup()
 	rate_limit_directory_request.cleanup()

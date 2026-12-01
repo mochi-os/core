@@ -48,8 +48,11 @@ func principal_caller(t *sl.Thread) *User {
 // nil for an anonymous request, and for an event handler, a schedule and every
 // other call the server makes for a user: a handler runs as its recipient on
 // what a sender chose, and a schedule on what was stored, often from remote
-// input. Work charged to a user's own share is done for this caller alone, so
-// no stranger can spend the share.
+// input. nil too for an action that serves bytes a page embeds
+// (AppAction.Asset): the browser makes that request for what the page shows,
+// a stranger's avatar beside a comment, and not at the caller's asking. Work
+// charged to a user's own share is done for this caller alone, so no stranger
+// can spend the share.
 func principal_interactive(t *sl.Thread) *User {
 	user := principal_caller(t)
 	if user == nil {
@@ -58,7 +61,7 @@ func principal_interactive(t *sl.Thread) *User {
 	if interactive, _ := t.Local("interactive").(bool); interactive {
 		return user
 	}
-	if action, _ := t.Local("action").(*Action); action != nil {
+	if action, _ := t.Local("action").(*Action); action != nil && (action.definition == nil || !action.definition.Asset) {
 		return user
 	}
 	return nil

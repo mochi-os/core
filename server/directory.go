@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -102,7 +103,7 @@ func entry_store(en *Entry, source string) bool {
 		debug("Directory dropping invalid row for %q from %s", en.Entity, source)
 		return false
 	}
-	if en.Version <= 0 || en.Created <= 0 || en.Seen <= 0 || en.Seen > now()+3600 {
+	if en.Version <= 0 || en.Created <= 0 || en.Seen <= 0 || en.Seen > now()+entry_seen_ahead {
 		debug("Directory dropping row with bad timestamps for %q from %s", en.Entity, source)
 		return false
 	}
@@ -120,15 +121,7 @@ func entry_store(en *Entry, source string) bool {
 	// the echo with a deletion. A replayed copy never overrides local state,
 	// which directory_create alone rebuilds.
 	if en.Peer == net_id {
-		public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", en.Entity)
-		if err != nil {
-			info("Directory unable to read entity %q for a row naming this host from %s: %v", en.Entity, source, err)
-			return false
-		}
-		if !public && rate_limit_entry_withdraw.allow(en.Entity) {
-			info("Directory withdrawing ghost row for %q echoed by %s: entity not listed here", en.Entity, source)
-			entry_delete_self(en.Entity)
-		}
+		entry_ghost(en, source)
 		return false
 	}
 	// Owner-authoritative: a row naming a DIFFERENT peer for a locally-owned
@@ -158,6 +151,68 @@ func entry_store(en *Entry, source string) bool {
 
 	queue_checks.add(en.Entity)
 	return true
+}
+
+// entry_seen_ahead is how many seconds ahead of now a row's seen may be, for
+// a host whose clock runs ahead (entry_store).
+const entry_seen_ahead = 3600
+
+// entry_ghost withdraws a verified row naming this host that came back to it,
+// for an entity it does not list. One whose entity is held here as private, or
+// that this host's own row still lists, is this host's own to withdraw and no
+// stranger can make one, so it is withdrawn as any other change is
+// (entry_withdraw), once an hour an entity (rate_limit_entry_withdraw).
+// Any other may be a row this host laid before a wipe, or one a stranger
+// signed for an entity it minted a moment ago, and nothing tells the two
+// apart: it waits behind this host's own withdrawals (directory_ghosts),
+// within a budget for all of them (rate_limit_entry_ghosts). One past the
+// budget is dropped: it comes back only with a later sync whose window still
+// covers the row, and otherwise ages out on the peers holding it. Nothing is
+// spent on an entity whose withdrawal is already waiting and covers the row.
+func entry_ghost(en *Entry, source string) {
+	held, err := db_open("db/users.db").row("select privacy from entities where id=?", en.Entity)
+	if err != nil {
+		info("Directory unable to read entity %q for a row naming this host from %s: %v", en.Entity, source, err)
+		return
+	}
+	if held != nil && held["privacy"] == "public" {
+		return
+	}
+	db := db_open("db/directory.db")
+	waiting, err := db.exists("select 1 from withdrawals where entity=? and time>=?", en.Entity, en.Seen)
+	if err != nil {
+		info("Directory unable to read the withdrawal waiting for %q: %v", en.Entity, err)
+		return
+	}
+	if waiting {
+		return
+	}
+	listed, err := db.exists("select 1 from entries where entity=? and peer=?", en.Entity, net_id)
+	if err != nil {
+		info("Directory unable to read this host's row for %q: %v", en.Entity, err)
+		return
+	}
+	if held != nil || listed {
+		if rate_limit_entry_withdraw.allow(en.Entity) {
+			info("Directory withdrawing ghost row for %q echoed by %s: entity not listed here", en.Entity, source)
+			// Not entry_delete_self: the pubsub loop comes here, and waits on
+			// no queue.db. A publish still queued is dropped when its turn
+			// comes (queue_send_broadcast).
+			entry_withdraw(en.Entity)
+		}
+		return
+	}
+	// The server's budget first, and the entity's turn only for one that
+	// waits, so a flood of minted entities keeps no limiter key for any the
+	// budget or the room refuses.
+	if !rate_limit_entry_ghosts.allow("server") {
+		return
+	}
+	if !directory_ghost_add(en.Entity) {
+		rate_limit_entry_ghosts.refund("server")
+		return
+	}
+	info("Directory withdrawing ghost row for %q echoed by %s: entity not here", en.Entity, source)
 }
 
 // queue_checks holds the entities entry_store has stored a row for since its
@@ -286,14 +341,61 @@ func (c *queue_checking) end() {
 }
 
 // directory_listing holds laying an entity's row (directory_create),
-// withdrawing it (entry_delete_self) and sending the withdrawal
-// (directory_withdrawal_take) to one at a time. Each entity is made private
-// or deleted before its row is withdrawn, so a row laid from an Entity read
+// announcing it (directory_flood, queue_send_broadcast), withdrawing it
+// (entry_withdraw) and sending the withdrawal (directory_withdrawal_take,
+// directory_ghost_take) to one at a time. Each entity is made private or
+// deleted before its row is withdrawn, so a row laid from an Entity read
 // earlier is laid either before the withdrawal, which removes it, or after the
-// change, which directory_create then reads and lays nothing; and a
+// change, which directory_create then reads and lays nothing; a row is
+// announced only while its entity is listed, so before its withdrawal; and a
 // withdrawal goes out either before the entity is listed again, or not at
-// all.
+// all. The pubsub loop takes it, so nothing waits on queue.db under it.
 var directory_listing sync.Mutex
+
+// directory_ghost is a withdrawal an echo asked for (entry_ghost).
+type directory_ghost struct {
+	entity string
+	time   int64
+}
+
+// directory_ghosts is the withdrawals waiting that entry_ghost could not tell
+// from a stranger's, oldest first, held under directory_listing. The sender
+// takes one only while none of this host's own waits (directory_ghost_take).
+// They are in memory alone: a stop drops them, as the budget drops any past
+// it (entry_ghost).
+var directory_ghosts []directory_ghost
+
+// directory_ghosts_maximum bounds directory_ghosts, which grows while no
+// peers are up to send to: ten minutes of rate_limit_entry_ghosts.
+const directory_ghosts_maximum = 600
+
+// directory_ghost_add has an entity's withdrawal wait behind this host's own,
+// taking the entity's turn for the hour (rate_limit_entry_withdraw) and waking
+// the sender. Reports whether it was added: false when it waits already, when
+// as many as may wait do, or when its turn is spent. The turn is asked for
+// last, so one refused for room leaves the limiter no key.
+func directory_ghost_add(entity string) bool {
+	directory_listing.Lock()
+	defer directory_listing.Unlock()
+	for _, ghost := range directory_ghosts {
+		if ghost.entity == entity {
+			return false
+		}
+	}
+	if len(directory_ghosts) >= directory_ghosts_maximum || !rate_limit_entry_withdraw.allow(entity) {
+		return false
+	}
+	directory_ghosts = append(directory_ghosts, directory_ghost{entity, now()})
+	directory_withdrawals_wake()
+	return true
+}
+
+// directory_ghost_remove drops an entity's waiting ghost: the entity is listed
+// again, or this host's own withdrawal of it is recorded. Called under
+// directory_listing.
+func directory_ghost_remove(entity string) {
+	directory_ghosts = slices.DeleteFunc(directory_ghosts, func(ghost directory_ghost) bool { return ghost.entity == entity })
+}
 
 // directory_withdrawn is the time each withdrawal this host sent in the last
 // directory_withdrawn_age seconds carried, by entity, held under
@@ -332,9 +434,14 @@ func directory_withdrawn_record(entity string, when int64) {
 // data since changed, newer than the change's own row. An entity that is no
 // longer public keeps no row.
 func directory_create(caller *Entity) {
-	debug("Directory creating entry %q", caller.ID)
 	directory_listing.Lock()
 	defer directory_listing.Unlock()
+	directory_lay(caller)
+}
+
+// directory_lay is directory_create's work. Called under directory_listing.
+func directory_lay(caller *Entity) {
+	debug("Directory creating entry %q", caller.ID)
 	var current []Entity
 	if err := db_open("db/users.db").scans(&current, "select * from entities where id=? and privacy='public'", caller.ID); err != nil {
 		warn("Directory unable to read entity %q: %v", caller.ID, err)
@@ -362,12 +469,14 @@ func directory_create(caller *Entity) {
 
 	// Past the last withdrawal sent for the entity, which peers apply to the
 	// rows seen up to its time in whichever order the two arrive
-	// (directory_withdrawn). A withdrawal carries the second it was recorded,
-	// so this is a second ahead of now at most, well within what receivers
-	// take (entry_store), and the row is signed as laid.
+	// (directory_withdrawn), and the row is signed as laid. A second past the
+	// last row laid, where the clock has run steadily. A clock since set back
+	// leaves the withdrawal's time further ahead, and the row then goes no
+	// further than receivers take (entry_seen_ahead): past that they would
+	// refuse it outright.
 	seen := now
-	if sent, found := directory_withdrawn[e.ID]; found && seen <= sent {
-		seen = sent + 1
+	if sent, found := directory_withdrawn[e.ID]; found {
+		seen = max(now, min(sent+1, now+entry_seen_ahead))
 	}
 
 	// Mint the announcement this row IS: the same signed artifact the network
@@ -391,18 +500,42 @@ func directory_create(caller *Entity) {
 	// The entity is listed again, so a withdrawal still waiting for it would
 	// only chase the row just laid: one made in the same second deletes it.
 	db.exec("delete from withdrawals where entity=?", e.ID)
+	directory_ghost_remove(e.ID)
 }
 
 // directory_publish broadcasts this host's row for a local entity to the
-// network, laying the row first when there is none (directory_create), and
-// reports whether the broadcast went out (Message.publish).
+// network, laying the row first when there is none (directory_lay), and
+// reports whether the broadcast went out. One that did not is queued for a
+// retry with allow_queue, once directory_listing is released: an entity
+// withdrawn in between has its queued announcement dropped when its turn comes
+// (queue_send_broadcast), and one a stop cut short goes out with the startup's
+// republish.
 func directory_publish(e *Entity, allow_queue bool) bool {
+	m, sent := directory_flood(e)
+	if m == nil || sent || !allow_queue {
+		return sent
+	}
+	if err := queue_add_broadcast(m.ID, m.From, m.To, m.Service, m.Event, m.FromApp, m.Services, cbor_encode(m.content), nil, m.expires); err != nil {
+		info("Directory unable to queue the announcement of %q for retry: %v", e.ID, err)
+	}
+	return false
+}
+
+// directory_flood reads this host's row for a local entity, laying it first
+// when there is none, and broadcasts it, in one step under directory_listing,
+// so none is sent once the row's withdrawal is recorded. Answers the
+// announcement and whether it went out, nil for an entity with no row. Sending
+// waits on the pubsub loop, which waits on nothing that takes the lock, as
+// directory_withdrawal_take's does.
+func directory_flood(e *Entity) (*Message, bool) {
+	directory_listing.Lock()
+	defer directory_listing.Unlock()
 	db := db_open("db/directory.db")
 	var en Entry
 	if !db.scan(&en, "select * from entries where entity=? and peer=?", e.ID, net_id) {
-		directory_create(e)
+		directory_lay(e)
 		if !db.scan(&en, "select * from entries where entity=? and peer=?", e.ID, net_id) {
-			return false
+			return nil, false
 		}
 	}
 
@@ -412,7 +545,7 @@ func directory_publish(e *Entity, allow_queue bool) bool {
 	for k, v := range entry_content(&en) {
 		m.set(k, v)
 	}
-	return m.publish(allow_queue)
+	return m, m.publish(false)
 }
 
 // directory_republish_rate is how many of this host's rows its republishes and
@@ -449,21 +582,61 @@ func directory_republish(e *Entity, allow_queue bool) {
 // count the waits rather than take them.
 var directory_pause = time.Sleep
 
-// entry_delete_self removes this host's row for an entity at once, with any
-// publish of it still queued, and records its withdrawal from the network,
-// which the withdrawal sender broadcasts within directory_republish_rate
-// (directory_withdrawals_send), so a caller deleting many entities never
-// waits on the pace. The record is written with
-// the row's removal, and stays until its withdrawal goes out, so one a stop
-// cuts short goes out after the next start. The withdrawal takes the time it
-// was recorded: it deletes the copies peers hold of a row this host listed
-// before then, and none listed after.
+// entry_delete_self removes any publish of this host's row for an entity still
+// queued (directory_unqueue), and then withdraws the row (entry_withdraw): in
+// that order, so a stop between the two leaves a row the sweep withdraws
+// (directory_withdraw_orphans).
+func entry_delete_self(entity string) {
+	directory_unqueue(entity)
+	entry_withdraw(entity)
+}
+
+// directory_unqueue removes the publishes of this host's row for an entity
+// that were queued while no peers were up (directory_publish), and that would
+// go out after its withdrawal, whose sender retries sooner than the queue backs
+// off, and list the entity on every peer until the row aged out. Which are
+// queued is read before whether the entity is public, so one queued by a
+// relisting, which made the entity public first, is never among those removed.
+// One that cannot be removed, or is queued as the withdrawal is made, is
+// dropped when its turn comes (queue_send_broadcast).
+func directory_unqueue(entity string) {
+	queue := db_open("db/queue.db")
+	rows, err := queue.rows("select id from queue where target='pubsub' and type='broadcast' and from_entity=? and service='directory' and event='publish'", entity)
+	if err != nil {
+		warn("Directory unable to read the publishes queued for %q: %v", entity, err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", entity)
+	if err != nil || public {
+		return
+	}
+	for _, row := range rows {
+		if err := queue.exec_e("delete from queue where id=?", row["id"]); err != nil {
+			warn("Directory unable to remove a publish queued for %q: %v", entity, err)
+		}
+	}
+}
+
+// entry_withdraw removes this host's row for an entity at once and records its
+// withdrawal from the network, which the withdrawal sender broadcasts within
+// directory_republish_rate (directory_withdrawals_send), so a caller deleting
+// many entities never waits on the pace. The record is written with the row's
+// removal, and stays until its withdrawal goes out, so one a stop cuts short
+// goes out after the next start. The withdrawal takes the time it was recorded, or the row's seen
+// where that is later (a row laid past a withdrawal of the same second,
+// directory_lay), or that of a withdrawal already waiting: it deletes the
+// copies peers hold of a row this host listed before then, and none listed
+// after. A seen a clock since set back left further ahead than any peer takes
+// is on none of them, and counts no further than they take.
 //
 // Every caller withdraws an entity it found gone or private, and the entity
 // may have been restored or made public, and its row laid again, since it
 // looked: so the entity is read again here, under directory_listing, and one
 // that is public is left listed, with nothing recorded.
-func entry_delete_self(entity string) {
+func entry_withdraw(entity string) {
 	directory_listing.Lock()
 	defer directory_listing.Unlock()
 	public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", entity)
@@ -479,29 +652,31 @@ func entry_delete_self(entity string) {
 	tx, err := db.internal.Begin()
 	must(err)
 	defer tx.Rollback()
-	_, err = tx.Exec("replace into withdrawals (entity, time) values (?, ?)", entity, now())
+	t := now()
+	_, err = tx.Exec(`replace into withdrawals (entity, time) values (?, max(?, min(?, max(
+		coalesce((select seen from entries where entity=? and peer=?), 0),
+		coalesce((select time from withdrawals where entity=?), 0)))))`,
+		entity, t, t+entry_seen_ahead, entity, net_id, entity)
 	must(err)
 	_, err = tx.Exec("delete from entries where entity=? and peer=?", entity, net_id)
 	must(err)
 	must(tx.Commit())
-	// A publish of the row queued while no peers were up (directory_publish,
-	// queue_add_broadcast) would go out after this withdrawal, whose sender
-	// retries sooner than the queue backs off, and list the entity on every
-	// peer until the row aged out: it goes with the row. One already on its
-	// way is answered when its echo comes back (entry_store's ghost branch).
-	if err := db_open("db/queue.db").exec_e("delete from queue where target='pubsub' and type='broadcast' and from_entity=? and service='directory' and event='publish'", entity); err != nil {
-		warn("Directory unable to remove the publishes queued for %q: %v", entity, err)
-	}
-	select {
-	case directory_withdrawals_waiting <- struct{}{}:
-	default:
-	}
+	directory_ghost_remove(entity)
+	directory_withdrawals_wake()
 }
 
 // directory_withdrawals_waiting wakes the withdrawal sender when a withdrawal
 // is recorded. One wake-up stands for any number recorded before the sender
 // reads them.
 var directory_withdrawals_waiting = make(chan struct{}, 1)
+
+// directory_withdrawals_wake wakes the withdrawal sender.
+func directory_withdrawals_wake() {
+	select {
+	case directory_withdrawals_waiting <- struct{}{}:
+	default:
+	}
+}
 
 // directory_withdrawals_retry is how long the withdrawal sender waits, with
 // nothing newly recorded, before it tries again those that did not go out.
@@ -525,34 +700,92 @@ func directory_withdrawals_manager() {
 	}
 }
 
-// directory_withdrawals_send broadcasts the recorded withdrawals, oldest
+// directory_withdrawals_send broadcasts the recorded withdrawals, and then the
+// ghosts waiting behind them (directory_ghosts), a round of the recorded ones
+// before each, until none is left or one does not go out, which waits for the
+// next call with every one after it.
+func directory_withdrawals_send() {
+	db := db_open("db/directory.db")
+	for directory_withdrawals_round(db) && directory_ghost_send(db) {
+	}
+}
+
+// directory_withdrawals_round broadcasts the recorded withdrawals, oldest
 // first, each in its share of directory_republish_rate, and removes each
 // record as its withdrawal goes out. Each page is read on from where the last
 // one ended, so a round takes each record once, whatever becomes of it; one
 // recorded meanwhile behind that place goes in the next round, which its
 // recording wakes. It stops at the first that does not go out, which waits
-// for the next round with every one after it.
-func directory_withdrawals_send() {
-	db := db_open("db/directory.db")
+// for the next call with every one after it. Reports whether it took them
+// all.
+func directory_withdrawals_round(db *DB) bool {
 	// No record is older than this: each takes the time it was recorded.
 	when, entity := int64(0), ""
 	for {
 		rows, err := db.rows("select entity, time from withdrawals where (time, entity)>(?, ?) order by time, entity limit ?", when, entity, directory_withdrawals_page)
 		if err != nil {
 			warn("Directory unable to read the withdrawals waiting: %v", err)
-			return
+			return false
 		}
 		if len(rows) == 0 {
-			return
+			return true
 		}
 		for _, row := range rows {
 			entity, _ = row["entity"].(string)
 			when, _ = row["time"].(int64)
 			if !directory_withdrawal_send(db, entity, when) {
-				return
+				return false
 			}
 		}
 	}
+}
+
+// directory_ghost_send takes the oldest ghost waiting and broadcasts its
+// withdrawal, then waits out its share of directory_republish_rate as
+// directory_withdrawal_send does. Reports whether there may be more to send:
+// false with none waiting, or with one that could not be sent.
+func directory_ghost_send(db *DB) bool {
+	directory_republishing.Lock()
+	defer directory_republishing.Unlock()
+	sent, more := directory_ghost_take(db)
+	if sent {
+		directory_pause(time.Second / directory_republish_rate)
+	}
+	return more
+}
+
+// directory_ghost_take is directory_ghost_send's step under directory_listing:
+// whether a withdrawal went out, and whether there may be more to send. It
+// sends none while one of this host's own is recorded, which goes first
+// however many ghosts wait, and drops one whose entity is listed again.
+func directory_ghost_take(db *DB) (sent bool, more bool) {
+	directory_listing.Lock()
+	defer directory_listing.Unlock()
+	if len(directory_ghosts) == 0 {
+		return false, false
+	}
+	recorded, err := db.exists("select 1 from withdrawals limit 1")
+	if err != nil {
+		warn("Directory unable to read the withdrawals waiting: %v", err)
+		return false, false
+	}
+	if recorded {
+		return false, true
+	}
+	ghost := directory_ghosts[0]
+	public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", ghost.entity)
+	if err != nil {
+		warn("Directory unable to read entity %q: %v", ghost.entity, err)
+		return false, false
+	}
+	if !public {
+		if !directory_withdraw(ghost.entity, ghost.time) {
+			return false, false
+		}
+		directory_withdrawn_record(ghost.entity, ghost.time)
+	}
+	directory_ghost_remove(ghost.entity)
+	return !public, true
 }
 
 // directory_withdrawal_send takes one recorded withdrawal and broadcasts it,
@@ -563,7 +796,7 @@ func directory_withdrawals_send() {
 //
 // The record is read, the withdrawal sent and the record removed in one step
 // under directory_listing, which laying the entity's row (directory_create)
-// and recording its withdrawal (entry_delete_self) take too. So a record that
+// and recording its withdrawal (entry_withdraw) take too. So a record that
 // is gone by the time its turn comes, because the entity was listed again
 // since the page was read, or its withdrawal recorded again at another time,
 // which goes in its turn, is not sent: a withdrawal sent after a relisting in
@@ -777,6 +1010,11 @@ func directory_push_event(e *Event) {
 		if err := e.stream.read(&en); err != nil {
 			debug("Directory push from peer %q finished: %d rows stored", e.peer, stored)
 			return
+		}
+		// A push carries the pusher's own rows (directory_push_rows), never
+		// this host's.
+		if en.Peer == net_id {
+			continue
 		}
 		if entry_store(&en, "push") {
 			stored++
@@ -1127,9 +1365,12 @@ func api_directory_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		// anonymous request asking for them would let a stranger spend a
 		// user's share, or the visitors' one, and refuse their own lookups.
 		// None of this host's own is asked about: a private one has no row,
-		// and no other host answers for it.
+		// and no other host answers for it. Nor is one the user's own learned
+		// rows place (entity_peers_failover_for), as a private friend is: no
+		// host answers for a private entity, and the ask would only tell every
+		// server its id.
 		if user := principal_interactive(t); user != nil && user.Identity != nil {
-			if local, ok := entity_local(id); ok && !local {
+			if local, ok := entity_local(id); ok && !local && len(entity_peers_failover_for(user.Identity.ID, id)) == 0 {
 				entity_locate(id, entity_caller(user.Identity.ID))
 			}
 		}

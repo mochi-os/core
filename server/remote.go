@@ -224,43 +224,44 @@ func remote_reach(ctx context.Context, candidates []string) string {
 	}
 }
 
-// Connect to a remote entity, returning the peer ID. An explicit `peer` (libp2p
-// or entity id) is resolved once and used; otherwise each location from
-// entity_peers_failover is tried in order, same policy as stream(). An entity
-// nothing places is asked after on the network (entity_locate), either way,
-// and the call fails.
-func remote_connect(from string, entity_id string, peer string) (string, error) {
-	return remote_dial(context.Background(), from, entity_id, peer)
-}
-
-// remote_quiet_context is the context key that marks a call made for no
-// signed-in user's own request (remote_quieted).
+// remote_quiet_context is the context key that marks a call that asks the
+// network nothing (remote_hush).
 type remote_quiet_context struct{}
 
-// remote_quieted is ctx for a call an app makes on t, marked, when the call
-// serves no signed-in user's own request (principal_interactive), so that
-// neither remote_dial nor stream asks the network where an entity nothing
-// places is. An event handler runs as its recipient on ids a sender chose, a
-// schedule on what was stored, often from remote input, and an anonymous
-// request on what a visitor chose, and their asks would let a stranger spend
-// the user's share, or the visitors' one, and refuse their own lookups. The
-// server's own lookups (app_publisher_open) carry no mark and ask.
+// remote_hush is ctx marked so that neither remote_dial nor stream asks the
+// network where an entity nothing places is.
+func remote_hush(ctx context.Context) context.Context {
+	return context.WithValue(ctx, remote_quiet_context{}, true)
+}
+
+// remote_quieted is ctx for a call an app makes on t, marked (remote_hush)
+// when the call serves no signed-in user's own request
+// (principal_interactive). An event handler runs as its recipient on ids a
+// sender chose, a schedule on what was stored, often from remote input, and an
+// anonymous request on what a visitor chose, and their asks would let a
+// stranger spend the user's share, or the visitors' one, and refuse their own
+// lookups. The server's own lookups (app_publisher_open) carry no mark and
+// ask.
 func remote_quieted(ctx context.Context, t *sl.Thread) context.Context {
 	if principal_interactive(t) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, remote_quiet_context{}, true)
+	return remote_hush(ctx)
 }
 
 // remote_quiet reports whether ctx is marked to ask the network nothing
-// (remote_quieted).
+// (remote_hush).
 func remote_quiet(ctx context.Context) bool {
 	quiet, _ := ctx.Value(remote_quiet_context{}).(bool)
 	return quiet
 }
 
-// remote_dial is remote_connect giving up once ctx ends, and asking the
-// network nothing when ctx is marked quiet (remote_quieted).
+// remote_dial connects to a remote entity, returning the peer ID, and gives up
+// once ctx ends. An explicit `peer` (libp2p or entity id) is resolved once and
+// used; otherwise each location from entity_peers_failover_for is tried in
+// order, same policy as stream(). An entity nothing places is asked after on
+// the network (entity_locate), either way, unless ctx is marked quiet
+// (remote_hush), and the call fails.
 func remote_dial(ctx context.Context, from string, entity_id string, peer string) (string, error) {
 	if peer != "" {
 		// If peer is an entity ID, resolve it first (single shot —

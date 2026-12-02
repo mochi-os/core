@@ -311,6 +311,7 @@ func main_serve() int {
 	}
 	net_start()
 	setting_set("server_started", itoa(int(now())))
+	web_cookie_start()
 	if err := admin_start(); err != nil {
 		warn("admin listener disabled: %v", err)
 	}

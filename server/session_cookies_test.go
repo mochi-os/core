@@ -292,3 +292,220 @@ func TestCoreRefusalsAnswerInTheUsersLanguage(t *testing.T) {
 		t.Errorf("THE POINT: the token's user was told %d %s, want %q", w.Code, w.Body.String(), want)
 	}
 }
+
+// cookie_request makes a gin context for a request from a browser (with fetch
+// metadata) or a native client (without), carrying the cookies given.
+func cookie_request(t *testing.T, browser bool, cookies ...*http.Cookie) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/", nil)
+	if browser {
+		c.Request.Header.Set("Sec-Fetch-Site", "same-origin")
+	}
+	for _, cookie := range cookies {
+		c.Request.AddCookie(cookie)
+	}
+	return c, w
+}
+
+// cookie_secure serves the rest of the test over HTTPS, as a server with a
+// domain does.
+func cookie_secure(t *testing.T, secure bool) {
+	t.Helper()
+	previous := web_https
+	web_https = secure
+	t.Cleanup(func() { web_https = previous })
+}
+
+// cookies_set lists the Set-Cookie lines of a response by cookie name.
+func cookies_set(w *httptest.ResponseRecorder) map[string][]*http.Cookie {
+	set := map[string][]*http.Cookie{}
+	for _, cookie := range w.Result().Cookies() {
+		set[cookie.Name] = append(set[cookie.Name], cookie)
+	}
+	return set
+}
+
+// A browser's secure request gets every credential as __Host-<name>, Secure,
+// at Path=/ and with no Domain, which no other host can set, and its plain
+// name expired; a native client and a plain-HTTP server keep the plain name.
+func TestCredentialCookiesPrefixedForBrowsers(t *testing.T) {
+	cookie_secure(t, true)
+	for _, name := range []string{"session", "login_partial", oauth_binding_cookie, network_login_cookie} {
+		c, w := cookie_request(t, true)
+		web_cookie_write(c, name, "value-"+name, 600)
+		set := cookies_set(w)
+		prefixed := set["__Host-"+name]
+		if len(prefixed) != 1 || prefixed[0].Value != "value-"+name || !prefixed[0].Secure || !prefixed[0].HttpOnly || prefixed[0].Path != "/" || prefixed[0].Domain != "" || prefixed[0].MaxAge != 600 {
+			t.Errorf("THE POINT: a browser's %s was set as %+v, want __Host-%s Secure HttpOnly at / with no Domain", name, prefixed, name)
+		}
+		if plain := set[name]; len(plain) != 1 || plain[0].MaxAge >= 0 {
+			t.Errorf("a browser's %s left its plain name unexpired: %+v", name, plain)
+		}
+
+		// A native client keeps the plain name, and any prefixed one is
+		// expired, since it would be read first.
+		c, w = cookie_request(t, false)
+		web_cookie_write(c, name, "native-"+name, 600)
+		set = cookies_set(w)
+		if plain := set[name]; len(plain) != 1 || plain[0].Value != "native-"+name || !plain[0].Secure {
+			t.Errorf("a native client's %s was set as %+v, want its plain name, Secure", name, plain)
+		}
+		if prefixed := set["__Host-"+name]; len(prefixed) != 1 || prefixed[0].MaxAge >= 0 {
+			t.Errorf("a native client's %s left a prefixed one standing: %+v", name, prefixed)
+		}
+
+		// Unset clears both names.
+		c, w = cookie_request(t, true)
+		web_cookie_unset(c, name)
+		set = cookies_set(w)
+		if len(set[name]) != 1 || set[name][0].MaxAge >= 0 || len(set["__Host-"+name]) != 1 || set["__Host-"+name][0].MaxAge >= 0 {
+			t.Errorf("unsetting %s expired %+v, want both names", name, set)
+		}
+	}
+
+	// The OAuth binding and the pending network identity go through it.
+	c, w := cookie_request(t, true)
+	oauth_binding_set(c, "binding")
+	network_login_set(c, "identity")
+	set := cookies_set(w)
+	if len(set["__Host-"+oauth_binding_cookie]) != 1 || len(set["__Host-"+network_login_cookie]) != 1 {
+		t.Errorf("THE POINT: the ceremonies' cookies were set as %+v, want both prefixed", set)
+	}
+	c, w = cookie_request(t, true)
+	oauth_binding_unset(c)
+	network_login_unset(c)
+	set = cookies_set(w)
+	if len(set["__Host-"+oauth_binding_cookie]) != 1 || len(set["__Host-"+network_login_cookie]) != 1 {
+		t.Errorf("the ceremonies' cookies were cleared as %+v, want both prefixed names expired", set)
+	}
+
+	// Control: a cookie that is no credential keeps its name.
+	c, w = cookie_request(t, true)
+	web_cookie_set(c, "mochi_other", "x")
+	if set := cookies_set(w); len(set["mochi_other"]) != 1 || len(set["__Host-mochi_other"]) != 0 {
+		t.Errorf("control: an ordinary cookie was set as %+v", set)
+	}
+
+	// Plain HTTP (a dev instance) has no secure origin for the prefix.
+	cookie_secure(t, false)
+	c, w = cookie_request(t, true)
+	web_cookie_set(c, "session", "dev")
+	set = cookies_set(w)
+	if len(set["session"]) != 1 || set["session"][0].Value != "dev" || set["session"][0].Secure || len(set["__Host-session"]) != 0 {
+		t.Errorf("over plain HTTP the session was set as %+v, want the plain name alone", set)
+	}
+}
+
+// A browser's plain-named credential is one another host under the same
+// domain may have tossed: it is read only when it was issued before core
+// prefixed them, and is then issued again under the prefixed name, once. A
+// native client's is read as before, and a prefixed one always wins.
+func TestCredentialCookieTossedBySiblingIgnored(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	cookie_secure(t, true)
+	previous := web_cookie_since.Load()
+	t.Cleanup(func() { web_cookie_since.Store(previous) })
+	since := now() - 1000
+	web_cookie_since.Store(since)
+	sessions := db_open("db/sessions.db")
+
+	// A session the browser had before the upgrade.
+	old := random_alphanumeric(20)
+	sessions.exec("insert into sessions (user, code, secret, expires, created) values ('owner', ?, 'secret', ?, ?)", session_hash(old), now()+86400, since-5000)
+	// One made since: in a browser it went out prefixed, so a plain copy of it
+	// is the attacker's, tossed with Domain=<parent>.
+	tossed := login_create("attacker", "", "")
+
+	c, w := cookie_request(t, true, &http.Cookie{Name: "session", Value: old})
+	if got := web_cookie_get(c, "session", ""); got != old {
+		t.Fatalf("a browser's pre-upgrade session read as %q, want it carried over", got)
+	}
+	if got := web_cookie_get(c, "session", ""); got != old {
+		t.Fatalf("a second read of the pre-upgrade session got %q", got)
+	}
+	if prefixed := cookies_set(w)["__Host-session"]; len(prefixed) != 1 || prefixed[0].Value != old {
+		t.Errorf("the pre-upgrade session was issued again as %+v, want one __Host-session carrying it", prefixed)
+	}
+
+	c, w = cookie_request(t, true, &http.Cookie{Name: "session", Value: tossed})
+	if got := web_cookie_get(c, "session", ""); got != "" {
+		t.Errorf("THE POINT: a plain session made since the upgrade signed a browser in as %q", session_user(got))
+	}
+	if set := cookies_set(w); len(set) != 0 {
+		t.Errorf("THE POINT: the tossed session was issued again: %+v", set)
+	}
+
+	// A prefixed session wins over a tossed plain one.
+	mine := login_create("owner", "", "")
+	c, _ = cookie_request(t, true, &http.Cookie{Name: "session", Value: tossed}, &http.Cookie{Name: "__Host-session", Value: mine})
+	if got := web_cookie_get(c, "session", ""); got != mine {
+		t.Errorf("with both names the browser read %q, want its prefixed session", got)
+	}
+
+	// A native client's plain session is its own: no other host reaches its jar.
+	c, w = cookie_request(t, false, &http.Cookie{Name: "session", Value: tossed})
+	if got := web_cookie_get(c, "session", ""); got != tossed {
+		t.Errorf("a native client's session read as %q, want it", got)
+	}
+	if set := cookies_set(w); len(set) != 0 {
+		t.Errorf("a native client's session was issued again: %+v", set)
+	}
+
+	// A partial sign-in: one written before the upgrade is carried over, one
+	// written since is not.
+	partial_create(sessions, "partial-old", "owner", "", "totp", since+200)
+	partial_create(sessions, "partial-new", "attacker", "", "totp", now()+300)
+	c, _ = cookie_request(t, true, &http.Cookie{Name: "login_partial", Value: "partial-old"})
+	if got := web_cookie_get(c, "login_partial", ""); got != "partial-old" {
+		t.Errorf("a pre-upgrade partial read as %q", got)
+	}
+	c, _ = cookie_request(t, true, &http.Cookie{Name: "login_partial", Value: "partial-new"})
+	if got := web_cookie_get(c, "login_partial", ""); got != "" {
+		t.Errorf("THE POINT: a plain partial written since the upgrade read as %q", got)
+	}
+	// The prefixed partial reaches the /codes page and the factor checks.
+	c, w = cookie_request(t, true, &http.Cookie{Name: "__Host-login_partial", Value: "partial-new"})
+	web_auth_partial(c)
+	if !strings.Contains(w.Body.String(), `"partial":"partial-new"`) {
+		t.Errorf("the /codes page did not read the prefixed partial: %s", w.Body.String())
+	}
+	c, _ = cookie_request(t, true, &http.Cookie{Name: "__Host-login_partial", Value: "partial-new"})
+	if held, _ := partial_held(c, &User{UID: "attacker"}); held != "partial-new" {
+		t.Errorf("partial_held did not read the prefixed partial: %q", held)
+	}
+
+	// The ceremonies last ten minutes and are never carried over.
+	for _, name := range []string{oauth_binding_cookie, network_login_cookie} {
+		c, _ = cookie_request(t, true, &http.Cookie{Name: name, Value: "planted"})
+		if got := web_cookie_get(c, name, ""); got != "" {
+			t.Errorf("THE POINT: a browser's plain %s was read as %q", name, got)
+		}
+		c, _ = cookie_request(t, true, &http.Cookie{Name: "__Host-" + name, Value: "own"})
+		if got := web_cookie_get(c, name, ""); got != "own" {
+			t.Errorf("a browser's prefixed %s read as %q", name, got)
+		}
+	}
+}
+
+// The moment core began prefixing is recorded once and kept: every later
+// start judges by the first.
+func TestCredentialCookieStartRecordedOnce(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	previous := web_cookie_since.Load()
+	t.Cleanup(func() { web_cookie_since.Store(previous) })
+	web_cookie_start()
+	first := web_cookie_since.Load()
+	if first <= 0 || first > now() || setting_get("cookie_prefixed", "") != itoa(int(first)) {
+		t.Fatalf("the first start recorded %d, setting %q", first, setting_get("cookie_prefixed", ""))
+	}
+	setting_set("cookie_prefixed", "12345")
+	web_cookie_start()
+	if got := web_cookie_since.Load(); got != 12345 {
+		t.Errorf("a later start judged from %d, want the recorded 12345", got)
+	}
+}

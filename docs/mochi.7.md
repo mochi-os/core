@@ -94,6 +94,23 @@ Inside *<data_dir>* (default */var/lib/mochi*):
 *run/admin.sock*
 :   UDS for **mochictl**(1). Recreated each startup.
 
+*certificates_shared/*
+:   ACME account key and certificates of the names **[web]** *share* keeps
+    (**mochi.conf**(5)), apart from the server's own.
+
+In the world directory (**[directories]** *world*: */run/mochi* under
+systemd, */var/lib/mochi-run* on macOS, else *<data_dir>/run*):
+
+*world.sock*
+:   UDS a **mochi-world**(8) server on the same machine pushes its listing
+    to. Recreated each startup.
+
+*certificates/<domain>.pem*
+:   Copies of the ACME certificates of the names **[web]** *share* keeps,
+    readable by the **mochi-world** group, for a world server's **[tls]**.
+    Brought into line with that setting and their cache each startup and
+    each day.
+
 # OPERATIONS
 
 ## Lifecycle

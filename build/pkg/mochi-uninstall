@@ -53,6 +53,10 @@ rm -f /usr/local/sbin/mochictl
 # Regenerable cache; safe to remove.
 rm -rf /var/cache/mochi
 
+# The world directory holds only the world socket and the certificates'
+# copies, which the server makes again at its next start.
+rm -rf /var/lib/mochi-run
+
 # The packaged default goes; the operator's configuration stays with the data,
 # which is useless without its domain, port and mail settings.
 rm -f /etc/mochi/mochi.conf.default

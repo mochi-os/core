@@ -10,8 +10,22 @@ chmod -R go-rwx /var/lib/mochi /var/cache/mochi
 
 # The recursive chmod leaves the data directory 0700, which would stop a member
 # of the _mochi group from reaching the sockets under run/. Group members need
-# traverse only; the server sets the mode of run/ itself.
+# traverse only; the server sets the mode of run/ itself. Other accounts get
+# nothing, so an upgrade closes a data directory an earlier package left 0711:
+# a world server under its own account reaches its socket and certificates in
+# /var/lib/mochi-run, below.
 chmod 0710 /var/lib/mochi
+
+# The world directory: the world socket and the certificates' copies for a
+# world server under its own account, outside the data directory. The launch
+# daemon names it to the server as RUNTIME_DIRECTORY, and the server gives it
+# the _mochi-world group at start, where that group exists.
+if [ ! -d /var/lib/mochi-run ]; then
+    mkdir /var/lib/mochi-run
+    chown _mochi:_mochi /var/lib/mochi-run
+fi
+chown _mochi /var/lib/mochi-run
+chmod 0710 /var/lib/mochi-run
 
 # The payload carries the default configuration beside the live file, so an
 # upgrade never overwrites the operator's settings; a first install copies it

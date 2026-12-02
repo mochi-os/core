@@ -1678,8 +1678,8 @@ func partial_continue(c *gin.Context, user *User, method string) (string, []stri
 // one.
 func partial_held(c *gin.Context, user *User) (string, map[string]bool) {
 	completed := map[string]bool{}
-	cookie, err := c.Cookie("login_partial")
-	if err != nil || cookie == "" {
+	cookie := web_cookie_get(c, "login_partial", "")
+	if cookie == "" {
 		return "", completed
 	}
 	row, _ := db_open("db/sessions.db").row("select user, completed from partial where id=? and expires>?", cookie, now())

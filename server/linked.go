@@ -864,19 +864,17 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 }
 
 // network_login_set keeps the pending identity's id with the browser for the
-// login that follows. Lax, as the binding cookie is: the login page is
-// reached by a redirect from the account's server.
+// login that follows, as a credential (web_credentials): one another host
+// tossed in would join its identity to whoever signs in next. Lax, as the
+// binding cookie is: the login page is reached by a redirect from the
+// account's server.
 func network_login_set(c *gin.Context, id string) {
-	secure := web_https && !web_is_localhost(c)
-	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(network_login_cookie, id, network_login_lifetime, "/", "", secure, true)
+	web_cookie_write(c, network_login_cookie, id, network_login_lifetime)
 }
 
 // network_login_unset clears the pending identity's cookie.
 func network_login_unset(c *gin.Context) {
-	secure := web_https && !web_is_localhost(c)
-	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(network_login_cookie, "", -1, "/", "", secure, true)
+	web_cookie_unset(c, network_login_cookie)
 }
 
 // network_login_apply joins a pending identity to the user a login has just

@@ -13,6 +13,14 @@ Group=mochi
 # process umask rather than from any one call site. Loosen to 0027 if a backup
 # group needs to read the tree.
 UMask=0077
+# The world directory, /run/mochi: the world socket and the certificates'
+# copies for a world server under its own account, outside the data
+# directory. The server gives it the mochi-world group at start, where that
+# group exists. Kept across restarts, so the world server keeps its copies
+# until the machine restarts.
+RuntimeDirectory=mochi
+RuntimeDirectoryMode=0710
+RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=1
 LimitNOFILE=65535

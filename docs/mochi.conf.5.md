@@ -110,6 +110,21 @@ output, so the effective configuration is safe to copy into bug reports.
     server keeps an empty file, *.keep*, in it on Windows, and in the cache
     directory; leave it there.
 
+**world** = *path*
+:   World directory: the world socket, *world.sock*, and the copies of the
+    certificates **[web]** *share* keeps, outside the data directory, which
+    no other account may enter. Defaults to the runtime directory the
+    service manager gives the server: */run/mochi* from the systemd unit's
+    *RuntimeDirectory*, kept across restarts until the machine restarts, and
+    */var/lib/mochi-run* on macOS. With neither, *<data>/run*, which a
+    **mochi-world**(8) server under an account of its own cannot reach; the
+    log says so where that account exists. The server makes it mode 0710 in
+    the **mochi-world** group (**\_mochi-world** on macOS) where that group
+    exists, so the group reaches what it holds by name and lists nothing.
+    One that is the data directory, lies in it or holds it is refused, the
+    log says so, and *<data>/run* is used. Only the copies the server made
+    are ever removed from its *certificates* directory. Not used on Windows.
+
 **ensure** = **true** | **false**
 :   When **true**, the server starts as root, creates and chowns the
     cache and data directories, then drops privileges to *uid*/*gid*
@@ -160,6 +175,48 @@ output, so the effective configuration is safe to copy into bug reports.
     for that authority, because they are signed by a root browsers do not
     trust and must never be served in place of real ones. A server using
     one says so in its log at every start.
+
+**share** = *domain*[,*domain*...]
+:   Names kept for a **mochi-world**(8) server on the same machine, which
+    runs under an account of its own and cannot read this server's
+    certificates, such as *world.example.org*, with DNS pointing at this
+    machine. This server obtains each name's certificate in a cache of
+    their own, *<data>/certificates_shared* (*certificates/<authority>_shared*
+    for another **acme** authority), so its own certificates never share a
+    key with them, renews it, and copies it, private key included, to
+    *certificates/<domain>.pem* in the world directory (**[directories]**
+    *world*): */run/mochi/certificates/<domain>.pem* on Linux and
+    */var/lib/mochi-run/certificates/<domain>.pem* on macOS, readable by the
+    **mochi-world** group (**\_mochi-world** on macOS). Under such a name it
+    answers the certificate authority's TLS-ALPN-01 challenge and nothing
+    else: no page of it is served there, a request naming it is answered 421
+    (refused on port 80, which redirects none to HTTPS), and no sign-in cookie
+    is ever set for it. Each name is
+    judged at start and kept for the whole run. A name this server serves -
+    its **[web]** *domain*, a domain it holds, a name under a wildcard it
+    holds, the host of a handle reserved under one, a name a certificate in
+    **[files]** *domains* covers - is not shared, and the log says so: a
+    browser sends a name's sign-in cookies to every port of it, so a world
+    server holding its key could collect them. While a name is kept, a
+    domain for it or a wildcard over it, and a handle whose host it is, are
+    refused. Sharing a name this server served before hands the world server
+    the session cookies browsers keep for it, for the same reason; where this
+    server's own certificate cache still holds a certificate for the name,
+    the log warns of it at each start. The authority's challenge is answered
+    on port 443, served only while a domain is registered and 443 is one of
+    *ports*, so without both no name's certificate is obtained, and the log
+    says so at start. None is shared on Windows, and a name of one label is
+    never shared. A name taken off the list loses its copy at the next
+    start, but the world server may keep the certificate it was given until
+    it expires, so until then the name is still refused as a domain or a
+    handle's host, this server answers no handshake or request for it, and
+    the log warns of it at each start where it would serve it, naming each
+    cache that holds it. A certificate no browser accepts, such as a staging
+    authority's, withholds nothing. Removing the name's two entries,
+    *<name>* and *<name>+rsa*, from every cache that holds them
+    (*<data>/certificates_shared* and any *certificates/<authority>_shared*)
+    lifts that. Defaults to empty,
+    sharing none.
 
 **connections** = *integer*
 :   Maximum connections accepted at once, across every listener. Past it

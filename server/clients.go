@@ -941,7 +941,9 @@ var clients_taken = fmt.Errorf("taken")
 // named for them, their handle and a hosted Matrix account on it, and keeps
 // the password given for it. Answers the user and the account's id.
 func clients_register_account(domain string, name string, password string) (*User, string, error) {
-	if handle_get(domain, handle_normalise(name)) != nil {
+	// A name whose host is kept for a world server is refused as a held one
+	// is (handle_shared).
+	if handle_get(domain, handle_normalise(name)) != nil || handle_shared(domain, handle_normalise(name)) != "" {
 		return nil, "", clients_taken
 	}
 	address := email_address(name + "@" + domain)
@@ -994,7 +996,7 @@ func clients_register_available(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusBadRequest, "M_INVALID_USERNAME", "The name is not one Mochi can hold")
 		return
 	}
-	if handle_get(string(domain), handle_normalise(name)) != nil {
+	if handle_get(string(domain), handle_normalise(name)) != nil || handle_shared(string(domain), handle_normalise(name)) != "" {
 		clients_error(c, http.StatusBadRequest, "M_USER_IN_USE", "The name is taken")
 		return
 	}

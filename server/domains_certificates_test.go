@@ -9,6 +9,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -77,6 +78,9 @@ func TestCertificatesMigrate(t *testing.T) {
 	})
 
 	t.Run("keeps private permissions", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX modes: Windows reports every writable file as 0666, and its data directory is guarded by the lock's list instead")
+		}
 		cache, _ := certificates_dirs(t)
 		source := filepath.Join(cache, "certs")
 		if err := os.MkdirAll(source, 0o700); err != nil {

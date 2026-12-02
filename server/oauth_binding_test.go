@@ -118,8 +118,8 @@ func TestOauthLoginCeremonyBoundToBrowser(t *testing.T) {
 	if cookie == nil {
 		t.Fatal("begin set no binding cookie")
 	}
-	if cookie.Value == "" || !cookie.HttpOnly || cookie.Path != oauth_binding_path || cookie.SameSite != http.SameSiteLaxMode {
-		t.Errorf("binding cookie = %+v; want a non-empty HttpOnly Lax cookie on %s", cookie, oauth_binding_path)
+	if cookie.Value == "" || !cookie.HttpOnly || cookie.Path != "/" || cookie.SameSite != http.SameSiteLaxMode {
+		t.Errorf("binding cookie = %+v; want a non-empty HttpOnly Lax cookie on /", cookie)
 	}
 	state, st := oauth_only_ceremony(t)
 	if st.Binding == "" || st.Binding != cookie.Value {

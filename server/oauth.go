@@ -107,24 +107,17 @@ type oauth_grant struct {
 // captured callback URL, opened by a victim, signs them in as the attacker.
 const oauth_binding_cookie = "oauth"
 
-// oauth_binding_path scopes the cookie to the OAuth endpoints, so it rides only
-// on /begin and the callback rather than on every request to the server.
-const oauth_binding_path = "/_/auth/oauth/"
-
-// oauth_binding_set writes the binding cookie. Lax, not Strict: the callback is
+// oauth_binding_set writes the binding cookie, a credential (web_credentials),
+// so at Path=/ as the __Host- prefix requires. Lax, not Strict: the callback is
 // a top-level cross-site navigation, on which Strict cookies are withheld.
 func oauth_binding_set(c *gin.Context, value string) {
-	secure := web_https && !web_is_localhost(c)
-	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(oauth_binding_cookie, value, 600, oauth_binding_path, "", secure, true)
+	web_cookie_write(c, oauth_binding_cookie, value, 600)
 }
 
 // oauth_binding_unset clears the binding cookie once a ceremony has been
 // presented, whatever the outcome.
 func oauth_binding_unset(c *gin.Context) {
-	secure := web_https && !web_is_localhost(c)
-	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(oauth_binding_cookie, "", -1, oauth_binding_path, "", secure, true)
+	web_cookie_unset(c, oauth_binding_cookie)
 }
 
 // oauth_return carries the values echoed to a native client on the deep-link

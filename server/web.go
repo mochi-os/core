@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -267,6 +268,14 @@ func web_open(endpoints []web_endpoint, handler http.Handler) []web_socket {
 			server.TLSConfig = web_tls_config()
 		}
 		listener, err := web_listen(endpoint.address, web_connections_maximum())
+		if err != nil && endpoint.kind != web_plain && web_held(err) {
+			// Whoever holds the port the certificate authority checks can
+			// answer it for this server's domains: a world server that once
+			// held the bind capability may have bound it and handed the
+			// socket to another process.
+			warn("Unable to listen on %s: another process holds it, and can answer the certificate authority for this server's domains and so obtain their certificates; find the process listening on it, stop it, and restart this server: %v", endpoint.address, err)
+			continue
+		}
 		if err != nil {
 			warn("Unable to listen on %s: %v", endpoint.address, err)
 			continue
@@ -320,6 +329,9 @@ func web_tls_config() *tls.Config {
 // issuance only, so consulting it first refuses a hand-certificated host, the
 // only kind a wildcard is.
 func web_https_serves(host string) bool {
+	if domain_withholds(domain_normalise(host)) {
+		return false // kept for a world server, or held by one: it answers the authority alone, or nobody (domains_get_certificate)
+	}
 	if domains_manual_cert(host) != nil {
 		return true
 	}
@@ -1350,20 +1362,133 @@ func web_cache_static(c *gin.Context, path string, cache string) bool {
 	return false
 }
 
-// Get the value of a cookie
+// web_credentials are the cookies that carry a sign-in or a step of one. A
+// browser's secure request gets each as __Host-<name>, which a browser takes
+// only from this host itself, with Path=/ and no Domain: a sibling host, such
+// as a world server at world.example.org, can toss a Domain=example.org cookie
+// of the plain name into a visitor's browser, never one of the prefixed name.
+var web_credentials = map[string]bool{"session": true, "login_partial": true, oauth_binding_cookie: true, network_login_cookie: true}
+
+const web_cookie_prefix = "__Host-"
+
+// web_cookie_since is when this core first gave browsers their credential
+// cookies under the prefixed name (web_cookie_start).
+var web_cookie_since atomic.Int64
+
+// web_cookie_start records, the first time it runs, when this core began
+// giving browsers prefixed credential cookies, which judges a plain one a
+// browser still sends (web_cookie_legacy).
+func web_cookie_start() {
+	since := atoi(setting_get("cookie_prefixed", ""), 0)
+	if since <= 0 {
+		since = now()
+		setting_set("cookie_prefixed", itoa(int(since)))
+	}
+	web_cookie_since.Store(since)
+}
+
+// web_cookie_secure reports whether cookies set on this request carry Secure.
+func web_cookie_secure(c *gin.Context) bool {
+	return web_https && !web_is_localhost(c)
+}
+
+// web_cookie_hosted reports whether this request's credential cookies take the
+// __Host- prefix: a secure request from a browser, which sends fetch metadata
+// on every request to an HTTPS origin. A native client (the Android client,
+// curl) sends none and keeps the plain name, which no other host can put in
+// its cookie jar. A browser too old to send it (Safari before 16.4) keeps the
+// plain name as well, and with it the exposure the prefix closes.
+func web_cookie_hosted(c *gin.Context) bool {
+	return web_cookie_secure(c) && c.GetHeader("Sec-Fetch-Site") != ""
+}
+
+// web_cookie_legacy reports whether a credential a browser sent under its
+// plain name on a secure request was issued before web_cookie_since, and so is
+// the browser's own: every one issued since went to a browser under the
+// prefixed name, so a plain one newer than that was put there by another host.
+// Only a session and a partial sign-in are carried over; an OAuth or network
+// ceremony lasts ten minutes, and one in flight at the upgrade starts again.
+func web_cookie_legacy(name string, value string) bool {
+	since := web_cookie_since.Load()
+	if since <= 0 {
+		return false
+	}
+	switch name {
+	case "session":
+		row, _ := db_open("db/sessions.db").row("select created from sessions where code=?", session_hash(value))
+		return row != nil && row_int(row, "created") < since
+	case "login_partial":
+		// A partial lives 300 seconds from its last step (partial_create).
+		row, _ := db_open("db/sessions.db").row("select expires from partial where id=?", value)
+		return row != nil && row_int(row, "expires") < since+300
+	}
+	return false
+}
+
+// Get the value of a cookie. A credential (web_credentials) is read from its
+// prefixed name first. On a browser's secure request its plain name is read
+// only for a credential issued before this core prefixed them, which is then
+// issued again under the prefixed name, once a request; this carries existing
+// sign-ins over, and the release after next reads the plain name only from
+// native clients.
 func web_cookie_get(c *gin.Context, name string, def string) string {
+	if !web_credentials[name] {
+		value, err := c.Cookie(name)
+		if err != nil {
+			return def
+		}
+		return value
+	}
+	if value, err := c.Cookie(web_cookie_prefix + name); err == nil && value != "" {
+		return value
+	}
 	value, err := c.Cookie(name)
-	if err != nil {
+	if err != nil || value == "" {
 		return def
+	}
+	if web_cookie_hosted(c) {
+		// Judged once a request, as the session itself is looked up once.
+		judged, done := c.Get("cookie." + name)
+		if !done {
+			judged = web_cookie_legacy(name, value)
+			c.Set("cookie."+name, judged)
+			if judged == true {
+				web_cookie_set(c, name, value)
+			}
+		}
+		if judged != true {
+			return def
+		}
 	}
 	return value
 }
 
 // Set a cookie
 func web_cookie_set(c *gin.Context, name string, value string) {
-	secure := web_https && !web_is_localhost(c)
+	web_cookie_write(c, name, value, 365*86400)
+}
+
+// web_cookie_write sets a cookie for age seconds, at Path=/. A credential
+// (web_credentials) goes to a browser's secure request under the prefixed name
+// with its plain name expired, and to any other request under the plain name,
+// with a secure request's prefixed name expired, since a prefixed one left
+// behind would be read in its place.
+func web_cookie_write(c *gin.Context, name string, value string, age int) {
+	secure := web_cookie_secure(c)
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(name, value, 365*86400, "/", "", secure, true)
+	if !web_credentials[name] {
+		c.SetCookie(name, value, age, "/", "", secure, true)
+		return
+	}
+	if web_cookie_hosted(c) {
+		c.SetCookie(web_cookie_prefix+name, value, age, "/", "", true, true)
+		c.SetCookie(name, "", -1, "/", "", secure, true)
+		return
+	}
+	c.SetCookie(name, value, age, "/", "", secure, true)
+	if secure {
+		c.SetCookie(web_cookie_prefix+name, "", -1, "/", "", true, true)
+	}
 }
 
 // Set a cookie scripts may read. Only for values a signed-out page has to be
@@ -1386,11 +1511,14 @@ func web_is_localhost(c *gin.Context) bool {
 	return ip == "127.0.0.1" || ip == "::1" || ip == "localhost"
 }
 
-// Unset a cookie
+// Unset a cookie; a credential under both its names.
 func web_cookie_unset(c *gin.Context, name string) {
-	secure := web_https && !web_is_localhost(c)
+	secure := web_cookie_secure(c)
 	c.SetSameSite(http.SameSiteLaxMode)
 	c.SetCookie(name, "", -1, "/", "", secure, true)
+	if web_credentials[name] && secure {
+		c.SetCookie(web_cookie_prefix+name, "", -1, "/", "", true, true)
+	}
 }
 
 // Security headers middleware
@@ -2387,8 +2515,8 @@ func web_login_begin(c *gin.Context) {
 // where the client store holds no MFA state. Reads the login_partial cookie that
 // every MFA-continuation flow (email/totp/passkey/oauth) sets; empty when none.
 func web_auth_partial(c *gin.Context) {
-	id, err := c.Cookie("login_partial")
-	if err != nil || id == "" {
+	id := web_cookie_get(c, "login_partial", "")
+	if id == "" {
 		c.JSON(http.StatusOK, gin.H{"partial": "", "remaining": []string{}})
 		return
 	}
@@ -3032,6 +3160,7 @@ func web_start() {
 		)
 	}))
 	r.Use(web_recovery())
+	r.Use(share_middleware)
 	r.Use(web_security_headers)
 	// After the security headers, so the guard's CSP is set on a response that
 	// already carries the standard ones, and before anything that can produce a
@@ -3046,6 +3175,44 @@ func web_start() {
 	r.Use(domains_middleware())
 	r.RedirectTrailingSlash = false
 
+	web_system_routes(r)
+
+	// All other paths are handled by web_path()
+	r.NoRoute(web_path)
+
+	// HTTPS is served on 443 when a domain is registered to hold a certificate.
+	domains := len(domain_list()) > 0
+	if slices.Contains(ports, 443) && !domains {
+		warn("Port 443 configured but no domains in database, skipping HTTPS")
+	}
+	if domains && slices.Contains(ports, 443) && slices.Contains(ports, 80) {
+		info("Web port 80 answers ACME challenges and redirects to HTTPS while HTTPS is served, so it is not also a plain listener")
+	}
+	web_share_unserved(domains && slices.Contains(ports, 443))
+
+	sockets := web_open(web_endpoints(listen, ports, domains), r)
+	for _, socket := range sockets {
+		switch socket.endpoint.kind {
+		case web_secure:
+			web_https = true
+			info("Web listening on %s (HTTPS)", socket.endpoint.address)
+		case web_redirect:
+			info("Web listening on %s (HTTP, ACME challenges and redirect to HTTPS)", socket.endpoint.address)
+		default:
+			info("Web listening on %s (HTTP)", socket.endpoint.address)
+		}
+	}
+	// Each socket serves in a goroutine of its own, so every one starts; the
+	// first to fail stops the server, as the last listener's failure did.
+	must(web_serve(sockets))
+}
+
+// web_system_routes registers the system endpoints under /_/ and the few root
+// files. Every POST among them that a browser's sign-in cookies authorise, or
+// that issues them, carries web_samesite_middleware, so a page on another
+// site, a sibling host under the same domain included, cannot drive it
+// through a visitor's browser.
+func web_system_routes(r *gin.Engine) {
 	// Auth endpoints (grouped under /_/auth/)
 	r.POST("/_/auth/begin", rate_limit_login_charge, web_samesite_middleware, web_login_begin)
 	r.POST("/_/auth/code", rate_limit_login_charge, web_samesite_middleware, web_login_code)
@@ -3066,7 +3233,7 @@ func web_start() {
 	r.POST("/_/auth/oauth/confirm", rate_limit_login_middleware, web_oauth_confirm)
 	r.GET("/_/auth/methods", web_auth_methods)
 	r.GET("/_/auth/partial", web_auth_partial)
-	r.POST("/_/auth/close/cancel", web_auth_close_cancel)
+	r.POST("/_/auth/close/cancel", web_samesite_middleware, web_auth_close_cancel)
 
 	// Other system endpoints
 	r.GET("/_/identity", web_identity_get)
@@ -3081,36 +3248,27 @@ func web_start() {
 	r.GET("/sitemap.xml", web_sitemap)
 	r.GET("/_/websocket", websocket_connection)
 	r.POST("/_/token", web_samesite_middleware, web_shell_token)
-	r.POST("/_/shell", web_shell_init)
+	r.POST("/_/shell", web_samesite_middleware, web_shell_init)
 	r.GET("/_/languages", web_languages)
+}
 
-	// All other paths are handled by web_path()
-	r.NoRoute(web_path)
-
-	// HTTPS is served on 443 when a domain is registered to hold a certificate.
-	domains := len(domain_list()) > 0
-	if slices.Contains(ports, 443) && !domains {
-		warn("Port 443 configured but no domains in database, skipping HTTPS")
+// web_share_unserved warns when [web] share names hosts for which no
+// certificate can be obtained this run: the authority proves a shared name by
+// a TLS handshake on port 443 (share_challenge), and HTTPS is served only when
+// a domain is registered and 443 is among the ports.
+func web_share_unserved(secure bool) {
+	if secure {
+		return
 	}
-	if domains && slices.Contains(ports, 443) && slices.Contains(ports, 80) {
-		info("Web port 80 answers ACME challenges and redirects to HTTPS while HTTPS is served, so it is not also a plain listener")
+	var hosts []string
+	for host := range share_hosts() {
+		hosts = append(hosts, host)
 	}
-
-	sockets := web_open(web_endpoints(listen, ports, domains), r)
-	for _, socket := range sockets {
-		switch socket.endpoint.kind {
-		case web_secure:
-			web_https = true
-			info("Web listening on %s (HTTPS)", socket.endpoint.address)
-		case web_redirect:
-			info("Web listening on %s (HTTP, ACME challenges and redirect to HTTPS)", socket.endpoint.address)
-		default:
-			info("Web listening on %s (HTTP)", socket.endpoint.address)
-		}
+	if len(hosts) == 0 {
+		return
 	}
-	// Each socket serves in a goroutine of its own, so every one starts; the
-	// first to fail stops the server, as the last listener's failure did.
-	must(web_serve(sockets))
+	slices.Sort(hosts)
+	warn("Certificates: [web] share names %s, but HTTPS is served on port 443 only when a domain is registered and 443 is one of [web] ports, so no certificate can be obtained for them", strings.Join(hosts, ", "))
 }
 
 // web_samesite_middleware refuses the cross-site credential-issuing POST.
@@ -3129,7 +3287,10 @@ func web_start() {
 // Two checks, because neither covers every client alone:
 //
 //   - Sec-Fetch-Site, sent by every current browser, names the relationship
-//     directly. "cross-site" and "cross-origin" are refused.
+//     directly. Only "same-origin" and "none" (a navigation the user began)
+//     pass: "same-site" is refused too, since a sibling host under the same
+//     registrable domain, such as a world server at world.example.org, is
+//     another party.
 //   - For a client that sends no fetch metadata, the Content-Type must not be
 //     one of the CORS-simple types a form can produce. Requiring anything else
 //     forces a preflight, which this server does not answer. multipart is
@@ -3140,10 +3301,7 @@ func web_start() {
 // header and use application/json, so they pass on the second check.
 func web_samesite_middleware(c *gin.Context) {
 	switch c.GetHeader("Sec-Fetch-Site") {
-	case "cross-site", "cross-origin":
-		respond_error(c, http.StatusForbidden, "invalid_request", "errors.invalid_request", nil)
-		c.Abort()
-		return
+	case "same-origin", "none":
 	case "":
 		content := strings.ToLower(strings.TrimSpace(strings.Split(c.GetHeader("Content-Type"), ";")[0]))
 		if content == "text/plain" || content == "application/x-www-form-urlencoded" {
@@ -3151,6 +3309,10 @@ func web_samesite_middleware(c *gin.Context) {
 			c.Abort()
 			return
 		}
+	default:
+		respond_error(c, http.StatusForbidden, "invalid_request", "errors.invalid_request", nil)
+		c.Abort()
+		return
 	}
 	c.Next()
 }

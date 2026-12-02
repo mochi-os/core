@@ -82,8 +82,13 @@ func Wall(year int, month time.Month, day, hour, minute, second, nanosecond int,
 	reading := time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC)
 	if reads(t, reading) {
 		// Repeated, perhaps: the reading at the offset in force before the
-		// clocks went back, when that is earlier and reads as it too.
-		_, before := t.Add(-12 * time.Hour).Zone()
+		// change that began t's offset, when that is earlier and reads as it
+		// too. Kwajalein went back 23 hours in 1969.
+		start, _ := t.ZoneBounds()
+		if start.IsZero() {
+			return t
+		}
+		_, before := start.Add(-time.Second).Zone()
 		if earlier := reading.Add(-time.Duration(before) * time.Second).In(loc); earlier.Before(t) && reads(earlier, reading) {
 			return earlier
 		}
@@ -105,15 +110,6 @@ func reads(t, reading time.Time) bool {
 	y, m, d := t.Date()
 	h, mi, s := t.Clock()
 	return time.Date(y, m, d, h, mi, s, t.Nanosecond(), time.UTC).Equal(reading)
-}
-
-func timeContains(list []time.Time, elem time.Time) bool {
-	for _, t := range list {
-		if t.Equal(elem) {
-			return true
-		}
-	}
-	return false
 }
 
 func repeat(value, count int) []int {

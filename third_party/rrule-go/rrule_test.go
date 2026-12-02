@@ -4591,6 +4591,119 @@ func TestRuleStartsFromItsWrittenReading(t *testing.T) {
 	}
 }
 
+// Changed for Mochi: a rule whose every reading its zone skips (a yearly one at
+// the moment the clocks go forward) is handed on as the walk goes, each once a
+// later one shows it can be, so COUNT and UNTIL bound it and the walk pays for
+// the years it reaches. Held for a reading that exists, which such a rule
+// never builds, nothing was handed on until the steps ran out.
+func TestARuleOfSkippedReadingsIsBoundedAndHandedOn(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dtstart := Wall(2024, 3, 10, 2, 30, 0, 0, zone)
+	reading := time.Date(2024, 3, 10, 2, 30, 0, 0, time.UTC)
+	want := []time.Time{
+		time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC),
+		time.Date(2025, 3, 9, 7, 30, 0, 0, time.UTC),
+		time.Date(2026, 3, 8, 7, 30, 0, 0, time.UTC),
+	}
+	options := map[string]ROption{
+		"count":   {Freq: YEARLY, Bymonth: []int{3}, Byweekday: []Weekday{SU.Nth(2)}, Count: 3, Dtstart: dtstart, Reading: reading},
+		"until":   {Freq: YEARLY, Bymonth: []int{3}, Byweekday: []Weekday{SU.Nth(2)}, Until: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Dtstart: dtstart, Reading: reading},
+		"through": {Freq: YEARLY, Bymonth: []int{3}, Byweekday: []Weekday{SU.Nth(2)}, Through: time.Date(2026, 3, 8, 23, 59, 59, 0, time.UTC), Dtstart: dtstart, Reading: reading},
+	}
+	for name, option := range options {
+		r, err := NewRRule(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps := 100000
+		next := r.Bounded(&steps)
+		var got []time.Time
+		for {
+			occurrence, ok := next()
+			if !ok {
+				break
+			}
+			got = append(got, occurrence.UTC())
+		}
+		if !timesEqual(got, want) {
+			t.Errorf("THE POINT: %s: occurrences %v, want %v", name, got, want)
+		}
+		if steps < 90000 {
+			t.Errorf("THE POINT: %s: the walk took %d of 100000 steps", name, 100000-steps)
+		}
+	}
+	// Unbounded, the first occurrences are handed on as it walks, for a
+	// walk that looks no further.
+	r, err := NewRRule(ROption{Freq: YEARLY, Bymonth: []int{3}, Byweekday: []Weekday{SU.Nth(2)}, Dtstart: dtstart, Reading: reading})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := 100000
+	next := r.Bounded(&steps)
+	for i := 0; i < 2; i++ {
+		if occurrence, ok := next(); !ok || !occurrence.Equal(want[i]) {
+			t.Fatalf("THE POINT: occurrence %d is %v, %v; want %v", i, occurrence, ok, want[i])
+		}
+	}
+	if steps < 90000 {
+		t.Errorf("THE POINT: two occurrences took %d of 100000 steps", 100000-steps)
+	}
+}
+
+// Changed for Mochi: a rule hands its occurrences on in time order, once
+// each, though a reading its zone skips is placed after the gap, on the time
+// a later reading resolves to: New York's skipped 02:45 on 10 March 2024
+// falls at 07:45 UTC with the 03:45 the next hour builds, which reads as
+// written and stands, carrying no reading. Handed on in the order they were
+// built, the two were listed twice and the 03:45 labelled 02:45; a set's
+// EXDATE of it was passed by, and the repeats used up COUNT. Across BYSETPOS
+// periods and a set's merge alike.
+func TestOccurrencesAroundAGapComeInOrderOnce(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(hour, minute int) time.Time { return time.Date(2024, 3, 10, hour, minute, 0, 0, time.UTC) }
+	want := []time.Time{at(6, 45), at(7, 45), at(8, 45), at(9, 45)}
+	options := map[string]ROption{
+		"hourly":   {Freq: HOURLY, Byminute: []int{45}, Count: 4, Dtstart: time.Date(2024, 3, 10, 1, 45, 0, 0, zone)},
+		"bysetpos": {Freq: HOURLY, Byminute: []int{15, 45}, Bysetpos: []int{2}, Count: 4, Dtstart: time.Date(2024, 3, 10, 1, 45, 0, 0, zone)},
+	}
+	for name, option := range options {
+		r, err := NewRRule(option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []time.Time
+		for _, occurrence := range r.All() {
+			got = append(got, occurrence.UTC())
+		}
+		if !timesEqual(got, want) {
+			t.Errorf("THE POINT: %s: occurrences %v, want %v", name, got, want)
+		}
+		if reading, ok := r.Reading(at(7, 45)); ok {
+			t.Errorf("THE POINT: %s: the 03:45, which reads as written, has reading %v", name, reading)
+		}
+		set := &Set{}
+		set.RRule(r)
+		set.ExDate(at(7, 45))
+		if got := set.All(); !timesEqual(utc(got), []time.Time{at(6, 45), at(8, 45), at(9, 45)}) {
+			t.Errorf("THE POINT: %s: with 07:45 excepted, the set gives %v", name, utc(got))
+		}
+	}
+}
+
+func utc(times []time.Time) []time.Time {
+	out := make([]time.Time, len(times))
+	for i, t := range times {
+		out[i] = t.UTC()
+	}
+	return out
+}
+
 // Changed for Mochi: two readings a rule builds on the day its zone skips one
 // of them keep an occurrence each, the skipped one placed after the gap
 // (Wall), and only the skipped one carries a reading. Placed before the gap,
@@ -4643,6 +4756,7 @@ func TestWallPlacesASkippedReadingAfterTheGap(t *testing.T) {
 	berlin, _ := time.LoadLocation("Europe/Berlin")
 	sydney, _ := time.LoadLocation("Australia/Sydney")
 	saoPaulo, _ := time.LoadLocation("America/Sao_Paulo")
+	kwajalein, _ := time.LoadLocation("Pacific/Kwajalein")
 	cases := []struct {
 		name string
 		got  time.Time
@@ -4657,6 +4771,8 @@ func TestWallPlacesASkippedReadingAfterTheGap(t *testing.T) {
 		{"a repeated reading in central Europe, the first", Wall(2024, 10, 27, 2, 30, 0, 0, berlin), time.Date(2024, 10, 27, 0, 30, 0, 0, time.UTC)},
 		{"a repeated reading south of the equator, the first", Wall(2024, 4, 7, 2, 30, 0, 0, sydney), time.Date(2024, 4, 6, 15, 30, 0, 0, time.UTC)},
 		{"a repeated midnight hour, the first", Wall(2018, 2, 17, 23, 30, 0, 0, saoPaulo), time.Date(2018, 2, 18, 1, 30, 0, 0, time.UTC)},
+		{"a reading repeated a day later, the first", Wall(1969, 9, 30, 13, 0, 0, 0, kwajalein), time.Date(1969, 9, 30, 2, 0, 0, 0, time.UTC)},
+		{"a repeated reading at the change itself, the first", Wall(2024, 10, 27, 1, 0, 0, 0, london), time.Date(2024, 10, 27, 0, 0, 0, 0, time.UTC)},
 		{"the hour after a repeated one", Wall(2024, 10, 27, 2, 30, 0, 0, london), time.Date(2024, 10, 27, 2, 30, 0, 0, time.UTC)},
 		{"the hour before a repeated one", Wall(2024, 10, 27, 0, 30, 0, 0, london), time.Date(2024, 10, 26, 23, 30, 0, 0, time.UTC)},
 		{"an ordinary reading", Wall(2024, 3, 11, 2, 30, 0, 0, newYork), time.Date(2024, 3, 11, 6, 30, 0, 0, time.UTC)},
@@ -4665,6 +4781,38 @@ func TestWallPlacesASkippedReadingAfterTheGap(t *testing.T) {
 	for _, c := range cases {
 		if !c.got.Equal(c.want) {
 			t.Errorf("THE POINT: %s: %v, want %v", c.name, c.got.UTC(), c.want)
+		}
+	}
+}
+
+// Changed for Mochi: a reading the zone skips that a walk builds but never
+// hands on, past UNTIL, before the rule's start, or held when COUNT is
+// reached, is no occurrence's, and Reading answers nothing for its time.
+func TestAReadingNeverHandedOnIsForgotten(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		option ROption
+		at     time.Time
+	}{
+		"past UNTIL":       {ROption{Freq: DAILY, Dtstart: Wall(2024, 3, 9, 2, 30, 0, 0, zone), Until: time.Date(2024, 3, 10, 7, 0, 0, 0, time.UTC)}, time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC)},
+		"before the start": {ROption{Freq: DAILY, Byhour: []int{2}, Byminute: []int{15}, Count: 2, Dtstart: Wall(2024, 3, 10, 3, 30, 0, 0, zone)}, time.Date(2024, 3, 10, 7, 15, 0, 0, time.UTC)},
+		"after COUNT":      {ROption{Freq: MINUTELY, Interval: 15, Count: 3, Dtstart: Wall(2024, 3, 10, 1, 30, 0, 0, zone)}, time.Date(2024, 3, 10, 7, 15, 0, 0, time.UTC)},
+	}
+	for name, c := range cases {
+		r, err := NewRRule(c.option)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, occurrence := range r.All() {
+			if occurrence.Equal(c.at) {
+				t.Fatalf("%s: %v is an occurrence", name, c.at)
+			}
+		}
+		if reading, ok := r.Reading(c.at); ok {
+			t.Errorf("THE POINT: %s: %v, never handed on, has reading %v", name, c.at, reading)
 		}
 	}
 }

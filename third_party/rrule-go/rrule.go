@@ -118,6 +118,15 @@ type ROption struct {
 	// read from it: a weekly 02:30 begun on a day the clocks skip 02:00-03:00
 	// was built at 01:30 every week after.
 	Reading time.Time
+	// Changed for Mochi: the last clock reading the rule may build an
+	// occurrence at, as a time in UTC that reads it; zero for none. An UNTIL
+	// written without Z names a reading in the rule's zone (RFC 5545
+	// 3.3.10), and a date names the readings of its day. Bounding the
+	// readings holds where the zone skips that reading or the day's end,
+	// which, placed after the gap, falls on the next day: a daily 00:30
+	// series until 30 March was listed on the 31st where Nuuk skips 23:00 to
+	// midnight.
+	Through time.Time
 }
 
 // RRule offers a small, complete, and very fast, implementation of the recurrence rules
@@ -154,6 +163,8 @@ type RRule struct {
 	// Changed for Mochi: the reading the rule starts from: ROption.Reading,
 	// or Dtstart's own. See start.
 	reading time.Time
+	// Changed for Mochi: ROption.Through; see past.
+	through time.Time
 }
 
 // Changed for Mochi: start is the reading the rule starts from, as a time in
@@ -173,21 +184,24 @@ func (r *RRule) Reading(occurrence time.Time) (reading time.Time, ok bool) {
 }
 
 // Changed for Mochi: built records the reading an occurrence was built at
-// when the time it resolved to reads otherwise. A reading that exists, or
-// that the clocks repeat, reads as it was built and is not kept. A skipped
-// reading is placed after the gap (Wall), so the only other reading built at
-// its time is a later one that reads as written, such as the 03:30 after a
-// skipped 02:30, which records nothing: the skipped one's reading stands.
-func (r *RRule) built(occurrence time.Time, year int, month time.Month, day, hour, minute, second, nanosecond int) {
+// when the time it resolved to reads otherwise, and reports how far that time
+// is past the reading, zero for one that reads as built. A reading that
+// exists, or that the clocks repeat, reads as it was built and is not kept. A skipped reading is placed after the gap (Wall), at the time
+// of the reading a gap later, such as the 03:30 after a skipped 02:30: where
+// the rule builds that one too, the two are one occurrence, which reads as
+// written, and emit forgets the skipped one's reading.
+func (r *RRule) built(occurrence time.Time, year int, month time.Month, day, hour, minute, second, nanosecond int) time.Duration {
 	y, m, d := occurrence.Date()
 	h, mi, s := occurrence.Clock()
 	if y == year && m == month && d == day && h == hour && mi == minute && s == second {
-		return
+		return 0
 	}
 	if r.readings == nil {
 		r.readings = map[int64]time.Time{}
 	}
-	r.readings[occurrence.Unix()] = time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC)
+	reading := time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC)
+	r.readings[occurrence.Unix()] = reading
+	return time.Date(y, m, d, h, mi, s, occurrence.Nanosecond(), time.UTC).Sub(reading)
 }
 
 // Changed for Mochi: intervalPast is longer than the seconds from the year 0
@@ -294,8 +308,15 @@ func buildRRule(arg ROption) RRule {
 	}
 	start := r.start()
 
+	// Changed for Mochi: the last reading the rule may build at.
+	r.through = arg.Through
+
 	// UNTIL
-	if arg.Until.IsZero() {
+	if arg.Until.IsZero() && !arg.Through.IsZero() {
+		// Changed for Mochi: bounded by its readings alone, the rule runs
+		// to them however far off, not to the default end below.
+		r.until = time.Date(MAXYEAR, 12, 31, 23, 59, 59, 0, time.UTC)
+	} else if arg.Until.IsZero() {
 		// add largest representable duration (approximately 290 years).
 		r.until = r.dtstart.Add(time.Duration(1<<63 - 1))
 	} else {
@@ -777,6 +798,129 @@ type rIterator struct {
 	// Changed for Mochi: the steps the iterator may still take, nil for no
 	// bound. See Bounded.
 	steps *int
+	// Changed for Mochi: the occurrences built at a reading the zone skips,
+	// in time order, waiting for the walk to reach their time. See emit.
+	held []time.Time
+}
+
+// Changed for Mochi: candidate is an occurrence a BYSETPOS period built, and
+// how far its time is past the reading the zone skips that every reading built
+// at that time is, or zero when one of them reads as written. See emit.
+type candidate struct {
+	at  time.Time
+	gap time.Duration
+}
+
+// Changed for Mochi: emit hands on an occurrence the walk built, in time
+// order and once, and reports whether the walk is finished. A reading the
+// zone skips is placed after the gap (Wall), at the time of the reading a gap
+// later, which the walk builds after the readings between: so one is held
+// until an occurrence built at a reading that exists reaches its time, the
+// held ones before that occurrence go first, and one at its time is that
+// occurrence, which stands, reading as written (see Reading). A held one past
+// UNTIL is dropped while the walk goes on; one that reads as written past
+// UNTIL ends it, as the readings after it are later still.
+//
+// gap is how far a skipped reading's time is past it, zero for a reading that
+// exists. No reading that exists and is built later lands before its time
+// less its gap (the gap's start at the least), nor does a skipped one, so the
+// held ones before that are handed on by it, and one past UNTIL there ends the
+// walk: a rule whose every reading its zone skips, a yearly one at the moment
+// the clocks change, is bounded by its COUNT and UNTIL, and the held are the
+// readings of one gap.
+func (iterator *rIterator) emit(res time.Time, gap time.Duration) bool {
+	r := iterator.ii.rrule
+	if gap != 0 {
+		bound := res.Add(-gap)
+		for len(iterator.held) != 0 && iterator.held[0].Before(bound) {
+			early := iterator.held[0]
+			iterator.held = iterator.held[1:]
+			if iterator.add(early) {
+				return true
+			}
+		}
+		if bound.After(r.until) {
+			r.len = iterator.total
+			iterator.finished = true
+			return true
+		}
+		if res.After(r.until) {
+			// Never handed on, so its reading is no occurrence's.
+			delete(r.readings, res.Unix())
+		} else {
+			i := sort.Search(len(iterator.held), func(i int) bool { return !iterator.held[i].Before(res) })
+			if i == len(iterator.held) || !iterator.held[i].Equal(res) {
+				iterator.held = append(iterator.held, time.Time{})
+				copy(iterator.held[i+1:], iterator.held[i:])
+				iterator.held[i] = res
+			}
+		}
+		return false
+	}
+	delete(r.readings, res.Unix())
+	for len(iterator.held) != 0 && !iterator.held[0].After(res) {
+		early := iterator.held[0]
+		iterator.held = iterator.held[1:]
+		if early.Before(res) && iterator.add(early) {
+			return true
+		}
+	}
+	if res.After(r.until) {
+		r.len = iterator.total
+		iterator.finished = true
+		return true
+	}
+	return iterator.add(res)
+}
+
+// Changed for Mochi: add hands on an occurrence after those before it, one
+// before the rule's start being none, and reports whether COUNT finished the
+// walk: the occurrences still held are later than it, so are not the rule's.
+// None comes twice: a held one at the time of one that reads as written is
+// dropped (emit), a held one is held once, and readings that exist resolve to
+// times of their own.
+func (iterator *rIterator) add(res time.Time) bool {
+	r := iterator.ii.rrule
+	if res.Before(r.dtstart) {
+		delete(r.readings, res.Unix())
+		return false
+	}
+	iterator.total++
+	iterator.remain.Append(res)
+	if iterator.count != 0 {
+		iterator.count--
+		if iterator.count == 0 {
+			// The ones still held are past the rule's last, and their
+			// readings no occurrence's.
+			for _, late := range iterator.held {
+				delete(r.readings, late.Unix())
+			}
+			iterator.held = nil
+			r.len = iterator.total
+			iterator.finished = true
+			return true
+		}
+	}
+	return false
+}
+
+// Changed for Mochi: flush hands on the occurrences a finished walk still
+// holds, each within UNTIL; the walk built nothing at their times that reads
+// as written.
+func (iterator *rIterator) flush() {
+	held := iterator.held
+	iterator.held = nil
+	for _, res := range held {
+		if iterator.add(res) {
+			return
+		}
+	}
+}
+
+// Changed for Mochi: past reports whether a reading is past the last one the
+// rule may build at (ROption.Through).
+func (r *RRule) past(year int, month time.Month, day, hour, minute, second, nanosecond int) bool {
+	return !r.through.IsZero() && time.Date(year, month, day, hour, minute, second, nanosecond, time.UTC).After(r.through)
 }
 
 // Changed for Mochi: spend takes one step from the iterator's allowance and
@@ -938,7 +1082,7 @@ func (iterator *rIterator) generate() {
 
 		// Output results
 		if len(r.bysetpos) != 0 && len(iterator.timeset) != 0 {
-			var poslist []time.Time
+			var poslist []candidate
 			// Changed for Mochi: the defined days are gathered once a
 			// period, not once for every position.
 			var temp []int
@@ -947,6 +1091,10 @@ func (iterator *rIterator) generate() {
 					temp = append(temp, day.Int)
 				}
 			}
+			// Changed for Mochi: a period's readings past the last the rule
+			// may build at (Through) are left out, and the walk ends with
+			// the period, as every later reading is later still.
+			past := false
 			for _, pos := range r.bysetpos {
 				// Changed for Mochi: each position is a step.
 				if !iterator.spend() {
@@ -966,34 +1114,44 @@ func (iterator *rIterator) generate() {
 				timeTemp := iterator.timeset[timepos]
 				dateYear, dateMonth, dateDay := iterator.ii.firstyday.AddDate(0, 0, i).Date()
 				tempHour, tempMinute, tempSecond := timeTemp.Clock()
+				if r.past(dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond()) {
+					past = true
+					continue
+				}
 				// Changed for Mochi: a reading the zone skips is placed after
-				// the gap (Wall) and kept; see Reading.
+				// the gap (Wall) and kept; see Reading. Readings built at one
+				// time are one occurrence, skipped only if all of them are;
+				// see emit.
 				res := Wall(dateYear, dateMonth, dateDay,
 					tempHour, tempMinute, tempSecond,
 					timeTemp.Nanosecond(), timeTemp.Location())
-				r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
-				if !timeContains(poslist, res) {
-					poslist = append(poslist, res)
-				}
-			}
-			sort.Sort(timeSlice(poslist))
-			for _, res := range poslist {
-				if !r.until.IsZero() && res.After(r.until) {
-					r.len = iterator.total
-					iterator.finished = true
-					return
-				} else if !res.Before(r.dtstart) {
-					iterator.total++
-					iterator.remain.Append(res)
-					if iterator.count != 0 {
-						iterator.count--
-						if iterator.count == 0 {
-							r.len = iterator.total
-							iterator.finished = true
-							return
+				gap := r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
+				found := false
+				for k := range poslist {
+					if poslist[k].at.Equal(res) {
+						if gap == 0 || poslist[k].gap == 0 {
+							poslist[k].gap = 0
+						} else {
+							poslist[k].gap = max(poslist[k].gap, gap)
 						}
+						found = true
+						break
 					}
 				}
+				if !found {
+					poslist = append(poslist, candidate{res, gap})
+				}
+			}
+			sort.Slice(poslist, func(a, b int) bool { return poslist[a].at.Before(poslist[b].at) })
+			for _, c := range poslist {
+				if iterator.emit(c.at, c.gap) {
+					return
+				}
+			}
+			if past {
+				r.len = iterator.total
+				iterator.finished = true
+				return
 			}
 		} else {
 			for _, day := range dayset {
@@ -1010,27 +1168,23 @@ func (iterator *rIterator) generate() {
 					}
 					tally(&counts.work, 1)
 					tempHour, tempMinute, tempSecond := timeTemp.Clock()
-					// Changed for Mochi: a reading the zone skips is placed
-					// after the gap (Wall) and kept; see Reading.
-					res := Wall(dateYear, dateMonth, dateDay,
-						tempHour, tempMinute, tempSecond,
-						timeTemp.Nanosecond(), timeTemp.Location())
-					r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
-					if !r.until.IsZero() && res.After(r.until) {
+					// Changed for Mochi: the readings are built in order, so
+					// the first past the last the rule may build at
+					// (Through) ends the walk.
+					if r.past(dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond()) {
 						r.len = iterator.total
 						iterator.finished = true
 						return
-					} else if !res.Before(r.dtstart) {
-						iterator.total++
-						iterator.remain.Append(res)
-						if iterator.count != 0 {
-							iterator.count--
-							if iterator.count == 0 {
-								r.len = iterator.total
-								iterator.finished = true
-								return
-							}
-						}
+					}
+					// Changed for Mochi: a reading the zone skips is placed
+					// after the gap (Wall) and kept; see Reading. Each is
+					// handed on in time order and once; see emit.
+					res := Wall(dateYear, dateMonth, dateDay,
+						tempHour, tempMinute, tempSecond,
+						timeTemp.Nanosecond(), timeTemp.Location())
+					gap := r.built(res, dateYear, dateMonth, dateDay, tempHour, tempMinute, tempSecond, timeTemp.Nanosecond())
+					if iterator.emit(res, gap) {
+						return
 					}
 				}
 			}
@@ -1212,6 +1366,11 @@ func (iterator *rIterator) fillDaySetMonotonic(start, end int) {
 // next returns next occurrence and true if it exists, else zero value and false
 func (iterator *rIterator) next() (time.Time, bool) {
 	iterator.generate()
+	// Changed for Mochi: a walk however finished hands on what it holds;
+	// see emit.
+	if iterator.finished {
+		iterator.flush()
+	}
 	return iterator.remain.Pop()
 }
 

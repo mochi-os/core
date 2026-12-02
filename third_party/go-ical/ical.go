@@ -191,8 +191,13 @@ func wall(layout, value string, loc *time.Location) (time.Time, error) {
 	}
 	if reads(t) {
 		// Repeated, perhaps: the reading at the offset in force before the
-		// clocks went back, when that is earlier and reads as it too.
-		_, before := t.Add(-12 * time.Hour).Zone()
+		// change that began t's offset, when that is earlier and reads as it
+		// too. Kwajalein went back 23 hours in 1969.
+		start, _ := t.ZoneBounds()
+		if start.IsZero() {
+			return t, nil
+		}
+		_, before := start.Add(-time.Second).Zone()
 		if earlier := reading.Add(-time.Duration(before) * time.Second).In(loc); earlier.Before(t) && reads(earlier) {
 			return earlier, nil
 		}

@@ -930,3 +930,30 @@ func TestReadDirectoryFollowsLinksOnce(t *testing.T) {
 		t.Errorf("THE POINT: read %v, want %v", names, want)
 	}
 }
+
+// Changed for Mochi: a local date-time is placed as RFC 5545 3.3.5 says: a
+// reading its zone skips after the gap, and one it repeats at its first
+// occurrence, however long the change that repeats it.
+func TestDateTimeIsPlacedAsRFC5545Says(t *testing.T) {
+	for _, c := range []struct {
+		zone, value string
+		want        time.Time
+	}{
+		{"America/New_York", "20240310T023000", time.Date(2024, 3, 10, 7, 30, 0, 0, time.UTC)},
+		{"Europe/London", "20241027T013000", time.Date(2024, 10, 27, 0, 30, 0, 0, time.UTC)},
+		{"Pacific/Kwajalein", "19690930T130000", time.Date(1969, 9, 30, 2, 0, 0, 0, time.UTC)},
+		{"Europe/London", "20241027T010000", time.Date(2024, 10, 27, 0, 0, 0, 0, time.UTC)},
+		{"Europe/London", "20241027T023000", time.Date(2024, 10, 27, 2, 30, 0, 0, time.UTC)},
+	} {
+		prop := NewProp(PropDateTimeStart)
+		prop.Params.Set(ParamTimezoneID, c.zone)
+		prop.Value = c.value
+		got, err := prop.DateTime(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.Equal(c.want) {
+			t.Errorf("THE POINT: %s %s at %s, want %s", c.zone, c.value, got.UTC().Format(time.RFC3339), c.want.Format(time.RFC3339))
+		}
+	}
+}

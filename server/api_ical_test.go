@@ -2622,3 +2622,614 @@ func TestIcalAlarmsOfAnOccurrenceEndingBeforeItStarts(t *testing.T) {
 		}
 	}
 }
+
+// A whole-day event on a day Havana skips midnight on starts at 01:00, after
+// the gap, and ends at the next midnight. Counted a day on from its 01:00
+// start, it ended at 01:00 on the 11th and was listed on that day too.
+func TestIcalInstancesEndAWholeDayAtThePlacedMidnight(t *testing.T) {
+	havana, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal, err := ical_decode(ical_test_events(
+		"UID:day\r\nDTSTART;VALUE=DATE:20240310\r\nDTEND;VALUE=DATE:20240311",
+		"UID:daily\r\nDTSTART;VALUE=DATE:20240309\r\nDTEND;VALUE=DATE:20240310\r\nRRULE:FREQ=DAILY;COUNT=3",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), havana, false) {
+		instance := value.(map[string]any)
+		got = append(got, fmt.Sprintf("%s %s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339)))
+	}
+	sort.Strings(got)
+	want := []string{
+		"daily 2024-03-09T05:00:00Z 2024-03-10T05:00:00Z",
+		"daily 2024-03-10T05:00:00Z 2024-03-11T04:00:00Z",
+		"daily 2024-03-11T04:00:00Z 2024-03-12T04:00:00Z",
+		"day 2024-03-10T05:00:00Z 2024-03-11T04:00:00Z",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if listed := ical_instances(cal, time.Date(2024, 3, 11, 4, 0, 0, 0, time.UTC), time.Date(2024, 3, 11, 5, 0, 0, 0, time.UTC), havana, false); len(listed) != 1 {
+		t.Errorf("THE POINT: %d occurrences in the first hour of the 11th, want the series' alone", len(listed))
+	}
+}
+
+// An UNTIL without Z bounds the clock readings a series is built at. Nuuk
+// skips 23:00 to midnight on 30 March 2024, so the end of that day, placed
+// after the gap, is 00:59:59 on the 31st, and a series until the 30th, a
+// date or a reading, was listed on the 31st too. A reading of the 30th the
+// zone skips is still the 30th's.
+func TestIcalInstancesBoundALocalUntilByItsReadings(t *testing.T) {
+	nuuk, err := time.LoadLocation("America/Nuuk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ical_test_listed(t, ical_test_events(
+		"UID:days\r\nDTSTART;VALUE=DATE:20240328\r\nRRULE:FREQ=DAILY;UNTIL=20240330",
+		"UID:timed\r\nDTSTART;TZID=America/Nuuk:20240328T003000\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;UNTIL=20240330",
+		"UID:late\r\nDTSTART;TZID=America/Nuuk:20240329T233000\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;UNTIL=20240330",
+		"UID:until\r\nDTSTART;TZID=America/Nuuk:20240328T003000\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;UNTIL=20240330T233000",
+	), nuuk)
+	want := []string{
+		"days 2024-03-28T02:00:00Z  2024-03-28",
+		"days 2024-03-29T02:00:00Z  2024-03-29",
+		"days 2024-03-30T02:00:00Z  2024-03-30",
+		"late 2024-03-30T01:30:00Z  ",
+		"late 2024-03-31T01:30:00Z 20240330T233000 ",
+		"timed 2024-03-28T02:30:00Z  ",
+		"timed 2024-03-29T02:30:00Z  ",
+		"timed 2024-03-30T02:30:00Z  ",
+		"until 2024-03-28T02:30:00Z  ",
+		"until 2024-03-29T02:30:00Z  ",
+		"until 2024-03-30T02:30:00Z  ",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// New York's skipped 02:15 falls after the gap at 07:15 UTC, where the 03:15
+// the same rule builds falls: one occurrence, reading as written, listed once.
+// Built in reading order, the rule handed its times on out of order, so each
+// was listed twice, an EXDATE of one was lost, the repeats used up COUNT, and
+// a skipped time past UNTIL ended the walk before an earlier one built later.
+func TestIcalInstancesListEachTimeOfASkippedHourOnce(t *testing.T) {
+	got := ical_test_listed(t, ical_test_events(
+		"UID:pair\r\nDTSTART;TZID=America/New_York:20240309T021500\r\nDURATION:PT5M\r\nRRULE:FREQ=DAILY;BYHOUR=2,3;BYMINUTE=15,45;UNTIL=20240311T000000Z",
+		"UID:positions\r\nDTSTART;TZID=America/New_York:20240309T021500\r\nDURATION:PT5M\r\nRRULE:FREQ=DAILY;BYHOUR=2,3;BYMINUTE=15,45;BYSETPOS=1,2,3,4;UNTIL=20240311T000000Z",
+		"UID:except\r\nDTSTART;TZID=America/New_York:20240310T021500\r\nDURATION:PT5M\r\nRRULE:FREQ=DAILY;BYHOUR=2,3;BYMINUTE=15,45;UNTIL=20240311T000000Z\r\nEXDATE;TZID=America/New_York:20240310T031500",
+		"UID:count\r\nDTSTART;TZID=America/New_York:20240310T013000\r\nDURATION:PT5M\r\nRRULE:FREQ=MINUTELY;INTERVAL=15;COUNT=12\r\nEXDATE;TZID=America/New_York:20240310T031500",
+		"UID:until\r\nDTSTART;TZID=America/New_York:20240310T003000\r\nDURATION:PT5M\r\nRRULE:FREQ=MINUTELY;INTERVAL=50;UNTIL=20240310T070500Z",
+	), time.UTC)
+	want := []string{
+		"count 2024-03-10T06:30:00Z  ",
+		"count 2024-03-10T06:45:00Z  ",
+		"count 2024-03-10T07:00:00Z  ",
+		"count 2024-03-10T07:30:00Z  ",
+		"count 2024-03-10T07:45:00Z  ",
+		"count 2024-03-10T08:00:00Z  ",
+		"count 2024-03-10T08:15:00Z  ",
+		"count 2024-03-10T08:30:00Z  ",
+		"count 2024-03-10T08:45:00Z  ",
+		"count 2024-03-10T09:00:00Z  ",
+		"count 2024-03-10T09:15:00Z  ",
+		"except 2024-03-10T07:45:00Z  ",
+		"pair 2024-03-09T07:15:00Z  ",
+		"pair 2024-03-09T07:45:00Z  ",
+		"pair 2024-03-09T08:15:00Z  ",
+		"pair 2024-03-09T08:45:00Z  ",
+		"pair 2024-03-10T07:15:00Z  ",
+		"pair 2024-03-10T07:45:00Z  ",
+		"positions 2024-03-09T07:15:00Z  ",
+		"positions 2024-03-09T07:45:00Z  ",
+		"positions 2024-03-09T08:15:00Z  ",
+		"positions 2024-03-09T08:45:00Z  ",
+		"positions 2024-03-10T07:15:00Z  ",
+		"positions 2024-03-10T07:45:00Z  ",
+		"until 2024-03-10T05:30:00Z  ",
+		"until 2024-03-10T06:20:00Z  ",
+		"until 2024-03-10T07:00:00Z  ",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A DURATION's days run from the clock reading the occurrence is written at
+// to the same reading days later, placed as a written one is: one the zone
+// skips after the gap. Added by Go's calendar arithmetic, a day from 02:30 on
+// 9 March ended at 01:30 on the 10th, an hour before a DTEND written then,
+// and a day from a start the zone skips ran from 03:30, an hour too long.
+func TestIcalInstancesCountADurationsDaysFromItsReading(t *testing.T) {
+	cal, err := ical_decode(ical_test_events(
+		"UID:before\r\nDTSTART;TZID=America/New_York:20240309T023000\r\nDURATION:P1D",
+		"UID:skipped\r\nDTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:P1D",
+		"UID:daily\r\nDTSTART;TZID=America/New_York:20240308T023000\r\nDURATION:P1D\r\nRRULE:FREQ=DAILY;COUNT=3",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+		instance := value.(map[string]any)
+		got = append(got, fmt.Sprintf("%s %s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339)))
+	}
+	sort.Strings(got)
+	want := []string{
+		"before 2024-03-09T07:30:00Z 2024-03-10T07:30:00Z",
+		"daily 2024-03-08T07:30:00Z 2024-03-09T07:30:00Z",
+		"daily 2024-03-09T07:30:00Z 2024-03-10T07:30:00Z",
+		"daily 2024-03-10T07:30:00Z 2024-03-11T06:30:00Z",
+		"skipped 2024-03-10T07:30:00Z 2024-03-11T06:30:00Z",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// An alarm a day before an occurrence, and a repeat a day after an alarm,
+// fall at the same clock reading that day, placed as a written one is: New
+// York's 02:30 on 10 March 2024 after the gap, at 07:30 UTC, not at 06:30.
+func TestIcalQueryPlacesAnAlarmsDaysAsWritten(t *testing.T) {
+	at := func(hour, minute int) time.Time { return time.Date(2024, 3, 10, hour, minute, 0, 0, time.UTC) }
+	event := func(alarm string) *ical.Calendar {
+		return ical_test_component(t, "VEVENT", "DTSTART;TZID=America/New_York:20240311T023000\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\n"+alarm+"END:VALARM\r\n")
+	}
+	alarm := func(cal *ical.Calendar, from, until time.Time) bool {
+		return ical_test_match(cal, cal.Children[0].Children[0], nil, from, until)
+	}
+	before := event("TRIGGER:-P1D\r\n")
+	if !alarm(before, at(7, 25), at(7, 35)) || alarm(before, at(6, 25), at(6, 35)) {
+		t.Error("THE POINT: an alarm a day before was not at the day's 02:30, after the gap")
+	}
+	repeated := event("TRIGGER:-P2D\r\nREPEAT:1\r\nDURATION:P1D\r\n")
+	if !alarm(repeated, at(7, 25), at(7, 35)) || alarm(repeated, at(6, 25), at(6, 35)) {
+		t.Error("THE POINT: an alarm's repeat a day on was not at the day's 02:30, after the gap")
+	}
+}
+
+// A time-range query counts a DURATION's days from the reading an occurrence
+// is written at, as the listing does: a day from New York's skipped 02:30 on
+// 10 March 2024 ends at 02:30 on the 11th, 06:30 UTC, for an event and a
+// to-do alike. Counted from the 03:30 it is placed at, it ran an hour on.
+func TestIcalQueryCountsADurationsDaysFromItsReading(t *testing.T) {
+	at := func(hour, minute int) time.Time { return time.Date(2024, 3, 11, hour, minute, 0, 0, time.UTC) }
+	for _, name := range []string{"VEVENT", "VTODO"} {
+		cal := ical_test_component(t, name, "DTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:P1D\r\n")
+		comp := cal.Children[0]
+		if !ical_test_match(cal, comp, nil, at(6, 15), at(6, 25)) {
+			t.Errorf("%s: the last minutes before its end did not match", name)
+		}
+		if ical_test_match(cal, comp, nil, at(6, 45), at(7, 15)) {
+			t.Errorf("THE POINT: %s: a range after its end, 02:30 on the 11th, matched", name)
+		}
+	}
+}
+
+// A rule whose every reading its zone skips is handed on as its walk goes: a
+// yearly event at the moment New York's clocks go forward is listed beside an
+// ordinary one, and bounded by its UNTIL, not walked until the steps run out.
+// Held for a reading that exists, none was ever handed on, and one such event
+// spent the calendar's whole budget, so the events after it were lost.
+func TestIcalInstancesListARuleWhoseEveryReadingIsSkipped(t *testing.T) {
+	steps := ical_budget_instances
+	cal, err := ical_decode(ical_test_events(
+		"UID:yearly\r\nDTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:PT15M\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU",
+		"UID:until\r\nDTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:PT15M\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU;UNTIL=20260101T000000Z",
+		"UID:weekly\r\nDTSTART:20250303T090000Z\r\nDURATION:PT15M\r\nRRULE:FREQ=WEEKLY;COUNT=10",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, value := range ical_listing(cal, time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 31, 0, 0, 0, 0, time.UTC), time.UTC, false, &steps) {
+		instance := value.(map[string]any)
+		got = append(got, fmt.Sprintf("%s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339)))
+	}
+	sort.Strings(got)
+	want := []string{
+		"until 2025-03-09T07:30:00Z",
+		"weekly 2025-03-03T09:00:00Z",
+		"weekly 2025-03-10T09:00:00Z",
+		"weekly 2025-03-17T09:00:00Z",
+		"weekly 2025-03-24T09:00:00Z",
+		"yearly 2025-03-09T07:30:00Z",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if steps < ical_budget_instances/2 {
+		t.Errorf("THE POINT: listing used %d of %d steps", ical_budget_instances-steps, ical_budget_instances)
+	}
+}
+
+// A whole-day occurrence whose start its zone does not place at midnight ends
+// its days later at the same time of day, as an all-day override of a timed
+// series is, moved in the series' zone: the ends were at that zone's
+// midnight, or before the start.
+func TestIcalInstancesEndAWholeDayByItsOwnReading(t *testing.T) {
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, finish := range []string{"20240611", "20240610"} {
+		cal, err := ical_decode(ical_test_events(
+			"UID:weekly\r\nDTSTART;TZID=America/New_York:20240603T100000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=4",
+			"UID:weekly\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240610T100000\r\nDTSTART;VALUE=DATE:20240610\r\nDTEND;VALUE=DATE:"+finish,
+		))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range ical_instances(cal, time.Date(2024, 6, 8, 0, 0, 0, 0, time.UTC), time.Date(2024, 6, 30, 0, 0, 0, 0, time.UTC), london, false) {
+			instance := value.(map[string]any)
+			if instance["allday"] != true {
+				continue
+			}
+			length := instance["finish"].(int64) - instance["start"].(int64)
+			want := int64(24 * 3600)
+			if finish == "20240610" {
+				want = 0
+			}
+			if length != want {
+				t.Errorf("THE POINT: DTEND %s: the whole day from %s lasts %ds, want %ds", finish, time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), length, want)
+			}
+		}
+	}
+}
+
+// A CalDAV query counts an override's DURATION from its own start, not from
+// the series' skipped reading at that instant, and answers the same whether
+// the series or the override is tested first.
+func TestIcalQueryCountsAnOverridesDaysFromItsOwnStart(t *testing.T) {
+	at := func(hour, minute int) time.Time { return time.Date(2024, 3, 11, hour, minute, 0, 0, time.UTC) }
+	// Written in UTC, or in the series' zone at the 03:30 the skipped 02:30
+	// is placed at: in either the day ends at 07:30.
+	for _, dtstart := range []string{"DTSTART:20240310T073000Z", "DTSTART;TZID=America/New_York:20240310T033000"} {
+		cal, err := ical_decode(ical_test_events(
+			"UID:q1\r\nDTSTART;TZID=America/New_York:20240309T023000\r\nDURATION:P1D\r\nRRULE:FREQ=DAILY;COUNT=3",
+			"UID:q1\r\nRECURRENCE-ID:20240310T073000Z\r\n"+dtstart+"\r\nDURATION:P1D",
+		))
+		if err != nil {
+			t.Fatal(err)
+		}
+		master, override := cal.Children[0], cal.Children[1]
+		for name, first := range map[string]*ical.Component{"alone": override, "after the series": master} {
+			steps := ical_budget_object
+			q := ical_query_for(cal, &steps, time.UTC)
+			q.matches(first, nil, at(0, 0), at(0, 1))
+			if !q.matches(override, nil, at(6, 45), at(7, 15)) {
+				t.Errorf("THE POINT: %s, tested %s: the override, which ends at 07:30, did not match 06:45 to 07:15", dtstart, name)
+			}
+			if q.matches(override, nil, at(8, 0), at(9, 0)) {
+				t.Errorf("%s, tested %s: the override matched after its end", dtstart, name)
+			}
+		}
+	}
+}
+
+// A query ends a THISANDFUTURE override's moved occurrence where the listing
+// does, counting its DURATION from the reading it is moved to: New York's
+// skipped 02:30 on 10 March 2024, lasting a day, ends at 02:30 on the 11th.
+func TestIcalQueryEndsAMovedOccurrenceFromItsReading(t *testing.T) {
+	cal, err := ical_decode(ical_test_events(
+		"UID:q1\r\nDTSTART;TZID=America/New_York:20240225T013000\r\nDURATION:P1D\r\nRRULE:FREQ=WEEKLY;COUNT=5",
+		"UID:q1\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240303T013000\r\nDTSTART;TZID=America/New_York:20240303T023000\r\nDURATION:P1D",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	override := cal.Children[1]
+	at := func(hour, minute int) time.Time { return time.Date(2024, 3, 11, hour, minute, 0, 0, time.UTC) }
+	if !ical_test_match(cal, override, nil, at(6, 0), at(6, 15)) {
+		t.Error("the moved occurrence's last minutes did not match")
+	}
+	if ical_test_match(cal, override, nil, at(6, 45), at(7, 15)) {
+		t.Error("THE POINT: the query matched after the moved occurrence's end, 06:30")
+	}
+}
+
+// Readings are used only for the occurrence they are the reading of: an RDATE
+// in UTC at the instant of a series' skipped occurrence does not take that
+// occurrence's reading, written in the series' zone, for its own.
+func TestIcalInstancesCountADurationByAReadingOfItsStart(t *testing.T) {
+	cal, err := ical_decode(ical_test_events(
+		"UID:q1\r\nDTSTART;TZID=America/New_York:20240309T023000\r\nDURATION:P1D\r\nRRULE:FREQ=DAILY;COUNT=3\r\nRDATE:20240309T120000Z,20240310T073000Z",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+		instance := value.(map[string]any)
+		start, finish := instance["start"].(int64), instance["finish"].(int64)
+		if length := finish - start; length < 23*3600 || length > 25*3600 {
+			t.Errorf("THE POINT: the day from %s lasts %ds", time.Unix(start, 0).UTC().Format(time.RFC3339), length)
+		}
+	}
+}
+
+// A query ends a whole day with no DTEND as the listing does, at the next
+// midnight its zone places, for an event and a journal entry: Havana skips
+// midnight on 10 March 2024, so the day of the 9th ends at 01:00 there, 05:00
+// UTC, and the 10th's starts then.
+func TestIcalQueryEndsAWholeDayAsTheListingDoes(t *testing.T) {
+	havana, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"VEVENT", "VJOURNAL"} {
+		ninth := ical_test_component(t, name, "DTSTART;VALUE=DATE:20240309\r\n")
+		tenth := ical_test_component(t, name, "DTSTART;VALUE=DATE:20240310\r\n")
+		at := func(day, hour, minute int) time.Time { return time.Date(2024, 3, day, hour, minute, 0, 0, time.UTC) }
+		match := func(cal *ical.Calendar, from, until time.Time) bool {
+			steps := ical_budget_object
+			return ical_query_for(cal, &steps, havana).matches(cal.Children[0], nil, from, until)
+		}
+		if !match(ninth, at(10, 4, 15), at(10, 4, 45)) {
+			t.Errorf("THE POINT: %s of the 9th, which ends at 05:00, did not match 04:15 to 04:45 on the 10th", name)
+		}
+		if match(tenth, at(11, 4, 15), at(11, 4, 45)) {
+			t.Errorf("THE POINT: %s of the 10th, which ends at 04:00, matched 04:15 to 04:45 on the 11th", name)
+		}
+	}
+}
+
+// An alarm's days, and its repeats', run from the clock reading its base is
+// written at: a day before New York's skipped 02:30 on 10 March 2024 is 02:30
+// on the 9th, 07:30 UTC, and a repeat a day after 02:30 on the 10th is 02:30
+// on the 11th, 06:30 UTC, in the query and in the listing.
+func TestIcalAlarmsCountDaysFromTheWrittenReading(t *testing.T) {
+	event := func(start, alarm string) *ical.Calendar {
+		return ical_test_component(t, "VEVENT", "DTSTART;TZID=America/New_York:"+start+"\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\n"+alarm+"END:VALARM\r\n")
+	}
+	before := event("20240310T023000", "TRIGGER:-P1D\r\n")
+	at := func(day, hour, minute int) time.Time { return time.Date(2024, 3, day, hour, minute, 0, 0, time.UTC) }
+	alarm := before.Children[0].Children[0]
+	if !ical_test_match(before, alarm, nil, at(9, 7, 25), at(9, 7, 35)) || ical_test_match(before, alarm, nil, at(9, 8, 25), at(9, 8, 35)) {
+		t.Error("THE POINT: an alarm a day before a skipped 02:30 was not at 02:30 the day before")
+	}
+	listed := ical_instances(before, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, true)
+	if len(listed) != 1 {
+		t.Fatal(listed)
+	}
+	if due := listed[0].(map[string]any)["alarms"].([]any)[0].(map[string]any)["due"]; due != at(9, 7, 30).Unix() {
+		t.Errorf("THE POINT: the listing has the alarm due %v, want %v", due, at(9, 7, 30).Unix())
+	}
+	repeated := event("20240311T023000", "TRIGGER:-P1D\r\nREPEAT:1\r\nDURATION:P1D\r\n")
+	alarm = repeated.Children[0].Children[0]
+	if !ical_test_match(repeated, alarm, nil, at(11, 6, 25), at(11, 6, 35)) || ical_test_match(repeated, alarm, nil, at(11, 7, 25), at(11, 7, 35)) {
+		t.Error("THE POINT: a repeat a day after the skipped 02:30 was not at 02:30 the next day")
+	}
+}
+
+// The shape a client gives a series it cuts at the second of two readings the
+// clocks repeat: the start's reading, which is the first of them, excluded,
+// and the second's instant listed. London's series from the second 01:30 on 27
+// October 2024, the hour the cut was made, lists that instant and the days
+// after it, and no first 01:30.
+func TestIcalInstancesListASeriesCutAtASecondReading(t *testing.T) {
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cal, err := ical_decode(ical_test_events(
+		"UID:cut\r\nDTSTART;TZID=Europe/London:20241027T013000\r\nDURATION:PT1H\r\nRRULE:FREQ=DAILY;UNTIL=20241029T230000Z\r\nEXDATE;TZID=Europe/London:20241027T013000\r\nRDATE:20241027T013000Z",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, value := range ical_instances(cal, time.Date(2024, 10, 20, 0, 0, 0, 0, time.UTC), time.Date(2024, 11, 1, 0, 0, 0, 0, time.UTC), london, false) {
+		instance := value.(map[string]any)
+		got = append(got, fmt.Sprintf("%s %s", time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339)))
+	}
+	sort.Strings(got)
+	want := []string{
+		"2024-10-27T01:30:00Z 2024-10-27T02:30:00Z",
+		"2024-10-28T01:30:00Z 2024-10-28T02:30:00Z",
+		"2024-10-29T01:30:00Z 2024-10-29T02:30:00Z",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// The occurrences a rule names that a client counting them relies on: a start
+// the rule's BYDAY leaves out is neither listed nor counted in COUNT, and a
+// start an EXDATE takes out is still counted, so a COUNT of three lists two.
+func TestIcalInstancesCountOnlyTheStartsARuleGives(t *testing.T) {
+	cal, err := ical_decode(ical_test_events(
+		"UID:other\r\nDTSTART:20240303T090000Z\r\nDURATION:PT15M\r\nRRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3",
+		"UID:excluded\r\nDTSTART:20240304T090000Z\r\nDURATION:PT15M\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20240304T090000Z",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, value := range ical_instances(cal, time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC, false) {
+		instance := value.(map[string]any)
+		got = append(got, fmt.Sprintf("%s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.DateOnly)))
+	}
+	sort.Strings(got)
+	want := []string{
+		"excluded 2024-03-05",
+		"excluded 2024-03-06",
+		"other 2024-03-04",
+		"other 2024-03-11",
+		"other 2024-03-18",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// ical_test_spans lists text's occurrences from from to until, floating times
+// read in loc, as "uid start finish reading date" lines, in UTC.
+func ical_test_spans(t *testing.T, text string, from, until time.Time, loc *time.Location) []string {
+	t.Helper()
+	cal, err := ical_decode(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, value := range ical_instances(cal, from, until, loc, false) {
+		instance := value.(map[string]any)
+		reading, _ := instance["reading"].(string)
+		date, _ := instance["date"].(string)
+		out = append(out, fmt.Sprintf("%s %s %s %s %s", instance["uid"], time.Unix(instance["start"].(int64), 0).UTC().Format(time.RFC3339), time.Unix(instance["finish"].(int64), 0).UTC().Format(time.RFC3339), reading, date))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A repeat with no offset and a day apart is at the next day's written
+// reading: a day after New York's skipped 02:30 on 10 March 2024 is 02:30 on
+// the 11th, 06:30 UTC, for a trigger at the start and one at the end.
+func TestIcalQueryCountsAZeroOffsetAlarmsRepeatsFromTheReading(t *testing.T) {
+	at := func(day, hour, minute int) time.Time { return time.Date(2024, 3, day, hour, minute, 0, 0, time.UTC) }
+	cases := map[string]string{
+		"start": "DTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Now\r\nTRIGGER:PT0S\r\nREPEAT:1\r\nDURATION:P1D\r\nEND:VALARM\r\n",
+		"end":   "DTSTART;TZID=America/New_York:20240309T023000\r\nDURATION:P1D\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Now\r\nTRIGGER;RELATED=END:PT0S\r\nREPEAT:1\r\nDURATION:P1D\r\nEND:VALARM\r\n",
+	}
+	for name, body := range cases {
+		cal := ical_test_component(t, "VEVENT", body)
+		alarm := cal.Children[0].Children[0]
+		if !ical_test_match(cal, alarm, nil, at(11, 6, 25), at(11, 6, 35)) || ical_test_match(cal, alarm, nil, at(11, 7, 25), at(11, 7, 35)) {
+			t.Errorf("THE POINT: %s: the repeat a day after the skipped 02:30 was not at 02:30 the next day", name)
+		}
+	}
+}
+
+// A whole day its zone skips, Apia's 30 December 2011, starts at the first
+// moment after it and has no length; the query finds it where the listing
+// lists it, at that moment, as it finds any occurrence with no length.
+func TestIcalQueryFindsADayItsZoneSkipsWhereTheListingDoes(t *testing.T) {
+	apia, err := time.LoadLocation("Pacific/Apia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"VEVENT", "VJOURNAL"} {
+		cal := ical_test_component(t, name, "DTSTART;VALUE=DATE:20111230\r\n")
+		at := time.Date(2011, 12, 30, 10, 0, 0, 0, time.UTC)
+		steps := ical_budget_object
+		if !ical_query_for(cal, &steps, apia).matches(cal.Children[0], nil, at, at.Add(time.Minute)) {
+			t.Errorf("THE POINT: %s: the skipped day, listed at 10:00, did not match 10:00 to 10:01", name)
+		}
+		if name == "VEVENT" {
+			listed := ical_instances(cal, at.Add(-time.Hour), at.Add(time.Hour), apia, false)
+			if len(listed) != 1 || listed[0].(map[string]any)["start"] != at.Unix() {
+				t.Errorf("the listing does not have the skipped day at 10:00: %v", listed)
+			}
+		}
+	}
+}
+
+// A reading the rule builds but never hands on, past its UNTIL, is no
+// occurrence's: an extra date at that instant, written as it reads, carries no
+// reading and lasts its day from its own 03:30.
+func TestIcalInstancesKeepNoReadingOfAnOccurrenceNeverListed(t *testing.T) {
+	got := ical_test_spans(t, ical_test_events(
+		"UID:q1\r\nDTSTART;TZID=America/New_York:20240309T023000\r\nDURATION:P1D\r\nRRULE:FREQ=DAILY;UNTIL=20240310T070000Z\r\nRDATE;TZID=America/New_York:20240310T033000",
+	), time.Date(2024, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2024, 4, 1, 0, 0, 0, 0, time.UTC), time.UTC)
+	want := []string{
+		"q1 2024-03-09T07:30:00Z 2024-03-10T07:30:00Z  ",
+		"q1 2024-03-10T07:30:00Z 2024-03-11T07:30:00Z  ",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Two values naming one instant, one written at a reading its zone skips and
+// one that reads as written, are one occurrence written at the one that reads
+// as written: it carries no reading and lasts its day from 03:30, in the
+// listing and the query alike, whichever of the start, the rule and an extra
+// date the two are.
+func TestIcalInstancesLetTheValueWrittenAsItReadsWin(t *testing.T) {
+	cases := map[string]string{
+		"start and date": "UID:q1\r\nDTSTART;TZID=America/New_York:20240310T033000\r\nDURATION:P1D\r\nRDATE;TZID=America/New_York:20240310T023000",
+		"rule and date":  "UID:q1\r\nDTSTART;TZID=America/New_York:20240308T033000\r\nDURATION:P1D\r\nRRULE:FREQ=DAILY;COUNT=4\r\nRDATE;TZID=America/New_York:20240310T023000",
+		"date and start": "UID:q1\r\nDTSTART;TZID=America/New_York:20240310T023000\r\nDURATION:P1D\r\nRDATE;TZID=America/New_York:20240310T033000",
+	}
+	at := func(day, hour, minute int) time.Time { return time.Date(2024, 3, day, hour, minute, 0, 0, time.UTC) }
+	for name, body := range cases {
+		text := ical_test_events(body)
+		found := false
+		for _, line := range ical_test_spans(t, text, at(10, 0, 0), at(11, 0, 0), time.UTC) {
+			if !strings.HasPrefix(line, "q1 2024-03-10T") {
+				continue
+			}
+			found = true
+			if line != "q1 2024-03-10T07:30:00Z 2024-03-11T07:30:00Z  " {
+				t.Errorf("THE POINT: %s: listed %q, want the 10th from 07:30 to 07:30, no reading", name, line)
+			}
+		}
+		if !found {
+			t.Errorf("%s: no occurrence on the 10th", name)
+		}
+		cal, err := ical_decode(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ical_test_match(cal, cal.Children[0], nil, at(11, 6, 45), at(11, 7, 15)) {
+			t.Errorf("THE POINT: %s: the query ends the occurrence before 07:15 on the 11th", name)
+		}
+	}
+}
+
+// A whole day lasts the days its dates name, however long a change of clocks
+// makes it: Kwajalein's 30 September 1969 ran 47 hours, and ends at the next
+// day's start, not a day later, written with DTEND, a DURATION or neither.
+func TestIcalInstancesCountAWholeDayByItsDates(t *testing.T) {
+	kwajalein, err := time.LoadLocation("Pacific/Kwajalein")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from, until := time.Date(1969, 9, 28, 0, 0, 0, 0, time.UTC), time.Date(1969, 10, 4, 0, 0, 0, 0, time.UTC)
+	for _, body := range []string{"DTSTART;VALUE=DATE:19690930", "DTSTART;VALUE=DATE:19690930\r\nDTEND;VALUE=DATE:19691001", "DTSTART;VALUE=DATE:19690930\r\nDURATION:P1D"} {
+		got := ical_test_spans(t, ical_test_events("UID:q1\r\n"+body), from, until, kwajalein)
+		if len(got) != 1 || !strings.Contains(got[0], " 1969-10-01T12:00:00Z ") {
+			t.Errorf("THE POINT: %q lists %v, want it to end at 1969-10-01T12:00Z", body, got)
+		}
+		cal, err := ical_decode(ical_test_events("UID:q1\r\n" + body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps := ical_budget_object
+		if ical_query_for(cal, &steps, kwajalein).matches(cal.Children[0], nil, time.Date(1969, 10, 1, 13, 0, 0, 0, time.UTC), time.Date(1969, 10, 1, 14, 0, 0, 0, time.UTC)) {
+			t.Errorf("THE POINT: %q matched the day after its end", body)
+		}
+	}
+}
+
+// An UNTIL without Z bounds the readings a series is built at however far off
+// it is, as one in UTC does: a yearly series until 2400 has its 2350.
+func TestIcalInstancesReachAFarUntil(t *testing.T) {
+	for _, until := range []string{"24001231", "24001231T235959", "24001231T235959Z"} {
+		got := ical_test_spans(t, ical_test_events("UID:q1\r\nDTSTART;TZID=America/New_York:20240310T100000\r\nRRULE:FREQ=YEARLY;UNTIL="+until), time.Date(2350, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2351, 1, 1, 0, 0, 0, 0, time.UTC), time.UTC)
+		if len(got) != 1 {
+			t.Errorf("THE POINT: UNTIL=%s: 2350 lists %v, want one occurrence", until, got)
+		}
+	}
+}
+
+// A whole-day override of a timed series, moved in the series' zone, is
+// dated by its own calendar: for a London reader its occurrence spanning the
+// 17th of June is dated the 17th, not by New York's clock the 16th.
+func TestIcalInstancesDateAMovedWholeDayByItsOwnZone(t *testing.T) {
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ical_test_spans(t, ical_test_events(
+		"UID:weekly\r\nDTSTART;TZID=America/New_York:20240603T100000\r\nDURATION:PT1H\r\nRRULE:FREQ=WEEKLY;COUNT=4",
+		"UID:weekly\r\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/New_York:20240610T100000\r\nDTSTART;VALUE=DATE:20240610\r\nDTEND;VALUE=DATE:20240611",
+	), time.Date(2024, 6, 15, 0, 0, 0, 0, time.UTC), time.Date(2024, 6, 19, 0, 0, 0, 0, time.UTC), london)
+	want := []string{"weekly 2024-06-16T23:00:00Z 2024-06-17T23:00:00Z  2024-06-17"}
+	if !slices.Equal(got, want) {
+		t.Errorf("THE POINT: occurrences\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

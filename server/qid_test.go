@@ -253,6 +253,11 @@ func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
 		{"the search cluster failing", 200, `{"error":{"code":"cirrussearch-backend-error"}}`, false},
 		{"an internal API error", 200, `{"error":{"code":"internal_api_error_DBQueryError"}}`, false},
 		{"an API error not known to be the request's", 200, `{"error":{"code":"something-new"}}`, false},
+		{"the action refused", 200, `{"error":{"code":"badvalue","info":"Unrecognized value for parameter \"action\": wbsearchentities."}}`, false},
+		{"the format refused", 200, `{"error":{"code":"badvalue","info":"Unrecognized value for parameter \"format\": json."}}`, false},
+		{"the limit refused", 200, `{"error":{"code":"badinteger","info":"Invalid value \"10\" for integer parameter \"limit\"."}}`, false},
+		{"an action Wikidata does not know", 200, `{"error":{"code":"unknown_action","info":"Unrecognized value for parameter \"action\": wbsearchentities."}}`, false},
+		{"a format Wikidata does not know", 200, `{"error":{"code":"unknown_format"}}`, false},
 	}
 	for _, c := range unanswered {
 		qid_backoff_until = time.Now().Add(-time.Hour)
@@ -321,7 +326,8 @@ func TestQidSearchTellsNoAnswerFromNoMatch(t *testing.T) {
 	}{
 		{"no match", 200, `{"search":[]}`, 0},
 		{"a match", 200, `{"search":[{"id":"Q388","label":"Linux","description":"kernel"}]}`, 1},
-		{"a parameter Wikidata refuses", 200, `{"error":{"code":"badvalue"}}`, 0},
+		{"the query refused", 200, `{"error":{"code":"paramempty","info":"The \"search\" parameter must be set."}}`, 0},
+		{"the query refused as a value", 200, `{"error":{"code":"badvalue","info":"Unrecognized value for parameter \"search\"."}}`, 0},
 		{"a request Wikidata refuses", 400, "Bad Request", 0},
 		{"a request too long", 414, "URI Too Long", 0},
 	}
@@ -363,8 +369,11 @@ func qid_search_in(t *testing.T, query, lang string) sl.Value {
 // language; a refused language with no base is a refusal like any other.
 func TestQidSearchAsksARegionalLanguageInItsBase(t *testing.T) {
 	qid_cache_setup(t)
-	previous_until, previous_last := qid_backoff_until, qid_rate_last
-	t.Cleanup(func() { qid_backoff_until, qid_rate_last = previous_until, previous_last })
+	previous_until, previous_last, previous_refused := qid_backoff_until, qid_rate_last, qid_refused_languages
+	t.Cleanup(func() {
+		qid_backoff_until, qid_rate_last, qid_refused_languages = previous_until, previous_last, previous_refused
+	})
+	qid_refused_languages = map[string]bool{}
 	qid_backoff_until = time.Now().Add(-time.Hour)
 
 	var asked []string
@@ -391,6 +400,16 @@ func TestQidSearchAsksARegionalLanguageInItsBase(t *testing.T) {
 	}
 	if have, _ := qid_db().exists("select 1 from qid_searches where query='Linux' and lang='es-ar' and results!='[]'"); !have {
 		t.Error("the answer in es was not kept for es-ar, so every search asks twice")
+	}
+
+	// Another term in es-ar asks es at once: Wikidata is not asked for es-ar
+	// again only to refuse it.
+	asked = nil
+	if value := qid_search_in(t, "Python", "es-ar"); value == sl.None {
+		t.Errorf("a second search in es-ar answered None")
+	}
+	if len(asked) != 1 || asked[0] != "es" {
+		t.Errorf("a second search in es-ar asked %v, want es alone", asked)
 	}
 
 	asked = nil
@@ -490,6 +509,45 @@ func TestQidLookupAsksForTheLabelsItCanUse(t *testing.T) {
 	for lang, want := range cases {
 		if got := strings.Join(qid_languages(lang), "|"); got != strings.Join(want, "|") {
 			t.Errorf("qid_languages(%q) = %s, want %s", lang, got, strings.Join(want, "|"))
+		}
+	}
+}
+
+// TestQidBackoffHonoursRetryAfterUpToItsLongest: a Retry-After is honoured,
+// but no longer than the longest backoff: a day's would outlast the patience
+// of what waits on Wikidata, and give it all up as no match.
+func TestQidBackoffHonoursRetryAfterUpToItsLongest(t *testing.T) {
+	qid_cache_setup(t)
+	previous_until, previous_last, previous_current := qid_backoff_until, qid_rate_last, qid_backoff_cur
+	t.Cleanup(func() {
+		qid_backoff_until, qid_rate_last, qid_backoff_cur = previous_until, previous_last, previous_current
+	})
+	retry := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", retry)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	previous := qid_endpoint
+	qid_endpoint = server.URL
+	t.Cleanup(func() { qid_endpoint = previous; server.Close() })
+
+	cases := []struct {
+		retry string
+		want  time.Duration
+	}{
+		{"120", 120 * time.Second},
+		{"86400", qid_backoff_maximum},
+		{"9223372036854775807", qid_backoff_maximum},
+	}
+	for _, c := range cases {
+		retry = c.retry
+		qid_backoff_until = time.Now().Add(-time.Hour)
+		qid_backoff_cur = qid_backoff_base
+		before := time.Now()
+		qid_search_one(t, "retry after "+c.retry)
+		got := qid_backoff_until.Sub(before)
+		if got < c.want-5*time.Second || got > c.want+5*time.Second {
+			t.Errorf("a Retry-After of %s backed off for %v, want %v", c.retry, got, c.want)
 		}
 	}
 }

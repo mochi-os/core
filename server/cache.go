@@ -58,9 +58,11 @@ const cache_grace = time.Hour
 // cache_total is the running byte total of the apps namespace, so admission
 // does not walk the tree on every write, and cache_visitors what the anonymous
 // folder weighs (cache_weight), charged as entries are written there; neither
-// is ever less than what is held. Negative means not yet measured; every walk
-// replaces both with what it measured, plus what writes charged while it ran
-// (cache_walk), which it may not have seen, so drift cannot outlive an hour.
+// is less than what is held, but for the bytes a resumed append's partial held
+// before the walk that left it out (cache_trim_to), which the next walk after
+// the append counts. Negative means not yet measured; every walk replaces both
+// with what it measured, plus what writes charged while it ran (cache_walk),
+// which it may not have seen, so drift cannot outlive an hour.
 var (
 	cache_total_lock sync.Mutex
 	cache_total      int64 = -1
@@ -71,9 +73,10 @@ var (
 // that sets the figures ran: the bytes added and the anonymous weight. Deletes
 // are not gathered, so the figures it leaves can only run ahead of what is held.
 var cache_walk struct {
-	running  bool
-	total    int64
-	visitors int64
+	running    bool
+	generation int64
+	total      int64
+	visitors   int64
 }
 
 // cache_shedding lets one walk trim the namespace at a time. Two at once each
@@ -553,10 +556,12 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 	// go and its entry is in place - deferred ahead of the release, so they run
 	// after it. Admitted while held, an eviction they set off would leave the
 	// entry out of the total it then sets.
+	// Charged to the entry where it ends: its destination once moved there.
 	var delta int64
+	charged := path
 	defer func() {
 		if delta > 0 {
-			cache_charge(path, delta, delta)
+			cache_charge(charged, delta, delta)
 		} else if delta != 0 {
 			cache_admit(delta)
 		}
@@ -654,6 +659,7 @@ func cache_append_file(path string, reader io.Reader, offset int64, limit int64,
 		if err != nil {
 			return unfinished(err)
 		}
+		charged = destination
 	case written >= limit:
 		if os.Remove(path) == nil {
 			delta -= total
@@ -1164,8 +1170,10 @@ type cache_entry struct {
 // cache_trim removes entries, least recently used first, until those left weigh
 // no more than limit, and returns the bytes it removed. Entries whose key holds
 // more than share go before any other. One already gone since the walk - an
-// app's delete, or a shed before this one - counts as removed: still counted,
-// it would have others removed in its place.
+// app's delete, a shed before this one, a partial moved to its destination -
+// counts against limit as removed, so no other is removed in its place, but
+// not as freed: whoever removed or moved it accounts for its bytes, and the
+// total may only run ahead of what is held.
 func cache_trim(entries []*cache_entry, limit int64, share int64, key func(*cache_entry) string, weight func(*cache_entry) int64) int64 {
 	var sum, freed int64
 	holds := map[string]int64{}
@@ -1187,7 +1195,8 @@ func cache_trim(entries []*cache_entry, limit int64, share int64, key func(*cach
 			if e.gone || over && holds[key(e)] <= share {
 				continue
 			}
-			if !cache_remove_unheld(e.path) {
+			removed := cache_remove_unheld(e.path)
+			if !removed {
 				if _, err := os.Lstat(e.path); !errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
@@ -1195,7 +1204,9 @@ func cache_trim(entries []*cache_entry, limit int64, share int64, key func(*cach
 			e.gone = true
 			sum -= weight(e)
 			holds[key(e)] -= weight(e)
-			freed += e.size
+			if removed {
+				freed += e.size
+			}
 		}
 	}
 	return freed
@@ -1224,8 +1235,10 @@ func cache_trim_to(target int64, ceiling int64) int64 {
 	holders, apps := map[string]bool{}, map[string]bool{}
 	cache_walk_begin()
 	// A partial an append is filling is a transfer in flight: neither counted
-	// nor a candidate, since deleting it would break the transfer writing it.
-	// Each removal judges it again, as an append may have begun since.
+	// nor a candidate, since deleting it would break the transfer writing it,
+	// and one counted past the budget would have every write walk the tree
+	// while it lasts. Each removal judges it again, as an append may have
+	// begun since.
 	held := cache_held_paths()
 	filepath.Walk(root, func(path string, information os.FileInfo, err error) error {
 		if err != nil || information.IsDir() || cache_transient(path, information.ModTime()) {
@@ -1277,6 +1290,7 @@ func cache_trim_to(target int64, ceiling int64) int64 {
 func cache_walk_begin() {
 	cache_total_lock.Lock()
 	cache_walk.running, cache_walk.total, cache_walk.visitors = true, 0, 0
+	cache_walk.generation++
 	cache_total_lock.Unlock()
 }
 
@@ -1306,7 +1320,8 @@ func cache_total_set(total int64) {
 
 // cache_measure walks the apps namespace and returns its byte total, to seed
 // the running total on the first admission, and records what the anonymous
-// folder weighs. Called with cache_total_lock held, or by a test.
+// folder weighs. A partial an append holds is left out, as a walk leaves it.
+// Called with cache_total_lock held, or by a test.
 func cache_measure() int64 {
 	var total, visitors int64
 	held := cache_held_paths()
@@ -1364,9 +1379,13 @@ func cache_charge(path string, delta int64, size int64) {
 			cache_visitors += weight
 		}
 	}
+	// The walk a charge is gathered into, so a drop can take it back out of
+	// that walk and no later one.
+	gathered := int64(-1)
 	if cache_walk.running {
 		cache_walk.total += max(delta, 0)
 		cache_walk.visitors += weight
+		gathered = cache_walk.generation
 	}
 	over := cache_total > cache_budget || visitor && cache_visitors > cache_budget/cache_anonymous_divisor
 	// What users hold, at the least: the folder's weight is never less than
@@ -1386,6 +1405,12 @@ func cache_charge(path string, delta int64, size int64) {
 			}
 			if cache_visitors >= 0 {
 				cache_visitors -= cache_weight(information.Size())
+			}
+			// A walk still running would otherwise add the dropped write back
+			// as it records its figures.
+			if cache_walk.running && cache_walk.generation == gathered {
+				cache_walk.total -= max(delta, 0)
+				cache_walk.visitors -= weight
 			}
 			cache_total_lock.Unlock()
 			return

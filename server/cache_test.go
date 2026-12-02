@@ -219,8 +219,8 @@ func TestCacheTrimCountsAnEntryAlreadyGone(t *testing.T) {
 	if _, err := os.Stat(entries[1].path); err != nil {
 		t.Error("THE POINT: the entry already gone was not counted, so the next oldest was removed in its place")
 	}
-	if freed != 10 {
-		t.Errorf("CONTROL: the trim freed %d bytes, want the 10 of the entry already gone", freed)
+	if freed != 0 {
+		t.Errorf("THE POINT: the trim counted %d bytes of an entry it did not remove as freed: whoever removed or moved it accounts for them, so the total fell below what is held", freed)
 	}
 }
 
@@ -277,9 +277,69 @@ func TestCacheVisitorEntryLetGoWhileUsersFillTheHeadroom(t *testing.T) {
 	}
 }
 
+// TestCacheDropTakenBackFromTheWalk: a visitor's write let go at once while a
+// walk runs is taken back out of what the walk gathers, so the walk does not
+// record bytes that are gone.
+func TestCacheDropTakenBackFromTheWalk(t *testing.T) {
+	cache_flood_setup(t, 100)
+	now := time.Now()
+	for i := 0; i < 92; i++ {
+		cache_test_write(t, "user", "app", "entry"+strconv.Itoa(i), int(cache_block), now.Add(-time.Hour-time.Duration(i)*time.Second))
+	}
+	for i := 0; i < 8; i++ {
+		cache_test_write(t, cache_anonymous, "people", "old"+strconv.Itoa(i), int(cache_block), now.Add(-time.Hour))
+	}
+	cache_admit(0)
+	cache_walk_begin()
+	path := filepath.Join(cache_dir, "apps", cache_anonymous, "people", "crosses")
+	if _, err := cache_write_file(path, bytes.NewReader(make([]byte, cache_block))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("CONTROL: the visitor's write that crossed the budget is kept")
+	}
+	cache_walk_end(100*cache_block, 8*cache_block)
+	cache_total_lock.Lock()
+	total := cache_total
+	cache_total_lock.Unlock()
+	if total != 100*cache_block {
+		t.Errorf("THE POINT: the walk recorded %d bytes, want the %d it measured: the dropped write was added back", total, 100*cache_block)
+	}
+}
+
+// TestCacheAppendChargedAtItsDestination: an append moved to its destination
+// is charged there, so a visitor's finished append is let go at once while
+// users fill the headroom, as a written entry is, rather than walking the
+// tree for it.
+func TestCacheAppendChargedAtItsDestination(t *testing.T) {
+	cache_flood_setup(t, 100)
+	now := time.Now()
+	for i := 0; i < 92; i++ {
+		cache_test_write(t, "user", "app", "entry"+strconv.Itoa(i), int(cache_block), now.Add(-time.Hour-time.Duration(i)*time.Second))
+	}
+	for i := 0; i < 7; i++ {
+		cache_test_write(t, cache_anonymous, "people", "old"+strconv.Itoa(i), int(cache_block), now.Add(-time.Hour))
+	}
+	cache_admit(0)
+	folder := filepath.Join(cache_dir, "apps", cache_anonymous, "people")
+	partial, destination := filepath.Join(folder, "partial"), filepath.Join(folder, "done")
+	content := make([]byte, 2*cache_block)
+	if _, err := cache_append_file(partial, bytes.NewReader(content), 0, int64(len(content))+1, destination, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(destination); err == nil {
+		t.Error("CONTROL: the finished append that crossed the budget is kept")
+	}
+	if kept := cache_flood_count(cache_anonymous, "people"); kept != 7 {
+		t.Errorf("THE POINT: the anonymous folder keeps %d entries, want its 7 older ones: a walk emptied it for one append", kept)
+	}
+}
+
 // TestCacheShedSparesUsersWithinTheBudget: a user's write that puts the whole
 // over the budget, with users alone still within it, sheds the visitors'
-// entries and none of the users'.
+// entries and none of the users'. It pins that the shed's single walk decides
+// users' trim on what users hold, not on the total it measured: the two-pass
+// shed before it got this case right too.
 func TestCacheShedSparesUsersWithinTheBudget(t *testing.T) {
 	cache_flood_setup(t, 100)
 	now := time.Now()

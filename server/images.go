@@ -648,8 +648,7 @@ func variant_made(source string, kind string, destinations []string, modified ti
 	// accounts for them itself, less the stale entries it replaced. Once, by the
 	// render that wrote them, not by each caller that waited on it.
 	if information, err := os.Stat(result); err == nil {
-		cache_admit(information.Size() - previous)
-		cache_visit(result, information.Size())
+		cache_charge(result, information.Size()-previous, information.Size())
 	}
 	flight.made = index
 	return index

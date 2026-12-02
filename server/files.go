@@ -1397,8 +1397,7 @@ func api_archive_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 			if information, err := os.Stat(cache_path); err == nil {
 				size = information.Size()
 			}
-			cache_admit(size - cache_previous)
-			cache_visit(cache_path, size)
+			cache_charge(cache_path, size-cache_previous, size)
 		}()
 	}
 

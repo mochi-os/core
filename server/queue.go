@@ -2257,10 +2257,17 @@ func queue_send_self_loop_fast(q *QueueEntry) (busy bool) {
 // queued announcement with it (directory_unqueue), and one it could not remove,
 // or one queued as the withdrawal was made (directory_publish), ends here
 // unsent. That is judged, and the announcement sent, under directory_listing,
-// so before the withdrawal or not at all.
+// so before the withdrawal or not at all. The lock is not waited for: a holder
+// may wait on directory.db, and queue_process's pass waits for every row it
+// sends, so one finding it held is put off a moment, its attempts uncounted.
 func queue_send_broadcast(q *QueueEntry) bool {
 	if q.Service == "directory" && q.Event == "publish" {
-		directory_listing.Lock()
+		if !directory_listing.TryLock() {
+			if err := db_open("db/queue.db").exec_e("update queue set next_retry=? where id=? and status='pending'", now()+queue_busy_defer, q.ID); err != nil {
+				info("Queue unable to put off the directory announcement %q: %v", q.ID, err)
+			}
+			return false
+		}
 		defer directory_listing.Unlock()
 		public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", q.FromEntity)
 		if err != nil {

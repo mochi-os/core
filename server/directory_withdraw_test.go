@@ -943,7 +943,7 @@ func TestDirectoryGhostsNeverHoldBackAWithdrawal(t *testing.T) {
 	}
 
 	// One recorded as a ghost's turn comes goes ahead of it still.
-	if !directory_ghost_add(withdraw_test_entity(t)) {
+	if !directory_ghost_add(withdraw_test_entity(t), now()) {
 		t.Fatal("CONTROL: a fresh ghost was refused")
 	}
 	db := db_open("db/directory.db")
@@ -971,7 +971,7 @@ func TestDirectoryGhostsAreBounded(t *testing.T) {
 	entities := withdrawals_test_entities(t, 1)
 	network := withdrawals_test_stand_in(t)
 	for i := range directory_ghosts_maximum {
-		if !directory_ghost_add(entity_locate_id("ghost", i)) {
+		if !directory_ghost_add(entity_locate_id("ghost", i), now()) {
 			t.Fatalf("CONTROL: ghost %d of %d refused", i, directory_ghosts_maximum)
 		}
 	}
@@ -1002,13 +1002,13 @@ func TestDirectoryGhostsAreBounded(t *testing.T) {
 	}
 
 	ghosts_test_fresh(t)
-	directory_ghost_add(entities[0].ID)
+	directory_ghost_add(entities[0].ID, now())
 	directory_create(&entities[0])
 	if left := ghosts_test_waiting(); len(left) != 0 {
 		t.Errorf("THE POINT: an entity listed again keeps its ghost: %v", left)
 	}
 	rate_limit_entry_withdraw.reset(entities[0].ID)
-	if !directory_ghost_add(entities[0].ID) {
+	if !directory_ghost_add(entities[0].ID, now()) {
 		t.Fatal("CONTROL: a ghost was refused")
 	}
 	directory_withdrawals_send()
@@ -1042,6 +1042,89 @@ func TestDirectoryEchoOfAWithdrawalWaiting(t *testing.T) {
 	entry_ghost(row, "sync")
 	if spent := entity_locate_spent(rate_limit_entry_withdraw, private.ID); spent != 1 {
 		t.Errorf("CONTROL: an echo of a row newer than the withdrawal waiting spent %d turns, want 1", spent)
+	}
+}
+
+// TestDirectoryEchoAheadIsCovered: a withdrawal an echo made carried now, or
+// this host's own row's seen, never the echoed row's, so a row laid ahead of
+// now (a relisting in the second of a withdrawal, a clock since set back) was
+// deleted on none of the peers holding it, while its entity's turn for the
+// hour went; and a ghost waiting kept the time it was added at whatever was
+// echoed after. The time goes no further ahead than peers take a row.
+func TestDirectoryEchoAheadIsCovered(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 1)
+	withdrawals_test_stand_in(t)
+	ghosts_test_fresh(t)
+	private := &entities[0]
+	if err := entity_privacy_set(private, "private"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_open("db/directory.db")
+	db.exec("delete from withdrawals")
+	_, echo := test_identity(t)
+	row := withdraw_test_row(t, private.ID, echo)
+	row.Seen = now() + 600
+	entry_ghost(row, "sync")
+	if at := db.integer64("select time from withdrawals where entity=?", private.ID); at < row.Seen {
+		t.Errorf("THE POINT: the withdrawal of a held entity's echo seen at %d carries %d, before the row", row.Seen, at)
+	}
+
+	ghost_time := func(entity string) int64 {
+		directory_listing.Lock()
+		defer directory_listing.Unlock()
+		for _, ghost := range directory_ghosts {
+			if ghost.entity == entity {
+				return ghost.time
+			}
+		}
+		return 0
+	}
+	minted, key := withdraw_test_signer(t)
+	echoed := withdraw_test_row(t, minted, key)
+	echoed.Seen = now() + 600
+	entry_ghost(echoed, "sync")
+	if at := ghost_time(minted); at < echoed.Seen {
+		t.Errorf("THE POINT: the ghost of an echo seen at %d carries %d, before the row", echoed.Seen, at)
+	}
+	echoed.Seen = now() + 900
+	entry_ghost(echoed, "sync")
+	if at := ghost_time(minted); at < echoed.Seen {
+		t.Errorf("THE POINT: a ghost waiting kept %d past a later echo seen at %d", at, echoed.Seen)
+	}
+	if spent := entity_locate_spent(rate_limit_entry_ghosts, "server"); spent != 1 {
+		t.Errorf("a later echo of a ghost waiting spent %d of the server's budget, want the first echo's 1", spent)
+	}
+	echoed.Seen = now() + 3*entry_seen_ahead
+	entry_ghost(echoed, "sync")
+	if at := ghost_time(minted); at > now()+entry_seen_ahead {
+		t.Errorf("a ghost carries %d, further ahead than peers take a row", at-now())
+	}
+}
+
+// TestDirectoryGhostWithItsTurnSpent: a ghost whose entity had its turn this
+// hour does not wait, and gives back the server's budget it took.
+func TestDirectoryGhostWithItsTurnSpent(t *testing.T) {
+	setup_directory_test(t)
+	setup_queue_test_schema()
+	withdrawals_test_stand_in(t)
+	ghosts_test_fresh(t)
+	minted, key := withdraw_test_signer(t)
+	if !rate_limit_entry_withdraw.allow(minted) {
+		t.Fatal("CONTROL: a fresh entity had no turn")
+	}
+	entry_store(withdraw_test_row(t, minted, key), "sync")
+	if left := ghosts_test_waiting(); len(left) != 0 {
+		t.Errorf("THE POINT: a ghost waits whose entity's turn was spent: %v", left)
+	}
+	if spent := entity_locate_spent(rate_limit_entry_ghosts, "server"); spent != 0 {
+		t.Errorf("THE POINT: a ghost refused for its spent turn kept %d of the server's budget", spent)
+	}
+	other, other_key := withdraw_test_signer(t)
+	entry_store(withdraw_test_row(t, other, other_key), "sync")
+	if left := ghosts_test_waiting(); len(left) != 1 {
+		t.Errorf("CONTROL: a fresh entity's ghost does not wait: %v", left)
 	}
 }
 
@@ -1341,5 +1424,51 @@ func TestQueueDropsAPublishNoLongerPublic(t *testing.T) {
 	q.Service, q.Event = "feeds", "post"
 	if queue_send_broadcast(&q) {
 		t.Error("CONTROL: another broadcast of the private entity's was settled unsent")
+	}
+}
+
+// TestQueuePutsOffAPublishWhileTheListingIsHeld: a directory publish waited
+// for directory_listing, and queue_process's pass waits for every row it
+// sends, so a holder waiting on directory.db held up every peer's sends. One
+// finding the listing held is put off a moment instead, its attempts
+// uncounted, and goes as before once the listing is free.
+func TestQueuePutsOffAPublishWhileTheListingIsHeld(t *testing.T) {
+	setup_directory_test(t)
+	queue := setup_queue_test_schema()
+	entities := withdrawals_test_entities(t, 1)
+	withdrawals_test_stand_in(t)
+	e := &entities[0]
+	if err := entity_name_set(e, "Renamed"); err != nil {
+		t.Fatal(err)
+	}
+	var q QueueEntry
+	if !queue.scan(&q, "select id, type, target, from_entity, to_entity, service, event, content from queue where from_entity=?", e.ID) {
+		t.Fatal("CONTROL: no publish queued")
+	}
+	attempts := queue.integer("select attempts from queue where id=?", q.ID)
+
+	directory_listing.Lock()
+	done := make(chan bool, 1)
+	go func() { done <- queue_send_broadcast(&q) }()
+	select {
+	case sent := <-done:
+		directory_listing.Unlock()
+		if sent {
+			t.Error("THE POINT: a publish was settled while the listing was held")
+		}
+	case <-time.After(5 * time.Second):
+		directory_listing.Unlock()
+		<-done
+		t.Fatal("THE POINT: a publish waited for the listing")
+	}
+	if queue_untouched(q.ID) {
+		t.Error("THE POINT: the publish put off is due again at once, for the pass to count a failure")
+	}
+	if n := queue.integer("select attempts from queue where id=? and status='pending'", q.ID); n != attempts {
+		t.Errorf("the publish put off has %d attempts, want %d", n, attempts)
+	}
+	db_open("db/users.db").exec("update entities set privacy='private' where id=?", e.ID)
+	if !queue_send_broadcast(&q) {
+		t.Error("CONTROL: with the listing free, a private entity's publish is kept")
 	}
 }

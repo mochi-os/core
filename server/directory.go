@@ -157,6 +157,14 @@ func entry_store(en *Entry, source string) bool {
 // a host whose clock runs ahead (entry_store).
 const entry_seen_ahead = 3600
 
+// entry_withdrawal_time is the time a withdrawal made now carries to cover a
+// row seen at seen: now, or the row's seen where that is later, no further
+// ahead than peers take a row (entry_seen_ahead).
+func entry_withdrawal_time(seen int64) int64 {
+	t := now()
+	return max(t, min(seen, t+entry_seen_ahead))
+}
+
 // entry_ghost withdraws a verified row naming this host that came back to it,
 // for an entity it does not list. One whose entity is held here as private, or
 // that this host's own row still lists, is this host's own to withdraw and no
@@ -168,7 +176,11 @@ const entry_seen_ahead = 3600
 // within a budget for all of them (rate_limit_entry_ghosts). One past the
 // budget is dropped: it comes back only with a later sync whose window still
 // covers the row, and otherwise ages out on the peers holding it. Nothing is
-// spent on an entity whose withdrawal is already waiting and covers the row.
+// spent on an entity whose withdrawal is already waiting and covers the row,
+// and a ghost waiting for one takes the row's seen where that is later. Every
+// withdrawal made here covers the echoed row's seen, so one laid ahead of now
+// (a relisting in the second of a withdrawal, a clock since set back) is
+// deleted on the peers holding it rather than left with the hour's turn spent.
 func entry_ghost(en *Entry, source string) {
 	held, err := db_open("db/users.db").row("select privacy from entities where id=?", en.Entity)
 	if err != nil {
@@ -198,8 +210,12 @@ func entry_ghost(en *Entry, source string) {
 			// Not entry_delete_self: the pubsub loop comes here, and waits on
 			// no queue.db. A publish still queued is dropped when its turn
 			// comes (queue_send_broadcast).
-			entry_withdraw(en.Entity)
+			entry_withdraw(en.Entity, en.Seen)
 		}
+		return
+	}
+	when := entry_withdrawal_time(en.Seen)
+	if directory_ghost_raise(en.Entity, when) {
 		return
 	}
 	// The server's budget first, and the entity's turn only for one that
@@ -208,7 +224,7 @@ func entry_ghost(en *Entry, source string) {
 	if !rate_limit_entry_ghosts.allow("server") {
 		return
 	}
-	if !directory_ghost_add(en.Entity) {
+	if !directory_ghost_add(en.Entity, when) {
 		rate_limit_entry_ghosts.refund("server")
 		return
 	}
@@ -369,12 +385,13 @@ var directory_ghosts []directory_ghost
 // peers are up to send to: ten minutes of rate_limit_entry_ghosts.
 const directory_ghosts_maximum = 600
 
-// directory_ghost_add has an entity's withdrawal wait behind this host's own,
-// taking the entity's turn for the hour (rate_limit_entry_withdraw) and waking
-// the sender. Reports whether it was added: false when it waits already, when
-// as many as may wait do, or when its turn is spent. The turn is asked for
-// last, so one refused for room leaves the limiter no key.
-func directory_ghost_add(entity string) bool {
+// directory_ghost_add has an entity's withdrawal, carrying when, wait behind
+// this host's own, taking the entity's turn for the hour
+// (rate_limit_entry_withdraw) and waking the sender. Reports whether it was
+// added: false when it waits already, when as many as may wait do, or when its
+// turn is spent. The turn is asked for last, so one refused for room leaves the
+// limiter no key.
+func directory_ghost_add(entity string, when int64) bool {
 	directory_listing.Lock()
 	defer directory_listing.Unlock()
 	for _, ghost := range directory_ghosts {
@@ -385,9 +402,24 @@ func directory_ghost_add(entity string) bool {
 	if len(directory_ghosts) >= directory_ghosts_maximum || !rate_limit_entry_withdraw.allow(entity) {
 		return false
 	}
-	directory_ghosts = append(directory_ghosts, directory_ghost{entity, now()})
+	directory_ghosts = append(directory_ghosts, directory_ghost{entity, when})
 	directory_withdrawals_wake()
 	return true
+}
+
+// directory_ghost_raise has an entity's waiting ghost carry when, where that
+// is later than its own time, so it covers a row echoed since it was added.
+// Reports whether one waits.
+func directory_ghost_raise(entity string, when int64) bool {
+	directory_listing.Lock()
+	defer directory_listing.Unlock()
+	for i := range directory_ghosts {
+		if directory_ghosts[i].entity == entity {
+			directory_ghosts[i].time = max(directory_ghosts[i].time, when)
+			return true
+		}
+	}
+	return false
 }
 
 // directory_ghost_remove drops an entity's waiting ghost: the entity is listed
@@ -588,7 +620,7 @@ var directory_pause = time.Sleep
 // (directory_withdraw_orphans).
 func entry_delete_self(entity string) {
 	directory_unqueue(entity)
-	entry_withdraw(entity)
+	entry_withdraw(entity, 0)
 }
 
 // directory_unqueue removes the publishes of this host's row for an entity
@@ -625,9 +657,10 @@ func directory_unqueue(entity string) {
 // directory_republish_rate (directory_withdrawals_send), so a caller deleting
 // many entities never waits on the pace. The record is written with the row's
 // removal, and stays until its withdrawal goes out, so one a stop cuts short
-// goes out after the next start. The withdrawal takes the time it was recorded, or the row's seen
-// where that is later (a row laid past a withdrawal of the same second,
-// directory_lay), or that of a withdrawal already waiting: it deletes the
+// goes out after the next start. The withdrawal takes the time it was
+// recorded, or the latest of the row's seen (a row laid past a withdrawal of
+// the same second, directory_lay), that of a withdrawal already waiting and
+// floor (an echoed row's seen, entry_ghost) where that is later: it deletes the
 // copies peers hold of a row this host listed before then, and none listed
 // after. A seen a clock since set back left further ahead than any peer takes
 // is on none of them, and counts no further than they take.
@@ -636,7 +669,7 @@ func directory_unqueue(entity string) {
 // may have been restored or made public, and its row laid again, since it
 // looked: so the entity is read again here, under directory_listing, and one
 // that is public is left listed, with nothing recorded.
-func entry_withdraw(entity string) {
+func entry_withdraw(entity string, floor int64) {
 	directory_listing.Lock()
 	defer directory_listing.Unlock()
 	public, err := db_open("db/users.db").exists("select 1 from entities where id=? and privacy='public'", entity)
@@ -655,8 +688,8 @@ func entry_withdraw(entity string) {
 	t := now()
 	_, err = tx.Exec(`replace into withdrawals (entity, time) values (?, max(?, min(?, max(
 		coalesce((select seen from entries where entity=? and peer=?), 0),
-		coalesce((select time from withdrawals where entity=?), 0)))))`,
-		entity, t, t+entry_seen_ahead, entity, net_id, entity)
+		coalesce((select time from withdrawals where entity=?), 0), ?))))`,
+		entity, t, t+entry_seen_ahead, entity, net_id, entity, floor)
 	must(err)
 	_, err = tx.Exec("delete from entries where entity=? and peer=?", entity, net_id)
 	must(err)

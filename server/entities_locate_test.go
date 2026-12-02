@@ -760,6 +760,47 @@ func TestDirectoryGetLeavesALearnedEntityUnasked(t *testing.T) {
 	}
 }
 
+// TestRemoteDialToALearnedPeerAsksNothing: a call naming an entity as the peer
+// to reach resolved it from the public directory alone, so a private friend
+// only the user's learned rows place was not found, and the network was asked
+// for them: an ask no host answers, which spent the user's share and told every
+// server the friend's id.
+func TestRemoteDialToALearnedPeerAsksNothing(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	setup_directory_test_schema()
+	asked, _ := entity_locate_test(t)
+	users := db_open("db/users.db")
+	identity := entity_locate_id("identity", 0)
+	users.exec("insert into users (uid, username) values ('first', 'first@example.com')")
+	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'first', 'person', 'First')", identity, fingerprint(identity))
+	user := &User{UID: "first", Identity: &Entity{ID: identity}}
+	friend, unknown := entity_locate_id("friend", 0), entity_locate_id("unknown", 0)
+	directory_user_learn(user, friend, "12D3KooWFriendPeer")
+	if len(directory_user_peers(user, friend)) != 1 {
+		t.Fatal("CONTROL: the friend was not learned")
+	}
+
+	for _, id := range []string{friend, unknown} {
+		entity_locate_second()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err := remote_dial(ctx, identity, id, id)
+		cancel()
+		if err == nil {
+			t.Fatalf("CONTROL: %q was reached with no peer to reach it at", id)
+		}
+		if id == friend && err.Error() == "entity not found in directory" {
+			t.Error("THE POINT: a peer the user's learned rows place was not found")
+		}
+	}
+	if asked[friend] != 0 {
+		t.Errorf("THE POINT: the network was asked %d times for a peer the user's learned rows place", asked[friend])
+	}
+	if asked[unknown] != 1 {
+		t.Errorf("CONTROL: the network was asked %d times for a peer nothing places, want 1", asked[unknown])
+	}
+}
+
 // TestBridgeAvatarAsksNothing: a chat's event handler seats a member its
 // sender chose, whose stand-in's avatar was fetched by a dial that asked the
 // network for an unplaced member, charged to the recipient: adding and

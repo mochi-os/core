@@ -265,13 +265,17 @@ func remote_quiet(ctx context.Context) bool {
 func remote_dial(ctx context.Context, from string, entity_id string, peer string) (string, error) {
 	if peer != "" {
 		// If peer is an entity ID, resolve it first (single shot —
-		// caller asked for that specific entity's location). A request to the
-		// network for it is charged to the user the call is made for.
+		// caller asked for that specific entity's location), from the public
+		// directory and then the calling user's learned rows, which alone
+		// place a private friend. One neither places is asked after on the
+		// network, charged to the user the call is made for.
 		if valid(peer, "entity") {
-			if remote_quiet(ctx) {
-				peer = entity_placed(peer)
-			} else {
-				peer = entity_peer(peer, entity_caller(from))
+			named := peer
+			peer = ""
+			if peers := entity_peers_failover_for(from, named); len(peers) > 0 {
+				peer = peers[0]
+			} else if !remote_quiet(ctx) {
+				entity_locate(named, entity_caller(from))
 			}
 			if peer == "" {
 				return "", fmt.Errorf("entity not found in directory")

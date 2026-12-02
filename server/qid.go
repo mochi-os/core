@@ -40,6 +40,8 @@ const (
 	// The longest search worth asking, in characters: no Wikidata label is
 	// longer.
 	qid_query_maximum = 250
+	// How many refused regional languages are remembered.
+	qid_refused_maximum = 64
 	// Wikimedia's User-Agent policy throttles/blocks generic or missing UAs
 	// hard (the cause of the 429 storm in #35); a descriptive UA with a
 	// contact URL gets far higher limits.
@@ -68,6 +70,11 @@ var (
 	qid_backoff_until time.Time
 	qid_backoff_cur   = qid_backoff_base
 	qid_prune_last    int64
+	// The regional languages Wikidata has refused, so a search in one asks its
+	// base language at once rather than being refused first every time. Kept
+	// to a few: a language is a tag an app chooses.
+	qid_refused_lock      sync.Mutex
+	qid_refused_languages = map[string]bool{}
 )
 
 // qid_db opens external.db and creates the qids and qid_searches tables on first use
@@ -105,7 +112,12 @@ func qid_backoff(retry string, context string) {
 	defer qid_backoff_lock.Unlock()
 	wait := qid_backoff_cur
 	if secs, err := strconv.Atoi(strings.TrimSpace(retry)); err == nil && secs > 0 {
-		wait = time.Duration(secs) * time.Second
+		// Honoured up to the longest backoff: a longer one would outlast the
+		// patience of what waits on Wikidata, and give it all up as no match.
+		wait = qid_backoff_maximum
+		if secs < int(qid_backoff_maximum/time.Second) {
+			wait = time.Duration(secs) * time.Second
+		}
 	}
 	qid_backoff_until = time.Now().Add(wait)
 	qid_backoff_cur *= 2
@@ -392,12 +404,17 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		}
 	}
 
-	search, outcome := qid_search_ask(query, lang)
-	if outcome == qid_language {
-		// A regional variant Wikidata does not carry: ask in its base language.
-		if base, _, regional := strings.Cut(lang, "-"); regional {
-			search, outcome = qid_search_ask(query, base)
-		}
+	// A regional variant Wikidata does not carry is asked in its base
+	// language.
+	base, _, regional := strings.Cut(lang, "-")
+	asked := lang
+	if regional && qid_language_refused(lang) {
+		asked = base
+	}
+	search, outcome := qid_search_ask(query, asked)
+	if outcome == qid_language && regional && asked == lang {
+		qid_language_refuse(lang)
+		search, outcome = qid_search_ask(query, base)
 	}
 	switch outcome {
 	case qid_unanswered, qid_busy:
@@ -445,6 +462,22 @@ func api_qid_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 
 	return sl_encode(results), nil
+}
+
+// qid_language_refused reports whether Wikidata has refused a language.
+func qid_language_refused(lang string) bool {
+	qid_refused_lock.Lock()
+	defer qid_refused_lock.Unlock()
+	return qid_refused_languages[lang]
+}
+
+// qid_language_refuse remembers that Wikidata refused a language.
+func qid_language_refuse(lang string) {
+	qid_refused_lock.Lock()
+	defer qid_refused_lock.Unlock()
+	if len(qid_refused_languages) < qid_refused_maximum {
+		qid_refused_languages[lang] = true
+	}
 }
 
 // What a wbsearchentities request came to.
@@ -503,8 +536,10 @@ func qid_search_ask(query, language string) ([]any, int) {
 // qid_search_answer reads what wbsearchentities answered: its entities, and
 // what the request came to.
 //   - A request Wikidata refuses as such (a malformed or oversized request,
-//     an API error naming a parameter) answers no entities, as it would every
-//     time.
+//     an API error naming the query) answers no entities, as it would every
+//     time. The query and the language are the only values a request carries
+//     that are not core's own, so a refusal of any other parameter is
+//     Wikidata's fault, and no answer.
 //   - Rate limiting, overload and gateway failures are Wikidata's as a whole,
 //     and back every caller off.
 //   - Anything else that is not a search is no answer for this request
@@ -538,8 +573,11 @@ func qid_search_answer(status int, body []byte) ([]any, int) {
 	case code == "badvalue" && strings.Contains(detail, `"language"`):
 		return nil, qid_language
 	case code == "badvalue", code == "missingparam", code == "paramempty", code == "toomanyvalues",
-		code == "baddatatype", code == "badinteger", strings.HasPrefix(code, "unknown_"), strings.HasPrefix(code, "unrecognized"):
-		return nil, qid_refused
+		code == "baddatatype", code == "badinteger":
+		if strings.Contains(detail, `"search"`) {
+			return nil, qid_refused
+		}
+		return nil, qid_unanswered
 	case code == "ratelimited", code == "maxlag", code == "readonly", code == "cirrussearch-too-busy-error":
 		return nil, qid_busy
 	}

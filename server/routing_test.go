@@ -331,6 +331,34 @@ func TestXMPPFriends(t *testing.T) {
 	a.expect(t, "THE POINT: the friendship's end pushed", `jid="bob@example.com" subscription="remove"`)
 }
 
+// TestXMPPFriendsHeld: a friend's hosted account here is known by the
+// address its handle makes, whatever its identifier names, and one on a
+// handle the friend does not hold is none: bob's XMPP and Matrix rows naming
+// carol in their identifiers are on alice's roster and her friends as bob's,
+// and his Matrix row on the carol handle, which is not his, is not.
+func TestXMPPFriendsHeld(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.friends["u-alice"] = []any{map[string]any{"person": "e-bob", "name": "Bob", "addresses": []any{}}}
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.com', 'carol', 'u-alice', 'handle', 1)")
+	bob := db_user_brief(env.bob, "user")
+	bob.exec("update accounts set identifier='carol@example.com' where id='x2'")
+	bob.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m2', 'matrix', '', '@carol:example.com', '{\"hosted\":true,\"handle\":\"bob\",\"domain\":\"example.com\"}', 2, 1)")
+	bob.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m3', 'matrix', '', '@carol:example.com', '{\"hosted\":true,\"handle\":\"carol\",\"domain\":\"example.com\"}', 3, 1)")
+	xmpp_friend_lists_lock.Lock()
+	xmpp_friend_lists = map[string]xmpp_friend_list{}
+	xmpp_friend_lists_lock.Unlock()
+	roster := xmpp_friends(xmpp_hosted_of(env.alice, account_hosted_get(env.alice, "x1")))
+	if roster["bob@example.com"] != "Bob" || len(roster) != 1 {
+		t.Errorf("THE POINT: alice's friends on XMPP = %v", roster)
+	}
+	for network, want := range map[string]string{"xmpp": "bob@example.com", "matrix": "@bob:example.com"} {
+		if friends := friends_hosted(env.alice, network); friends[want] != "Bob" || len(friends) != 1 {
+			t.Errorf("THE POINT: alice's friends on %s = %v", network, friends)
+		}
+	}
+}
+
 // TestXMPPBlocking: a client blocks and unblocks people and domains on the
 // user's own block list, which every client of the account is told of; a
 // blocked person's message is refused and the user's to them too.

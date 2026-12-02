@@ -1701,8 +1701,8 @@ func TestAtprotoAccountEventsBudgeted(t *testing.T) {
 	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !told(did, "#account") {
-		t.Error("THE POINT: a removal with the server's budget spent by others did not tell the relays")
+	if restore_test_deleted(t, did) != 1 {
+		t.Error("THE POINT: a removal with the server's budget spent by others did not tell the relays the account is deleted")
 	}
 
 	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b2', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
@@ -1728,6 +1728,9 @@ func TestAtprotoAccountEventsBudgeted(t *testing.T) {
 	}
 	if kind, _ := plc.last(second)["type"].(string); kind != "plc_tombstone" {
 		t.Errorf("THE POINT: the identity of an account removed with its share spent was not ended: %v", kind)
+	}
+	if restore_test_deleted(t, second) != 1 {
+		t.Error("THE POINT: a removal with the account's share spent did not tell the relays the account is deleted")
 	}
 }
 

@@ -1699,7 +1699,14 @@ func api_archive_extract(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		// header can claim any size it likes, and the decompressed stream is
 		// what actually lands on disk.
 		// What the quota stops, root_write_file has removed and given back.
-		written, err := root_write_file(root, destination, io.LimitReader(rc, remaining+1))
+		// One byte past the room tells an entry that fits from one that does
+		// not; an administrator's room is the largest integer, which has no
+		// byte past it.
+		limit := remaining
+		if limit < math.MaxInt64 {
+			limit++
+		}
+		written, err := root_write_file(root, destination, io.LimitReader(rc, limit))
 		if errors.Is(err, storage_exceeded) {
 			return sl_error(fn, "storage limit exceeded")
 		}

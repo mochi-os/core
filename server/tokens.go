@@ -515,8 +515,8 @@ func token_list_kind(user *User, kind string) []map[string]any {
 		hash := row_string(row, "hash")
 		name, website := signin_client_describe(row_string(row, "client"))
 		address := ""
-		if account, _ := accounts.row("select identifier from accounts where id=?", row_string(row, "account")); account != nil {
-			address = row_string(account, "identifier")
+		if account, _ := accounts.row("select type, identifier, data from accounts where id=?", row_string(row, "account")); account != nil {
+			address = hosted_identifier(user, account)
 		}
 		results = append(results, map[string]any{
 			"hash":    hash,

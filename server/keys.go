@@ -216,6 +216,17 @@ func key_p256_private(text string) (*ecdsa.PrivateKey, error) {
 	return private, nil
 }
 
+// key_p256_did is the did:key of the public half of a PEM P-256 private key,
+// or empty for one that does not read: the key a private half signs as,
+// whatever public half is stored beside it.
+func key_p256_did(private string) string {
+	key, err := key_p256_private(private)
+	if err != nil {
+		return ""
+	}
+	return key_did(&key.PublicKey)
+}
+
 // key_sign_rsa signs data with RSA PKCS#1 v1.5 over SHA-256, the signature
 // HTTP signatures and ActivityPub use.
 func key_sign_rsa(private string, data []byte) ([]byte, error) {
@@ -263,12 +274,32 @@ func key_sign_p256(private string, data []byte) ([]byte, error) {
 
 // === Keys of an account ===
 
+// keypair_columns are the columns a key is read from, named so a column
+// beside them changes nothing; a keys table lacking one holds no key to use
+// (keypairs_unusable).
+var keypair_columns = []string{"account", "kind", "algorithm", "public", "private", "created"}
+
+// keypair_select reads keys from a user's database, by the condition given.
+var keypair_select = "select " + strings.Join(keypair_columns, ", ") + " from keys where "
+
+// keypairs_unusable says, of a read of a user's keys that failed, whether
+// their keys table is absent or lacks a column a key is read from, as one a
+// crafted restore bundle brings may (DB.lacks): it holds no key to use, which
+// is logged, and the read finds none. Any other failure is the read's own.
+func keypairs_unusable(db *DB, user *User, err error) bool {
+	if lacking, problem := db.lacks("keys", keypair_columns...); problem != nil || !lacking {
+		return false
+	}
+	info("User %s: keys table not usable, read as holding none: %v", user.UID, err)
+	return true
+}
+
 // keypairs lists an account's keys.
 func keypairs(user *User, account string) []keypair {
 	db := db_user(user, "user")
 	defer db.close()
 	var keys []keypair
-	db.scans(&keys, "select * from keys where account=? order by kind", account)
+	db.scans(&keys, keypair_select+"account=? order by kind", account)
 	return keys
 }
 
@@ -277,7 +308,7 @@ func keypair_get(user *User, account string, kind string) *keypair {
 	db := db_user(user, "user")
 	defer db.close()
 	var key keypair
-	if !db.scan(&key, "select * from keys where account=? and kind=?", account, kind) {
+	if !db.scan(&key, keypair_select+"account=? and kind=?", account, kind) {
 		return nil
 	}
 	return &key
@@ -291,14 +322,19 @@ func keypairs_create(user *User, account string, network string) error {
 	now := time.Now().Unix()
 	for _, pair := range network_keys(network) {
 		kind, algorithm := pair[0], pair[1]
-		if keypair_get(user, account, kind) != nil {
+		// A key that could not be read is not made again over it.
+		if key, err := keypair_read(user, account, kind); err != nil {
+			return err
+		} else if key != nil {
 			continue
 		}
 		public, private, err := key_generate(algorithm)
 		if err != nil {
 			return err
 		}
-		db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, ?)", account, kind, algorithm, public, private, now)
+		if err := db.exec_e("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, ?)", account, kind, algorithm, public, private, now); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -390,6 +426,19 @@ func keypair_unconfirmed_forget(user *User, account string) {
 	db := db_user(user, "user")
 	defer db.close()
 	db.exec("delete from keys where account=? and kind=?", account, key_unconfirmed)
+}
+
+// keypairs_readable is nil when every key of an account reads, or the keys
+// table holds none to use (keypairs_unusable), and otherwise the error of one
+// that does not.
+func keypairs_readable(user *User, account string) error {
+	db := db_user(user, "user")
+	defer db.close()
+	var keys []keypair
+	if err := db.scans(&keys, keypair_select+"account=?", account); err != nil && !keypairs_unusable(db, user, err) {
+		return err
+	}
+	return nil
 }
 
 // keypairs_delete removes an account's keys when the account goes.
@@ -1143,6 +1192,7 @@ type signature_key_entry struct {
 	expires   time.Time
 	refreshed time.Time
 	signed    bool
+	signatory string // who a signed fetch the key's server refused (401, 403) was signed as (resolve_signatory)
 	failure   error
 }
 
@@ -1188,9 +1238,11 @@ func signature_host_key(ctx context.Context, key_id string) string {
 
 // A key not in the cache is fetched once at a time: activities from one
 // actor arriving together, from however many of its server's addresses, wait
-// for the one fetch, under signature_keys_lock, by key id and by whether the
-// fetch is signed and fresh, so a waiter never takes an unsigned fetch's
-// refusal for a signed one's answer. A waiter the fetch was not provoked by
+// for the one fetch, under signature_keys_lock, by key id, by whether the
+// fetch is fresh and by whether and as whom it is signed, so a waiter never
+// takes an unsigned fetch's refusal for a signed one's answer, nor one
+// signed as an account here the key's server refuses for another's. A waiter
+// the fetch was not provoked by
 // never waits on, nor takes a failure of, what is its provoker's alone: the
 // provoker's own share of the host's budget (network_admit), the strangers'
 // budget where the waiter's request is the server's, or the fetch's
@@ -1224,8 +1276,13 @@ var signature_key_calls = map[string]*signature_key_call{}
 // reads past a remembered key unless it was read afresh within the last
 // minute. A failure remembered from an unsigned fetch does not bind a signed
 // one: a server in secure mode answers the second where it refused the first.
+// Nor does a refusal of a fetch signed as one account here (401 or 403) bind
+// a fetch unsigned or signed as another: the key's server refused that
+// account, not the key. Any other failure is the key's, and a key found is
+// everyone's.
 func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string, error) {
 	signed := resolve_signed_by(ctx) != nil
+	signatory := resolve_signatory(ctx)
 	now := time.Now()
 	signature_keys_lock.Lock()
 	entry, found := signature_keys[key_id]
@@ -1234,7 +1291,7 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 		if entry.public != "" && (!fresh || now.Sub(entry.refreshed) < signature_key_refresh) {
 			return entry.public, nil
 		}
-		if entry.public == "" && (entry.signed || !signed) {
+		if entry.public == "" && (entry.signed || !signed) && (entry.signatory == "" || entry.signatory == signatory) {
 			if entry.failure != nil {
 				return "", entry.failure
 			}
@@ -1255,10 +1312,10 @@ func signature_key_fetch(ctx context.Context, key_id string, fresh bool) (string
 
 	address, provoked := network_provoked_by(ctx)
 	who := fmt.Sprintf("%t\x00%s", provoked, address)
-	pending := fmt.Sprintf("%s\x00%t\x00%t", key_id, signed, fresh)
-	public, by, err := signature_key_join(ctx, pending, who, key_id, fresh, signed, entry, found, now)
+	pending := fmt.Sprintf("%s\x00%t\x00%t\x00%s", key_id, signed, fresh, signatory)
+	public, by, err := signature_key_join(ctx, pending, who, key_id, fresh, signed, signatory, entry, found, now)
 	if by != who && ctx.Err() == nil && signature_key_theirs(err) {
-		public, _, err = signature_key_join(ctx, pending+"\x00"+who, who, key_id, fresh, signed, entry, found, now)
+		public, _, err = signature_key_join(ctx, pending+"\x00"+who, who, key_id, fresh, signed, signatory, entry, found, now)
 	}
 	return public, err
 }
@@ -1280,7 +1337,7 @@ func signature_key_theirs(err error) bool {
 // the fetch it waited for (network_provoked_by), as who names them. A waiter
 // another provoked the fetch for stops waiting as soon as the fetch waits for
 // its provoker's share, told so (signature_key_stalled).
-func signature_key_join(ctx context.Context, pending string, who string, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, string, error) {
+func signature_key_join(ctx context.Context, pending string, who string, key_id string, fresh bool, signed bool, signatory string, entry signature_key_entry, found bool, now time.Time) (string, string, error) {
 	signature_keys_lock.Lock()
 	call := signature_key_calls[pending]
 	if call == nil {
@@ -1303,7 +1360,7 @@ func signature_key_join(ctx context.Context, pending string, who string, key_id 
 			fetch = network_stalling(fetch, func() {
 				call.stall.Do(func() { close(call.stalled) })
 			})
-			call.public, call.err = signature_key_keep(fetch, key_id, fresh, signed, entry, found, now)
+			call.public, call.err = signature_key_keep(fetch, key_id, fresh, signed, signatory, entry, found, now, call.stalled)
 		}()
 	}
 	signature_keys_lock.Unlock()
@@ -1327,9 +1384,20 @@ func signature_key_join(ctx context.Context, pending string, who string, key_id 
 }
 
 // signature_key_keep fetches a key and keeps what was learnt of it, and of
-// its host for the stranger who asked.
-func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed bool, entry signature_key_entry, found bool, now time.Time) (string, error) {
+// its host for the stranger who asked. A fetch that waited for its
+// provoker's share (stalled closed) and then ran out of time learnt nothing:
+// its deadline went on the wait. A failure never takes the place of a key
+// held when it comes, whether the one a re-read failed against or one
+// another fetch found meanwhile.
+func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed bool, signatory string, entry signature_key_entry, found bool, now time.Time, stalled <-chan struct{}) (string, error) {
 	public, owner, claimed, err := signature_key_read(ctx, key_id)
+	waited := false
+	select {
+	case <-stalled:
+		waited = true
+	default:
+	}
+	lost := waited && errors.Is(err, context.DeadlineExceeded)
 
 	signature_keys_lock.Lock()
 	defer signature_keys_lock.Unlock()
@@ -1340,7 +1408,7 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 		entry.refreshed = now
 	}
 	var limited *RateLimitError
-	if quiet := signature_host_key(ctx, key_id); quiet != "" && !errors.As(err, &limited) {
+	if quiet := signature_host_key(ctx, key_id); quiet != "" && !lost && !errors.As(err, &limited) {
 		var failure error
 		switch {
 		case err != nil && resolve_transient(err):
@@ -1355,16 +1423,29 @@ func signature_key_keep(ctx context.Context, key_id string, fresh bool, signed b
 			signature_hosts[quiet] = signature_host_entry{failure: failure, until: now.Add(signature_host_quiet)}
 		}
 	}
+	current, held := signature_keys[key_id]
 	switch {
 	case err == nil:
 		signature_keys[key_id] = signature_key_entry{public: public, owner: owner, claimed: claimed, expires: now.Add(resolve_cache_success), refreshed: entry.refreshed}
-	case errors.As(err, &limited):
-		// Refused by our own limiter: nothing was learnt about the key.
+	case errors.As(err, &limited), lost:
+		// Refused by our own limiter, or out of time waiting for it: nothing
+		// was learnt about the key.
+	case held && current.public != "" && time.Now().Before(current.expires):
+		// The key held when the failure came is kept.
+		if fresh {
+			current.refreshed = now
+		}
+		signature_keys[key_id] = current
 	case found && entry.public != "" && now.Before(entry.expires):
 		// A re-read that failed keeps the key the actor had.
 		signature_keys[key_id] = entry
 	default:
-		signature_keys[key_id] = signature_key_entry{expires: now.Add(resolve_failure(err)), signed: signed, failure: err}
+		kept := signature_key_entry{expires: now.Add(resolve_failure(err)), signed: signed, failure: err}
+		var refusal *resolve_refusal
+		if signed && errors.As(err, &refusal) && (refusal.Status == http.StatusUnauthorized || refusal.Status == http.StatusForbidden) {
+			kept.signatory = signatory
+		}
+		signature_keys[key_id] = kept
 	}
 	return public, err
 }

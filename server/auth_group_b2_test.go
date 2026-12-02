@@ -34,7 +34,10 @@ func TestExportAccountsExtract(t *testing.T) {
 	staged.exec("insert into accounts (id, type, data) values ('a-2', 'url', '{\"token\":\"secret-two\"}')")
 	staged.exec("insert into accounts (id, type, data) values ('a-3', 'email', '')")
 
-	taken := export_accounts_extract(staged)
+	taken, err := export_accounts_extract(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(taken) != 2 {
 		t.Fatalf("extracted %d secrets, want 2", len(taken))
 	}
@@ -57,8 +60,42 @@ func TestExportAccountsExtract(t *testing.T) {
 		}
 	}
 
-	if got := export_accounts_extract(nil); len(got) != 0 {
-		t.Errorf("nil staged database returned %d secrets, want 0", len(got))
+	if got, err := export_accounts_extract(nil); len(got) != 0 || err != nil {
+		t.Errorf("nil staged database returned %d secrets, want 0 (%v)", len(got), err)
+	}
+}
+
+// TestSessionsRevokedUnread: a user's sessions are all revoked however the
+// read that counts them goes.
+func TestSessionsRevokedUnread(t *testing.T) {
+	test_data_directory(t)
+	sessions := db_open("db/sessions.db")
+	// Without the column the count reads.
+	sessions.exec("create table sessions (user text not null)")
+	sessions.exec("insert into sessions (user) values ('u1'), ('u1'), ('u2')")
+	sessions_revoke_all("u1")
+	if n := sessions.integer("select count(*) from sessions where user='u1'"); n != 0 {
+		t.Errorf("THE POINT: %d sessions were left, the read that counts them failing", n)
+	}
+	if sessions.integer("select count(*) from sessions where user='u2'") != 1 {
+		t.Error("another user's session was revoked")
+	}
+}
+
+// TestExportExtractUnread: a staged user.db whose credentials or keys cannot
+// be read fails the export, rather than shipping what is still in it in plain.
+func TestExportExtractUnread(t *testing.T) {
+	test_data_directory(t)
+	staged := db_open(filepath.Join("staged", "user.db"))
+	t.Cleanup(func() { staged.close() })
+	// Without a column each reads.
+	staged.exec("create table accounts (id text primary key, secret text not null)")
+	staged.exec("create table keys (account text not null, private text not null)")
+	if taken, err := export_accounts_extract(staged); err == nil {
+		t.Errorf("THE POINT: the accounts not read were taken as %v, with no error", taken)
+	}
+	if taken, err := export_keys_extract(staged); err == nil {
+		t.Errorf("THE POINT: the keys not read were taken as %v, with no error", taken)
 	}
 }
 

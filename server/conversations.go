@@ -197,12 +197,18 @@ type matrix_hosted struct {
 	address string
 }
 
-// matrix_hosted_of is an account row's hosted Matrix account, or nil.
+// matrix_hosted_of is an account row's hosted Matrix account at the address
+// its handle makes (hosted_address), or nil, as for one on no handle its user
+// holds.
 func matrix_hosted_of(user *User, row map[string]any) *matrix_hosted {
 	if row == nil || !account_hosted_flag(row) || row["type"] != "matrix" {
 		return nil
 	}
-	return &matrix_hosted{user: user, id: row_string(row, "id"), address: row_string(row, "identifier")}
+	address := hosted_address(user, row)
+	if address == "" {
+		return nil
+	}
+	return &matrix_hosted{user: user, id: row_string(row, "id"), address: address}
 }
 
 // hosted_failed is a hosted Matrix account's failure as the app sees it: None,

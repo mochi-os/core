@@ -316,22 +316,29 @@ func handle_release(user *User, domain string, name string) error {
 	if h.User != user.UID && !user.administrator() {
 		return fmt.Errorf("not holder")
 	}
-	handle_delete(h)
-	return nil
+	return handle_delete(h)
 }
 
 // handle_delete removes a row, the rows under it, and the hosted accounts on
-// each, for whichever user holds them.
-func handle_delete(h *handle) {
+// each, for whichever user holds them, one suspended too, whose accounts
+// would otherwise stay on a name someone else may take next. An account that
+// could not be removed keeps every name, to be released again, and says why
+// in its user's language (account_unremoved).
+func handle_delete(h *handle) error {
 	db := db_open("db/users.db")
 	var rows []handle
-	db.scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name)
+	if err := db.scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name); err != nil {
+		return err
+	}
 	for _, r := range rows {
-		if holder := user_by_uid(r.User); holder != nil {
-			accounts_hosted_remove(holder, r.Domain, r.Name)
+		if holder := user_held(r.User); holder != nil {
+			if err := accounts_hosted_remove(holder, r.Domain, r.Name); err != nil {
+				return account_unremoved(holder, r.Domain+"/"+r.Name, err)
+			}
 		}
 	}
 	db.exec("delete from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name)
+	return nil
 }
 
 // handles_purge frees every name a deleted user held, with the accounts on
@@ -350,20 +357,13 @@ func handles_purge(uid string) {
 func handles_demoted(uid string) {
 	for _, h := range handles_user(uid) {
 		if h.Parent == "" && handle_protected[h.Name] {
-			handle_delete(&h)
+			if err := handle_delete(&h); err != nil {
+				warn("Handle %s@%s of a demoted administrator not freed: %v", h.Name, h.Domain, err)
+			}
 		}
 	}
 }
 
-// handle_host_answers reports whether a host name under a domain is a reserved
-// handle whose holder has a Bluesky account on it: the one case in which a
-// certificate for a name under a wildcard domain is requested on demand.
-func handle_host_answers(host string) bool {
-	_, row := atproto_host_account(host)
-	return row != nil
-}
-
-// === Starlark API ===
 // handle_shared is the host a name on a domain would have on Bluesky, its
 // separator a hyphen, where that host is withheld from this server for a
 // world server (domain_withheld), and empty otherwise. Such a name is refused:
@@ -381,6 +381,16 @@ func handle_shared(domain string, name string) string {
 	}
 	return ""
 }
+
+// handle_host_answers reports whether a host name under a domain is a reserved
+// handle whose holder has a Bluesky account on it: the one case in which a
+// certificate for a name under a wildcard domain is requested on demand.
+func handle_host_answers(host string) bool {
+	_, row := atproto_host_account(host)
+	return row != nil
+}
+
+// === Starlark API ===
 
 var api_handle = sls.FromStringDict(sl.String("mochi.handle"), sl.StringDict{
 	"available": sl.NewBuiltin("mochi.handle.available", api_handle_available),
@@ -615,7 +625,7 @@ func api_handle_registry(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 				if data["domain"] != h.Domain || data["handle"] != h.Name {
 					continue
 				}
-				entry := map[string]any{"id": account["id"], "network": account["type"], "identifier": account["identifier"]}
+				entry := map[string]any{"id": account["id"], "network": account["type"], "identifier": hosted_identifier(o.user, account)}
 				if did, _ := data["did"].(string); did != "" {
 					entry["did"] = did
 					entry["status"] = data["status"]

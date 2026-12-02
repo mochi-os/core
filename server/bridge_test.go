@@ -33,7 +33,15 @@ func bridge_test_left(r *matrix_remote, standin string) bool {
 // other server is unreachable for longer than anything waits: the leaves go
 // out all the same once it can be reached, signed as the domain and checked
 // by its keys, after which the domain is no longer one this server sends as.
+// A user suspended before they were deleted is no different.
 func TestMatrixRelaysGoWithTheUser(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suspended %v", suspended), func(t *testing.T) { bridge_test_gone(t, suspended) })
+	}
+}
+
+func bridge_test_gone(t *testing.T, suspended bool) {
+	t.Helper()
 	alice, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
 	thread, _ := matrix_bridge_env(t, alice)
@@ -65,6 +73,9 @@ func TestMatrixRelaysGoWithTheUser(t *testing.T) {
 	})
 	networks_database().exec("insert into destinations (name, failures, retry) values (?, 1, ?) on conflict(name) do update set retry=excluded.retry", destination, now()+3600)
 
+	if suspended {
+		user_suspend(alice.UID)
+	}
 	// The rest of core's schema, which a purge goes through.
 	db_create()
 	if _, err := user_delete(alice.UID); err != nil {

@@ -53,8 +53,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"mellium.im/xmpp/jid"
 )
 
 // The namespaces of the stream and of what is negotiated on it.
@@ -1095,14 +1093,15 @@ func xmpp_client_negotiate(x xmpp_stream, ip string, secure bool, starttls func(
 // waits for it, answering the requests that may come before. A resource
 // already bound is taken over: the client holding it is told of the conflict
 // and its stream ended, as the newer connection is the one in use. The
-// resource keeps the hash of the password its stream signed in with.
+// resource keeps the hash of the password its stream signed in with. The
+// address bound is the one the account's handle makes (xmpp_hosted_of).
 func xmpp_bind(x xmpp_stream, user *User, account map[string]any, password string) *xmpp_resource {
-	address, err := jid.Parse(row_string(account, "identifier"))
-	if err != nil {
-		x.fail("internal-server-error")
+	hosted := xmpp_hosted_of(user, account)
+	if hosted == nil {
+		x.fail("not-authorized")
 		return nil
 	}
-	address = address.Bare()
+	address := hosted.address
 	for {
 		s, err := x.next()
 		if err != nil {

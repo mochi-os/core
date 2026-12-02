@@ -65,6 +65,7 @@ func create_clients_test_env(t *testing.T) (*User, *User) {
 	db_open("db/sessions.db").exec("create table if not exists accesses (hash text primary key not null, user text not null, used integer not null default 0)")
 	db_open("db/sessions.db").exec("create table if not exists seen (user text primary key, time integer not null)")
 	root := user_by_uid("u-root")
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'root', 'u-root', 'handle', 1)")
 	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m2', 'matrix', 'Root', '@root:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "root", "domain": "example.com"}))
 	actor_register(root, "m2", "matrix", "example.com", "root")
 	// A client's syncs make its user present (clients_present), which must

@@ -1134,6 +1134,39 @@ func TestArchiveRoundTrip(t *testing.T) {
 	}
 }
 
+// TestArchiveExtractForAdministrator. An administrator has no storage limit,
+// so the room left is the largest integer; the one byte extract reads past the
+// room must not wrap it negative, which wrote nothing and reported success.
+func TestArchiveExtractForAdministrator(t *testing.T) {
+	base, thread := file_api_environment(t)
+	thread.Local("user").(*User).Role = "administrator"
+
+	if err := os.WriteFile(base+"/photo.png", []byte("PNG-CONTENT"), 0600); err != nil {
+		t.Fatalf("writing file: %v", err)
+	}
+	entries := sl_encode([]map[string]any{{"name": "files/photo.png", "file": "photo.png"}})
+	if _, err := api_archive_write(thread, sl.NewBuiltin("mochi.archive.write", nil),
+		sl.Tuple{sl.String("export.zip"), entries}, nil); err != nil {
+		t.Fatalf("api_archive_write returned %v", err)
+	}
+
+	extracted, err := api_archive_extract(thread, sl.NewBuiltin("mochi.archive.extract", nil),
+		sl.Tuple{sl.String("export.zip"), sl.String("files/photo.png"), sl.String("restored/photo.png")}, nil)
+	if err != nil {
+		t.Fatalf("api_archive_extract returned %v", err)
+	}
+	if written, err := sl.AsInt32(extracted); err != nil || int(written) != len("PNG-CONTENT") {
+		t.Errorf("THE POINT: extracted %v bytes for an administrator, want %d", extracted, len("PNG-CONTENT"))
+	}
+	landed, err := os.ReadFile(base + "/restored/photo.png")
+	if err != nil {
+		t.Fatalf("reading extracted file: %v", err)
+	}
+	if string(landed) != "PNG-CONTENT" {
+		t.Errorf("THE POINT: an administrator's extracted file = %q, want PNG-CONTENT", landed)
+	}
+}
+
 // TestArchiveExtractIgnoresEntryName is the zip-slip check. A received archive
 // names its own entries, and this one names a traversal - but extract writes to
 // the destination the CALLER passed, so the entry name addresses nothing.

@@ -160,9 +160,29 @@ func account_hosted_flag(row map[string]any) bool {
 // accounts_network lists a user's accounts of network types, each with its data
 // decoded: every network type when kinds is empty, else those named.
 func accounts_network(user *User, kinds ...string) []map[string]any {
+	out, _ := accounts_network_read(user, kinds...)
+	return out
+}
+
+// accounts_network_read is accounts_network with the error of a list that
+// could not be read, for whatever would be given up for good for want of an
+// account that may be there. A database whose accounts table is absent, or
+// lacks a column the list is read from, as a crafted restore bundle may
+// bring, holds none to use, and the list is empty (DB.lacks).
+func accounts_network_read(user *User, kinds ...string) ([]map[string]any, error) {
 	db := db_user(user, "user")
 	defer db.close()
-	rows, _ := db.rows("select id, type, label, identifier, data, created, verified, enabled from accounts order by created")
+	if db == nil {
+		return nil, fmt.Errorf("the user's database could not be opened")
+	}
+	rows, err := db.rows("select id, type, label, identifier, data, created, verified, enabled from accounts order by created")
+	if err != nil {
+		if lacking, problem := db.lacks("accounts", "id", "type", "label", "identifier", "data", "created", "verified", "enabled"); problem == nil && lacking {
+			info("User %s: accounts table not usable, read as holding none: %v", user.UID, err)
+			return nil, nil
+		}
+		return nil, err
+	}
 	var out []map[string]any
 	for _, row := range rows {
 		ptype, _ := row["type"].(string)
@@ -172,7 +192,7 @@ func accounts_network(user *User, kinds ...string) []map[string]any {
 		row["data"] = account_data(row)
 		out = append(out, row)
 	}
-	return out
+	return out, nil
 }
 
 // linked_from reads a linked account from its row, or nil for a hosted one or
@@ -1940,7 +1960,12 @@ func linked_user_each(user *User, fn func(user *User, l *linked)) {
 	}
 }
 
-// linked_start begins an account's session, unless one is running.
+// linked_start begins an account's session, unless one is running or its
+// user is suspended. The suspension is read under linked_lock, and
+// user_suspend writes it before ending the user's sessions under the same
+// lock, so a start that reads the user as not suspended is ended by the
+// suspension, whoever began it: a settling of a restore (restore_complete),
+// an activation, or a request the suspension overtook.
 func linked_start(l *linked) {
 	if !networks_development || !linked_held(l.kind) {
 		return
@@ -1949,6 +1974,9 @@ func linked_start(l *linked) {
 	linked_lock.Lock()
 	defer linked_lock.Unlock()
 	if _, running := linked_sessions[key]; running {
+		return
+	}
+	if user_suspended(l.user.UID) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())

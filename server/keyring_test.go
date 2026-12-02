@@ -225,6 +225,7 @@ func TestKeyringDeviceLists(t *testing.T) {
 func keys_hosted_pair(t *testing.T) (alice *User, root *User, ad string, rd string, room string) {
 	alice, _ = create_matrix_test_env(t)
 	root = user_by_uid("u-root")
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'root', 'u-root', 'handle', 1)")
 	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m2', 'matrix', 'Root', '@root:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "root", "domain": "example.com"}))
 	actor_register(root, "m2", "matrix", "example.com", "root")
 	fn := sl.NewBuiltin("test", nil)

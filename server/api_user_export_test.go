@@ -134,6 +134,36 @@ func TestUserExportRoundTrip(t *testing.T) {
 	}
 }
 
+// TestExportExtractFailureNamed: an export whose copy of user.db cannot be read
+// through for the credentials and keys it carries says that is what failed,
+// not that the copy could not be rewritten.
+func TestExportExtractFailureNamed(t *testing.T) {
+	create_test_users_db(t)
+	db := db_open("db/users.db")
+	db.exec("create table entities (id text not null primary key, private text not null, fingerprint text not null, user text not null references users(uid) on delete cascade, parent text not null default '', class text not null, name text not null, privacy text not null default 'public', data text not null default '', published integer not null default 0)")
+	id, private := restore_test_key(t)
+	uid := "u-unread"
+	db.exec("insert into users (uid, username) values (?, ?)", uid, "unread@example.com")
+	db.exec("insert into entities (id, private, fingerprint, user, parent, class, name, privacy, data, published) values (?, ?, ?, ?, '', 'person', 'Unread', 'public', '', 0)", id, private, fingerprint(id), uid)
+	directory := filepath.Join(data_dir, "users", uid)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// An accounts table without the data column the credentials are in.
+	raw, err := sql.Open("sqlite3", filepath.Join(directory, "user.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec("create table accounts (id text not null primary key, secret text not null)"); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	_, err = user_export(uid, "settings", "correct horse battery staple", "")
+	if err == nil || !strings.Contains(err.Error(), "take the credentials and keys out of the copy of user.db") || strings.Contains(err.Error(), "rewrite") {
+		t.Errorf("THE POINT: the export that could not read the copy through failed as %v", err)
+	}
+}
+
 // TestTheExportCarriesNoSecretInPlain. The staged copy of user.db, where the
 // connected accounts' credentials and the hosted accounts' private keys are
 // blanked, was never closed: the blanking stayed in its log, beside a main

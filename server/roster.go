@@ -557,8 +557,8 @@ func xmpp_friends(a *xmpp_account) map[string]string {
 		if person, _ := friend["person"].(string); len(addresses) == 0 && person != "" {
 			if local := user_by_identity(person); local != nil && local.UID != a.user.UID {
 				for _, row := range accounts_hosted(local, "xmpp") {
-					if address, err := xmpp_address(row_string(row, "identifier")); err == nil {
-						addresses = append(addresses, strings.ToLower(address.String()))
+					if hosted := xmpp_hosted_of(local, row); hosted != nil {
+						addresses = append(addresses, strings.ToLower(hosted.address.String()))
 					}
 				}
 			}

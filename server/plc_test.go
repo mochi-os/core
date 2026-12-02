@@ -12,6 +12,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
@@ -319,79 +321,754 @@ func TestAtprotoRemoveOwesTheTombstone(t *testing.T) {
 	}
 }
 
-// TestPlcGarbledLogUnsettled: a log the directory answers that cannot be
-// read says no more than a directory not reached: a tombstone - signed as
-// the account goes, kept from before, or owed - is kept for later rather than
-// dropped, and sent once the log can be read.
-func TestPlcGarbledLogUnsettled(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		before func(f *plc_fake)
-		forget bool
-	}{
-		{"signed as the account goes", nil, false},
-		{"kept from before", func(f *plc_fake) { f.unreadable = true }, false},
-		{"owed", func(f *plc_fake) { f.unreadable = true }, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			alice, plc := create_atproto_test_env(t)
-			ctx := context.Background()
-			if err := atproto_account_create(ctx, alice, "b1"); err != nil {
-				t.Fatal(err)
-			}
+// plc_test_owing has alice's b1 removed while the directory cannot be read and
+// this server knows no head for it, so its tombstone is owed: the key in her
+// own database, none of it in the server's.
+func plc_test_owing(t *testing.T) (*User, *plc_fake, string) {
+	t.Helper()
+	alice, plc := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	plc_head_forget(did)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	plc.set(func(f *plc_fake) { f.unreadable = true })
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if plc_test_kept() != 1 || keypair_get(alice, did, key_rotation) == nil || plc_test_private(did) != "" {
+		t.Fatalf("CONTROL: %d tombstones owed, want one, its key in the user's own database", plc_test_kept())
+	}
+	return alice, plc, did
+}
+
+// plc_test_private is the private key a kept operation of an identity holds,
+// or empty.
+func plc_test_private(did string) string {
+	row, _ := networks_database().row("select json_extract(operation, '$.private') as private from operations where did=?", did)
+	return row_string(row, "private")
+}
+
+// plc_test_ended sends what is due and checks the identity is tombstoned and
+// nothing of it is left in the server's networks database.
+func plc_test_ended(t *testing.T, plc *plc_fake, did string, name string) {
+	t.Helper()
+	previous, _ := plc_cid(plc.last(did))
+	plc_test_resend()
+	if ended := plc.last(did); ended["type"] != "plc_tombstone" || ended["prev"] != previous {
+		t.Errorf("THE POINT: %s, once the directory could be read, the identity's last operation is %v", name, ended["type"])
+	}
+	if n := networks_database().integer("select count(*) from operations where did=?", did); n != 0 || plc_head(did) != "" {
+		t.Errorf("THE POINT: %s, %d operations and the head %q outlived the identity", name, n, plc_head(did))
+	}
+	if plc.refused != 0 {
+		t.Errorf("%s, the directory refused %d operations", name, plc.refused)
+	}
+}
+
+// TestAtprotoOwedTombstoneOutlivesUser: a tombstone owed for an account whose
+// user is deleted before the directory can be read is sent once it can, with
+// the key kept in the tombstone itself from the deletion until then; it goes
+// unsent where the directory no longer has the identity. Either way nothing of
+// it, or of the user, is left.
+func TestAtprotoOwedTombstoneOutlivesUser(t *testing.T) {
+	// The rest of what a purge clears.
+	purge := func(t *testing.T, alice *User) {
+		t.Helper()
+		db_create()
+		if _, err := user_delete(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		removed_absent(t, alice.UID, "CONTROL: the user was not deleted")
+	}
+	waits := func(t *testing.T, did string) {
+		t.Helper()
+		plc_test_resend()
+		if plc_test_kept() != 1 || plc_test_private(did) == "" {
+			t.Fatalf("THE POINT: %d tombstones wait for the directory with their key, want 1", plc_test_kept())
+		}
+	}
+	t.Run("removed and then deleted", func(t *testing.T) {
+		alice, plc, did := plc_test_owing(t)
+		purge(t, alice)
+		waits(t, did)
+		plc.set(func(f *plc_fake) { f.unreadable = false })
+		plc_test_ended(t, plc, did, "the user deleted")
+		removed_absent(t, alice.UID, "sending the tombstone")
+	})
+	t.Run("deleted with the account", func(t *testing.T) {
+		alice, plc := create_atproto_test_env(t)
+		if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+			t.Fatal(err)
+		}
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		plc_head_forget(did)
+		plc.set(func(f *plc_fake) { f.unreadable = true })
+		purge(t, alice)
+		waits(t, did)
+		plc.set(func(f *plc_fake) { f.unreadable = false })
+		plc_test_ended(t, plc, did, "the user deleted with the account")
+		removed_absent(t, alice.UID, "sending the tombstone")
+	})
+	t.Run("suspended and then deleted", func(t *testing.T) {
+		alice, plc, did := plc_test_owing(t)
+		user_suspend(alice.UID)
+		purge(t, alice)
+		waits(t, did)
+		plc.set(func(f *plc_fake) { f.unreadable = false })
+		plc_test_ended(t, plc, did, "the user suspended and deleted")
+	})
+	t.Run("identity gone", func(t *testing.T) {
+		alice, plc, did := plc_test_owing(t)
+		purge(t, alice)
+		waits(t, did)
+		plc.set(func(f *plc_fake) { f.unreadable, f.logs = false, map[string][]map[string]any{} })
+		plc_test_resend()
+		if plc_test_kept() != 0 {
+			t.Error("THE POINT: the tombstone of an identity the directory does not have, or its key, was kept")
+		}
+	})
+}
+
+// TestPlcOwedAfterList: a tombstone owed with no endpoint is sent where the
+// identity's last operation is among those it was owed after, read as the
+// list plc_owe keeps; one whose after is a single content id, a form no
+// release kept, is owed after none, and dropped unsent.
+func TestPlcOwedAfterList(t *testing.T) {
+	for _, listed := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a list", false: "a single content id"}[listed], func(t *testing.T) {
+			alice, _, plc := create_appview_test_env(t)
 			did := atproto_did(account_hosted_get(alice, "b1"))
-			if c.forget {
-				plc_head_forget(did)
+			_, previous, _, _, err := plc_read(context.Background(), did)
+			if err != nil || previous == "" {
+				t.Fatalf("the identity's last operation not read: %v", err)
 			}
-			thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
-			garbled := func(f *plc_fake) { f.garbled = true }
-			if c.before != nil {
-				plc.set(c.before)
-			} else {
-				plc.set(garbled)
-			}
-			if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+			if err := plc_owe(alice, "b1", did, keypair_get(alice, "b1", key_rotation).Public, "", []string{previous}); err != nil {
 				t.Fatal(err)
 			}
-			plc.set(func(f *plc_fake) { f.unreadable = false })
-			plc.set(garbled)
-			if plc_test_kept() != 1 {
-				t.Fatalf("THE POINT: %d tombstones kept for the directory, want 1", plc_test_kept())
+			if !listed {
+				networks_database().exec("update operations set operation=json_set(operation, '$.after', ?) where did=?", previous, did)
 			}
-			plc_test_due()
-			plc_resend(ctx)
-			if plc_test_kept() != 1 || (c.forget && keypair_get(alice, did, key_rotation) == nil) {
-				t.Errorf("THE POINT: a tombstone tried while the log could not be read was dropped (%d kept)", plc_test_kept())
+			plc_test_resend()
+			ended := plc.last(did)["type"] == "plc_tombstone"
+			if plc_test_kept() != 0 {
+				t.Errorf("CONTROL: the owed tombstone was kept: %d", plc_test_kept())
 			}
-			plc.set(func(f *plc_fake) { f.garbled = false })
-			plc_test_due()
-			plc_resend(ctx)
-			if last := plc.last(did); last["type"] != "plc_tombstone" || plc_test_kept() != 0 {
-				t.Errorf("once the log could be read, the identity's last operation is %v, %d kept", last["type"], plc_test_kept())
+			if listed && !ended {
+				t.Errorf("CONTROL: the tombstone owed after the identity's last operation was not sent: %v", plc.last(did))
+			}
+			if !listed && ended {
+				t.Error("THE POINT: a tombstone owed after a single content id, not a list, ended the identity")
 			}
 		})
 	}
 }
 
-// TestPlcGarbledLogRestoreWaits: a move of a restored account tried while the
-// directory answers a log that cannot be read is tried again later, the
-// account still waiting, not given up.
-func TestPlcGarbledLogRestoreWaits(t *testing.T) {
+// TestAtprotoOwedTombstoneDeletionRefused: a deletion that cannot keep the key
+// of a tombstone the user owes ends before the key goes, to be tried again.
+func TestAtprotoOwedTombstoneDeletionRefused(t *testing.T) {
+	alice, plc, did := plc_test_owing(t)
+	db_create()
+	networks := networks_database()
+	networks.exec("create trigger operations_refused before update on operations begin select raise(abort, 'refused for the test'); end")
+	_, err := user_delete(alice.UID)
+	networks.exec("drop trigger operations_refused")
+	if err == nil || user_by_uid(alice.UID) == nil || keypair_get(alice, did, key_rotation) == nil {
+		t.Fatalf("THE POINT: the user was deleted though the key of a tombstone they owe could not be kept: %v", err)
+	}
+	if _, err := user_delete(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	plc_test_ended(t, plc, did, "the deletion tried again")
+}
+
+// TestAtprotoOwedTombstoneInherited: only an owed tombstone takes its key with
+// it, not another operation of the user's, whatever else is kept, and a
+// deletion that ends after the key was kept leaves no copy of it behind once
+// the tombstone is sent.
+func TestAtprotoOwedTombstoneInherited(t *testing.T) {
+	alice, plc, did := plc_test_owing(t)
+	networks_database().exec("insert into operations (did, operation, rotation, endpoint, next, created) values ('did:plc:malformed', 'not json', '', '', 0, 1)")
+	other := "did:plc:otherotherotherotherothe"
+	rotation := keypair_get(alice, did, key_rotation)
+	db_user_brief(alice, "user").exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, 1)", other, key_rotation, rotation.Algorithm, rotation.Public, rotation.Private)
+	if err := plc_keep(alice.UID, "b1", other, map[string]any{"type": "plc_key"}, rotation.Public, ""); err != nil {
+		t.Fatal(err)
+	}
+	// A signed tombstone kept for an account of hers names her too, and
+	// needs no key.
+	signed := "did:plc:signedsignedsignedsignedsi"
+	db_user_brief(alice, "user").exec("insert into keys (account, kind, algorithm, public, private, created) values (?, ?, ?, ?, ?, 1)", signed, key_rotation, rotation.Algorithm, rotation.Public, rotation.Private)
+	if err := plc_keep(alice.UID, "b2", signed, map[string]any{"type": "plc_tombstone", "prev": "bafyprevious", "sig": "signed"}, rotation.Public, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := plc_inherit(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if plc_test_private(did) != rotation.Private {
+		t.Error("CONTROL: the owed tombstone did not take its key")
+	}
+	if plc_test_private(other) != "" || plc_test_private(signed) != "" {
+		t.Error("THE POINT: an operation that is no owed tombstone took a key")
+	}
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	plc_test_ended(t, plc, did, "the key taken")
+	if keypair_get(alice, did, key_rotation) != nil {
+		t.Error("THE POINT: the user's copy of the key outlived the tombstone")
+	}
+}
+
+// TestAtprotoOwedTombstoneSuspended: a tombstone owed by a user suspended
+// meanwhile is sent once the directory can be read.
+func TestAtprotoOwedTombstoneSuspended(t *testing.T) {
+	alice, plc, did := plc_test_owing(t)
+	user_suspend(alice.UID)
+	plc_test_resend()
+	if plc_test_kept() != 1 {
+		t.Fatal("THE POINT: the tombstone a suspended user owes was dropped")
+	}
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	plc_test_ended(t, plc, did, "the user suspended")
+	if keypair_get(alice, did, key_rotation) != nil {
+		t.Error("the owed key outlived the tombstone")
+	}
+}
+
+// plc_test_key makes one of an account's keys unreadable, as a row whose read
+// fails is, or readable again.
+func plc_test_key(user *User, account string, kind string, readable bool) {
+	created := any("unread")
+	if readable {
+		created = 1
+	}
+	db_user_brief(user, "user").exec("update keys set created=? where account=? and kind=?", created, account, kind)
+}
+
+// TestUserDeletedSuspendedBluesky: deleting a suspended user ends their
+// Bluesky identity, as deleting any user does.
+func TestUserDeletedSuspendedBluesky(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	user_suspend(alice.UID)
+	if user_by_uid(alice.UID) != nil {
+		t.Fatal("CONTROL: the user is not suspended")
+	}
+	db_create()
+	if _, err := user_delete(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if kind, _ := plc.last(did)["type"].(string); kind != "plc_tombstone" {
+		t.Errorf("THE POINT: a suspended user's identity was left naming this server: %v", kind)
+	}
+	if n := networks_database().integer("select count(*) from identities where did=?", did); n != 0 || restore_test_deleted(t, did) != 1 {
+		t.Errorf("THE POINT: the deleted user's account is still registered (%d), or the relays were told %d times", n, restore_test_deleted(t, did))
+	}
+}
+
+// TestUserDeletedRestoring: deleting the placeholder of a restore that did not
+// finish ends none of the accounts it brought, which are still the old
+// server's: a Bluesky identity is not tombstoned nor its account said deleted
+// on the stream, and a fediverse account's followers are sent no Delete. Only
+// this server's own rows of them go.
+func TestUserDeletedRestoring(t *testing.T) {
+	t.Run("bluesky", func(t *testing.T) {
+		alice, plc := create_atproto_test_env(t)
+		if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+			t.Fatal(err)
+		}
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		db_open("db/users.db").exec("update users set status='pending-restore' where uid=?", alice.UID)
+		db_create()
+		if _, err := user_delete(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		if kind, _ := plc.last(did)["type"].(string); kind == "plc_tombstone" {
+			t.Error("THE POINT: a restoring placeholder's deletion tombstoned the identity the old server serves")
+		}
+		if n := restore_test_deleted(t, did); n != 0 {
+			t.Errorf("THE POINT: the relays were told the account is deleted %d times", n)
+		}
+		if n := networks_database().integer("select count(*) from operations where did=?", did); n != 0 {
+			t.Errorf("THE POINT: %d operations kept to end the identity later", n)
+		}
+	})
+	t.Run("fediverse", func(t *testing.T) {
+		alice, _ := create_activitypub_test_env(t)
+		box := create_inbox(t, alice)
+		db_user(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
+		networks_database().exec("insert into pictrs (file, user, token, type, created) values ('hers.png', ?, 't', 'image/png', 1)", alice.UID)
+		db_open("db/users.db").exec("update users set status='pending-restore' where uid=?", alice.UID)
+		db_create()
+		if _, err := user_delete(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		if rows := delivery_rows(t); len(rows) != 0 {
+			t.Errorf("THE POINT: the old server's followers are sent %v on deleting a restoring placeholder", rows)
+		}
+		if n := networks_database().integer("select count(*) from pictrs where user=?", alice.UID); n != 0 {
+			t.Errorf("THE POINT: %d of this server's own files of the placeholder kept", n)
+		}
+	})
+}
+
+// plc_test_ordered gives alice's b1, made here, and f1, a fediverse actor here,
+// that order among her accounts, and answers b1's identifier.
+func plc_test_ordered(t *testing.T, alice *User) string {
+	t.Helper()
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user_brief(alice, "user")
+	db.exec("update accounts set created=1 where id='b1'")
+	db.exec("update accounts set created=2 where id='f1'")
+	actor_register(alice, "f1", "fediverse", "example.com", "alice")
+	db_create()
+	return atproto_did(account_hosted_get(alice, "b1"))
+}
+
+// TestUserDeletedKeyUnread: deleting a user one of whose hosted accounts' keys
+// cannot be read is refused before any account is ended - those before it
+// are not told they are gone either - to be tried again; once the key reads,
+// the deletion ends each.
+func TestUserDeletedKeyUnread(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	did := plc_test_ordered(t, alice)
+	plc_test_key(alice, "f1", key_signing, false)
+	if _, err := user_delete(alice.UID); err == nil {
+		t.Fatal("THE POINT: the user was deleted with an account's key unread")
+	}
+	if kind, _ := plc.last(did)["type"].(string); kind == "plc_tombstone" || restore_test_deleted(t, did) != 0 || account_hosted_get(alice, "b1") == nil {
+		t.Errorf("THE POINT: the account before the one whose key could not be read was ended: %v, %d events", kind, restore_test_deleted(t, did))
+	}
+	if a := actor_get("f1"); a == nil || a.Deleted != 0 {
+		t.Errorf("THE POINT: the account whose key could not be read was marked gone: %v", a)
+	}
+	plc_test_key(alice, "f1", key_signing, true)
+	if _, err := user_delete(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if kind, _ := plc.last(did)["type"].(string); kind != "plc_tombstone" || restore_test_deleted(t, did) != 1 {
+		t.Errorf("CONTROL: once the key read, the deletion left the identity %v, %d events", kind, restore_test_deleted(t, did))
+	}
+}
+
+// TestUserDeletedResumes: a deletion refused part way, by an account whose
+// followers cannot be read, has already taken the accounts it ended before it
+// from the user's database, so the deletion tried again does not end them a
+// second time.
+func TestUserDeletedResumes(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	did := plc_test_ordered(t, alice)
+	db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', 'https://remote.example/u/bob/inbox', '', 1)")
+	follows_test_unreadable(t, alice, "followers", true)
+	if _, err := user_delete(alice.UID); err == nil {
+		t.Fatal("CONTROL: the deletion went through with the followers unread")
+	}
+	if kind, _ := plc.last(did)["type"].(string); kind != "plc_tombstone" || restore_test_deleted(t, did) != 1 {
+		t.Fatalf("CONTROL: the account before the one refused was not ended: %v", kind)
+	}
+	if account_hosted_get(alice, "b1") != nil || keypair_get(alice, "b1", key_rotation) != nil {
+		t.Error("THE POINT: the account ended was kept in the user's database")
+	}
+	follows_test_unreadable(t, alice, "followers", false)
+	if _, err := user_delete(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if n := restore_test_deleted(t, did); n != 1 {
+		t.Errorf("THE POINT: the account ended before the refusal was ended again: told %d times", n)
+	}
+}
+
+// TestAtprotoOweKeyRefused: a removal whose tombstone is owed, and whose
+// rotation key cannot be moved under the identity for it, is refused in the
+// user's language and leaves the account whole, rather than going with the
+// key the tombstone needs; tried again once the key moves, it goes, and the
+// tombstone is sent once the directory reads.
+func TestAtprotoOweKeyRefused(t *testing.T) {
+	alice, plc := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	plc_head_forget(did)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	db := db_user_brief(alice, "user")
+	db.exec("create trigger keys_refused before update on keys begin select raise(abort, 'refused for the test'); end")
+	plc.set(func(f *plc_fake) { f.unreadable = true })
+	_, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil)
+	db.exec("drop trigger keys_refused")
+	if !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
+		t.Errorf("THE POINT: the removal whose key could not be kept = %v", err)
+	}
+	if account_hosted_get(alice, "b1") == nil || keypair_get(alice, "b1", key_rotation) == nil || restore_test_deleted(t, did) != 0 {
+		t.Error("THE POINT: the account, or its key, went, or the stream was told, though the key could not be kept")
+	}
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if account_hosted_get(alice, "b1") != nil || keypair_get(alice, did, key_rotation) == nil || plc_test_kept() != 1 {
+		t.Fatal("CONTROL: tried again, the account did not go with its tombstone owed")
+	}
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	plc_test_ended(t, plc, did, "the removal tried again")
+}
+
+// TestUserHeld: user_held answers for a suspended user, as user_by_uid does
+// not, and for no one else it would not.
+func TestUserHeld(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	user_suspend(alice.UID)
+	if u := user_held(alice.UID); u == nil || u.UID != alice.UID || u.Identity == nil || user_by_uid(alice.UID) != nil {
+		t.Errorf("THE POINT: the suspended user held = %v", u)
+	}
+	if user_held("") != nil || user_held("u-nobody") != nil {
+		t.Error("someone who is no user is held")
+	}
+	db_open("db/users.db").exec("delete from entities where user=?", alice.UID)
+	if user_held(alice.UID) != nil {
+		t.Error("a user with no identity is held")
+	}
+}
+
+// TestPlcSuspendedKept: a kept operation of a suspended user's account - a
+// pending key - waits for them to be back, and is tried again then; one whose
+// user is gone is done with.
+func TestPlcSuspendedKept(t *testing.T) {
+	back := func(alice *User) {
+		db_open("db/users.db").exec("update users set suspended=0 where uid=?", alice.UID)
+	}
+	gone := func(t *testing.T, kind string) {
+		t.Helper()
+		if err := plc_keep("u-gone", "b1", "did:plc:gonegonegonegonegonegone", map[string]any{"type": kind}, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		plc_test_resend()
+		if n := networks_database().integer("select count(*) from operations where did='did:plc:gonegonegonegonegonegone'"); n != 0 {
+			t.Error("CONTROL: an operation of a user gone was kept")
+		}
+	}
+	t.Run("pending key", func(t *testing.T) {
+		alice, plc := create_atproto_test_env(t)
+		if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+			t.Fatal(err)
+		}
+		pending := atproto_test_pending(t, alice, plc)
+		user_suspend(alice.UID)
+		plc_test_resend()
+		if plc_test_kept() != 1 {
+			t.Fatal("THE POINT: the pending key of a suspended user's account was dropped")
+		}
+		back(alice)
+		plc_test_resend()
+		if keypair_get(alice, "b1", key_signing).Public != pending.Public || plc_test_kept() != 0 {
+			t.Error("THE POINT: the user back, the pending key was not settled")
+		}
+		gone(t, "plc_key")
+	})
+}
+
+// TestPlcKeyUnread: what would be given up for want of a key is kept while the
+// key cannot be read, and goes on once it can.
+func TestPlcKeyUnread(t *testing.T) {
+	ctx := context.Background()
+	fn := sl.NewBuiltin("test", nil)
+	t.Run("owed tombstone", func(t *testing.T) {
+		alice, plc, did := plc_test_owing(t)
+		plc.set(func(f *plc_fake) { f.unreadable = false })
+		plc_test_key(alice, did, key_rotation, false)
+		plc_test_resend()
+		if plc_test_kept() != 1 {
+			t.Fatal("THE POINT: an owed tombstone was dropped, its key unread")
+		}
+		plc_test_key(alice, did, key_rotation, true)
+		plc_test_ended(t, plc, did, "its key read")
+	})
+	removed := func(t *testing.T) (*User, *plc_fake, string) {
+		t.Helper()
+		alice, plc := create_atproto_test_env(t)
+		if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+			t.Fatal(err)
+		}
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		plc_test_key(alice, "b1", key_rotation, false)
+		if _, err := api_account_remove(atproto_thread(alice), fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if account_hosted_get(alice, "b1") != nil {
+			t.Fatal("CONTROL: the account was not removed")
+		}
+		if plc_test_kept() != 1 {
+			t.Fatal("THE POINT: no tombstone is owed for an account removed with its key unread")
+		}
+		plc_test_key(alice, did, key_rotation, true)
+		return alice, plc, did
+	}
+	t.Run("removed", func(t *testing.T) {
+		alice, plc, did := removed(t)
+		plc_test_ended(t, plc, did, "the account removed")
+		if keypair_get(alice, did, key_rotation) != nil {
+			t.Error("the owed key outlived the tombstone")
+		}
+	})
+	t.Run("removed and deleted", func(t *testing.T) {
+		alice, plc, did := removed(t)
+		db_create()
+		if _, err := user_delete(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		plc_test_ended(t, plc, did, "the user deleted")
+	})
+	t.Run("created", func(t *testing.T) {
+		alice, plc := create_atproto_test_env(t)
+		var did string
+		plc.set(func(f *plc_fake) {
+			f.lossy = true
+			f.hook = func(asked string) {
+				did = asked
+				plc_test_key(alice, "b1", key_rotation, false)
+			}
+		})
+		if err := atproto_account_create(ctx, alice, "b1"); err == nil {
+			t.Fatal("CONTROL: the account was made though its identity's answer was lost")
+		}
+		plc.set(func(f *plc_fake) { f.lossy, f.hook = false, nil })
+		plc_test_resend()
+		if kind, _ := plc.last(did)["type"].(string); kind != "plc_tombstone" {
+			t.Errorf("THE POINT: the identity of an account undone with its key unread was left: %v", kind)
+		}
+	})
+	t.Run("restored", func(t *testing.T) {
+		alice, _, plc := create_appview_test_env(t)
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		restore_test_away(t, alice, did)
+		plc_test_key(alice, "b1", key_rotation, false)
+		restore_test_restored(t, alice)
+		plc_test_key(alice, "b1", key_rotation, true)
+		restore_test_kept(t, alice, did, 0, "restored with its key unread")
+		if _, err := api_account_update(atproto_thread(alice), fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}}); err != nil {
+			t.Fatalf("its key read, the restored account was not moved: %v", err)
+		}
+		restore_test_moved(t, alice, plc, did, "alice")
+	})
+	for _, kind := range []string{key_pending, key_unconfirmed} {
+		t.Run(kind+" key", func(t *testing.T) {
+			alice, plc := create_atproto_test_env(t)
+			if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+				t.Fatal(err)
+			}
+			if kind == key_pending {
+				atproto_test_pending(t, alice, plc)
+			} else {
+				keypair_unconfirmed_keep(alice, "b1", keypair_get(alice, "b1", key_rotation).Public)
+				atproto_key_later(alice, account_hosted_get(alice, "b1"))
+			}
+			plc_test_key(alice, "b1", kind, false)
+			unlock := plc_hold(alice, "b1")
+			err := atproto_key_settle(ctx, alice, "b1")
+			unlock()
+			if err == nil {
+				t.Error("THE POINT: a key that could not be read was settled as none")
+			}
+			plc_test_resend()
+			if plc_test_kept() != 1 {
+				t.Error("THE POINT: the settling of a key that could not be read was dropped")
+			}
+			plc_test_key(alice, "b1", kind, true)
+			plc_test_resend()
+			if keypair_get(alice, "b1", kind) != nil || plc_test_kept() != 0 {
+				t.Error("CONTROL: its key read, it was not settled")
+			}
+		})
+	}
+	t.Run("settled later", func(t *testing.T) {
+		alice, plc := create_atproto_test_env(t)
+		if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+			t.Fatal(err)
+		}
+		row := account_hosted_get(alice, "b1")
+		plc_test_key(alice, "b1", key_rotation, false)
+		atproto_key_later(alice, row)
+		plc_test_key(alice, "b1", key_rotation, true)
+		if plc_test_kept() != 1 || plc.refused != 0 {
+			t.Error("THE POINT: a pending key is not settled later, the rotation key unread")
+		}
+	})
+	t.Run("recovery key", func(t *testing.T) {
+		alice, plc := create_atproto_test_env(t)
+		if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+			t.Fatal(err)
+		}
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		thread := atproto_thread(alice)
+		if _, err := api_account_key_recovery(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+			t.Fatal(err)
+		}
+		before := json_encode(plc.last(did))
+		plc_test_key(alice, "b1", key_recovery, false)
+		if _, err := api_account_key_recovery(thread, fn, sl.Tuple{sl.String("b1")}, nil); err == nil {
+			t.Error("THE POINT: a recovery key was added beside one that could not be read")
+		}
+		if json_encode(plc.last(did)) != before {
+			t.Errorf("THE POINT: the identity lists a recovery key beside the one unread: %v", plc.last(did)["rotationKeys"])
+		}
+		if keys, _, err := plc_keys(alice, "b1"); err == nil {
+			t.Errorf("THE POINT: the account's rotation keys leave the one unread out: %v", keys)
+		}
+		plc_test_key(alice, "b1", key_recovery, true)
+		if keys, _, err := plc_keys(alice, "b1"); err != nil || len(keys) != 2 {
+			t.Errorf("CONTROL: its key read, the account's rotation keys are %v (%v)", keys, err)
+		}
+	})
+}
+
+// TestExportLeavesOwedKeys: a key kept for a tombstone this server owes does
+// not leave with the user's export, among the secrets or in the user.db it
+// carries, as the keys of their accounts do.
+func TestExportLeavesOwedKeys(t *testing.T) {
+	alice, _, did := plc_test_owing(t)
+	if err := keypairs_create(alice, "b2", "bluesky"); err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(data_dir, "staged", "user.db")
+	if err := os.MkdirAll(filepath.Dir(copied), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot_copy_db(filepath.Join(data_dir, "users", alice.UID, "user.db"), copied); err != nil {
+		t.Fatal(err)
+	}
+	staged := db_open(filepath.Join("staged", "user.db"))
+	t.Cleanup(func() { staged.close() })
+	held := func(account string) int {
+		return staged.integer("select count(*) from keys where account=? and kind=?", account, key_rotation)
+	}
+	if held(did) != 1 || held("b2") != 1 {
+		t.Fatal("CONTROL: the copy does not hold the owed key and the account's")
+	}
+	secrets, err := export_keys_extract(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := false
+	for _, secret := range secrets {
+		if secret.Account == did {
+			t.Error("THE POINT: the owed key is among the export's secrets")
+		}
+		account = account || secret.Account == "b2" && secret.Kind == key_rotation && secret.Private != ""
+	}
+	if !account || held("b2") != 1 {
+		t.Error("CONTROL: the account's own key did not leave with the export")
+	}
+	if held(did) != 0 {
+		t.Error("THE POINT: the owed key is in the user.db the export carries")
+	}
+	if keypair_get(alice, did, key_rotation) == nil {
+		t.Error("the export took the owed key from the user's own database")
+	}
+}
+
+// TestPlcGarbledLogUnsettled: a log the directory answers that cannot be
+// read, or a refusal to be read such as a cache's 403, says no more than a
+// directory not reached: a tombstone - signed as the account goes, kept from
+// before, or owed - is kept for later rather than dropped, and sent once the
+// log can be read.
+func TestPlcGarbledLogUnsettled(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		set  func(f *plc_fake, on bool)
+	}{
+		{"garbled", func(f *plc_fake, on bool) { f.garbled = on }},
+		{"refused", func(f *plc_fake, on bool) { f.forbidden = on }},
+	} {
+		for _, c := range []struct {
+			name   string
+			before func(f *plc_fake)
+			forget bool
+		}{
+			{"signed as the account goes", nil, false},
+			{"signed as the account goes, no head", nil, true},
+			{"kept from before", func(f *plc_fake) { f.unreadable = true }, false},
+			{"owed", func(f *plc_fake) { f.unreadable = true }, true},
+		} {
+			t.Run(mode.name+" "+c.name, func(t *testing.T) {
+				broken := func(f *plc_fake) { mode.set(f, true) }
+				mended := func(f *plc_fake) { mode.set(f, false) }
+				plc_test_unsettled(t, broken, mended, c.before, c.forget)
+			})
+		}
+	}
+}
+
+// plc_test_unsettled removes alice's b1 while the directory answers its log
+// as broken says (before: as it did when the account went, where that is a
+// different failure), and checks the tombstone is kept until mended answers
+// it, then sent.
+func plc_test_unsettled(t *testing.T, broken func(f *plc_fake), mended func(f *plc_fake), before func(f *plc_fake), forget bool) {
+	t.Helper()
+	alice, plc := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	if forget {
+		plc_head_forget(did)
+	}
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	if before != nil {
+		plc.set(before)
+	} else {
+		plc.set(broken)
+	}
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("b1")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	plc.set(broken)
+	if plc_test_kept() != 1 {
+		t.Fatalf("THE POINT: %d tombstones kept for the directory, want 1", plc_test_kept())
+	}
+	plc_test_due()
+	plc_resend(ctx)
+	if plc_test_kept() != 1 || (forget && keypair_get(alice, did, key_rotation) == nil) {
+		t.Errorf("THE POINT: a tombstone tried while the log could not be read was dropped (%d kept)", plc_test_kept())
+	}
+	plc.set(mended)
+	plc_test_due()
+	plc_resend(ctx)
+	if last := plc.last(did); last["type"] != "plc_tombstone" || plc_test_kept() != 0 {
+		t.Errorf("once the log could be read, the identity's last operation is %v, %d kept", last["type"], plc_test_kept())
+	}
+}
+
+// TestPlcGarbledLogRestoreInactive: a restored account whose identity's log
+// the directory answers but cannot be read is kept inactive, and a move its
+// user asks for meanwhile is refused as a directory not reached, the account
+// kept as it was; once the log reads, the move is made.
+func TestPlcGarbledLogRestoreInactive(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_waiting(t, alice, plc, did)
+	restore_test_away(t, alice, did)
 	plc.set(func(f *plc_fake) { f.garbled = true })
-	plc_test_due()
-	plc_resend(context.Background())
+	restore_test_restored(t, alice)
+	restore_test_kept(t, alice, did, 0, "restored while the log could not be read")
+	move := func() error {
+		_, err := api_account_update(atproto_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+		return err
+	}
+	if err := move(); !restore_test_refused(err, "errors.directory_unreachable", http.StatusBadGateway) {
+		t.Errorf("THE POINT: a move while the log could not be read = %v", err)
+	}
+	restore_test_kept(t, alice, did, 0, "moved while the log could not be read")
 	plc.set(func(f *plc_fake) { f.garbled = false })
-	if row := account_hosted_get(alice, "b1"); row == nil || !atproto_restoring(row) || plc_test_kept() != 1 {
-		t.Fatalf("THE POINT: a move tried while the log could not be read gave the account up: %v, %d kept", row, plc_test_kept())
+	if err := move(); err != nil {
+		t.Fatalf("once the log could be read, the move = %v", err)
 	}
-	plc_test_due()
-	plc_resend(context.Background())
-	if row := account_hosted_get(alice, "b1"); row == nil || atproto_restoring(row) {
-		t.Errorf("once the log could be read, the account = %v", row)
-	}
+	restore_test_moved(t, alice, plc, did, "alice")
 }
 
 // TestAtprotoKeptTombstoneFollowsTheIdentity: a kept tombstone is checked

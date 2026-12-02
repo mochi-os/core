@@ -116,6 +116,32 @@ func validate(token string, scheme string, proof string) (*Token, *httptest.Resp
 	return signin_validate(c), w
 }
 
+// TestSigninMatrixHeld: a Matrix client's sign-in offers the user's hosted
+// Matrix accounts by the address each one's handle makes, whatever its
+// identifier names, and neither offers nor approves one on a handle the user
+// does not hold, as a restored bundle may write.
+func TestSigninMatrixHeld(t *testing.T) {
+	alice := create_signin_test_env(t)
+	db := db_user_brief(alice, "user")
+	db.exec("update accounts set identifier='@bob:example.com' where id='m1'")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m8', 'matrix', '', '@bobby:example.com', '{\"hosted\":true,\"handle\":\"bobby\",\"domain\":\"example.com\"}', 2, 1)")
+	request_store("signin_consent", &signin_request{ID: "consent-held", Client: "client-held", Redirect: "https://client.example/cb", Network: "matrix"}, signin_consent_lifetime)
+	fn := sl.NewBuiltin("test", nil)
+	request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String("consent-held")}, nil))
+	offered := map[string]any{}
+	accounts, _ := request["accounts"].([]any)
+	for _, account := range accounts {
+		entry := account.(map[string]any)
+		offered[entry["id"].(string)] = entry["identifier"]
+	}
+	if offered["m1"] != "@alice:example.com" || len(offered) != 1 {
+		t.Errorf("THE POINT: the sign-in offers %v", offered)
+	}
+	if _, err := api_oauth_approve(login_thread(alice), fn, sl.Tuple{sl.String("consent-held"), sl.String("m8")}, nil); err == nil {
+		t.Error("THE POINT: a sign-in to a Matrix row on a handle not the user's was approved")
+	}
+}
+
 // TestSigninMastodonClient: a Mastodon app registers, asks for a sign-in and
 // is sent to the consent page; the login app reads the request and approves
 // it for an account, choosing the home feed; the code becomes a lasting token

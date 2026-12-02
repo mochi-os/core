@@ -663,6 +663,9 @@ func stream_open_or_self(ctx context.Context, peer, from, to, service, event, fr
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// The caller whose request this is, when one is named: a payer for no
+		// one (an anonymous render no request attributes) would move the
+		// handler's calls out of every pool, so it charges the sender instead.
 		var payer *remote_payer
 		if p, ok := ctx.Value(remote_payer_context{}).(remote_payer); ok && p.key != "" {
 			payer = &p

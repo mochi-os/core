@@ -26,6 +26,7 @@ type BroadcastLagRow struct {
 	User            string `json:"user"`
 	App             string `json:"app"`
 	Peer            string `json:"peer"`
+	Entity          string `json:"entity"`
 	Key             string `json:"key"`
 	ReceivedLast    int64  `json:"received_last"`
 	OwnerLogMaximum *int64 `json:"owner_log_maximum,omitempty"`
@@ -34,7 +35,7 @@ type BroadcastLagRow struct {
 }
 
 // admin_broadcast_lag is GET /_/admin/broadcast/lag. One row per (user, app,
-// peer, key); lag is included only when this host also owns the stream.
+// peer, entity, key); lag is included only when this host also owns the stream.
 // ?threshold=N reports only rows above N; the default 0 reports every row.
 func admin_broadcast_lag(c *gin.Context) {
 	threshold := int64(0)
@@ -67,9 +68,8 @@ func admin_broadcast_lag(c *gin.Context) {
 }
 
 // broadcast_lag_scan walks the user tree, one BroadcastLagRow per (user, app,
-// peer, key). The broadcast tables live in the per-app system DB
-// (users/<uid>/<app>/app.db), not the app's data DB. Missing tables are
-// skipped.
+// peer, entity, key). The broadcast tables live in the per-app system DB
+// (users/<uid>/<app>/app.db), not the app's data DB.
 func broadcast_lag_scan() []BroadcastLagRow {
 	var out []BroadcastLagRow
 	users_root := filepath.Join(data_dir, "users")
@@ -119,47 +119,41 @@ func admin_broadcast_pending_gc(c *gin.Context) {
 func broadcast_lag_scan_db(user, app, db_path string) []BroadcastLagRow {
 	var out []BroadcastLagRow
 	// Released if this scan opened it: the scan walks every app.db on the host
-	// on each request, so retaining them would pin the whole set.
+	// on each request, so retaining them would pin the whole set. Brought to
+	// its current version first, so the tables read are the ones laid.
 	db, _, reused := db_open_work(db_path)
 	if db == nil {
 		return out
 	}
 	defer db_release(db, reused)
-	exists, _ := db.exists("select 1 from sqlite_master where type='table' and name='received'")
-	if !exists {
-		return out
-	}
-	received_rows, err := db.rows("select sender, key, last from received")
+	db_upgrade_file(db, db_path, db_system_steps)
+	received_rows, err := db.rows("select sender, entity, key, last from received where sender<>''")
 	if err != nil {
 		return out
 	}
-	has_log, _ := db.exists("select 1 from sqlite_master where type='table' and name='log'")
-	has_pending, _ := db.exists("select 1 from sqlite_master where type='table' and name='pending'")
 	for _, r := range received_rows {
-		peer, _ := r["sender"].(string)
-		key, _ := r["key"].(string)
-		last, _ := r["last"].(int64)
+		peer := row_string(r, "sender")
+		entity := row_string(r, "entity")
+		key := row_string(r, "key")
+		last := row_int(r, "last")
 		row := BroadcastLagRow{
 			User:         user,
 			App:          app,
 			Peer:         peer,
+			Entity:       entity,
 			Key:          key,
 			ReceivedLast: last,
 		}
-		if has_log {
-			log_row, _ := db.row("select max(sequence) as m from log where key=? and peer=?", key, peer)
-			if log_row != nil {
-				if m, ok := log_row["m"].(int64); ok && m > 0 {
-					owner_maximum := m
-					lag := owner_maximum - last
-					row.OwnerLogMaximum = &owner_maximum
-					row.Lag = &lag
-				}
+		log_row, _ := db.row("select max(sequence) as m from log where key=? and peer=?", key, peer)
+		if log_row != nil {
+			if m, ok := log_row["m"].(int64); ok && m > 0 {
+				owner_maximum := m
+				lag := owner_maximum - last
+				row.OwnerLogMaximum = &owner_maximum
+				row.Lag = &lag
 			}
 		}
-		if has_pending {
-			row.Pending = db.integer("select count(*) from pending where peer=? and key=?", peer, key)
-		}
+		row.Pending = broadcast_pending_count(db, peer, entity, key)
 		out = append(out, row)
 	}
 	return out

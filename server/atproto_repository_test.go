@@ -1449,6 +1449,114 @@ func TestRepositoryTransferPerAddress(t *testing.T) {
 	}
 }
 
+// TestXrpcImportOnePerAddress: an address holds one of the server's import
+// places at once, so a client importing two accounts it controls is refused
+// the second while the first goes on; another address takes the place left.
+func TestXrpcImportOnePerAddress(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	root := repository_test_second(t)
+	other := repository_test_session(t, root, "c1", "carol.example.com")
+	for _, c := range []struct {
+		user    *User
+		account string
+	}{{alice, "b1"}, {root, "c1"}} {
+		if err := db_user_brief(c.user, "user").account_data_set(c.account, map[string]any{"deactivated": true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	importing := func(token string, address string, body io.Reader) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "https://example.com/xrpc/com.atproto.repo.importRepo", body)
+		c.Request.Host = "example.com"
+		c.Request.RemoteAddr = address + ":1234"
+		c.Request.Header.Set("Authorization", "Bearer "+token)
+		atproto_route(c)
+		return w.Code
+	}
+	// alice's import from one address waits on its archive.
+	archive := repository_test_car(t, did, map[string][]byte{}, "")
+	body, sending := io.Pipe()
+	done := make(chan int, 1)
+	go func() { done <- importing(access, "192.0.2.1", body) }()
+	if _, err := sending.Write(archive[:len(archive)/2]); err != nil {
+		t.Fatal(err)
+	}
+	empty := repository_test_car(t, atproto_did(account_hosted_get(root, "c1")), map[string][]byte{}, "")
+	if code := importing(other, "192.0.2.1", bytes.NewReader(empty)); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a second import from an address importing already = %d", code)
+	}
+	if code := importing(other, "198.51.100.7", bytes.NewReader(empty)); code != http.StatusOK {
+		t.Errorf("THE POINT: an import from another address = %d", code)
+	}
+	if _, err := sending.Write(archive[len(archive)/2:]); err != nil {
+		t.Fatal(err)
+	}
+	sending.Close()
+	if code := <-done; code != http.StatusOK {
+		t.Errorf("CONTROL: the first import = %d", code)
+	}
+}
+
+// TestRepositoryTransferPerPrefix: an IPv6 client is one client across its
+// /64, as every per-address limiter takes it: while one address of it
+// imports an account's repository, another of the same /64 neither exports
+// that repository nor takes the server's other import place; an address of
+// another /64 does.
+func TestRepositoryTransferPerPrefix(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	root := repository_test_second(t)
+	other := repository_test_session(t, root, "c1", "carol.example.com")
+	for _, c := range []struct {
+		user    *User
+		account string
+	}{{alice, "b1"}, {root, "c1"}} {
+		if err := db_user_brief(c.user, "user").account_data_set(c.account, map[string]any{"deactivated": true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := func(method string, path string, token string, remote string, body io.Reader) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(method, "https://example.com"+path, body)
+		c.Request.Host = "example.com"
+		c.Request.RemoteAddr = remote
+		c.Request.Header.Set("Authorization", "Bearer "+token)
+		atproto_route(c)
+		return w.Code
+	}
+	archive := repository_test_car(t, did, map[string][]byte{}, "")
+	body, sending := io.Pipe()
+	done := make(chan int, 1)
+	go func() {
+		done <- request("POST", "/xrpc/com.atproto.repo.importRepo", access, "[2001:db8::1]:1234", body)
+	}()
+	if _, err := sending.Write(archive[:len(archive)/2]); err != nil {
+		t.Fatal(err)
+	}
+	if code := request("GET", "/xrpc/com.atproto.sync.getRepo?did="+did, access, "[2001:db8::2]:1234", nil); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: an export from the /64 importing the repository = %d", code)
+	}
+	empty := repository_test_car(t, atproto_did(account_hosted_get(root, "c1")), map[string][]byte{}, "")
+	if code := request("POST", "/xrpc/com.atproto.repo.importRepo", other, "[2001:db8::2]:1234", bytes.NewReader(empty)); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: a second import from the /64 importing already = %d", code)
+	}
+	if code := request("POST", "/xrpc/com.atproto.repo.importRepo", other, "[2001:db8:0:1::1]:1234", bytes.NewReader(empty)); code != http.StatusOK {
+		t.Errorf("an import from another /64 = %d", code)
+	}
+	if _, err := sending.Write(archive[len(archive)/2:]); err != nil {
+		t.Fatal(err)
+	}
+	sending.Close()
+	if code := <-done; code != http.StatusOK {
+		t.Errorf("CONTROL: the first import = %d", code)
+	}
+}
+
 // TestXrpcImportRecordsBounded: an import that would take the repository past
 // repository_import_records - counting the records it holds already - is
 // refused before anything is written, however small the archive, as one whose

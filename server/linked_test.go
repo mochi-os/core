@@ -928,6 +928,37 @@ func create_matrix_fake(t *testing.T) *matrix_fake {
 	return f
 }
 
+// TestLinkedMatrixUserDeleted: deleting a user logs a linked Matrix account's
+// device out of its server, whether or not they were suspended first.
+func TestLinkedMatrixUserDeleted(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suspended %v", suspended), func(t *testing.T) {
+			alice := create_linked_test_env(t)
+			fake := create_matrix_fake(t)
+			log := &inbound_log{}
+			log.install(t)
+			linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+			account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("matrix")}, linked_kwargs("username", "alice", "server", fake_host(fake.server), "password", "secret")))
+			id := account["id"].(string)
+			wait(t, "the sync loop to connect", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+			if suspended {
+				user_suspend(alice.UID)
+			}
+			// The rest of core's schema, which a purge goes through.
+			db_create()
+			if _, err := user_delete(alice.UID); err != nil {
+				t.Fatal(err)
+			}
+			fake.lock.Lock()
+			logouts := fake.logouts
+			fake.lock.Unlock()
+			if logouts != 1 {
+				t.Errorf("THE POINT: the deleted user's device was logged out %d times", logouts)
+			}
+		})
+	}
+}
+
 // TestLinkedMatrix: a Matrix account links by a form through the server's
 // well-known document, as a device of its own with a refresh token; the
 // manager's sync loop hands what arrives to linked_inbound and keeps its

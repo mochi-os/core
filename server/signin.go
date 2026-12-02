@@ -1020,9 +1020,13 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		if signin_down(row) {
 			continue
 		}
+		// A Matrix account on no handle its user holds is none to sign in.
+		identifier := hosted_identifier(user, row)
+		if identifier == "" && (r.Network == "matrix" || r.Network == "xmpp") {
+			continue
+		}
 		data := account_data(row)
 		home, _ := data["home"].(string)
-		identifier, _ := row["identifier"].(string)
 		account := map[string]any{"id": row["id"], "identifier": identifier, "name": row["label"], "home": home, "hinted": false}
 		if r.Hint != "" && (strings.EqualFold(strings.TrimPrefix(identifier, "@"), strings.TrimPrefix(r.Hint, "@")) || data["did"] == r.Hint || account_url(fmt.Sprint(data["domain"]), fmt.Sprint(row["id"])) == r.Hint) {
 			account["hinted"] = true
@@ -1076,7 +1080,7 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl_error(fn, "no such request")
 	}
 	row := account_hosted_get(user, account)
-	if row == nil || row["type"] != r.Network {
+	if row == nil || row["type"] != r.Network || ((r.Network == "matrix" || r.Network == "xmpp") && hosted_identifier(user, row) == "") {
 		return sl_error(fn, "the account is not the user's on %s", r.Network)
 	}
 	if signin_down(row) {

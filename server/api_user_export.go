@@ -641,12 +641,18 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 		if staged == nil {
 			return "", fmt.Errorf("open the copy of user.db")
 		}
-		secrets.Accounts = export_accounts_extract(staged)
-		secrets.Keys = export_keys_extract(staged)
+		var err error
+		if secrets.Accounts, err = export_accounts_extract(staged); err == nil {
+			secrets.Keys, err = export_keys_extract(staged)
+		}
+		if err != nil {
+			db_discard(staged, reused)
+			return "", fmt.Errorf("take the credentials and keys out of the copy of user.db: %w", err)
+		}
 		// The blanking sits in the copy's log until its last connection
 		// closes, and the old values stay in freed space until the file is
 		// rewritten: rewrite it, and close it, before the tree is read.
-		err := staged.exec_e("vacuum")
+		err = staged.exec_e("vacuum")
 		db_discard(staged, reused)
 		if err != nil {
 			return "", fmt.Errorf("rewrite the copy of user.db: %w", err)
@@ -665,10 +671,11 @@ func user_export(uid, app, passphrase, host string) (string, error) {
 		if staged == nil {
 			return "", fmt.Errorf("open the copy of networks.db")
 		}
-		err := export_networks_extract(staged, &secrets)
-		if err == nil {
-			err = staged.exec_e("vacuum")
+		if err := export_networks_extract(staged, &secrets); err != nil {
+			db_discard(staged, reused)
+			return "", fmt.Errorf("take the push secrets out of the copy of networks.db: %w", err)
 		}
+		err := staged.exec_e("vacuum")
 		db_discard(staged, reused)
 		if err != nil {
 			return "", fmt.Errorf("rewrite the copy of networks.db: %w", err)
@@ -977,43 +984,47 @@ func export_encrypt(passphrase, path string, plain []byte) error {
 
 // export_accounts_extract reads every accounts row's data blob from the staged
 // user.db and blanks the column there, so the plain copy in the bundle carries
-// no credentials. Returns what was taken, for secrets.age.
-func export_accounts_extract(staged *DB) []export_account_secret {
+// no credentials. Returns what was taken, for secrets.age; the error is a copy
+// that could not be read through, whose credentials are still in it.
+func export_accounts_extract(staged *DB) ([]export_account_secret, error) {
 	out := []export_account_secret{}
 	if staged == nil {
-		return out
+		return out, nil
 	}
 	rows, err := staged.rows("select id, data from accounts where data!=''")
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, r := range rows {
 		out = append(out, export_account_secret{Id: as_string(r["id"]), Data: as_string(r["data"])})
 	}
-	staged.exec("update accounts set data=''")
-	return out
+	return out, staged.exec_e("update accounts set data=''")
 }
 
 // export_keys_extract reads every hosted account key's private half from the
 // staged user.db and blanks it there, for secrets.age. A bundle from a server
-// without the table has none.
-func export_keys_extract(staged *DB) []export_key_secret {
+// without the table has none. A key kept for a tombstone this server owes
+// (plc_owe) is under the identity rather than an account, and is this server's
+// to use, not the next one's: it goes from the copy.
+func export_keys_extract(staged *DB) ([]export_key_secret, error) {
 	out := []export_key_secret{}
 	if staged == nil {
-		return out
+		return out, nil
 	}
-	if present, _ := staged.exists("select 1 from sqlite_master where type='table' and name='keys'"); !present {
-		return out
+	if present, err := staged.exists("select 1 from sqlite_master where type='table' and name='keys'"); !present {
+		return out, err
+	}
+	if err := staged.exec_e("delete from keys where account like 'did:%'"); err != nil {
+		return nil, err
 	}
 	rows, err := staged.rows("select account, kind, private from keys where private!=''")
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, r := range rows {
 		out = append(out, export_key_secret{Account: as_string(r["account"]), Kind: as_string(r["kind"]), Private: as_string(r["private"])})
 	}
-	staged.exec("update keys set private=''")
-	return out
+	return out, staged.exec_e("update keys set private=''")
 }
 
 // export_networks_extract lifts the push secrets out of the staged copy of

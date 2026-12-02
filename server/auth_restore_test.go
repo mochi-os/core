@@ -12,6 +12,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -20,9 +21,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
@@ -409,6 +412,8 @@ func TestRestoreIntegrityGuard(t *testing.T) {
 func restore_panic_bundle(t *testing.T, uid string) (string, export_account, map[string]string, *export_secrets) {
 	t.Helper()
 	directory := purge_test_env(t, uid)
+	// A restore's account is a placeholder until it is made active.
+	db_open("db/users.db").exec("update users set status='pending-restore' where uid=?", uid)
 	// The core tables the purge's entity tombstone writes to: the directory's
 	// rows, and the withdrawals each removed row records until it goes out.
 	db_open("db/directory.db").exec("create table if not exists entries (entity text not null, peer text not null, seen integer not null, primary key (entity, peer))")
@@ -418,16 +423,29 @@ func restore_panic_bundle(t *testing.T, uid string) (string, export_account, map
 	if err := os.MkdirAll(bundle, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := sql.Open("sqlite3", filepath.Join(bundle, "user.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, statement := range []string{"create table preferences (name text primary key, value text not null)", "pragma user_version=1"} {
-		if _, err := raw.Exec(statement); err != nil {
+	// Its user.db holds the accounts and keys tables as a restore requires
+	// them (restore_shape), and its networks.db, past every step, holds no
+	// table at all, so putting back a push secret panics.
+	for file, statements := range map[string][]string{
+		"user.db": {
+			"create table preferences (name text primary key, value text not null)",
+			"create table accounts (id text not null primary key, type text not null, label text not null default '', identifier text not null default '', data text not null default '', created integer not null, verified integer not null default 0, enabled integer not null default 1, \"default\" text not null default '', last_delivered integer not null default 0, device text not null default '')",
+			"create table keys (account text not null, kind text not null, algorithm text not null, public text not null, private text not null default '', created integer not null, primary key (account, kind))",
+			fmt.Sprintf("pragma user_version=%d", len(db_user_steps["user"])),
+		},
+		"networks.db": {fmt.Sprintf("pragma user_version=%d", len(networks_steps))},
+	} {
+		raw, err := sql.Open("sqlite3", filepath.Join(bundle, file))
+		if err != nil {
 			t.Fatal(err)
 		}
+		for _, statement := range statements {
+			if _, err := raw.Exec(statement); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw.Close()
 	}
-	raw.Close()
 
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -436,7 +454,7 @@ func restore_panic_bundle(t *testing.T, uid string) (string, export_account, map
 	id := base58_encode(public)
 	account := export_account{Entities: []export_entity{{ID: id, Class: "person", Name: "Panic", Privacy: "private"}}}
 	keys := map[string]string{id: base58_encode(private)}
-	secrets := &export_secrets{Accounts: []export_account_secret{{Id: "connected", Data: "{}"}}}
+	secrets := &export_secrets{Accounts: []export_account_secret{{Id: "connected", Data: "{}"}}, Subscriptions: []export_subscription_secret{{Token: "token", Auth: "auth", Key: "key"}}}
 	return bundle, account, keys, secrets
 }
 
@@ -453,7 +471,7 @@ func TestRestorePanicFailsTheRestore(t *testing.T) {
 		restore_apply("u-probe", bundle, export_manifest{}, account, keys, secrets)
 		return nil
 	}()
-	if !strings.Contains(fmt.Sprint(panicked), "no such table: accounts") {
+	if !strings.Contains(fmt.Sprint(panicked), "no such table: subscriptions") {
 		t.Fatalf("the crafted bundle no longer makes restore_auth panic (got %v); the test proves nothing", panicked)
 	}
 
@@ -470,6 +488,40 @@ func TestRestorePanicFailsTheRestore(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(data_dir, "users", uid)); !os.IsNotExist(err) {
 		t.Errorf("the account's directory survived a restore that panicked: %v", err)
+	}
+}
+
+// TestRestoreStoppedOnceActive: a restore a panic stops once the user is
+// active - in the settling of their hosted accounts, which runs after the
+// activation - keeps the user, their data and the mark that settles their
+// accounts at the next start; one stopped before still fails and deletes the
+// placeholder.
+func TestRestoreStoppedOnceActive(t *testing.T) {
+	uid := "u-settling"
+	directory := purge_test_env(t, uid)
+	users := db_open("db/users.db")
+	users.exec("update users set status='active' where uid=?", uid)
+	if err := os.MkdirAll(filepath.Dir(restore_mark(uid)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(restore_mark(uid), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restore_stopped(uid)
+	if exists, _ := users.exists("select 1 from users where uid=? and status='active'", uid); !exists {
+		t.Error("THE POINT: an active user whose restore stopped while settling was deleted")
+	}
+	if _, err := os.Stat(filepath.Join(directory, "keep")); err != nil {
+		t.Errorf("THE POINT: the active user's data went: %v", err)
+	}
+	if !file_exists(restore_mark(uid)) {
+		t.Error("THE POINT: the mark that settles their accounts at the next start went")
+	}
+
+	users.exec("update users set status='pending-restore' where uid=?", uid)
+	restore_stopped(uid)
+	if exists, _ := users.exists("select 1 from users where uid=?", uid); exists {
+		t.Error("CONTROL: a placeholder whose restore stopped before activation was kept")
 	}
 }
 
@@ -1101,5 +1153,973 @@ func TestRestoreFailureIsKeptForTheWaitingPage(t *testing.T) {
 		if got := restore_failure_label(reason); got != key {
 			t.Errorf("%q is told as %s, want %s", reason, got, key)
 		}
+	}
+}
+
+// accounts_test_unreadable makes every read of a user's accounts fail, as a
+// database that cannot answer one does, with every column a read names still
+// there; with unreadable false it puts them back. Such a column cannot come
+// from a bundle, whose databases may hold no generated column
+// (database_schema_computes).
+func accounts_test_unreadable(t *testing.T, user *User, unreadable bool) {
+	t.Helper()
+	db := db_user_brief(user, "user")
+	if unreadable {
+		db.exec("alter table accounts rename column created to made")
+		db.exec("alter table accounts add column created integer as (json_extract('not json', '$')) virtual")
+		if _, err := accounts_network_read(user); err == nil {
+			t.Fatal("CONTROL: the accounts still read")
+		}
+		return
+	}
+	db.exec("alter table accounts drop column created")
+	db.exec("alter table accounts rename column made to created")
+}
+
+// TestRestoreSettleEachAccount: a restored user.db whose rows a settling once
+// stopped at - a Matrix account on a name no one holds, whose keys are in a
+// table lacking the column they are kept by; a Matrix account on alice's
+// name; an XMPP account on root's own name naming alice's address - settles
+// whole at one settling: the two Matrix accounts are dropped, the keys
+// table holding none of theirs, and the XMPP account is carried over at the
+// address root's name makes.
+func TestRestoreSettleEachAccount(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user_brief(root, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('a1', 'matrix', '', '@zzz:elsewhere.example', '{\"hosted\":true,\"handle\":\"zzz\",\"domain\":\"elsewhere.example\"}', 1, 1)")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m9', 'matrix', '', '@alice:example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 2, 1)")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x9', 'xmpp', '', 'alice@example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\"}', 3, 1)")
+	db.exec("alter table keys rename column account to holder")
+	if err := restore_owe(root.UID); err != nil {
+		t.Fatal(err)
+	}
+	restore_resume()
+	if file_exists(restore_mark(root.UID)) {
+		t.Error("THE POINT: the settling did not settle the accounts")
+	}
+	for _, id := range []string{"a1", "m9"} {
+		if account_network_get(root, id) != nil {
+			t.Errorf("THE POINT: the Matrix account %s was kept", id)
+		}
+	}
+	x9 := account_network_get(root, "x9")
+	if a := actor_get("x9"); a == nil || a.User != root.UID || row_string(x9, "identifier") != "rooty@example.com" {
+		t.Errorf("THE POINT: the XMPP account settled as %v, its actor %v", x9, a)
+	}
+}
+
+// TestRestoreShapeRefused: a restore whose user.db's accounts or keys table
+// is not as this server lays it - another column, a column NOT NULL no
+// longer - or holds a value of another type than its column's, or whose
+// user.db or networks.db has a foreign key, any of which would keep the user
+// from being deleted, is refused as a bundle that is not valid, and its
+// placeholder deleted. The user.db as laid restores.
+func TestRestoreShapeRefused(t *testing.T) {
+	loose := []string{
+		"create table keys_loose (account text not null, kind text not null, algorithm text not null, public text not null, private text default '', created integer not null, primary key (account, kind))",
+		"insert into keys_loose select account, kind, algorithm, public, private, created from keys",
+		"drop table keys",
+		"alter table keys_loose rename to keys",
+	}
+	for _, c := range []struct {
+		name    string
+		file    string
+		changes []string
+	}{
+		{"as laid", "user", nil},
+		{"keys private nullable, holding none", "user", loose},
+		{"keys private nullable, holding a null", "user", append(slices.Clone(loose), "update keys set private=null where kind='signing'")},
+		{"accounts with another column", "user", []string{"alter table accounts add column extra text"}},
+		{"accounts holding a blob id", "user", []string{"insert into accounts (id, type, created) values (x'00', 'email', 1)"}},
+		{"keys holding a text time", "user", []string{"insert into keys (account, kind, algorithm, public, private, created) values ('k1', 'signing', 'p256', 'public', 'private', 'yesterday')"}},
+		{"a foreign key on accounts", "user", []string{"create table pins (account text references accounts(id))"}},
+		{"a foreign key in networks.db", "networks", []string{"create table pins (account text references others(id))"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			alice, _, _ := create_appview_test_env(t)
+			db_create()
+			db := db_user_brief(alice, c.file)
+			for _, change := range c.changes {
+				db.exec(change)
+			}
+			capture := log_captured(t)
+			restore_test_apply(t, alice, false)
+			row, _ := db_open("db/users.db").row("select status from users where uid=?", alice.UID)
+			refused := strings.Contains(strings.Join(capture.lines, "\n"), "Restore failed for user \""+alice.UID+"\": bundle_corrupt")
+			if c.changes == nil {
+				if row_string(row, "status") != "active" || refused {
+					t.Errorf("CONTROL: the user.db as laid was not restored: %v", row)
+				}
+				return
+			}
+			if row != nil || !refused {
+				t.Errorf("THE POINT: the restore was not refused: the user is %v", row)
+			}
+		})
+	}
+}
+
+// TestRestoreVersionedBundle: a bundle a 0.4.184-0.4.195 core exported
+// restores. Its user.db versions the user's state as those cores did: the
+// accounts table laid with a deleted, writer and revision column and without
+// its later device column, permissions laid with a writer and version column,
+// the other tables given the three columns after, rows kept as deleted among
+// the rest, an operation journal, and no version. Its app.db versions the
+// access rules with a removed, writer and version column, a rule revoked
+// kept as removed. Restored, the rows kept as deleted or removed are gone,
+// the rest stay, and the columns and the journal are gone. A bundle as this
+// server lays it still restores with its rows.
+//
+// The bundle has been restored before, by a core that read the marks as
+// nothing, and the user has written some of the rows kept as deleted since,
+// as that core writes them, leaving the mark: a group's member added again, a
+// preference, interest and bindings set, a group made again and another
+// renamed, rules allowing and denying set again. Those stay, as written; the
+// rows still as their deletion left them go, among them an account whose
+// label was set since, which is still of no type.
+func TestRestoreVersionedBundle(t *testing.T) {
+	for _, versioned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("versioned %v", versioned), func(t *testing.T) {
+			alice, _, _ := create_appview_test_env(t)
+			db_create()
+			db := db_user_brief(alice, "user")
+			register := func(table string) []string {
+				return []string{
+					"alter table " + table + " add column deleted integer not null default 0",
+					"alter table " + table + " add column writer text not null default ''",
+					"alter table " + table + " add column revision integer not null default 1",
+				}
+			}
+			var statements []string
+			if versioned {
+				statements = append(statements,
+					"create table accounts_legacy (id text not null primary key, type text not null, label text not null default '', identifier text not null default '', data text not null default '', created integer not null, verified integer not null default 0, enabled integer not null default 1, \"default\" text not null default '', last_delivered integer not null default 0, deleted integer not null default 0, writer text not null default '', revision integer not null default 1)",
+					"insert into accounts_legacy (id, type, label, identifier, data, created, verified, enabled, \"default\", last_delivered) select id, type, label, identifier, data, created, verified, enabled, \"default\", last_delivered from accounts",
+					"drop table accounts",
+					"alter table accounts_legacy rename to accounts",
+					"create index accounts_type on accounts(type)",
+					"create table permissions_legacy ( app text not null, permission text not null, object text not null default '', granted integer not null default 0, writer text not null default '', version integer not null default 1, created integer not null default 0, primary key ( app, permission, object ) )",
+					"insert into permissions_legacy (app, permission, object, granted, created) select app, permission, object, granted, created from permissions",
+					"drop table permissions",
+					"alter table permissions_legacy rename to permissions",
+					"create table journal (sequence integer primary key, operation text not null)",
+				)
+				for _, table := range []string{"preferences", "classes", "services", "paths", "versions", "interests", "groups", "group_members"} {
+					statements = append(statements, register(table)...)
+				}
+			}
+			statements = append(statements,
+				"insert into accounts (id, type, identifier, created) values ('e1', 'email', 'alice@example.com', 1)",
+				"insert into groups (id, name, created) values ('friends', 'Friends', 1)",
+				"insert into group_members (parent, member, type, created) values ('friends', 'carol', 'user', 1)",
+				"insert into preferences (name, value) values ('theme', 'dark')",
+				"insert or replace into permissions (app, permission, object, granted, created) values ('notes', 'url', '', 1, 1)",
+			)
+			if versioned {
+				// Deleted as those cores deleted: every column but the key
+				// emptied, the row marked deleted.
+				statements = append(statements,
+					"insert into accounts (id, type, label, identifier, data, created, verified, enabled, \"default\", deleted, writer, revision) values ('gone', '', '', '', '', '', '', '', '', 1, 'host', 2)",
+					"insert into groups (id, name, description, created, deleted, writer, revision) values ('old', '', '', '', 1, 'host', 2)",
+					"insert into group_members (parent, member, type, created, deleted, writer, revision) values ('friends', 'mallory', '', '', 1, 'host', 2)",
+					"insert into preferences (name, value, deleted, writer, revision) values ('language', '', 1, 'host', 2)",
+					// Deleted the same way, then some written again since.
+					"insert into accounts (id, type, label, identifier, data, created, verified, enabled, \"default\", deleted, writer, revision) values ('labelled', '', '', '', '', '', '', '', '', 1, 'host', 2)",
+					"insert into group_members (parent, member, type, created, deleted, writer, revision) values ('friends', 'dave', '', '', 1, 'host', 2)",
+					"insert into preferences (name, value, deleted, writer, revision) values ('sort', '', 1, 'host', 2)",
+					"insert into interests (qid, weight, updated, deleted, writer, revision) values ('Q1', '', '', 1, 'host', 2), ('Q2', '', '', 1, 'host', 2)",
+					"insert into groups (id, name, description, created, deleted, writer, revision) values ('again', '', '', '', 1, 'host', 2), ('renamed', '', '', '', 1, 'host', 2)",
+					"insert into classes (class, app, deleted, writer, revision) values ('note', '', 1, 'host', 2), ('photo', '', 1, 'host', 2)",
+					"insert into services (service, app, deleted, writer, revision) values ('search', '', 1, 'host', 2), ('mail', '', 1, 'host', 2)",
+					"insert into paths (path, app, deleted, writer, revision) values ('wiki', '', 1, 'host', 2), ('blog', '', 1, 'host', 2)",
+					"insert into versions (app, version, track, deleted, writer, revision) values ('notes', '', '', 1, 'host', 2), ('wikis', '', '', 1, 'host', 2)",
+					"pragma user_version=0",
+				)
+			}
+			for _, statement := range statements {
+				if err := db.exec_e(statement); err != nil {
+					t.Fatalf("%s: %v", statement, err)
+				}
+			}
+			if versioned {
+				// Written since by a core that reads the marks as nothing,
+				// as it writes each.
+				db.row_write(reg_members, map[string]any{"parent": "friends", "member": "dave", "type": "user", "created": now()})
+				db.row_write(reg_preferences, map[string]any{"name": "sort", "value": "newest"})
+				db.row_write(reg_interests, map[string]any{"qid": "Q2", "weight": 50, "updated": now()})
+				db.row_write(reg_groups, map[string]any{"id": "again", "name": "Again", "description": "", "created": now()})
+				renamed, _ := db.row("select name, description, created from groups where id='renamed'")
+				db.row_write(reg_groups, map[string]any{"id": "renamed", "name": "Renamed", "description": renamed["description"], "created": renamed["created"]})
+				db.row_write(reg_classes, map[string]any{"class": "photo", "app": "photos"})
+				db.row_write(reg_services, map[string]any{"service": "mail", "app": "mail"})
+				db.row_write(reg_paths, map[string]any{"path": "blog", "app": "blogs"})
+				db.row_write(reg_versions, map[string]any{"app": "wikis", "version": "1.2", "track": ""})
+				db.account_set("labelled", map[string]any{"label": "Old"})
+			}
+			system := db_open(fmt.Sprintf("users/%s/legacy/app.db", alice.UID))
+			if versioned {
+				system.exec("create table access ( subject text not null, resource text not null, operation text not null, grant integer not null, removed integer not null default 0, granter text not null, writer text not null default '', version integer not null default 1, created integer not null, primary key ( subject, resource, operation ) )")
+				system.exec("insert into access (subject, resource, operation, grant, removed, granter, writer, version, created) values ('carol', 'notes/1', 'view', 1, 0, ?, 'host', 1, 1), ('mallory', 'notes/1', 'view', 0, 1, '', 'host', 2, 1)", alice.UID)
+				// Revoked, then allowed and denied again since.
+				system.exec("insert into access (subject, resource, operation, grant, removed, granter, writer, version, created) values ('dave', 'notes/1', 'view', 0, 1, '', 'host', 2, 1), ('erin', 'notes/1', 'view', 0, 1, '', 'host', 2, 1)")
+				system.access_set("dave", "notes/1", "view", true, alice.UID)
+				system.access_set("erin", "notes/1", "view", false, alice.UID)
+			} else {
+				if err := system_upgrade_1(system); err != nil {
+					t.Fatal(err)
+				}
+				system.exec("insert into access (subject, resource, operation, grant, granter, created) values ('carol', 'notes/1', 'view', 1, ?, 1)", alice.UID)
+			}
+
+			capture := log_captured(t)
+			restore_test_apply(t, alice, false)
+			row, _ := db_open("db/users.db").row("select status from users where uid=?", alice.UID)
+			if row_string(row, "status") != "active" || strings.Contains(strings.Join(capture.lines, "\n"), "bundle_corrupt") {
+				t.Fatalf("THE POINT: the bundle was not restored: the user is %v", row)
+			}
+
+			db = db_user_brief(alice, "user")
+			if version := db.integer("pragma user_version"); version != len(db_user_steps["user"]) {
+				t.Errorf("CONTROL: user.db is at version %d, want %d", version, len(db_user_steps["user"]))
+			}
+			for _, kept := range []string{
+				"select 1 from accounts where id='e1'",
+				"select 1 from accounts where id='f1'",
+				"select 1 from accounts where id='b1'",
+				"select 1 from groups where id='friends'",
+				"select 1 from group_members where parent='friends' and member='carol' and type='user'",
+				"select 1 from preferences where name='theme' and value='dark'",
+				"select 1 from permissions where app='notes' and permission='url' and granted=1",
+			} {
+				if found, err := db.exists(kept); !found {
+					t.Errorf("THE POINT: a row the bundle kept is gone: %s (%v)", kept, err)
+				}
+			}
+			for _, gone := range []string{
+				"select 1 from accounts where id='gone'",
+				"select 1 from groups where id='old'",
+				"select 1 from group_members where member='mallory'",
+				"select 1 from preferences where name='language'",
+			} {
+				if found, err := db.exists(gone); found || err != nil {
+					t.Errorf("THE POINT: a row the bundle kept as deleted is there: %s (%v)", gone, err)
+				}
+			}
+			if versioned {
+				for _, written := range []string{
+					"select 1 from group_members where parent='friends' and member='dave' and type='user'",
+					"select 1 from preferences where name='sort' and value='newest'",
+					"select 1 from interests where qid='Q2' and weight=50",
+					"select 1 from groups where id='again' and name='Again'",
+					"select 1 from groups where id='renamed' and name='Renamed'",
+					"select 1 from classes where class='photo' and app='photos'",
+					"select 1 from services where service='mail' and app='mail'",
+					"select 1 from paths where path='blog' and app='blogs'",
+					"select 1 from versions where app='wikis' and version='1.2'",
+				} {
+					if found, err := db.exists(written); !found {
+						t.Errorf("THE POINT: a row written since its deletion is gone: %s (%v)", written, err)
+					}
+				}
+				for _, gone := range []string{
+					"select 1 from accounts where id='labelled'",
+					"select 1 from interests where qid='Q1'",
+					"select 1 from classes where class='note'",
+					"select 1 from services where service='search'",
+					"select 1 from paths where path='wiki'",
+					"select 1 from versions where app='notes'",
+				} {
+					if found, err := db.exists(gone); found || err != nil {
+						t.Errorf("THE POINT: a row still as its deletion left it is there: %s (%v)", gone, err)
+					}
+				}
+			}
+			for _, table := range []string{"preferences", "classes", "services", "paths", "versions", "accounts", "interests", "groups", "group_members", "permissions"} {
+				for _, column := range []string{"deleted", "writer", "revision"} {
+					if versioning_column(db, table, column) {
+						t.Errorf("THE POINT: %s keeps the column %s", table, column)
+					}
+				}
+			}
+			if versioning_column(db, "permissions", "version") || versioning_has(db, "journal") {
+				t.Error("THE POINT: permissions keeps its version, or the journal is there")
+			}
+			if columns := db.integer("select count(*) from pragma_table_info('accounts')"); columns != len(restore_tables["accounts"]) || !versioning_column(db, "accounts", "device") {
+				t.Errorf("CONTROL: accounts has %d columns", columns)
+			}
+
+			system = db_open(fmt.Sprintf("users/%s/legacy/app.db", alice.UID))
+			if version := system.integer("pragma user_version"); version != len(db_system_steps) {
+				t.Errorf("CONTROL: app.db is at version %d, want %d", version, len(db_system_steps))
+			}
+			if found, _ := system.exists("select 1 from access where subject='carol' and grant=1"); !found {
+				t.Error("THE POINT: the access rule the bundle kept is gone")
+			}
+			if found, err := system.exists("select 1 from access where subject='mallory'"); found || err != nil {
+				t.Errorf("THE POINT: the access rule the bundle kept as removed is there, a denial (%v)", err)
+			}
+			if versioned {
+				if found, err := system.exists("select 1 from access where subject='dave' and grant=1"); !found {
+					t.Errorf("THE POINT: the rule allowing again since its revocation is gone (%v)", err)
+				}
+				if found, err := system.exists("select 1 from access where subject='erin' and grant=0 and granter=?", alice.UID); !found {
+					t.Errorf("THE POINT: the rule denying again since its revocation is gone (%v)", err)
+				}
+			}
+			for _, column := range []string{"removed", "writer", "version"} {
+				if versioning_column(system, "access", column) {
+					t.Errorf("THE POINT: access keeps the column %s", column)
+				}
+			}
+		})
+	}
+}
+
+// TestRestoreSuspendedUser: a user an administrator suspends while their
+// restore runs is restored, not deleted, as user_suspend has it: their
+// Bluesky account is kept inactive and owed its settling, which waits, begun
+// and counted at no start, until they are activated, and then settles on the
+// activation alone, without another start; the blocks made meanwhile, which
+// passed them over, are applied once the account is settled, not before. Each
+// step of the restore reads the account whatever its status: its hosted
+// accounts are marked, rewritten and listed, its handles reserved, its
+// credentials, keys and push secrets put back, and the people the server
+// blocks dropped. One whose account is gone is answered as gone.
+func TestRestoreSuspendedUser(t *testing.T) {
+	t.Run("restore", func(t *testing.T) {
+		alice, _, plc := create_appview_test_env(t)
+		// A failed restore deletes the user, which needs every table.
+		db_create()
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		restore_test_away(t, alice, did)
+		user_suspend(alice.UID)
+		restore_test_apply(t, alice, false)
+		row, _ := db_open("db/users.db").row("select status, suspended from users where uid=?", alice.UID)
+		if row_string(row, "status") != "active" || row_int(row, "suspended") != 1 {
+			t.Fatalf("THE POINT: the suspended user's restore did not finish: the user is %v", row)
+		}
+		if b1 := account_hosted_get(alice, "b1"); b1 == nil || !atproto_restoring(b1) {
+			t.Errorf("THE POINT: the Bluesky account was not kept inactive for its settling: %v", b1)
+		}
+		if owed, err := restore_owed_read(alice.UID); !owed["b1"] {
+			t.Errorf("THE POINT: the Bluesky account was not listed owed its settling: %v (%v)", owed, err)
+		}
+		for range restore_attempts_maximum + 1 {
+			restore_resume()
+		}
+		if text, err := os.ReadFile(restore_mark(alice.UID)); err != nil || strings.TrimSpace(string(text)) != "0" {
+			t.Fatalf("THE POINT: the settling was begun or given up while the user was suspended: %q (%v)", text, err)
+		}
+		// A person following her account whom the server blocks while she is
+		// suspended: the block passes her over, for her activation to apply.
+		blocked := "https://remote.example/u/blocked"
+		db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, created) values ('b1', ?, 'https://remote.example/inbox', 1)", blocked)
+		if err := server_blocked_add(blocked); err != nil {
+			t.Fatal(err)
+		}
+		following := func() bool {
+			found, _ := db_user_brief(alice, "user").exists("select 1 from followers where actor=?", blocked)
+			return found
+		}
+		if !following() {
+			t.Fatal("CONTROL: the block reached the suspended user")
+		}
+		// The blocks as they stand each time the settling asks the directory
+		// of the account it moves.
+		asked, applied := 0, 0
+		plc.set(func(f *plc_fake) {
+			f.hook = func(identity string) {
+				if identity != did {
+					return
+				}
+				asked++
+				if !following() {
+					applied++
+				}
+			}
+		})
+		user_activate(alice.UID)
+		// The settling runs on its own goroutine, done once the restore's
+		// directory is gone and the lock it holds is free.
+		directory := filepath.Dir(restore_mark(alice.UID))
+		for deadline := time.Now().Add(30 * time.Second); file_exists(directory) && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+		}
+		unlock := restore_settling(alice.UID)
+		unlock()
+		plc.set(func(f *plc_fake) { f.hook = nil })
+		if file_exists(restore_mark(alice.UID)) {
+			t.Fatal("THE POINT: the restore did not settle on the user's activation")
+		}
+		restore_test_moved(t, alice, plc, did, "alice")
+		if asked == 0 || applied != 0 {
+			t.Errorf("THE POINT: the directory was asked of the account %d times, %d of them after the blocks were applied", asked, applied)
+		}
+		if following() {
+			t.Error("THE POINT: the person blocked while she was suspended still follows her once her restore settled")
+		}
+	})
+
+	t.Run("steps", func(t *testing.T) {
+		alice, _, _ := create_appview_test_env(t)
+		did := atproto_did(account_hosted_get(alice, "b1"))
+		restore_test_away(t, alice, did)
+		users := db_open("db/users.db")
+		users.exec("alter table users add column restore_source text not null default ''")
+		users.exec("alter table users add column restore_passkeys integer not null default 0")
+		users.exec("update users set status='pending-restore' where uid=?", alice.UID)
+		user_suspend(alice.UID)
+		db := db_user_brief(alice, "user")
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x9', 'xmpp', '', 'rooty@example.com', '{\"hosted\":true,\"handle\":\"alicia\",\"domain\":\"example.com\"}', 5, 1)")
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('e1', 'email', '', 'alice@example.com', '', 6, 1)")
+		db.exec("insert into keys (account, kind, algorithm, public, private, created) values ('x9', 'signing', 'ed25519', 'public', '', 1)")
+		db.exec("insert into followers (account, actor, inbox, created) values ('b1', 'https://remote.example/u/blocked', 'https://remote.example/inbox', 1)")
+		db_user_brief(alice, "networks").exec("insert into subscriptions (token, account, endpoint, auth, key, created) values ('t1', 'm1', 'https://push.example', '', '', 1)")
+		networks_database().exec("insert into blocked (actor, created) values ('https://remote.example/u/blocked', 1)")
+		bundle := t.TempDir()
+		restore_test_json(t, bundle, "handles.json", []export_handle{{Domain: "example.com", Name: "alicia", Kind: "handle"}})
+
+		if err := restore_deactivate(alice.UID); err != nil {
+			t.Errorf("THE POINT: the Bluesky accounts were not marked: %v", err)
+		} else if b1 := account_hosted_get(alice, "b1"); !atproto_restoring(b1) {
+			t.Errorf("CONTROL: the Bluesky account was not marked: %v", b1)
+		}
+		restore_auth(alice.UID, export_account{}, &export_secrets{
+			Accounts:      []export_account_secret{{Id: "e1", Data: `{"token":"kept"}`}},
+			Keys:          []export_key_secret{{Account: "x9", Kind: "signing", Private: "private"}},
+			Subscriptions: []export_subscription_secret{{Token: "t1", Auth: "auth", Key: "key"}},
+		})
+		if found, _ := db.exists("select 1 from accounts where id='e1' and data=?", `{"token":"kept"}`); !found {
+			t.Error("THE POINT: the account's credentials were not put back")
+		}
+		if found, _ := db.exists("select 1 from keys where account='x9' and private='private'"); !found {
+			t.Error("THE POINT: the hosted account's key was not put back")
+		}
+		if found, _ := db_user_brief(alice, "networks").exists("select 1 from subscriptions where token='t1' and auth='auth' and key='key'"); !found {
+			t.Error("THE POINT: the push secrets were not put back")
+		}
+		restore_finish_account(alice.UID, export_manifest{}, bundle)
+		if h := handle_get("example.com", "alicia"); h == nil || h.User != alice.UID {
+			t.Errorf("THE POINT: the bundle's handle was not reserved again: %+v", h)
+		}
+		if found, _ := db.exists("select 1 from followers where actor='https://remote.example/u/blocked'"); found {
+			t.Error("THE POINT: a person the server blocks stayed a follower")
+		}
+		if err := restore_addresses(alice.UID); err != nil {
+			t.Errorf("THE POINT: the hosted accounts were not rewritten: %v", err)
+		} else if x9 := account_network_get(alice, "x9"); row_string(x9, "identifier") != "alicia@example.com" {
+			t.Errorf("CONTROL: the XMPP account was not rewritten: %v", x9)
+		}
+		if err := restore_owe(alice.UID); err != nil {
+			t.Errorf("THE POINT: the hosted accounts were not marked owed their settling: %v", err)
+		} else if owed, err := restore_owed_read(alice.UID); !owed["b1"] || !owed["x9"] {
+			t.Errorf("CONTROL: the accounts owed their settling = %v (%v)", owed, err)
+		}
+	})
+
+	t.Run("waiting", func(t *testing.T) {
+		alice, _, _ := create_appview_test_env(t)
+		user_suspend(alice.UID)
+		if err := storage_make(filepath.Dir(restore_mark(alice.UID)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := restore_mark_write(alice.UID, 0); err != nil {
+			t.Fatal(err)
+		}
+		for range restore_attempts_maximum + 1 {
+			restore_resume()
+		}
+		if text, err := os.ReadFile(restore_mark(alice.UID)); err != nil || strings.TrimSpace(string(text)) != "0" {
+			t.Errorf("THE POINT: the settling was begun or given up while the user was suspended: %q (%v)", text, err)
+		}
+	})
+
+	t.Run("gone", func(t *testing.T) {
+		alice, _, _ := create_appview_test_env(t)
+		db_create()
+		if _, err := user_delete(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		if err := restore_owe(alice.UID); !errors.Is(err, error_user_absent) {
+			t.Errorf("CONTROL: a restore whose account is gone was answered %v", err)
+		}
+	})
+}
+
+// TestRestoreSuspendedWhileSettling: a user an administrator suspends while
+// their restore's settling runs is left, as it ends, as a suspension leaves
+// them: the people the server blocks still follow them, their servers told
+// nothing, and their linked accounts' sessions not started; the mark goes.
+// Their activation then applies the blocks, telling the blocked person's
+// server, and starts the sessions.
+func TestRestoreSuspendedWhileSettling(t *testing.T) {
+	saved := networks_development
+	t.Cleanup(func() { networks_development = saved })
+	networks_development = true
+	alice := create_linked_test_env(t)
+	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	actor_register(alice, "f1", "fediverse", "example.com", "alice")
+	server, _ := mastodon_stream_stub(t, 500)
+	mastodon_stream_link(alice, "d1", server, now())
+	t.Cleanup(func() { linked_stop_user(alice.UID) })
+	running := func() bool {
+		linked_lock.Lock()
+		defer linked_lock.Unlock()
+		_, found := linked_sessions[linked_session_key(alice.UID, "d1")]
+		return found
+	}
+	blocked, inbox := "https://remote.example/u/blocked", "https://remote.example/u/blocked/inbox"
+	db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", blocked, inbox)
+	networks_database().exec("insert into blocked (actor, created) values (?, 1)", blocked)
+	following := func() bool {
+		found, _ := db_user_brief(alice, "user").exists("select 1 from followers where actor=?", blocked)
+		return found
+	}
+	if err := restore_owe(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+
+	// The settling holds the user it loaded as it began, and the suspension
+	// lands before it ends.
+	user_suspend(alice.UID)
+	restore_complete(alice)
+	if !following() {
+		t.Error("THE POINT: the blocks were applied to a user suspended while their restore settled")
+	}
+	if rows := delivery_rows(t); len(rows) != 0 {
+		t.Errorf("THE POINT: a blocked person's server was told as a suspended user's restore settled: %v", rows)
+	}
+	if running() {
+		t.Error("THE POINT: a user suspended while their restore settled has a session for their linked account")
+	}
+	if file_exists(restore_mark(alice.UID)) {
+		t.Error("CONTROL: the settled restore kept its mark")
+	}
+
+	user_activate(alice.UID)
+	if following() {
+		t.Error("THE POINT: the blocks were not applied on the user's activation")
+	}
+	if to, activity := delivery_body(t); to != inbox || activity["type"] != "Reject" || activity["actor"] != "https://example.com/~f1" {
+		t.Errorf("THE POINT: the blocked person's server was not told the follow ended: %s %v", to, activity)
+	}
+	if !running() {
+		t.Error("THE POINT: the user's activation did not start their linked account's session")
+	}
+}
+
+// TestServerBlockWaitsForSettling: a server block made while a user's
+// restore still owes their hosted accounts their settling passes them over,
+// as their follows are still the old server's accounts': it sends nothing
+// and drops none of them. The settling applies it as it ends, telling the
+// person's server from the account now this server's.
+func TestServerBlockWaitsForSettling(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
+	following := func() bool {
+		found, _ := db_user_brief(alice, "user").exists("select 1 from followers where actor=?", bob.id)
+		return found
+	}
+	// The account is not this server's until the settling registers it.
+	networks_database().exec("delete from actors where id='f1'")
+	if err := restore_owe(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := server_blocked_add(bob.id); err != nil {
+		t.Fatal(err)
+	}
+	if rows := delivery_rows(t); len(rows) != 0 {
+		t.Errorf("THE POINT: the blocked person's server was told while the user's restore owed its settling: %v", rows)
+	}
+	if !following() {
+		t.Error("THE POINT: the block dropped a follow of an account its restore had not settled")
+	}
+
+	if !restore_conclude(alice.UID, nil) {
+		t.Fatal("CONTROL: the restore's mark was not there to settle")
+	}
+	if file_exists(restore_mark(alice.UID)) {
+		t.Fatal("CONTROL: the restore did not settle")
+	}
+	if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Deleted != 0 {
+		t.Errorf("CONTROL: the settling did not register the account: %+v", a)
+	}
+	if following() {
+		t.Error("THE POINT: the settling did not apply the block made while it was owed")
+	}
+	if to, activity := delivery_body(t); to != bob.inbox || activity["type"] != "Reject" || activity["actor"] != "https://example.com/~f1" {
+		t.Errorf("THE POINT: the blocked person's server was not told the follow ended: %s %v", to, activity)
+	}
+}
+
+// TestRestoreSettleUnread: a settling whose list of the accounts cannot be
+// read settles nothing and keeps the mark, for a later start to settle them
+// once it can be read, rather than taking them for none and the mark with
+// them.
+func TestRestoreSettleUnread(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_away(t, alice, did)
+	if err := restore_deactivate(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if err := restore_owe(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	accounts_test_unreadable(t, alice, true)
+	settled := restore_settle(alice.UID)
+	restore_resume()
+	accounts_test_unreadable(t, alice, false)
+	if settled {
+		t.Error("THE POINT: accounts that could not be read were taken as settled")
+	}
+	if !file_exists(restore_mark(alice.UID)) {
+		t.Fatal("THE POINT: the mark went with accounts that could not be read")
+	}
+	if row := account_hosted_get(alice, "b1"); row == nil || !atproto_restoring(row) {
+		t.Fatalf("CONTROL: the account was moved while its list could not be read: %v", row)
+	}
+	restore_resume()
+	restore_test_moved(t, alice, plc, did, "alice")
+	if file_exists(restore_mark(alice.UID)) {
+		t.Error("CONTROL: the mark outlived the settling once the accounts could be read")
+	}
+}
+
+// TestRestoreDeactivateUnread: a restore whose list of the Bluesky accounts
+// cannot be read as it marks them inactive fails, rather than leaving them
+// unmarked, to be ended as this server's on their removal.
+func TestRestoreDeactivateUnread(t *testing.T) {
+	alice, _, _ := create_appview_test_env(t)
+	accounts_test_unreadable(t, alice, true)
+	err := restore_deactivate(alice.UID)
+	accounts_test_unreadable(t, alice, false)
+	if err == nil {
+		t.Error("THE POINT: accounts that could not be read were taken as none to mark")
+	}
+	if err := restore_deactivate(alice.UID); err != nil || !atproto_restoring(account_hosted_get(alice, "b1")) {
+		t.Errorf("CONTROL: the account readable again was not marked: %v", err)
+	}
+}
+
+// TestRestoreSettledMarkFirst: a settled restore's mark goes, and its going is
+// flushed, before the rest of the restore's directory is removed, so a stop
+// part way through that removal does not begin the settling again.
+func TestRestoreSettledMarkFirst(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	if err := restore_owe(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Dir(restore_mark(alice.UID))
+	if err := os.WriteFile(filepath.Join(directory, "progress.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marked, removed := true, false
+	saved := restore_remove
+	restore_remove = func(path string) error {
+		marked, removed = file_exists(restore_mark(alice.UID)), path == directory
+		return saved(path)
+	}
+	t.Cleanup(func() { restore_remove = saved })
+	restore_settled(alice.UID)
+	if !removed {
+		t.Fatal("CONTROL: the restore's directory was not removed")
+	}
+	if marked {
+		t.Error("THE POINT: the mark was still there as the restore's directory was removed")
+	}
+	if file_exists(directory) {
+		t.Error("CONTROL: the restore's directory outlived its removal")
+	}
+}
+
+// TestRestoreUnpackedBeforeSettling: the bundle's archive and what was
+// unpacked of it are gone by the time the accounts are settled, so a
+// settling that fails or stops every time keeps the mark alone, not a
+// bundle's worth of disk.
+func TestRestoreUnpackedBeforeSettling(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_away(t, alice, did)
+	directory := filepath.Join(data_dir, "users", alice.UID, "restore")
+	unpacked := filepath.Join(directory, "staging", "bundle")
+	if err := os.MkdirAll(unpacked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unpacked, "manifest.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, "bundle.zip"), []byte("archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asked, left, marked := 0, 0, 0
+	plc.set(func(f *plc_fake) {
+		f.hook = func(identity string) {
+			if identity != did {
+				return
+			}
+			asked++
+			for _, name := range []string{"bundle.zip", "staging"} {
+				if file_exists(filepath.Join(directory, name)) {
+					left++
+				}
+			}
+			if file_exists(restore_mark(alice.UID)) {
+				marked++
+			}
+		}
+	})
+	restore_test_apply(t, alice, false)
+	plc.set(func(f *plc_fake) { f.hook = nil })
+	if asked == 0 || marked != asked {
+		t.Fatalf("CONTROL: the directory was asked %d times while settling, marked %d", asked, marked)
+	}
+	if left != 0 {
+		t.Errorf("THE POINT: the bundle's archive or staging were still there %d times as the accounts were settled", left)
+	}
+	restore_test_moved(t, alice, plc, did, "alice")
+}
+
+// TestRestoreResumeGivesUp: a settling that fails every time - its list of
+// accounts unread, or one account's settling refused - is begun at no more
+// than restore_attempts_maximum starts, each counted in the mark; at the next
+// start it is given up and the mark goes. With the list unread the Bluesky
+// account is left inactive for its user to move. With one account failing,
+// each settling logs it and settles the rest, so the Bluesky account after it
+// moves at the first; giving up removes the failing one, or leaves it where
+// it cannot be removed either, logging which, and leaves the people the
+// server blocks followed by none of the user's accounts, as a settled restore
+// does.
+func TestRestoreResumeGivesUp(t *testing.T) {
+	blocked := "https://blocked.example/u/eve"
+	followed := func(alice *User) bool {
+		found, _ := db_user_brief(alice, "user").exists("select 1 from followers where actor=?", blocked)
+		return found
+	}
+	// A fediverse account the bundle brings on a name no one holds here,
+	// before the others, is dropped, which the database refuses at every
+	// settling.
+	brought := func(alice *User) {
+		db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f9', 'fediverse', '', '@zed@example.com', '{\"hosted\":true,\"handle\":\"zed\",\"domain\":\"example.com\"}', 0, 1)")
+	}
+	failing := func(t *testing.T, alice *User, broken bool) {
+		if broken {
+			db_user_brief(alice, "user").exec("create trigger accounts_refused before delete on accounts when old.id='f9' begin select raise(abort, 'refused for the test'); end")
+			db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('b1', ?, 'https://blocked.example/u/eve/inbox', '', 1)", blocked)
+			networks_database().exec("insert or ignore into blocked (actor, created) values (?, 1)", blocked)
+		} else {
+			db_user_brief(alice, "user").exec("drop trigger accounts_refused")
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		broken func(t *testing.T, alice *User, broken bool)
+		moved  bool
+		// removable: the account failing at every settling can be removed
+		// once they are given up.
+		removable bool
+	}{
+		{"failing", func(t *testing.T, alice *User, broken bool) { accounts_test_unreadable(t, alice, broken) }, false, false},
+		{"an account failing", failing, true, false},
+		{"an account failing, removable when given up", failing, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			alice, _, plc := create_appview_test_env(t)
+			did := atproto_did(account_hosted_get(alice, "b1"))
+			restore_test_away(t, alice, did)
+			capture := log_captured(t)
+			// The account failing is the bundle's, there before the
+			// settling is owed.
+			if c.moved {
+				brought(alice)
+			}
+			if err := restore_deactivate(alice.UID); err != nil {
+				t.Fatal(err)
+			}
+			if err := restore_owe(alice.UID); err != nil {
+				t.Fatal(err)
+			}
+			c.broken(t, alice, true)
+			for begun := 1; begun <= restore_attempts_maximum; begun++ {
+				restore_resume()
+				text, err := os.ReadFile(restore_mark(alice.UID))
+				if err != nil || strings.TrimSpace(string(text)) != strconv.Itoa(begun) {
+					c.broken(t, alice, false)
+					t.Fatalf("THE POINT: after %d settlings the mark holds %q (%v)", begun, text, err)
+				}
+			}
+			if c.moved && !followed(alice) {
+				t.Fatal("CONTROL: the person the server blocks was removed before the settling was given up")
+			}
+			if c.removable {
+				c.broken(t, alice, false)
+			}
+			restore_resume()
+			if !c.removable {
+				c.broken(t, alice, false)
+			}
+			if file_exists(restore_mark(alice.UID)) {
+				t.Error("THE POINT: the settling was not given up")
+			}
+			if c.moved {
+				restore_test_moved(t, alice, plc, did, "alice")
+				text := strings.Join(capture.lines, "\n")
+				if strings.Count(text, "Restore "+alice.UID+": hosted accounts not all settled: fediverse account f9: ") != restore_attempts_maximum {
+					t.Errorf("THE POINT: the account failing was not logged at each settling: %v", capture.lines)
+				}
+				given := "Restore " + alice.UID + ": hosted fediverse account f9 given up, and not removed"
+				if c.removable {
+					given = "Restore " + alice.UID + ": hosted fediverse account f9 given up and removed"
+				}
+				if (account_hosted_get(alice, "f9") == nil) != c.removable || !strings.Contains(text, given) {
+					t.Errorf("THE POINT: the account failing was not given up as %q: %v", given, capture.lines)
+				}
+				if followed(alice) {
+					t.Error("THE POINT: the settling given up left the person the server blocks following the user")
+				}
+				return
+			}
+			if row := account_hosted_get(alice, "b1"); row == nil || !atproto_restoring(row) || !atproto_deactivated(row) {
+				t.Errorf("THE POINT: the account the settling gave up on is not left inactive: %v", row)
+			}
+		})
+	}
+}
+
+// restore_test_account puts a hosted account of a network on a name at
+// example.com in a user's database, with a signing key and no actor: as a
+// bundle brings one, or as an account made here is between its row and its
+// actor's registration (api_account_add).
+func restore_test_account(t *testing.T, user *User, id string, network string, name string) {
+	t.Helper()
+	db := db_user_brief(user, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, ?, '', ?, ?, 1, 1)", id, network, network_address(network, name, "example.com"), json_encode(map[string]any{"hosted": true, "handle": name, "domain": "example.com"}))
+	db.exec("insert into keys (account, kind, algorithm, public, private, created) values (?, 'signing', 'p256', 'public', 'private', 1)", id)
+	if account_hosted_get(user, id) == nil || len(keypairs(user, id)) == 0 {
+		t.Fatalf("the account %s was not made", id)
+	}
+}
+
+// TestRestoreAbandonRemovesOnlyWhatItBrought: giving up a restore's settling
+// removes a hosted account the restore brought that no live actor of the
+// user's holds, and no other: not one the user made since, its actor not
+// registered yet; not one whose actor could not be read, which may be live;
+// and none where the restore listed none of the accounts it brought.
+func TestRestoreAbandonRemovesOnlyWhatItBrought(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		// unread: the actors cannot be read as the settling is given up.
+		unread bool
+		// unlisted: the restore's list of the accounts it brought is gone,
+		// as for one a core that listed none marked owed.
+		unlisted bool
+	}{
+		{"as listed", false, false},
+		{"its actors not read", true, false},
+		{"listed none", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			alice, _ := create_activitypub_test_env(t)
+			if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Deleted != 0 || len(keypairs(alice, "f1")) == 0 {
+				t.Fatalf("CONTROL: f1 is not carried over: %+v", a)
+			}
+			// Brought by the bundle, and not carried over.
+			restore_test_account(t, alice, "x8", "xmpp", "zed")
+			if err := restore_owe(alice.UID); err != nil {
+				t.Fatal(err)
+			}
+			// Made once the user is active.
+			restore_test_account(t, alice, "x7", "xmpp", "alice")
+			if c.unlisted {
+				if err := os.Remove(restore_owed(alice.UID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := restore_mark_write(alice.UID, restore_attempts_maximum); err != nil {
+				t.Fatal(err)
+			}
+			capture := log_captured(t)
+			if c.unread {
+				networks_database().exec("alter table actors rename to actors_hidden")
+			}
+			restore_resume()
+			if c.unread {
+				networks_database().exec("alter table actors_hidden rename to actors")
+			}
+			if file_exists(restore_mark(alice.UID)) || !strings.Contains(strings.Join(capture.lines, "\n"), "given up after") {
+				t.Fatal("CONTROL: the settling was not given up")
+			}
+			kept := func(id string) bool {
+				return account_hosted_get(alice, id) != nil && len(keypairs(alice, id)) > 0
+			}
+			if !kept("x7") {
+				t.Error("THE POINT: an account the user made since, its actor not registered yet, was removed")
+			}
+			switch {
+			case c.unread:
+				if !kept("f1") || !kept("x8") {
+					t.Errorf("THE POINT: an account whose actor could not be read was removed: f1 kept %v, x8 kept %v", kept("f1"), kept("x8"))
+				}
+				if a := actor_get("f1"); a == nil || a.Deleted != 0 {
+					t.Errorf("CONTROL: f1's actor is not live: %+v", a)
+				}
+			case c.unlisted:
+				if !kept("x8") {
+					t.Error("THE POINT: an account was removed where the restore listed none of those it brought")
+				}
+			default:
+				if !kept("f1") {
+					t.Error("CONTROL: the account carried over was removed")
+				}
+				if account_hosted_get(alice, "x8") != nil || len(keypairs(alice, "x8")) > 0 {
+					t.Error("CONTROL: the account the restore brought and did not carry over was kept")
+				}
+			}
+		})
+	}
+}
+
+// TestRestoreSettleOnlyWhatItBrought: a restore's settling settles the hosted
+// accounts the restore brought, and leaves one the user made since as they
+// made it, even on a name the settling does not read as theirs, as one
+// reserved after it read them: the bundle's account on a name no one holds
+// is dropped, the user's is not. Where the restore listed none of the
+// accounts it brought, every hosted account is settled, as before the list.
+func TestRestoreSettleOnlyWhatItBrought(t *testing.T) {
+	for _, unlisted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("listed none %v", unlisted), func(t *testing.T) {
+			alice, _ := create_activitypub_test_env(t)
+			restore_test_account(t, alice, "x8", "xmpp", "zed")
+			if err := restore_owe(alice.UID); err != nil {
+				t.Fatal(err)
+			}
+			restore_test_account(t, alice, "m7", "matrix", "zoe")
+			if unlisted {
+				if err := os.Remove(restore_owed(alice.UID)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restore_resume()
+			if file_exists(restore_mark(alice.UID)) {
+				t.Fatal("CONTROL: the settling did not settle the accounts")
+			}
+			if account_hosted_get(alice, "x8") != nil {
+				t.Error("CONTROL: the account the restore brought on a name no one holds was kept")
+			}
+			made := account_hosted_get(alice, "m7") != nil && len(keypairs(alice, "m7")) > 0
+			if !unlisted && !made {
+				t.Error("THE POINT: the settling dropped an account the user made since")
+			}
+			if unlisted && made {
+				t.Error("CONTROL: where the restore listed none, the account was not settled with the rest")
+			}
+		})
 	}
 }

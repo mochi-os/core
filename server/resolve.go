@@ -270,6 +270,25 @@ func resolve_signed_by(ctx context.Context) resolve_signer {
 	return sign
 }
 
+type resolve_signatory_key struct{}
+
+// resolve_signing_as is resolve_signing for the account named, the key it
+// signs with, so what a server answers a fetch signed as it is kept apart
+// from what it answers another's (resolve_signatory).
+func resolve_signing_as(ctx context.Context, signatory string, sign resolve_signer) context.Context {
+	return context.WithValue(resolve_signing(ctx, sign), resolve_signatory_key{}, signatory)
+}
+
+// resolve_signatory is who a context's fetches are signed as, where
+// resolve_signing_as named them; empty otherwise.
+func resolve_signatory(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	signatory, _ := ctx.Value(resolve_signatory_key{}).(string)
+	return signatory
+}
+
 // resolve_fetch does the network request, under the host policy: the owner's
 // domain blocks, the limiter per host and the private-address check, signed
 // when the context carries a signer. A body is taken only when it is served

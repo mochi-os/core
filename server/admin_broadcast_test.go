@@ -32,11 +32,13 @@ func TestBroadcastLagScanDB(t *testing.T) {
 	broadcast_log_table_create(db)
 	db.exec("insert into log (key, peer, sequence, event, data, created) values (?, ?, ?, ?, ?, ?)", "key-owned", "peer-self", 100, "e", "{}", now())
 
-	// Seed pending buffer for the subscribed stream (3 events waiting).
+	// Seed pending buffer for the subscribed stream (3 events waiting),
+	// sent from the key's own entity, which the scan's steps carry the
+	// position to.
 	broadcast_pending_table_create(db)
 	for seq := int64(7); seq <= 9; seq++ {
 		db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			"peer-remote", "key-subscribed", seq, "", "", "", "", []byte{}, now())
+			"peer-remote", "key-subscribed", seq, "key-subscribed", "", "", "", []byte{}, now())
 	}
 
 	rows := broadcast_lag_scan_db("u1", "myapp", rel)

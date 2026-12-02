@@ -2450,6 +2450,8 @@ func TestUserCloseGateRefusesUngrantedApp(t *testing.T) {
 	users.exec("alter table users add column purge integer not null default 0")
 	users.exec("insert into users (uid, username, methods) values ('u-close', 'close@example.com', 'email')")
 	users.exec("insert into entities (id, private, fingerprint, user, class, name) values ('e-close', '', 'fp-close', 'u-close', 'person', 'Closer')")
+	// Closing the account signs the user out everywhere.
+	db_open("db/sessions.db").exec("create table if not exists sessions (user text not null, code text not null)")
 
 	user := user_by_uid("u-close")
 	if user == nil {

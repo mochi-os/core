@@ -123,9 +123,11 @@ func atproto_cut(s string, n int) string {
 // === Identities ===
 
 // atproto_register records an account's identifier for requests that arrive
-// with no user.
+// with no user. The identity is the account's from now: what other accounts
+// keep for it goes (plc_claim).
 func atproto_register(did string, account string, user *User) {
 	networks_database().exec("insert into identities (did, account, user, created) values (?, ?, ?, ?) on conflict(did) do update set account=excluded.account, user=excluded.user", did, account, user.UID, now())
+	plc_claim(did, user, account)
 }
 
 // atproto_identity resolves an identifier to its user, account row and
@@ -158,7 +160,9 @@ func domain_owner(name string) *User {
 
 // atproto_host_account finds the hosted Bluesky account whose handle is a
 // host: a name under a domain, through the handle registry, or a domain a
-// user runs whose account took the domain itself as its handle.
+// user runs whose account took the domain itself as its handle. An account
+// restored here and not moved yet (atproto_restoring) is no host's, whatever
+// name its bundle gave it.
 func atproto_host_account(host string) (*User, map[string]any) {
 	host = strings.ToLower(host)
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -167,7 +171,7 @@ func atproto_host_account(host string) (*User, map[string]any) {
 	if owner := domain_owner(host); owner != nil {
 		for _, row := range accounts_hosted(owner, "bluesky") {
 			data, _ := row["data"].(map[string]any)
-			if apex, _ := data["apex"].(bool); apex && data["domain"] == host {
+			if apex, _ := data["apex"].(bool); apex && data["domain"] == host && !atproto_restoring(row) {
 				return owner, row
 			}
 		}
@@ -184,11 +188,13 @@ func atproto_host_account(host string) (*User, map[string]any) {
 	if holder == nil {
 		return nil, nil
 	}
-	row := account_hosted(holder, "bluesky", h.Domain, h.Name)
-	if row == nil {
-		return nil, nil
+	for _, row := range accounts_hosted(holder, "bluesky") {
+		data, _ := row["data"].(map[string]any)
+		if data["domain"] == h.Domain && data["handle"] == h.Name && !atproto_restoring(row) {
+			return holder, row
+		}
 	}
-	return holder, row
+	return nil, nil
 }
 
 // atproto_handle_base is the domain a hosted Bluesky account's handle host
@@ -227,16 +233,23 @@ func atproto_did(row map[string]any) string {
 	return did
 }
 
-// atproto_apex_taken says whether one of a user's accounts on a domain
-// already took the domain itself as its handle.
-func atproto_apex_taken(user *User, domain string) bool {
+// atproto_apex_taken says whether another of a user's accounts on a domain
+// than id already took the domain itself as its handle.
+func atproto_apex_taken(user *User, domain string, id string) bool {
 	for _, row := range accounts_hosted(user, "bluesky") {
 		data, _ := row["data"].(map[string]any)
-		if apex, _ := data["apex"].(bool); apex && data["domain"] == domain {
+		if apex, _ := data["apex"].(bool); apex && data["domain"] == domain && row_string(row, "id") != id {
 			return true
 		}
 	}
 	return false
+}
+
+// atproto_apex_allowed says whether a user's account id on a domain may take
+// the domain itself as its handle: a domain the user runs, not this server's,
+// where no other account of theirs took it already.
+func atproto_apex_allowed(user *User, domain string, id string) bool {
+	return domain != server_domain() && domain_owned(user, domain) && !atproto_apex_taken(user, domain, id)
 }
 
 // atproto_reaches checks that a handle's host reaches this server before
@@ -285,7 +298,7 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	domain, _ := data["domain"].(string)
 	address := network_address("bluesky", handle, domain)
 	apex := false
-	if domain != server_domain() && domain_owned(user, domain) && !atproto_apex_taken(user, domain) {
+	if atproto_apex_allowed(user, domain, id) {
 		apex = true
 		address = domain
 	}
@@ -338,53 +351,90 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	return nil
 }
 
-// atproto_account_remove ends a hosted Bluesky account: the stream says it is
-// deleted, the identity is tombstoned where the directory answers and this
-// server still holds it - not once the account has moved away - and the
-// repository goes with its blobs. An account restored here and still waiting
-// to move (atproto_restoring) never was this server's: its identity is left
-// to the old server, which holds the same rotation key, and the account goes
-// whole with the move kept for the directory and the name its restore
-// reserved (restore_abandon) - unless the directory does not say so: one whose
-// identity names this server already, as a move the directory took with its
-// answer lost leaves it, or that cannot be read to say it does not, is ended
-// as an account of this server's is, against this server's endpoint. The
-// account is read under the identity's hold, which a move takes until it has
-// made the account this server's (restore_retry), so it goes as the move left
-// it. A removal is never refused: its event goes past the server's budget,
-// held to the account's share (atproto_budget_status), and past that the
-// tombstone alone tells the relays.
-func atproto_account_remove(user *User, id string) {
+// atproto_account_remove ends a hosted Bluesky account: the identity is
+// tombstoned where the directory answers and this server still holds it - not
+// once the account has moved away - the stream says the account is deleted,
+// its registration here goes, and the repository goes with its blobs. An
+// identity another user or account here holds (restore_taken) is theirs, and
+// the account goes with its own rows alone, the directory and the stream told
+// nothing. An account restored here and not moved yet (atproto_restoring) was
+// never registered here, and goes with its own rows alone - unless the
+// directory, read now, says its identity names this server and the account's
+// rotation key already (restore_here), as a move the directory took leaves it
+// when the account did not then arrive here: that one is ended as any account
+// here is, on its own domain only by a tombstone following the operation of
+// this server's that restore_here found last, as one another server writes
+// since is not this server's to end. With the directory not to be read, its
+// tombstone is owed (plc_owe), keyed to the user and the account, and sent
+// only once the identity is found to be this server's (plc_owed): naming
+// this server's domain with that key, where a move would take it there
+// (restore_target), or with one of the operations this server sent to move it
+// as its last, which on the account's own domain alone tells it from its old
+// server's; with none sent there, nothing is owed. The stream is told nothing
+// of it. The account is read under the identity's hold, which a move takes
+// until it has made the account this server's (restore_carry), so it goes as
+// the move left it. The error is a registration that could not be read, or a
+// tombstone that could not be kept or owed, for the removal to be refused and
+// tried again; the event is sent whatever the budget, as an identifier leaves
+// this server once.
+func atproto_account_remove(user *User, id string) error {
 	unlock := plc_hold(user, id)
 	defer unlock()
 	row := account_hosted_get(user, id)
 	if row == nil {
-		return
+		return nil
 	}
 	did := atproto_did(row)
 	domain, _ := account_data(row)["domain"].(string)
 	ctx, cancel := context.WithTimeout(context.Background(), plc_timeout)
 	defer cancel()
-	if did != "" && atproto_restoring(row) {
-		if here, read := restore_here(ctx, user, id, did); read && !here {
-			restore_abandon(user, row)
-			return
+	if did != "" && !atproto_restoring(row) {
+		if taken, err := restore_taken(user, id, did); err != nil {
+			return err
+		} else if taken {
+			info("Bluesky identity %s of a removed account is held by another account here; left as it is", did)
+			did = ""
 		}
-		domain = server_domain()
+	}
+	confirmed := ""
+	if did != "" && atproto_restoring(row) {
+		here, operation, certain := restore_here(ctx, user, row, did)
+		switch {
+		case !certain:
+			// On this server's domain the identity naming it is this
+			// server's; on the account's own, which its old server's
+			// identity names as well, only the identity whose last operation
+			// is one this server sent to move it (restore_operations), and
+			// with none sent nothing is owed.
+			endpoint, sent := "", restore_operations(row)
+			if target := restore_target(user, row); target == server_domain() {
+				endpoint = atproto_endpoint(target)
+			} else if len(sent) == 0 {
+				info("Bluesky identity %s of a restored account removed: nothing owed, no move of it sent from here", did)
+				did = ""
+				break
+			}
+			rotation, _ := restore_key(user, id)
+			if err := plc_owe(user, id, did, rotation, endpoint, sent); err != nil {
+				return err
+			}
+			info("Bluesky identity %s of a restored account removed: tombstone owed in case it names this server", did)
+			did = ""
+		case here == "":
+			did = ""
+		default:
+			domain, confirmed = here, operation
+		}
 	}
 	if did != "" {
-		if held, refused := atproto_budget_status(did, 1); refused == nil {
-			stream_append(did, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
-			held()
-		} else {
-			info("Bluesky account %s removed; the relays learn it from its tombstone, the account's share spent", did)
+		if err := plc_tombstone(ctx, user, id, did, atproto_endpoint(domain), confirmed); err != nil {
+			return err
 		}
-		if err := plc_tombstone(ctx, user, id, did, atproto_endpoint(domain)); err != nil {
-			warn("Bluesky account %s: identity not tombstoned: %v", did, err)
-		}
-		networks_database().exec("delete from identities where did=?", did)
+		stream_append(did, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
+		networks_database().exec("delete from identities where did=? and user=? and account=?", did, user.UID, id)
 	}
 	repository_delete(user, id)
+	return nil
 }
 
 // atproto_profile_media asks the app that describes people (the people
@@ -600,15 +650,22 @@ func atproto_key_announce(ctx context.Context, user *User, row map[string]any, k
 }
 
 // atproto_key_later has plc_resend settle the account's pending key as it
-// falls due (atproto_key_resend).
+// falls due (atproto_key_resend), which needs no rotation key: one that could
+// not be read is no reason not to.
 func atproto_key_later(user *User, row map[string]any) {
 	id, did := row_string(row, "id"), atproto_did(row)
-	rotation := keypair_get(user, id, key_rotation)
-	if rotation == nil || did == "" {
+	rotation, err := keypair_read(user, id, key_rotation)
+	if rotation == nil && err == nil || did == "" {
 		return
 	}
+	public := ""
+	if rotation != nil {
+		public = rotation.Public
+	}
 	domain, _ := account_data(row)["domain"].(string)
-	plc_keep(did, map[string]any{"type": "plc_key", "user": user.UID, "account": id}, rotation.Public, atproto_endpoint(domain))
+	if err := plc_keep(user.UID, id, did, map[string]any{"type": "plc_key"}, public, atproto_endpoint(domain)); err != nil {
+		warn("Bluesky identity %s: the pending keys not kept for settling later: %v", did, err)
+	}
 }
 
 // atproto_key_settle settles the signing key a replacement left pending
@@ -623,14 +680,20 @@ func atproto_key_later(user *User, row map[string]any) {
 // identity names is not made the account's while the account is taken down,
 // whose repository could not be re-signed - a recovery key, which needs no
 // re-signing, is settled all the same - and nothing is settled on an account
-// still waiting to move here, whose identity is the old server's
-// (restore_moved settles it once moved). Nil once the identity has been read,
-// or with nothing pending; the error is a directory not to be read now, or an
-// account not to be settled yet, what waits kept for the next try. The caller
-// holds plc_hold.
+// restored here and not moved yet, whose identity is the old server's
+// (restore_carry settles it once moved). Nil once the identity has been read,
+// or with nothing pending; the error is a directory or a key not to be read
+// now, or an account not to be settled yet, what waits kept for the next try.
+// The caller holds plc_hold.
 func atproto_key_settle(ctx context.Context, user *User, id string) error {
-	pending := keypair_get(user, id, key_pending)
-	unconfirmed := keypair_get(user, id, key_unconfirmed)
+	pending, err := keypair_read(user, id, key_pending)
+	if err != nil {
+		return err
+	}
+	unconfirmed, err := keypair_read(user, id, key_unconfirmed)
+	if err != nil {
+		return err
+	}
 	if pending == nil && unconfirmed == nil {
 		return nil
 	}
@@ -646,7 +709,7 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 	}
 	last, _, _, status, err := plc_read(ctx, did)
 	if err != nil {
-		if plc_unread(status) {
+		if !plc_absent(status) {
 			return err
 		}
 		keypair_pending_forget(user, id)
@@ -684,22 +747,24 @@ func atproto_key_settle(ctx context.Context, user *User, id string) error {
 
 // atproto_key_resend settles a pending signing key or unconfirmed recovery
 // key (atproto_key_settle) as plc_resend tries it again. True once nothing is
-// pending - settled and announced, or dropped; false is a directory to read,
-// a repository to re-sign, or an account taken down or still moving here, to
-// try again later.
+// pending - settled and announced, or dropped - or the user is gone; false is
+// a directory or a key to read, a repository to re-sign, or an account taken
+// down or still moving here, or whose user is suspended, to try again later.
 func atproto_key_resend(ctx context.Context, op map[string]any) bool {
 	uid, _ := op["user"].(string)
 	id, _ := op["account"].(string)
 	user := user_by_uid(uid)
 	if user == nil {
-		return true
+		return uid == "" || user_absent(uid)
 	}
 	unlock := plc_hold(user, id)
 	defer unlock()
 	if err := atproto_key_settle(ctx, user, id); err != nil {
 		debug("Bluesky account %s: the pending keys not settled: %v", id, err)
 	}
-	return keypair_get(user, id, key_pending) == nil && keypair_get(user, id, key_unconfirmed) == nil
+	pending, err := keypair_read(user, id, key_pending)
+	unconfirmed, failed := keypair_read(user, id, key_unconfirmed)
+	return err == nil && failed == nil && pending == nil && unconfirmed == nil
 }
 
 // atproto_recovery_added puts the recovery key the user has just made among
@@ -734,11 +799,17 @@ func atproto_recovery_added(ctx context.Context, user *User, id string, recovery
 	if err := atproto_key_settle(ctx, user, id); err != nil && !errors.Is(err, atproto_takendown) {
 		return false, err
 	}
+	// One not read is not one never made: the new key would join it on the
+	// identity rather than replace it.
 	kept := ""
-	if held := keypair_get(user, id, key_recovery); held != nil {
+	held, err := keypair_read(user, id, key_recovery)
+	if err != nil {
+		return false, err
+	}
+	if held != nil {
 		kept = held.Public
 	}
-	err := plc_update(ctx, user, id, did, func(op map[string]any) {
+	err = plc_update(ctx, user, id, did, func(op map[string]any) {
 		op["rotationKeys"] = plc_recovery(object_strings(op["rotationKeys"]), kept, recovery, rotation.Public)
 	})
 	if err != nil {
@@ -890,8 +961,9 @@ func atproto_active() []atproto_held {
 // after them told it. Asked host by host, so a host whose every account the
 // relay holds costs one request; on a host it is short of, each account is
 // asked after, and the host is asked to be crawled. The announcement goes out
-// only while a relay is listening, since one connecting later starts after it;
-// the next pass announces once it is.
+// only while a relay is listening, since one connecting later starts after it,
+// and within the relay's budget (atproto_announce); the next pass announces
+// the rest.
 func atproto_repair(ctx context.Context) {
 	if !network_enabled("bluesky") {
 		return
@@ -910,8 +982,10 @@ func atproto_repair(ctx context.Context) {
 			continue
 		}
 		for _, a := range accounts {
-			if held, known := atproto_relay_holds(ctx, a.did); known && !held {
-				atproto_announce(a)
+			if held, known := atproto_relay_holds(ctx, a.did); known && !held && atproto_announce(a) {
+				// The server's budget spent: the rest wait for the next
+				// repair, the relay asked nothing more meanwhile.
+				return
 			}
 		}
 	}
@@ -946,22 +1020,36 @@ func atproto_repair_soon() {
 // identity, that it is active, and its latest commit as a #sync, from which a
 // relay that lacks it reads its repository. Under the repository's writer,
 // from the account as it stands then, so one taken down or deactivated since
-// it was listed is not announced as active after the event that told so.
-func atproto_announce(a atproto_held) {
+// it was listed is not announced as active after the event that told so. The
+// events are held to four fifths of the relay's budget and to the account's
+// share: past them the account waits for the next repair, hourly or as a
+// relay subscribes, which asks after it again. True is the server's budget
+// spent, when the repair stops for this round.
+func atproto_announce(a atproto_held) bool {
 	release := repository_lock(a.r.user, a.r.account)
 	defer release()
 	if row := account_hosted_get(a.r.user, a.r.account); row == nil || atproto_status(row) != "" {
-		return
+		return false
 	}
+	// Reserved as a sourced write is, four fifths of the server's budget,
+	// so repairing leaves the rest to people's own writes; before the
+	// repository is read, which a refusal spares.
+	held, refused := atproto_budget_reserve(a.did, 3, true, true)
+	if refused != nil {
+		debug("Bluesky account %s not announced yet: the relay's budget is spent for now", a.did)
+		return refused.server
+	}
+	defer held()
 	blocks, rev, err := repository_head(context.Background(), a.r.user, a.r.account)
 	if err != nil {
 		debug("Bluesky account %s not announced: %v", a.did, err)
-		return
+		return false
 	}
 	stream_append(a.did, "#identity", map[string]any{"did": a.did, "handle": a.identifier})
 	stream_append(a.did, "#account", map[string]any{"did": a.did, "active": true})
 	stream_append(a.did, "#sync", map[string]any{"did": a.did, "blocks": atdata.Bytes(blocks), "rev": rev})
 	info("Bluesky account %s announced again: the relay did not hold it", a.did)
+	return false
 }
 
 // atproto_relay_get asks the relay one of its sync methods, answering the
@@ -1705,7 +1793,7 @@ func atproto_sync_repo(c *gin.Context) {
 	if !ok || atproto_withheld(c, row, reader) {
 		return
 	}
-	done, allowed := repository_reading(user, r.account, c.ClientIP())
+	done, allowed := repository_reading(user, r.account, rate_limit_client_key(c))
 	if !allowed {
 		c.Header("Retry-After", "1")
 		atproto_error(c, http.StatusTooManyRequests, "RateLimitExceeded")
@@ -2133,17 +2221,18 @@ func atproto_deactivated(row map[string]any) bool {
 	return deactivated
 }
 
-// atproto_restoring says whether an account restored here still waits for
-// its identity to move here (restore_wait). Until it does the identity is the
-// old server's, which holds the same rotation key, so nothing here changes or
-// ends it.
+// atproto_restoring says whether an account restored here is not moved here
+// yet, kept inactive for its user to move (restore_deactivate, restore_carry).
+// Until it is, the identity is the old server's, which holds the same
+// rotation key, so nothing here changes or ends it, and nothing here
+// registers or serves it.
 func atproto_restoring(row map[string]any) bool {
 	_, waiting := account_data(row)["restoring"].(map[string]any)
 	return waiting
 }
 
-// atproto_moving refuses a change of the identity of an account that still
-// waits to move here (atproto_restoring).
+// atproto_moving refuses a change of the identity of an account restored
+// here and not moved yet (atproto_restoring).
 var atproto_moving = refuse(http.StatusConflict, "errors.account_restoring", nil)
 
 // atproto_status is why an account's repository is not active, as the sync

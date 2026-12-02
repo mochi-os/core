@@ -1405,11 +1405,8 @@ func TestXMPPQueryEndsWithItsSession(t *testing.T) {
 		answered <- c.query(context.Background(), `<iq xmlns="jabber:client" type="get"><query xmlns="urn:xmpp:mochi:unanswered"/></iq>`, &xmpp_head{})
 	}()
 	fake.await(t, "the question", "urn:xmpp:mochi:unanswered")
-	// The stream breaks, as a server's going does.
-	fake.lock.Lock()
-	session := fake.sessions[len(fake.sessions)-1]
-	fake.lock.Unlock()
-	session.Conn().Write([]byte("<<not xml"))
+	// The stream the question came on breaks, as a server's going does.
+	fake.listener("urn:xmpp:mochi:unanswered").Conn().Write([]byte("<<not xml"))
 	select {
 	case err := <-answered:
 		if err == nil || errors.Is(err, context.DeadlineExceeded) {

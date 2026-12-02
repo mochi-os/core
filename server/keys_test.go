@@ -205,7 +205,10 @@ func TestKeysExportRestore(t *testing.T) {
 	}
 	private := keypair_get(alice, "f1", key_signing).Private
 
-	extracted := export_keys_extract(db)
+	extracted, err := export_keys_extract(db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(extracted) != 1 || extracted[0].Account != "f1" || extracted[0].Kind != key_signing || extracted[0].Private != private {
 		t.Fatalf("extracted = %+v", extracted)
 	}
@@ -896,6 +899,243 @@ func TestSignatureKeyFetchPastDeadline(t *testing.T) {
 	}
 	if err := <-failed; err == nil {
 		t.Error("CONTROL: the stranger's lookup that passed its deadline answered a key")
+	}
+}
+
+// signature_keys_test_server serves a person's document, with its key, at
+// every /u/ path, answering instead with what answer says where it gives a
+// status, from the requests it is asked.
+func signature_keys_test_server(t *testing.T, real func(context.Context, string, string) ([]byte, error), answer func(r *http.Request) int) (string, string) {
+	t.Helper()
+	saved := resolve_fetch
+	public, _, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if status := answer(r); status != 0 {
+			w.WriteHeader(status)
+			return
+		}
+		id := base + r.URL.Path
+		w.Header().Set("Content-Type", activitypub_type)
+		w.Write([]byte(`{"@context":"https://www.w3.org/ns/activitystreams","id":"` + id + `","type":"Person","publicKey":{"id":"` + id + `#main-key","owner":"` + id + `","publicKeyPem":` + json_encode(public) + `}}`))
+	}))
+	t.Cleanup(server.Close)
+	base = server.URL
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if strings.HasPrefix(address, server.URL+"/") {
+			return real(ctx, address, accept)
+		}
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	return base, public
+}
+
+// TestSignatureKeyFetchStalledDeadline: a fetch that waited for its
+// provoker's share, and was let through too late to be answered within its
+// deadline, learnt nothing of the key: no failure is kept for it, nor is its
+// host held back from the address, so the next lookup reads the key.
+func TestSignatureKeyFetchStalledDeadline(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	saved_unverified, saved_wait, saved_timeout := network_unverified, network_share_wait, signature_key_timeout
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	network_share_wait, signature_key_timeout = 3*time.Second, 600*time.Millisecond
+	t.Cleanup(func() {
+		network_unverified, network_share_wait, signature_key_timeout = saved_unverified, saved_wait, saved_timeout
+	})
+	var slow atomic.Bool
+	base, public := signature_keys_test_server(t, real, func(r *http.Request) int {
+		if slow.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	})
+	key_id := base + "/u/stalled#main-key"
+	host, address := "127.0.0.1", "198.51.100.47"
+
+	blocking := network_sender(context.Background(), address)
+	if err := network_admit(blocking, host, host, 0); err != nil {
+		t.Fatal(err)
+	}
+	leader := network_sender(context.Background(), address)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := signature_key_fetch(leader, key_id, false)
+		failed <- err
+	}()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		network_pending.lock.Lock()
+		n := network_pending.waiting[host+"|"+address]
+		network_pending.lock.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the lookup never waited on its share")
+		}
+	}
+	slow.Store(true)
+	network_verified(blocking, host)
+	if err := <-failed; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CONTROL: a lookup let through late to a host slow to answer: %v, want its deadline passed", err)
+	}
+	slow.Store(false)
+	network_settled(blocking)
+	network_settled(leader)
+
+	signature_keys_lock.Lock()
+	entry, kept := signature_keys[key_id]
+	_, quiet := signature_hosts[host+"|"+address]
+	signature_keys_lock.Unlock()
+	if kept && entry.failure != nil {
+		t.Errorf("THE POINT: a lookup out of time after waiting for its share kept the failure %v for the key", entry.failure)
+	}
+	if quiet {
+		t.Error("THE POINT: a lookup out of time after waiting for its share held its host back from the address")
+	}
+	// A new minute's share: the late lookup's unit stays spent.
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	next := network_sender(context.Background(), address)
+	defer network_settled(next)
+	if got, err := signature_key_fetch(next, key_id, false); err != nil || got != public {
+		t.Errorf("THE POINT: the next lookup from the address: %v, want the key", err)
+	}
+}
+
+// TestSignatureKeyFailureKeepsNewer: a fetch that fails after another has
+// found the key, as an unsigned one refused after a signed one answered,
+// leaves the key found in its place.
+func TestSignatureKeyFailureKeepsNewer(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	release := make(chan struct{})
+	var unsigned atomic.Int32
+	base, public := signature_keys_test_server(t, real, func(r *http.Request) int {
+		if r.Header.Get("Signature") == "" {
+			unsigned.Add(1)
+			<-release
+			return http.StatusServiceUnavailable
+		}
+		return 0
+	})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	key_id := base + "/u/newer#main-key"
+	failed := make(chan error, 1)
+	go func() {
+		_, err := signature_key_fetch(context.Background(), key_id, false)
+		failed <- err
+	}()
+	for deadline := time.Now().Add(2 * time.Second); unsigned.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the unsigned lookup never reached the host")
+		}
+	}
+	signing := resolve_signing_as(context.Background(), "https://example.com/~f1#main-key", func(r *http.Request) {
+		r.Header.Set("Signature", `keyId="https://example.com/~f1#main-key"`)
+	})
+	if got, err := signature_key_fetch(signing, key_id, false); err != nil || got != public {
+		t.Fatalf("CONTROL: a signed lookup: %v, want the key", err)
+	}
+	close(release)
+	if err := <-failed; err == nil {
+		t.Fatal("CONTROL: the unsigned lookup the host refused answered a key")
+	}
+	if got, err := signature_key_fetch(context.Background(), key_id, false); err != nil || got != public {
+		t.Errorf("THE POINT: a lookup after an unsigned one failed behind a signed one that found the key: %v, want the key", err)
+	}
+}
+
+// TestSignatureKeyFetchSignatory: a fetch signed as one account here, which
+// the key's server refuses, binds no fetch signed as another: one under way
+// is not waited for, and the refusal kept binds that account alone. A key
+// that is not there binds every account.
+func TestSignatureKeyFetchSignatory(t *testing.T) {
+	real := resolve_fetch
+	create_activitypub_test_env(t)
+	release := make(chan struct{})
+	var held, refused, gone atomic.Int32
+	base, public := signature_keys_test_server(t, real, func(r *http.Request) int {
+		if strings.HasSuffix(r.URL.Path, "/gone") {
+			gone.Add(1)
+			return http.StatusNotFound
+		}
+		if strings.Contains(r.Header.Get("Signature"), "refused") {
+			refused.Add(1)
+			if strings.HasSuffix(r.URL.Path, "/held") {
+				held.Add(1)
+				<-release
+			}
+			return http.StatusUnauthorized
+		}
+		return 0
+	})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	as := func(signatory string) context.Context {
+		return resolve_signing_as(context.Background(), signatory, func(r *http.Request) {
+			r.Header.Set("Signature", `keyId="`+signatory+`"`)
+		})
+	}
+	refusing, other := as("https://example.com/~refused#main-key"), as("https://example.com/~f1#main-key")
+
+	// Under way: the refused account's fetch is held at the host.
+	failed := make(chan error, 1)
+	go func() {
+		_, err := signature_key_fetch(refusing, base+"/u/held#main-key", false)
+		failed <- err
+	}()
+	for deadline := time.Now().Add(2 * time.Second); held.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the refused account's lookup never reached the host")
+		}
+	}
+	impatient, cancel := context.WithTimeout(other, time.Second)
+	defer cancel()
+	if got, err := signature_key_fetch(impatient, base+"/u/held#main-key", false); err != nil || got != public {
+		t.Errorf("THE POINT: a lookup signed as another account while the refused one's was under way: %v, want the key", err)
+	}
+	close(release)
+	<-failed
+
+	// Kept: the refusal binds the refused account, not another.
+	key_id := base + "/u/kept#main-key"
+	if _, err := signature_key_fetch(refusing, key_id, false); err == nil {
+		t.Fatal("CONTROL: the host's refusal of an account answered a key")
+	}
+	before := refused.Load()
+	if _, err := signature_key_fetch(refusing, key_id, false); err == nil || refused.Load() != before {
+		t.Errorf("CONTROL: the refused account's next lookup: %v, %d more asked, want the refusal kept", err, refused.Load()-before)
+	}
+	if got, err := signature_key_fetch(other, key_id, false); err != nil || got != public {
+		t.Errorf("THE POINT: a lookup signed as another account after the host refused one: %v, want the key", err)
+	}
+
+	// A key that is not there is the key's failure, whoever asked: it binds
+	// another account's lookup too.
+	if _, err := signature_key_fetch(refusing, base+"/u/gone#main-key", false); err == nil {
+		t.Fatal("CONTROL: a key that is not there was found")
+	}
+	if _, err := signature_key_fetch(other, base+"/u/gone#main-key", false); err == nil || gone.Load() != 1 {
+		t.Errorf("THE POINT: another account's lookup of a key not there: %v, %d asked, want the failure kept", err, gone.Load())
 	}
 }
 

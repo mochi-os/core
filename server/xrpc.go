@@ -1608,10 +1608,14 @@ func xrpc_service_verify(ctx context.Context, c *gin.Context, did string, method
 	return nil
 }
 
-// xrpc_import_slots bounds the imports running on the server at once, and
-// xrpc_importing holds the accounts importing now: one import each at a time.
+// xrpc_import_slots bounds the imports running on the server at once,
+// xrpc_importing holds the accounts importing now: one import each at a time,
+// and xrpc_importers the clients importing now, keyed as repository_transfers
+// is: one of the slots each, so one client importing accounts it controls
+// cannot take them all.
 var xrpc_import_slots = make(chan struct{}, 2)
 var xrpc_importing sync.Map
+var xrpc_importers sync.Map
 
 // xrpc_import_idle is how long an import's body may send nothing before the
 // import is given up, giving back its place among the imports. The listener
@@ -1665,13 +1669,22 @@ func xrpc_import(c *gin.Context) {
 	defer xrpc_importing.Delete(key)
 	// The address takes its one transfer of the repository, which an
 	// export of it takes too (repository_transfers).
-	transferred, free := repository_transfer(s.user, s.id, c.ClientIP())
+	// Keyed as every per-address limiter is (rate_limit_client_key): an IPv6
+	// client by its /64, from any address of which it can send.
+	client := rate_limit_client_key(c)
+	transferred, free := repository_transfer(s.user, s.id, client)
 	if !free {
 		c.Header("Retry-After", "60")
 		xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "The repository is being moved from this address already")
 		return
 	}
 	defer transferred()
+	if _, busy := xrpc_importers.LoadOrStore(client, true); busy {
+		c.Header("Retry-After", "60")
+		xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "A repository is being imported from this address already")
+		return
+	}
+	defer xrpc_importers.Delete(client)
 	select {
 	case xrpc_import_slots <- struct{}{}:
 		defer func() { <-xrpc_import_slots }()

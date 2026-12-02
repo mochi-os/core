@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/jmoiron/sqlx"
 	sl "go.starlark.net/starlark"
 	"os"
 	"path/filepath"
@@ -325,6 +326,88 @@ func TestDBExists(t *testing.T) {
 				t.Errorf("exists(%q, %v) = %v, want %v", tt.query, tt.args, exists, tt.expected)
 			}
 		})
+	}
+}
+
+// TestDBReadFails: a read that fails at its first row is an error, not no row;
+// one that fails part way is the rows before it with its error, not all there
+// are.
+func TestDBReadFails(t *testing.T) {
+	db := create_test_db(t)
+	db.exec("create table held (id integer primary key, body text not null)")
+	db.exec("insert into held (id, body) values (1, '{\"name\":\"first\"}'), (2, 'not json')")
+	if row, err := db.row("select json_extract(body, '$.name') as name from held where id=2"); err == nil || row != nil {
+		t.Errorf("THE POINT: a row that could not be read = %v, %v", row, err)
+	}
+	rows, err := db.rows("select json_extract(body, '$.name') as name from held order by id")
+	if err == nil {
+		t.Errorf("THE POINT: rows read only part way = %v with no error", rows)
+	}
+	if len(rows) != 1 || rows[0]["name"] != "first" {
+		t.Errorf("the rows before the failure = %v", rows)
+	}
+	if row, err := db.row("select id from held where id=3"); row != nil || err != nil {
+		t.Errorf("CONTROL: no row = %v, %v", row, err)
+	}
+	if rows, err := db.rows("select id from held where id=3"); len(rows) != 0 || err != nil {
+		t.Errorf("CONTROL: no rows = %v, %v", rows, err)
+	}
+}
+
+// TestStarlarkDBReadFails: an app's read that fails, at its first row or part
+// way, raises, from mochi.db and from a transaction alike, rather than
+// answering no row, False, or the rows before the failure as all of them.
+func TestStarlarkDBReadFails(t *testing.T) {
+	db := pool_test_database(t, "reads.db")
+	db.exec("create table held (id integer primary key, body text not null)")
+	db.exec("insert into held (id, body) values (1, '{\"name\":\"first\"}'), (2, 'not json')")
+	thread := &sl.Thread{}
+	thread.SetLocal("context", context.Background())
+	thread.SetLocal("database", db)
+	plain := func(name string, query string) (sl.Value, error) {
+		return api_db_query(thread, sl.NewBuiltin(name, api_db_query), sl.Tuple{sl.String(query)}, nil)
+	}
+	tx, err := db.internal.BeginTxx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	h := &TransactionHandle{tx: tx}
+	handle := func(name string, query string) (sl.Value, error) {
+		methods := map[string]func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error){"exists": h.sl_exists, "row": h.sl_row, "rows": h.sl_rows}
+		call := methods[name]
+		return call(thread, sl.NewBuiltin(name, call), sl.Tuple{sl.String(query)}, nil)
+	}
+	failing := "select json_extract(body, '$.name') as name from held where id=2"
+	partial := "select json_extract(body, '$.name') as name from held order by id"
+	for _, c := range []struct {
+		name string
+		call func(string, string) (sl.Value, error)
+		kind string
+	}{
+		{"mochi.db.exists", plain, "exists"}, {"mochi.db.row", plain, "row"}, {"mochi.db.rows", plain, "rows"},
+		{"exists", handle, "exists"}, {"row", handle, "row"}, {"rows", handle, "rows"},
+	} {
+		query := failing
+		if c.kind == "rows" {
+			query = partial
+		}
+		if v, err := c.call(c.name, query); err == nil {
+			t.Errorf("THE POINT: %s of a read that failed = %v, no error", c.name, v)
+		}
+		if _, err := c.call(c.name, "select id from held where id=3"); err != nil {
+			t.Errorf("CONTROL: %s of no row: %v", c.name, err)
+		}
+	}
+	if rows, err := db_conn_rows(func() *sqlx.Conn {
+		conn, err := db.internal.Connx(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn
+	}(), partial); err == nil {
+		t.Errorf("THE POINT: introspection rows read part way = %v, no error", rows)
 	}
 }
 

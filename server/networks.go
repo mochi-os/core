@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -152,6 +153,40 @@ func network_address(network string, name string, domain string) string {
 		return handle_bluesky(name) + "." + domain
 	}
 	return ""
+}
+
+// hosted_address is a hosted account's own address as the handle it is on
+// makes it (network_address): what its network acts as, and what is ended
+// under it as it goes. The handle is the one its data names, and only while
+// the registry has it as the user's own handle: a restored bundle writes the
+// data and the identifier column, and either may name another's address.
+// Empty for a row on no handle its user holds.
+func hosted_address(user *User, row map[string]any) string {
+	if user == nil {
+		return ""
+	}
+	data := account_data(row)
+	name, _ := data["handle"].(string)
+	domain, _ := data["domain"].(string)
+	if name == "" || domain == "" {
+		return ""
+	}
+	h := handle_lookup(domain, name)
+	if h == nil || h.User != user.UID || h.Kind != "handle" {
+		return ""
+	}
+	return network_address(row_string(row, "type"), h.Name, h.Domain)
+}
+
+// hosted_identifier is the address a user's account is shown and known by:
+// for a hosted Matrix or XMPP account the one its handle makes
+// (hosted_address), empty on no handle its user holds, and for any other its
+// identifier column.
+func hosted_identifier(user *User, row map[string]any) string {
+	if network := row_string(row, "type"); (network == "matrix" || network == "xmpp") && account_hosted_flag(row) {
+		return hosted_address(user, row)
+	}
+	return row_string(row, "identifier")
 }
 
 // networks_setting reports whether a system setting belongs to the networks:
@@ -342,7 +377,7 @@ func friends_hosted(user *User, network string) map[string]string {
 			continue
 		}
 		for _, row := range accounts_hosted(local, network) {
-			if address := strings.ToLower(row_string(row, "identifier")); address != "" {
+			if address := strings.ToLower(hosted_identifier(local, row)); address != "" {
 				out[address] = name
 			}
 		}
@@ -382,15 +417,19 @@ func account_network_get(user *User, id string) map[string]any {
 }
 
 // accounts_hosted_remove deletes a user's hosted accounts on a handle, on
-// every network: the handle is being released or freed.
-func accounts_hosted_remove(user *User, domain string, name string) {
+// every network: the handle is being released or freed. The error is an
+// account whose network could not be told it is gone (account_hosted_gone),
+// which stays, with those after it.
+func accounts_hosted_remove(user *User, domain string, name string) error {
 	db := db_user(user, "user")
 	defer db.close()
 	for _, row := range accounts_hosted(user, "") {
 		data, _ := row["data"].(map[string]any)
 		if data["domain"] == domain && data["handle"] == name {
 			id, _ := row["id"].(string)
-			account_hosted_gone(user, row)
+			if err := account_hosted_gone(user, row); err != nil {
+				return err
+			}
 			if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {
 				encryption_forget(user, row)
 			}
@@ -398,6 +437,20 @@ func accounts_hosted_remove(user *User, domain string, name string) {
 			db.row_remove(reg_accounts, map[string]any{"id": id})
 		}
 	}
+	return nil
+}
+
+// account_unremoved is why a hosted account could not be removed, as its user
+// is told it: a refusal as it was given, and anything else - its keys or its
+// followers not read, or a key not kept for its tombstone - in the user's
+// language, the error itself logged rather than shown.
+func account_unremoved(user *User, id string, err error) error {
+	var refusal *Refusal
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	warn("Account %s of user %s not removed: %v", id, user.UID, err)
+	return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
 }
 
 // account_hosted_gone tells a hosted account's network it is gone, which
@@ -407,17 +460,31 @@ func accounts_hosted_remove(user *User, domain string, name string) {
 // leaving its rooms; what Matrix kept of it here goes with it
 // (clients_forget), and what XMPP kept (xmpp_account_gone). Its minted
 // passwords and the sign-ins of the apps signed in to it end, and the XMPP
-// clients its passwords signed in are closed (tokens.go). Removing the
-// account, releasing its handle and deleting its user each come here.
-func account_hosted_gone(user *User, row map[string]any) {
+// clients its passwords signed in are closed (tokens.go). What is ended is
+// the account's own address (hosted_address). Removing the account,
+// releasing its handle and deleting its user each come here.
+func account_hosted_gone(user *User, row map[string]any) error {
 	id := row_string(row, "id")
+	// What can fail goes first, so a failure leaves the account whole. Only a
+	// fediverse account is an actor of the fediverse's to end.
+	if row_string(row, "type") == "fediverse" {
+		if err := activitypub_account_remove(user, id); err != nil {
+			return err
+		}
+	}
+	// So is ending a Bluesky identity, whose tombstone may need keeping.
+	if row_string(row, "type") == "bluesky" {
+		if err := atproto_account_remove(user, id); err != nil {
+			return err
+		}
+	}
 	token_delete_account(user, id)
-	activitypub_account_remove(user, id)
 	switch row_string(row, "type") {
-	case "bluesky":
-		atproto_account_remove(user, id)
 	case "matrix":
-		address := row_string(row, "identifier")
+		address := hosted_address(user, row)
+		if address == "" {
+			break
+		}
 		for _, room := range signals_rooms(address) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := rooms_leave(ctx, address, room); err != nil {
@@ -429,6 +496,7 @@ func account_hosted_gone(user *User, row map[string]any) {
 	case "xmpp":
 		xmpp_account_gone(user, row)
 	}
+	return nil
 }
 
 // xmpp_account_gone takes what a hosted XMPP account held with it as it
@@ -472,7 +540,8 @@ func xmpp_account_gone(user *User, row map[string]any) {
 	db.exec("delete from pushes where account=?", a.id)
 	db.exec("delete from nodes where account=?", a.id)
 	db.exec("delete from items where account=?", a.id)
-	actor_remove(user, a.id)
+	// An XMPP account has no key for its tombstone to keep.
+	actor_tombstone(user, a.id, "")
 }
 
 // account_hosted_get returns a user's hosted account by its id, or nil.
@@ -871,8 +940,9 @@ func (r *network_reservation) verify(host string) {
 // requests count leave room, refused at once where they do not, since a
 // request holding units never waits. Held at once, so the other requests from
 // the address see it; given back with the request's units where it verifies,
-// spent with them where it ends without. Nothing for a host it has verified
-// as.
+// spent with them where it ends without, and spent at once after it has
+// ended, on the same terms: where allowed, or where the share has room, its
+// own units being spent already. Nothing for a host it has verified as.
 func (r *network_reservation) hop(host string, allowed bool) (bool, error) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -881,6 +951,9 @@ func (r *network_reservation) hop(host string, allowed bool) (bool, error) {
 	case r.verified[host]:
 		return false, nil
 	case r.settled:
+		if !allowed && network_unverified.exhausted(key) {
+			return false, network_pending_refusal(host, r.address)
+		}
 		network_unverified.spend(key, 1)
 		return true, nil
 	case allowed:

@@ -143,8 +143,33 @@ type actor struct {
 }
 
 // actor_register records a hosted account in the actors table.
-func actor_register(user *User, id string, network string, domain string, handle string) {
-	networks_database().exec("insert into actors (id, user, domain, handle, network, created) values (?, ?, ?, ?, ?, ?) on conflict(id) do update set user=excluded.user, domain=excluded.domain, handle=excluded.handle, network=excluded.network, deleted=0, key=''", id, user.UID, strings.ToLower(domain), handle, network, now())
+// An id another user's row holds, live or a tombstone, is left as it is and
+// refused: account ids are public in actor addresses, and a restore bundle
+// names its own. The error is such an id, or a write that failed.
+func actor_register(user *User, id string, network string, domain string, handle string) error {
+	db := networks_database()
+	if err := db.exec_e("insert into actors (id, user, domain, handle, network, created) values (?, ?, ?, ?, ?, ?) on conflict(id) do update set domain=excluded.domain, handle=excluded.handle, network=excluded.network, deleted=0, key='' where actors.user=excluded.user", id, user.UID, strings.ToLower(domain), handle, network, now()); err != nil {
+		return err
+	}
+	if foreign, err := actor_foreign(user, id); err != nil {
+		return err
+	} else if foreign {
+		return refuse(http.StatusConflict, "errors.identity_taken", nil)
+	}
+	return nil
+}
+
+// actor_foreign says whether another user's actor row, live or a tombstone,
+// holds an account id.
+func actor_foreign(user *User, id string) (bool, error) {
+	return networks_database().exists("select 1 from actors where id=? and user!=?", id, user.UID)
+}
+
+// actor_live says whether a user's live actor, not a tombstone, holds an
+// account id. The error is an actors table that could not be read, which
+// says nothing of whether one does.
+func actor_live(user *User, id string) (bool, error) {
+	return networks_database().exists("select 1 from actors where id=? and user=? and deleted=0", id, user.UID)
 }
 
 // actor_get reads an actor by id, tombstones included, or nil.
@@ -171,13 +196,26 @@ func actor_by_handle(domain string, name string) *actor {
 
 // actor_remove turns an account's actor row into a tombstone: the row stays,
 // marked deleted, holding the signing key so the Delete of the actor can go
-// out, and is dropped after tombstone_age.
-func actor_remove(user *User, id string) {
+// out, and is dropped after tombstone_age. A key that could not be read is the
+// error, and nothing is marked, for the removal to be tried again: a
+// tombstone without it would drop the Delete.
+func actor_remove(user *User, id string) error {
+	k, err := keypair_read(user, id, key_signing)
+	if err != nil {
+		return err
+	}
 	key := ""
-	if k := keypair_get(user, id, key_signing); k != nil {
+	if k != nil {
 		key = k.Private
 	}
-	networks_database().exec("update actors set deleted=?, key=? where id=? and deleted=0", now(), key, id)
+	actor_tombstone(user, id, key)
+	return nil
+}
+
+// actor_tombstone marks a user's actor deleted, keeping the key its Delete is
+// signed with. Another user's row with the id is left as it is.
+func actor_tombstone(user *User, id string, key string) {
+	networks_database().exec("update actors set deleted=?, key=? where id=? and user=? and deleted=0", now(), key, id, user.UID)
 }
 
 // actors_rebuild makes the actors table agree with the handle registry and
@@ -205,12 +243,21 @@ func actors_rebuild() {
 			}
 			id, _ := row["id"].(string)
 			ptype, _ := row["type"].(string)
+			// A Bluesky account restored here and not moved yet is
+			// registered nowhere (restore_deactivate).
+			if ptype == "bluesky" && atproto_restoring(row) {
+				continue
+			}
 			created := row_int(row, "created")
 			if created == 0 {
 				created = now()
 			}
-			db.exec("insert into actors (id, user, domain, handle, network, created) values (?, ?, ?, ?, ?, ?) on conflict(id) do update set user=excluded.user, domain=excluded.domain, handle=excluded.handle, network=excluded.network", id, h.User, h.Domain, h.Name, ptype, created)
+			// Another user's row with the id stays theirs (actor_register).
+			db.exec("insert into actors (id, user, domain, handle, network, created) values (?, ?, ?, ?, ?, ?) on conflict(id) do update set domain=excluded.domain, handle=excluded.handle, network=excluded.network where actors.user=excluded.user", id, h.User, h.Domain, h.Name, ptype, created)
 			seen[id] = true
+			if foreign, err := actor_foreign(user, id); err != nil || foreign {
+				continue
+			}
 			// A Bluesky account's identifier is found by its registry too.
 			if did := atproto_did(row); ptype == "bluesky" && did != "" {
 				atproto_register(did, id, user)
@@ -357,7 +404,7 @@ func activitypub_signing(ctx context.Context, user *User, account string) contex
 	if actor_id == "" || key == nil {
 		return ctx
 	}
-	return resolve_signing(ctx, func(r *http.Request) {
+	return resolve_signing_as(ctx, actor_id+"#main-key", func(r *http.Request) {
 		signature_sign(r, actor_id+"#main-key", key.Private, nil)
 	})
 }
@@ -488,7 +535,7 @@ func activitypub_server_signing(ctx context.Context, domain string) context.Cont
 	if private == "" {
 		return ctx
 	}
-	return resolve_signing(ctx, func(r *http.Request) {
+	return resolve_signing_as(ctx, id+"#main-key", func(r *http.Request) {
 		signature_sign(r, id+"#main-key", private, nil)
 	})
 }
@@ -1741,7 +1788,11 @@ func follows_tables(db *DB) {
 // follows_index brings the index into line with a user's following and
 // followers rows: those of one account and actor, of every account for an
 // actor (account empty), of one account (actor empty), or all of them (both
-// empty).
+// empty). A row is keyed by its account and actor alone, so whose it is goes
+// by the account's actor: rows naming an account id another user's actor
+// holds, live or a tombstone, as a restore bundle may name, are not indexed;
+// the account's own user's row takes the key from any other user's; and one
+// whose account has no actor yet takes it only while it is free.
 func follows_index(user *User, account string, actor string) {
 	if user == nil {
 		return
@@ -1762,10 +1813,24 @@ func follows_index(user *User, account string, actor string) {
 	defer db.close()
 	index := networks_database()
 	index.exec("delete from follows where user=? and "+where, append([]any{user.UID}, args...)...)
+	owners := map[string]string{}
 	for _, direction := range []string{"following", "followers"} {
 		rows, _ := db.rows("select account, actor from "+direction+" where "+where, args...)
 		for _, row := range rows {
-			index.exec("insert or ignore into follows (actor, account, user, direction) values (?, ?, ?, ?)", row_string(row, "actor"), row_string(row, "account"), user.UID, direction)
+			id := row_string(row, "account")
+			owner, known := owners[id]
+			if !known {
+				if a := actor_get(id); a != nil {
+					owner = a.User
+				}
+				owners[id] = owner
+			}
+			switch owner {
+			case user.UID:
+				index.exec("insert into follows (actor, account, user, direction) values (?, ?, ?, ?) on conflict (actor, account, direction) do update set user=excluded.user", row_string(row, "actor"), id, user.UID, direction)
+			case "":
+				index.exec("insert or ignore into follows (actor, account, user, direction) values (?, ?, ?, ?)", row_string(row, "actor"), id, user.UID, direction)
+			}
 		}
 	}
 }
@@ -2421,18 +2486,27 @@ func activitypub_update_send(user *User, account string) int {
 // account: a Delete of the actor goes to every follower's server and to each
 // person it follows, whose server then drops the follow, signed with the key
 // the tombstone keeps, and the id answers gone from now on. The account's own
-// rows go with the account.
-func activitypub_account_remove(user *User, id string) {
+// rows go with the account. Only the user's own live fediverse actor is ended:
+// an id another user's actor holds, as a restore bundle may name, is theirs,
+// and nothing of theirs is sent, marked or removed. The error is a signing
+// key, or the followers and follows to tell, that could not be read, before
+// anything is sent or removed: the rows would go untold. A followers or
+// following table that cannot hold them, absent or lacking a column they are
+// read from, as a crafted restore bundle may bring, holds none (DB.lacks).
+func activitypub_account_remove(user *User, id string) error {
 	a := actor_get(id)
-	if a == nil || a.Network != "fediverse" || a.Deleted != 0 {
-		return
+	if a == nil || a.User != user.UID || a.Network != "fediverse" || a.Deleted != 0 {
+		return nil
 	}
 	actor_id := account_url(a.Domain, a.ID)
 	db := db_user(user, "user")
 	defer db.close()
 	inboxes := []string{}
 	seen := map[string]bool{}
-	rows, _ := db.rows("select inbox, shared from followers where account=?", a.ID)
+	rows, err := follows_read(db, user, "followers", "select inbox, shared from followers where account=?", a.ID, "account", "inbox", "shared")
+	if err != nil {
+		return err
+	}
 	for _, row := range rows {
 		inbox := row_string(row, "shared")
 		if inbox == "" {
@@ -2443,14 +2517,19 @@ func activitypub_account_remove(user *User, id string) {
 			inboxes = append(inboxes, inbox)
 		}
 	}
-	followed, _ := db.rows("select inbox from following where account=?", a.ID)
+	followed, err := follows_read(db, user, "following", "select inbox from following where account=?", a.ID, "account", "inbox")
+	if err != nil {
+		return err
+	}
 	for _, row := range followed {
 		if inbox := row_string(row, "inbox"); inbox != "" && !seen[inbox] {
 			seen[inbox] = true
 			inboxes = append(inboxes, inbox)
 		}
 	}
-	actor_remove(user, id)
+	if err := actor_remove(user, id); err != nil {
+		return err
+	}
 	if len(inboxes) > 0 {
 		activity := map[string]any{
 			"@context": activitystreams,
@@ -2462,12 +2541,33 @@ func activitypub_account_remove(user *User, id string) {
 		}
 		deliver(user, id, "fediverse", inboxes, []byte(json_encode(activity)))
 	}
-	db.exec("delete from followers where account=?", a.ID)
-	db.exec("delete from following where account=?", a.ID)
+	// The actor is ended: a table that cannot hold the rows leaves the rest
+	// to go all the same.
+	for _, table := range []string{"followers", "following", "objects"} {
+		if err := db.exec_e("delete from "+table+" where account=?", a.ID); err != nil {
+			warn("Fediverse account %s of user %s: its %s not removed: %v", a.ID, user.UID, table, err)
+		}
+	}
 	follows_index(user, a.ID, "")
-	db.exec("delete from objects where account=?", a.ID)
 	media_remove(user, a.ID)
 	lemmy_pictrs_account_gone(user, a.ID)
-	networks_database().exec("delete from inbound where account=?", a.ID)
+	networks_database().exec("delete from inbound where user=? and account=?", user.UID, a.ID)
 	networks_database().exec("delete from copies where account=?", a.ID)
+	return nil
+}
+
+// follows_read reads one account's rows of a user's followers or following
+// table, by query: a table absent, or lacking one of the columns the query
+// reads, as a crafted restore bundle may bring, holds none to use (DB.lacks),
+// and the read finds none. Any other failure is the read's own.
+func follows_read(db *DB, user *User, table string, query string, account string, columns ...string) ([]map[string]any, error) {
+	rows, err := db.rows(query, account)
+	if err == nil {
+		return rows, nil
+	}
+	if lacking, problem := db.lacks(table, columns...); problem == nil && lacking {
+		info("User %s: %s table not usable, read as holding none: %v", user.UID, table, err)
+		return nil, nil
+	}
+	return nil, err
 }

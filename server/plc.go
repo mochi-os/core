@@ -175,10 +175,15 @@ func plc_submit(ctx context.Context, did string, op map[string]any) error {
 // status and body. Every operation this server sends goes through here: the
 // cached copy of the identity's last operation is dropped whatever the
 // answer, and one the directory takes becomes the identity's head, or ends
-// it, for a tombstone.
+// it, for a tombstone. One whose answer leaves it unknown whether the
+// directory took it leaves the head unknown too, and it is forgotten: a
+// tombstone chained to the one before would no longer follow it.
 func plc_send(ctx context.Context, did string, op map[string]any) (int, []byte, error) {
 	status, body, err := plc_request(ctx, "POST", "/"+did, op)
 	plc_cache_drop(did)
+	if plc_transient(status, err) {
+		plc_head_forget(did)
+	}
 	if err == nil && status >= 200 && status <= 299 {
 		if kind, _ := op["type"].(string); kind == "plc_tombstone" {
 			plc_head_forget(did)
@@ -201,6 +206,16 @@ func plc_transient(status int, err error) bool {
 // not be read, which says no more than one not reached.
 func plc_unread(status int) bool {
 	return status == 0 || status == http.StatusOK || plc_transient(status, nil)
+}
+
+// plc_absent says whether a read of an identity's log that failed, with the
+// directory's status (plc_read), is the directory's own answer that it has no
+// such identity (404). That is the one failure what waits on an identity is
+// settled by - a tombstone dropped, a key forgotten - since any other, a
+// refusal such as a cache's 403 included, says nothing of where the identity
+// is, and what waits is kept for a later try.
+func plc_absent(status int) bool {
+	return status == http.StatusNotFound
 }
 
 // === The last operation ===
@@ -305,6 +320,28 @@ func plc_parse(did string, body []byte) (map[string]any, string, error) {
 	return op, id, nil
 }
 
+// keypair_read is keypair_get with an error where the key could not be read,
+// for whatever would be given up for good for want of a key that may be
+// there. A keys table that holds none to use has none (keypairs_unusable).
+func keypair_read(user *User, account string, kind string) (*keypair, error) {
+	db := db_user(user, "user")
+	if db == nil {
+		return nil, fmt.Errorf("the user's database is not to be opened")
+	}
+	defer db.close()
+	var keys []keypair
+	if err := db.scans(&keys, keypair_select+"account=? and kind=?", account, kind); err != nil {
+		if keypairs_unusable(db, user, err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	return &keys[0], nil
+}
+
 // plc_keys are the rotation keys an account's operations list: the recovery
 // key the user holds first, where one has been made, then the server's own.
 func plc_keys(user *User, account string) ([]string, string, error) {
@@ -312,8 +349,14 @@ func plc_keys(user *User, account string) ([]string, string, error) {
 	if rotation == nil {
 		return nil, "", fmt.Errorf("account has no rotation key")
 	}
+	// One not read is not one never made: an identity made without it would
+	// leave the user's recovery key out.
+	recovery, err := keypair_read(user, account, key_recovery)
+	if err != nil {
+		return nil, "", err
+	}
 	keys := []string{}
-	if recovery := keypair_get(user, account, key_recovery); recovery != nil {
+	if recovery != nil {
 		keys = append(keys, recovery.Public)
 	}
 	return append(keys, rotation.Public), rotation.Private, nil
@@ -344,8 +387,11 @@ func plc_create(ctx context.Context, user *User, account string, handle string, 
 		// undone: the identity, if there is one, is ended once it answers.
 		genesis, failed := plc_cid(op)
 		tombstone := map[string]any{"type": "plc_tombstone", "prev": genesis}
-		if rotation := keypair_get(user, account, key_rotation); failed == nil && rotation != nil && plc_sign(tombstone, private) == nil {
-			plc_keep(did, tombstone, rotation.Public, endpoint)
+		if failed == nil && plc_sign(tombstone, private) == nil {
+			// The server's own key is the last plc_keys lists.
+			if err := plc_keep(user.UID, account, did, tombstone, keys[len(keys)-1], endpoint); err != nil {
+				warn("Bluesky identity %s of an account not made: tombstone not kept: %v", did, err)
+			}
 		}
 	}
 	if err != nil {
@@ -374,9 +420,16 @@ func plc_hold(user *User, account string) func() {
 // sees the operation before it is signed and alters only what it means to.
 // An identity no longer naming the account's server and the server's key is
 // the user's elsewhere, and is not rewritten from here. A directory that
-// could not be read or take the operation now is answered as unsettled
-// (plc_settled).
+// could not be read or take the operation now, or a rotation key that could
+// not be read, is answered as unsettled (plc_settled).
 func plc_update(ctx context.Context, user *User, account string, did string, change func(op map[string]any)) error {
+	return plc_amend(ctx, user, account, did, change, nil)
+}
+
+// plc_amend is plc_update telling note, where given, the content id of the
+// operation once it is signed and before it is sent: an error from note is
+// answered, and nothing is sent.
+func plc_amend(ctx context.Context, user *User, account string, did string, change func(op map[string]any), note func(operation string) error) error {
 	last, previous, _, status, err := plc_read(ctx, did)
 	if err != nil {
 		if plc_unread(status) {
@@ -387,12 +440,20 @@ func plc_update(ctx context.Context, user *User, account string, did string, cha
 	if kind, _ := last["type"].(string); kind == "plc_tombstone" {
 		return fmt.Errorf("the identity %s is tombstoned", did)
 	}
-	rotation := keypair_get(user, account, key_rotation)
+	rotation, err := keypair_read(user, account, key_rotation)
+	if err != nil {
+		return &plc_unsettled{err: err}
+	}
 	if rotation == nil {
 		return fmt.Errorf("account has no rotation key")
 	}
-	domain, _ := account_data(account_hosted_get(user, account))["domain"].(string)
-	if !plc_holds(last, rotation.Public, atproto_endpoint(domain)) {
+	// A restored account not moved yet is on its old server's domain, but
+	// its identity may name this server already, as a move the directory
+	// took leaves it when the account did not then arrive here: the user's
+	// move is made from here all the same (restore_carry).
+	row := account_hosted_get(user, account)
+	domain, _ := account_data(row)["domain"].(string)
+	if !plc_holds(last, rotation.Public, atproto_endpoint(domain)) && !(atproto_restoring(row) && plc_holds(last, rotation.Public, atproto_endpoint(server_domain()))) {
 		return fmt.Errorf("the identity %s no longer names this server", did)
 	}
 	op := map[string]any{"type": "plc_operation", "prev": previous}
@@ -402,6 +463,15 @@ func plc_update(ctx context.Context, user *User, account string, did string, cha
 	change(op)
 	if err := plc_sign(op, rotation.Private); err != nil {
 		return err
+	}
+	if note != nil {
+		operation, err := plc_cid(op)
+		if err != nil {
+			return err
+		}
+		if err := note(operation); err != nil {
+			return err
+		}
 	}
 	return plc_submit(ctx, did, op)
 }
@@ -447,7 +517,11 @@ func plc_recovery(keys []string, kept string, recovery string, server string) []
 // each sending, so one that no longer follows the identity's last operation,
 // or an identity no longer this server's, is dropped rather than sent. Where
 // the directory cannot even be read, the tombstone follows the identity's
-// head: the last operation the directory took from this server.
+// head: the last operation the directory took from this server; with none
+// known, it is owed, the key kept for it until it can be signed (plc_owe,
+// plc_inherit). Each kept operation names the user and the account it is
+// kept for, and one of another user's or account's is never replaced
+// (plc_keep).
 
 // plc_tables lays the identity operations waiting for the directory and each
 // identity's head in the server-wide networks database, part of
@@ -463,56 +537,83 @@ func plc_tables(db *DB) {
 // be done with it again. An identity moved to another server, or one whose
 // keys no longer list this server's, is the user's elsewhere and is left as it
 // is, whatever keys its move kept. A tombstone the directory cannot take now
-// is kept and sent later; the error is for one it refused, or one that could
-// not be signed.
-func plc_tombstone(ctx context.Context, user *User, account string, did string, endpoint string) error {
+// is kept and sent later, and one whose key could not be read is owed
+// (plc_owe). One the directory refused, or that could not be signed, is
+// logged, as the account goes all the same; the error is a tombstone that
+// could not be kept or owed, for the removal to be refused and tried again.
+// Where confirmed is given, the content id of the operation a caller found
+// last and this server's, the tombstone follows that alone: an identity whose
+// last operation is another by now, as its old server may write one naming
+// the same endpoint with the same key, is left as it is, and one not to be
+// read is kept following it.
+func plc_tombstone(ctx context.Context, user *User, account string, did string, endpoint string, confirmed string) error {
 	defer plc_head_forget(did)
-	rotation := keypair_get(user, account, key_rotation)
+	rotation, err := keypair_read(user, account, key_rotation)
+	if err != nil {
+		info("Bluesky identity %s: tombstone owed until its key can be read: %v", did, err)
+		if confirmed != "" {
+			return plc_owe(user, account, did, "", "", []string{confirmed})
+		}
+		return plc_owe(user, account, did, "", endpoint, nil)
+	}
 	if rotation == nil {
-		return fmt.Errorf("account has no rotation key")
+		warn("Bluesky identity %s: not tombstoned, its account has no rotation key", did)
+		return nil
 	}
 	op := map[string]any{"type": "plc_tombstone"}
 	last, previous, _, status, unread := plc_read(ctx, did)
 	switch {
 	case unread == nil:
-		if !plc_holds(last, rotation.Public, endpoint) {
+		if !plc_holds(last, rotation.Public, endpoint) || (confirmed != "" && previous != confirmed) {
 			info("Bluesky identity %s is held elsewhere; left as it is", did)
 			return nil
 		}
 		op["prev"] = previous
-	case !plc_unread(status):
+	case plc_absent(status):
 		// The directory answered, with no identity to end.
 		return nil
+	case confirmed != "":
+		op["prev"] = confirmed
 	default:
 		head := plc_head(did)
 		if head == "" {
 			// Neither the directory nor this server knows the operation to
 			// chain to, so the tombstone is owed until it can be read
 			// (plc_owe).
-			plc_owe(user, account, did, rotation, endpoint)
 			info("Bluesky identity %s: tombstone owed until the directory can be read: %v", did, unread)
-			return nil
+			return plc_owe(user, account, did, rotation.Public, endpoint, nil)
 		}
 		op["prev"] = head
 	}
 	if err := plc_sign(op, rotation.Private); err != nil {
-		return err
+		warn("Bluesky identity %s: tombstone not signed: %v", did, err)
+		return nil
 	}
 	if unread != nil {
-		plc_keep(did, op, rotation.Public, endpoint)
 		info("Bluesky identity %s: tombstone kept for the directory: %v", did, unread)
-		return nil
+		return plc_kept(plc_keep(user.UID, account, did, op, rotation.Public, endpoint), did)
 	}
 	status, body, sent := plc_send(ctx, did, op)
 	if plc_transient(status, sent) {
-		plc_keep(did, op, rotation.Public, endpoint)
 		info("Bluesky identity %s: tombstone kept for the directory: %v", did, linked_failure(status, body))
-		return nil
+		return plc_kept(plc_keep(user.UID, account, did, op, rotation.Public, endpoint), did)
 	}
 	if status < 200 || status > 299 {
-		return refuse(http.StatusBadGateway, "errors.directory_refused", map[string]any{"reason": linked_failure(status, body).Error()})
+		warn("Bluesky identity %s: the directory refused the tombstone: %v", did, linked_failure(status, body))
 	}
 	return nil
+}
+
+// plc_kept is what keeping an identity's operation (plc_keep) leaves a
+// removal: nil once kept, and nil where another user's or account's
+// operation waits on the identity, which this one would not replace; the
+// error is a database that refused, for the removal to be tried again.
+func plc_kept(err error, did string) error {
+	if errors.Is(err, plc_others) {
+		info("Bluesky identity %s: nothing kept for it, another account's operation waits on it", did)
+		return nil
+	}
+	return err
 }
 
 // plc_head is the content id of the last operation the directory took from
@@ -531,51 +632,140 @@ func plc_head_forget(did string) {
 // tombstone cannot be chained: the rotation key is kept in the user's
 // database under the identity rather than the account, so it outlives the
 // account's keys, and plc_resend signs and sends the tombstone once the
-// directory can be read (plc_owed). A user removed meanwhile takes the key
-// with them, and the tombstone is dropped.
-func plc_owe(user *User, account string, did string, rotation *keypair, endpoint string) {
+// directory can be read (plc_owed). A user deleted meanwhile leaves it to the
+// server (plc_inherit). rotation is the key's public half, or empty where it
+// could not be read, when whatever key is kept is the one. The tombstone goes
+// where the identity names endpoint with the key; after are the content ids
+// of operations this server sent for the identity, and the tombstone goes too
+// where one of them is still its last, whatever it names - with endpoint
+// empty, there alone, for an identity another server may name the same
+// endpoint of with the same key. The tombstone is keyed to the user and the
+// account, and kept before the key is moved: none is owed where another
+// user's or account's operation waits on the identity (plc_keep), and the key
+// then goes with the account. The error is a key that could not be moved,
+// for the removal to be refused and tried again.
+func plc_owe(user *User, account string, did string, rotation string, endpoint string, after []string) error {
+	owed := map[string]any{"type": "plc_tombstone"}
+	if len(after) > 0 {
+		owed["after"] = after
+	}
+	if err := plc_keep(user.UID, account, did, owed, rotation, endpoint); err != nil {
+		return plc_kept(err, did)
+	}
 	db := db_user(user, "user")
 	defer db.close()
-	db.exec("delete from keys where account=? and kind=?", did, key_rotation)
-	db.exec("update keys set account=? where account=? and kind=?", did, account, key_rotation)
-	plc_keep(did, map[string]any{"type": "plc_tombstone", "user": user.UID}, rotation.Public, endpoint)
+	if err := db.exec_e("delete from keys where account=? and kind=?", did, key_rotation); err != nil {
+		return err
+	}
+	return db.exec_e("update keys set account=? where account=? and kind=?", did, account, key_rotation)
+}
+
+// plc_inherit takes over the tombstones a user being deleted still owes
+// (plc_owe): the rotation key of each, which goes with the user's database, is
+// kept in the tombstone's own row of the server's networks database, which
+// only the server reads, as it does the server's own keys there. It is kept
+// there only from now, the user's own database holding it until then, and goes
+// with the row once the tombstone is done with (plc_resend). The error is a
+// database that refused, for the deletion to be tried again.
+func plc_inherit(uid string) error {
+	networks := networks_database()
+	var owed []struct {
+		Did       string `db:"did"`
+		Operation string `db:"operation"`
+		Rotation  string `db:"rotation"`
+	}
+	if err := networks.scans(&owed, "select did, operation, rotation from operations where case when json_valid(operation) then json_extract(operation, '$.user') end=?", uid); err != nil || len(owed) == 0 {
+		return err
+	}
+	db := db_user(&User{UID: uid}, "user")
+	defer db.close()
+	for _, row := range owed {
+		var op map[string]any
+		if json.Unmarshal([]byte(row.Operation), &op) != nil || !plc_owing(op) {
+			continue
+		}
+		var keys []keypair
+		if err := db.scans(&keys, keypair_select+"account=? and kind=? and (public=? or ?='')", row.Did, key_rotation, row.Rotation, row.Rotation); err != nil && !keypairs_unusable(db, &User{UID: uid}, err) {
+			return err
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		op["private"] = keys[0].Private
+		if err := networks.exec_e("update operations set operation=?, rotation=? where did=? and operation=?", json_encode(op), keys[0].Public, row.Did, row.Operation); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // plc_owed sends an owed tombstone (plc_owe): chained to the identity's last
-// operation and signed with the rotation key kept for it, which goes with the
-// tombstone. True once done with: sent, refused, the identity not this
-// server's to end, or the key gone; false is a directory to try again.
-func plc_owed(ctx context.Context, did string, uid string, rotation string, endpoint string) bool {
-	user := user_by_uid(uid)
-	var key *keypair
-	if user != nil {
-		key = keypair_get(user, did, key_rotation)
-	}
-	if key == nil || key.Public != rotation {
-		info("Bluesky identity %s: owed tombstone dropped, its rotation key is gone", did)
+// operation and signed with the rotation key kept for it - in the user's
+// database, or in the tombstone itself once the user is deleted (plc_inherit)
+// - which goes with the tombstone. True once done with: sent, refused, the
+// identity not this server's to end, or the key gone; false is a directory, or
+// a key that could not be read, to try again. The user is taken by uid alone,
+// since one suspended still owes what their account left. An identity another
+// user or account here holds by now, as one restored here again after its
+// tombstone was owed, is theirs, and not ended. The identity is this server's
+// to end where it names the endpoint kept with the tombstone with the key, or
+// where its last operation is still one of those the tombstone was owed
+// after (plc_owe). The identity is judged by the key the private half signs as,
+// whatever public half was kept beside it.
+func plc_owed(ctx context.Context, did string, owed map[string]any, rotation string, endpoint string) bool {
+	uid, _ := owed["user"].(string)
+	if uid == "" {
+		info("Bluesky identity %s: owed tombstone dropped, it names no user", did)
 		return true
 	}
+	user := &User{UID: uid}
 	forget := func() {
 		db := db_user(user, "user")
 		defer db.close()
 		db.exec("delete from keys where account=? and kind=?", did, key_rotation)
 	}
+	account, _ := owed["account"].(string)
+	if held, err := networks_database().exists("select 1 from identities where did=? and (user!=? or account!=?)", did, uid, account); err != nil {
+		return false
+	} else if held {
+		info("Bluesky identity %s: owed tombstone dropped, another account here holds the identity", did)
+		forget()
+		return true
+	}
+	private, _ := owed["private"].(string)
+	if private == "" {
+		// A user deleted has no database to read again.
+		key, err := keypair_read(user, did, key_rotation)
+		if err != nil && !user_absent(uid) {
+			return false
+		}
+		if key == nil || rotation != "" && key.Public != rotation {
+			info("Bluesky identity %s: owed tombstone dropped, its rotation key is gone", did)
+			return true
+		}
+		private = key.Private
+	}
+	rotation = key_p256_did(private)
 	last, previous, _, status, err := plc_read(ctx, did)
 	if err != nil {
-		if plc_unread(status) {
+		if !plc_absent(status) {
 			return false
 		}
 		info("Bluesky identity %s: owed tombstone dropped, the identity is not to be read: %v", did, err)
 		forget()
 		return true
 	}
-	if !plc_holds(last, rotation, endpoint) {
+	named := endpoint != "" && plc_holds(last, rotation, endpoint)
+	// The list plc_owe keeps, as the operation's JSON reads back.
+	after, _ := owed["after"].([]any)
+	ours := previous != "" && slices.Contains(after, any(previous)) && slices.Contains(object_strings(last["rotationKeys"]), rotation)
+	if !named && !ours {
 		info("Bluesky identity %s: owed tombstone dropped, the identity is held elsewhere", did)
 		forget()
 		return true
 	}
 	op := map[string]any{"type": "plc_tombstone", "prev": previous}
-	if err := plc_sign(op, key.Private); err != nil {
+	if err := plc_sign(op, private); err != nil {
 		warn("Bluesky identity %s: owed tombstone not signed: %v", did, err)
 		forget()
 		return true
@@ -591,10 +781,91 @@ func plc_owed(ctx context.Context, did string, uid string, rotation string, endp
 	return true
 }
 
-// plc_keep keeps a signed operation for plc_resend, with the server's
-// rotation key and the endpoint the identity must still name for it to go.
-func plc_keep(did string, op map[string]any, rotation string, endpoint string) {
-	networks_database().exec("insert into operations (did, operation, rotation, endpoint, attempts, next, created) values (?, ?, ?, ?, 0, ?, ?) on conflict(did) do update set operation=excluded.operation, rotation=excluded.rotation, endpoint=excluded.endpoint, attempts=0, next=excluded.next", did, json_encode(op), rotation, endpoint, now()+plc_backoff(0), now())
+// plc_others refuses to keep an operation for an identity that another
+// user's or account's kept operation waits on (plc_keep).
+var plc_others = errors.New("another account's operation is kept for the identity")
+
+// plc_keep keeps an operation for plc_resend, with the server's rotation key
+// and the endpoint the identity must still name for it to go, naming the user
+// and the account it is kept for. It replaces the identity's kept operation
+// only where that names the same user, and the same account where it names
+// one: one of another user's or account's, or one from before operations
+// named theirs, is never replaced, and plc_others says so, as an account
+// restored with another's identifier would otherwise replace the tombstone
+// or key of the account that holds it.
+func plc_keep(user string, account string, did string, op map[string]any, rotation string, endpoint string) error {
+	kept := map[string]any{}
+	for key, value := range op {
+		kept[key] = value
+	}
+	kept["user"], kept["account"] = user, account
+	result, err := networks_database().internal.Exec("insert into operations (did, operation, rotation, endpoint, attempts, next, created) values (?, ?, ?, ?, 0, ?, ?) on conflict(did) do update set operation=excluded.operation, rotation=excluded.rotation, endpoint=excluded.endpoint, attempts=0, next=excluded.next where case when json_valid(operations.operation) then coalesce(json_extract(operations.operation, '$.user'), '')=? and coalesce(json_extract(operations.operation, '$.account'), ?)=? else 1 end", did, json_encode(kept), rotation, endpoint, now()+plc_backoff(0), now(), user, account, account)
+	if err != nil {
+		return err
+	}
+	if changed, _ := result.RowsAffected(); changed == 0 {
+		return plc_others
+	}
+	return nil
+}
+
+// plc_claim drops the operations kept for an identity that name another user,
+// or another account of the user's, than the account that now holds it here
+// (atproto_register): a tombstone owed by an account that held the identity
+// before it was restored here again would end it under its holder, and one
+// kept by an account whose bundle named the identity would keep its holder's
+// own operations from being kept (plc_keep). The key an owed tombstone keeps
+// in its user's database (plc_owe) goes with it. A row naming no user, kept
+// before operations named theirs, is left to plc_resend, which checks it
+// against the identity before it goes.
+func plc_claim(did string, user *User, account string) {
+	networks := networks_database()
+	var kept []struct {
+		Operation string `db:"operation"`
+	}
+	if err := networks.scans(&kept, "select operation from operations where did=? and json_valid(operation) and coalesce(json_extract(operation, '$.user'), '')!='' and (json_extract(operation, '$.user')!=? or coalesce(json_extract(operation, '$.account'), ?)!=?)", did, user.UID, account, account); err != nil {
+		warn("Bluesky identity %s: the operations other accounts keep for it not read: %v", did, err)
+		return
+	}
+	for _, row := range kept {
+		var op map[string]any
+		if json.Unmarshal([]byte(row.Operation), &op) != nil {
+			continue
+		}
+		if err := networks.exec_e("delete from operations where did=? and operation=?", did, row.Operation); err != nil {
+			warn("Bluesky identity %s: another account's kept operation not dropped: %v", did, err)
+			continue
+		}
+		info("Bluesky identity %s: another account's kept operation dropped, the identity held here by an account of user %s", did, user.UID)
+		owner, _ := op["user"].(string)
+		if private, _ := op["private"].(string); plc_owing(op) && private == "" && !user_absent(owner) {
+			if db := db_user(&User{UID: owner}, "user"); db != nil {
+				if err := db.exec_e("delete from keys where account=? and kind=?", did, key_rotation); err != nil {
+					warn("Bluesky identity %s: the key user %s kept for its tombstone not removed: %v", did, owner, err)
+				}
+				db.close()
+			}
+		}
+	}
+}
+
+// plc_owing says whether a kept operation is an owed tombstone (plc_owe): one
+// not signed yet, whose key is kept for it.
+func plc_owing(op map[string]any) bool {
+	_, signed := op["sig"]
+	return op["type"] == "plc_tombstone" && !signed
+}
+
+// plc_signed is a kept operation as the directory takes it, without the user
+// and the account it was kept for (plc_keep).
+func plc_signed(op map[string]any) map[string]any {
+	signed := map[string]any{}
+	for key, value := range op {
+		if key != "user" && key != "account" {
+			signed[key] = value
+		}
+	}
+	return signed
 }
 
 // plc_backoff is how long a kept operation waits after attempts sendings:
@@ -611,9 +882,9 @@ func plc_backoff(attempts int64) int64 {
 // identity's last operation is the one it follows and the identity still
 // names this server's key and endpoint; it is dropped once the directory takes
 // it, refuses it, or no longer has the identity, and otherwise waits longer.
-// A restored account's move waiting for the directory (restore_wait) is tried
-// again the same way, as is a signing key whose naming the directory may have
-// taken (atproto_key_resend). Run by atproto_manager.
+// A signing key whose naming the directory may have taken is settled the same
+// way (atproto_key_resend), and an owed tombstone signed once the identity can
+// be read (plc_owed). Run by atproto_manager.
 func plc_resend(ctx context.Context) {
 	db := networks_database()
 	rows, _ := db.rows("select did, operation, rotation, endpoint, attempts from operations where next<=? order by next limit 100", now())
@@ -631,16 +902,20 @@ func plc_resend(ctx context.Context) {
 			continue
 		}
 		var done bool
-		owed, _ := op["user"].(string)
 		switch {
 		case op["type"] == "plc_restore":
-			done = restore_retry(ctx, did, op)
+			// A restored account's move kept by an earlier version, which
+			// tried it again here: moves are the user's to make now
+			// (restore_carry), and the account it names stays inactive
+			// until they do.
+			info("Bluesky identity %s: a restored account's move kept from before is dropped; the account waits for its user to move it", did)
+			done = true
 		case op["type"] == "plc_key":
 			done = atproto_key_resend(ctx, op)
-		case owed != "":
-			done = plc_owed(ctx, did, owed, row_string(row, "rotation"), row_string(row, "endpoint"))
+		case plc_owing(op):
+			done = plc_owed(ctx, did, op, row_string(row, "rotation"), row_string(row, "endpoint"))
 		default:
-			done = plc_deliver(ctx, did, op, row_string(row, "rotation"), row_string(row, "endpoint"))
+			done = plc_deliver(ctx, did, plc_signed(op), row_string(row, "rotation"), row_string(row, "endpoint"))
 		}
 		if done {
 			db.exec("delete from operations where did=? and operation=?", did, text)
@@ -657,7 +932,7 @@ func plc_resend(ctx context.Context) {
 func plc_deliver(ctx context.Context, did string, op map[string]any, rotation string, endpoint string) bool {
 	last, current, _, status, err := plc_read(ctx, did)
 	if err != nil {
-		if plc_unread(status) {
+		if !plc_absent(status) {
 			return false
 		}
 		info("Bluesky identity %s: kept operation dropped, the identity is not to be read: %v", did, err)

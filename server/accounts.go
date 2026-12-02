@@ -553,6 +553,16 @@ func account_present(user *User, row map[string]any) map[string]any {
 			// The labellers whose labels the account reads, beside the
 			// owner's (phase 19).
 			out["labelers"] = object_strings(data["labelers"])
+			// A restored account not moved here yet, kept inactive: the
+			// name it would take and the domain recorded as the one it
+			// moves onto (restore_recorded) - its own, where its handle
+			// there is held again here, else this server's - for the user
+			// to move it with mochi.account.update(id, handle=...), which
+			// refuses a move onto any other.
+			if restoring, _ := data["restoring"].(map[string]any); restoring != nil {
+				name, _ := restoring["name"].(string)
+				out["restoring"] = map[string]any{"name": name, "domain": restore_recorded(row)}
+			}
 		}
 	}
 	// Why a linked account is not working, for the page to say in the
@@ -1251,7 +1261,18 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		}
 		domain, _ := data["domain"].(string)
 		handle, _ := data["handle"].(string)
-		actor_register(user, id, ptype, domain, handle)
+		if err := actor_register(user, id, ptype, domain, handle); err != nil {
+			keypairs_delete(db, id)
+			db.row_remove(reg_accounts, map[string]any{"id": id})
+			// A refusal as it was given; anything else in the user's
+			// language, the error itself logged rather than shown.
+			var refusal *Refusal
+			if !errors.As(err, &refusal) {
+				warn("Account %s of user %s not recorded: %v", id, user.UID, err)
+				refusal = refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+			}
+			return sl_error(fn, "%v", refusal)
+		}
 		// A hosted XMPP account's OMEMO device is published from the start,
 		// so others' clients encrypt to it (omemo.go).
 		if ptype == "xmpp" {
@@ -1262,7 +1283,9 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		// nothing of the account is left behind.
 		if ptype == "bluesky" && data["arriving"] != true {
 			if err := atproto_account_create(thread_context(t), user, id); err != nil {
-				atproto_account_remove(user, id)
+				if failed := atproto_account_remove(user, id); failed != nil {
+					warn("Bluesky account %s not made, its identity not ended: %v", id, failed)
+				}
 				networks_database().exec("delete from actors where id=?", id)
 				keypairs_delete(db, id)
 				db.row_remove(reg_accounts, map[string]any{"id": id})
@@ -1304,7 +1327,11 @@ func account_hosted_add(user *User, ptype string, h *handle) (string, error) {
 		db.row_remove(reg_accounts, map[string]any{"id": id})
 		return "", err
 	}
-	actor_register(user, id, ptype, h.Domain, h.Name)
+	if err := actor_register(user, id, ptype, h.Domain, h.Name); err != nil {
+		keypairs_delete(db, id)
+		db.row_remove(reg_accounts, map[string]any{"id": id})
+		return "", err
+	}
 	return id, nil
 }
 
@@ -1331,6 +1358,12 @@ func api_account_profile(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		if name == "" {
 			name = row_string(row, "label")
 		}
+		// A hosted XMPP or Matrix account is known by the address its handle
+		// makes, and one on no handle its user holds is none to show.
+		identifier := hosted_identifier(user, row)
+		if identifier == "" && account_hosted_flag(row) && (ptype == "xmpp" || ptype == "matrix") {
+			continue
+		}
 		address, _ := data["url"].(string)
 		// A hosted account's page: a fediverse account's permanent id, which
 		// answers a browser with the person's profile, and the address an
@@ -1340,17 +1373,17 @@ func api_account_profile(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 			case "fediverse":
 				address = account_actor(user, row_string(row, "id"))
 			case "xmpp":
-				address = "xmpp:" + row_string(row, "identifier")
+				address = "xmpp:" + identifier
 			case "matrix":
-				address = "https://matrix.to/#/" + row_string(row, "identifier")
+				address = "https://matrix.to/#/" + identifier
 			}
 		}
-		shown = append(shown, map[string]any{"type": ptype, "identifier": row["identifier"], "name": name, "url": address})
+		shown = append(shown, map[string]any{"type": ptype, "identifier": identifier, "name": name, "url": address})
 	}
 	return sl_encode(shown), nil
 }
 
-// mochi.account.update(id, label=..., enabled=..., profile=..., automated=..., aliases=[...], home=...) -> bool: Update an account; profile is whether it is shown on the user's profile page, automated whether a hosted account is marked as fed by sources, aliases the person's accounts elsewhere (handles or ids) that may move to this one, which its fediverse document names as its own, and home the feed a hosted fediverse or Bluesky account's posts from other apps land in, or empty for none
+// mochi.account.update(id, label=..., enabled=..., profile=..., automated=..., aliases=[...], home=..., handle=..., domain=...) -> bool: Update an account; profile is whether it is shown on the user's profile page, automated whether a hosted account is marked as fed by sources, aliases the person's accounts elsewhere (handles or ids) that may move to this one, which its fediverse document names as its own, home the feed a hosted fediverse or Bluesky account's posts from other apps land in, or empty for none, and handle moves a hosted Bluesky account restored here and not moved yet (its restoring field) here onto that name on the domain its restoring field names - its own domain where its handle there is held again here, else this server's - one of the user's own handles or a free one reserved for them, if the identity directory lists a rotation key the account holds and no other account here holds its identity; domain, given with handle, is the domain the user was shown the move onto (the restoring field's), and the move is refused as changed (errors.account_target_changed) whenever the account now moves onto another; otherwise nothing changes and the call fails saying why
 func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <id: integer>, [label=...], [enabled=...]")
@@ -1384,10 +1417,28 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// account's document links.
 	changed, shown := false, false
 
+	// The domain the user was shown a move onto, read before the move it
+	// goes with whatever order the keywords come in.
+	target := ""
+	for _, kv := range kwargs {
+		if string(kv[0].(sl.String)) == "domain" {
+			target, _ = sl.AsString(kv[1])
+		}
+	}
+
 	// Process kwargs
 	for _, kv := range kwargs {
 		key := string(kv[0].(sl.String))
 		switch key {
+		case "handle":
+			// A hosted Bluesky account restored here and not moved yet
+			// moves onto this name on the domain it moves onto, as its
+			// user was shown it (restore_ask).
+			handle, _ := sl.AsString(kv[1])
+			if err := restore_ask(user, id, handle, target); err != nil {
+				return sl_error(fn, "%v", err)
+			}
+
 		case "label":
 			label, _ := sl.AsString(kv[1])
 			db.account_set(id, map[string]any{"label": label})
@@ -1836,7 +1887,9 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// gone from now on (activitypub.go); a Bluesky account's identity is
 	// tombstoned and its repository dropped (atproto.go).
 	if account_hosted_flag(row) {
-		account_hosted_gone(user, row)
+		if err := account_hosted_gone(user, row); err != nil {
+			return sl_error(fn, "%v", account_unremoved(user, id, err))
+		}
 	}
 	// Its encryption device goes with it (encryption.go).
 	if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {

@@ -352,7 +352,11 @@ func server_blocked(actor string) bool {
 // every block to what it brought instead (server_blocked_apply), once after
 // the swap and again once the user is active: the block is written before the
 // users are read, and the restore marks the user active before reading the
-// blocks, so one of the two always sees the other.
+// blocks, so one of the two always sees the other. So is an active user whose
+// restore still owes their hosted accounts their settling (restore_owing):
+// until it ends, their follows are the old server's accounts', and telling
+// the person's server they have ended, or dropping them, is the settling's,
+// which applies every block as it ends (restore_complete).
 func server_blocked_add(actor string) error {
 	if person_ours(actor) {
 		return fmt.Errorf("a person on this server is suspended, not blocked")
@@ -362,7 +366,7 @@ func server_blocked_add(actor string) error {
 	rows, _ := db_open("db/users.db").rows("select uid from users where status!='pending-restore'")
 	for _, row := range rows {
 		user := user_by_uid(row_string(row, "uid"))
-		if user == nil || user_pending(user) {
+		if user == nil || user_pending(user) || restore_owing(user.UID) {
 			continue
 		}
 		db := db_user(user, "user")

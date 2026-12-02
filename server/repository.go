@@ -1477,9 +1477,11 @@ var repository_readers = map[string]int{}
 var repository_readers_lock sync.Mutex
 var repository_readers_maximum = 2
 
-// repository_transfers holds, for each repository, the addresses moving an
+// repository_transfers holds, for each repository, the clients moving an
 // archive of it now, to a client (repository_reading) or from one
-// (xrpc_import): one transfer each, so one client cannot take every place.
+// (xrpc_import), each by the key every per-address limiter charges
+// (rate_limit_client_key), an IPv6 one its /64: one transfer each, so one
+// client cannot take every place.
 var repository_transfers = map[string]map[string]bool{}
 
 // repository_reading takes a place among the archives being written of a
@@ -1918,6 +1920,7 @@ type atproto_budget_refusal struct {
 	remaining int64
 	reset     int64
 	window    int64
+	server    bool // the server's budget refused, not the account's share
 }
 
 func (e *atproto_budget_refusal) Error() string { return "the relay's budget is spent for now" }
@@ -1965,8 +1968,8 @@ func atproto_budget_reserve(did string, count int64, sourced bool, share bool) (
 }
 
 // atproto_budget_status reserves the events of a change of an account's
-// standing that must not wait on others: its leaving - deactivated or
-// removed - and an arriving account's first activation
+// standing that must not wait on others: its deactivation, and an arriving
+// account's first activation
 // (atproto_budget_first). Held to the account's share, but past the server's
 // budget, as a takedown's are, so others having spent it neither keeps the
 // account from leaving nor leaves it dark.
@@ -1992,6 +1995,7 @@ func atproto_budget_hold(did string, count int64, fraction float64, share bool) 
 	if fraction > 0 {
 		hour, day := atproto_budget_used()
 		if refusal := atproto_budget_check(hour+atproto_budget_held, day+atproto_budget_held, count, fraction, ""); refusal != nil {
+			refusal.server = true
 			return nil, refusal
 		}
 	}

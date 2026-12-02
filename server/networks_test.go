@@ -249,6 +249,8 @@ func TestAccountProfile(t *testing.T) {
 // is not shown asks nothing.
 func TestAccountProfileChat(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice_news', 'u-alice', 'alice', 'handle', 1)")
 	db := db_user(alice, "user")
 	db.exec("create table if not exists accounts (id text not null primary key, type text not null, label text not null default '', identifier text not null default '', data text not null default '', created integer not null, verified integer not null default 0, enabled integer not null default 1, \"default\" text not null default '', last_delivered integer not null default 0, device text not null default '')")
 	db.exec("insert into accounts (id, type, label, identifier, data, created) values ('x1', 'xmpp', '', 'alice@example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1)")
@@ -378,10 +380,12 @@ func TestAccountNetworksAlphabetical(t *testing.T) {
 // a room it alone owned given to its admin or, with none, ended; it is no
 // longer in any room; its files go; its rows in the user's networks.db go;
 // and its actor is marked gone. A deleted user's relayed rooms end, and the
-// files kept for them go.
+// files kept for them go; a user suspended before they were deleted is no
+// different.
 func TestXMPPAccountGoneTakesItsState(t *testing.T) {
-	for _, way := range []string{"removed", "released", "deleted"} {
+	for _, way := range []string{"removed", "released", "deleted", "suspended and deleted"} {
 		t.Run(way, func(t *testing.T) {
+			deleted := strings.HasSuffix(way, "deleted")
 			env := create_xmpp_server_env(t)
 			env.apps(t)
 			remote := env.remote(t, "remote.test")
@@ -425,7 +429,7 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 			shared.lock.Unlock()
 			networks.exec("insert into occupants (room, address, nick, bare, role, presence) values ('shared@rooms.example.com', 'bob@example.com/laptop', 'Bob', 'bob@example.com', 'participant', '')")
 			var relayed string
-			if way == "deleted" {
+			if deleted {
 				made, err := relay_create(env.bob, "chat-1", "Friends", []string{"carol@remote.test"}, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -447,7 +451,10 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 				if err := handle_release(env.bob, "example.com", "bob"); err != nil {
 					t.Fatal(err)
 				}
-			case "deleted":
+			default:
+				if way != "deleted" {
+					user_suspend(env.bob.UID)
+				}
 				// The rest of core's schema, which a purge goes through.
 				db_create()
 				if _, err := user_delete(env.bob.UID); err != nil {
@@ -493,7 +500,7 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 			if a := actor_get("x2"); a == nil || a.Deleted == 0 {
 				t.Errorf("THE POINT: the account's actor is not marked gone: %+v", a)
 			}
-			if way == "deleted" {
+			if deleted {
 				if bridge_of(relayed) != nil || conference_of(strings.TrimPrefix(relayed, "xmpp:")) != nil {
 					t.Error("THE POINT: a deleted user's relayed room outlived them")
 				}
@@ -1001,7 +1008,7 @@ func TestNetworkRedirectShare(t *testing.T) {
 	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
 	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
 	t.Cleanup(func() { rate_limit_provoked, network_unverified = saved, saved_unverified })
-	var chained, burst atomic.Int32
+	var chained, burst, long atomic.Int32
 	// The first requests of five lookups are answered together, once all
 	// five are under way, so each has taken its unit before any redirect,
 	// and so are their first redirects on /burst.
@@ -1051,6 +1058,16 @@ func TestNetworkRedirectShare(t *testing.T) {
 		case "/once":
 			once()
 			http.Redirect(w, r, "/once/end", http.StatusFound)
+		case "/long", "/long/1", "/long/2", "/long/3":
+			long.Add(1)
+			next := 1
+			if step := strings.TrimPrefix(r.URL.Path, "/long/"); step != r.URL.Path {
+				next, _ = strconv.Atoi(step)
+				next++
+			}
+			http.Redirect(w, r, "/long/"+strconv.Itoa(next), http.StatusFound)
+		case "/long/4":
+			long.Add(1)
 		}
 	}))
 	t.Cleanup(server.Close)
@@ -1172,6 +1189,20 @@ func TestNetworkRedirectShare(t *testing.T) {
 	if got := int(burst.Load()); got > 2*network_unverified.limit {
 		t.Errorf("THE POINT: five lookups at once, redirected four times each, asked the host %d times on a share of five", got)
 	}
+
+	// A lookup whose request has ended, as one whose sender hung up, follows
+	// its redirects on the same terms, its units spent at once: past its
+	// allowance, only where the share has room.
+	network_unverified = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 60}
+	ended := network_sender(context.Background(), "198.51.100.37")
+	network_settled(ended)
+	var refusal *RateLimitError
+	if err := follow(ended, "/long", 5); !errors.As(err, &refusal) {
+		t.Errorf("CONTROL: an ended request's lookup redirected four times on a share of two: %v, want refused", err)
+	}
+	if got := long.Load(); got != 2 {
+		t.Errorf("THE POINT: an ended request's lookup, redirected four times, asked the host %d times on a share of two, want its own, its allowance's and none past", got)
+	}
 }
 
 // TestNetworkProvokedBudget: requests to a host that a stranger caused draw on
@@ -1242,5 +1273,121 @@ func TestNetworkProvokedBudget(t *testing.T) {
 	api_account_resolve(create_acting_thread(alice), fn, sl.Tuple{sl.String(bob.id)}, nil)
 	if provoked, found := asked[bob.id]; !found || provoked {
 		t.Errorf("a signed-in user's lookup was charged as a stranger's (asked %v)", asked)
+	}
+}
+
+// TestHostedAddressKept: a hosted account made here, on each network, on a
+// handle and on a name under it, is known by the address it was made with:
+// the one its handle makes is its identifier, and a Matrix or XMPP account
+// acts as it.
+func TestHostedAddressKept(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	users := db_open("db/users.db")
+	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alicia', ?, '', 'handle', 1)", alice.UID)
+	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alicia_news', ?, 'alicia', 'handle', 1)", alice.UID)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	for _, network := range []string{"fediverse", "bluesky", "matrix", "xmpp"} {
+		for _, name := range []string{"alicia", "alicia_news"} {
+			value, err := api_account_add(thread, fn, sl.Tuple{sl.String(network)}, []sl.Tuple{{sl.String("handle"), sl.String(name)}})
+			if err != nil {
+				t.Fatalf("CONTROL: the %s account on %s not made: %v", network, name, err)
+			}
+			id, _ := sl_decode_map(value)["id"].(string)
+			row := account_hosted_get(alice, id)
+			made := row_string(row, "identifier")
+			if made == "" || hosted_identifier(alice, row) != made {
+				t.Errorf("THE POINT: the %s account on %s, made as %q, is known as %q", network, name, made, hosted_identifier(alice, row))
+			}
+			switch network {
+			case "matrix":
+				if h := matrix_hosted_of(alice, row); h == nil || h.address != made {
+					t.Errorf("THE POINT: the Matrix account made as %s acts as %v", made, h)
+				}
+			case "xmpp":
+				if a := xmpp_hosted_of(alice, row); a == nil || a.address.String() != made {
+					t.Errorf("THE POINT: the XMPP account made as %s acts as %v", made, a)
+				}
+			}
+		}
+	}
+}
+
+// TestHostedAddressHeld: Matrix and XMPP rows a restored bundle wrote, as a
+// settling that never reached them leaves them, are known by the handle each
+// is on only where its user holds that handle: root's Matrix row on alice's
+// handle, its identifier hers, is no account of anyone's, and root's XMPP row
+// on his own handle with alice's address as its identifier is root's address
+// on his profile, his sessions and a permission naming it.
+func TestHostedAddressHeld(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user_brief(root, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m9', 'matrix', '', '@alice:example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\",\"profile\":true}', 1, 1)")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x9', 'xmpp', '', 'alice@example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\",\"profile\":true}', 2, 1)")
+	m9, x9 := account_network_get(root, "m9"), account_network_get(root, "x9")
+	if h := matrix_hosted_of(root, m9); h != nil {
+		t.Errorf("THE POINT: root's Matrix row on alice's handle acts as %s", h.address)
+	}
+	if address := hosted_identifier(root, m9); address != "" {
+		t.Errorf("THE POINT: root's Matrix row on alice's handle is known as %s", address)
+	}
+	if a := xmpp_hosted_of(root, x9); a == nil || a.address.String() != "rooty@example.com" {
+		t.Errorf("THE POINT: root's XMPP row acts as %v", a)
+	}
+	if address := hosted_identifier(root, x9); address != "rooty@example.com" {
+		t.Errorf("THE POINT: root's XMPP row is known as %s", address)
+	}
+
+	// His profile.
+	app := create_external_app("app1")
+	permission_grant(root, app.id, "accounts/read")
+	value, err := api_account_profile(create_test_thread(root, app), sl.NewBuiltin("mochi.account.profile", api_account_profile), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := map[string]string{}
+	for _, entry := range sl_decode(value).([]any) {
+		account := entry.(map[string]any)
+		shown[account["type"].(string)] = fmt.Sprint(account["identifier"]) + " " + fmt.Sprint(account["url"])
+	}
+	if shown["xmpp"] != "rooty@example.com xmpp:rooty@example.com" || shown["matrix"] != "" {
+		t.Errorf("THE POINT: root's profile shows %v", shown)
+	}
+
+	// His sessions.
+	users := db_open("db/users.db")
+	users.exec("create table if not exists tokens (hash text primary key not null, user text not null, app text not null, name text not null default '', scopes text not null default '', action text not null default '', entity text not null default '', created integer not null, expires integer not null default 0, kind text not null default '', client text not null default '', account text not null default '', network text not null default '', jkt text not null default '', refresh text not null default '', device text not null default '', scram text not null default '', password text not null default '')")
+	users.exec("insert into tokens (hash, user, app, created, kind, account, network) values ('h9', 'u-root', '', 1, ?, 'x9', 'xmpp')", token_password)
+	listed := token_list_kind(root, token_password)
+	if len(listed) != 1 || listed[0]["address"] != "rooty@example.com" {
+		t.Errorf("THE POINT: root's sessions list his XMPP account as %v", listed)
+	}
+
+	// A permission naming each.
+	if address := account_address(root, "x9"); address != "rooty@example.com" {
+		t.Errorf("THE POINT: a permission names root's XMPP account %s", address)
+	}
+	if address := account_address(root, "m9"); address != "m9" {
+		t.Errorf("THE POINT: a permission names root's Matrix row %s", address)
+	}
+
+	// The owner's table of handles.
+	permission_grant(root, app.id, "server/read")
+	value, err = api_handle_registry(create_test_thread(root, app), sl.NewBuiltin("mochi.handle.registry", api_handle_registry), nil, []sl.Tuple{{sl.String("search"), sl.String("rooty")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed = nil
+	for _, entry := range sl_decode(value).([]any) {
+		accounts, _ := entry.(map[string]any)["accounts"].([]any)
+		for _, account := range accounts {
+			listed = append(listed, account.(map[string]any))
+		}
+	}
+	if len(listed) != 1 || listed[0]["id"] != "x9" || listed[0]["identifier"] != "rooty@example.com" {
+		t.Errorf("THE POINT: the table of handles lists root's accounts as %v", listed)
 	}
 }

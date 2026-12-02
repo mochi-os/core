@@ -20,6 +20,43 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// TestSystemPostsRefuseOtherSites: /_/auth/close/cancel and /_/shell read the
+// sign-in cookie without the same-site check, so a page on a sibling host -
+// a world server at world.example.org, sharing example.org's site - could
+// reactivate a closing account or set its timezone through a visitor's
+// browser. Every POST web_system_routes registers refuses a same-site request
+// before its handler runs, but the one whose one-time value is its gate.
+func TestSystemPostsRefuseOtherSites(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	router := gin.New()
+	web_system_routes(router)
+	exempt := map[string]bool{"/_/auth/oauth/confirm": true}
+	checked := map[string]bool{}
+	for _, route := range router.Routes() {
+		if route.Method != http.MethodPost || exempt[route.Path] {
+			continue
+		}
+		path := strings.ReplaceAll(route.Path, ":provider", "github")
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+		request.Header.Set("Sec-Fetch-Site", "same-site")
+		request.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "invalid_request") {
+			t.Errorf("THE POINT: a same-site POST to %s answered %d %s, want the same-site refusal", route.Path, response.Code, response.Body.String())
+		}
+		checked[route.Path] = true
+	}
+	for _, path := range []string{"/_/auth/close/cancel", "/_/shell", "/_/token", "/_/logout", "/_/auth/begin"} {
+		if !checked[path] {
+			t.Errorf("%s was not among the routes checked", path)
+		}
+	}
+}
+
 // TestSamesiteMiddlewareRefusesCrossSitePost is #607. gin's JSON binding ignores
 // Content-Type, so a cross-origin form whose text/plain body is valid JSON reaches
 // a login handler and its Set-Cookie is stored. Both signals must refuse.
@@ -38,7 +75,9 @@ func TestSamesiteMiddlewareRefusesCrossSitePost(t *testing.T) {
 		{"cross-origin fetch metadata", "cross-origin", "application/json", http.StatusForbidden},
 		{"form post, no fetch metadata", "", "text/plain;charset=UTF-8", http.StatusForbidden},
 		{"urlencoded, no fetch metadata", "", "application/x-www-form-urlencoded", http.StatusForbidden},
+		{"same-site fetch metadata (a sibling host)", "same-site", "application/json", http.StatusForbidden},
 		{"same-origin json", "same-origin", "application/json", http.StatusOK},
+		{"a navigation the user began", "none", "application/json", http.StatusOK},
 		{"no metadata, json (curl, mobile)", "", "application/json", http.StatusOK},
 		{"multipart, no metadata (restore)", "", "multipart/form-data; boundary=x", http.StatusOK},
 	}

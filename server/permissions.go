@@ -282,14 +282,14 @@ func permission_name(u *User, language, permission string) string {
 }
 
 // account_address returns the address of one of a user's accounts, for naming
-// an account:<id> permission: the account's identifier, else its label, else the
-// id itself when the account is not one of the user's.
+// an account:<id> permission: the account's address (hosted_identifier), else
+// its label, else the id itself when the account is not one of the user's.
 func account_address(u *User, id string) string {
 	if u != nil && id != "" {
 		db := db_user(u, "user")
 		defer db.close()
-		if row, _ := db.row("select identifier, label from accounts where id=?", id); row != nil {
-			if identifier, _ := row["identifier"].(string); identifier != "" {
+		if row, _ := db.row("select type, identifier, label, data from accounts where id=?", id); row != nil {
+			if identifier := hosted_identifier(u, row); identifier != "" {
 				return identifier
 			}
 			if label, _ := row["label"].(string); label != "" {

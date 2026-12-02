@@ -93,12 +93,14 @@ func xmpp_account_of(address jid.JID) *xmpp_account {
 	return &xmpp_account{user: user, id: row_string(row, "id"), address: address.Bare()}
 }
 
-// xmpp_hosted_of is an account row's hosted XMPP account, or nil.
+// xmpp_hosted_of is an account row's hosted XMPP account at the address its
+// handle makes (hosted_address), or nil, as for one on no handle its user
+// holds.
 func xmpp_hosted_of(user *User, row map[string]any) *xmpp_account {
 	if row == nil || !account_hosted_flag(row) || row["type"] != "xmpp" {
 		return nil
 	}
-	address, err := jid.Parse(row_string(row, "identifier"))
+	address, err := jid.Parse(hosted_address(user, row))
 	if err != nil || address.Localpart() == "" {
 		return nil
 	}

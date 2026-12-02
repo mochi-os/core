@@ -47,8 +47,10 @@ type xmpp_fake struct {
 	ended    []bool
 	cert     tls.Certificate
 	received []string
-	answer   func(stanza string) []string
-	past     int
+	// hearers is the session each received stanza came on, by index.
+	hearers []int
+	answer  func(stanza string) []string
+	past    int
 }
 
 // An xmpp_watched is the client's end of a fake connection, counting each
@@ -166,6 +168,7 @@ func (f *xmpp_fake) serve(raw net.Conn, conn net.Conn) {
 			xmpp_fake_log("session %d heard %s", n, xmpp_fake_summary(text))
 			f.lock.Lock()
 			f.received = append(f.received, text)
+			f.hearers = append(f.hearers, n-1)
 			f.spoke[n-1] = true
 			answer := f.answer
 			f.lock.Unlock()
@@ -217,6 +220,25 @@ func xmpp_fake_summary(text string) string {
 		summary += " <" + names[1][1] + ">"
 	}
 	return summary
+}
+
+// listener answers the session that last heard a stanza containing every part
+// given, or nil. A link's sign-in opens a session of its own that ends at
+// once, beside the account's, and in no set order, so the last session to
+// begin is not always the account's.
+func (f *xmpp_fake) listener(parts ...string) *xmpp.Session {
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	for i := len(f.received) - 1; i >= 0; i-- {
+		all := true
+		for _, part := range parts {
+			all = all && strings.Contains(f.received[i], part)
+		}
+		if all {
+			return f.sessions[f.hearers[i]]
+		}
+	}
+	return nil
 }
 
 // heard answers the stanzas the fake has received that contain every part

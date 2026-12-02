@@ -436,7 +436,10 @@ func (c *xmpp_test_client) online(t *testing.T) {
 }
 
 // xmpp_online waits for a client's initial presence to be taken, so what is
-// sent to the account next finds it online.
+// sent to the account next finds it online: the resource available and its
+// connection recorded, which the server does only once the presence has gone
+// to the account's contacts (routing.go), so a contact a test approves next
+// is not sent it by that broadcast.
 func xmpp_online(t *testing.T, address string, resource string) {
 	t.Helper()
 	wait(t, "the client online", func() bool {
@@ -445,8 +448,15 @@ func xmpp_online(t *testing.T, address string, resource string) {
 			return false
 		}
 		r.lock.Lock()
-		defer r.lock.Unlock()
-		return r.available
+		available, connection, uid := r.available, r.connection, r.user.UID
+		r.lock.Unlock()
+		if !available {
+			return false
+		}
+		presence_lock.Lock()
+		defer presence_lock.Unlock()
+		_, found := presence_connections[uid][connection]
+		return found
 	})
 }
 
@@ -510,6 +520,22 @@ func TestXMPPSignIn(t *testing.T) {
 	}
 	if strings.HasPrefix(env.raw(t, "alice@example.com", phone, "mochi").full, "alice@example.com/mochi-") == false {
 		t.Error("a client took the resource Mochi's own sessions show under")
+	}
+}
+
+// TestXMPPBindHeld: a client signed in to an account binds the address its
+// handle makes, not the one its identifier names, which a restored bundle
+// writes: bob's account naming alice's address binds bob's.
+func TestXMPPBindHeld(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	password := env.mint(t, env.bob, "x2", "Phone")
+	db_user_brief(env.bob, "user").exec("update accounts set identifier='alice@example.com' where id='x2'")
+	client := env.raw(t, "bob@example.com", password, "desk")
+	if client.full != "bob@example.com/desk" {
+		t.Errorf("THE POINT: bob's sign-in bound %s", client.full)
+	}
+	if xmpp_resource_get("alice@example.com", "desk") != nil {
+		t.Error("THE POINT: bob's sign-in holds a resource of alice's address")
 	}
 }
 

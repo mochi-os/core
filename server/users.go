@@ -404,6 +404,25 @@ func user_by_uid(uid string) *User {
 	return &u
 }
 
+// user_held is user_by_uid for an account an administrator has suspended too:
+// for what is done to the account rather than by it, as deleting it is, and
+// never for letting someone in.
+func user_held(uid string) *User {
+	if uid == "" {
+		return nil
+	}
+	var u User
+	if !db_open("db/users.db").scan(&u, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", uid) {
+		return nil
+	}
+	u.Preferences = user_preferences_load(&u)
+	u.Identity = u.identity()
+	if u.Identity == nil {
+		return nil
+	}
+	return &u
+}
+
 // user_hidden reports whether an account has its entities and domains
 // withheld from everyone else: suspended, or closing within the grace period.
 // Both are reversible - reactivation and a cancelled closure serve them again
@@ -1457,6 +1476,54 @@ func api_user_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // act while the removal runs.
 var purge_remove = os.RemoveAll
 
+// user_accounts_gone forgets a user's linked accounts and ends their hosted
+// ones (account_hosted_gone) as their deletion begins. The accounts, and every
+// hosted account's keys, are read before any account is ended, so a list or a
+// key that cannot be read refuses the deletion before any network is told,
+// rather than leaving accounts never ended to go with the user's database;
+// each hosted account goes from the user's database as soon as it is ended,
+// so a deletion refused part way, and tried again, does not end it twice. An
+// accounts or keys table lacking a column it is read from, as a crafted
+// restore bundle may bring, holds nothing to end (DB.lacks): the deletion
+// goes on without it, rather than being refused for good.
+func user_accounts_gone(user *User) error {
+	accounts, err := accounts_network_read(user)
+	if err != nil {
+		return err
+	}
+	for _, row := range accounts {
+		if linked_from(user, row) == nil && account_hosted_flag(row) {
+			if err := keypairs_readable(user, row_string(row, "id")); err != nil {
+				return err
+			}
+		}
+	}
+	db := db_user(user, "user")
+	defer db.close()
+	for _, row := range accounts {
+		if l := linked_from(user, row); l != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			linked_forget(ctx, l)
+			cancel()
+			continue
+		}
+		if !account_hosted_flag(row) {
+			continue
+		}
+		if err := account_hosted_gone(user, row); err != nil {
+			return err
+		}
+		id := row_string(row, "id")
+		if err := db.exec_e("delete from keys where account=?", id); err != nil && !keypairs_unusable(db, user, err) {
+			return err
+		}
+		if err := db.exec_e("delete from accounts where id=?", id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // user_delete removes a user: entities, each tombstoned network-wide,
 // sessions, passkeys, totp, recovery, oauth, app DBs and the on-disk tree.
 // Returns the deleted username for audit. A write the server's databases
@@ -1480,22 +1547,27 @@ func user_delete(id string) (string, error) {
 	// relay end - on XMPP, and on Matrix with their stand-ins - and the files
 	// kept for them go, which the server's networks.db holds; then their
 	// sessions end and encryption devices go, before their identities and
-	// databases do.
-	if user := user_by_uid(id); user != nil {
-		for _, row := range accounts_network(user) {
-			if l := linked_from(user, row); l != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				linked_forget(ctx, l)
-				cancel()
-			} else if account_hosted_flag(row) {
-				account_hosted_gone(user, row)
+	// databases do. A suspended user's go the same way, short of what needs
+	// a linked account's session, which suspending them ended. A restore that
+	// did not finish leaves only this server's files of them: its accounts
+	// are the server the user is leaving, which still serves them with the
+	// keys the bundle brought, and are no one's here to end.
+	if user := user_held(id); user != nil {
+		if !user_pending(user) {
+			if err := user_accounts_gone(user); err != nil {
+				return "", err
 			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			bridges_gone(ctx, user)
+			cancel()
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		bridges_gone(ctx, user)
-		cancel()
 		xmpp_uploads_user_gone(user)
 		lemmy_pictrs_user_gone(user)
+	}
+	// What ending their Bluesky identities still waits on, whose keys are in
+	// their own database.
+	if err := plc_inherit(id); err != nil {
+		return "", err
 	}
 	follows_user_gone(id)
 	linked_stop_user(id)
@@ -1870,18 +1942,47 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // user_activate lifts a user's suspension, leaving the account where it is in
 // its life: a closing account stays closing and a restoring one restoring. A
 // server block made while they were suspended passed them over, as
-// user_by_uid answers no one for a suspended user, so it reaches them now,
-// telling the blocked people's servers as it would have told them then
-// (server_blocked_apply), unless their files are still being restored, when
-// the restore applies it; and their linked accounts' sessions, ended with the
-// suspension, start again if the account is active, as they start for an
-// active account at startup (linked_each).
+// user_by_uid answers no one for a suspended user, so it reaches them now
+// (user_resume), unless their restore is still to apply it: while their files
+// are being restored, or while it owes their hosted accounts their settling
+// (restore_mark), which waited for the activation and begins now, on its own
+// goroutine as it may wait on their networks (restore_conclude), applying the
+// blocks and starting the linked accounts' sessions as it ends
+// (restore_complete). A closing user's settling waits for the closure's
+// cancelling and the next start (restore_resume), as their accounts are not
+// this server's until it is done.
 func user_activate(id string) {
 	db_open("db/users.db").exec("update users set suspended=0 where uid=?", id)
 	user := user_by_uid(id)
 	if user == nil || user_pending(user) {
 		return
 	}
+	if !file_exists(restore_mark(id)) {
+		user_resume(user)
+		return
+	}
+	if user.Status != "active" {
+		return
+	}
+	go guard("restore activation", nil, func() {
+		// A settling that took the mark first ended before the blocks made
+		// since were read: they reach the user here, as they would have
+		// with no mark, if the user is still not suspended.
+		if !restore_conclude(id, nil) {
+			if user := user_by_uid(id); user != nil {
+				user_resume(user)
+			}
+		}
+	})
+}
+
+// user_resume brings a user back from a suspension: the people the server
+// blocks no longer follow or are followed by them, and the blocked people's
+// servers are told as they would have been at the block
+// (server_blocked_apply); and their linked accounts' sessions, ended with the
+// suspension, start again if the account is active, as they start for an
+// active account at startup (linked_each).
+func user_resume(user *User) {
 	server_blocked_apply(user, true)
 	if user.Status == "active" {
 		linked_resume_user(user)
@@ -2005,10 +2106,8 @@ func session_identifier(code string) string {
 // sessions revoked.
 func sessions_revoke_all(uid string) int {
 	db := db_open("db/sessions.db")
-	codes, err := db.rows("select code from sessions where user=?", uid)
-	if err != nil {
-		return 0
-	}
+	// Deleted however the read went, which is only for the count.
+	codes, _ := db.rows("select code from sessions where user=?", uid)
 	db.exec("delete from sessions where user=?", uid)
 	return len(codes)
 }

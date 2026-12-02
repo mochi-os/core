@@ -344,6 +344,7 @@ func main_serve() int {
 	go ratelimit_manager()
 	go broadcast_manager()
 	go restore_cleanup_orphans()
+	go restore_resume()
 	go users_orphans()
 	go sessions_manager()
 	go tokens_manager()

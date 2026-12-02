@@ -377,8 +377,9 @@ const (
 // delivery_attempt sends one row and records the outcome. The row is deleted on
 // success and when it can never succeed: the account or its key is gone, the
 // host is blocked, or the inbox refused it with a client error. It is deferred
-// when the network is off or the host's budget for the minute is spent, and
-// backed off on any other failure until its attempts or its age run out.
+// when the network is off, the host's budget for the minute is spent or the
+// key could not be read, and backed off on any other failure until its attempts
+// or its age run out.
 func delivery_attempt(d *delivery) delivery_outcome {
 	db := db_open("db/networks.db")
 	if d.Network == "xmpp" {
@@ -395,7 +396,14 @@ func delivery_attempt(d *delivery) delivery_outcome {
 			actor = account_actor(user, d.Account)
 		}
 		if actor != "" {
-			if key := keypair_get(user, d.Account, key_signing); key != nil {
+			key, err := keypair_read(user, d.Account, key_signing)
+			if err != nil {
+				// A key not read now may be there the next time.
+				info("Delivery to %s put off: the key of account %s could not be read: %v", d.Inbox, d.Account, err)
+				delivery_defer(db, d.ID, now()+60)
+				return delivery_deferred
+			}
+			if key != nil {
 				private = key.Private
 			}
 		}

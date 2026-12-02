@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -617,7 +618,7 @@ func db_count(db *DB) {
 // db_user_steps are the versioned steps of each per-user database, by name. A
 // name with none is a file core keeps no tables in.
 var db_user_steps = map[string][]func(*DB) error{
-	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5, user_upgrade_6},
+	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5, user_upgrade_6, user_upgrade_7},
 	"notifications": {notifications_upgrade_1},
 	"networks":      networks_steps,
 }
@@ -926,6 +927,123 @@ func user_upgrade_6_copy(db *DB, networks *DB, from string, to string) error {
 	if moved := networks.integer("select count(*) from " + to); moved < count {
 		return fmt.Errorf("%d rows in user.db, %d in networks.db", count, moved)
 	}
+	return nil
+}
+
+// user_upgrade_7 takes out of a user.db laid by a 0.4.184-0.4.195 core, as a
+// backup exported by one brings it back, what those cores kept to version the
+// user's own state, as schema 93 took it out of the server's files
+// (registers_drop): the rows each table kept as deleted go, since they would
+// read as live - an account of no type, a group's member again - and so do
+// the columns, the accounts table's being more than a restore takes
+// (restore_shape). A user.db without them is left as it is.
+//
+// Those cores deleted a row by marking it and emptying every other column,
+// those of numbers too (register_remove). A later core, restoring the backup,
+// read the mark as nothing and wrote over the row without clearing it, so a
+// row marked is taken as deleted only while it still holds what the deletion
+// left: every column but its key empty, or for an account its type, which no
+// core leaves empty. A row the user has written since keeps what they wrote,
+// with the mark dropped; a preference set to nothing since cannot be told
+// from one deleted, and goes.
+func user_upgrade_7(db *DB) error {
+	versioned := []string{"deleted", "writer", "revision"}
+	return registers_drop(db, "deleted", map[string]register_table{
+		"preferences":   {versioned, map[string]any{"value": ""}},
+		"classes":       {versioned, map[string]any{"app": ""}},
+		"services":      {versioned, map[string]any{"app": ""}},
+		"paths":         {versioned, map[string]any{"app": ""}},
+		"versions":      {versioned, map[string]any{"version": "", "track": ""}},
+		"accounts":      {versioned, map[string]any{"type": ""}},
+		"interests":     {versioned, map[string]any{"weight": "", "updated": ""}},
+		"groups":        {versioned, map[string]any{"name": "", "description": "", "created": ""}},
+		"group_members": {versioned, map[string]any{"type": "", "created": ""}},
+		"permissions":   {[]string{"writer", "version"}, nil},
+	})
+}
+
+// register_table is what registers_drop takes out of one table: the columns
+// that versioned it, and the payload a deletion left in the row it marked,
+// by column. A row marked that holds another value in any of them has been
+// written since, and stays. The empty text a deletion left in a column of
+// numbers is stored as text, so it equals "" and no number does.
+type register_table struct {
+	columns []string
+	payload map[string]any
+}
+
+// registers_drop takes out of one of a user's files what a 0.4.181-0.4.195
+// core kept to version its tables: in each table named, the rows the removal
+// column marks as removed, which that core's reads passed over, that still
+// hold the payload the removal left (register_table); then each of the
+// table's columns named that it holds, from every row; and the operation
+// journals. A table or column the file does not hold is passed over, and so
+// are the rows of a table lacking a column its payload names. One
+// transaction, so a step cut short leaves the file as it was. It is a step's,
+// and frozen (db_upgrade_file).
+func registers_drop(db *DB, removal string, tables map[string]register_table) error {
+	tx, err := db.internal.BeginTx(context.Background(), db_transaction_options)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, table := range slices.Sorted(maps.Keys(tables)) {
+		rows, err := tx.Query("select lower(name) from pragma_table_info(?)", table)
+		if err != nil {
+			return fmt.Errorf("%s: %w", table, err)
+		}
+		held := map[string]bool{}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return fmt.Errorf("%s: %w", table, err)
+			}
+			held[name] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("%s: %w", table, err)
+		}
+		payload := tables[table].payload
+		if held[removal] && len(payload) > 0 {
+			condition := []string{q(removal) + "!=0"}
+			var values []any
+			for _, column := range slices.Sorted(maps.Keys(payload)) {
+				if !held[column] {
+					condition = nil
+					break
+				}
+				condition = append(condition, q(column)+"=?")
+				values = append(values, payload[column])
+			}
+			if condition != nil {
+				if _, err := tx.Exec("delete from "+q(table)+" where "+strings.Join(condition, " and "), values...); err != nil {
+					return fmt.Errorf("%s: %w", table, err)
+				}
+			}
+		}
+		for _, column := range tables[table].columns {
+			if !held[column] {
+				continue
+			}
+			if _, err := tx.Exec("alter table " + q(table) + " drop column " + q(column)); err != nil {
+				return fmt.Errorf("%s.%s: %w", table, column, err)
+			}
+		}
+	}
+	for _, table := range []string{"journal", "journal_delivery"} {
+		if _, err := tx.Exec("drop table if exists " + table); err != nil {
+			return fmt.Errorf("%s: %w", table, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// The statements cached on the handle were prepared against the columns
+	// dropped.
+	db.stmts_close()
 	return nil
 }
 
@@ -1347,7 +1465,22 @@ func db_app_system(u *User, app *App) *DB {
 }
 
 // db_system_steps are app.db's versioned steps.
-var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3}
+var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4}
+
+// system_upgrade_4 takes out of an app.db laid by a 0.4.181-0.4.195 core, as
+// a backup exported by one brings it back, what those cores kept to version
+// its access rules, as schema 93 took it out of the server's files
+// (registers_drop): the rules kept as removed go, since each would read as a
+// denial, and so do the columns. An app.db without them is left as it is.
+// Those cores revoked a rule by marking it a denial granted by no one; a rule
+// written since by a later core keeps the mark, so only a rule marked that
+// still denies with no granter goes. A denial with no granter written since
+// cannot be told from a revocation, and goes too.
+func system_upgrade_4(db *DB) error {
+	return registers_drop(db, "removed", map[string]register_table{
+		"access": {[]string{"removed", "writer", "version"}, map[string]any{"grant": 0, "granter": ""}},
+	})
+}
 
 // system_upgrade_1 lays app.db as it was when it gained a version: the access
 // tables, the broadcast state, the commit-hook log and the idempotency cache,
@@ -2594,6 +2727,27 @@ func (db *DB) holds(name string) bool {
 	return held
 }
 
+// lacks reports whether a table is absent or lacks one of the columns named,
+// as one a crafted restore bundle brings may: a read naming them finds
+// nothing in it to use. A generated column is among the table's columns, as
+// a read may name it. The error is a schema that could not be read.
+func (db *DB) lacks(table string, columns ...string) (bool, error) {
+	rows, err := db.rows("select name from pragma_table_xinfo(?)", table)
+	if err != nil {
+		return false, err
+	}
+	held := map[string]bool{}
+	for _, row := range rows {
+		held[strings.ToLower(row_string(row, "name"))] = true
+	}
+	for _, column := range columns {
+		if !held[column] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // exec_e is exec that RETURNS the sqlite error instead of panicking. Same
 // prepared-cache + DDL-flush behaviour; the caller decides how to handle the
 // error. Used by exec_bg (and any other path that needs to recover rather than
@@ -2752,6 +2906,8 @@ func (db *DB) row(query string, values ...any) (map[string]any, error) {
 	return row, nil
 }
 
+// rows answers every row of a query. A read that fails part way answers the
+// rows before the failure with its error, so they are not taken for them all.
 func (db *DB) rows(query string, values ...any) ([]map[string]any, error) {
 	var results []map[string]any
 
@@ -2783,7 +2939,7 @@ func (db *DB) rows(query string, values ...any) ([]map[string]any, error) {
 		}
 		results = append(results, row)
 	}
-	return results, nil
+	return results, r.Err()
 }
 
 func (db *DB) scan(out any, query string, values ...any) bool {
@@ -3000,6 +3156,10 @@ func api_db_query(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		if r.Next() {
 			return sl.True, nil
 		}
+		// Next is false for a read that failed as well as for no row.
+		if err := r.Err(); err != nil {
+			return sl_error(fn, "database error: %v", err)
+		}
 		return sl.False, nil
 
 	case "mochi.db.row":
@@ -3012,6 +3172,9 @@ func api_db_query(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		}
 		defer r.Close()
 		if !r.Next() {
+			if err := r.Err(); err != nil {
+				return sl_error(fn, "database error: %v", err)
+			}
 			return sl.None, nil
 		}
 		row := make(map[string]any)
@@ -3046,6 +3209,10 @@ func api_db_query(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 				}
 			}
 			results = append(results, row)
+		}
+		// A read that failed part way is not taken for the end of the rows.
+		if err := r.Err(); err != nil {
+			return sl_error(fn, "database error: %v", err)
 		}
 		return sl_encode(results), nil
 	}
@@ -3259,7 +3426,13 @@ func (h *TransactionHandle) sl_exists(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 		return sl_error(fn, "database error: %v", err)
 	}
 	defer r.Close()
-	return sl.Bool(r.Next()), nil
+	if r.Next() {
+		return sl.True, nil
+	}
+	if err := r.Err(); err != nil {
+		return sl_error(fn, "database error: %v", err)
+	}
+	return sl.False, nil
 }
 
 func (h *TransactionHandle) sl_row(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -3276,6 +3449,9 @@ func (h *TransactionHandle) sl_row(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 	}
 	defer r.Close()
 	if !r.Next() {
+		if err := r.Err(); err != nil {
+			return sl_error(fn, "database error: %v", err)
+		}
 		return sl.None, nil
 	}
 	row := make(map[string]any)
@@ -3315,6 +3491,9 @@ func (h *TransactionHandle) sl_rows(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 			}
 		}
 		results = append(results, row)
+	}
+	if err := r.Err(); err != nil {
+		return sl_error(fn, "database error: %v", err)
 	}
 	return sl_encode(results), nil
 }
@@ -3444,7 +3623,7 @@ func db_conn_rows(conn *sqlx.Conn, query string, args ...any) ([]map[string]any,
 		}
 		results = append(results, row)
 	}
-	return results, nil
+	return results, r.Err()
 }
 
 // mochi.db.table(name) -> list: Return column info for a table via PRAGMA table_info

@@ -1677,12 +1677,12 @@ func TestRestoreFediverseMove(t *testing.T) {
 	// A name already hers is shared, not taken again; one another holds is
 	// not hers; a Bluesky account that fails to move onto a name shared
 	// with the account moved here leaves the name, and the account, alone.
-	if reserved, held := restore_name(alice, "example.com", "alice"); reserved || !held {
+	if reserved, held, _ := restore_name(alice, "example.com", "alice", ""); reserved || !held {
 		t.Errorf("THE POINT: a name already hers: reserved %v, held %v", reserved, held)
 	}
 	other := &User{UID: "other"}
 	handle_reserve(other, "example.com", "taken", "handle")
-	if reserved, held := restore_name(alice, "example.com", "taken"); reserved || held {
+	if reserved, held, _ := restore_name(alice, "example.com", "taken", ""); reserved || held {
 		t.Errorf("THE POINT: a name another holds: reserved %v, held %v", reserved, held)
 	}
 	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }))
@@ -1690,7 +1690,8 @@ func TestRestoreFediverseMove(t *testing.T) {
 	saved_plc := bluesky_plc
 	bluesky_plc = refusing.URL
 	t.Cleanup(func() { bluesky_plc = saved_plc })
-	if restore_bluesky(alice, map[string]any{"id": "b9", "type": "bluesky", "data": map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "handle": "alice", "domain": "old.example"}}, "alice") {
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b9', 'bluesky', '', '', ?, 1, 1)", json_encode(map[string]any{"hosted": true, "did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "handle": "alice", "domain": "old.example", "deactivated": true, "restoring": map[string]any{"name": "alice"}}))
+	if err := restore_carry(alice, "b9", "example.com", "alice"); err == nil {
 		t.Fatal("a Bluesky account with no identity to move was moved")
 	}
 	if h := handle_get("example.com", "alice"); h == nil || account_hosted_get(alice, "f1") == nil {
@@ -2093,25 +2094,227 @@ func TestActivityPubClosing(t *testing.T) {
 
 // TestActivityPubUserDeleted: deleting a user tells each hosted account's
 // network it is gone, as removing the account does: the fediverse account's
-// followers' servers get a Delete of the actor, which then answers gone.
+// followers' servers get a Delete of the actor, signed, which then answers
+// gone; and the images its Lemmy clients uploaded go. A user suspended before
+// they were deleted is no different.
 func TestActivityPubUserDeleted(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suspended %v", suspended), func(t *testing.T) {
+			alice, _ := create_activitypub_test_env(t)
+			box := create_inbox(t, alice)
+			db_user(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
+			networks_database().exec("insert into pictrs (file, user, token, type, created) values ('hers.png', ?, 't', 'image/png', 1)", alice.UID)
+			if suspended {
+				user_suspend(alice.UID)
+			}
+			// The rest of what a purge clears.
+			db_create()
+			if _, err := user_delete(alice.UID); err != nil {
+				t.Fatal(err)
+			}
+			rows := delivery_rows(t)
+			if len(rows) != 1 || rows[0]["inbox"] != box.server.URL+"/inbox" {
+				t.Fatalf("THE POINT: deliveries on deleting the user = %v, want a Delete to the follower's server", rows)
+			}
+			if _, activity := delivery_body(t); activity["type"] != "Delete" || activity["object"] != "https://example.com/~f1" {
+				t.Errorf("THE POINT: what the follower's server is sent = %v", activity)
+			}
+			if w, _ := activitypub_get(t, "/~f1"); w.Code != http.StatusGone {
+				t.Errorf("THE POINT: the deleted user's actor = %d", w.Code)
+			}
+			if n := networks_database().integer("select count(*) from pictrs where user=?", alice.UID); n != 0 {
+				t.Errorf("THE POINT: %d of the deleted user's images kept", n)
+			}
+			delivery_process()
+			if box.count() != 1 {
+				t.Errorf("THE POINT: the follower's server was sent the Delete %d times", box.count())
+			}
+		})
+	}
+}
+
+// TestAccountGoneKeyUnread: a fediverse account whose signing key cannot be
+// read is not removed: its actor stays live, its followers are not dropped
+// and nothing is sent, as a tombstone without the key would drop the Delete;
+// once the key reads, the removal goes through and the Delete goes signed.
+// Making an account's keys over one that cannot be read is refused, not
+// written over it.
+func TestAccountGoneKeyUnread(t *testing.T) {
 	alice, _ := create_activitypub_test_env(t)
 	box := create_inbox(t, alice)
 	db_user(alice, "user").exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
-	// The rest of what a purge clears.
-	db_create()
-	if _, err := user_delete(alice.UID); err != nil {
+	plc_test_key(alice, "f1", key_signing, false)
+	if err := keypairs_create(alice, "f1", "fediverse"); err == nil {
+		t.Error("THE POINT: keys were made over one that could not be read")
+	}
+	row := account_hosted_get(alice, "f1")
+	if err := account_hosted_gone(alice, row); err == nil {
+		t.Fatal("THE POINT: the account went with its key unread")
+	}
+	if a := actor_get("f1"); a == nil || a.Deleted != 0 {
+		t.Errorf("THE POINT: the actor was marked gone without its key: %v", a)
+	}
+	if n := db_user(alice, "user").integer("select count(*) from followers where account='f1'"); n != 1 || len(delivery_rows(t)) != 0 {
+		t.Errorf("THE POINT: followers %d, deliveries %v, with the key unread", n, delivery_rows(t))
+	}
+	plc_test_key(alice, "f1", key_signing, true)
+	if err := keypairs_create(alice, "f1", "fediverse"); err != nil {
+		t.Errorf("CONTROL: keys of an account that has them: %v", err)
+	}
+	if err := account_hosted_gone(alice, row); err != nil {
 		t.Fatal(err)
 	}
-	rows := delivery_rows(t)
-	if len(rows) != 1 || rows[0]["inbox"] != box.server.URL+"/inbox" {
-		t.Fatalf("THE POINT: deliveries on deleting the user = %v, want a Delete to the follower's server", rows)
+	if a := actor_get("f1"); a == nil || a.Deleted == 0 || a.Key == "" {
+		t.Errorf("THE POINT: once the key read, the tombstone = %v", a)
 	}
-	if _, activity := delivery_body(t); activity["type"] != "Delete" || activity["object"] != "https://example.com/~f1" {
-		t.Errorf("THE POINT: what the follower's server is sent = %v", activity)
+	delivery_process()
+	if box.count() != 1 {
+		t.Errorf("THE POINT: the Delete was sent %d times", box.count())
 	}
-	if w, _ := activitypub_get(t, "/~f1"); w.Code != http.StatusGone {
-		t.Errorf("THE POINT: the deleted user's actor = %d", w.Code)
+}
+
+// TestAccountGoneRowsUnread: a fediverse account whose followers, or the
+// people it follows, cannot be read is not removed: its actor stays live and
+// nothing is sent, as the rows would otherwise go with no one told; once they
+// read, the removal goes through and the Delete goes.
+func TestAccountGoneRowsUnread(t *testing.T) {
+	for _, table := range []string{"followers", "following"} {
+		t.Run(table, func(t *testing.T) {
+			alice, _ := create_activitypub_test_env(t)
+			box := create_inbox(t, alice)
+			db := db_user_brief(alice, "user")
+			db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
+			db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/u/carol', ?, 'https://example.com/follows/1', 1, 1)", box.server.URL+"/inbox")
+			follows_test_unreadable(t, alice, table, true)
+			row := account_hosted_get(alice, "f1")
+			if err := account_hosted_gone(alice, row); err == nil {
+				t.Errorf("THE POINT: the account went with its %s unread", table)
+			}
+			if a := actor_get("f1"); a == nil || a.Deleted != 0 {
+				t.Errorf("THE POINT: the actor was marked gone with its %s unread: %v", table, a)
+			}
+			if rows := delivery_rows(t); len(rows) != 0 {
+				t.Errorf("THE POINT: deliveries %v with the %s unread", rows, table)
+			}
+			follows_test_unreadable(t, alice, table, false)
+			if err := account_hosted_gone(alice, row); err != nil {
+				t.Fatal(err)
+			}
+			if a := actor_get("f1"); a == nil || a.Deleted == 0 || len(delivery_rows(t)) != 1 {
+				t.Errorf("CONTROL: once the rows read, the actor = %v and the deliveries %v", a, delivery_rows(t))
+			}
+		})
+	}
+}
+
+// follows_test_unreadable leaves a user's followers or following table
+// failing every read of a row's inbox, as a database that cannot be read
+// does, with every column it is read from still there; and readable again.
+func follows_test_unreadable(t *testing.T, user *User, table string, unreadable bool) {
+	t.Helper()
+	db := db_user_brief(user, "user")
+	if unreadable {
+		db.exec("alter table " + table + " rename column inbox to place")
+		db.exec("alter table " + table + " add column inbox text as (json_extract('not json', '$')) virtual")
+		return
+	}
+	db.exec("alter table " + table + " drop column inbox")
+	db.exec("alter table " + table + " rename column place to inbox")
+}
+
+// TestAccountGoneRowsUnusable: a fediverse account whose followers or
+// following table cannot hold the rows - absent, or lacking a column they are
+// read from, as a crafted restore bundle may bring - holds none, and the
+// account is ended all the same, its user's deletion going through rather
+// than being refused for good; the other table's people are still told.
+func TestAccountGoneRowsUnusable(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		table  string
+		change string
+	}{
+		{"followers absent", "followers", "alter table followers rename to followers_hidden"},
+		{"following absent", "following", "alter table following rename to following_hidden"},
+		{"followers lacking a column", "followers", "alter table followers drop column shared"},
+		{"following lacking a column", "following", "alter table following rename column inbox to place"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			alice, _ := create_activitypub_test_env(t)
+			box := create_inbox(t, alice)
+			db := db_user_brief(alice, "user")
+			db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.server.URL+"/u/bob/inbox", box.server.URL+"/inbox")
+			db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/u/carol', ?, 'https://example.com/follows/1', 1, 1)", box.server.URL+"/u/carol/inbox")
+			db.exec(c.change)
+			// The rest of what a purge clears.
+			db_create()
+			if _, err := user_delete(alice.UID); err != nil {
+				t.Fatalf("THE POINT: the user's deletion was refused for a %s table that cannot hold the rows: %v", c.table, err)
+			}
+			if a := actor_get("f1"); a == nil || a.Deleted == 0 {
+				t.Errorf("THE POINT: the account's actor was not marked gone: %v", a)
+			}
+			if rows := delivery_rows(t); len(rows) != 1 {
+				t.Errorf("THE POINT: the people of the other table were not told: %v", rows)
+			}
+		})
+	}
+}
+
+// TestAccountRemoveKeyUnreadRefused: removing a hosted account, or releasing
+// the handle it is on, while its key cannot be read is refused in the user's
+// language rather than with the database's own words, and leaves the account
+// and the handle as they were.
+func TestAccountRemoveKeyUnreadRefused(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	plc_test_key(alice, "f1", key_signing, false)
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("f1")}, nil); !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
+		t.Errorf("THE POINT: the removal with the key unread = %v", err)
+	}
+	if _, err := api_handle_release(thread, fn, sl.Tuple{sl.String("alice")}, nil); !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
+		t.Errorf("THE POINT: the release with the key unread = %v", err)
+	}
+	if account_hosted_get(alice, "f1") == nil || handle_get("example.com", "alice") == nil {
+		t.Error("THE POINT: the account or its handle went with its key unread")
+	}
+}
+
+// TestHandleReleaseSuspended: releasing a suspended user's handle removes their
+// hosted accounts on it, as releasing anyone's does: an account left on a
+// name someone else may take next would still answer for it.
+func TestHandleReleaseSuspended(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	user_suspend(alice.UID)
+	if err := handle_release(root, "example.com", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if a := actor_get("f1"); a == nil || a.Deleted == 0 {
+		t.Errorf("THE POINT: the suspended user's account on the released handle is still live: %v", a)
+	}
+	if held := user_held(alice.UID); held == nil || account_hosted_get(held, "f1") != nil {
+		t.Error("THE POINT: the suspended user's account on the released handle was kept")
+	}
+}
+
+// TestDeliveryKeyUnread: a delivery whose account's key could not be read is
+// put off rather than dropped as an account's with none, and goes once it is.
+func TestDeliveryKeyUnread(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	box := create_inbox(t, alice)
+	if n := deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`)); n != 1 {
+		t.Fatalf("CONTROL: %d deliveries queued", n)
+	}
+	plc_test_key(alice, "f1", key_signing, false)
+	delivery_process()
+	if len(delivery_rows(t)) != 1 || box.count() != 0 {
+		t.Fatalf("THE POINT: the delivery was dropped, or sent, with its key unread: %v", delivery_rows(t))
+	}
+	plc_test_key(alice, "f1", key_signing, true)
+	networks_database().exec("update deliveries set next=0")
+	delivery_process()
+	if len(delivery_rows(t)) != 0 || box.count() != 1 {
+		t.Errorf("THE POINT: once its key was read, the delivery was not sent: %v", delivery_rows(t))
 	}
 }
 
@@ -3055,5 +3258,405 @@ func TestActivityPubObjectBlockedRequester(t *testing.T) {
 	}
 	if code, _ := get(nil, "/~f1/p1"); code != http.StatusOK {
 		t.Errorf("a post for everyone: %d", code)
+	}
+}
+
+// TestActorIdsStayTheirUsers: an account id is public in its actor's address,
+// so a user naming another's - in a restore bundle, say - neither takes the
+// actor row over, live or a tombstone, nor tombstones it by removing an
+// account of that id; a user's own registration and removal go on as before.
+func TestActorIdsStayTheirUsers(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if err := actor_register(root, "f1", "fediverse", "example.com", "root"); !restore_test_refused(err, "errors.identity_taken", http.StatusConflict) {
+		t.Errorf("THE POINT: another user registering alice's account id = %v, want refused", err)
+	}
+	if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Handle != "alice" {
+		t.Errorf("THE POINT: alice's actor after another's registration = %+v", a)
+	}
+	if err := actor_remove(root, "f1"); err != nil {
+		t.Fatal(err)
+	}
+	if a := actor_get("f1"); a == nil || a.Deleted != 0 {
+		t.Errorf("THE POINT: another user's removal tombstoned alice's actor: %+v", a)
+	}
+	if err := actor_remove(alice, "f1"); err != nil {
+		t.Fatal(err)
+	}
+	if a := actor_get("f1"); a == nil || a.Deleted == 0 || a.Key == "" {
+		t.Fatalf("CONTROL: her own removal = %+v", a)
+	}
+	if err := actor_register(root, "f1", "fediverse", "example.com", "root"); err == nil {
+		t.Error("THE POINT: another user took alice's tombstone")
+	}
+	if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Deleted == 0 || a.Key == "" {
+		t.Errorf("THE POINT: alice's tombstone after another's registration = %+v", a)
+	}
+	if err := actor_register(alice, "f1", "fediverse", "example.com", "alicia"); err != nil {
+		t.Fatal(err)
+	}
+	if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Deleted != 0 || a.Handle != "alicia" {
+		t.Errorf("her own registration again = %+v", a)
+	}
+}
+
+// TestRestoreForeignActorDropped: a restore bundle whose hosted account
+// carries another user's account id carries nothing of it over - not on a
+// handle held again here, and not moved here from the old server - and the
+// other user's actor stays theirs. A fediverse account moves here only with
+// the private half of the key the old server serves, not a copy of its
+// public half.
+func TestRestoreForeignActorDropped(t *testing.T) {
+	served := func(t *testing.T, public string) *int {
+		t.Helper()
+		fetched := new(int)
+		saved := resolve_fetch
+		resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+			if address == "https://old.example/~f1" {
+				*fetched++
+				return []byte(`{"id":"https://old.example/~f1","type":"Person","preferredUsername":"alice","inbox":"https://old.example/~f1/inbox","publicKey":{"id":"https://old.example/~f1#main-key","owner":"https://old.example/~f1","publicKeyPem":` + json_encode(public) + `}}`), nil
+			}
+			return nil, &resolve_refusal{Status: 404}
+		}
+		t.Cleanup(func() { resolve_fetch = saved })
+		return fetched
+	}
+	moved := func(t *testing.T, alice *User) {
+		t.Helper()
+		data := account_data(account_hosted_get(alice, "f1"))
+		data["domain"] = "old.example"
+		db_user(alice, "user").account_set("f1", map[string]any{"data": json_encode(data), "identifier": "@alice@old.example"})
+		db_open("db/users.db").exec("delete from handles where user=?", alice.UID)
+	}
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, alice *User, root *User) *int
+		owner string
+	}{
+		{"on a handle held again", func(t *testing.T, alice *User, root *User) *int {
+			networks_database().exec("update actors set user=?, handle='root' where id='f1'", root.UID)
+			return nil
+		}, "u-root"},
+		{"moved from the old server", func(t *testing.T, alice *User, root *User) *int {
+			networks_database().exec("update actors set user=?, handle='root' where id='f1'", root.UID)
+			moved(t, alice)
+			return served(t, keypair_get(alice, "f1", key_signing).Public)
+		}, "u-root"},
+		{"moved with a forged key", func(t *testing.T, alice *User, root *User) *int {
+			networks_database().exec("delete from actors")
+			key := keypair_get(alice, "f1", key_signing)
+			_, other, err := key_generate(key_rsa)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db_user(alice, "user").exec("update keys set private=? where account='f1' and kind=?", other, key_signing)
+			moved(t, alice)
+			return served(t, key.Public)
+		}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			alice, _ := create_activitypub_test_env(t)
+			root := user_by_uid("u-root")
+			db_user(alice, "user").exec("delete from accounts where id='b1'")
+			fetched := c.setup(t, alice, root)
+			restore_hosted(alice.UID)
+			if account_hosted_get(alice, "f1") != nil || keypair_get(alice, "f1", key_signing) != nil {
+				t.Errorf("THE POINT: %s, the account was carried over", c.name)
+			}
+			if a := actor_get("f1"); c.owner == "" && a != nil {
+				t.Errorf("THE POINT: %s, the account is an actor here: %+v", c.name, a)
+			} else if c.owner != "" && (a == nil || a.User != c.owner || a.Deleted != 0 || a.Handle != "root") {
+				t.Errorf("THE POINT: %s, root's actor = %+v", c.name, a)
+			}
+			if h := handle_get("example.com", "alice"); c.name != "on a handle held again" && h != nil {
+				t.Errorf("THE POINT: %s, a name was reserved for the account: %+v", c.name, h)
+			}
+			if fetched != nil && c.owner != "" && *fetched != 0 {
+				t.Errorf("THE POINT: %s, the old server was asked for an account whose id is another's", c.name)
+			}
+		})
+	}
+}
+
+// TestActivityPubRebuildKeepsOthers: the rebuild takes no other user's actor
+// row for an account id the user's own accounts name, and registers nothing
+// for such an account, nor for a Bluesky account restored here and not moved.
+func TestActivityPubRebuildKeepsOthers(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	db := networks_database()
+	db.exec("delete from actors")
+	db.exec("insert into actors (id, user, domain, handle, network, created) values ('f1', ?, 'example.com', 'root', 'fediverse', 1)", root.UID)
+	actors_rebuild()
+	if a := actor_get("f1"); a == nil || a.User != root.UID || a.Handle != "root" {
+		t.Errorf("THE POINT: root's actor after the rebuild = %+v", a)
+	}
+
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"did": "did:plc:alicerestoring", "restoring": map[string]any{"name": "alice"}, "deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	actors_rebuild()
+	if a := actor_get("b1"); a != nil {
+		t.Errorf("THE POINT: a Bluesky account not moved here is an actor after the rebuild: %+v", a)
+	}
+	if n := db.integer("select count(*) from identities where did='did:plc:alicerestoring'"); n != 0 {
+		t.Errorf("THE POINT: a Bluesky account not moved here has its identity registered after the rebuild")
+	}
+
+	if err := db_user_brief(alice, "user").account_data_set("b1", map[string]any{"did": "did:plc:aliceforeign", "restoring": nil, "deactivated": nil}); err != nil {
+		t.Fatal(err)
+	}
+	db.exec("insert into actors (id, user, domain, handle, network, created) values ('b1', ?, 'example.com', 'root', 'bluesky', 1)", root.UID)
+	actors_rebuild()
+	if a := actor_get("b1"); a == nil || a.User != root.UID {
+		t.Errorf("THE POINT: root's Bluesky actor after the rebuild = %+v", a)
+	}
+	if n := db.integer("select count(*) from identities where did='did:plc:aliceforeign'"); n != 0 {
+		t.Errorf("THE POINT: an account whose id is another's has its identity registered after the rebuild")
+	}
+}
+
+// TestActivityPubRemoveOthersActor: removing an account ends only the user's
+// own fediverse actor. Root's restored Bluesky account named by its bundle
+// as alice's fediverse account f1, with a follower of its own, goes without a
+// Delete naming alice's actor being queued, and leaves her actor, her
+// activities waiting and her copies as they were; nor is his own actor
+// under a Bluesky account's id ended as a fediverse one. Removing alice's
+// account takes her waiting activities and no other user's.
+func TestActivityPubRemoveOthersActor(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	networks := networks_database()
+	networks.exec("insert into inbound (id, user, account, actor, type, body, created) values ('i1', ?, 'f1', 'https://remote.example/u/bob', 'Create', '{}', 1)", alice.UID)
+	networks.exec("insert into copies (object, account, actor, created) values ('https://remote.example/o/1', 'f1', 'https://remote.example/u/bob', 1)")
+	db := db_user_brief(root, "user")
+	for _, id := range []string{"f1", "x1"} {
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, 'bluesky', '', 'rooty.example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\",\"deactivated\":true,\"restoring\":{\"name\":\"rooty\"}}', 1, 1)", id)
+		db.exec("insert into followers (account, actor, inbox, shared, created) values (?, 'https://remote.example/u/carol', 'https://remote.example/u/carol/inbox', 'https://remote.example/inbox', 1)", id)
+	}
+	if err := keypairs_create(root, "x1", "fediverse"); err != nil {
+		t.Fatal(err)
+	}
+	// His own actor under x1, a fediverse one, however it came to be.
+	actor_register(root, "x1", "fediverse", "example.com", "rooty")
+
+	if err := activitypub_account_remove(root, "f1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"f1", "x1"} {
+		if err := account_hosted_gone(root, account_hosted_get(root, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := networks.integer("select count(*) from deliveries"); n != 0 {
+		t.Errorf("THE POINT: %d Deletes queued for an actor not the user's own fediverse one", n)
+	}
+	if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Deleted != 0 {
+		t.Errorf("THE POINT: alice's actor = %+v", a)
+	}
+	if a := actor_get("x1"); a == nil || a.Deleted != 0 {
+		t.Errorf("THE POINT: a Bluesky account's actor was ended as a fediverse one: %+v", a)
+	}
+	if n := networks.integer("select count(*) from inbound where account='f1'"); n != 1 {
+		t.Errorf("THE POINT: alice's waiting activities went with another user's account: %d left", n)
+	}
+	if n := networks.integer("select count(*) from copies where account='f1'"); n != 1 {
+		t.Errorf("THE POINT: alice's copies went with another user's account: %d left", n)
+	}
+
+	networks.exec("insert into inbound (id, user, account, actor, type, body, created) values ('i2', ?, 'f1', 'https://remote.example/u/bob', 'Create', '{}', 1)", root.UID)
+	if err := activitypub_account_remove(alice, "f1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := networks.integer("select count(*) from inbound where account='f1' and user=?", alice.UID); n != 0 {
+		t.Errorf("CONTROL: alice's own waiting activities stayed: %d", n)
+	}
+	if n := networks.integer("select count(*) from inbound where account='f1' and user=?", root.UID); n != 1 {
+		t.Error("THE POINT: another user's waiting activities went with alice's account")
+	}
+}
+
+// TestRestoreDropsForeignBluesky: a restored Bluesky account whose id another
+// user's actor holds, as a crafted bundle may name, is dropped at the restore
+// - its row, keys, repository, follows and rows in the index of follows -
+// rather than kept for its user to remove as theirs.
+func TestRestoreDropsForeignBluesky(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	db := db_user_brief(root, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f1', 'bluesky', '', 'rooty.example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\",\"did\":\"did:plc:rootyrootyrootyrootyroot\"}', 1, 1)")
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/u/dave', '', 'https://example.com/~f1/follows/1', 1, 1)")
+	if err := keypairs_create(root, "f1", "bluesky"); err != nil {
+		t.Fatal(err)
+	}
+	repository_create(root, "f1", "did:plc:rootyrootyrootyrootyroot")
+	server_blocked_apply(root, false)
+	if err := restore_deactivate(root.UID); err != nil {
+		t.Fatal(err)
+	}
+	restore_hosted(root.UID)
+	if row := account_hosted_get(root, "f1"); row != nil {
+		t.Errorf("THE POINT: the account named by another user's id was kept: %v", row)
+	}
+	if keypair_get(root, "f1", key_rotation) != nil || repository_get(root, "f1") != nil {
+		t.Error("THE POINT: the dropped account's keys or repository stayed")
+	}
+	if found, _ := db.exists("select 1 from following where account='f1'"); found {
+		t.Error("THE POINT: the dropped account's follows stayed")
+	}
+	if n := networks_database().integer("select count(*) from follows where user=?", root.UID); n != 0 {
+		t.Errorf("THE POINT: %d rows of the dropped account in the index of follows", n)
+	}
+}
+
+// TestRestoreDropKeepsNoIndex: a restored account dropped with its domain
+// takes its rows in the index of follows, which the restore's first pass made,
+// with it.
+func TestRestoreDropKeepsNoIndex(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	db := db_user_brief(root, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'fediverse', '', '@rooty@elsewhere.example', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"elsewhere.example\"}', 1, 1)")
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('x1', 'https://remote.example/u/dave', '', 'https://elsewhere.example/~x1/follows/1', 1, 1)")
+	server_blocked_apply(root, false)
+	if n := networks_database().integer("select count(*) from follows where user=? and account='x1'", root.UID); n != 1 {
+		t.Fatalf("CONTROL: the restore's first pass indexed %d of the account's follows", n)
+	}
+	restore_hosted(root.UID)
+	if row := account_hosted_get(root, "x1"); row != nil {
+		t.Fatalf("CONTROL: the account staying with its domain was kept: %v", row)
+	}
+	if n := networks_database().integer("select count(*) from follows where user=? and account='x1'", root.UID); n != 0 {
+		t.Errorf("THE POINT: %d rows of the dropped account in the index of follows", n)
+	}
+}
+
+// TestRestoreHostedAddress: an account a restore carries over on a handle
+// held again here takes the address that handle makes, whatever address the
+// bundle's row named - another user's, as a crafted bundle may.
+func TestRestoreHostedAddress(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user_brief(root, "user")
+	addresses := map[string]string{}
+	for _, a := range []struct{ id, network, named, own string }{
+		{"m9", "matrix", "@alice:example.com", "@rooty:example.com"},
+		{"x9", "xmpp", "alice@example.com", "rooty@example.com"},
+		{"f9", "fediverse", "@alice@example.com", "@rooty@example.com"},
+	} {
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, ?, '', ?, '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\"}', 1, 1)", a.id, a.network, a.named)
+		addresses[a.id] = a.own
+	}
+	restore_hosted(root.UID)
+	for id, address := range addresses {
+		if row := account_hosted_get(root, id); row == nil || row_string(row, "identifier") != address {
+			t.Errorf("THE POINT: the %s account carried over at %v, want %s", id, row, address)
+		}
+	}
+}
+
+// TestHostedGoneOwnAddress: a hosted account going ends what is kept under
+// the address its handle makes, never under the address its row names, which
+// a restored bundle writes: a Matrix account naming another user's address
+// leaves that user's devices, keys and backups, and an XMPP account naming
+// it leaves them in their rooms here.
+func TestHostedGoneOwnAddress(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	networks := networks_database()
+	for _, user := range []string{"@alice:example.com", "@rooty:example.com"} {
+		networks.exec("insert into signing (user, purpose, key) values (?, 'master', 'k')", user)
+		networks.exec("insert into backups (user, version, algorithm, auth) values (?, 1, 'a', 'b')", user)
+	}
+	networks.exec("insert into devices (user, device, created) values ('@alice:example.com', 'SHARED', 1)")
+	for _, bare := range []string{"alice@example.com", "rooty@example.com"} {
+		networks.exec("insert into occupants (room, address, nick, bare, role) values ('room@rooms.example.com', ?, ?, ?, 'participant')", "room@rooms.example.com/"+bare, bare, bare)
+	}
+	db := db_user_brief(root, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m9', 'matrix', '', '@alice:example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\"}', 1, 1)")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x9', 'xmpp', '', 'alice@example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\"}', 1, 1)")
+	encryption_database(root).exec("insert into devices (account, device, created) values ('m9', 'SHARED', 1)")
+	if err := accounts_hosted_remove(root, "example.com", "rooty"); err != nil {
+		t.Fatal(err)
+	}
+	if account_hosted_get(root, "m9") != nil || account_hosted_get(root, "x9") != nil {
+		t.Fatal("CONTROL: the accounts were not removed")
+	}
+	if n := networks.integer("select count(*) from signing where user='@alice:example.com'") + networks.integer("select count(*) from backups where user='@alice:example.com'"); n != 2 {
+		t.Errorf("THE POINT: %d of the other user's 2 Matrix keys and backups left", n)
+	}
+	if !keyring_known("@alice:example.com", "SHARED") {
+		t.Error("THE POINT: the other user's Matrix device was deleted")
+	}
+	if found, _ := networks.exists("select 1 from occupants where bare='alice@example.com'"); !found {
+		t.Error("THE POINT: the other user was taken out of their room")
+	}
+	if n := networks.integer("select count(*) from signing where user='@rooty:example.com'") + networks.integer("select count(*) from occupants where bare='rooty@example.com'"); n != 0 {
+		t.Errorf("CONTROL: %d of what the accounts' own address kept outlived them", n)
+	}
+}
+
+// TestFollowsIndexOwner: the index of follows is keyed by account and actor,
+// not by user, so whose a row is goes by the account's actor: another user's
+// rows naming alice's account id are not indexed, and alice's own row takes
+// the key from one indexed under another user before, so the shared inbox
+// still finds her account.
+func TestFollowsIndexOwner(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	dave := "https://remote.example/u/dave"
+	networks := networks_database()
+	db_user_brief(root, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, '', 'https://example.com/~f1/follows/9', 1, 1)", dave)
+	follows_index(root, "", "")
+	if n := networks.integer("select count(*) from follows where user=? and account='f1'", root.UID); n != 0 {
+		t.Errorf("THE POINT: another user's rows naming alice's account id were indexed: %d", n)
+	}
+
+	// One indexed under root before alice's account was an actor here.
+	networks.exec("insert or replace into follows (actor, account, user, direction) values (?, 'f1', ?, 'following')", dave, root.UID)
+	db_user_brief(alice, "user").exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, '', 'https://example.com/~f1/follows/1', 1, 1)", dave)
+	follows_index(alice, "f1", dave)
+	found := false
+	for _, a := range activitypub_followers_of(dave) {
+		if a.ID == "f1" && a.User == alice.UID {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("THE POINT: alice's account following dave is not found from the index")
+	}
+	if row, _ := networks.row("select user from follows where actor=? and account='f1' and direction='following'", dave); row_string(row, "user") != alice.UID {
+		t.Errorf("THE POINT: the row is %v, not alice's", row)
+	}
+}
+
+// TestAccountAddRefusalTranslated: an account whose actor cannot be recorded
+// is refused in the user's language, not with the database's error, and is
+// not left behind.
+func TestAccountAddRefusalTranslated(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	app := create_external_app("app2")
+	permission_grant(root, app.id, "accounts/write")
+	thread := create_test_thread(root, app)
+	thread.SetLocal("context", context.Background())
+	networks := networks_database()
+	networks.exec("alter table actors rename to hidden")
+	_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("rooty")}})
+	networks.exec("alter table hidden rename to actors")
+	if !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
+		t.Errorf("THE POINT: the account was refused as %v", err)
+	}
+	if row := account_hosted(root, "fediverse", "example.com", "rooty"); row != nil {
+		t.Errorf("CONTROL: the refused account was left behind: %v", row)
 	}
 }

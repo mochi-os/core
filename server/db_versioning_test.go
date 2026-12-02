@@ -616,6 +616,98 @@ func TestSystemDatabaseIsVersioned(t *testing.T) {
 	}
 }
 
+// versioning_dump is every table of a database as text: its schema, then
+// each row with every value quoted as its type makes it, the rows sorted, to
+// compare a file before and after a step.
+func versioning_dump(t *testing.T, db *DB) []string {
+	t.Helper()
+	tables, err := db.rows("select name, sql from sqlite_master where type='table' order by name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dump []string
+	for _, table := range tables {
+		name := row_string(table, "name")
+		columns, err := db.rows("select name from pragma_table_info(?) order by cid", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var quoted []string
+		for _, column := range columns {
+			quoted = append(quoted, "quote("+q(row_string(column, "name"))+")")
+		}
+		rows, err := db.rows("select " + strings.Join(quoted, " || ', ' || ") + " as row from " + q(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var values []string
+		for _, row := range rows {
+			values = append(values, name+": "+row_string(row, "row"))
+		}
+		slices.Sort(values)
+		dump = append(append(dump, row_string(table, "sql")), values...)
+	}
+	return dump
+}
+
+// TestRegistersDropKeepsCurrentFiles: a user.db and an app.db as this server
+// lays them, holding rows - some with the empty values a 0.4.181-0.4.195
+// core's deletion left, which only its mark made a deletion, and a denial
+// granted by no one - come through the steps taking that core's versioning
+// out (user_upgrade_7, system_upgrade_4) as they went in: every table,
+// column and row.
+func TestRegistersDropKeepsCurrentFiles(t *testing.T) {
+	test_data_directory(t)
+	alice := &User{UID: "alice"}
+	db := db_user(alice, "user")
+	for _, statement := range []string{
+		"insert into preferences (name, value) values ('theme', 'dark'), ('sort', '')",
+		"insert into classes (class, app) values ('note', 'notes'), ('photo', '')",
+		"insert into services (service, app) values ('search', 'search'), ('mail', '')",
+		"insert into paths (path, app) values ('wiki', 'wikis'), ('blog', '')",
+		"insert into versions (app, version, track) values ('notes', '1.0', ''), ('wikis', '', '')",
+		"insert into accounts (id, type, label, identifier, data, created, verified) values ('e1', 'email', 'Mail', 'alice@example.com', '{}', 1, 1), ('blank', '', '', '', '', '', '')",
+		"insert into interests (qid, weight, updated) values ('Q1', 50, 1), ('Q2', '', '')",
+		"insert into groups (id, name, description, created) values ('friends', 'Friends', '', 1), ('blank', '', '', '')",
+		"insert into group_members (parent, member, type, created) values ('friends', 'carol', 'user', 1), ('friends', 'dave', '', '')",
+		"insert into permissions (app, permission, object, granted, created) values ('notes', 'url', '', 1, 1), ('notes', 'files', '', 0, 0)",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	before := versioning_dump(t, db)
+	if !slices.Contains(before, "preferences: 'sort', ''") || !slices.Contains(before, "groups: 'blank', '', '', ''") {
+		t.Fatalf("CONTROL: the dump does not hold the rows laid: %q", before)
+	}
+	db.exec("pragma user_version=6")
+	db_purge_prefix(filepath.Join("users", "alice"))
+	db = db_user(alice, "user")
+	if version := db.integer("pragma user_version"); version != 7 {
+		t.Fatalf("CONTROL: user.db is at version %d, want 7", version)
+	}
+	if after := versioning_dump(t, db); !slices.Equal(before, after) {
+		t.Errorf("THE POINT: user_upgrade_7 changed a current user.db:\nbefore %q\nafter  %q", before, after)
+	}
+
+	system := db_app_system(alice, &App{id: "notes"})
+	system.access_set("carol", "notes/1", "view", true, "alice")
+	system.access_set("*", "notes/1", "view", false, "")
+	before = versioning_dump(t, system)
+	if !slices.ContainsFunc(before, func(row string) bool { return strings.HasPrefix(row, "access: '*', 'notes/1', 'view', 0, '', ") }) {
+		t.Fatalf("CONTROL: the dump does not hold the rules laid: %q", before)
+	}
+	system.exec("pragma user_version=3")
+	db_purge_prefix(filepath.Join("users", "alice"))
+	system = db_app_system(alice, &App{id: "notes"})
+	if version := system.integer("pragma user_version"); version != 4 {
+		t.Fatalf("CONTROL: app.db is at version %d, want 4", version)
+	}
+	if after := versioning_dump(t, system); !slices.Equal(before, after) {
+		t.Errorf("THE POINT: system_upgrade_4 changed a current app.db:\nbefore %q\nafter  %q", before, after)
+	}
+}
+
 // TestEncryptionDatabaseIsVersioned: encryption.db is laid by its step.
 func TestEncryptionDatabaseIsVersioned(t *testing.T) {
 	test_data_directory(t)

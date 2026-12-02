@@ -10,6 +10,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -261,6 +262,18 @@ func TestBroadcastLogAgeTrimWarnsOnlyForReachable(t *testing.T) {
 	}
 }
 
+// floor_answer hands e, a floor, to the handler as the answer to a resync of
+// its stream asked after `after`.
+func floor_answer(t *testing.T, e *Event, app string, after int64, start bool) error {
+	t.Helper()
+	t.Cleanup(broadcast_bounds_reset)
+	key, _ := e.content["key"].(string)
+	if !broadcast_resync_ask(e.user.UID, app, e.peer, e.from, key, after, start) {
+		t.Fatal("CONTROL: the resync was not recorded")
+	}
+	return e.broadcast_floor(&App{id: app})
+}
+
 // TestBroadcastFloorSkips — a broadcast/floor event from the stream's own
 // peer advances the watermark to floor-1; one from any other peer is
 // refused (only the origin is authoritative about its own log).
@@ -279,7 +292,7 @@ func TestBroadcastFloorSkips(t *testing.T) {
 		db:      db,
 		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(50)},
 	}
-	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+	if err := floor_answer(t, e, "appA", 5, false); err != nil {
 		t.Fatalf("broadcast_floor: %v", err)
 	}
 	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
@@ -303,7 +316,7 @@ func TestBroadcastFloorSkips(t *testing.T) {
 
 	// A floor at or below the watermark is a no-op.
 	e.content["floor"] = int64(30)
-	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+	if err := floor_answer(t, e, "appA", 49, false); err != nil {
 		t.Fatalf("broadcast_floor below watermark: %v", err)
 	}
 	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
@@ -314,7 +327,7 @@ func TestBroadcastFloorSkips(t *testing.T) {
 	// stale duplicates the chain-drain never dispatches, and without the
 	// sweep they linger below the cursor forever.
 	e.content["floor"] = int64(150)
-	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+	if err := floor_answer(t, e, "appA", 49, false); err != nil {
 		t.Fatalf("broadcast_floor sweep: %v", err)
 	}
 	if n := db.integer("select count(*) from pending where peer='peer1' and key='key1'"); n != 0 {
@@ -343,7 +356,7 @@ func TestBroadcastFloorKeepsTheEventAtTheFloor(t *testing.T) {
 	db := db_open(rel)
 	e := &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u7"}, db: db,
 		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(4)}}
-	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+	if err := floor_answer(t, e, "appA", 1, false); err != nil {
 		t.Fatalf("broadcast_floor: %v", err)
 	}
 	if len(applied) != 1 || applied[0] != 4 {
@@ -378,7 +391,10 @@ func TestBroadcastFloorMovesOnlyItsSendersStream(t *testing.T) {
 
 	tenant := &Event{from: "tenant", to: "receiver", peer: "peer1", user: &User{UID: "u5"}, db: db,
 		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(1000000000000)}}
-	if err := tenant.broadcast_floor(&App{id: "appA"}); err != nil {
+	// Asked of the owner's stream as well, so the floor finds a request
+	// whichever stream it is taken for.
+	broadcast_resync_ask("u5", "appA", "peer1", "key1", "key1", 5, false)
+	if err := floor_answer(t, tenant, "appA", 0, false); err != nil {
 		t.Fatalf("broadcast_floor: %v", err)
 	}
 	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 5 {
@@ -408,7 +424,7 @@ func TestBroadcastFloorStartIsSilent(t *testing.T) {
 	db := db_open(rel)
 	e := &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u6"}, db: db,
 		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(41), "start": int64(40)}}
-	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+	if err := floor_answer(t, e, "appA", 0, false); err != nil {
 		t.Fatalf("broadcast_floor: %v", err)
 	}
 	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 41 {
@@ -425,7 +441,7 @@ func TestBroadcastFloorStartIsSilent(t *testing.T) {
 	db = db_open(rel)
 	e = &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u8"}, db: db,
 		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(61), "start": int64(40)}}
-	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+	if err := floor_answer(t, e, "appA", 0, false); err != nil {
 		t.Fatalf("broadcast_floor: %v", err)
 	}
 	reported := false
@@ -436,5 +452,151 @@ func TestBroadcastFloorStartIsSilent(t *testing.T) {
 	}
 	if !reported {
 		t.Error("a span past start the log no longer holds was not reported as lost")
+	}
+}
+
+// floor_lost is the line in the capture reporting a span of user's lost, if
+// any.
+func floor_lost(capture *log_capture, user string) string {
+	for _, line := range capture.lines {
+		if strings.Contains(line, "skipped unfillable") && strings.Contains(line, `user "`+user+`"`) {
+			return line
+		}
+	}
+	return ""
+}
+
+// TestBroadcastFloorOnlyAnswersAResync: a floor is taken only as the answer
+// to a resync this server asked of its stream, and once. Unasked, the stream's
+// sender could have this receiver skip its stream, and its app re-fetch, as
+// often as it sent one.
+func TestBroadcastFloorOnlyAnswersAResync(t *testing.T) {
+	setup_broadcast_pending_gc_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	t.Cleanup(broadcast_bounds_reset)
+	broadcast_bounds_reset()
+	capture := log_captured(t)
+	rel := stage_stalled_stream(t, "u9", "appA", "peer1", "key1", 5, 100, 1, now())
+	db := db_open(rel)
+	floor := func(value int64) {
+		t.Helper()
+		e := &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u9"}, db: db,
+			content: map[string]any{"key": "key1", "peer": "peer1", "floor": value}}
+		if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+			t.Fatalf("broadcast_floor: %v", err)
+		}
+	}
+
+	floor(50)
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 5 {
+		t.Errorf("THE POINT: a floor nothing asked for moved the watermark to %d, want 5", last)
+	}
+	if line := floor_lost(capture, "u9"); line != "" {
+		t.Errorf("THE POINT: a floor nothing asked for reported a lost span: %s", line)
+	}
+
+	broadcast_resync_ask("u9", "appA", "peer1", "key1", "key1", 5, false)
+	floor(50)
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
+		t.Fatalf("the floor answering a resync left the watermark at %d, want 49", last)
+	}
+	floor(90)
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
+		t.Errorf("THE POINT: a second floor to one resync moved the watermark to %d, want 49", last)
+	}
+
+	// A request past its expiry is not answered.
+	broadcast_resync_ask("u9", "appA", "peer1", "key1", "key1", 49, false)
+	broadcast_resync_lock.Lock()
+	tag := broadcast_stream_tag("u9", "appA", "peer1", "key1", "key1")
+	request := broadcast_resync_requests[tag]
+	request.asked = now() - broadcast_resync_expiry - 1
+	broadcast_resync_requests[tag] = request
+	broadcast_resync_lock.Unlock()
+	floor(90)
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
+		t.Errorf("THE POINT: a floor answering an expired resync moved the watermark to %d, want 49", last)
+	}
+}
+
+// TestBroadcastFloorStartsAStreamWithNoPosition: a stream with no position
+// asks where it starts, after the first event it holds. A floor with a start
+// puts it there, 0 included, so nothing is reported lost below it. One with
+// none comes from an origin that answers no start (2.0.24 and before), and the
+// stream starts where its first held event put it: from 0, the skip reported
+// the span before the subscriber joined as lost and threw away the event it
+// held at the floor's predecessor unapplied.
+func TestBroadcastFloorStartsAStreamWithNoPosition(t *testing.T) {
+	setup_broadcast_pending_gc_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	original := broadcast_pending_dispatch
+	defer func() { broadcast_pending_dispatch = original }()
+	var applied []int64
+	broadcast_pending_dispatch = func(row *broadcast_pending_row, _ *DB) bool {
+		applied = append(applied, row.Sequence)
+		return true
+	}
+	capture := log_captured(t)
+	// stage_stalled_stream with its position taken away: 8 and 9 held.
+	stage := func(uid string) *DB {
+		t.Helper()
+		db := db_open(stage_stalled_stream(t, uid, "appA", "peer1", "key1", 0, 8, 2, now()))
+		db.exec("delete from received where sender='peer1'")
+		if broadcast_received_anchored(db, "peer1", "key1", "key1") {
+			t.Fatal("CONTROL: the stream has a position")
+		}
+		return db
+	}
+	answer := func(uid string, db *DB, content map[string]any) {
+		t.Helper()
+		content["key"], content["peer"] = "key1", "peer1"
+		e := &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: uid}, db: db, content: content}
+		if err := floor_answer(t, e, "appA", 7, true); err != nil {
+			t.Fatalf("broadcast_floor: %v", err)
+		}
+	}
+
+	// An origin answering no start, whose log begins at 9.
+	db := stage("u10")
+	answer("u10", db, map[string]any{"floor": int64(9)})
+	if !slices.Equal(applied, []int64{8, 9}) {
+		t.Errorf("THE POINT: applied %v, want the held 8 and 9", applied)
+	}
+	if line := floor_lost(capture, "u10"); line != "" {
+		t.Errorf("THE POINT: what was sent before the stream's first held event was reported lost: %s", line)
+	}
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 9 {
+		t.Errorf("watermark %d, want 9", last)
+	}
+
+	// An event sent to the stream before the one it asked after, held since,
+	// is its own: the stream starts before it.
+	applied = nil
+	db = stage("u13")
+	broadcast_pending_insert(db, "peer1", "key1", 5, "key1", "receiver", "", "", "", "", "", []byte{1})
+	answer("u13", db, map[string]any{"floor": int64(9)})
+	if len(applied) == 0 || applied[0] != 5 {
+		t.Errorf("THE POINT: applied %v, want the held 5 first", applied)
+	}
+
+	// An origin answering a start below what the stream holds.
+	applied = nil
+	db = stage("u11")
+	answer("u11", db, map[string]any{"floor": int64(6), "start": int64(5)})
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 5 || len(applied) != 0 {
+		t.Errorf("THE POINT: a start of 5 left the watermark at %d having applied %v, want 5 and nothing yet", last, applied)
+	}
+	if n := broadcast_pending_count(db, "peer1", "key1", "key1"); n != 2 {
+		t.Errorf("%d held rows left, want 8 and 9 still held", n)
+	}
+
+	// A start of 0 is a position.
+	db = stage("u12")
+	answer("u12", db, map[string]any{"floor": int64(1), "start": int64(0)})
+	if !broadcast_received_anchored(db, "peer1", "key1", "key1") {
+		t.Error("THE POINT: a start of 0 left the stream with no position, to ask again")
+	}
+	if line := floor_lost(capture, "u12"); line != "" {
+		t.Errorf("a start reported a lost span: %s", line)
 	}
 }

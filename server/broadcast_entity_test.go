@@ -173,6 +173,22 @@ func TestBroadcastReceivedInboundTakesTheSharedPosition(t *testing.T) {
 	if last := broadcast_received_inbound(db, "other-peer", "ahead", "chat-9", 5); last != 0 {
 		t.Errorf("another peer's sender took this peer's shared position: %d", last)
 	}
+
+	// What the stream held from before, at or below the position taken, goes
+	// with the taking: the drain never reaches it, and it counted against
+	// the peer's share of the buffer for good.
+	for _, sequence := range []int64{4, 12} {
+		broadcast_pending_insert(db, "peer", "chat-9", sequence, "legacy", "me", "s", "e", "", "", "", []byte{1, 2, 3})
+	}
+	if last := broadcast_received_inbound(db, "peer", "legacy", "chat-9", 13); last != 10 {
+		t.Fatalf("the legacy sender starts from %d, want 10", last)
+	}
+	if n := broadcast_pending_count(db, "peer", "legacy", "chat-9"); n != 1 {
+		t.Errorf("THE POINT: %d rows held for the stream, want only 12, above the position taken", n)
+	}
+	if held, _ := broadcast_pending_bytes(db, "peer"); held != 3 {
+		t.Errorf("the peer is charged %d bytes, want the 3 still held", held)
+	}
 }
 
 // TestSystemUpgrade3CarriesBroadcastState: the step moves an app.db laid
@@ -191,9 +207,9 @@ func TestSystemUpgrade3CarriesBroadcastState(t *testing.T) {
 	db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values ('peer', 'chat-1', 5, 'member-a', 'me', 's', 'e', x'0102', 1), ('peer', 'chat-1', 6, 'member-a', 'me', 's', 'e', x'03', 1)")
 	db.exec("insert into subscribed (key, peer, subscriber, updated) values ('feed-1', 'self', 'reader', 5)")
 
-	db_upgrade_file(db, "db/legacy.db", db_system_steps)
-	if version := db.integer("pragma user_version"); version != len(db_system_steps) {
-		t.Fatalf("the file is at version %d, want %d", version, len(db_system_steps))
+	db_upgrade_file(db, "db/legacy.db", db_system_steps[:3])
+	if version := db.integer("pragma user_version"); version != 3 {
+		t.Fatalf("the file is at version %d, want 3", version)
 	}
 	if last := broadcast_received_get(db, "peer", "feed-1", "feed-1"); last != 7 {
 		t.Errorf("the feed's position was not carried to its own entity: %d", last)
@@ -220,6 +236,35 @@ func TestSystemUpgrade3CarriesBroadcastState(t *testing.T) {
 	}
 	if last := broadcast_received_get(db, "peer", "feed-1", "feed-1"); last != 7 {
 		t.Errorf("the step run again moved the position: %d", last)
+	}
+}
+
+// TestSystemUpgrade5ForgetsUnknownStarts: a subscriber recorded before starts
+// were kept, given 0 by system_upgrade_3, which is the stream's beginning, is
+// marked as starting where its first event puts it. One whose start was kept
+// keeps it, and the marker row is left.
+func TestSystemUpgrade5ForgetsUnknownStarts(t *testing.T) {
+	test_data_directory(t)
+	db := db_open("db/starts.db")
+	db_upgrade_file(db, "db/starts.db", db_system_steps[:4])
+	db.exec("insert into subscribed (key, peer, subscriber, updated, since) values ('chat', 'self', '', 5, 0), ('chat', 'self', 'veteran', 5, 0), ('chat', 'self', 'joiner', 5, 3)")
+	db.versioned.Store(false)
+
+	db_upgrade_file(db, "db/starts.db", db_system_steps)
+	if version := db.integer("pragma user_version"); version != len(db_system_steps) {
+		t.Fatalf("the file is at version %d, want %d", version, len(db_system_steps))
+	}
+	if since := broadcast_subscribed_since(db, "chat", "self", "veteran"); since != -1 {
+		t.Errorf("THE POINT: a subscriber from before starts were kept starts at %d, want -1, not known", since)
+	}
+	if since := broadcast_subscribed_since(db, "chat", "self", "joiner"); since != 3 {
+		t.Errorf("a kept start became %d, want 3", since)
+	}
+	if since := db.integer64("select since from subscribed where subscriber=''"); since != 0 {
+		t.Errorf("the marker row's start became %d", since)
+	}
+	if !broadcast_subscribed_allowed(db, "chat", "self", "veteran") {
+		t.Error("the step took a subscriber's access")
 	}
 }
 
@@ -330,5 +375,84 @@ func TestBroadcastGapDetailNamesTheSender(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("THE POINT: the gap the app heard did not name the stream's sender: %v", capture.lines)
+	}
+}
+
+// TestBroadcastFreshStreamAsksItsStart: a stream with no position asks the
+// origin where it starts, after the first event it holds: an origin that
+// answers no start (2.0.24 and before) replays from what it is asked after,
+// and asked from 0 sent a joiner everything from before it joined. A stream
+// with a position asks after it.
+func TestBroadcastFreshStreamAsksItsStart(t *testing.T) {
+	setup_replication_test(t)
+	db := test_system_database("db/point.db")
+	defer db.close()
+
+	if after, start := broadcast_resync_point(db, "peer", "feed-1", "feed-1", 0, 8); after != 7 || !start {
+		t.Errorf("THE POINT: a stream with no position asks after %d (start %v), want after 7 asking its start", after, start)
+	}
+	broadcast_pending_insert(db, "peer", "feed-1", 5, "feed-1", "me", "s", "e", "", "", "", []byte{1})
+	if after, start := broadcast_resync_point(db, "peer", "feed-1", "feed-1", 0, 8); after != 4 || !start {
+		t.Errorf("a stream holding 5 asks after %d (start %v), want 4", after, start)
+	}
+	db.exec("insert into received (sender, entity, key, last) values ('peer', 'feed-1', 'feed-1', 0)")
+	if after, start := broadcast_resync_point(db, "peer", "feed-1", "feed-1", 0, 8); after != 0 || start {
+		t.Errorf("a stream at 0 asks after %d (start %v), want after its watermark 0, not asking its start", after, start)
+	}
+}
+
+// broadcast_entity_send is broadcast_entity_deliver under a message id.
+func broadcast_entity_send(t *testing.T, user *User, service, peer, from, key string, sequence int64, message string) {
+	t.Helper()
+	e := &Event{id: event_id(), message: message, from: from, to: "receiver", user: user, service: service, event: "message", peer: peer,
+		content: map[string]any{broadcast_content_key: key, broadcast_content_sequence: sequence}}
+	if err := e.route(); err != nil {
+		t.Fatalf("route %s#%d: %v", from, sequence, err)
+	}
+}
+
+// TestBroadcastReplayWithoutAStartStartsTheStream: an origin that answers no
+// start (2.0.24 and before) replays what a stream with no position asked
+// after, beginning with the first event it holds. That replay, a sequence held
+// under another message id, starts the stream before the first event held;
+// the live event sent again under its own id does not.
+func TestBroadcastReplayWithoutAStartStartsTheStream(t *testing.T) {
+	user, applied := broadcast_entity_receiver(t, "replayfeeds")
+	broadcast_resync_throttle(user.UID, "replayfeeds", "origin", "feed-4", "feed-4")
+	broadcast_entity_send(t, user, "replayfeeds", "origin", "feed-4", "feed-4", 8, "live-8")
+	broadcast_entity_send(t, user, "replayfeeds", "origin", "feed-4", "feed-4", 8, "live-8")
+	if len(*applied) != 0 {
+		t.Fatalf("THE POINT: the live event sent again under its own id started the stream: applied %v", *applied)
+	}
+
+	broadcast_entity_send(t, user, "replayfeeds", "origin", "feed-4", "feed-4", 8, "replay-8")
+	broadcast_entity_send(t, user, "replayfeeds", "origin", "feed-4", "feed-4", 9, "replay-9")
+	if got := strings.Join(*applied, " "); got != "feed-4#8 feed-4#9" {
+		t.Errorf("THE POINT: applied %q, want the held 8 once, then 9", got)
+	}
+	db := db_app_system(user, app_by_id("replayfeeds"))
+	defer db.close()
+	if last := broadcast_received_get(db, "origin", "feed-4", "feed-4"); last != 9 {
+		t.Errorf("watermark %d, want 9", last)
+	}
+}
+
+// TestBroadcastAppliedEventLeavesNoCopyHeld: an event applied in order whose
+// copy was held from when it was past a hole, and whose drain failed, takes
+// the copy with it. Left, it sat below the cursor, which the drain never
+// reaches, against the peer's share of the buffer.
+func TestBroadcastAppliedEventLeavesNoCopyHeld(t *testing.T) {
+	user, applied := broadcast_entity_receiver(t, "copyfeeds")
+	broadcast_entity_deliver(t, user, "copyfeeds", "origin", "feed-5", "feed-5", 1)
+	db := db_app_system(user, app_by_id("copyfeeds"))
+	defer db.close()
+	broadcast_pending_insert(db, "origin", "feed-5", 2, "feed-5", "receiver", "copyfeeds", "message", "held-2", "", "", cbor_encode(map[string]any{}))
+
+	broadcast_entity_send(t, user, "copyfeeds", "origin", "feed-5", "feed-5", 2, "replay-2")
+	if got := strings.Join(*applied, " "); got != "feed-5#1 feed-5#2" {
+		t.Fatalf("applied %q", got)
+	}
+	if n := broadcast_pending_count(db, "origin", "feed-5", "feed-5"); n != 0 {
+		t.Errorf("THE POINT: %d copy of the applied event left held below the cursor", n)
 	}
 }

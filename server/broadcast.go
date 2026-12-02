@@ -53,12 +53,16 @@ func broadcast_skip_for(user *User, from, to string, content map[string]any) boo
 
 // broadcast_inbound_class classifies an inbound sequenced event against the
 // receiver's watermark. A stream with no watermark is no exception: its
-// sequence 1 applies and anything later is a gap, buffered while a resync from
-// 0 asks the origin, which answers with the events, a floor past what its log
-// no longer holds, or the point the subscriber's reading starts (broadcast_resync).
+// sequence 1 applies and anything later is a gap, buffered while a resync asks
+// the origin where the subscriber's reading starts, which it answers with a
+// floor carrying the start and then the events from it (broadcast_resync).
 // Adopting the first event seen as an anchor lost, unseen, whatever came before
 // it: a first event that failed once, or what was sent between a snapshot and
-// the first delivery.
+// the first delivery. The resync asks after the first event held, not from 0,
+// because a core that answers no start (2.0.24 and before) replays from what
+// it is asked after: so asked, it never sends what came before the subscriber
+// joined, and the stream starts where that first event put it once the origin
+// answers without a start (broadcast_floor, broadcast_pending_replayed).
 //
 // broadcast_inbound_action is what the receiver does with a sequenced event:
 // "drop" a duplicate; "buffer" anything past a hole, an event this receiver
@@ -223,7 +227,7 @@ var ErrBroadcastPendingFull = errors.New("broadcast pending buffer full")
 //	sequence(key, peer, last)                         the sender's counter per key
 //	log(key, peer, sequence, event, data, created)    what the sender can replay
 //	acknowledged(key, peer, subscriber, last)         how far each subscriber has applied
-//	subscribed(key, peer, subscriber, updated, since) who may replay, and from where
+//	subscribed(key, peer, subscriber, updated, since) who may replay, and from where (-1: not known)
 //	received(sender, entity, key, last, seen)         the receiver's watermark per stream
 //	pending(peer, source, key, sequence, ...)         the receiver's out-of-order buffer
 //	buffered(peer, bytes)                             what pending holds per peer
@@ -317,6 +321,20 @@ func system_upgrade_3(db *DB) error {
 	return tx.Commit()
 }
 
+// system_upgrade_5 marks where each subscriber recorded before starts were
+// kept begins reading as not known (subscribed.since -1), in place of the 0
+// system_upgrade_3 gave it, which let a subscriber with no position yet be
+// replayed the stream from its first event, what was sent before it joined
+// included. A subscriber whose start is not known starts where its own first
+// event put it, as every receiver did before, so it is answered the point it
+// asks after (broadcast_resync). Not the stream's head: what was queued to a
+// subscriber offline at the upgrade is past its start and below the head. The
+// marker row (subscriber "") reads from nowhere and is left. It and the
+// statement in it are frozen.
+func system_upgrade_5(db *DB) error {
+	return db.exec_e("update subscribed set since=-1 where subscriber<>'' and since=0")
+}
+
 // A subscription record expires on the same clock as the hard log cap: the gate
 // must never refuse a replay the log can still serve. This is garbage
 // collection, not revocation - subscriber.remove is what revokes.
@@ -380,8 +398,9 @@ func broadcast_subscribed_add(db *DB, key, peer, subscriber string) bool {
 }
 
 // broadcast_subscribed_since is the sequence after which subscriber reads the
-// (key, peer) stream: what it was sent before is not its to replay. 0 for a
-// subscriber recorded before this was kept, or not recorded at all.
+// (key, peer) stream: what it was sent before is not its to replay. -1 for a
+// subscriber recorded before this was kept (system_upgrade_5), whose start is
+// where its first event put it; 0 for one not recorded at all.
 func broadcast_subscribed_since(db *DB, key, peer, subscriber string) int64 {
 	return db.integer64("select coalesce(max(since), 0) from subscribed where key=? and peer=? and subscriber=?", key, peer, subscriber)
 }
@@ -414,6 +433,14 @@ func broadcast_received_get(db *DB, peer, entity, key string) int64 {
 	return db.integer64("select coalesce(max(last), 0) from received where sender=? and entity=? and key=?", peer, entity, key)
 }
 
+// broadcast_received_anchored reports whether the stream from entity on peer
+// under key has a position, 0 included: one without has applied nothing and
+// does not yet know where its reading starts.
+func broadcast_received_anchored(db *DB, peer, entity, key string) bool {
+	anchored, _ := db.exists("select 1 from received where sender=? and entity=? and key=?", peer, entity, key)
+	return anchored
+}
+
 // broadcast_received_inbound is the watermark an inbound event of sequence is
 // classed against. A stream seen for the first time whose sender is not the
 // key's own entity, under a key this receiver already held a position for
@@ -421,7 +448,11 @@ func broadcast_received_get(db *DB, peer, entity, key string) int64 {
 // position from that row: at most that position, and never past the event in
 // hand, since that row was the highest any sender on the peer had reached and
 // a member whose stream was behind it would otherwise stay silent until it
-// caught up. The position is written, so the classifier and the drain see it.
+// caught up. The position is written, so the classifier and the drain see it,
+// and what the stream holds buffered at or below it goes: the drain never
+// reaches a row below its cursor, and one left would count against the peer's
+// share of the buffer for good. sequence is the event in hand, or for the
+// pending GC the lowest the stream holds.
 func broadcast_received_inbound(db *DB, peer, entity, key string, sequence int64) int64 {
 	if row, _ := db.row("select last from received where sender=? and entity=? and key=?", peer, entity, key); row != nil || entity == key {
 		return row_int(row, "last")
@@ -432,6 +463,7 @@ func broadcast_received_inbound(db *DB, peer, entity, key string, sequence int64
 	}
 	last := min(shared, sequence-1)
 	db.exec("insert or ignore into received (sender, entity, key, last, seen) values (?, ?, ?, ?, 0)", peer, entity, key, last)
+	broadcast_pending_sweep(db, peer, entity, key)
 	return last
 }
 
@@ -1128,23 +1160,53 @@ func (b *broadcast_prepared) evict(recipients []string) {
 	}
 }
 
-// broadcast_replay_id is the message id of the replay of sequence on the stream
-// entity sends under key, to subscriber, from the user's app: the same each
-// time, so the queue holds one row for it however often it is asked for.
+// broadcast_replay_id names the replay of sequence on the stream entity sends
+// under key, to subscriber, from the user's app: the same each time, so the
+// queue holds one row for it however often it is asked for. It prefixes the
+// replay's message id (broadcast_replay_message) rather than being it.
 func broadcast_replay_id(user, app, subscriber, entity, key string, sequence int64) string {
 	sum := sha256.Sum256([]byte(strings.Join([]string{"broadcast replay", user, app, subscriber, entity, key, i64toa(sequence)}, "\x00")))
 	return hex.EncodeToString(sum[:16])
 }
 
+// broadcast_replay_message is the message id one resync's replay is sent
+// under: the replay's id with a part of its own, and the row any earlier
+// resync queued for the same replay is taken out of the queue. A receiver
+// answers an id it has already applied or refused from its record, for
+// seen_messages_ttl, without routing it: a replay sent each time under one id
+// that the receiver had buffered and then failed to drain, or refused once,
+// was a no-op for the eight hours after, and the stream behind it stalled.
+func broadcast_replay_message(replay string) string {
+	var part [8]byte
+	if _, err := rand.Read(part[:]); err != nil {
+		return uid()
+	}
+	// Every id of the replay sorts at or after its id and before the id
+	// followed by "g", since a part is lowercase hex; the id alone is a row
+	// queued before ids had parts. Best effort: a row the delete misses is one
+	// duplicate, which the receiver drops.
+	if queue := db_open("db/queue.db"); queue != nil {
+		if err := queue.exec_e("delete from queue where id>=? and id<?", replay, replay+"g"); err != nil {
+			debug("Broadcast replay %q: earlier rows not taken out of the queue: %v", replay, err)
+		}
+	}
+	return replay + hex.EncodeToString(part[:])
+}
+
 // broadcast_resync handles an inbound broadcast/resync event: content carries
 // {key, peer, after}, and each matching log row is re-emitted to the requester
-// via send_peer, applied in order by the gap wrapper at the receiver.
+// via send_peer, applied in order by the gap wrapper at the receiver. A
+// requester whose stream has no position yet adds start: it asks where its
+// reading starts, and is answered with a floor carrying it, the sequence after
+// which it reads, before the events from it. after is then the sequence before
+// the first event it holds, for an origin that does not answer a start.
 const broadcast_replay_limit = 100
 
 func (e *Event) broadcast_resync(a *App, av *AppVersion) error {
 	key, _ := e.content["key"].(string)
 	peer, _ := e.content["peer"].(string)
 	after := max(event_int64(e.content["after"]), 0)
+	asked, _ := e.content["start"].(bool)
 	if key == "" || peer == "" {
 		return fmt.Errorf("broadcast/resync requires key and peer")
 	}
@@ -1166,25 +1228,36 @@ func (e *Event) broadcast_resync(a *App, av *AppVersion) error {
 	}
 
 	// What the requester may read starts where it joined the stream: what was
-	// sent before is not its to replay, however far back it asks.
-	since := broadcast_subscribed_since(e.db, key, peer, e.from)
-	base := max(after, since)
+	// sent before is not its to replay, however far back it asks. A start not
+	// known (system_upgrade_5) is where the requester's first event put it,
+	// the point it asks after. A requester asking for its start has applied
+	// nothing, so is served from the start rather than from after.
+	start := broadcast_subscribed_since(e.db, key, peer, e.from)
+	if start < 0 {
+		start = after
+	}
+	base := max(after, start)
+	if asked {
+		base = start
+	}
 
 	// Floor signal: the first sequence above base the log still holds, or the
 	// head's successor when it holds none. Anything the request asks for below
 	// it is not served - before the requester joined (start), trimmed, or a hole
 	// - so say so, and the requester moves past it rather than waiting for
-	// events no replay will bring.
+	// events no replay will bring. A request for the start is always answered
+	// with one, carrying it, since the requester waits for it before applying
+	// anything.
 	floor := base + 1
 	if low := e.db.integer64("select coalesce(min(sequence), 0) from log where key=? and peer=? and sequence > ?", key, peer, base); low > 0 {
 		floor = low
 	} else if head := broadcast_head(e.db, key, peer); head > base {
 		floor = head + 1
 	}
-	if floor > after+1 {
+	if asked || floor > after+1 {
 		content := map[string]any{"key": key, "peer": peer, "floor": floor}
-		if since > after {
-			content["start"] = since
+		if asked || start > after {
+			content["start"] = start
 		}
 		m := message(e.to, e.from, e.service, "broadcast/floor")
 		m.FromApp = a.id
@@ -1221,10 +1294,10 @@ func (e *Event) broadcast_resync(a *App, av *AppVersion) error {
 		content[broadcast_content_sequence] = sequence
 
 		m := message(e.to, e.from, e.service, event_name)
-		// The same row each time the same subscriber is replayed the same event,
-		// so a request repeated replaces what an earlier one queued rather than
-		// adding to it: one queued row per subscriber and sequence at most.
-		m.ID = broadcast_replay_id(e.user.UID, a.id, e.from, e.to, key, sequence)
+		// A request repeated replaces what an earlier one queued rather than
+		// adding to it, one queued row per subscriber and sequence at most,
+		// under an id the receiver has not seen.
+		m.ID = broadcast_replay_message(broadcast_replay_id(e.user.UID, a.id, e.from, e.to, key, sequence))
 		m.FromApp = a.id
 		m.Services = services
 		m.content = content
@@ -1359,12 +1432,20 @@ func broadcast_skip_warn(user, app, peer, entity, key string, first, last int64)
 // watermark moves there and the app hears nothing. Past it, the sequences
 // below floor are gone from the origin's log, provably unfillable: skip them,
 // drain what chains on, and hand the app a broadcast/gap re-fetch.
+//
+// A floor is taken only as the answer to a resync this server asked of the
+// stream (broadcast_resync_answered), once: unasked, any sender could have its
+// stream's receivers skip and their apps re-fetch at the rate it sent floors.
+// A stream with no position when it asked starts at the floor's start; with
+// none, its origin answers no start (2.0.24 and before), and it starts where
+// its first event held put it, as receivers on those cores did.
 func (e *Event) broadcast_floor(a *App) error {
 	key, _ := e.content["key"].(string)
 	peer, _ := e.content["peer"].(string)
 	floor := event_int64(e.content["floor"])
+	_, started := e.content["start"]
 	start := min(event_int64(e.content["start"]), floor-1)
-	if key == "" || peer == "" || floor <= 1 {
+	if key == "" || peer == "" || floor < 1 {
 		return fmt.Errorf("broadcast/floor requires key, peer, and floor")
 	}
 	if peer != e.peer {
@@ -1372,8 +1453,23 @@ func (e *Event) broadcast_floor(a *App) error {
 		return fmt.Errorf("floor event must arrive from its own peer")
 	}
 	entity := e.from
+	request, asked := broadcast_resync_answered(e.user.UID, a.id, peer, entity, key)
+	if !asked {
+		debug("Event dropping broadcast/floor for (peer=%q, entity=%q, key=%q): no resync of it is outstanding", peer, entity, key)
+		return nil
+	}
 	moved := false
-	if start > broadcast_received_get(e.db, peer, entity, key) {
+	if !broadcast_received_anchored(e.db, peer, entity, key) {
+		anchor := request.after
+		if started {
+			anchor = start
+		} else if lowest := broadcast_pending_lowest(e.db, peer, entity, key); lowest > 0 {
+			anchor = min(anchor, lowest-1)
+		}
+		broadcast_advance_local(e.db, peer, entity, key, max(anchor, 0))
+		broadcast_pending_sweep(e.db, peer, entity, key)
+		moved = true
+	} else if started && start > broadcast_received_get(e.db, peer, entity, key) {
 		broadcast_advance_local(e.db, peer, entity, key, start)
 		broadcast_pending_sweep(e.db, peer, entity, key)
 		moved = true
@@ -1461,9 +1557,57 @@ func broadcast_resync_throttle(user, app, peer, entity, key string) bool {
 	return true
 }
 
-// broadcast_resync_sweep drops entries past the timeout. They are already
-// ignored by the throttle above, so this reclaims them rather than changing
-// any decision.
+// broadcast_resync_request is a resync this server asked of a stream: the
+// sequence it asked after, whether it asked where its reading starts, and
+// when. Kept apart from the throttle's flag, which an advance clears, so that
+// a floor still finds the request it answers when a live event lands first.
+type broadcast_resync_request struct {
+	after int64
+	start bool
+	asked int64
+}
+
+// broadcast_resync_expiry is how long a resync request may be answered. An
+// answer later than this is dropped, and the gap, still there, is asked again.
+const broadcast_resync_expiry = int64(3600)
+
+// broadcast_resync_requests holds the outstanding requests by
+// broadcast_stream_tag, bounded by broadcast_resync_maximum like the throttle
+// it is written beside. Guarded by broadcast_resync_lock.
+var broadcast_resync_requests = map[string]broadcast_resync_request{}
+
+// broadcast_resync_ask records a resync about to be asked of a stream, the
+// one before it replaced, and reports whether there was room to: one that
+// could not be recorded is not asked, since no answer to it would be taken.
+func broadcast_resync_ask(user, app, peer, entity, key string, after int64, start bool) bool {
+	broadcast_resync_lock.Lock()
+	defer broadcast_resync_lock.Unlock()
+	tag := broadcast_stream_tag(user, app, peer, entity, key)
+	if _, tracked := broadcast_resync_requests[tag]; !tracked && len(broadcast_resync_requests) >= broadcast_resync_maximum {
+		return false
+	}
+	broadcast_resync_requests[tag] = broadcast_resync_request{after: after, start: start, asked: now()}
+	return true
+}
+
+// broadcast_resync_answered takes the outstanding request of a stream that a
+// floor answers, if there is one: an origin sends at most one floor a request,
+// so a second, or one nothing asked for, finds none.
+func broadcast_resync_answered(user, app, peer, entity, key string) (broadcast_resync_request, bool) {
+	broadcast_resync_lock.Lock()
+	defer broadcast_resync_lock.Unlock()
+	tag := broadcast_stream_tag(user, app, peer, entity, key)
+	request, ok := broadcast_resync_requests[tag]
+	if !ok {
+		return request, false
+	}
+	delete(broadcast_resync_requests, tag)
+	return request, now()-request.asked <= broadcast_resync_expiry
+}
+
+// broadcast_resync_sweep drops throttle entries past the timeout, which the
+// throttle above already ignores, and requests past their expiry, which no
+// answer would find.
 func broadcast_resync_sweep() {
 	broadcast_resync_lock.Lock()
 	defer broadcast_resync_lock.Unlock()
@@ -1471,6 +1615,12 @@ func broadcast_resync_sweep() {
 	for tag, last := range broadcast_resync_inflight {
 		if last < cutoff {
 			delete(broadcast_resync_inflight, tag)
+		}
+	}
+	expired := now() - broadcast_resync_expiry
+	for tag, request := range broadcast_resync_requests {
+		if request.asked < expired {
+			delete(broadcast_resync_requests, tag)
 		}
 	}
 }
@@ -1500,12 +1650,29 @@ func broadcast_resync_jitter() time.Duration {
 	return time.Duration(int(buffer[0])<<8|int(buffer[1])) * time.Millisecond % broadcast_resync_jitter_maximum
 }
 
+// broadcast_resync_point is what a gap in the stream from entity on peer under
+// key asks a resync after, last being its watermark and sequence the event in
+// hand past the gap, and whether it asks where the stream starts: a stream
+// with no position asks its start, after the first event it holds.
+func broadcast_resync_point(db *DB, peer, entity, key string, last, sequence int64) (int64, bool) {
+	if broadcast_received_anchored(db, peer, entity, key) {
+		return last, false
+	}
+	after := sequence - 1
+	if lowest := broadcast_pending_lowest(db, peer, entity, key); lowest > 0 {
+		after = min(after, lowest-1)
+	}
+	return after, true
+}
+
 // broadcast_request_resync sends a fire-and-forget broadcast/resync to the
 // entity `to` that sends the stream, asking for replay of (key, peer) after
-// the receiver's current last. Called from the gap-detection wrapper in
-// events.go. peer is the originating libp2p host, matching e.peer on the
-// inbound event.
-func broadcast_request_resync(user *User, a *App, from, to, key, peer string, last int64) {
+// last, the receiver's watermark. start asks where the receiver's reading of
+// the stream starts, for a stream with no position yet; last is then the
+// sequence before the first event it holds. Called from the gap-detection
+// wrapper in events.go. peer is the originating libp2p host, matching e.peer
+// on the inbound event.
+func broadcast_request_resync(user *User, a *App, from, to, key, peer string, last int64, start bool) {
 	if user == nil || a == nil {
 		return
 	}
@@ -1517,6 +1684,9 @@ func broadcast_request_resync(user *User, a *App, from, to, key, peer string, la
 	// caller is already in a goroutine (events.go fires this with a
 	// `go` statement), so the sleep doesn't block the apply path.
 	time.Sleep(broadcast_resync_jitter())
+	if !broadcast_resync_ask(user.UID, a.id, peer, to, key, last, start) {
+		return
+	}
 	services := app_services(a, user)
 	service := ""
 	if len(services) > 0 {
@@ -1529,6 +1699,9 @@ func broadcast_request_resync(user *User, a *App, from, to, key, peer string, la
 		"key":   key,
 		"peer":  peer,
 		"after": last,
+	}
+	if start {
+		m.content["start"] = true
 	}
 	// The gap stays and is detected again, so a lost request is asked again.
 	// In a lane of its own, so it never waits behind the app's own events to

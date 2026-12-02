@@ -1465,7 +1465,7 @@ func db_app_system(u *User, app *App) *DB {
 }
 
 // db_system_steps are app.db's versioned steps.
-var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4}
+var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4, system_upgrade_5}
 
 // system_upgrade_4 takes out of an app.db laid by a 0.4.181-0.4.195 core, as
 // a backup exported by one brings it back, what those cores kept to version

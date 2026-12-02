@@ -69,6 +69,8 @@ func schema_app(t *testing.T, id, source string) (*App, *AppVersion, string) {
 	// lifecycle_test_app sets it.
 	if starlark_semaphore == nil {
 		starlark_semaphore = make(chan struct{}, 32)
+	}
+	if starlark_default_timeout == 0 {
 		starlark_default_timeout = 90 * time.Second
 	}
 	saved := dev_reload

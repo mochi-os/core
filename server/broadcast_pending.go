@@ -189,6 +189,22 @@ func broadcast_pending_next(db *DB, peer, entity, key string, sequence int64) *b
 	return &row
 }
 
+// broadcast_pending_lowest is the lowest sequence the stream holds buffered,
+// 0 for none.
+func broadcast_pending_lowest(db *DB, peer, entity, key string) int64 {
+	return db.integer64("select coalesce(min(sequence), 0) from pending where peer=? and source=? and key=?", peer, entity, key)
+}
+
+// broadcast_pending_replayed reports whether the stream holds sequence
+// buffered under a message id other than message. A live event is resent
+// under its own id; another id at a sequence already held is a replay, which
+// for a stream with no position answers the resync it asked: an origin that
+// replays without first saying where the subscriber starts answers no start.
+func broadcast_pending_replayed(db *DB, peer, entity, key string, sequence int64, message string) bool {
+	replayed, _ := db.exists("select 1 from pending where peer=? and source=? and key=? and sequence=? and message<>?", peer, entity, key, sequence, message)
+	return replayed
+}
+
 // broadcast_pending_delete removes one drained row. Caller deletes
 // only after the handler ran successfully and received was advanced.
 func broadcast_pending_delete(db *DB, peer, entity, key string, sequence int64) {
@@ -448,14 +464,17 @@ func broadcast_pending_gc(force bool) int {
 // broadcast_pending_gc_stream skips one stalled stream's unfillable gaps, on
 // its (user, app) worker, and reports whether its watermark moved. The
 // watermark is read again here: the stream may have moved on since the walk
-// classified it.
+// classified it. A stream with no position of its own takes the one its key
+// held before streams were told apart by their sender, as its next event
+// would (broadcast_received_inbound): from 0, rows buffered before that step
+// had the stream skip, and its app told it lost, what that position had seen.
 func broadcast_pending_gc_stream(u *User, a *App, s BroadcastStalledStream, cutoff int64, force bool) bool {
 	sysdb := db_app_system(u, a)
 	if sysdb == nil {
 		return false
 	}
 	defer sysdb.close()
-	start := broadcast_received_get(sysdb, s.Peer, s.Entity, s.Key)
+	start := broadcast_received_inbound(sysdb, s.Peer, s.Entity, s.Key, s.Minimum)
 	last := broadcast_pending_skip_stream(sysdb, s.User, s.App, s.Peer, s.Entity, s.Key, start, cutoff, force)
 	if last <= start {
 		return false

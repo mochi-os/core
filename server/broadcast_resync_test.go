@@ -9,6 +9,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,8 +39,18 @@ func resync_origin(t *testing.T, uid string) (*User, *App, *DB) {
 // subscriber, after after.
 func resync_request(t *testing.T, db *DB, user *User, a *App, subscriber, key string, after int64) {
 	t.Helper()
-	e := &Event{db: db, user: user, to: "origin", from: subscriber, peer: "peer-remote", service: "feeds", event: "broadcast/resync",
-		content: map[string]any{"key": key, "peer": net_id, "after": after}}
+	resync_ask(t, db, user, a, subscriber, key, after, false)
+}
+
+// resync_ask is resync_request from a subscriber that may be asking where its
+// reading starts.
+func resync_ask(t *testing.T, db *DB, user *User, a *App, subscriber, key string, after int64, start bool) {
+	t.Helper()
+	content := map[string]any{"key": key, "peer": net_id, "after": after}
+	if start {
+		content["start"] = true
+	}
+	e := &Event{db: db, user: user, to: "origin", from: subscriber, peer: "peer-remote", service: "feeds", event: "broadcast/resync", content: content}
 	if err := e.broadcast_resync(a, nil); err != nil {
 		t.Fatalf("broadcast_resync: %v", err)
 	}
@@ -179,6 +190,140 @@ func TestResyncFloorsAHoleInTheLog(t *testing.T) {
 	}
 }
 
+// TestResyncAnswersTheStartAskedFor: a subscriber with no position asks where
+// its reading starts, after the first event it holds, and is answered with a
+// floor carrying the start and the events from it, never what was sent before
+// it joined. A subscriber recorded before starts were kept (system_upgrade_5)
+// starts where its first event put it, the point it asks after: its 0 had it
+// replayed the stream from before it joined.
+func TestResyncAnswersTheStartAskedFor(t *testing.T) {
+	user, a, db := resync_origin(t, "u-resync-ask")
+	broadcast_subscribed_record(db, "chat", net_id, []string{"veteran"}, 1)
+	if err := system_upgrade_5(db); err != nil {
+		t.Fatalf("system_upgrade_5: %v", err)
+	}
+	if since := broadcast_subscribed_since(db, "chat", net_id, "veteran"); since != -1 {
+		t.Fatalf("CONTROL: a subscriber recorded before starts were kept starts at %d, want -1", since)
+	}
+	db.exec("insert into subscribed (key, peer, subscriber, updated, since) values ('chat', ?, 'founder', ?, 0)", net_id, now())
+	resync_log(t, db, "chat", 5)
+	broadcast_subscribed_add(db, "chat", net_id, "joiner")
+	resync_log(t, db, "chat", 2)
+	answer := func(subscriber string, after int64) ([]int64, []map[string]any) {
+		t.Helper()
+		resync_ask(t, db, user, a, subscriber, "chat", after, true)
+		return resync_queued(t, subscriber)
+	}
+
+	// The joiner holds 7; 6 was sent to it and is on its way.
+	replays, floors := answer("joiner", 6)
+	if !slices.Equal(replays, []int64{6, 7}) {
+		t.Errorf("THE POINT: the joiner was replayed %v, want what was sent after it joined: [6 7]", replays)
+	}
+	if len(floors) != 1 || row_int(floors[0], "floor") != 6 || row_int(floors[0], "start") != 5 {
+		t.Errorf("the joiner's answer: %v, want floor 6 start 5", floors)
+	}
+
+	replays, floors = answer("veteran", 6)
+	if !slices.Equal(replays, []int64{7}) {
+		t.Errorf("THE POINT: a subscriber from before starts were kept was replayed %v, want from the first event it holds: [7]", replays)
+	}
+	if len(floors) != 1 || row_int(floors[0], "start") != 6 {
+		t.Errorf("the veteran's answer: %v, want start 6", floors)
+	}
+
+	// Answered even with nothing to skip, so it knows to start at 0.
+	replays, floors = answer("founder", 6)
+	if !slices.Equal(replays, []int64{1, 2, 3, 4, 5, 6, 7}) {
+		t.Errorf("a subscriber from the stream's beginning was replayed %v, want all of it", replays)
+	}
+	if len(floors) != 1 {
+		t.Errorf("THE POINT: a request for the start with nothing to skip was answered with %d floors, want 1", len(floors))
+	} else if _, start := floors[0]["start"]; !start || row_int(floors[0], "start") != 0 {
+		t.Errorf("THE POINT: a start of 0 was not answered: %v", floors)
+	}
+
+	// Asking after its position, as one holding a watermark does, the
+	// veteran is served from it.
+	resync_log(t, db, "chat", 1)
+	resync_request(t, db, user, a, "veteran", "chat", 7)
+	if replays, _ := resync_queued(t, "veteran"); !slices.Contains(replays, 8) || slices.Contains(replays, 6) {
+		t.Errorf("the veteran asking after 7 was replayed %v", replays)
+	}
+}
+
+// TestResyncRequestAsksItsStart: a request from a stream with no position
+// says so, and every request is recorded for the floor that answers it.
+func TestResyncRequestAsksItsStart(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	t.Cleanup(broadcast_bounds_reset)
+	test_service(t, "askapp", "post", func(*Event) {})
+	from, _ := new_entity_keys(t)
+	user := user_owning_entity(from)
+	a := app_by_id("askapp")
+	if user == nil || a == nil {
+		t.Fatal("CONTROL: no user or app")
+	}
+
+	broadcast_request_resync(user, a, from, stream_test_recipient, "ask-key", stream_test_peer, 7, true)
+	row, _ := db_open("db/queue.db").row("select content from queue where event='broadcast/resync' and from_entity=?", from)
+	if row == nil {
+		t.Fatal("THE POINT: no resync request was queued")
+	}
+	var content map[string]any
+	raw, _ := row["content"].([]byte)
+	if text, ok := row["content"].(string); ok {
+		raw = []byte(text)
+	}
+	if err := cbor.Unmarshal(raw, &content); err != nil {
+		t.Fatalf("decoding the request: %v", err)
+	}
+	if asked, _ := content["start"].(bool); !asked || row_int(content, "after") != 7 {
+		t.Errorf("THE POINT: the request reads %v, want after 7 asking its start", content)
+	}
+	request, recorded := broadcast_resync_answered(user.UID, a.id, stream_test_peer, stream_test_recipient, "ask-key")
+	if !recorded || !request.start || request.after != 7 {
+		t.Errorf("THE POINT: the request was recorded as %+v (%v)", request, recorded)
+	}
+}
+
+// TestResyncReplaysUnderFreshIds: each resync's replay of an event is sent
+// under an id the receiver has not seen, while the queue still holds one row
+// for it. A receiver answers an id it has applied or refused from its record
+// for eight hours without routing it, so a replay it had buffered and then
+// failed to drain, sent again under the same id, was dropped each time.
+func TestResyncReplaysUnderFreshIds(t *testing.T) {
+	user, a, db := resync_origin(t, "u-resync-ids")
+	resync_log(t, db, "k1", 2)
+	broadcast_subscribed_record(db, "k1", net_id, []string{"member1"}, 1)
+	ids := func() map[string]bool {
+		t.Helper()
+		rows, _ := db_open("db/queue.db").rows("select id from queue where to_entity='member1' and event<>'broadcast/floor'")
+		found := map[string]bool{}
+		for _, row := range rows {
+			found[row_string(row, "id")] = true
+		}
+		return found
+	}
+
+	resync_request(t, db, user, a, "member1", "k1", 0)
+	first := ids()
+	resync_request(t, db, user, a, "member1", "k1", 0)
+	second := ids()
+	if len(first) != 2 || len(second) != 2 {
+		t.Fatalf("queued %d then %d rows for two events, want 2 each", len(first), len(second))
+	}
+	for id := range second {
+		if first[id] {
+			t.Errorf("THE POINT: a second resync replayed under the first's id %q", id)
+		}
+		if len(id) > id_length_maximum {
+			t.Errorf("a replay id of %d characters is past what a receiver takes", len(id))
+		}
+	}
+}
+
 // TestBroadcastLogAppendIsOneTransaction: a log row that cannot be written
 // leaves no sequence allocated, and the send that asked is refused before
 // anything is fanned out. A sequence allocated and never logged is a hole no
@@ -279,6 +424,44 @@ func TestBroadcastPendingGCSurvivesAFailingStream(t *testing.T) {
 	db := db_open(filepath.Join("users", "u-gc-panic", "gcpanicapp", "app.db"))
 	if last := broadcast_received_get(db, "peer1", "healthy", "healthy"); last != 12 {
 		t.Errorf("the healthy stream is at %d, want 12", last)
+	}
+}
+
+// TestBroadcastPendingGCTakesTheSharedPosition: a stream whose rows were
+// buffered before streams were told apart by their sender, and that has had no
+// event since, has no position of its own. The GC skips it from the position
+// its key held, as its next event would have it start: from 0, the app was
+// told it lost the whole stream up to its first held row.
+func TestBroadcastPendingGCTakesTheSharedPosition(t *testing.T) {
+	gc_worker_setup(t, "u-gc-shared", "gcsharedapp")
+	original := broadcast_pending_dispatch
+	defer func() { broadcast_pending_dispatch = original }()
+	broadcast_pending_dispatch = func(*broadcast_pending_row, *DB) bool { return true }
+	capture := log_captured(t)
+	rel := filepath.Join("users", "u-gc-shared", "gcsharedapp", "app.db")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(data_dir, rel)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	db := test_system_database(rel)
+	db.exec("insert into received (sender, entity, key, last) values ('peer1', 'chat-1', 'chat-1', 40)")
+	for _, sequence := range []int64{45, 47} {
+		db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values ('peer1', 'chat-1', ?, 'member', 'receiver', '', '', x'01', ?)", sequence, now()-10*86400)
+	}
+
+	if skipped := broadcast_pending_gc(false); skipped != 1 {
+		t.Fatalf("skipped %d gap(s), want 1", skipped)
+	}
+	reported := ""
+	for _, line := range capture.lines {
+		if strings.Contains(line, "skipped unfillable sequences") && strings.Contains(line, `entity="member"`) {
+			reported = line
+		}
+	}
+	if !strings.Contains(reported, "sequences 41..47") {
+		t.Errorf("THE POINT: the GC reported %q, want from the shared position, 41..47", reported)
+	}
+	if last := broadcast_received_get(db, "peer1", "member", "chat-1"); last != 47 {
+		t.Errorf("the stream is at %d, want 47", last)
 	}
 }
 

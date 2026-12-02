@@ -2225,6 +2225,8 @@ func visibility_test_app(t *testing.T, source string) *AppVersion {
 	// timeout (zero cancels instantly).
 	if starlark_semaphore == nil {
 		starlark_semaphore = make(chan struct{}, 32)
+	}
+	if starlark_default_timeout == 0 {
 		starlark_default_timeout = 90 * time.Second
 	}
 

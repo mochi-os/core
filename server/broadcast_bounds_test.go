@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// broadcast_bounds_reset empties both maps so a test starts from a known size.
+// broadcast_bounds_reset empties the maps so a test starts from a known size.
 func broadcast_bounds_reset() {
 	broadcast_stall_lock.Lock()
 	broadcast_stalls = map[string]*broadcast_stall{}
@@ -25,6 +25,7 @@ func broadcast_bounds_reset() {
 
 	broadcast_resync_lock.Lock()
 	broadcast_resync_inflight = map[string]int64{}
+	broadcast_resync_requests = map[string]broadcast_resync_request{}
 	broadcast_resync_lock.Unlock()
 }
 

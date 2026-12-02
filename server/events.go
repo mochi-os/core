@@ -413,9 +413,19 @@ func (e *Event) route() error {
 		// "apply" falls through: the in-order next event, or a fresh stream at
 		// seq 1 - see broadcast_inbound_class.
 		if action == "buffer" {
+			// A replay of an event a stream with no position holds answers
+			// its request for a start without one: it starts where the first
+			// event it holds put it - see broadcast_inbound_class.
+			if !broadcast_received_anchored(bdb, e.peer, e.from, bkey) && broadcast_pending_replayed(bdb, e.peer, e.from, bkey, bseq, e.message) {
+				debug("Broadcast stream (peer=%s, entity=%s, key=%s) replayed without a start; starting before its first held event", e.peer, e.from, bkey)
+				broadcast_advance_local(bdb, e.peer, e.from, bkey, broadcast_pending_lowest(bdb, e.peer, e.from, bkey)-1)
+				broadcast_acknowledge_watermark(bdb, e.user, a, e.to, e.from, bkey, e.peer)
+				return nil
+			}
+			after, start := broadcast_resync_point(bdb, e.peer, e.from, bkey, last, bseq)
 			debug("Broadcast gap seq=%d > last+1=%d for (peer=%s, entity=%s, key=%s); buffering + requesting resync", bseq, last+1, e.peer, e.from, bkey)
 			broadcast_stall_note(e.user.UID, a.id, e.peer, e.from, bkey, last, bseq)
-			go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last)
+			go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, after, start)
 			stored := broadcast_pending_insert(bdb, e.peer, bkey, bseq,
 				e.from, e.to, e.service, e.event, e.message, e.sender_app,
 				strings.Join(e.sender_services, ","),
@@ -439,6 +449,10 @@ func (e *Event) route() error {
 
 	if broadcast_check && handler_error == nil {
 		broadcast_advance_local(bdb, e.peer, e.from, bkey, bseq)
+		// A copy of this event held from when it was past a hole, whose drain
+		// failed, stays below the cursor once this one applies: the drain only
+		// deletes what it dispatches.
+		broadcast_pending_delete(bdb, e.peer, e.from, bkey, bseq)
 		// The watermark as the drain left it, which may be far past bseq.
 		broadcast_acknowledge_watermark(bdb, e.user, a, e.to, e.from, bkey, e.peer)
 		// This apply advanced the watermark but buffered rows remain above the new
@@ -446,7 +460,7 @@ func (e *Event) route() error {
 		// until the next live event trips the gap detector.
 		if last := broadcast_received_get(bdb, e.peer, e.from, bkey); last >= bseq {
 			if pending, _ := bdb.exists("select 1 from pending where peer=? and source=? and key=? and sequence > ? limit 1", e.peer, e.from, bkey, last); pending {
-				go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last)
+				go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last, false)
 			}
 		}
 	}

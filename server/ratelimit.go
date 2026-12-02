@@ -332,10 +332,31 @@ var (
 	// Broadcast fan-out, charged one per RECIPIENT: one mochi.broadcast.send
 	// becomes N wire messages and N queue rows. Separate from rate_limit_net_send
 	// so a fan-out cannot exhaust the app's direct-send budget; the minute window
-	// absorbs a backfill.
+	// absorbs a backfill. Keyed on the app and the user sending, so one account's
+	// fan-out to a large following does not refuse every other user of the app.
 	rate_limit_broadcast = &rate_limiter{
 		entries: make(map[string]*rate_limit_entry),
 		limit:   20000,
+		window:  60,
+	}
+
+	// The same per app, as a circuit breaker against a flood spread across many
+	// accounts. Far above any plausible honest minute, as rate_limit_stream_app
+	// is beside rate_limit_stream_client.
+	rate_limit_broadcast_app = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   10 * 20000,
+		window:  60,
+	}
+
+	// broadcast/resync requests an origin answers, per subscriber and stream:
+	// each rewrites up to broadcast_replay_limit replay rows. A requester asks
+	// again only once its watermark moves, so a catch-up of several rounds,
+	// with live events gapping between them, stays well below this; one over
+	// it waits out the requester's in-flight timeout and asks again.
+	rate_limit_broadcast_resync = &rate_limiter{
+		entries: make(map[string]*rate_limit_entry),
+		limit:   20,
 		window:  60,
 	}
 
@@ -1310,6 +1331,8 @@ func ratelimit_sweep() {
 	rate_limit_url.cleanup()
 	rate_limit_net_send.cleanup()
 	rate_limit_broadcast.cleanup()
+	rate_limit_broadcast_app.cleanup()
+	rate_limit_broadcast_resync.cleanup()
 	// Keyed on values a caller chooses, so the map grows from remote
 	// input until swept. rate_limit_stream_client is keyed on the app
 	// AND the client address, so its ceiling is the address space.

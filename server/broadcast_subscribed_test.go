@@ -22,7 +22,7 @@ func setup_subscribed_test(t *testing.T) *DB {
 func TestSubscribedGateRefusesNonSubscriber(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1", "member2"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1", "member2"}, 1)
 
 	if !broadcast_subscribed_allowed(db, "k1", "peerA", "member1") {
 		t.Error("a recorded subscriber was refused")
@@ -47,7 +47,7 @@ func TestSubscribedGateFailsOpenWhenUnrecorded(t *testing.T) {
 	}
 
 	// Table exists and another stream is recorded, but this one is not.
-	broadcast_subscribed_record(db, "other", "peerA", []string{"member1"})
+	broadcast_subscribed_record(db, "other", "peerA", []string{"member1"}, 1)
 	if !broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
 		t.Error("refused a request for a stream with no records of its own")
 	}
@@ -65,8 +65,8 @@ func TestSubscribedRecordUnions(t *testing.T) {
 	db := setup_subscribed_test(t)
 
 	// A sends, so the list omits A; then B sends, so it omits B.
-	broadcast_subscribed_record(db, "chat1", "peerA", []string{"B", "C"})
-	broadcast_subscribed_record(db, "chat1", "peerA", []string{"A", "C"})
+	broadcast_subscribed_record(db, "chat1", "peerA", []string{"B", "C"}, 1)
+	broadcast_subscribed_record(db, "chat1", "peerA", []string{"A", "C"}, 1)
 
 	for _, member := range []string{"A", "B", "C"} {
 		if !broadcast_subscribed_allowed(db, "chat1", "peerA", member) {
@@ -81,8 +81,8 @@ func TestSubscribedRecordUnions(t *testing.T) {
 func TestSubscribedScopedPerStream(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "chat1", "peerA", []string{"B"})
-	broadcast_subscribed_record(db, "chat1", "peerB", []string{"A"})
+	broadcast_subscribed_record(db, "chat1", "peerA", []string{"B"}, 1)
+	broadcast_subscribed_record(db, "chat1", "peerB", []string{"A"}, 1)
 
 	if !broadcast_subscribed_allowed(db, "chat1", "peerA", "B") {
 		t.Error("B refused on A's stream")
@@ -107,7 +107,7 @@ func TestSubscribedRecordExpires(t *testing.T) {
 	db.exec("insert into subscribed (key, peer, subscriber, updated) values (?, ?, ?, ?)", "k1", "peerA", "present", now())
 
 	// A send prunes the expired row and refreshes the active one.
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"present"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"present"}, 1)
 
 	if broadcast_subscribed_allowed(db, "k1", "peerA", "departed") {
 		t.Error("an expired record still granted access")
@@ -126,7 +126,7 @@ func TestSubscribedRecordRefreshes(t *testing.T) {
 	old := now() - broadcast_subscribed_age + 100
 	db.exec("insert into subscribed (key, peer, subscriber, updated) values (?, ?, ?, ?)", "k1", "peerA", "member1", old)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"}, 1)
 
 	row, _ := db.row("select updated from subscribed where key=? and peer=? and subscriber=?", "k1", "peerA", "member1")
 	if row == nil {
@@ -144,8 +144,8 @@ func TestSubscribedRecordRefreshes(t *testing.T) {
 func TestSubscribedRecordIgnoresEmpty(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{})
-	broadcast_subscribed_record(db, "k1", "peerA", nil)
+	broadcast_subscribed_record(db, "k1", "peerA", []string{}, 1)
+	broadcast_subscribed_record(db, "k1", "peerA", nil, 1)
 
 	if !broadcast_subscribed_allowed(db, "k1", "peerA", "anyone") {
 		t.Error("an empty subscriber list gated the stream against everyone")
@@ -158,9 +158,9 @@ func TestResyncRefusesNonSubscriber(t *testing.T) {
 	db := setup_subscribed_test(t)
 
 	for i := 0; i < 3; i++ {
-		broadcast_log_append(db, "k1", "peerA", "event/a", []byte(`{}`))
+		broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
 	}
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"}, 1)
 
 	// A refused resync returns cleanly without emitting anything. Sending
 	// would need a live peer, so the assertion here is that a stranger is
@@ -184,9 +184,9 @@ func TestAcknowledgeRefusesNonSubscriber(t *testing.T) {
 	db := setup_subscribed_test(t)
 
 	for i := 0; i < 5; i++ {
-		broadcast_log_append(db, "k1", "peerA", "event/a", []byte(`{}`))
+		broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
 	}
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"}, 1)
 
 	stranger := &Event{db: db, from: "stranger", content: map[string]any{
 		"key": "k1", "peer": "peerA", "sequence": int64(1),
@@ -216,7 +216,7 @@ func TestAcknowledgeRefusesNonSubscriber(t *testing.T) {
 func TestSubscribedRemoveRevokes(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"stays", "leaves"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"stays", "leaves"}, 1)
 
 	if !broadcast_subscribed_remove(db, "k1", "peerA", "leaves") {
 		t.Error("remove reported no record for a recorded subscriber")
@@ -248,9 +248,9 @@ func TestSubscribedRemoveDropsAckFloor(t *testing.T) {
 	db := setup_subscribed_test(t)
 
 	for i := 0; i < 6; i++ {
-		broadcast_log_append(db, "k1", "peerA", "event/a", []byte(`{}`))
+		broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
 	}
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"stays", "leaves"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"stays", "leaves"}, 1)
 	broadcast_acknowledged_table_create(db)
 	db.exec("insert into acknowledged (key, peer, subscriber, last) values ('k1', 'peerA', 'leaves', 2)")
 	db.exec("insert into acknowledged (key, peer, subscriber, last) values ('k1', 'peerA', 'stays', 5)")
@@ -278,8 +278,8 @@ func TestSubscribedRemoveDropsAckFloor(t *testing.T) {
 func TestSubscribedRemoveScopedToStream(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"})
-	broadcast_subscribed_record(db, "k1", "peerB", []string{"member1"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"member1"}, 1)
+	broadcast_subscribed_record(db, "k1", "peerB", []string{"member1"}, 1)
 
 	broadcast_subscribed_remove(db, "k1", "peerA", "member1")
 
@@ -298,7 +298,7 @@ func TestSubscribedAddRecordsWithoutSending(t *testing.T) {
 	db := setup_subscribed_test(t)
 
 	// The stream has sent, so it is gated, and the joiner was not a recipient.
-	broadcast_subscribed_record(db, "chat1", "peerA", []string{"existing"})
+	broadcast_subscribed_record(db, "chat1", "peerA", []string{"existing"}, 1)
 	if broadcast_subscribed_allowed(db, "chat1", "peerA", "joiner") {
 		t.Fatal("precondition: an unrecorded entity should be refused on a gated stream")
 	}
@@ -334,7 +334,7 @@ func TestSubscribedAddDoesNotGateAnUnsentStream(t *testing.T) {
 
 	// The first send marks the stream, and only then does the gate bite - with
 	// the previously-added joiner already inside it.
-	broadcast_subscribed_record(db, "chat1", "peerA", []string{"existing"})
+	broadcast_subscribed_record(db, "chat1", "peerA", []string{"existing"}, 1)
 	if !broadcast_subscribed_allowed(db, "chat1", "peerA", "joiner") {
 		t.Error("the joiner recorded before the first send lost access at the send")
 	}
@@ -348,14 +348,14 @@ func TestSubscribedAddDoesNotGateAnUnsentStream(t *testing.T) {
 func TestSubscribedRecordSkipsFreshRows(t *testing.T) {
 	db := setup_subscribed_test(t)
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"a", "b"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"a", "b"}, 1)
 	row, _ := db.row("select updated from subscribed where key=? and peer=? and subscriber=?", "k1", "peerA", "a")
 	first, _ := row["updated"].(int64)
 
 	// Age one row past the refresh window; leave the other fresh.
 	db.exec("update subscribed set updated=? where key=? and peer=? and subscriber=?", first-broadcast_subscribed_refresh-1, "k1", "peerA", "a")
 
-	broadcast_subscribed_record(db, "k1", "peerA", []string{"a", "b"})
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"a", "b"}, 1)
 
 	stale, _ := db.row("select updated from subscribed where key=? and peer=? and subscriber=?", "k1", "peerA", "a")
 	refreshed, _ := stale["updated"].(int64)

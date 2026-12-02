@@ -71,13 +71,38 @@ type reply_target interface {
 // the owner of the frame's target as the dispatcher resolved it (target_resolve,
 // with the frame's To set to the entity id), nil for no target, so Event.route
 // does not look it up again. `marked` says the frame holds a dedup record
-// (message_begin) that its outcome settles.
+// (message_begin) that its outcome settles. A frame with a `task` carries no
+// message: the worker runs the task in its place (worker_task).
 type worker_frame struct {
 	frame  *Frame
 	peer   string
 	user   *User
 	reply  reply_target
 	marked bool
+	task   func()
+}
+
+// worker_task runs task on the (user, app) worker, after the frames already in
+// its inbox, so it never runs beside a handler of the same user and app, and
+// under the worker's recovery, so a panic in it costs the task and not the
+// process. It waits for the task for up to timeout, and reports whether it
+// finished, a panic included: false when no worker could take it or it was
+// still waiting or running at the timeout, in which case it runs when reached.
+func worker_task(user, app string, timeout time.Duration, task func()) bool {
+	done := make(chan struct{})
+	wf := &worker_frame{task: func() {
+		defer close(done)
+		task()
+	}}
+	if !worker_dispatch(user, app, wf) {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // user_app_key keys the per-host worker registry: the user's UID and the id of
@@ -285,6 +310,10 @@ func frame_segment_stream(data []byte) *Stream {
 // fields, routes it via e.route(), and signals completion via wf.reply. The
 // receiver has already decompressed a remote frame's data (dispatch_message).
 func (w *app_worker) handle(wf *worker_frame) {
+	if wf.task != nil {
+		guard(fmt.Sprintf("worker (%s,%s) task", w.user, w.app), nil, wf.task)
+		return
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			warn("Worker (%s,%s): handler panic for %q: %v\n%s",

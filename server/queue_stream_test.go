@@ -1159,7 +1159,7 @@ func TestStreamControlLane(t *testing.T) {
 	key := "lane-" + uid()
 	broadcast_request_resync(user, a, from, stream_test_recipient, key, stream_test_peer, 3)
 	broadcast_acknowledge_enqueue(user.UID, a.id, from, stream_test_recipient, key, stream_test_peer, 4)
-	broadcast_acknowledge_flush(user.UID + "|" + key + "|" + stream_test_peer)
+	broadcast_acknowledge_flush(broadcast_stream_tag(user.UID, a.id, stream_test_peer, stream_test_recipient, key) + "|" + from)
 	for _, event := range []string{"broadcast/resync", "broadcast/acknowledge"} {
 		if priority := db.integer("select priority from queue where event=?", event); priority != priority_control {
 			t.Errorf("THE POINT: %s was queued in lane %d; want the control lane, %d", event, priority, priority_control)

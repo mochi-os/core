@@ -96,7 +96,7 @@ func entry_delete_signable(entity, peer string, time int64) ([]byte, error) {
 }
 
 // entry_store is the single gate every received row passes through —
-// live publish and sync alike: validate fields, verify both signatures,
+// live publish and sync alike: validate fields, verify the signature,
 // apply the ordering rules, upsert. Returns whether the row was stored.
 func entry_store(en *Entry, source string) bool {
 	if !valid(en.Entity, "entity") || !valid(en.Name, "display") || !valid(en.Class, "constant") || !valid(en.Data, "text") {

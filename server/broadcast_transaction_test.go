@@ -49,8 +49,12 @@ func transaction_broadcast_setup(t *testing.T) (*User, *App, string) {
 		t.Fatal("no system database")
 	}
 	system.close()
-	rate_limit_broadcast.reset(app.id)
-	t.Cleanup(func() { rate_limit_broadcast.reset(app.id) })
+	rate_limit_broadcast.reset(app.id + "/" + user.UID)
+	rate_limit_broadcast_app.reset(app.id)
+	t.Cleanup(func() {
+		rate_limit_broadcast.reset(app.id + "/" + user.UID)
+		rate_limit_broadcast_app.reset(app.id)
+	})
 
 	// A fan-out opens a Sender for each peer it queued rows for, in the
 	// background; no peer is reachable here.
@@ -251,7 +255,7 @@ func TestTransactionBroadcastRefusalRaisesAtTheCall(t *testing.T) {
 		t.Fatalf("a broadcast within budget was refused: %v", err)
 	}
 
-	rate_limit_broadcast.spend(app.id, rate_limit_broadcast.limit)
+	rate_limit_broadcast.spend(app.id+"/"+user.UID, rate_limit_broadcast.limit)
 	second, refused := transaction_broadcast_pinned(t)
 	err := transaction_broadcast_call(thread, h, "broadcast", transaction_broadcast_arguments(feed, feed, "post/second", refused))
 	if err == nil {

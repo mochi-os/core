@@ -275,8 +275,8 @@ func webpush_mark_delivered(u *User, endpoint, event_id string) {
 	db.exec("delete from webpush_delivered where ts < ?", ts-webpush_dedup_ttl)
 }
 
-// webpush_dedup_db opens the per-user notifications DB and lazily
-// creates the webpush_delivered table.
+// webpush_dedup_db opens the per-user notifications DB, which holds the
+// webpush_delivered table its versioned steps lay (notifications_upgrade_1).
 func webpush_dedup_db(u *User) *DB {
 	return db_user(u, "notifications") // handle-ok: returned to the caller, which closes it
 }

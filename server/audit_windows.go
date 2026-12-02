@@ -143,9 +143,9 @@ func audit_message_rejected(from string, reason string) {
 
 // audit_broadcast_pending_purged logs a skipped-gap broadcast GC
 // event. See the Linux counterpart for the field set.
-func audit_broadcast_pending_purged(user, app, peer, key string, from_seq, to_seq, gap_size int64) {
-	audit_write("OPS", fmt.Sprintf("broadcast_pending_purged user=%s app=%s peer=%s key=%s from_sequence=%d to_sequence=%d gap=%d",
-		audit_value(user), audit_value(app), audit_value(peer), audit_value(key), from_seq, to_seq, gap_size))
+func audit_broadcast_pending_purged(user, app, peer, entity, key string, from_seq, to_seq, gap_size int64) {
+	audit_write("OPS", fmt.Sprintf("broadcast_pending_purged user=%s app=%s peer=%s entity=%s key=%s from_sequence=%d to_sequence=%d gap=%d",
+		audit_value(user), audit_value(app), audit_value(peer), audit_value(entity), audit_value(key), from_seq, to_seq, gap_size))
 }
 
 // audit_key_generated logs key generation events

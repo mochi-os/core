@@ -40,43 +40,51 @@ func TestBroadcastSkipEscalation(t *testing.T) {
 	}
 
 	// First skip: recorded, no recurrence warn.
-	broadcast_skip_warn("u-skip", "feeds", "p1", "k1", 2, 3)
-	if r := record("u-skip|feeds|p1|k1"); r.warned != 0 {
+	stream := broadcast_stream_tag("u-skip", "feeds", "p1", "e1", "k1")
+	broadcast_skip_warn("u-skip", "feeds", "p1", "e1", "k1", 2, 3)
+	if r := record(stream); r.warned != 0 {
 		t.Fatal("a first skip must not warn")
 	}
 
 	// A repeat inside the recurrence window warns.
-	broadcast_skip_warn("u-skip", "feeds", "p1", "k1", 4, 5)
-	first := record("u-skip|feeds|p1|k1").warned
+	broadcast_skip_warn("u-skip", "feeds", "p1", "e1", "k1", 4, 5)
+	first := record(stream).warned
 	if first == 0 {
 		t.Fatal("a repeat skip inside the recurrence window must warn")
 	}
 
 	// Same-day repeats keep the stamp: one recurrence warn per day.
-	broadcast_skip_warn("u-skip", "feeds", "p1", "k1", 6, 7)
-	if record("u-skip|feeds|p1|k1").warned != first {
+	broadcast_skip_warn("u-skip", "feeds", "p1", "e1", "k1", 6, 7)
+	if record(stream).warned != first {
 		t.Error("recurrence warn must throttle to one per day")
 	}
 
+	// Another sender of the same key on the same peer is its own stream: its
+	// first skip is not a recurrence of the first sender's.
+	broadcast_skip_warn("u-skip", "feeds", "p1", "e2", "k1", 2, 3)
+	if r := record(broadcast_stream_tag("u-skip", "feeds", "p1", "e2", "k1")); r.warned != 0 {
+		t.Error("a second sender's first skip warned as a recurrence of the first sender's")
+	}
+
 	// A prior skip past the recurrence window does not escalate.
-	stale := "u-skip|feeds|p2|k2"
+	stale := broadcast_stream_tag("u-skip", "feeds", "p2", "e2", "k2")
 	broadcast_skip_state.Store(stale, broadcast_skip_record{last: now() - broadcast_skip_recurrence - 10})
-	broadcast_skip_warn("u-skip", "feeds", "p2", "k2", 2, 2)
+	broadcast_skip_warn("u-skip", "feeds", "p2", "e2", "k2", 2, 2)
 	if record(stale).warned != 0 {
 		t.Error("a skip after the recurrence window must not warn")
 	}
 
-	// Breadth: a third distinct stream within a day trips the aggregate.
+	// Breadth: a further distinct stream within a day trips the aggregate.
 	broadcast_skip_breadth_warned.Delete("breadth")
-	broadcast_skip_warn("u-skip", "feeds", "p3", "k3", 2, 2)
+	broadcast_skip_warn("u-skip", "feeds", "p3", "e3", "k3", 2, 2)
 	if _, ok := broadcast_skip_breadth_warned.Load("breadth"); !ok {
 		t.Fatal("breadth threshold must warn")
 	}
 
 	// Records older than the recurrence window are pruned in passing.
-	dead := "u-skip|feeds|p4|k4"
+	dead := broadcast_stream_tag("u-skip", "feeds", "p4", "e4", "k4")
 	broadcast_skip_state.Store(dead, broadcast_skip_record{last: now() - broadcast_skip_recurrence - 10})
-	broadcast_skip_warn("u-skip", "feeds", "p5", "k5", 2, 2)
+	broadcast_skip_warn("u-skip", "feeds", "p5", "e5", "k5", 2, 2)
 	if _, ok := broadcast_skip_state.Load(dead); ok {
 		t.Error("stale records must be pruned")
 	}
@@ -100,10 +108,10 @@ func TestBroadcastPendingSkipStreamConverges(t *testing.T) {
 	db := db_open(rel)
 	// Add more buffered rows with holes between them: 10 (staged), 12, 15, 16, 20.
 	for _, seq := range []int64{12, 15, 16, 20} {
-		db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values ('peer1', 'key1', ?, '', '', '', '', x'01', ?)", seq, now()-1000)
+		db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values ('peer1', 'key1', ?, 'key1', '', '', '', x'01', ?)", seq, now()-1000)
 	}
 
-	last := broadcast_pending_skip_stream(db, "u1", "appA", "peer1", "key1", 5, now()-10, false)
+	last := broadcast_pending_skip_stream(db, "u1", "appA", "peer1", "key1", "key1", 5, now()-10, false)
 	if last != 20 {
 		t.Errorf("converged watermark: got %d, want 20", last)
 	}
@@ -129,13 +137,13 @@ func TestBroadcastPendingSkipStreamRespectsAge(t *testing.T) {
 
 	// Cutoff is in the past; the staged row was received just now, so the
 	// hole is too young to skip.
-	last := broadcast_pending_skip_stream(db, "u2", "appA", "peer1", "key1", 5, now()-3600, false)
+	last := broadcast_pending_skip_stream(db, "u2", "appA", "peer1", "key1", "key1", 5, now()-3600, false)
 	if last != 5 {
 		t.Errorf("young hole must not skip: got %d, want 5", last)
 	}
 
 	// force bypasses the age gate.
-	last = broadcast_pending_skip_stream(db, "u2", "appA", "peer1", "key1", 5, now()-3600, true)
+	last = broadcast_pending_skip_stream(db, "u2", "appA", "peer1", "key1", "key1", 5, now()-3600, true)
 	if last != 10 {
 		t.Errorf("force skip: got %d, want 10", last)
 	}
@@ -258,12 +266,14 @@ func TestBroadcastLogAgeTrimWarnsOnlyForReachable(t *testing.T) {
 // refused (only the origin is authoritative about its own log).
 func TestBroadcastFloorSkips(t *testing.T) {
 	setup_broadcast_pending_gc_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
 
 	rel := stage_stalled_stream(t, "u4", "appA", "peer1", "key1", 5, 100, 1, now()-1000)
 	db := db_open(rel)
 
 	e := &Event{
-		from:    "subscriber-entity",
+		from:    "key1",
+		to:      "receiver",
 		peer:    "peer1",
 		user:    &User{UID: "u4"},
 		db:      db,
@@ -272,13 +282,13 @@ func TestBroadcastFloorSkips(t *testing.T) {
 	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
 		t.Fatalf("broadcast_floor: %v", err)
 	}
-	if last := broadcast_received_get(db, "peer1", "key1"); last != 49 {
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
 		t.Errorf("watermark after floor skip: got %d, want 49", last)
 	}
 
 	// A floor event arriving from a different peer than it names is refused.
 	forged := &Event{
-		from:    "subscriber-entity",
+		from:    "key1",
 		peer:    "peer2",
 		user:    &User{UID: "u4"},
 		db:      db,
@@ -287,7 +297,7 @@ func TestBroadcastFloorSkips(t *testing.T) {
 	if err := forged.broadcast_floor(&App{id: "appA"}); err == nil {
 		t.Error("floor event from a mismatched peer must be refused")
 	}
-	if last := broadcast_received_get(db, "peer1", "key1"); last != 49 {
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
 		t.Errorf("watermark after forged floor: got %d, want 49 (unchanged)", last)
 	}
 
@@ -296,7 +306,7 @@ func TestBroadcastFloorSkips(t *testing.T) {
 	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
 		t.Fatalf("broadcast_floor below watermark: %v", err)
 	}
-	if last := broadcast_received_get(db, "peer1", "key1"); last != 49 {
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 49 {
 		t.Errorf("watermark after stale floor: got %d, want 49 (unchanged)", last)
 	}
 
@@ -309,5 +319,122 @@ func TestBroadcastFloorSkips(t *testing.T) {
 	}
 	if n := db.integer("select count(*) from pending where peer='peer1' and key='key1'"); n != 0 {
 		t.Errorf("floor skip must sweep below-cursor pending rows; %d remain", n)
+	}
+}
+
+// TestBroadcastFloorKeepsTheEventAtTheFloor: the floor skips what the origin
+// no longer holds and nothing else. The event buffered at the floor itself is
+// applied by the drain behind the skip, and the stream applies what follows:
+// a skip that advanced to the floor, or swept before draining, would throw it
+// away with the span and leave a watermark that looks healed.
+func TestBroadcastFloorKeepsTheEventAtTheFloor(t *testing.T) {
+	setup_broadcast_pending_gc_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	original := broadcast_pending_dispatch
+	defer func() { broadcast_pending_dispatch = original }()
+	var applied []int64
+	broadcast_pending_dispatch = func(row *broadcast_pending_row, _ *DB) bool {
+		applied = append(applied, row.Sequence)
+		return true
+	}
+
+	// Watermark 1; sequence 4 buffered; 2 and 3 are gone from the origin.
+	rel := stage_stalled_stream(t, "u7", "appA", "peer1", "key1", 1, 4, 1, now())
+	db := db_open(rel)
+	e := &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u7"}, db: db,
+		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(4)}}
+	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+		t.Fatalf("broadcast_floor: %v", err)
+	}
+	if len(applied) != 1 || applied[0] != 4 {
+		t.Errorf("THE POINT: the event buffered at the floor was not applied: %v", applied)
+	}
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 4 {
+		t.Errorf("watermark after the floor: %d, want 4", last)
+	}
+	if n := broadcast_pending_count(db, "peer1", "key1", "key1"); n != 0 {
+		t.Errorf("%d row(s) left buffered after the floor", n)
+	}
+	// The skip and the drain behind it are acknowledged at the watermark they
+	// left, as an applied event's are: unacknowledged, the origin's log kept
+	// rows for this subscriber past their trim.
+	broadcast_acknowledge_lock.Lock()
+	pending := broadcast_acknowledge_pending_map[broadcast_stream_tag("u7", "appA", "peer1", "key1", "key1")+"|receiver"]
+	broadcast_acknowledge_lock.Unlock()
+	if pending == nil || pending.sequence != 4 {
+		t.Errorf("THE POINT: the floor's skip was not acknowledged at the drained watermark 4: %+v", pending)
+	}
+}
+
+// TestBroadcastFloorMovesOnlyItsSendersStream: a floor speaks for the stream
+// of the entity that sends it and no other. A second user on the stream
+// owner's server, or a second member of a chat there, sending a floor from
+// its own entity under the owner's key cannot move the owner's watermark.
+func TestBroadcastFloorMovesOnlyItsSendersStream(t *testing.T) {
+	setup_broadcast_pending_gc_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	rel := stage_stalled_stream(t, "u5", "appA", "peer1", "key1", 5, 100, 1, now())
+	db := db_open(rel)
+
+	tenant := &Event{from: "tenant", to: "receiver", peer: "peer1", user: &User{UID: "u5"}, db: db,
+		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(1000000000000)}}
+	if err := tenant.broadcast_floor(&App{id: "appA"}); err != nil {
+		t.Fatalf("broadcast_floor: %v", err)
+	}
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 5 {
+		t.Errorf("THE POINT: a co-tenant's floor moved the owner's watermark to %d, want 5", last)
+	}
+	if n := broadcast_pending_count(db, "peer1", "key1", "key1"); n != 1 {
+		t.Errorf("THE POINT: a co-tenant's floor swept %d of the owner's buffered rows", 1-n)
+	}
+	if last := broadcast_received_get(db, "peer1", "tenant", "key1"); last != 1000000000000-1 {
+		t.Errorf("the co-tenant's own stream is at %d, want its floor's predecessor", last)
+	}
+}
+
+// TestBroadcastFloorStartIsSilent: a floor carrying start, the point a
+// subscriber's reading of a stream begins, moves the watermark there without
+// telling the app anything was lost - nothing was, the span was never its to
+// have - while a span past start that the log no longer holds is still a gap.
+func TestBroadcastFloorStartIsSilent(t *testing.T) {
+	setup_broadcast_pending_gc_test(t)
+	t.Cleanup(broadcast_acknowledge_reset_for_test)
+	original := broadcast_pending_dispatch
+	defer func() { broadcast_pending_dispatch = original }()
+	broadcast_pending_dispatch = func(row *broadcast_pending_row, _ *DB) bool { return true }
+	capture := log_captured(t)
+
+	rel := stage_stalled_stream(t, "u6", "appA", "peer1", "key1", 0, 41, 1, now())
+	db := db_open(rel)
+	e := &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u6"}, db: db,
+		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(41), "start": int64(40)}}
+	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+		t.Fatalf("broadcast_floor: %v", err)
+	}
+	if last := broadcast_received_get(db, "peer1", "key1", "key1"); last != 41 {
+		t.Errorf("watermark after a start: %d, want 41 (40, then the buffered 41 drained)", last)
+	}
+	for _, line := range capture.lines {
+		if strings.Contains(line, "skipped unfillable") {
+			t.Errorf("THE POINT: a start was reported as a lost span: %s", line)
+		}
+	}
+
+	// Past start, a span the log no longer holds is lost, and said to be.
+	rel = stage_stalled_stream(t, "u8", "appA", "peer1", "key1", 0, 61, 1, now())
+	db = db_open(rel)
+	e = &Event{from: "key1", to: "receiver", peer: "peer1", user: &User{UID: "u8"}, db: db,
+		content: map[string]any{"key": "key1", "peer": "peer1", "floor": int64(61), "start": int64(40)}}
+	if err := e.broadcast_floor(&App{id: "appA"}); err != nil {
+		t.Fatalf("broadcast_floor: %v", err)
+	}
+	reported := false
+	for _, line := range capture.lines {
+		if strings.Contains(line, "skipped unfillable sequences 41..60") {
+			reported = true
+		}
+	}
+	if !reported {
+		t.Error("a span past start the log no longer holds was not reported as lost")
 	}
 }

@@ -74,12 +74,12 @@ func TestBroadcastPendingRenamesLegacyColumn(t *testing.T) {
 	}
 }
 
-// TestBroadcastPendingInsertAndCount confirms the table is created
-// lazily and rows accumulate per (peer, key).
+// TestBroadcastPendingInsertAndCount confirms rows accumulate per stream:
+// peer, sending entity and key.
 func TestBroadcastPendingInsertAndCount(t *testing.T) {
 	db := setup_broadcast_pending_test(t)
 
-	if got := broadcast_pending_count(db, "p", "k"); got != 0 {
+	if got := broadcast_pending_count(db, "p", "src", "k"); got != 0 {
 		t.Errorf("pre-insert count: got %d, want 0", got)
 	}
 	for seq := int64(5); seq <= 7; seq++ {
@@ -87,21 +87,21 @@ func TestBroadcastPendingInsertAndCount(t *testing.T) {
 			t.Errorf("insert seq=%d returned false", seq)
 		}
 	}
-	if got := broadcast_pending_count(db, "p", "k"); got != 3 {
+	if got := broadcast_pending_count(db, "p", "src", "k"); got != 3 {
 		t.Errorf("post-insert count: got %d, want 3", got)
 	}
-	// Separate (peer, key) tuples track independently.
+	// Separate streams track independently.
 	broadcast_pending_insert(db, "p", "other-key", 1, "src", "dst", "svc", "ev", "", "", "", []byte{})
-	if got := broadcast_pending_count(db, "p", "k"); got != 3 {
+	if got := broadcast_pending_count(db, "p", "src", "k"); got != 3 {
 		t.Errorf("count for k after other-key insert: got %d, want 3", got)
 	}
-	if got := broadcast_pending_count(db, "p", "other-key"); got != 1 {
+	if got := broadcast_pending_count(db, "p", "src", "other-key"); got != 1 {
 		t.Errorf("count for other-key: got %d, want 1", got)
 	}
 }
 
 // TestBroadcastPendingDuplicateIgnored validates the INSERT OR IGNORE
-// semantics: re-inserting the same (peer, key, sequence) is a no-op.
+// semantics: re-inserting the same stream's sequence is a no-op.
 // Important so a flapping subscriber that re-receives the same seq
 // during a resync round-trip doesn't grow the buffer per delivery.
 func TestBroadcastPendingDuplicateIgnored(t *testing.T) {
@@ -109,12 +109,12 @@ func TestBroadcastPendingDuplicateIgnored(t *testing.T) {
 
 	broadcast_pending_insert(db, "p", "k", 5, "src", "dst", "svc", "ev", "", "", "", []byte{1})
 	broadcast_pending_insert(db, "p", "k", 5, "src", "dst", "svc", "ev", "", "", "", []byte{2})
-	if got := broadcast_pending_count(db, "p", "k"); got != 1 {
+	if got := broadcast_pending_count(db, "p", "src", "k"); got != 1 {
 		t.Errorf("duplicate insert produced %d rows, want 1", got)
 	}
 	// The original content survives - the INSERT OR IGNORE doesn't
 	// overwrite. Either side's data is a valid copy of the event.
-	row := broadcast_pending_next(db, "p", "k", 5)
+	row := broadcast_pending_next(db, "p", "src", "k", 5)
 	if row == nil {
 		t.Fatal("readback row missing")
 	}
@@ -148,7 +148,7 @@ func TestBroadcastPendingDrainChainAppliesInOrder(t *testing.T) {
 	// Simulate seq=1 arriving and applying cleanly (this is what the
 	// gap-fill resync reply would do): advance received to 1. The
 	// drain inside broadcast_advance_local picks up 2, 3, 4 in order.
-	broadcast_advance_local(db, "p", "k", 1)
+	broadcast_advance_local(db, "p", "", "k", 1)
 
 	if got, want := len(applied), 3; got != want {
 		t.Fatalf("dispatch fired %d times, want %d (applied=%v)", got, want, applied)
@@ -160,11 +160,11 @@ func TestBroadcastPendingDrainChainAppliesInOrder(t *testing.T) {
 	}
 
 	// received.last must be at the last drained seq.
-	if got := broadcast_received_get(db, "p", "k"); got != 4 {
+	if got := broadcast_received_get(db, "p", "", "k"); got != 4 {
 		t.Errorf("received.last after drain: got %d, want 4", got)
 	}
 	// Buffer must be empty.
-	if got := broadcast_pending_count(db, "p", "k"); got != 0 {
+	if got := broadcast_pending_count(db, "p", "", "k"); got != 0 {
 		t.Errorf("buffer count after drain: got %d, want 0", got)
 	}
 }
@@ -187,15 +187,15 @@ func TestBroadcastPendingDrainStopsAtGap(t *testing.T) {
 	broadcast_pending_insert(db, "p", "k", 2, "", "", "", "", "", "", "", []byte{})
 	broadcast_pending_insert(db, "p", "k", 4, "", "", "", "", "", "", "", []byte{})
 
-	broadcast_advance_local(db, "p", "k", 1)
+	broadcast_advance_local(db, "p", "", "k", 1)
 
 	if len(applied) != 1 || applied[0] != 2 {
 		t.Errorf("drain past gap: applied=%v, want [2]", applied)
 	}
-	if got := broadcast_received_get(db, "p", "k"); got != 2 {
+	if got := broadcast_received_get(db, "p", "", "k"); got != 2 {
 		t.Errorf("received.last: got %d, want 2 (stop at gap)", got)
 	}
-	if got := broadcast_pending_count(db, "p", "k"); got != 1 {
+	if got := broadcast_pending_count(db, "p", "", "k"); got != 1 {
 		t.Errorf("buffer count: got %d, want 1 (seq=4 still pending)", got)
 	}
 }
@@ -214,12 +214,12 @@ func TestBroadcastPendingDrainHaltsOnDispatchFailure(t *testing.T) {
 
 	broadcast_pending_insert(db, "p", "k", 2, "", "", "", "", "", "", "", []byte{})
 
-	broadcast_advance_local(db, "p", "k", 1)
+	broadcast_advance_local(db, "p", "", "k", 1)
 
-	if got := broadcast_pending_count(db, "p", "k"); got != 1 {
+	if got := broadcast_pending_count(db, "p", "", "k"); got != 1 {
 		t.Errorf("buffer count after failed drain: got %d, want 1 (row stays)", got)
 	}
-	if got := broadcast_received_get(db, "p", "k"); got != 1 {
+	if got := broadcast_received_get(db, "p", "", "k"); got != 1 {
 		t.Errorf("received.last after failed drain: got %d, want 1 (no advance past failure)", got)
 	}
 }
@@ -240,7 +240,7 @@ func TestBroadcastPendingCapEnforced(t *testing.T) {
 			t.Errorf("insert seq=%d returned false (well below cap=%d)", seq, broadcast_pending_maximum)
 		}
 	}
-	if got := broadcast_pending_count(db, "p", "k"); got != 5 {
+	if got := broadcast_pending_count(db, "p", "", "k"); got != 5 {
 		t.Errorf("after 5 inserts: got %d, want 5", got)
 	}
 }
@@ -257,9 +257,9 @@ func setup_broadcast_pending_gc_test(t *testing.T) string {
 }
 
 // stage_stalled_stream creates a per-app DB at users/<uid>/<app>/app.db
-// in the current data_dir, populates pending + received so the
-// (peer, key) stream looks stuck: received.last < min(pending.seq) - 1.
-// Returns the relative db path the GC walker would use.
+// in the current data_dir, populates pending + received so the stream the
+// key's own entity sends from peer looks stuck: received.last <
+// min(pending.seq) - 1. Returns the relative db path the GC walker would use.
 func stage_stalled_stream(t *testing.T, uid, app, peer, key string, last, minimum_pending, count int64, oldest int64) string {
 	t.Helper()
 	rel := filepath.Join("users", uid, app, "app.db")
@@ -267,18 +267,16 @@ func stage_stalled_stream(t *testing.T, uid, app, peer, key string, last, minimu
 	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	db := db_open(rel)
+	db := test_system_database(rel)
 	if db == nil {
 		t.Fatal("db_open")
 	}
-	broadcast_pending_table_create(db)
-	broadcast_received_table_create(db)
-	db.exec("insert into received (sender, key, last) values (?, ?, ?)", peer, key, last)
+	db.exec("insert into received (sender, entity, key, last) values (?, ?, ?, ?)", peer, key, key, last)
 	for i := int64(0); i < count; i++ {
 		db.exec(`insert into pending
 			(peer, key, sequence, source, target, service, event, content, received)
-			values (?, ?, ?, '', '', '', '', ?, ?)`,
-			peer, key, minimum_pending+i, []byte{1, 2}, oldest)
+			values (?, ?, ?, ?, 'receiver', '', '', ?, ?)`,
+			peer, key, minimum_pending+i, key, []byte{1, 2}, oldest)
 	}
 	return rel
 }
@@ -296,8 +294,8 @@ func TestBroadcastPendingStalledDBClassifiesGap(t *testing.T) {
 		t.Fatalf("expected 1 stalled stream, got %d", len(got))
 	}
 	s := got[0]
-	if s.Peer != "peer1" || s.Key != "key1" {
-		t.Errorf("wrong identity: peer=%q key=%q", s.Peer, s.Key)
+	if s.Peer != "peer1" || s.Entity != "key1" || s.Key != "key1" || s.Target != "receiver" {
+		t.Errorf("wrong identity: peer=%q entity=%q key=%q target=%q", s.Peer, s.Entity, s.Key, s.Target)
 	}
 	if s.Last != 1555 {
 		t.Errorf("last: got %d, want 1555", s.Last)
@@ -322,9 +320,9 @@ func TestBroadcastPendingStalledDBSkipsContiguous(t *testing.T) {
 	}
 }
 
-// TestBroadcastPendingStalledDBNoTables confirms an app DB without
-// the broadcast tables returns empty - apps that don't use the
-// subsystem must be silently skipped, not crash the walker.
+// TestBroadcastPendingStalledDBNoTables confirms an app DB laid before any
+// broadcast state returns empty - the walker brings it to its current version
+// and finds nothing, rather than crashing on tables it lacks.
 func TestBroadcastPendingStalledDBNoTables(t *testing.T) {
 	tmp_dir := setup_broadcast_pending_gc_test(t)
 	rel := filepath.Join("users", "u3", "appB", "app.db")
@@ -366,28 +364,12 @@ func TestBroadcastPendingStalledDBStalePendingHidden(t *testing.T) {
 	// (left over from an earlier buggy code path) PLUS a genuine
 	// gap with relevant minimum=1310. The fixed classifier must pick
 	// 1310, not 11, when computing minimum_sequence.
-	rel := filepath.Join("users", "u1", "appA", "app.db")
-	abs := filepath.Join(data_dir, rel)
-	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
+	rel := stage_stalled_stream(t, "u1", "appA", "peer1", "key1", 866, 1310, 5, now()-100)
 	db := db_open(rel)
-	if db == nil {
-		t.Fatal("db_open")
-	}
-	broadcast_pending_table_create(db)
-	broadcast_received_table_create(db)
-	db.exec("insert into received (sender, key, last) values (?, ?, ?)", "peer1", "key1", int64(866))
 	// One stale orphan well below received.last.
 	db.exec(`insert into pending (peer, key, sequence, source, target, service, event, content, received)
-		values (?, ?, ?, '', '', '', '', ?, ?)`,
-		"peer1", "key1", int64(11), []byte{1}, now()-100)
-	// 5 genuinely stuck rows above received.last with a gap below.
-	for i := int64(0); i < 5; i++ {
-		db.exec(`insert into pending (peer, key, sequence, source, target, service, event, content, received)
-			values (?, ?, ?, '', '', '', '', ?, ?)`,
-			"peer1", "key1", 1310+i, []byte{1}, now()-100)
-	}
+		values (?, ?, ?, ?, '', '', '', ?, ?)`,
+		"peer1", "key1", int64(11), "key1", []byte{1}, now()-100)
 	got := broadcast_pending_stalled_db("u1", "appA", rel)
 	if len(got) != 1 {
 		t.Fatalf("expected 1 stalled stream (stale orphan must not hide it), got %d", len(got))
@@ -423,7 +405,7 @@ func TestBroadcastAdvanceSkipsAndDrains(t *testing.T) {
 		t.Fatal("db_open")
 	}
 	// Sanity check: chain at 1556 finds nothing (gap below pending).
-	broadcast_pending_drain_chain(db, "peer1", "key1")
+	broadcast_pending_drain_chain(db, "peer1", "key1", "key1")
 	if len(dispatched) != 0 {
 		t.Fatalf("pre-skip drain should be empty (chain is below pending min); got %v", dispatched)
 	}
@@ -431,12 +413,12 @@ func TestBroadcastAdvanceSkipsAndDrains(t *testing.T) {
 	// Skip the gap. broadcast_advance_local advances received.last to
 	// min(pending.seq)-1 = 4254, then drain_chain picks up seq=4255
 	// and continues through the contiguous tail (5 rows: 4255..4259).
-	broadcast_advance_local(db, "peer1", "key1", 4254)
+	broadcast_advance_local(db, "peer1", "key1", "key1", 4254)
 	if len(dispatched) != 5 {
 		t.Errorf("expected 5 dispatches after skip (chain seq 4255..4259), got %d: %v",
 			len(dispatched), dispatched)
 	}
-	got_last := broadcast_received_get(db, "peer1", "key1")
+	got_last := broadcast_received_get(db, "peer1", "key1", "key1")
 	if got_last != 4259 {
 		t.Errorf("received.last after drain: got %d, want 4259", got_last)
 	}

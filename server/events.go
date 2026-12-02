@@ -89,7 +89,7 @@ func broadcast_pending_dispatch_run(row *broadcast_pending_row, sysdb *DB) bool 
 	app_user_setup(sysdb.user, a.id)
 	var content map[string]any
 	if err := cbor.Unmarshal(row.Content, &content); err != nil {
-		info("Broadcast pending drain: decode content failed for seq=%d (peer=%s, key=%s): %v", row.Sequence, row.Peer, row.Key, err)
+		info("Broadcast pending drain: decode content failed for seq=%d (peer=%s, entity=%s, key=%s): %v", row.Sequence, row.Peer, row.From, row.Key, err)
 		return false
 	}
 	// Open the data DB so the handler's mochi.db.* writes land in
@@ -126,7 +126,7 @@ func broadcast_pending_dispatch_run(row *broadcast_pending_row, sysdb *DB) bool 
 		return true
 	}
 	if err := e.run_handler(a, av, ae); err != nil {
-		debug("Broadcast pending drain: handler failed for seq=%d (peer=%s, key=%s): %v", row.Sequence, row.Peer, row.Key, err)
+		debug("Broadcast pending drain: handler failed for seq=%d (peer=%s, entity=%s, key=%s): %v", row.Sequence, row.Peer, row.From, row.Key, err)
 		return false
 	}
 	return true
@@ -376,13 +376,16 @@ func (e *Event) route() error {
 	}
 
 	// Broadcast gap detection. Events carrying _key + _sequence are part of a
-	// sequenced stream from e.peer: duplicates dropped, out-of-order events
-	// buffered in _broadcast_pending and ACKed, _received advanced after a
-	// successful handler. Tracking lives in the per-app system DB; the handler
-	// runs against e.db.
+	// sequenced stream: the one the sender e.from sends under the key from
+	// e.peer. Duplicates are dropped, out-of-order events buffered in pending
+	// and acknowledged, and received advanced after a successful handler.
+	// Keyed on the sender as well as its peer: each member of a chat numbers
+	// its own stream from 1 under the chat's key, and any user of a server
+	// could otherwise move the watermark of another's stream from it.
+	// Tracking lives in the per-app system DB; the handler runs against e.db.
 	bkey, _ := e.content[broadcast_content_key].(string)
 	bseq := event_int64(e.content[broadcast_content_sequence])
-	broadcast_check := bkey != "" && bseq > 0 && e.peer != "" && e.user != nil
+	broadcast_check := bkey != "" && bseq > 0 && e.peer != "" && e.from != "" && e.user != nil
 	var bdb *DB
 	if broadcast_check {
 		bdb = db_app_system(e.user, a)
@@ -391,7 +394,7 @@ func (e *Event) route() error {
 			return fmt.Errorf("no system database")
 		}
 		defer bdb.close()
-		last := broadcast_received_get(bdb, e.peer, bkey)
+		last := broadcast_received_inbound(bdb, e.peer, e.from, bkey, bseq)
 		class := broadcast_inbound_class(last, bseq)
 		// Receive-side, since existing logs hold events a replay would re-emit;
 		// the drain applies the same rule to a buffered row - see
@@ -403,16 +406,15 @@ func (e *Event) route() error {
 			return nil
 		}
 		if action == "skip" {
-			broadcast_advance_local(bdb, e.peer, bkey, bseq)
-			broadcast_send_ack(e.user, a, e.to, e.from, bkey, e.peer, bseq)
+			broadcast_advance_local(bdb, e.peer, e.from, bkey, bseq)
+			broadcast_acknowledge_watermark(bdb, e.user, a, e.to, e.from, bkey, e.peer)
 			return nil
 		}
-		// "apply" falls through: the in-order next event, a fresh stream at
-		// seq 1, or anchor adoption of an unknown stream — see
-		// broadcast_inbound_class for the anchor rationale.
+		// "apply" falls through: the in-order next event, or a fresh stream at
+		// seq 1 - see broadcast_inbound_class.
 		if action == "buffer" {
-			debug("Broadcast gap seq=%d > last+1=%d for (peer=%s, key=%s); buffering + requesting resync", bseq, last+1, e.peer, bkey)
-			broadcast_stall_note(e.user.UID, a.id, e.peer, bkey, last, bseq)
+			debug("Broadcast gap seq=%d > last+1=%d for (peer=%s, entity=%s, key=%s); buffering + requesting resync", bseq, last+1, e.peer, e.from, bkey)
+			broadcast_stall_note(e.user.UID, a.id, e.peer, e.from, bkey, last, bseq)
 			go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last)
 			stored := broadcast_pending_insert(bdb, e.peer, bkey, bseq,
 				e.from, e.to, e.service, e.event, e.message, e.sender_app,
@@ -422,7 +424,7 @@ func (e *Event) route() error {
 				// Buffer full: NACK with pending-full so the sender keeps the row and
 				// retries with backoff. ACKing would lose the event outright - the sender
 				// deletes the queue row on ACK and never resends this sequence.
-				return fmt.Errorf("pending buffer full for (peer=%s, key=%s): %w", e.peer, bkey, ErrBroadcastPendingFull)
+				return fmt.Errorf("pending buffer full for (peer=%s, entity=%s, key=%s): %w", e.peer, e.from, bkey, ErrBroadcastPendingFull)
 			}
 			// ACK to the sender (return nil) - we have the event
 			// stored; the sender's queue can delete the row. The
@@ -436,13 +438,14 @@ func (e *Event) route() error {
 	handler_error := e.run_handler(a, av, ae)
 
 	if broadcast_check && handler_error == nil {
-		broadcast_advance_local(bdb, e.peer, bkey, bseq)
-		broadcast_send_ack(e.user, a, e.to, e.from, bkey, e.peer, bseq)
+		broadcast_advance_local(bdb, e.peer, e.from, bkey, bseq)
+		// The watermark as the drain left it, which may be far past bseq.
+		broadcast_acknowledge_watermark(bdb, e.user, a, e.to, e.from, bkey, e.peer)
 		// This apply advanced the watermark but buffered rows remain above the new
 		// cursor - request the next batch now, or catch-up on a quiet stream stalls
 		// until the next live event trips the gap detector.
-		if last := broadcast_received_get(bdb, e.peer, bkey); last >= bseq {
-			if pending, _ := bdb.exists("select 1 from pending where peer=? and key=? and sequence > ? limit 1", e.peer, bkey, last); pending {
+		if last := broadcast_received_get(bdb, e.peer, e.from, bkey); last >= bseq {
+			if pending, _ := bdb.exists("select 1 from pending where peer=? and source=? and key=? and sequence > ? limit 1", e.peer, e.from, bkey, last); pending {
 				go broadcast_request_resync(e.user, a, e.to, e.from, bkey, e.peer, last)
 			}
 		}

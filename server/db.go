@@ -1347,7 +1347,7 @@ func db_app_system(u *User, app *App) *DB {
 }
 
 // db_system_steps are app.db's versioned steps.
-var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2}
+var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3}
 
 // system_upgrade_1 lays app.db as it was when it gained a version: the access
 // tables, the broadcast state, the commit-hook log and the idempotency cache,

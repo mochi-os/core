@@ -368,7 +368,7 @@ func TestSystemUpgradeRunsTheWholeAppSystemSetup(t *testing.T) {
 	if old, _ := db.exists("select 1 from pragma_table_info('pending') where name='msg_id'"); old {
 		t.Fatal("the upgrade left msg_id in place, and the open path trusts its mark, so nothing renames it")
 	}
-	row := broadcast_pending_next(db, "p", "k", 1)
+	row := broadcast_pending_next(db, "p", "src", "k", 1)
 	if row == nil || row.Message != "kept" {
 		t.Fatalf("buffered row after the upgrade: %+v, want message %q", row, "kept")
 	}

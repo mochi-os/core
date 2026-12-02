@@ -66,7 +66,7 @@ func TestBroadcastResyncThrottleBurstDedup(t *testing.T) {
 
 	got := 0
 	for i := 0; i < 50; i++ {
-		if broadcast_resync_throttle("u1", "p1", "k1") {
+		if broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
 			got++
 		}
 	}
@@ -87,21 +87,21 @@ func TestBroadcastResyncClearUnlocksImmediately(t *testing.T) {
 		broadcast_resync_lock.Unlock()
 	}()
 
-	if !broadcast_resync_throttle("u1", "p1", "k1") {
+	if !broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
 		t.Fatal("first call must pass")
 	}
-	if broadcast_resync_throttle("u1", "p1", "k1") {
+	if broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
 		t.Fatal("second call before clear must block")
 	}
-	broadcast_resync_clear("u1", "p1", "k1")
-	if !broadcast_resync_throttle("u1", "p1", "k1") {
+	broadcast_resync_clear("u1", "feeds", "p1", "e1", "k1")
+	if !broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
 		t.Fatal("call after clear must pass immediately, not wait the timeout")
 	}
 }
 
-// TestBroadcastResyncThrottleIndependentTags confirms the gate is
-// per-(user, peer, key) - bursts on one stream don't block requests
-// on another.
+// TestBroadcastResyncThrottleIndependentTags confirms the gate is per stream -
+// bursts on one stream don't block requests on another, a second sender of
+// the same key on the same peer included.
 func TestBroadcastResyncThrottleIndependentTags(t *testing.T) {
 	broadcast_resync_lock.Lock()
 	broadcast_resync_inflight = map[string]int64{}
@@ -112,17 +112,20 @@ func TestBroadcastResyncThrottleIndependentTags(t *testing.T) {
 		broadcast_resync_lock.Unlock()
 	}()
 
-	if !broadcast_resync_throttle("u1", "p1", "k1") {
-		t.Error("u1/p1/k1 first call must pass")
+	if !broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k1") {
+		t.Error("u1/p1/e1/k1 first call must pass")
 	}
-	if !broadcast_resync_throttle("u1", "p1", "k2") {
+	if !broadcast_resync_throttle("u1", "feeds", "p1", "e1", "k2") {
 		t.Error("different key must not be blocked by k1's in-flight")
 	}
-	if !broadcast_resync_throttle("u1", "p2", "k1") {
+	if !broadcast_resync_throttle("u1", "feeds", "p2", "e1", "k1") {
 		t.Error("different peer must not be blocked")
 	}
-	if !broadcast_resync_throttle("u2", "p1", "k1") {
+	if !broadcast_resync_throttle("u2", "feeds", "p1", "e1", "k1") {
 		t.Error("different user must not be blocked")
+	}
+	if !broadcast_resync_throttle("u1", "feeds", "p1", "e2", "k1") {
+		t.Error("THE POINT: a second sender of the same key on the same peer must not be blocked by the first's in-flight resync")
 	}
 }
 
@@ -169,8 +172,11 @@ func TestBroadcastWireKeys(t *testing.T) {
 	}
 }
 
-// TestBroadcastInboundClass covers the watermark classification, including
-// anchor adoption: an unknown stream applies its first event at any sequence.
+// TestBroadcastInboundClass covers the watermark classification. A stream with
+// no watermark is not adopted at whatever arrives first: only its sequence 1
+// applies, and anything later is a gap the origin is asked about, so an event
+// before it that failed once, or was sent before the first delivery, is not
+// lost unseen.
 func TestBroadcastInboundClass(t *testing.T) {
 	cases := []struct {
 		name string
@@ -179,15 +185,16 @@ func TestBroadcastInboundClass(t *testing.T) {
 		want string
 	}{
 		{"fresh stream first event", 0, 1, "apply"},
-		{"anchor adoption mid-stream", 0, 70, "apply"},
+		{"THE POINT: a fresh stream mid-way is a gap, not an anchor", 0, 70, "gap"},
+		{"THE POINT: a fresh stream whose first event failed is a gap at its second", 0, 2, "gap"},
 		{"in-order next", 5, 6, "apply"},
 		{"exact duplicate", 5, 5, "duplicate"},
 		{"stale retry below watermark", 5, 3, "duplicate"},
 		{"gap on established stream", 5, 8, "gap"},
 		{"gap of one", 5, 7, "gap"},
-		{"duplicate of anchor", 70, 70, "duplicate"},
-		{"next after anchor", 70, 71, "apply"},
-		{"gap after anchor", 70, 80, "gap"},
+		{"duplicate at a start", 70, 70, "duplicate"},
+		{"next after a start", 70, 71, "apply"},
+		{"gap after a start", 70, 80, "gap"},
 	}
 	for _, c := range cases {
 		if got := broadcast_inbound_class(c.last, c.bseq); got != c.want {
@@ -267,11 +274,11 @@ func TestBroadcastStallNote(t *testing.T) {
 	stall := func() *broadcast_stall {
 		broadcast_stall_lock.Lock()
 		defer broadcast_stall_lock.Unlock()
-		return broadcast_stalls["u1|feeds|peer-x|key-1"]
+		return broadcast_stalls[broadcast_stream_tag("u1", "feeds", "peer-x", "entity-x", "key-1")]
 	}
 
 	// First gap at a watermark: tracked, not warned (no stall duration yet).
-	broadcast_stall_note("u1", "feeds", "peer-x", "key-1", 100, 500)
+	broadcast_stall_note("u1", "feeds", "peer-x", "entity-x", "key-1", 100, 500)
 	s := stall()
 	if s == nil || s.warned != 0 {
 		t.Fatal("first gap must track without warning")
@@ -279,14 +286,14 @@ func TestBroadcastStallNote(t *testing.T) {
 
 	// Watermark advanced between gaps: the stream is healing, tracking resets
 	// and no warn fires even though gaps continue.
-	broadcast_stall_note("u1", "feeds", "peer-x", "key-1", 150, 510)
+	broadcast_stall_note("u1", "feeds", "peer-x", "entity-x", "key-1", 150, 510)
 	s = stall()
 	if s.watermark != 150 || s.warned != 0 {
 		t.Fatal("advancing watermark must reset tracking without warning")
 	}
 
 	// Same watermark past broadcast_stall_age: warns.
-	broadcast_stall_note("u1", "feeds", "peer-x", "key-1", 150, 520)
+	broadcast_stall_note("u1", "feeds", "peer-x", "entity-x", "key-1", 150, 520)
 	s = stall()
 	if s.warned == 0 {
 		t.Fatal("stuck watermark past broadcast_stall_age must warn")
@@ -294,14 +301,14 @@ func TestBroadcastStallNote(t *testing.T) {
 	first := s.warned
 
 	// Still stuck inside the repeat window: no second warn stamp.
-	broadcast_stall_note("u1", "feeds", "peer-x", "key-1", 150, 530)
+	broadcast_stall_note("u1", "feeds", "peer-x", "entity-x", "key-1", 150, 530)
 	if s.warned != first {
 		t.Error("stalled stream re-warned within broadcast_stall_repeat")
 	}
 
 	// Watermark finally moves (healed or manually re-anchored): tracking
 	// resets so a later, unrelated stall warns fresh.
-	broadcast_stall_note("u1", "feeds", "peer-x", "key-1", 900, 910)
+	broadcast_stall_note("u1", "feeds", "peer-x", "entity-x", "key-1", 900, 910)
 	s = stall()
 	if s.watermark != 900 || s.warned != 0 {
 		t.Error("recovered stream must reset stall tracking")

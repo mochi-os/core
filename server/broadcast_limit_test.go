@@ -51,9 +51,15 @@ func broadcast_limit_setup(t *testing.T) (*sl.Thread, string, *App) {
 	if db_app_system(user, app) == nil {
 		t.Fatal("no system database")
 	}
-	rate_limit_broadcast.reset(app.id)
+	rate_limit_broadcast.reset(broadcast_limit_owner(app))
+	rate_limit_broadcast_app.reset(app.id)
 
 	return thread, feed, app
+}
+
+// broadcast_limit_owner is the key the setup's account is charged under.
+func broadcast_limit_owner(app *App) string {
+	return app.id + "/u-limit"
 }
 
 // broadcast_limit_send calls the real API with the given subscriber list.
@@ -104,7 +110,7 @@ func TestBroadcastChargesOnePerRecipient(t *testing.T) {
 	if err := broadcast_limit_send(thread, feed, subscribers); err != nil {
 		t.Fatalf("a send within budget was refused: %v", err)
 	}
-	if !rate_limit_broadcast.exhausted(app.id) {
+	if !rate_limit_broadcast.exhausted(broadcast_limit_owner(app)) {
 		t.Error("four recipients did not spend a budget of four - the call is being charged as one message, not as one per recipient")
 	}
 
@@ -134,8 +140,8 @@ func TestBroadcastRefusesASpentBudgetBeforeTheLogAppend(t *testing.T) {
 	setup_replication_test(t)
 	thread, feed, app := broadcast_limit_setup(t)
 
-	rate_limit_broadcast.spend(app.id, rate_limit_broadcast.limit)
-	if !rate_limit_broadcast.exhausted(app.id) {
+	rate_limit_broadcast.spend(broadcast_limit_owner(app), rate_limit_broadcast.limit)
+	if !rate_limit_broadcast.exhausted(broadcast_limit_owner(app)) {
 		t.Fatal("budget did not exhaust")
 	}
 
@@ -189,7 +195,7 @@ func TestBroadcastCapAdmitsExactlyTheMaximum(t *testing.T) {
 	setup_replication_test(t)
 	thread, feed, app := broadcast_limit_setup(t)
 
-	rate_limit_broadcast.spend(app.id, rate_limit_broadcast.limit)
+	rate_limit_broadcast.spend(broadcast_limit_owner(app), rate_limit_broadcast.limit)
 
 	sized := make([]sl.Value, broadcast_recipients_maximum)
 	for i := range sized {
@@ -202,6 +208,51 @@ func TestBroadcastCapAdmitsExactlyTheMaximum(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "too many subscribers") {
 		t.Error("a list of exactly broadcast_recipients_maximum was rejected by the cap; the bound must be exclusive")
+	}
+}
+
+// TestBroadcastBudgetIsPerAccount. One account's fan-out to a large following
+// spends that account's budget, not one every user of the app shares: two
+// posts to ten thousand subscribers used to refuse every other user's
+// broadcasts for the rest of the minute. The app keeps a far larger circuit
+// breaker for a flood spread across many accounts.
+func TestBroadcastBudgetIsPerAccount(t *testing.T) {
+	app := "budgetapp"
+	for _, user := range []string{"alice", "bob"} {
+		rate_limit_broadcast.reset(app + "/" + user)
+		defer rate_limit_broadcast.reset(app + "/" + user)
+	}
+	rate_limit_broadcast_app.reset(app)
+	defer rate_limit_broadcast_app.reset(app)
+
+	if err := broadcast_budget_spend(app, "alice", rate_limit_broadcast.limit); err != nil {
+		t.Fatalf("a send within the budget was refused: %v", err)
+	}
+	if err := broadcast_budget_spend(app, "alice", 1); err == nil {
+		t.Error("the account that spent its budget was not refused")
+	}
+	if err := broadcast_budget_spend(app, "bob", 1); err != nil {
+		t.Errorf("THE POINT: one account's spent budget refused another's broadcast: %v", err)
+	}
+
+	limit := rate_limit_broadcast_app.limit
+	defer func() { rate_limit_broadcast_app.limit = limit }()
+	rate_limit_broadcast_app.limit = 3
+	rate_limit_broadcast_app.reset(app)
+	refused := false
+	for i := range 5 {
+		user := "flood-" + itoa(i)
+		rate_limit_broadcast.reset(app + "/" + user)
+		defer rate_limit_broadcast.reset(app + "/" + user)
+		if broadcast_budget_spend(app, user, 1) != nil {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Error("a flood spread across accounts passed the app's circuit breaker")
+	}
+	if limit <= rate_limit_broadcast.limit {
+		t.Errorf("the app's breaker (%d) is not far above one account's budget (%d)", limit, rate_limit_broadcast.limit)
 	}
 }
 

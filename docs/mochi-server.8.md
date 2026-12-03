@@ -32,10 +32,12 @@ The server maintains:
   0660, group **mochi-world**) where a co-located **mochi-world**(8) server
   pushes its public listing - name, address, per-service player counts. The
   server announces listings to the network over pubsub; they age out 45
-  minutes after the world stops refreshing. Members of the **mochi-world**
-  group, the **mochi** user, and root may connect; on Windows the equivalent
-  named pipe \\.\pipe\mochi-world admits LocalSystem and Administrators.
-  Inspect known listings with **mochictl worlds**.
+  minutes after the world stops refreshing. The server admits root, the
+  **mochi** user, and members of the **mochi** and **mochi-world** groups, but
+  the data directory lets only root and the **mochi** user and group reach the
+  socket; on Windows the equivalent named pipe \\.\pipe\mochi-world admits
+  LocalSystem and Administrators. Inspect known listings with **mochictl
+  worlds**.
 
   The **mochi-world** package creates that group and adds the **mochi**
   account to it, because the socket is created by this server and a process
@@ -47,7 +49,7 @@ The server maintains:
   by its own mode and group.
 
 By default, **mochi-server** runs as the dedicated **mochi** user (created
-by the deb/rpm postinst). Inside Docker, it starts as root, creates and
+by the deb/rpm package before it installs). Inside Docker, it starts as root, creates and
 chowns its data directories, then drops to uid/gid 1000 before serving
 any request — see *directories.ensure* in **CONFIGURATION**.
 

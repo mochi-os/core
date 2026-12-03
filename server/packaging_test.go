@@ -163,6 +163,26 @@ func TestPackagesClearTheFileCapability(t *testing.T) {
 	}
 }
 
+// TestPackagesKeepTheWorldServerOnThisAccount. 2.0.25 kept the world socket
+// and the certificates it shared with a world server of another account in
+// /run/mochi, a runtime directory of the unit's; the world server runs as mochi
+// again. The unit keeps no runtime directory, the deb removes 2.0.25's, and
+// both Linux packages refuse world 2.3, which ran under an account of its own.
+func TestPackagesKeepTheWorldServerOnThisAccount(t *testing.T) {
+	if directory := packaging_unit(t)["RuntimeDirectory"]; len(directory) != 0 {
+		t.Errorf("unit keeps a runtime directory %v", directory)
+	}
+	if !strings.Contains(packaging_read(t, "build", "deb", "DEBIAN", "postinst"), "\nrm -rf /run/mochi\n") {
+		t.Error("deb postinst leaves 2.0.25's /run/mochi")
+	}
+	if !regexp.MustCompile(`(?m)^Breaks: mochi-world \(= 2\.3\)$`).MatchString(packaging_read(t, "build", "deb", "DEBIAN", "control")) {
+		t.Error("deb control does not break world 2.3")
+	}
+	if !regexp.MustCompile(`(?m)^Conflicts:\s+mochi-world = 2\.3$`).MatchString(packaging_read(t, "build", "rpm", "mochi-server.spec")) {
+		t.Error("rpm spec does not conflict with world 2.3")
+	}
+}
+
 // TestRpmStartsAndRestarts. The rpm enabled the unit but never started it, and
 // an upgrade left the old binary running until reboot.
 func TestRpmStartsAndRestarts(t *testing.T) {

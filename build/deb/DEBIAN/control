@@ -3,6 +3,7 @@ Version: _VERSION_
 Architecture: amd64
 Maintainer: Mochi developers <developers@mochi-os.org>
 Depends: adduser, libcap2-bin, systemd
+Breaks: mochi-world (= 2.3)
 Section: net
 Priority: optional
 Homepage: https://mochi-os.org

@@ -13,12 +13,6 @@ chmod -R go-rwx /var/lib/mochi /var/cache/mochi
 # traverse only; the server sets the mode of run/ itself.
 chmod 0710 /var/lib/mochi
 
-# 2.0.25 kept the world socket, and copies of the certificates it shared with a
-# world server under an account of its own, in /var/lib/mochi-run. The world
-# server runs as _mochi again and reaches both where this server keeps them, so
-# the directory goes.
-rm -rf /var/lib/mochi-run
-
 # The payload carries the default configuration beside the live file, so an
 # upgrade never overwrites the operator's settings; a first install copies it
 # into place.

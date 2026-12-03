@@ -1864,7 +1864,9 @@ func mastodon_known(user *User, kind string, key string) string {
 }
 
 // mastodon_session_for is a session for an account of a user's, as the
-// interface acts outside a request.
+// interface acts outside a request, or nil for one not live here
+// (account_live), or whose actor could not be read, as a request's session
+// would be refused (mastodon_authenticate).
 func mastodon_session_for(user *User, row map[string]any) *mastodon_session {
 	data := account_data(row)
 	handle, _ := data["handle"].(string)
@@ -1873,5 +1875,13 @@ func mastodon_session_for(user *User, row map[string]any) *mastodon_session {
 	if handle == "" || domain == "" || id == "" {
 		return nil
 	}
-	return &mastodon_session{token: &Token{}, user: user, row: row, account: id, handle: handle, domain: strings.ToLower(domain), actor: account_url(domain, id)}
+	actor, err := account_live(user, id)
+	if err != nil {
+		info("Mastodon session of account %s not made, its actor not read: %v", id, err)
+		return nil
+	}
+	if actor == "" {
+		return nil
+	}
+	return &mastodon_session{token: &Token{}, user: user, row: row, account: id, handle: handle, domain: strings.ToLower(domain), actor: actor}
 }

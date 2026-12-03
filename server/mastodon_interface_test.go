@@ -688,6 +688,9 @@ def function_list(context):
 func TestMastodonNotificationGet(t *testing.T) {
 	alice, _ := create_mastodon_test_env(t)
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('f2', 'fediverse', '', 'other@example.com', ?, 1, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "other", "domain": "example.com"}))
+	if err := actor_register(alice, "f2", "fediverse", "example.com", "other"); err != nil {
+		t.Fatal(err)
+	}
 	functions := map[string]AppFunction{"get": {Function: "function_get"}, "list": {Function: "function_list"}}
 	a := mastodon_starlark_app(t, "notes1", []string{"notifications"}, mastodon_notifications_source, functions)
 	calls := func(a *App) []string {

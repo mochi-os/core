@@ -332,7 +332,8 @@ func TestObjectRefusals(t *testing.T) {
 // actor here (f2); one whose id another user's actor holds (f3); one whose
 // actor here is at another address than the account names (f4); one whose
 // actor is a tombstone (f5); nor any while the actors cannot be read. Nothing
-// is recorded or queued; f1 publishes.
+// is recorded or queued; f1 publishes. Lookups are not signed as any of them,
+// and the user's own lookups pass over one listed first for f1.
 func TestObjectAccountNotLiveRefused(t *testing.T) {
 	alice := create_delivery_test_env(t)
 	fn := sl.NewBuiltin("test", nil)
@@ -379,6 +380,34 @@ func TestObjectAccountNotLiveRefused(t *testing.T) {
 	value, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("f1"), object_dict("type", "Note", "content", "x")}, nil)
 	if err != nil || !strings.HasPrefix(result_id(value), "https://example.com/~f1/") || len(delivery_rows(t)) != 1 {
 		t.Errorf("CONTROL: f1 did not publish: %v, %v, %d deliveries", value, err, len(delivery_rows(t)))
+	}
+
+	// Lookups are signed as an account live here alone, and as the user's
+	// first such account, past one listed before it that is not (f0).
+	ctx := context.Background()
+	for _, id := range []string{"f2", "f3", "f4", "f5"} {
+		if signatory := resolve_signatory(activitypub_signing(ctx, alice, id)); signatory != "" {
+			t.Errorf("THE POINT: lookups as %s signed as %s", id, signatory)
+		}
+	}
+	networks.exec("alter table actors rename to hidden")
+	signatory := resolve_signatory(activitypub_signing(ctx, alice, "f1"))
+	networks.exec("alter table hidden rename to actors")
+	if signatory != "" {
+		t.Errorf("THE POINT: lookups signed as %s while the actors could not be read", signatory)
+	}
+	if signatory := resolve_signatory(activitypub_signing(ctx, alice, "f1")); signatory != "https://example.com/~f1#main-key" {
+		t.Errorf("CONTROL: lookups as f1 signed as %q", signatory)
+	}
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f0', 'fediverse', '', '@alice@old.example', ?, 0, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "old.example"}))
+	if err := keypairs_create(alice, "f0", "fediverse"); err != nil {
+		t.Fatal(err)
+	}
+	if first := row_string(accounts_hosted(alice, "fediverse")[0], "id"); first != "f0" {
+		t.Fatalf("CONTROL: the first hosted fediverse account is %s, not f0", first)
+	}
+	if signatory := resolve_signatory(resolve_hosted(ctx, alice)); signatory != "https://example.com/~f1#main-key" {
+		t.Errorf("THE POINT: the user's lookups signed as %q", signatory)
 	}
 }
 

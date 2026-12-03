@@ -536,6 +536,31 @@ func TestMastodonAuthentication(t *testing.T) {
 	if w, _ := mastodon_request(t, scoped, "GET", "/api/v1/timelines/home", nil); w.Code != 200 {
 		t.Errorf("a token with read:statuses read the home timeline: %d", w.Code)
 	}
+
+	// The account not live here (account_live): its actor at another
+	// address than the account names, as a restore that did not carry it
+	// over leaves it, or not read, when the sign-in is not ended.
+	networks := networks_database()
+	networks.exec("alter table actors rename to hidden")
+	w, _ := mastodon_request(t, read, "GET", "/api/v1/accounts/verify_credentials", nil)
+	session := mastodon_session_for(alice, account_hosted_get(alice, "f1"))
+	networks.exec("alter table hidden rename to actors")
+	if w.Code != http.StatusServiceUnavailable || session != nil {
+		t.Errorf("THE POINT: a session while the actors could not be read: %d, outside a request %v", w.Code, session)
+	}
+	if w, _ := mastodon_request(t, read, "GET", "/api/v1/accounts/verify_credentials", nil); w.Code != 200 {
+		t.Errorf("THE POINT: the sign-in ended while the actors could not be read: %d", w.Code)
+	}
+	networks.exec("update actors set domain='old.example' where id='f1'")
+	w, _ = mastodon_request(t, read, "GET", "/api/v1/accounts/verify_credentials", nil)
+	session = mastodon_session_for(alice, account_hosted_get(alice, "f1"))
+	networks.exec("update actors set domain='example.com' where id='f1'")
+	if w.Code != http.StatusUnauthorized || session != nil {
+		t.Errorf("THE POINT: a session of an account not live here: %d, outside a request %v", w.Code, session)
+	}
+	if session := mastodon_session_for(alice, account_hosted_get(alice, "f1")); session == nil || session.actor != "https://example.com/~f1" {
+		t.Errorf("CONTROL: the live account's session outside a request = %+v", session)
+	}
 }
 
 // TestMastodonInstance: the instance is described as Mastodon 4.3 with the

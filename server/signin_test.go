@@ -144,7 +144,8 @@ func TestSigninMatrixHeld(t *testing.T) {
 
 // TestSigninMastodonClient: a Mastodon app registers, asks for a sign-in and
 // is sent to the consent page; the login app reads the request and approves
-// it for an account, choosing the home feed; the code becomes a lasting token
+// it for an account, choosing the home feed, among which an account not live
+// here is not offered; the code becomes a lasting token
 // bound to the client and the account, which the engines accept and the app
 // routes do not; a wrong secret, verifier, redirect or reused code is refused;
 // a refusal and a revocation go where they should; and the app's own token is
@@ -176,7 +177,9 @@ func TestSigninMastodonClient(t *testing.T) {
 		t.Errorf("an unknown client: %d %v", w.Code, answer)
 	}
 
-	// The consent page reads the request.
+	// The consent page reads the request, offering no fediverse account not
+	// live here (account_live), as one a restore did not carry over is.
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f7', 'fediverse', '', '@alice@old.example', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"old.example\"}', 2, 1)")
 	request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String(id)}, nil))
 	if cl, _ := request["client"].(map[string]any); cl["name"] != "Tusky" || request["network"] != "fediverse" || request["writes"] != true || request["scope"] != "read write" {
 		t.Errorf("request = %v", request)

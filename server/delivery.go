@@ -374,22 +374,30 @@ const (
 	delivery_deferred
 )
 
-// delivery_suspended reports whether a row's user is suspended and still holds
-// the account it is sent as, which user_by_uid cannot tell from a user or an
-// account gone.
-func delivery_suspended(d *delivery) bool {
+// delivery_suspended reports whether a row waits for its user's activation:
+// the user is suspended, their restore still owes their hosted accounts their
+// settling (restore_mark), and they still hold the account the row is sent
+// as, which user_by_uid cannot tell from a user or an account gone. A
+// suspended user's row with no restore owed is not held. The error is an
+// account that could not be read, which may be there.
+func delivery_suspended(d *delivery) (bool, error) {
 	user := user_held(d.User)
-	return user != nil && user.Suspended && account_actor(user, d.Account) != ""
+	if user == nil || !user.Suspended || !file_exists(restore_mark(user.UID)) {
+		return false, nil
+	}
+	actor, err := account_actor_read(user, d.Account)
+	return actor != "", err
 }
 
 // delivery_attempt sends one row and records the outcome. The row is deleted on
 // success and when it can never succeed: the account or its key is gone, the
 // account is not live here (account_live) and holds no tombstone of the
-// user's, the host is blocked, or the inbox refused it with a client error. It
+// user's, a row named as the server's own account sends what another actor
+// says, the host is blocked, or the inbox refused it with a client error. It
 // is deferred when the network is off, the host's budget for the minute is
-// spent, the account's actor or key could not be read or the account's user is
-// suspended (delivery_suspended), and backed off on any other failure until
-// its attempts or its age run out.
+// spent, the account, its actor or its key could not be read or the account's
+// user is suspended while their restore is owed (delivery_suspended), and
+// backed off on any other failure until its attempts or its age run out.
 func delivery_attempt(d *delivery) delivery_outcome {
 	db := db_open("db/networks.db")
 	if d.Network == "xmpp" {
@@ -399,15 +407,20 @@ func delivery_attempt(d *delivery) delivery_outcome {
 	actor, private := "", ""
 	if domain, found := strings.CutPrefix(d.Account, activitypub_server_account); found {
 		// The server's own account, which a forwarded report goes out as
-		// (activitypub.go).
-		actor, private = activitypub_server_actor(domain), activitypub_server_private()
+		// (activitypub.go), signs only what it says itself, so no account
+		// whose id takes the server's form signs a user's activity with the
+		// server's key.
+		var activity map[string]any
+		if json.Unmarshal([]byte(d.Body), &activity) == nil && activitypub_actor_of(activity["actor"]) == activitypub_server_actor(domain) {
+			actor, private = activitypub_server_actor(domain), activitypub_server_private()
+		}
 	} else {
 		if user != nil {
 			// Only as an address live here (account_live): an account a
 			// restore did not carry over names one on another server.
 			live, err := account_live(user, d.Account)
 			if err != nil {
-				info("Delivery to %s put off: the actor of account %s could not be read: %v", d.Inbox, d.Account, err)
+				info("Delivery to %s put off: account %s or its actor could not be read: %v", d.Inbox, d.Account, err)
 				delivery_defer(db, d.ID, now()+60)
 				return delivery_deferred
 			}
@@ -435,18 +448,26 @@ func delivery_attempt(d *delivery) delivery_outcome {
 			// (auth_restore.go).
 			actor = former
 		}
-		if private == "" && delivery_suspended(d) {
-			// What a suspended user's account sends waits for their
-			// activation, as user_by_uid answers no one for them: a restore's
-			// Move of the followers whose rows it removed among it
-			// (restore_fediverse), the only record of whom it holds. Its age
-			// counts from each putting off, so the age limit
-			// (delivery_cleanup, delivery_failed_attempt) passes it over
-			// while the user is suspended and gives it its whole span once
-			// they are active.
-			debug("Delivery to %s put off: the user of account %s is suspended", d.Inbox, d.Account)
-			db.exec("update deliveries set next=?, created=?, claimed=0 where id=?", now()+3600, now(), d.ID)
-			return delivery_deferred
+		if private == "" {
+			suspended, err := delivery_suspended(d)
+			if err != nil {
+				info("Delivery to %s put off: account %s of a suspended user could not be read: %v", d.Inbox, d.Account, err)
+				delivery_defer(db, d.ID, now()+60)
+				return delivery_deferred
+			}
+			if suspended {
+				// What a suspended user's account sends while their restore
+				// is owed waits for their activation, as user_by_uid answers
+				// no one for them: a restore's Move of the followers whose
+				// rows it removed among it (restore_fediverse), the only
+				// record of whom it holds. Its age counts from each putting
+				// off, so the age limit (delivery_cleanup,
+				// delivery_failed_attempt) passes it over while the user is
+				// suspended and gives it its whole span once they are active.
+				debug("Delivery to %s put off: the user of account %s is suspended with a restore owed", d.Inbox, d.Account)
+				db.exec("update deliveries set next=?, created=?, claimed=0 where id=?", now()+3600, now(), d.ID)
+				return delivery_deferred
+			}
 		}
 	}
 	if private == "" {
@@ -571,8 +592,9 @@ func delivery_park_all() {
 }
 
 // delivery_cleanup drops rows past delivery_age_maximum, however they got
-// there, and forgets hosts not heard from in a month. A suspended user's row
-// is as old as its last putting off (delivery_attempt).
+// there, and forgets hosts not heard from in a month. A row held for a
+// suspended user whose restore is owed is as old as its last putting off
+// (delivery_attempt).
 func delivery_cleanup() {
 	db := db_open("db/networks.db")
 	db.exec("delete from deliveries where created<?", now()-delivery_age_maximum)

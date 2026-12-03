@@ -100,15 +100,20 @@ func blocked_add(user *User, actor string) {
 // Only an account live here sends (account_live): one a restore brought and
 // did not carry over names the address it had on another server, and its
 // follows are that server's to end. The callers drop the rows of every
-// account alike.
+// account alike, so an account whose actor could not be read, which may be
+// live, has its ends queued as the address it names all the same, for the
+// delivery queue to send once it reads the actor live, put off while it
+// cannot, and drop if it is not (delivery_attempt).
 func blocked_unfollow(user *User, db *DB, remote string) {
 	actors := map[string]string{}
 	for _, row := range accounts_hosted(user, "fediverse") {
 		id, _ := row["id"].(string)
 		actor, err := account_live(user, id)
 		if err != nil {
-			warn("Block of %s: account %s not told, its actor not read: %v", remote, id, err)
-			continue
+			info("Block of %s: account %s or its actor not read, so its ends are queued for the delivery queue to judge: %v", remote, id, err)
+			if domain, _ := account_data(row)["domain"].(string); domain != "" {
+				actor = account_url(domain, id)
+			}
 		}
 		if actor != "" {
 			actors[id] = actor

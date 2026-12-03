@@ -2597,8 +2597,10 @@ func TestServerActor(t *testing.T) {
 	}
 
 	var signed string
+	requests := 0
 	box := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		requests++
 		id, err := signature_verify(r.Context(), r, body, func(ctx context.Context, key_id string, fresh bool) (string, error) {
 			if key_id != "https://example.com/~/actor#main-key" {
 				return "", fmt.Errorf("unknown key %s", key_id)
@@ -2612,12 +2614,34 @@ func TestServerActor(t *testing.T) {
 	}))
 	t.Cleanup(box.Close)
 	alice := user_by_uid("u-alice")
-	if deliver(alice, activitypub_server_account+"example.com", "fediverse", []string{box.URL + "/inbox"}, []byte(`{"type":"Flag"}`)) != 1 {
+	if deliver(alice, activitypub_server_account+"example.com", "fediverse", []string{box.URL + "/inbox"}, []byte(`{"type":"Flag","actor":"https://example.com/~/actor"}`)) != 1 {
 		t.Fatal("not queued")
 	}
 	delivery_process()
 	if signed != "https://example.com/~/actor#main-key" {
 		t.Errorf("THE POINT: the delivery was not signed as the server's account: %q", signed)
+	}
+
+	// An account of a user's whose id takes the server account's form, live
+	// here with a key, as a restore once registered one: what it sends names
+	// its own address, and the server's key signs none of it.
+	id := activitypub_server_account + "example.com"
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, 'fediverse', '', '@alicia@example.com', '{\"hosted\":true,\"handle\":\"alicia\",\"domain\":\"example.com\"}', 2, 1)", id)
+	if err := keypairs_create(alice, id, "fediverse"); err != nil {
+		t.Fatal(err)
+	}
+	if err := actor_register(alice, id, "fediverse", "example.com", "alicia"); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"type":"Create","actor":"https://example.com/~server:example.com"}`, `{"type":"Create"}`} {
+		requests, signed = 0, ""
+		if deliver(alice, id, "fediverse", []string{box.URL + "/inbox"}, []byte(body)) != 1 {
+			t.Fatal("not queued")
+		}
+		delivery_process()
+		if n := networks_database().integer("select count(*) from deliveries"); requests != 0 || signed != "" || n != 0 {
+			t.Errorf("THE POINT: %s, sent as an account whose id takes the server's form, made %d requests, signed as %q, and kept %d rows", body, requests, signed, n)
+		}
 	}
 }
 

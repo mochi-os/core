@@ -398,11 +398,20 @@ func activitypub_base(c *gin.Context) string {
 // activitypub_signing returns a context whose lookups are signed as a hosted
 // account, for servers that give their documents to signed requests only, as
 // GoToSocial and Mastodon in secure mode do. The context itself when the
-// account has no key.
+// account has no key, or is not live here (account_live): one a restore did
+// not carry over names the address it had on another server, which is that
+// server's to sign as, and one not read may not be live.
 func activitypub_signing(ctx context.Context, user *User, account string) context.Context {
-	actor_id := account_actor(user, account)
+	actor_id, err := account_live(user, account)
+	if err != nil {
+		info("Lookups as account %s not signed, its actor not read: %v", account, err)
+		return ctx
+	}
+	if actor_id == "" {
+		return ctx
+	}
 	key := keypair_get(user, account, key_signing)
-	if actor_id == "" || key == nil {
+	if key == nil {
 		return ctx
 	}
 	return resolve_signing_as(ctx, actor_id+"#main-key", func(r *http.Request) {

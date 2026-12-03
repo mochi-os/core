@@ -354,6 +354,28 @@ func TestLemmySession(t *testing.T) {
 	if w, answer := lemmy_client_request(t, "", "GET", "/api/v3/post/list", nil); w.Code != http.StatusUnauthorized || answer["error"] != "not_logged_in" {
 		t.Errorf("an anonymous listing = %d %v", w.Code, answer)
 	}
+
+	// The account's actor not read, which leaves the sign-in, and not live
+	// here (account_live), at another address than the account names.
+	networks := networks_database()
+	networks.exec("alter table actors rename to hidden")
+	validated, _ := lemmy_client_request(t, jwt, "GET", "/api/v3/user/validate_auth", nil)
+	sited, _ := lemmy_client_request(t, jwt, "GET", "/api/v3/site", nil)
+	networks.exec("alter table hidden rename to actors")
+	if validated.Code != http.StatusServiceUnavailable || sited.Code != http.StatusServiceUnavailable {
+		t.Errorf("THE POINT: a session while the actors could not be read: validate_auth %d, site %d", validated.Code, sited.Code)
+	}
+	if w, _ := lemmy_client_request(t, jwt, "GET", "/api/v3/user/validate_auth", nil); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: the sign-in ended while the actors could not be read: %d", w.Code)
+	}
+	networks.exec("update actors set domain='old.example' where id='f1'")
+	validated, answer := lemmy_client_request(t, jwt, "GET", "/api/v3/user/validate_auth", nil)
+	_, site = lemmy_client_request(t, jwt, "GET", "/api/v3/site", nil)
+	networks.exec("update actors set domain='example.com' where id='f1'")
+	if validated.Code != http.StatusUnauthorized || answer["error"] != "not_logged_in" || site["my_user"] != nil {
+		t.Errorf("THE POINT: a session of an account not live here: validate_auth %d %v, site's user %v", validated.Code, answer, site["my_user"])
+	}
+
 	lemmy_client_request(t, jwt, "POST", "/api/v3/user/logout", nil)
 	if w, _ := lemmy_client_request(t, jwt, "GET", "/api/v3/user/validate_auth", nil); w.Code != http.StatusUnauthorized {
 		t.Errorf("THE POINT: the token outlived logging out: %d", w.Code)

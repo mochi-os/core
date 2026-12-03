@@ -1155,11 +1155,17 @@ func resolve_caller(t *sl.Thread) (*User, context.Context) {
 // resolve_hosted is a context whose lookups are signed as the user's hosted
 // fediverse account, where they have one: a server that gives its documents
 // to signed requests only (Mastodon's secure mode, GoToSocial) then answers
-// with the person's name and avatar rather than refusing. The context itself
+// with the person's name and avatar rather than refusing. Only an account
+// live here signs (account_live), the first of them: one a restore did not
+// carry over names the address it had on another server. The context itself
 // for a user with none.
 func resolve_hosted(ctx context.Context, user *User) context.Context {
 	for _, row := range accounts_hosted(user, "fediverse") {
-		if id, _ := row["id"].(string); id != "" && account_actor(user, id) != "" {
+		id, _ := row["id"].(string)
+		if id == "" {
+			continue
+		}
+		if live, _ := account_live(user, id); live != "" {
 			return activitypub_signing(ctx, user, id)
 		}
 	}

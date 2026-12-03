@@ -359,7 +359,9 @@ func TestBlockEndsFollowsAtTheirServer(t *testing.T) {
 // old server's address with no actor here (f2); nor one whose id another
 // user's actor holds (f3); nor one whose actor here is at another address
 // than the account names (f4); nor one whose actor is a tombstone (f5). The
-// follows of each are dropped all the same.
+// follows of each are dropped all the same. A block made while the actors
+// cannot be read queues every account's ends for the delivery queue, which
+// sends f1's alone.
 func TestBlockEndsFollowsOnlyFromAccountsHere(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	db := db_user(alice, "user")
@@ -399,6 +401,45 @@ func TestBlockEndsFollowsOnlyFromAccountsHere(t *testing.T) {
 	}
 	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", bob.id, bob.id); found {
 		t.Error("THE POINT: the follows of an account not served here were kept")
+	}
+
+	// A block made while the actors cannot be read queues the ends of every
+	// account's follows as the address it names, for the queue to judge once
+	// it can read them: f1's go, the rest are dropped.
+	networks.exec("delete from deliveries")
+	box := create_inbox(t, alice)
+	carol := "https://remote.example/u/carol"
+	for _, id := range []string{"f1", "f2", "f3", "f4", "f5"} {
+		db.exec("insert into following (account, actor, inbox, activity, accepted, created) values (?, ?, ?, ?, 1, 1)", id, carol, box.server.URL+"/inbox", "https://example.com/~"+id+"/follows/2")
+		db.exec("insert into followers (account, actor, inbox, shared, created) values (?, ?, ?, '', 1)", id, carol, box.server.URL+"/inbox")
+	}
+	networks.exec("alter table actors rename to hidden")
+	blocked_add(alice, carol)
+	networks.exec("alter table hidden rename to actors")
+	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", carol, carol); found {
+		t.Error("CONTROL: the follows of a person blocked while the actors could not be read were kept")
+	}
+	rows, _ = networks.rows("select account, body from deliveries")
+	for _, row := range rows {
+		var activity map[string]any
+		json.Unmarshal([]byte(row_string(row, "body")), &activity)
+		if address := "https://example.com/~" + row_string(row, "account"); activity["actor"] != address && activity["actor"] != "https://old.example/~"+row_string(row, "account") {
+			t.Errorf("THE POINT: a %v queued as account %s names actor %v", activity["type"], row_string(row, "account"), activity["actor"])
+		}
+	}
+	if len(rows) != 10 {
+		t.Errorf("THE POINT: %d ends queued while the actors could not be read, want each account's Undo and Reject", len(rows))
+	}
+	delivery_process()
+	box.lock.Lock()
+	for i, body := range box.bodies {
+		if !strings.Contains(string(body), `"actor":"https://example.com/~f1"`) || box.errors[i] != nil {
+			t.Errorf("THE POINT: sent as an account not live here: %s, signature %v", body, box.errors[i])
+		}
+	}
+	box.lock.Unlock()
+	if n := len(delivery_rows(t)); box.count() != 2 || n != 0 {
+		t.Errorf("THE POINT: %d requests, want f1's Undo and Reject alone, and %d rows kept", box.count(), n)
 	}
 }
 

@@ -1217,7 +1217,9 @@ func TestRestoreSettleEachAccount(t *testing.T) {
 // longer - or holds a value of another type than its column's, or whose
 // user.db or networks.db has a foreign key, any of which would keep the user
 // from being deleted, is refused as a bundle that is not valid, and its
-// placeholder deleted. The user.db as laid restores.
+// placeholder deleted; so is one holding an account whose id takes the form
+// the delivery queue names the server's own account by. The user.db as laid
+// restores.
 func TestRestoreShapeRefused(t *testing.T) {
 	loose := []string{
 		"create table keys_loose (account text not null, kind text not null, algorithm text not null, public text not null, private text default '', created integer not null, primary key (account, kind))",
@@ -1235,6 +1237,7 @@ func TestRestoreShapeRefused(t *testing.T) {
 		{"keys private nullable, holding a null", "user", append(slices.Clone(loose), "update keys set private=null where kind='signing'")},
 		{"accounts with another column", "user", []string{"alter table accounts add column extra text"}},
 		{"accounts holding a blob id", "user", []string{"insert into accounts (id, type, created) values (x'00', 'email', 1)"}},
+		{"accounts holding an id in the server account's form", "user", []string{`insert into accounts (id, type, label, identifier, data, created, verified) values ('server:example.com', 'fediverse', '', '@alice@example.com', '{"hosted":true,"handle":"alice","domain":"example.com"}', 1, 1)`}},
 		{"keys holding a text time", "user", []string{"insert into keys (account, kind, algorithm, public, private, created) values ('k1', 'signing', 'p256', 'public', 'private', 'yesterday')"}},
 		{"a foreign key on accounts", "user", []string{"create table pins (account text references accounts(id))"}},
 		{"a foreign key in networks.db", "networks", []string{"create table pins (account text references others(id))"}},
@@ -1745,8 +1748,12 @@ func TestRestoreSuspendedOnceLoaded(t *testing.T) {
 			t.Fatal(err)
 		}
 		user_suspend(alice.UID)
+		capture := log_captured(t)
 		if restore_abandon(alice.UID) {
 			t.Error("THE POINT: giving up the settling of a user it could not load said the mark was done with")
+		}
+		if logged := strings.Join(capture.lines, "\n"); strings.Contains(logged, "given up after") || !strings.Contains(logged, "given up later") {
+			t.Errorf("THE POINT: giving up the settling of a user it could not load logged it given up: %s", logged)
 		}
 		if account_hosted_get(alice, "x8") == nil {
 			t.Error("THE POINT: giving up the settling of a user it could not load removed an account")

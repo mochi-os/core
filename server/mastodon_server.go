@@ -123,8 +123,21 @@ func mastodon_authenticate(c *gin.Context, scope string) *mastodon_session {
 		mastodon_error(c, http.StatusUnauthorized, "The access token is invalid")
 		return nil
 	}
+	// Only an account live here acts (account_live): one a restore did not
+	// carry over names the address it had on another server. One whose actor
+	// could not be read may be live, and its sign-in is not ended.
+	actor, err := account_live(user, t.Account)
+	if err != nil {
+		info("Mastodon session of account %s refused, its actor not read: %v", t.Account, err)
+		mastodon_error(c, http.StatusServiceUnavailable, "The account could not be read")
+		return nil
+	}
+	if actor == "" {
+		mastodon_error(c, http.StatusUnauthorized, "The access token is invalid")
+		return nil
+	}
 	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", t.Hash, t.User, now())
-	return &mastodon_session{token: t, user: user, row: row, account: t.Account, handle: handle, domain: strings.ToLower(domain), actor: account_url(domain, t.Account)}
+	return &mastodon_session{token: t, user: user, row: row, account: t.Account, handle: handle, domain: strings.ToLower(domain), actor: actor}
 }
 
 // === Numbers ===

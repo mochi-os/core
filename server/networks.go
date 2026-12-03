@@ -584,16 +584,23 @@ func account_url(domain string, id string) string {
 // account_actor is a hosted account's id on its network, by the account's id,
 // or empty when the user has no such account.
 func account_actor(user *User, id string) string {
-	row := account_hosted_get(user, id)
+	actor, _ := account_actor_read(user, id)
+	return actor
+}
+
+// account_actor_read is account_actor telling a read that failed from an
+// account that is not there (account_hosted_read): the account's id on its
+// network, "" for none, or the error that kept the account from being read.
+func account_actor_read(user *User, id string) (string, error) {
+	row, err := account_hosted_read(user, id)
 	if row == nil {
-		return ""
+		return "", err
 	}
-	data, _ := row["data"].(map[string]any)
-	domain, _ := data["domain"].(string)
+	domain, _ := account_data(row)["domain"].(string)
 	if domain == "" {
-		return ""
+		return "", nil
 	}
-	return account_url(domain, id)
+	return account_url(domain, id), nil
 }
 
 // account_live is the address a user's hosted fediverse account creates and
@@ -602,12 +609,12 @@ func account_actor(user *User, id string) string {
 // actor is not. An account a restore brought and did not carry over, which
 // the giving up of its settling may keep (restore_abandon), names the address
 // it had on another server, whose key that server may still serve: what is
-// sent as that address is that server's to send. The error is an actor that
-// could not be read, which may be live.
+// sent as that address is that server's to send. The error is an account or
+// an actor that could not be read, which may be live.
 func account_live(user *User, id string) (string, error) {
-	actor := account_actor(user, id)
+	actor, err := account_actor_read(user, id)
 	if actor == "" {
-		return "", nil
+		return "", err
 	}
 	row, err := networks_database().row("select domain from actors where id=? and user=? and network='fediverse' and deleted=0", id, user.UID)
 	if err != nil {

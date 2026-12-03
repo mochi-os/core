@@ -794,12 +794,12 @@ func restore_attempt(uid string) bool {
 // suspended since the settling began, whose activation gives it up
 // (user_activate).
 func restore_abandon(uid string) bool {
-	warn("Restore %s: the settling of its hosted accounts given up after %d attempts", uid, restore_attempts_maximum)
 	user := user_by_uid(uid)
 	if user == nil {
-		warn("Restore %s: the user not loaded, so the settling is given up later", uid)
+		warn("Restore %s: the user not loaded, so the settling of its hosted accounts, past %d attempts, is given up later", uid, restore_attempts_maximum)
 		return false
 	}
+	warn("Restore %s: the settling of its hosted accounts given up after %d attempts", uid, restore_attempts_maximum)
 	accounts, err := accounts_network_read(user)
 	if err != nil {
 		warn("Restore %s: the hosted accounts given up not read: %v", uid, err)
@@ -2473,10 +2473,13 @@ var restore_tables = map[string][]restore_column{
 // networks.db has a foreign key in any table, which every connection
 // enforces, so that one naming an account would refuse the account's
 // removal. Deleting the user reads and removes these rows, and a bundle that
-// broke them would keep the user from being deleted. The files are read where
-// the swap put them, once their steps have run (db_user), so a bundle from
-// before a step is judged as the step leaves it. The account has no identity
-// yet (restore_entities), so it is named by its uid alone.
+// broke them would keep the user from being deleted. An account whose id
+// holds a ':' is refused too: no id this server makes (uid) holds one, and
+// the delivery queue names the server's own account in that form
+// (activitypub_server_account), which signs with the server's key. The files
+// are read where the swap put them, once their steps have run (db_user), so
+// a bundle from before a step is judged as the step leaves it. The account
+// has no identity yet (restore_entities), so it is named by its uid alone.
 func restore_shape(uid string) error {
 	user := &User{UID: uid}
 	for _, name := range []string{"user", "networks"} {
@@ -2501,6 +2504,11 @@ func restore_shape_file(db *DB, tables bool) error {
 			if err := restore_table(db, table, restore_tables[table]); err != nil {
 				return err
 			}
+		}
+		if found, err := db.exists("select 1 from accounts where instr(id, ':')>0"); err != nil {
+			return err
+		} else if found {
+			return fmt.Errorf("table accounts holds an id with a ':'")
 		}
 	}
 	row, err := db.row("select m.name as name from sqlite_master m join pragma_foreign_key_list(m.name) where m.type='table' limit 1")

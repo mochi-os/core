@@ -1025,6 +1025,14 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		if identifier == "" && (r.Network == "matrix" || r.Network == "xmpp") {
 			continue
 		}
+		// Nor is a fediverse account not live here (account_live), whose
+		// session the client interfaces refuse: one a restore did not carry
+		// over names the address it had on another server.
+		if r.Network == "fediverse" {
+			if live, _ := account_live(user, row_string(row, "id")); live == "" {
+				continue
+			}
+		}
 		data := account_data(row)
 		home, _ := data["home"].(string)
 		account := map[string]any{"id": row["id"], "identifier": identifier, "name": row["label"], "home": home, "hinted": false}

@@ -596,6 +596,29 @@ func account_actor(user *User, id string) string {
 	return account_url(domain, id)
 }
 
+// account_live is the address a user's hosted fediverse account creates and
+// sends objects as: the one the account names (account_actor), while its
+// actor is live here as the user's at that address; or "" for one whose
+// actor is not. An account a restore brought and did not carry over, which
+// the giving up of its settling may keep (restore_abandon), names the address
+// it had on another server, whose key that server may still serve: what is
+// sent as that address is that server's to send. The error is an actor that
+// could not be read, which may be live.
+func account_live(user *User, id string) (string, error) {
+	actor := account_actor(user, id)
+	if actor == "" {
+		return "", nil
+	}
+	row, err := networks_database().row("select domain from actors where id=? and user=? and network='fediverse' and deleted=0", id, user.UID)
+	if err != nil {
+		return "", err
+	}
+	if row == nil || account_url(row_string(row, "domain"), id) != actor {
+		return "", nil
+	}
+	return actor, nil
+}
+
 // === Hosts ===
 //
 // What takes the place of per-host consent for a hosted account is a block

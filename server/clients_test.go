@@ -3676,7 +3676,7 @@ func TestClientsRestoredPushersAreKnown(t *testing.T) {
 	// server knows nothing, on an account whose handle is hers again here.
 	db_user_brief(alice, "networks").exec("insert into pushers (user, app, key, device, kind, body, created) values ('@alice:example.com', 'org.example.app', 'restored-phone', 'ALICE', 'http', '{}', 1)")
 	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, created) values ('example.com', 'alice', ?, 1)", alice.UID)
-	restore_hosted(alice.UID)
+	restore_hosted(alice)
 	if account_hosted_get(alice, "m1") == nil {
 		t.Fatal("alice's Matrix account did not carry over")
 	}

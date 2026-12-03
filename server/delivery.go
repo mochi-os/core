@@ -374,12 +374,22 @@ const (
 	delivery_deferred
 )
 
+// delivery_suspended reports whether a row's user is suspended and still holds
+// the account it is sent as, which user_by_uid cannot tell from a user or an
+// account gone.
+func delivery_suspended(d *delivery) bool {
+	user := user_held(d.User)
+	return user != nil && user.Suspended && account_actor(user, d.Account) != ""
+}
+
 // delivery_attempt sends one row and records the outcome. The row is deleted on
 // success and when it can never succeed: the account or its key is gone, the
-// host is blocked, or the inbox refused it with a client error. It is deferred
-// when the network is off, the host's budget for the minute is spent or the
-// key could not be read, and backed off on any other failure until its attempts
-// or its age run out.
+// account is not live here (account_live) and holds no tombstone of the
+// user's, the host is blocked, or the inbox refused it with a client error. It
+// is deferred when the network is off, the host's budget for the minute is
+// spent, the account's actor or key could not be read or the account's user is
+// suspended (delivery_suspended), and backed off on any other failure until
+// its attempts or its age run out.
 func delivery_attempt(d *delivery) delivery_outcome {
 	db := db_open("db/networks.db")
 	if d.Network == "xmpp" {
@@ -393,7 +403,15 @@ func delivery_attempt(d *delivery) delivery_outcome {
 		actor, private = activitypub_server_actor(domain), activitypub_server_private()
 	} else {
 		if user != nil {
-			actor = account_actor(user, d.Account)
+			// Only as an address live here (account_live): an account a
+			// restore did not carry over names one on another server.
+			live, err := account_live(user, d.Account)
+			if err != nil {
+				info("Delivery to %s put off: the actor of account %s could not be read: %v", d.Inbox, d.Account, err)
+				delivery_defer(db, d.ID, now()+60)
+				return delivery_deferred
+			}
+			actor = live
 		}
 		if actor != "" {
 			key, err := keypair_read(user, d.Account, key_signing)
@@ -410,12 +428,25 @@ func delivery_attempt(d *delivery) delivery_outcome {
 		if private == "" {
 			// A removed account's tombstone keeps its key for a while, so the
 			// notice of its own deletion still goes out signed (activitypub.go).
-			actor, private = tombstone_key(d.Account)
+			actor, private = tombstone_key(d.User, d.Account)
 		} else if former := delivery_former(user, d); former != "" {
 			// An account restored here from another server sends the Move of
 			// its followers as the address it had there, whose key it kept
 			// (auth_restore.go).
 			actor = former
+		}
+		if private == "" && delivery_suspended(d) {
+			// What a suspended user's account sends waits for their
+			// activation, as user_by_uid answers no one for them: a restore's
+			// Move of the followers whose rows it removed among it
+			// (restore_fediverse), the only record of whom it holds. Its age
+			// counts from each putting off, so the age limit
+			// (delivery_cleanup, delivery_failed_attempt) passes it over
+			// while the user is suspended and gives it its whole span once
+			// they are active.
+			debug("Delivery to %s put off: the user of account %s is suspended", d.Inbox, d.Account)
+			db.exec("update deliveries set next=?, created=?, claimed=0 where id=?", now()+3600, now(), d.ID)
+			return delivery_deferred
 		}
 	}
 	if private == "" {
@@ -540,7 +571,8 @@ func delivery_park_all() {
 }
 
 // delivery_cleanup drops rows past delivery_age_maximum, however they got
-// there, and forgets hosts not heard from in a month.
+// there, and forgets hosts not heard from in a month. A suspended user's row
+// is as old as its last putting off (delivery_attempt).
 func delivery_cleanup() {
 	db := db_open("db/networks.db")
 	db.exec("delete from deliveries where created<?", now()-delivery_age_maximum)

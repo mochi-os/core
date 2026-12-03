@@ -760,7 +760,10 @@ func restore_conclude(uid string, ended func()) bool {
 // settlings have begun already, each failing or stopped, and the accounts
 // still not settled are given up (restore_abandon). A suspended user's
 // settling waits for their activation (user_activate), and begins and counts
-// nothing meanwhile, or a suspension over as many starts would give it up.
+// nothing meanwhile, or a suspension over as many starts would give it up;
+// one suspended once it has begun stops before its next account
+// (restore_hosted), or is not given up (restore_abandon), and the mark is kept
+// for the activation.
 func restore_attempt(uid string) bool {
 	if user_suspended(uid) {
 		return false
@@ -770,8 +773,7 @@ func restore_attempt(uid string) bool {
 		warn("Restore %s: the settling of its hosted accounts not counted: %v", uid, err)
 	}
 	if begun > restore_attempts_maximum {
-		restore_abandon(uid)
-		return true
+		return restore_abandon(uid)
 	}
 	return restore_settle(uid)
 }
@@ -787,12 +789,16 @@ func restore_attempt(uid string) bool {
 // the restore listed none, or its list could not be read; nor one whose actor
 // could not be read, which may be live. Each is logged with the user and the
 // account. The people the server blocks and the linked accounts' sessions
-// are then as a settled restore leaves them (restore_complete).
-func restore_abandon(uid string) {
+// are then as a settled restore leaves them (restore_complete). It says
+// whether the mark is done with: not for a user it cannot load, as one
+// suspended since the settling began, whose activation gives it up
+// (user_activate).
+func restore_abandon(uid string) bool {
 	warn("Restore %s: the settling of its hosted accounts given up after %d attempts", uid, restore_attempts_maximum)
 	user := user_by_uid(uid)
 	if user == nil {
-		return
+		warn("Restore %s: the user not loaded, so the settling is given up later", uid)
+		return false
 	}
 	accounts, err := accounts_network_read(user)
 	if err != nil {
@@ -835,6 +841,7 @@ func restore_abandon(uid string) {
 		warn("Restore %s: hosted %s account %s given up and removed", uid, network, id)
 	}
 	restore_complete(user)
+	return true
 }
 
 // restore_complete is what the end of a restored user's settling leaves them,
@@ -914,18 +921,19 @@ func restore_settled(uid string) {
 
 // restore_settle settles a restored user's hosted accounts once the user is
 // active, and says whether they are settled: false for a user not there to
-// settle, whose accounts could not be read, or one of whose accounts did not
-// settle (restore_hosted). Only now are the hosted accounts moved here and
-// registered, so a restore that failed or stopped before the user was active
-// has registered and moved nothing; one stopped part way through leaves each
-// Bluesky account not moved yet inactive, for the user to move. Settled, the
-// user is as the end of a settling leaves them (restore_complete).
+// settle, whose accounts could not be read, one of whose accounts did not
+// settle, or who was suspended before the last of them (restore_hosted). Only
+// now are the hosted accounts moved here and registered, so a restore that
+// failed or stopped before the user was active has registered and moved
+// nothing; one stopped part way through leaves each Bluesky account not moved
+// yet inactive, for the user to move. Settled, the user is as the end of a
+// settling leaves them (restore_complete).
 func restore_settle(uid string) bool {
 	user := user_by_uid(uid)
 	if user == nil {
 		return false
 	}
-	if err := restore_hosted(uid); err != nil {
+	if err := restore_hosted(user); err != nil {
 		warn("Restore %s: hosted accounts not all settled: %v", uid, err)
 		return false
 	}
@@ -1189,15 +1197,15 @@ func restore_finish_account(uid string, manifest export_manifest, bundle string)
 // it is on a name reserved after the settling read the names the user holds;
 // every hosted account is, where the restore listed none. Each account is
 // settled on its own: one that fails or panics is tried again at the next
-// settling, while the rest are settled now. The error is the list of the
-// accounts, or of those the restore brought, that could not be read, or the
-// accounts not settled, each named with why, for the settling to log and be
-// tried again.
-func restore_hosted(uid string) error {
-	user := user_by_uid(uid)
-	if user == nil {
-		return nil
-	}
+// settling, while the rest are settled now. A user suspended since the
+// settling loaded them (restore_settle) has none settled after: their
+// accounts' rows of the queue wait for the activation (delivery_attempt), and
+// the activation settles the rest (user_activate). The error is the list of
+// the accounts, or of those the restore brought, that could not be read, the
+// accounts not settled, each named with why, or the suspension, for the
+// settling to log and be tried again.
+func restore_hosted(user *User) error {
+	uid := user.UID
 	accounts, err := accounts_network_read(user)
 	if err != nil {
 		return err
@@ -1214,6 +1222,10 @@ func restore_hosted(uid string) error {
 		id := row_string(row, "id")
 		if !account_hosted_flag(row) || owed != nil && !owed[id] {
 			continue
+		}
+		if user_suspended(uid) {
+			failed = append(failed, fmt.Errorf("the user was suspended, so the rest wait for their activation"))
+			break
 		}
 		failure := fmt.Errorf("its settling stopped")
 		guard("restore of account "+id, nil, func() { failure = restore_account(user, db, held, row) })

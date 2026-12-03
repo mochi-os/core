@@ -38,7 +38,8 @@ func delivery_process() int {
 }
 
 // create_delivery_test_env is create_handles_test_env with the networks
-// database, a hosted fediverse account f1 for alice with its keys, private
+// database, a hosted fediverse account f1 for alice with its keys and its
+// actor, live here at the address it names (account_live), private
 // addresses allowed (the inboxes are httptest servers), a fresh host limiter
 // and a fresh resolve cache. Restores the globals it changes.
 func create_delivery_test_env(t *testing.T) *User {
@@ -48,6 +49,9 @@ func create_delivery_test_env(t *testing.T) *User {
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f1', 'fediverse', '', '@alice@example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b1', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
 	if err := keypairs_create(alice, "f1", "fediverse"); err != nil {
+		t.Fatal(err)
+	}
+	if err := actor_register(alice, "f1", "fediverse", "example.com", "alice"); err != nil {
 		t.Fatal(err)
 	}
 	if !network_enabled("fediverse") {
@@ -447,6 +451,152 @@ func TestDeliveryAccountGone(t *testing.T) {
 	delivery_process()
 	if box.count() != 0 || len(delivery_rows(t)) != 0 {
 		t.Errorf("a row of a removed account was sent or kept: %d requests, %d rows", box.count(), len(delivery_rows(t)))
+	}
+}
+
+// TestDeliverySuspendedUserWaits: a row of a suspended user's account is put
+// off, neither sent nor counted as an attempt, and goes once the user is
+// active again and it is due; a row of a suspended user's account that is
+// gone, and one of a user who is gone, are dropped without a request.
+func TestDeliverySuspendedUserWaits(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	box := create_inbox(t, alice)
+	users, queue := db_open("db/users.db"), db_open("db/networks.db")
+
+	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`))
+	user_suspend(alice.UID)
+	delivery_process()
+	rows := delivery_rows(t)
+	if box.count() != 0 || len(rows) != 1 {
+		t.Fatalf("THE POINT: a suspended user's row was sent or dropped: %d requests, rows %v", box.count(), rows)
+	}
+	if row_int(rows[0], "attempts") != 0 || row_int(rows[0], "next") <= now() || row_int(rows[0], "claimed") != 0 {
+		t.Errorf("THE POINT: a suspended user's row was not put off: %v", rows[0])
+	}
+	users.exec("update users set suspended=0 where uid=?", alice.UID)
+	queue.exec("update deliveries set next=0")
+	delivery_process()
+	if box.count() != 1 || len(delivery_rows(t)) != 0 {
+		t.Fatalf("CONTROL: the row did not go once the user was active and it was due: %d requests, rows %v", box.count(), delivery_rows(t))
+	}
+
+	// An account of hers removed while she is suspended.
+	db := db_user(alice, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f2', 'fediverse', '', '@alicia@example.com', '{\"hosted\":true,\"handle\":\"alicia\",\"domain\":\"example.com\"}', 2, 1)")
+	if err := keypairs_create(alice, "f2", "fediverse"); err != nil {
+		t.Fatal(err)
+	}
+	deliver(alice, "f2", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`))
+	user_suspend(alice.UID)
+	db.exec("delete from accounts where id='f2'")
+	delivery_process()
+	if n := queue.integer("select count(*) from deliveries where account='f2'"); box.count() != 1 || n != 0 {
+		t.Errorf("THE POINT: a row of a suspended user's removed account was sent or kept: %d requests, %d rows", box.count(), n)
+	}
+
+	// A user gone, their account's row still queued.
+	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`))
+	users.exec("delete from users where uid=?", alice.UID)
+	delivery_process()
+	if n := queue.integer("select count(*) from deliveries where account='f1'"); box.count() != 1 || n != 0 {
+		t.Errorf("THE POINT: a row of a user who is gone was sent or kept: %d requests, %d rows", box.count(), n)
+	}
+}
+
+// TestDeliverySuspendedRowOutlivesTheAgeLimit: a row of a suspended user's
+// account, as a restore's Move of followers whose rows it removed may be, is
+// not dropped for its age while the user is suspended (delivery_cleanup), nor
+// given up for it at its first failure once they are active
+// (delivery_failed_attempt): its age counts from its last putting off.
+func TestDeliverySuspendedRowOutlivesTheAgeLimit(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	box := create_inbox(t, alice)
+	users, queue := db_open("db/users.db"), db_open("db/networks.db")
+	old := now() - delivery_age_maximum - 60
+
+	// Past the age limit while she is suspended, then the hourly cleanup.
+	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Move"}`))
+	user_suspend(alice.UID)
+	queue.exec("update deliveries set created=?", old)
+	delivery_process()
+	delivery_cleanup()
+	if rows := delivery_rows(t); box.count() != 0 || len(rows) != 1 {
+		t.Errorf("THE POINT: a suspended user's row was sent, or dropped for its age: %d requests, rows %v", box.count(), rows)
+	}
+	users.exec("update users set suspended=0 where uid=?", alice.UID)
+	queue.exec("update deliveries set next=0")
+	delivery_process()
+	if box.count() != 1 || len(delivery_rows(t)) != 0 {
+		t.Errorf("CONTROL: the row did not go once the user was active: %d requests, rows %v", box.count(), delivery_rows(t))
+	}
+	queue.exec("delete from deliveries")
+
+	// Past the age limit while she is suspended, then a failure once she is
+	// active.
+	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Move"}`))
+	user_suspend(alice.UID)
+	queue.exec("update deliveries set created=?", old)
+	delivery_process()
+	users.exec("update users set suspended=0 where uid=?", alice.UID)
+	queue.exec("update deliveries set next=0")
+	box.set(500)
+	delivery_process()
+	if rows := delivery_rows(t); box.count() != 2 || len(rows) != 1 || row_int(rows[0], "attempts") != 1 {
+		t.Errorf("THE POINT: a row put off while its user was suspended was given up for its age at its first failure once they were active: %d requests, rows %v", box.count(), rows)
+	}
+}
+
+// TestDeliveryAccountNotLiveDropped: a row of an account not live here
+// (account_live) is dropped without a request, though the account holds a key
+// of its own, as a restore bundle brings: one a restore brought and did not
+// carry over, naming its old server's address with no actor here (f2); one
+// whose id another user's actor holds (f3); one whose actor here is at another
+// address than the account names (f4); and one whose id another user's
+// tombstone holds, with a key, whose address is theirs (f5). A row tried
+// while the actors cannot be read is put off, not dropped; f1's goes.
+func TestDeliveryAccountNotLiveDropped(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	box := create_inbox(t, alice)
+	db, queue := db_user(alice, "user"), networks_database()
+	for _, account := range []struct{ id, domain string }{{"f2", "old.example"}, {"f3", "example.com"}, {"f4", "old.example"}, {"f5", "example.com"}} {
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, 'fediverse', '', ?, ?, 2, 1)", account.id, "@alice@"+account.domain, json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": account.domain}))
+		if err := keypairs_create(alice, account.id, "fediverse"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue.exec("insert into actors (id, user, domain, handle, network, created) values ('f3', 'u-root', 'example.com', 'rooty', 'fediverse', 1)")
+	queue.exec("insert into actors (id, user, domain, handle, network, created) values ('f4', ?, 'example.com', 'alicia', 'fediverse', 1)", alice.UID)
+	queue.exec("insert into actors (id, user, domain, handle, network, created, deleted, key) values ('f5', 'u-root', 'example.com', 'rootb', 'fediverse', 1, 1, ?)", keypair_get(alice, "f1", key_signing).Private)
+	if live, err := account_live(alice, "f1"); err != nil || live != "https://example.com/~f1" {
+		t.Fatalf("CONTROL: f1 is not live here: %q, %v", live, err)
+	}
+
+	// The actors not read: put off.
+	deliver(alice, "f2", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`))
+	queue.exec("alter table actors rename to hidden")
+	delivery_process()
+	queue.exec("alter table hidden rename to actors")
+	if rows := delivery_rows(t); box.count() != 0 || len(rows) != 1 || row_int(rows[0], "attempts") != 0 || row_int(rows[0], "next") <= now() {
+		t.Errorf("THE POINT: a row tried while the actors could not be read was sent, dropped or counted: %d requests, rows %v", box.count(), rows)
+	}
+	queue.exec("delete from deliveries")
+
+	for _, id := range []string{"f1", "f2", "f3", "f4", "f5"} {
+		deliver(alice, id, "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create","account":"`+id+`"}`))
+	}
+	delivery_process()
+	box.lock.Lock()
+	for i, body := range box.bodies {
+		if !strings.Contains(string(body), `"account":"f1"`) || box.errors[i] != nil {
+			t.Errorf("THE POINT: sent as an account not live here: %s, key %v, signature %v", body, box.requests[i].Header.Get("Signature"), box.errors[i])
+		}
+	}
+	box.lock.Unlock()
+	if box.count() != 1 {
+		t.Errorf("THE POINT: %d requests, want f1's alone", box.count())
+	}
+	if rows := delivery_rows(t); len(rows) != 0 {
+		t.Errorf("THE POINT: rows of accounts not live here kept: %v", rows)
 	}
 }
 

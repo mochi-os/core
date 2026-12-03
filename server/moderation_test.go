@@ -352,6 +352,56 @@ func TestBlockEndsFollowsAtTheirServer(t *testing.T) {
 	}
 }
 
+// TestBlockEndsFollowsOnlyFromAccountsHere: the blocks applied to a user's
+// accounts tell the person's server the follows have ended only from an
+// account whose actor is live here as the user's, at the address the account
+// names: not from one a restore brought and did not carry over, naming its
+// old server's address with no actor here (f2); nor one whose id another
+// user's actor holds (f3); nor one whose actor here is at another address
+// than the account names (f4); nor one whose actor is a tombstone (f5). The
+// follows of each are dropped all the same.
+func TestBlockEndsFollowsOnlyFromAccountsHere(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	db := db_user(alice, "user")
+	for _, account := range []struct{ id, domain string }{{"f2", "old.example"}, {"f3", "example.com"}, {"f4", "old.example"}, {"f5", "example.com"}} {
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, 'fediverse', '', ?, ?, 2, 1)", account.id, "@alice@"+account.domain, json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": account.domain}))
+	}
+	networks := networks_database()
+	networks.exec("insert into actors (id, user, domain, handle, network, created) values ('f3', 'u-root', 'example.com', 'rooty', 'fediverse', 1)")
+	networks.exec("insert into actors (id, user, domain, handle, network, created) values ('f4', ?, 'example.com', 'alicia', 'fediverse', 1)", alice.UID)
+	networks.exec("insert into actors (id, user, domain, handle, network, created, deleted) values ('f5', ?, 'example.com', 'alicib', 'fediverse', 1, 1)", alice.UID)
+	if a := actor_get("f1"); a == nil || a.User != alice.UID || a.Domain != "example.com" || a.Deleted != 0 {
+		t.Fatalf("CONTROL: f1 is not live here: %+v", a)
+	}
+	if actor_get("f2") != nil || actor_get("f3") == nil || actor_get("f4") == nil || actor_get("f5") == nil {
+		t.Fatal("CONTROL: the actors are not as laid")
+	}
+	for _, id := range []string{"f1", "f2", "f3", "f4", "f5"} {
+		db.exec("insert into following (account, actor, inbox, activity, accepted, created) values (?, ?, ?, ?, 1, 1)", id, bob.id, bob.inbox, "https://example.com/~"+id+"/follows/1")
+		db.exec("insert into followers (account, actor, inbox, shared, created) values (?, ?, ?, '', 1)", id, bob.id, bob.inbox)
+	}
+	networks.exec("insert or ignore into blocked (actor, created) values (?, 1)", bob.id)
+
+	server_blocked_apply(alice, true)
+
+	rows, _ := networks.rows("select account, body from deliveries order by rowid")
+	types := []string{}
+	for _, row := range rows {
+		var activity map[string]any
+		json.Unmarshal([]byte(row_string(row, "body")), &activity)
+		if row_string(row, "account") != "f1" || activity["actor"] != "https://example.com/~f1" {
+			t.Errorf("THE POINT: a %v sent as account %s, actor %v", activity["type"], row_string(row, "account"), activity["actor"])
+		}
+		types = append(types, fmt.Sprint(activity["type"]))
+	}
+	if len(rows) != 2 {
+		t.Errorf("THE POINT: %d activities sent, want f1's Undo and Reject alone: %v", len(rows), types)
+	}
+	if found, _ := db.exists("select 1 from following where actor=? union all select 1 from followers where actor=?", bob.id, bob.id); found {
+		t.Error("THE POINT: the follows of an account not served here were kept")
+	}
+}
+
 // TestBlockRemoveReadsAsAddKeeps: unblocking a person kept in a form
 // actor_target refuses, as a block a client interface made may be, removes
 // them as given, as unmuting does; a domain is still unblocked by name.

@@ -325,6 +325,63 @@ func TestObjectRefusals(t *testing.T) {
 	}
 }
 
+// TestObjectAccountNotLiveRefused: an app cannot publish, nor the user move,
+// as a hosted fediverse account not live here (account_live), though the
+// account holds a key of its own, as a restore bundle brings: one a restore
+// brought and did not carry over, naming its old server's address with no
+// actor here (f2); one whose id another user's actor holds (f3); one whose
+// actor here is at another address than the account names (f4); one whose
+// actor is a tombstone (f5); nor any while the actors cannot be read. Nothing
+// is recorded or queued; f1 publishes.
+func TestObjectAccountNotLiveRefused(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	app := create_external_app("app2")
+	permission_grant(alice, app.id, "account:*")
+	permission_grant(alice, app.id, "accounts/write")
+	thread := create_test_thread(alice, app)
+	thread.SetLocal("context", context.Background())
+	db, networks := db_user(alice, "user"), networks_database()
+	for _, account := range []struct{ id, domain string }{{"f2", "old.example"}, {"f3", "example.com"}, {"f4", "old.example"}, {"f5", "example.com"}} {
+		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, 'fediverse', '', ?, ?, 2, 1)", account.id, "@alice@"+account.domain, json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": account.domain}))
+		if err := keypairs_create(alice, account.id, "fediverse"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	networks.exec("insert into actors (id, user, domain, handle, network, created) values ('f3', 'u-root', 'example.com', 'rooty', 'fediverse', 1)")
+	networks.exec("insert into actors (id, user, domain, handle, network, created) values ('f4', ?, 'example.com', 'alicia', 'fediverse', 1)", alice.UID)
+	networks.exec("insert into actors (id, user, domain, handle, network, created, deleted, key) values ('f5', ?, 'example.com', 'alicib', 'fediverse', 1, 1, 'k')", alice.UID)
+	for _, id := range []string{"f1", "f2", "f3", "f4", "f5"} {
+		db.exec("insert into followers (account, actor, inbox, shared, created) values (?, 'https://remote.example/u/bob', 'https://remote.example/u/bob/inbox', '', 1)", id)
+	}
+
+	for _, id := range []string{"f2", "f3", "f4", "f5"} {
+		if _, err := api_account_object_create(thread, fn, sl.Tuple{sl.String(id), object_dict("type", "Note", "content", "x")}, nil); err == nil || !strings.Contains(err.Error(), "not on this server") {
+			t.Errorf("THE POINT: publishing as %s = %v", id, err)
+		}
+		if _, err := api_account_move(thread, fn, sl.Tuple{sl.String(id), sl.String("https://remote.example/u/carol")}, nil); err == nil || !strings.Contains(err.Error(), "not on this server") {
+			t.Errorf("THE POINT: moving %s = %v", id, err)
+		}
+	}
+	networks.exec("alter table actors rename to hidden")
+	_, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("f1"), object_dict("type", "Note", "content", "x")}, nil)
+	networks.exec("alter table hidden rename to actors")
+	if err == nil || !strings.Contains(err.Error(), "could not be read") {
+		t.Errorf("THE POINT: publishing while the actors could not be read = %v", err)
+	}
+	if n := db.integer("select count(*) from objects"); n != 0 {
+		t.Errorf("THE POINT: %d objects recorded by refused calls", n)
+	}
+	if n := len(delivery_rows(t)); n != 0 {
+		t.Errorf("THE POINT: %d deliveries queued by refused calls", n)
+	}
+
+	value, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("f1"), object_dict("type", "Note", "content", "x")}, nil)
+	if err != nil || !strings.HasPrefix(result_id(value), "https://example.com/~f1/") || len(delivery_rows(t)) != 1 {
+		t.Errorf("CONTROL: f1 did not publish: %v, %v, %d deliveries", value, err, len(delivery_rows(t)))
+	}
+}
+
 // TestFollowUnfollow: following resolves the handle to the person's id and
 // inbox, records the follow as pending and sends Follow; unfollowing sends Undo
 // of that Follow and forgets it.

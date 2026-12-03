@@ -113,7 +113,9 @@ func account_acting_on(t *sl.Thread, fn *sl.Builtin, id string, networks ...stri
 
 // account_held is account_acting_on without the account permission, for one
 // of the user's accounts given: moving an account is managing it, as its
-// settings are, and is done to the caller's own.
+// settings are, and is done to the caller's own. A hosted fediverse account
+// acts only while it is live here (account_live): one a restore did not carry
+// over names the address it had on another server.
 func account_held(user *User, id string, networks ...string) (*User, map[string]any, string, error) {
 	if user_quiet(user) {
 		return nil, nil, "", fmt.Errorf("the account is closing")
@@ -137,6 +139,16 @@ func account_held(user *User, id string, networks ...string) (*User, map[string]
 	}
 	if network == "matrix" || network == "xmpp" {
 		return user, row, "", nil
+	}
+	if network == "fediverse" {
+		actor, err := account_live(user, id)
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("the account's actor could not be read: %v", err)
+		}
+		if actor == "" {
+			return nil, nil, "", fmt.Errorf("the account is not on this server")
+		}
+		return user, row, actor, nil
 	}
 	return user, row, account_actor(user, id), nil
 }

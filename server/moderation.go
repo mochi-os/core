@@ -97,11 +97,22 @@ func blocked_add(user *User, actor string) {
 // them and the user's hosted fediverse accounts: the Undo of each Follow an
 // account sent them, and a Reject of each of theirs. Their Follow's id is not
 // kept, so the Reject names it by its actor and object, as Mastodon reads one.
+// Only an account live here sends (account_live): one a restore brought and
+// did not carry over names the address it had on another server, and its
+// follows are that server's to end. The callers drop the rows of every
+// account alike.
 func blocked_unfollow(user *User, db *DB, remote string) {
 	actors := map[string]string{}
 	for _, row := range accounts_hosted(user, "fediverse") {
 		id, _ := row["id"].(string)
-		actors[id] = account_actor(user, id)
+		actor, err := account_live(user, id)
+		if err != nil {
+			warn("Block of %s: account %s not told, its actor not read: %v", remote, id, err)
+			continue
+		}
+		if actor != "" {
+			actors[id] = actor
+		}
 	}
 	following, _ := db.rows("select account, inbox, activity from following where actor=?", remote)
 	for _, row := range following {

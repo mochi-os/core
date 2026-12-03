@@ -2928,7 +2928,7 @@ func restore_test_restored(t *testing.T, alice *User) {
 	if err := restore_deactivate(alice.UID); err != nil {
 		t.Fatal(err)
 	}
-	restore_hosted(alice.UID)
+	restore_hosted(alice)
 }
 
 // restore_test_inactive restores alice's b1 from old.example while the
@@ -3851,7 +3851,7 @@ func TestRestoreCarryMovedAccount(t *testing.T) {
 	}
 	unlock := restore_lock(alice)
 	settled := make(chan error, 1)
-	go func() { settled <- restore_hosted(alice.UID) }()
+	go func() { settled <- restore_hosted(alice) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for !restore_test_carrying("TestRestoreCarryMovedAccount") {
 		if time.Now().After(deadline) {
@@ -4211,7 +4211,7 @@ func TestRestoreOwedEveryMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	plc.set(func(f *plc_fake) { f.deaf = true })
-	if err := restore_hosted(alice.UID); err != nil {
+	if err := restore_hosted(alice); err != nil {
 		t.Fatal(err)
 	}
 	plc.set(func(f *plc_fake) { f.deaf = false })
@@ -4258,7 +4258,7 @@ func TestRestoreApexChecked(t *testing.T) {
 		}
 		// Moved here first, on the domain itself.
 		db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b3', 'bluesky', '', 'alice.example', ?, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "boss", "domain": "alice.example", "apex": true, "did": "did:plc:b3"}))
-		restore_hosted(alice.UID)
+		restore_hosted(alice)
 		row := account_hosted_get(alice, "b1")
 		if atproto_restoring(row) || account_data(row)["domain"] != "alice.example" {
 			t.Fatalf("CONTROL: the account did not move onto its own domain: %v", row)

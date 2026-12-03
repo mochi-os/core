@@ -311,11 +311,12 @@ func actor_account(id string) (*User, map[string]any) {
 	return user, row
 }
 
-// tombstone_key is the signing key a removed account kept, with its actor id,
-// for the delivery queue; empty when the account is live or long gone.
-func tombstone_key(id string) (string, string) {
+// tombstone_key is the signing key a removed account of a user kept, with its
+// actor id, for the delivery queue; empty when the account is live, long gone
+// or another user's.
+func tombstone_key(uid string, id string) (string, string) {
 	a := actor_get(id)
-	if a == nil || a.Deleted == 0 || a.Key == "" {
+	if a == nil || a.User != uid || a.Deleted == 0 || a.Key == "" {
 		return "", ""
 	}
 	return account_url(a.Domain, id), a.Key

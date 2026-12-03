@@ -1610,7 +1610,7 @@ func TestRestoreFediverseMove(t *testing.T) {
 	}
 	t.Cleanup(func() { resolve_fetch = saved })
 
-	restore_hosted(alice.UID)
+	restore_hosted(alice)
 	row := account_hosted_get(alice, "f1")
 	if row == nil {
 		t.Fatal("THE POINT: the account the old server still serves was dropped")
@@ -1704,9 +1704,140 @@ func TestRestoreFediverseMove(t *testing.T) {
 	if err := keypairs_create(alice, "f2", "fediverse"); err != nil {
 		t.Fatal(err)
 	}
-	restore_hosted(alice.UID)
+	restore_hosted(alice)
 	if account_hosted_get(alice, "f2") != nil {
 		t.Error("THE POINT: an account its old server does not serve was moved")
+	}
+}
+
+// TestRestoreFediverseMoveSuspended: a user an administrator suspends as
+// their restore's settling moves a fediverse account here keeps the
+// account's followers. The Move to their servers and the Follow sent again
+// wait in the queue while the user is suspended, not dropped as an account
+// gone; the settling stops before the next account and keeps the mark; and
+// the activation settles the rest, after which the Move goes out signed as
+// the old address and the Follow as the new one.
+func TestRestoreFediverseMoveSuspended(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	key := keypair_get(alice, "f1", key_signing)
+	type sent struct{ key, path, body string }
+	var lock sync.Mutex
+	var received []sent
+	box := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, signed, _ := strings.Cut(r.Header.Get("Signature"), `keyId="`)
+		signed, _, _ = strings.Cut(signed, `"`)
+		lock.Lock()
+		received = append(received, sent{signed, r.URL.Path, string(body)})
+		lock.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(box.Close)
+	db := db_user(alice, "user")
+	db.exec("insert into followers (account, actor, inbox, shared, created) values ('f1', 'https://remote.example/u/bob', ?, ?, 1)", box.URL+"/u/bob/inbox", box.URL+"/inbox")
+	db.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', 'https://remote.example/u/carol', ?, 'https://old.example/~f1/follows/1', 5, 1)", box.URL+"/u/carol/inbox")
+	data := account_data(account_hosted_get(alice, "f1"))
+	data["domain"] = "old.example"
+	db.account_set("f1", map[string]any{"data": json_encode(data), "identifier": "@alice@old.example"})
+	db.exec("delete from accounts where id='b1'")
+	db_open("db/users.db").exec("delete from handles where user=?", alice.UID)
+	networks_database().exec("delete from actors")
+	// Brought after it, on a name no one holds here: dropped as it settles.
+	restore_test_account(t, alice, "x8", "xmpp", "zed")
+	db.exec("update accounts set created=2 where id='x8'")
+	if err := restore_owe(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	// The suspension lands as the old server is asked for the account's key.
+	var suspend sync.Once
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		if address == "https://old.example/~f1" {
+			suspend.Do(func() { user_suspend(alice.UID) })
+			return []byte(`{"id":"https://old.example/~f1","type":"Person","preferredUsername":"alice","inbox":"https://old.example/~f1/inbox","publicKey":{"id":"https://old.example/~f1#main-key","owner":"https://old.example/~f1","publicKeyPem":` + json_encode(key.Public) + `}}`), nil
+		}
+		return nil, &resolve_refusal{Status: 404}
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+	count := func() int {
+		lock.Lock()
+		defer lock.Unlock()
+		return len(received)
+	}
+
+	if !restore_conclude(alice.UID, nil) {
+		t.Fatal("CONTROL: the restore's mark was not there to settle")
+	}
+	if a := actor_get("f1"); a == nil || a.Domain != "example.com" || !user_suspended(alice.UID) {
+		t.Fatalf("CONTROL: the account was not moved here as the user was suspended: %+v", a)
+	}
+	if !file_exists(restore_mark(alice.UID)) {
+		t.Fatal("THE POINT: the settling of a user suspended part way through it was taken as done")
+	}
+	if account_hosted_get(alice, "x8") == nil {
+		t.Error("THE POINT: an account was settled after the user was suspended")
+	}
+	delivery_process()
+	rows := delivery_rows(t)
+	if len(rows) != 2 {
+		t.Fatalf("THE POINT: the Move and the Follow of a suspended user's account were not kept: %v", rows)
+	}
+	for _, row := range rows {
+		if row_int(row, "attempts") != 0 || row_int(row, "next") <= now() || row_int(row, "claimed") != 0 {
+			t.Errorf("THE POINT: a suspended user's row was not put off: %v", row)
+		}
+	}
+	if n := count(); n != 0 {
+		t.Errorf("THE POINT: a suspended user's account sent %d requests", n)
+	}
+
+	// The activation settles the rest, on its own goroutine, done once the
+	// restore's directory is gone and the lock it holds is free.
+	user_activate(alice.UID)
+	directory := filepath.Dir(restore_mark(alice.UID))
+	for deadline := time.Now().Add(30 * time.Second); file_exists(directory) && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	unlock := restore_settling(alice.UID)
+	unlock()
+	if file_exists(restore_mark(alice.UID)) {
+		t.Fatal("THE POINT: the restore did not settle on the user's activation")
+	}
+	if account_hosted_get(alice, "x8") != nil {
+		t.Error("CONTROL: the activation's settling kept the account on a name no one holds")
+	}
+	if a := actor_get("f1"); a == nil || a.Domain != "example.com" || a.User != alice.UID || a.Deleted != 0 {
+		t.Errorf("CONTROL: the moved account's actor after the activation = %+v", a)
+	}
+	// The hour the rows were put off has passed.
+	db_open("db/networks.db").exec("update deliveries set next=0")
+	for delivery_process() > 0 {
+	}
+	if rows := delivery_rows(t); len(rows) != 0 {
+		t.Errorf("CONTROL: rows left once the user was active: %v", rows)
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	var move, follow *sent
+	for i := range received {
+		var activity map[string]any
+		json.Unmarshal([]byte(received[i].body), &activity)
+		switch activity["type"] {
+		case "Move":
+			if activity["actor"] == "https://old.example/~f1" && activity["target"] == "https://example.com/~f1" {
+				move = &received[i]
+			}
+		case "Follow":
+			if activity["actor"] == "https://example.com/~f1" && activity["object"] == "https://remote.example/u/carol" {
+				follow = &received[i]
+			}
+		}
+	}
+	if move == nil || move.path != "/inbox" || move.key != "https://old.example/~f1#main-key" {
+		t.Errorf("THE POINT: the Move to the followers' server once the user was active = %+v; received %v", move, received)
+	}
+	if follow == nil || follow.path != "/u/carol/inbox" || follow.key != "https://example.com/~f1#main-key" {
+		t.Errorf("THE POINT: the follow sent again once the user was active = %+v", follow)
 	}
 }
 
@@ -3359,7 +3490,7 @@ func TestRestoreForeignActorDropped(t *testing.T) {
 			root := user_by_uid("u-root")
 			db_user(alice, "user").exec("delete from accounts where id='b1'")
 			fetched := c.setup(t, alice, root)
-			restore_hosted(alice.UID)
+			restore_hosted(alice)
 			if account_hosted_get(alice, "f1") != nil || keypair_get(alice, "f1", key_signing) != nil {
 				t.Errorf("THE POINT: %s, the account was carried over", c.name)
 			}
@@ -3494,7 +3625,7 @@ func TestRestoreDropsForeignBluesky(t *testing.T) {
 	if err := restore_deactivate(root.UID); err != nil {
 		t.Fatal(err)
 	}
-	restore_hosted(root.UID)
+	restore_hosted(root)
 	if row := account_hosted_get(root, "f1"); row != nil {
 		t.Errorf("THE POINT: the account named by another user's id was kept: %v", row)
 	}
@@ -3522,7 +3653,7 @@ func TestRestoreDropKeepsNoIndex(t *testing.T) {
 	if n := networks_database().integer("select count(*) from follows where user=? and account='x1'", root.UID); n != 1 {
 		t.Fatalf("CONTROL: the restore's first pass indexed %d of the account's follows", n)
 	}
-	restore_hosted(root.UID)
+	restore_hosted(root)
 	if row := account_hosted_get(root, "x1"); row != nil {
 		t.Fatalf("CONTROL: the account staying with its domain was kept: %v", row)
 	}
@@ -3550,7 +3681,7 @@ func TestRestoreHostedAddress(t *testing.T) {
 		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, ?, '', ?, '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\"}', 1, 1)", a.id, a.network, a.named)
 		addresses[a.id] = a.own
 	}
-	restore_hosted(root.UID)
+	restore_hosted(root)
 	for id, address := range addresses {
 		if row := account_hosted_get(root, id); row == nil || row_string(row, "identifier") != address {
 			t.Errorf("THE POINT: the %s account carried over at %v, want %s", id, row, address)

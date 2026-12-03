@@ -1714,6 +1714,59 @@ func TestRestoreSuspendedWhileSettling(t *testing.T) {
 	}
 }
 
+// TestRestoreSuspendedOnceLoaded: a settling whose user is suspended once it
+// has loaded them settles none of their accounts and answers an error, rather
+// than taking them as settled; and a settling given up for a user it cannot
+// load, suspended since it began, says the mark is not done with and removes
+// nothing, for the activation to give it up.
+func TestRestoreSuspendedOnceLoaded(t *testing.T) {
+	t.Run("settling", func(t *testing.T) {
+		alice, _ := create_activitypub_test_env(t)
+		restore_test_account(t, alice, "x8", "xmpp", "zed")
+		if err := restore_owe(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		user_suspend(alice.UID)
+		if err := restore_hosted(alice); err == nil {
+			t.Error("THE POINT: the settling of a user suspended once it loaded them answered their accounts settled")
+		}
+		if account_hosted_get(alice, "x8") == nil {
+			t.Error("THE POINT: an account of a user suspended once the settling loaded them was settled")
+		}
+	})
+
+	t.Run("given up", func(t *testing.T) {
+		alice, _ := create_activitypub_test_env(t)
+		restore_test_account(t, alice, "x8", "xmpp", "zed")
+		if err := restore_owe(alice.UID); err != nil {
+			t.Fatal(err)
+		}
+		if err := restore_mark_write(alice.UID, restore_attempts_maximum); err != nil {
+			t.Fatal(err)
+		}
+		user_suspend(alice.UID)
+		if restore_abandon(alice.UID) {
+			t.Error("THE POINT: giving up the settling of a user it could not load said the mark was done with")
+		}
+		if account_hosted_get(alice, "x8") == nil {
+			t.Error("THE POINT: giving up the settling of a user it could not load removed an account")
+		}
+		user_activate(alice.UID)
+		directory := filepath.Dir(restore_mark(alice.UID))
+		for deadline := time.Now().Add(30 * time.Second); file_exists(directory) && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+		}
+		unlock := restore_settling(alice.UID)
+		unlock()
+		if file_exists(restore_mark(alice.UID)) {
+			t.Error("THE POINT: the settling was not given up on the user's activation")
+		}
+		if account_hosted_get(alice, "x8") != nil {
+			t.Error("CONTROL: the account the restore brought and did not carry over was kept once given up")
+		}
+	})
+}
+
 // TestServerBlockWaitsForSettling: a server block made while a user's
 // restore still owes their hosted accounts their settling passes them over,
 // as their follows are still the old server's accounts': it sends nothing

@@ -130,7 +130,10 @@ file. Sensitive keys (anything whose name contains *password*, *secret*,
 :   Default data directory. Per-user app databases under
     *users/<id>/<app>/db/*, libp2p identity at *p2p/private.key*,
     installed app code under *apps/<entity-id>/*, runtime UDS at
-    *run/admin.sock*. Treat as essential for backups.
+    *run/admin.sock*. Treat as essential for backups. The packages give
+    the server's account only the directory itself, never what is inside,
+    so files restored into it as root must be given to that account by hand
+    (**chown -R mochi:mochi /var/lib/mochi**; *\_mochi:\_mochi* on macOS).
 
 */var/cache/mochi/*
 :   Cache directory. Safe to delete; will be recreated.

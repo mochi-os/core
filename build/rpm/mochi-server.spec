@@ -58,18 +58,17 @@ if ! getent passwd mochi >/dev/null; then
 fi
 
 %post
-chown -R mochi:mochi /var/lib/mochi
-chown -R mochi:mochi /var/cache/mochi
-
-# Files created since UMask=0077 are already private; an install predating it
-# keeps its old modes. go-rwx preserves the owner's bits, leaves git's
-# read-only loose objects readable, and is idempotent.
-chmod -R go-rwx /var/lib/mochi /var/cache/mochi
-
-# The recursive chmod leaves the data directory 0700, which would stop a member
-# of the mochi group from reaching the sockets under run/. Group members need
-# traverse only; the server sets the mode of run/ itself.
+# The data and cache directories are the mochi account's, and only the
+# directories themselves are given to it: root never changes owners or modes
+# inside a tree that account can write, where a hard link can lead it to any
+# file on the filesystem. What the server writes there is already its own, and
+# private since UMask=0077; a file restored there as root is the operator's to
+# chown. rpm has given both directories back to root by now, so this runs on
+# every upgrade. Members of the mochi group get traverse only, to reach the
+# sockets under run/, whose mode the server sets itself.
+chown mochi:mochi /var/lib/mochi /var/cache/mochi
 chmod 0710 /var/lib/mochi
+chmod 0700 /var/cache/mochi
 
 # Earlier units granted the bind capability by writing it onto the binary; the
 # unit now grants it to the process, so clear the file capability.

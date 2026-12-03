@@ -123,29 +123,26 @@ func TestUnitCarriesNoDeadLines(t *testing.T) {
 	}
 }
 
-// TestPackagesRestoreGroupTraverse. Every post-install closes the data
-// directory with a recursive go-rwx, which left it 0700: a member of the mochi
-// group could never reach the admin socket the documentation tells them to
-// use. The traverse bit must be restored after the recursive chmod, in every
-// package.
-func TestPackagesRestoreGroupTraverse(t *testing.T) {
-	for name, script := range map[string]string{
-		"deb postinst":    packaging_read(t, "build", "deb", "DEBIAN", "postinst"),
-		"rpm %post":       packaging_section(packaging_read(t, "build", "rpm", "mochi-server.spec"), "%post"),
-		"pkg postinstall": packaging_read(t, "build", "pkg", "scripts", "postinstall"),
+// TestPackagesGiveOnlyTheDirectories. Every post-install runs as root over
+// trees the server's account can write, where a hard link can stand for any
+// file on the filesystem, so it gives that account the data and cache
+// directories themselves and never changes an owner or a mode inside them. The
+// data directory keeps group traverse: a member of the mochi group reaches the
+// admin socket under run/ through it.
+func TestPackagesGiveOnlyTheDirectories(t *testing.T) {
+	recursive := regexp.MustCompile(`(?m)^\s*ch(own|mod|grp)\b[^\n]*\s-[A-Za-z]*R`)
+	for name, test := range map[string]struct{ script, account string }{
+		"deb postinst":    {packaging_read(t, "build", "deb", "DEBIAN", "postinst"), "mochi:mochi"},
+		"rpm %post":       {packaging_section(packaging_read(t, "build", "rpm", "mochi-server.spec"), "%post"), "mochi:mochi"},
+		"pkg postinstall": {packaging_read(t, "build", "pkg", "scripts", "postinstall"), "_mochi:_mochi"},
 	} {
-		closing := strings.Index(script, "chmod -R go-rwx /var/lib/mochi")
-		opening := strings.Index(script, "chmod 0710 /var/lib/mochi")
-		if closing < 0 {
-			t.Errorf("%s no longer closes the data directory", name)
-			continue
+		if line := recursive.FindString(test.script); line != "" {
+			t.Errorf("%s changes owners or modes recursively: %s", name, strings.TrimSpace(line))
 		}
-		if opening < 0 {
-			t.Errorf("%s never restores group traverse on the data directory", name)
-			continue
-		}
-		if opening < closing {
-			t.Errorf("%s restores group traverse before the recursive chmod removes it", name)
+		for _, line := range []string{"chown " + test.account + " /var/lib/mochi /var/cache/mochi", "chmod 0710 /var/lib/mochi", "chmod 0700 /var/cache/mochi"} {
+			if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(line) + `$`).MatchString(test.script) {
+				t.Errorf("%s does not run %q", name, line)
+			}
 		}
 	}
 }

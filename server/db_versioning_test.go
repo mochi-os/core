@@ -700,8 +700,8 @@ func TestRegistersDropKeepsCurrentFiles(t *testing.T) {
 	system.exec("pragma user_version=3")
 	db_purge_prefix(filepath.Join("users", "alice"))
 	system = db_app_system(alice, &App{id: "notes"})
-	if version := system.integer("pragma user_version"); version != 4 {
-		t.Fatalf("CONTROL: app.db is at version %d, want 4", version)
+	if version := system.integer("pragma user_version"); version != len(db_system_steps) {
+		t.Fatalf("CONTROL: app.db is at version %d, want %d", version, len(db_system_steps))
 	}
 	if after := versioning_dump(t, system); !slices.Equal(before, after) {
 		t.Errorf("THE POINT: system_upgrade_4 changed a current app.db:\nbefore %q\nafter  %q", before, after)

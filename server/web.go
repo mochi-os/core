@@ -268,14 +268,6 @@ func web_open(endpoints []web_endpoint, handler http.Handler) []web_socket {
 			server.TLSConfig = web_tls_config()
 		}
 		listener, err := web_listen(endpoint.address, web_connections_maximum())
-		if err != nil && endpoint.kind != web_plain && web_held(err) {
-			// Whoever holds the port the certificate authority checks can
-			// answer it for this server's domains: a world server that once
-			// held the bind capability may have bound it and handed the
-			// socket to another process.
-			warn("Unable to listen on %s: another process holds it, and can answer the certificate authority for this server's domains and so obtain their certificates; find the process listening on it, stop it, and restart this server: %v", endpoint.address, err)
-			continue
-		}
 		if err != nil {
 			warn("Unable to listen on %s: %v", endpoint.address, err)
 			continue
@@ -329,9 +321,6 @@ func web_tls_config() *tls.Config {
 // issuance only, so consulting it first refuses a hand-certificated host, the
 // only kind a wildcard is.
 func web_https_serves(host string) bool {
-	if domain_withholds(domain_normalise(host)) {
-		return false // kept for a world server, or held by one: it answers the authority alone, or nobody (domains_get_certificate)
-	}
 	if domains_manual_cert(host) != nil {
 		return true
 	}
@@ -3160,7 +3149,6 @@ func web_start() {
 		)
 	}))
 	r.Use(web_recovery())
-	r.Use(share_middleware)
 	r.Use(web_security_headers)
 	// After the security headers, so the guard's CSP is set on a response that
 	// already carries the standard ones, and before anything that can produce a
@@ -3188,7 +3176,6 @@ func web_start() {
 	if domains && slices.Contains(ports, 443) && slices.Contains(ports, 80) {
 		info("Web port 80 answers ACME challenges and redirects to HTTPS while HTTPS is served, so it is not also a plain listener")
 	}
-	web_share_unserved(domains && slices.Contains(ports, 443))
 
 	sockets := web_open(web_endpoints(listen, ports, domains), r)
 	for _, socket := range sockets {
@@ -3250,25 +3237,6 @@ func web_system_routes(r *gin.Engine) {
 	r.POST("/_/token", web_samesite_middleware, web_shell_token)
 	r.POST("/_/shell", web_samesite_middleware, web_shell_init)
 	r.GET("/_/languages", web_languages)
-}
-
-// web_share_unserved warns when [web] share names hosts for which no
-// certificate can be obtained this run: the authority proves a shared name by
-// a TLS handshake on port 443 (share_challenge), and HTTPS is served only when
-// a domain is registered and 443 is among the ports.
-func web_share_unserved(secure bool) {
-	if secure {
-		return
-	}
-	var hosts []string
-	for host := range share_hosts() {
-		hosts = append(hosts, host)
-	}
-	if len(hosts) == 0 {
-		return
-	}
-	slices.Sort(hosts)
-	warn("Certificates: [web] share names %s, but HTTPS is served on port 443 only when a domain is registered and 443 is one of [web] ports, so no certificate can be obtained for them", strings.Join(hosts, ", "))
 }
 
 // web_samesite_middleware refuses the cross-site credential-issuing POST.

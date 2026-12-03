@@ -22,14 +22,6 @@
 	     string here, leaving the data files world-readable. -->
 	<key>Umask</key>
 	<integer>63</integer>
-	<!-- The world directory, as systemd's RuntimeDirectory names one: the
-	     world socket and the certificates' copies for a world server under
-	     its own account. The package's postinstall makes it. -->
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>RUNTIME_DIRECTORY</key>
-		<string>/var/lib/mochi-run</string>
-	</dict>
 	<!-- The server logs to standard output, which launchd discards unless
 	     it is given a path. -->
 	<key>StandardOutPath</key>

@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -63,34 +62,6 @@ func TestWebServesEveryListedPort(t *testing.T) {
 		response.Body.Close()
 		if string(body) != "served" {
 			t.Errorf("port %d answered %q, want the handler's answer", port, body)
-		}
-	}
-}
-
-// A port the certificate authority checks, held by another process when this
-// server starts, is said to be: whoever holds it can obtain certificates for
-// this server's domains. A plain port held is the bare warning.
-func TestWebSaysWhoHoldsTheAuthoritysPort(t *testing.T) {
-	held, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { held.Close() })
-	address := held.Addr().String()
-	for _, c := range []struct {
-		kind   string
-		loudly bool
-	}{{web_secure, true}, {web_plain, false}} {
-		captured := capture_log(t)
-		if sockets := web_open([]web_endpoint{{address: address, kind: c.kind}}, http.NotFoundHandler()); len(sockets) != 0 {
-			t.Fatalf("%s: a held port was opened", c.kind)
-		}
-		said := captured.String()
-		if !strings.Contains(said, "Unable to listen on "+address) {
-			t.Errorf("%s: the log does not say the port was not bound: %q", c.kind, said)
-		}
-		if got := strings.Contains(said, "can answer the certificate authority"); got != c.loudly {
-			t.Errorf("THE POINT: %s: the log says who could answer the authority: %v, want %v: %q", c.kind, got, c.loudly, said)
 		}
 	}
 }

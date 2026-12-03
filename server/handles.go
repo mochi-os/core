@@ -25,7 +25,6 @@ package main
 
 import (
 	"fmt"
-	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -239,11 +238,6 @@ func handle_available(user *User, domain string, name string, kind string) (stri
 	if domain == "" || !handle_domain_allowed(user, domain) {
 		return domain, name, "domain"
 	}
-	// A name whose host on Bluesky is kept for a world server is the server's,
-	// as a blocked one is (handle_shared).
-	if handle_shared(domain, name) != "" {
-		return domain, name, "blocked"
-	}
 	parent := handle_parent(name)
 	if parent == "" {
 		if handle_blocked[name] || engine_path_reserved(name) {
@@ -282,9 +276,6 @@ func handle_reserve(user *User, domain string, name string, kind string) (*handl
 	held.Lock()
 	defer held.Unlock()
 	domain, name, reason := handle_available(user, domain, name, kind)
-	if kept := handle_shared(domain, name); reason == "blocked" && kept != "" {
-		return nil, refuse(http.StatusConflict, "errors.name_kept", map[string]any{"name": kept})
-	}
 	if reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}
@@ -362,24 +353,6 @@ func handles_demoted(uid string) {
 			}
 		}
 	}
-}
-
-// handle_shared is the host a name on a domain would have on Bluesky, its
-// separator a hyphen, where that host is withheld from this server for a
-// world server (domain_withheld), and empty otherwise. Such a name is refused:
-// this server refuses the host for the whole run, but a reservation under it
-// has the next start judge it served and stop sharing it, while the world
-// server still holds its key; and a host taken off [web] share stays refused
-// until the certificate the world server was given expires.
-func handle_shared(domain string, name string) string {
-	if domain == "" || name == "" {
-		return ""
-	}
-	host := domain_normalise(handle_bluesky(name) + "." + domain)
-	if domain_withheld()[host] {
-		return host
-	}
-	return ""
 }
 
 // handle_host_answers reports whether a host name under a domain is a reserved

@@ -29,10 +29,6 @@ func world_socket_path() string {
 	return `\\.\pipe\mochi-world`
 }
 
-// world_prepare has no world directory to make on Windows, whose world socket
-// is a named pipe.
-func world_prepare() {}
-
 // world_start binds the world-status pipe and serves its minimal router in a
 // goroutine. Called once during startup.
 func world_start() error {

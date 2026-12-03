@@ -12,13 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -191,9 +188,7 @@ func domains_authority(directory string) string {
 	return name
 }
 
-// domains_init_acme initializes the Let's Encrypt autocert manager, and the
-// names kept for a world server on this machine with the manager of their own
-// (share_start), each from its own client of the same authority.
+// domains_init_acme initializes the Let's Encrypt autocert manager
 func domains_init_acme() {
 	domains_certificates_migrate()
 	domains_acme_manager = &autocert.Manager{
@@ -201,16 +196,13 @@ func domains_init_acme() {
 		HostPolicy: domains_host_policy,
 		Cache:      domains_cache{autocert.DirCache(domains_certificates())},
 	}
-	var shared *acme.Client
 	if directory := domains_acme_directory(); directory != "" {
 		domains_acme_manager.Client = &acme.Client{DirectoryURL: directory}
-		shared = &acme.Client{DirectoryURL: directory}
 		// Loud on purpose. The reason to configure this is a staging
 		// authority, whose certificates no browser trusts, so a production
 		// server left pointing at one serves an error page to every visitor.
 		warn("ACME directory is %q, not the default authority - certificates issued here may not be trusted by browsers", directory)
 	}
-	share_start(shared)
 }
 
 // domains_cache is autocert's directory cache, noting each certificate issued
@@ -287,15 +279,8 @@ func domains_certificates_migrate() {
 	}
 }
 
-// domains_host_policy determines if we should provision a cert for a host. A
-// name kept for a world server on this machine (share_hosts) is the manager
-// of its own's alone (share_policy), so this one never holds a key the world
-// server is given; and one taken off [web] share whose certificate the world
-// server may still hold (share_withheld) is served by neither until it expires.
+// domains_host_policy determines if we should provision a cert for a host
 func domains_host_policy(ctx context.Context, host string) error {
-	if domain_withholds(domain_normalise(host)) {
-		return fmt.Errorf("%s is kept for a world server by [web] share, or was and its certificate is not yet expired", host)
-	}
 	d := domain_certified(host)
 	if d == nil {
 		return fmt.Errorf("unknown domain: %s", host)
@@ -442,20 +427,6 @@ func domains_load_certs() error {
 func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	host := hello.ServerName
 
-	// A name kept for a world server (share_hosts) answers the authority's
-	// challenge and nothing else (share_challenge): no page of this server is
-	// served under it, so no sign-in cookie is ever set for a name whose
-	// certificate another account holds.
-	name := domain_normalise(host)
-	if share_hosts()[name] {
-		return share_challenge(hello)
-	}
-	// One taken off [web] share whose certificate the world server may still
-	// hold (share_withheld) is answered for by nobody here until it expires.
-	if share_withheld()[name] {
-		return nil, fmt.Errorf("%s was shared with a world server, which may still hold its certificate", host)
-	}
-
 	if cert := domains_manual_cert(host); cert != nil {
 		return cert, nil
 	}
@@ -473,12 +444,6 @@ func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, erro
 	}
 
 	return nil, fmt.Errorf("no certificate for %s", host)
-}
-
-// domains_challenge reports whether hello is the certificate authority's
-// TLS-ALPN-01 challenge, which offers acme-tls/1 alone.
-func domains_challenge(hello *tls.ClientHelloInfo) bool {
-	return len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto
 }
 
 // domains_manual_cert looks up a manual certificate from domains.conf
@@ -641,15 +606,11 @@ func domain_list() []domain {
 // domain_register creates a new domain entry, under the name as
 // domain_normalise writes it. Anything that is not a host name or a "*."
 // pattern is refused: a space, a port or a scheme would be stored and never
-// match a request. So is a row that would have this server answer for a name
-// kept for a world server (domain_kept).
+// match a request.
 func domain_register(name string) (*domain, error) {
 	name = domain_normalise(name)
 	if !domain_name_valid(name) {
 		return nil, fmt.Errorf("invalid domain name")
-	}
-	if kept := domain_kept(name); kept != "" {
-		return nil, refuse(http.StatusConflict, "errors.name_kept", map[string]any{"name": kept})
 	}
 	if domain_stored(name) != nil {
 		return nil, fmt.Errorf("domain already exists")
@@ -665,52 +626,6 @@ func domain_register(name string) (*domain, error) {
 	peers_publish_request()
 
 	return domain_get(name), nil
-}
-
-// domain_withheld is the names this server may not take as its own: those kept
-// for a world server this run (share_hosts), and those taken off [web] share
-// whose certificate the world server may still hold (share_withheld).
-func domain_withheld() map[string]bool {
-	kept, held := share_hosts(), share_withheld()
-	if len(held) == 0 {
-		return kept
-	}
-	names := maps.Clone(held)
-	maps.Copy(names, kept)
-	return names
-}
-
-// domain_withholds reports whether name, normalised, is withheld from this
-// server (domain_withheld), without building the set: the gates on every
-// handshake and request ask it. Such a name is served by none of them, a
-// name reached as a host a service derives from a domain (rooms.<domain>)
-// included, since a browser would send this server's sign-in cookies for it to
-// the world server's port.
-func domain_withholds(name string) bool {
-	return share_hosts()[name] || share_withheld()[name]
-}
-
-// domain_kept is the name withheld from this server (domain_withheld) that a
-// row named name, normalised, would have this server answer for, the name
-// itself or one under a wildcard, and empty for none. This server refuses a
-// name kept for the whole run, but the next start would judge it served and
-// stop sharing it, while the world server still holds its key; and one taken
-// off the list until the certificate the world server was given expires.
-func domain_kept(name string) string {
-	hosts := domain_withheld()
-	if hosts[name] {
-		return name
-	}
-	pattern, wildcard := strings.CutPrefix(name, "*.")
-	if !wildcard {
-		return ""
-	}
-	for _, host := range slices.Sorted(maps.Keys(hosts)) {
-		if _, parent, found := strings.Cut(host, "."); found && parent == pattern {
-			return host
-		}
-	}
-	return ""
 }
 
 // domains_seed_config registers the domain named in [web] domain, if set, so a

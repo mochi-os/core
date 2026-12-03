@@ -65,53 +65,19 @@ chmod -R go-rwx /var/lib/mochi /var/cache/mochi
 
 # The recursive chmod leaves the data directory 0700, which would stop a member
 # of the mochi group from reaching the sockets under run/. Group members need
-# traverse only; the server sets the mode of run/ itself. Other accounts get
-# nothing, so an upgrade closes a data directory an earlier package left 0711:
-# a world server under its own account reaches its socket and certificates in
-# /run/mochi, the unit's RuntimeDirectory.
+# traverse only; the server sets the mode of run/ itself.
 chmod 0710 /var/lib/mochi
 
 # Earlier units granted the bind capability by writing it onto the binary; the
 # unit now grants it to the process, so clear the file capability.
 setcap -r /usr/sbin/mochi-server 2>/dev/null || true
 
-# The world package's drop-in granting a standalone world server the bind
-# capability for [acme] is for a machine without a Mochi server, and goes now
-# there is one; the world package's own scripts remove it only at its next
-# upgrade. It is known by its first line; any other file there, or a link, is
-# the operator's and is left.
-override=/etc/systemd/system/mochi-world.service.d/acme.conf
-if [ -f "$override" ] && [ ! -L "$override" ]; then
-    case "$(head -n 1 "$override")" in
-        "# Made by the mochi-world package "*)
-            rm -f "$override"
-            rmdir /etc/systemd/system/mochi-world.service.d 2>/dev/null
-            ;;
-    esac
-fi
-
 systemctl daemon-reload
-# A world server started under that grant may hold the capability, and drops it
-# only as it starts beside a Mochi server: restart it before this server starts,
-# so it cannot take this server's ports. Its bounding set says whether it was
-# started with the grant: systemd sets it before the server runs, and the
-# server, given no CAP_SETPCAP, can never lower it, though it can clear the
-# other sets of any of its threads and keep the capability on another, or keep
-# a socket it bound. A status that cannot be read counts as started with it.
-world=$(systemctl show mochi-world -p MainPID --value 2>/dev/null)
-if [ -n "$world" ] && [ "$world" != 0 ]; then
-    bounded=0x400
-    if [ -r "/proc/$world/status" ]; then
-        bounded=0
-        while read -r name value; do
-            [ "$name" != CapBnd: ] || bounded=0x$value
-        done < "/proc/$world/status"
-    fi
-    if [ $(( bounded & 0x400 )) -ne 0 ]; then
-        echo "mochi-server: restarting mochi-world, which was started able to bind ports below 1024, so that it gives that up beside this server (a mochi-world from before it had an account of its own keeps it until upgraded); a [lobby] or [transport] port below 1024 in its world.conf can no longer be bound" >&2
-        systemctl try-restart mochi-world >/dev/null 2>&1 || true
-    fi
-fi
+# 2.0.25 kept the world socket, and copies of the certificates it shared with a
+# world server under an account of its own, in /run/mochi, which its unit kept
+# until the machine restarts. The world server runs as mochi again and reaches
+# both where this server keeps them, so the directory goes.
+rm -rf /run/mochi
 # enable as well: WantedBy=multi-user.target only takes effect once the .wants
 # symlink exists, so without this the server does not come back after a reboot.
 systemctl enable mochi-server >/dev/null 2>&1 || true

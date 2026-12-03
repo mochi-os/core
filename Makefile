@@ -121,8 +121,13 @@ ldflags_mochictl = -s -w -X main.build_version=$(version)
 # Makefile are listed so a dependency, toolchain or build-flag change rebuilds
 # on an incremental `make`.
 # Simply-expanded (:=) so the find runs once at parse time.
-go_sources_server   := $(shell find server -name '*.go') $(shell find common -name '*.go') go.mod go.sum Makefile
-go_sources_mochictl := $(shell find mochictl -name '*.go') $(shell find common -name '*.go') go.mod go.sum Makefile
+# Only paths made of plain characters are listed: make reads a ';' in an
+# expanded list of prerequisites as the start of a recipe, so a file a build
+# named `x;command;#.go` would have make run that command, outside the build
+# sandbox; whitespace would split a name.
+plain = ! -path '*[!A-Za-z0-9._/@+,$$~-]*'
+go_sources_server   := $(shell LC_ALL=C find server -name '*.go' $(plain)) $(shell LC_ALL=C find common -name '*.go' $(plain)) go.mod go.sum Makefile
+go_sources_mochictl := $(shell LC_ALL=C find mochictl -name '*.go' $(plain)) $(shell LC_ALL=C find common -name '*.go' $(plain)) go.mod go.sum Makefile
 
 all: $(bin)/mochi-server $(bin)/mochictl
 

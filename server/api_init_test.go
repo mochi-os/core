@@ -21,8 +21,13 @@ import (
 // Without it every test that evaluates Starlark would see an empty globals
 // table, because nothing else populates it now that the init() is gone. Each
 // test's data directory is its own, so the settings are open to them as they
-// are to a server once its data directory is secured.
+// are to a server once its data directory is secured. The git the tests run
+// reads no global or system configuration: a developer's own settings (one
+// that refuses bare repositories unless named with --git-dir, a hook, a
+// default branch) would otherwise decide whether a test passes.
 func TestMain(m *testing.M) {
+	os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	data_secured.Store(true)
 	api_init()
 	events_init()

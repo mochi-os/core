@@ -2422,3 +2422,43 @@ func TestMastodonForgetOnUndo(t *testing.T) {
 		t.Errorf("THE POINT: a deleted follower is still kept: %v", held)
 	}
 }
+
+// TestMastodonWritingIsWhatWritesAsk: mastodon_writing, by which the consent
+// page shows an app as writing, are the write scopes mastodon_scope asks of
+// any request, every one of them and no other; a read scope, and push, do
+// not count as writing.
+func TestMastodonWritingIsWhatWritesAsk(t *testing.T) {
+	paths := []string{
+		"accounts/x/follow", "accounts/x/unfollow", "accounts/relationships", "accounts/x/block", "accounts/x/unblock",
+		"accounts/x/mute", "accounts/x/unmute", "accounts/x/statuses", "accounts/update_credentials", "accounts/x/note",
+		"statuses", "statuses/x", "statuses/x/favourite", "statuses/x/unfavourite", "statuses/x/bookmark",
+		"statuses/x/unbookmark", "statuses/x/reblog", "timelines/home", "polls/x/votes", "markers",
+		"conversations/x/read", "scheduled_statuses/x", "streaming", "favourites", "bookmarks", "notifications/clear",
+		"notifications/x/dismiss", "media", "filters", "filters/x", "lists", "lists/x/accounts", "blocks",
+		"domain_blocks", "mutes", "follow_requests/x/authorize", "followed_tags", "search", "reports", "preferences",
+		"push/subscription", "tags/x/follow", "announcements/x/dismiss", "suggestions/x",
+	}
+	asked := map[string]bool{}
+	for _, path := range paths {
+		parts := strings.Split(path, "/")
+		for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+			scope := mastodon_scope(method, parts)
+			if strings.HasPrefix(scope, "write") {
+				asked[scope] = true
+				if !slices.Contains(mastodon_writing, scope) {
+					t.Errorf("THE POINT: %s %s asks %q, which mastodon_writing lacks", method, path, scope)
+				}
+			} else if mastodon_writes(&Token{Scopes: []string{scope}}) {
+				t.Errorf("%s %s asks %q, which counts as writing", method, path, scope)
+			}
+		}
+	}
+	for _, scope := range mastodon_writing {
+		if !asked[scope] {
+			t.Errorf("mastodon_writing holds %q, which no request asks", scope)
+		}
+	}
+	if mastodon_writes(&Token{Scopes: []string{"push"}}) {
+		t.Error("push counts as writing")
+	}
+}

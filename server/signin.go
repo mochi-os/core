@@ -805,37 +805,49 @@ func request_read(kind string, id string) *signin_request {
 
 // request_build reads a sign-in request's parameters against its client: the
 // redirect must be one the client registered, PKCE S256 is required of a
-// public client and accepted from any, and the response type is code.
-func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signin_request, string) {
+// public client and accepted from any, the response type is code, and a
+// Mastodon app asks only for scopes it registered, each one of them or under
+// one (signin_scopes_check), as Mastodon holds an app to them. A request that
+// fails answers the OAuth error code and what is wrong.
+func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signin_request, string, string) {
 	redirect := values.Get("redirect_uri")
 	if redirect == "" && len(cl.Redirects) == 1 {
 		redirect = cl.Redirects[0]
 	}
 	if !slices.Contains(cl.Redirects, redirect) {
-		return nil, "the redirect is not one the client registered"
+		return nil, "invalid_request", "the redirect is not one the client registered"
 	}
 	if values.Get("response_type") != "code" {
-		return nil, "response_type must be code"
+		return nil, "invalid_request", "response_type must be code"
 	}
 	challenge := values.Get("code_challenge")
 	if challenge == "" && cl.Method == "none" {
-		return nil, "a code challenge is required"
+		return nil, "invalid_request", "a code challenge is required"
 	}
 	if challenge != "" && values.Get("code_challenge_method") != "S256" {
-		return nil, "code_challenge_method must be S256"
+		return nil, "invalid_request", "code_challenge_method must be S256"
 	}
 	if len(challenge) > 128 || len(values.Get("state")) > 512 || len(values.Get("scope")) > 1024 || len(values.Get("login_hint")) > 255 {
-		return nil, "a parameter is too long"
+		return nil, "invalid_request", "a parameter is too long"
 	}
 	mode, ok := signin_mode(values)
 	if !ok {
-		return nil, "response_mode must be query or fragment"
+		return nil, "invalid_request", "response_mode must be query or fragment"
+	}
+	scope := strings.Join(strings.Fields(values.Get("scope")), " ")
+	if cl.Network == "fediverse" {
+		registered := &Token{Scopes: strings.Fields(cl.Scopes)}
+		for _, wanted := range strings.Fields(scope) {
+			if !signin_scopes_check(registered, wanted) {
+				return nil, "invalid_scope", "the scope " + wanted + " is not one the app registered"
+			}
+		}
 	}
 	return &signin_request{
 		ID:        random_alphanumeric(32),
 		Client:    cl.ID,
 		Redirect:  redirect,
-		Scope:     strings.Join(strings.Fields(values.Get("scope")), " "),
+		Scope:     scope,
 		State:     values.Get("state"),
 		Challenge: challenge,
 		Hint:      strings.TrimSpace(values.Get("login_hint")),
@@ -844,7 +856,7 @@ func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signi
 		Key:       values.Get("dpop_jkt"),
 		Nonce:     values.Get("nonce"),
 		Mode:      mode,
-	}, ""
+	}, "", ""
 }
 
 // signin_mode reads where a request asks to be answered: "fragment", or ""
@@ -874,9 +886,9 @@ func signin_push(c *gin.Context) {
 		return
 	}
 	c.Request.ParseForm()
-	r, fault := request_build(c, cl, c.Request.PostForm)
+	r, code, fault := request_build(c, cl, c.Request.PostForm)
 	if fault != "" {
-		signin_fail(c, http.StatusBadRequest, "invalid_request", fault)
+		signin_fail(c, http.StatusBadRequest, code, fault)
 		return
 	}
 	if r.Key != "" && key != "" && r.Key != key {
@@ -925,15 +937,15 @@ func signin_authorize(c *gin.Context) {
 			signin_fail(c, http.StatusBadRequest, "invalid_client", err.Error())
 			return
 		}
-		var fault string
-		r, fault = request_build(c, cl, values)
+		var code, fault string
+		r, code, fault = request_build(c, cl, values)
 		if fault != "" {
 			if !slices.Contains(cl.Redirects, values.Get("redirect_uri")) || values.Get("redirect_uri") == "" {
-				signin_fail(c, http.StatusBadRequest, "invalid_request", fault)
+				signin_fail(c, http.StatusBadRequest, code, fault)
 				return
 			}
 			mode, _ := signin_mode(values)
-			c.Redirect(http.StatusFound, signin_redirect(values.Get("redirect_uri"), mode, map[string]string{"error": "invalid_request", "error_description": fault, "state": values.Get("state"), "iss": signin_issuer(c)}))
+			c.Redirect(http.StatusFound, signin_redirect(values.Get("redirect_uri"), mode, map[string]string{"error": code, "error_description": fault, "state": values.Get("state"), "iss": signin_issuer(c)}))
 			return
 		}
 	}
@@ -985,19 +997,20 @@ func oauth_consent_app(t *sl.Thread, fn *sl.Builtin) (*User, error) {
 }
 
 // signin_writes reports whether a request asks for permission to write: to
-// post, on any of the networks.
+// post, follow, block, upload or send anything as the account. The network's
+// engine decides, as it would for a token holding the scopes asked, so the
+// consent page never shows as reading alone what the token can change.
 func signin_writes(r *signin_request) bool {
-	for _, scope := range strings.Fields(r.Scope) {
-		switch {
-		case scope == "write", strings.HasPrefix(scope, "write:"):
-			return true
-		case strings.HasPrefix(scope, "transition:"), scope == "atproto", strings.HasPrefix(scope, "repo:"), strings.HasPrefix(scope, "rpc:"):
-			return true
-		case strings.Contains(scope, "matrix"):
-			return true
-		}
+	t := &Token{Scopes: strings.Fields(r.Scope)}
+	switch r.Network {
+	case "fediverse":
+		return mastodon_writes(t)
+	case "bluesky":
+		return xrpc_writes(t)
+	case "matrix":
+		return clients_scoped(t)
 	}
-	return false
+	return true
 }
 
 // mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), network, scope, the scopes as a list, writes (whether the client asks to post), hint (the account the client suggested), and accounts, the user's hosted accounts on the network the client may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission

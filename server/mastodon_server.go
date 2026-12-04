@@ -449,6 +449,18 @@ func mastodon_scoped(t *Token, scope string) bool {
 	return false
 }
 
+// mastodon_writing are the write scopes mastodon_scope asks: those of the
+// requests that change something on the account, and of the few reads that
+// Mastodon puts under them, as of an upload not yet posted.
+var mastodon_writing = []string{"write", "write:accounts", "write:blocks", "write:bookmarks", "write:favourites", "write:filters", "write:follows", "write:lists", "write:media", "write:mutes", "write:notifications", "write:reports", "write:statuses"}
+
+// mastodon_writes says whether a token lets an app change anything on the
+// account: it holds, as mastodon_scoped reads it, a scope of mastodon_writing,
+// the old follow scope included.
+func mastodon_writes(t *Token) bool {
+	return slices.ContainsFunc(mastodon_writing, func(scope string) bool { return mastodon_scoped(t, scope) })
+}
+
 // mastodon_match matches a request's parts to a pattern, "*" taking any one
 // part, and answers those it took.
 func mastodon_match(parts []string, pattern ...string) ([]string, bool) {

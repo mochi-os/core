@@ -41,6 +41,12 @@ import (
 // interface: the stable one and MSC2967's.
 var clients_api_scopes = []string{"urn:matrix:client:api:*", "urn:matrix:org.matrix.msc2967.client:api:*"}
 
+// clients_scoped says whether a token holds a scope of clients_api_scopes, or
+// one wider (signin_scopes_check).
+func clients_scoped(t *Token) bool {
+	return slices.ContainsFunc(clients_api_scopes, func(scope string) bool { return signin_scopes_check(t, scope) })
+}
+
 // clients_tables lays, as part of federation_create, what the client interface
 // keeps in the server's networks.db beside the engine's rooms, looked up across
 // users: the order events entered the rooms' timelines, which sync's positions
@@ -365,11 +371,7 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	if t.Kind != token_signin || t.Network != "matrix" || t.Device == "" {
 		return refuse(false)
 	}
-	scoped := false
-	for _, scope := range clients_api_scopes {
-		scoped = scoped || signin_scopes_check(t, scope)
-	}
-	if !scoped {
+	if !clients_scoped(t) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The token does not allow the client interface")
 		return nil
 	}

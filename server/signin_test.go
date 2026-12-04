@@ -883,6 +883,74 @@ func TestSigninScopesCheck(t *testing.T) {
 	}
 }
 
+// TestSigninWrites: the consent page shows a request as writing whenever its
+// network's engine would let a token holding the scopes change anything: a
+// Mastodon app's old follow scope follows, blocks and mutes, a Bluesky app's
+// repo, blob, rpc and chat scopes write, and a Matrix client's API scope does
+// everything; a scope the engine grants nothing by, as "*", reads alone.
+func TestSigninWrites(t *testing.T) {
+	for _, c := range []struct {
+		network string
+		scope   string
+		writes  bool
+	}{
+		{"fediverse", "read follow", true},
+		{"fediverse", "follow", true},
+		{"fediverse", "read write", true},
+		{"fediverse", "read:statuses write:follows", true},
+		{"fediverse", "write:*", true},
+		{"fediverse", "read", false},
+		{"fediverse", "read push", false},
+		{"fediverse", "profile read:statuses", false},
+		{"fediverse", "*", false},
+		{"fediverse", "", false},
+		{"bluesky", "atproto transition:generic", true},
+		{"bluesky", "atproto transition:chat.bsky", true},
+		{"bluesky", "atproto repo:*", true},
+		{"bluesky", "atproto blob:image/*", true},
+		{"bluesky", "atproto blob?accept=image/*", true},
+		{"bluesky", "atproto rpc:app.bsky.actor.putPreferences?aud=did:web:api.bsky.app%23bsky_appview", true},
+		{"bluesky", "atproto", false},
+		{"bluesky", "atproto transition:email", false},
+		{"bluesky", "*", false},
+		{"matrix", "urn:matrix:client:api:*", true},
+		{"matrix", "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:ABC", true},
+		{"matrix", "urn:matrix:client:device:ABC", false},
+		{"matrix", "*", false},
+	} {
+		if got := signin_writes(&signin_request{Network: c.network, Scope: c.scope}); got != c.writes {
+			t.Errorf("THE POINT: a %s request for %q writes = %v, want %v", c.network, c.scope, got, c.writes)
+		}
+	}
+}
+
+// TestSigninMastodonScopeRegistered: a Mastodon app asks only for the scopes
+// it registered, or ones under them, as Mastodon holds it to; any other is
+// answered invalid_scope at its redirect, before the consent page.
+func TestSigninMastodonScopeRegistered(t *testing.T) {
+	create_signin_test_env(t)
+	w, registered := signin_call("POST", "/api/v1/apps", "client_name=Tusky&redirect_uris=https%3A%2F%2Ftusky.example%2Fcb&scopes=read", nil)
+	if w.Code != 200 || registered["client_id"] == nil {
+		t.Fatalf("registration: %d %v", w.Code, registered)
+	}
+	authorize := func(scope string) *httptest.ResponseRecorder {
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+registered["client_id"].(string)+"&redirect_uri=https%3A%2F%2Ftusky.example%2Fcb&response_type=code&state=s1&scope="+url.QueryEscape(scope), "", nil)
+		return w
+	}
+	for _, scope := range []string{"read", "read:statuses read:accounts", ""} {
+		if w := authorize(scope); w.Code != 302 || !strings.Contains(w.Header().Get("Location"), "oauth/consent?request=") {
+			t.Errorf("a registered scope %q: %d %q", scope, w.Code, w.Header().Get("Location"))
+		}
+	}
+	for _, scope := range []string{"read follow", "read write", "write:statuses", "*"} {
+		w := authorize(scope)
+		location, _ := url.Parse(w.Header().Get("Location"))
+		if w.Code != 302 || location == nil || location.Host != "tusky.example" || location.Query().Get("error") != "invalid_scope" || location.Query().Get("state") != "s1" {
+			t.Errorf("THE POINT: a scope %q the app did not register: %d %q", scope, w.Code, w.Header().Get("Location"))
+		}
+	}
+}
+
 // TestNumbers: an item gets one number per user, kept, and a number names
 // its item of the kind asked and no other.
 func TestNumbers(t *testing.T) {

@@ -192,6 +192,24 @@ func xrpc_allowed(t *Token, level xrpc_level, scope string) bool {
 	return true
 }
 
+// xrpc_writes says whether a token lets an app change anything on the
+// account, as xrpc_allowed reads it: write records (repo:*), send direct
+// messages, upload a blob a blob: scope names, or call a method an rpc: scope
+// names, which may write. atproto alone reads the session.
+func xrpc_writes(t *Token) bool {
+	if xrpc_allowed(t, xrpc_level_generic, "repo:*") || xrpc_allowed(t, xrpc_level_chat, "") {
+		return true
+	}
+	for _, held := range t.Scopes {
+		for _, family := range []string{"blob:", "blob?", "rpc:", "rpc?"} {
+			if strings.HasPrefix(held, family) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // xrpc_authorize checks a request's token is a Bluesky app's, signed in to a
 // hosted account the owner has not taken down, and reaches the level the
 // request needs (xrpc_allowed), and writes the refusal. A token bound to a

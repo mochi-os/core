@@ -63,12 +63,23 @@ fi
 # inside a tree that account can write, where a hard link can lead it to any
 # file on the filesystem. What the server writes there is already its own, and
 # private since UMask=0077; a file restored there as root is the operator's to
-# chown. rpm has given both directories back to root by now, so this runs on
-# every upgrade. Members of the mochi group get traverse only, to reach the
-# sockets under run/, whose mode the server sets itself.
-chown mochi:mochi /var/lib/mochi /var/cache/mochi
-chmod 0710 /var/lib/mochi
-chmod 0700 /var/cache/mochi
+# chown. Members of the mochi group get traverse only, to reach the sockets
+# under run/, whose mode the server sets itself. rpm has given both directories
+# back to root by now, so this runs on every upgrade. %files keeps them root's:
+# naming another owner there makes rpm 4.19 and later require a package that
+# provides the account, which none does, and makes rpm give the account
+# whatever directory a symbolic link in their place leads to. A directory the
+# operator replaced with a symbolic link is never given to the account here
+# either: chown and chmod follow a link given by name, and the account may
+# control where it leads.
+if [ ! -L /var/lib/mochi ]; then
+    chown mochi:mochi /var/lib/mochi
+    chmod 0710 /var/lib/mochi
+fi
+if [ ! -L /var/cache/mochi ]; then
+    chown mochi:mochi /var/cache/mochi
+    chmod 0700 /var/cache/mochi
+fi
 
 # Earlier units granted the bind capability by writing it onto the binary; the
 # unit now grants it to the process, so clear the file capability.

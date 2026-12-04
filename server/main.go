@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -230,7 +231,7 @@ func main_serve() int {
 		case "windows":
 			warn("On Windows, either let the auto-installed mochi-server service handle it (Services.msc → 'Mochi Server') or run mochi-server.exe from an elevated (Run as administrator) command prompt.")
 		case "darwin":
-			warn("On macOS, run mochi-server with sudo or adjust ownership of the data directory.")
+			warn("On macOS, run mochi-server as the _mochi account (sudo -u _mochi), never as root, whose files the daemon cannot use. To give back files a run as root left, stop every process of _mochi, then run: find %s -xdev \\( -type d -o -type f -links 1 \\) -exec chown -h _mochi:_mochi {} +", "'"+strings.ReplaceAll(data_dir, "'", `'\''`)+"'")
 		default:
 			warn("Run mochi-server as a user with write permission on the data directory, or adjust the directory's ownership.")
 		}

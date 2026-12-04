@@ -653,11 +653,11 @@ func TestOauthReauthenticate(t *testing.T) {
 		t.Errorf("oauth-required user: expected a token, got %v", res)
 	}
 	// The proof is the session's that began the step-up and no other's.
-	if !reauthentication_held(user, began, tok) {
-		t.Error("THE POINT: the proof cannot be spent from the session that began the step-up")
-	}
-	if reauthentication_held(user, session_hash(other), tok) {
+	if reauthentication_consume(user, session_hash(other), tok) {
 		t.Error("THE POINT: the proof can be spent from another of the user's sessions")
+	}
+	if !reauthentication_consume(user, began, tok) {
+		t.Error("THE POINT: the proof cannot be spent from the session that began the step-up")
 	}
 
 	// Unlinked provider account -> nothing minted (the stolen-session defence).

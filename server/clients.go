@@ -504,6 +504,48 @@ var clients_methods = map[string][]string{
 	"thirdparty/protocols": {"GET"}, "user_directory/search": {"POST"}, "keys/changes": {"GET"},
 }
 
+// clients_closing_allowed reports whether a closing user's client may make a
+// request: every read, POSTs that only read included, and the writes that stay
+// with the user - account data, tags, filters, pushers and their rules, the
+// key backup, private receipts, forgetting a room, devices and signing out,
+// and reports to this server. Whatever would reach other people (an event, a
+// membership, a public receipt, typing, presence, a profile, keys other
+// devices fetch or claim, a message to devices, the room directory) is
+// refused, and so is any route not named here, so one added later is refused
+// until it is.
+func clients_closing_allowed(method string, parts []string) bool {
+	if method == "GET" || method == "HEAD" {
+		return true
+	}
+	switch method + " " + strings.Join(parts, "/") {
+	case "POST sync", "POST search", "POST publicRooms", "POST user_directory/search", "POST keys/query",
+		"POST logout", "POST logout/all", "POST delete_devices", "POST pushers/set":
+		return true
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	switch parts[0] {
+	case "room_keys", "pushrules":
+		return true
+	case "devices":
+		return len(parts) == 2
+	case "users":
+		return len(parts) == 3 && parts[2] == "report"
+	case "user":
+		if len(parts) == 3 && parts[2] == "filter" || len(parts) == 4 && parts[2] == "account_data" {
+			return true
+		}
+		return len(parts) >= 5 && parts[2] == "rooms" && (parts[4] == "account_data" || parts[4] == "tags")
+	case "rooms":
+		if len(parts) == 3 && parts[2] == "forget" || len(parts) >= 3 && parts[2] == "report" {
+			return true
+		}
+		return len(parts) == 5 && parts[2] == "receipt" && parts[3] == "m.read.private"
+	}
+	return false
+}
+
 // clients_dispatch answers a client request by its method and parts: first
 // those that need no sign-in, then the signed-in device's.
 func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
@@ -568,6 +610,13 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 	}
 	s := clients_authenticate(c)
 	if s == nil {
+		return
+	}
+	// A closing user keeps reading their account but sends nothing, as
+	// nothing of a closing user is published (user_quiet); a mid-restore one
+	// was asked to come back above.
+	if user_quiet(s.user) && !clients_closing_allowed(method, parts) {
+		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The account is closing")
 		return
 	}
 	if clients_rooms_dispatch(c, s, parts) || sync_dispatch(c, s, parts) || pushers_dispatch(c, s, parts) {

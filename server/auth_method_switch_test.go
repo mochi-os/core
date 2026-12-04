@@ -131,7 +131,11 @@ func TestNetworkSignInHonoursTheOperatorSwitch(t *testing.T) {
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
 	subject := fake.server.URL + "/@alice"
-	linked_store(alice, "mastodon", &linked_profile{ID: subject, Address: "@alice@" + host, Name: "Alice", Server: host}, map[string]any{"token": "mtok"})
+	profile := &linked_profile{ID: subject, Address: "@alice@" + host, Name: "Alice", Server: host}
+	linked_store(alice, "mastodon", profile, map[string]any{"token": "mtok"})
+	// The account signs alice in, as signing in with it once made it do
+	// (linked_signin): a link alone does not.
+	linked_signin(alice, "mastodon", profile)
 	db_open("db/users.db").exec("update users set methods='oauth' where uid=?", alice.UID)
 
 	w := network_login_begin_request("mastodon", `{"server":"`+host+`","target":"/feeds/"}`)

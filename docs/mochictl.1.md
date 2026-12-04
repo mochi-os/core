@@ -179,17 +179,39 @@ Cron-friendly backup pipeline:
 
     #!/bin/sh
     set -e
+    rules=$(mktemp)
+    trap 'rm -f "$rules"' EXIT
     mochictl snapshot
-    rsync -a --delete --delete-excluded \\
-        --filter=". <(mochictl rsync-filter)" \\
+    mochictl rsync-filter > "$rules"
+    rsync -a --numeric-ids -M--fake-super --delete --delete-excluded \
+        --filter=". $rules" \
         /var/lib/mochi/ backup@host:/var/lib/backup/mochi/
 
 Disaster-recovery restore on a fresh server:
 
     systemctl stop mochi-server
-    rsync -a backup@host:/var/lib/backup/mochi/ /var/lib/mochi/
+    rsync -a --numeric-ids -M--fake-super --no-D --chmod=ug-s \
+        backup@host:/var/lib/backup/mochi/ /var/lib/mochi/
+    old=$(stat -c %u /var/lib/mochi)
+    [ "$old" = "$(id -u mochi)" ] ||
+        find /var/lib/mochi -xdev -user "$old" -exec chown -h mochi:mochi {} +
     mochictl restore /var/lib/mochi
     systemctl start mochi-server
+
+Both copies keep the files' owners: `--numeric-ids` keeps them as
+numbers, and `-M--fake-super` has the backup account, which is not root,
+store them in extended attributes. Only the backup end takes
+`--fake-super`: on the server it would read owners and modes from
+attributes the server's account can set. The restore reads them back from
+attributes the backup account can set, so `--no-D` and `--chmod=ug-s`
+refuse the devices and set-ID files a data directory never holds. The
+packages give the server's account
+any free user ID, so on a new server it may differ from the original's;
+the **find** then gives the server's account the files the original
+account owned, and only those. A file another account owned, which a hard
+link inside the data directory may have stood for, comes back as that
+account's, never the server's. Stop **mochi-world** too if it runs on the
+same machine.
 
 Scripted JSON consumer:
 

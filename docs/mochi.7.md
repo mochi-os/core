@@ -109,8 +109,10 @@ a supervisor configured with **Restart=on-failure** brings it back.
 The supported flow is **mochictl snapshot** (writes transactionally
 consistent SQLite copies as `*.db.backup`) followed by rsync of the data
 directory using the exclude rules from **mochictl rsync-filter**.
-Restore is the reverse plus **mochictl restore** to rename `*.db.backup`
-back to `*.db`. See **mochictl**(1) and the
+Both copies keep the files' owners. Restore is the reverse plus
+**mochictl restore** to rename `*.db.backup` back to `*.db`, first giving
+the server's account the original account's files if its user ID differs.
+See **mochictl**(1) and the
 [Backup and restore](https://docs.mochi-os.org/wikis/yuGtwdxVh/backup-restore)
 docs.
 

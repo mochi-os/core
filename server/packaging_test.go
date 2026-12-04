@@ -4,11 +4,11 @@
 // the Go suite would otherwise never look at. Each test here pins one
 // property of them: the unit is sandboxed without the two directives this
 // binary cannot survive, it grants the bind capability to the process, and it
-// carries no dead lines; every package post-install restores the group
-// traverse bit the recursive chmod removes; the rpm starts and restarts the
-// service and names the real licence; the deb declares what its scripts need
-// and stages its directories at sane modes; and the compose example follows
-// the restart contract mochictl relies on, from a track tag.
+// carries no dead lines; every package post-install gives the server's account
+// only its data and cache directories, never what is inside; the rpm starts
+// and restarts the service and names the real licence; the deb declares what
+// its scripts need and stages its directories at sane modes; and the compose
+// example follows the restart contract mochictl relies on, from a track tag.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -126,23 +126,59 @@ func TestUnitCarriesNoDeadLines(t *testing.T) {
 // TestPackagesGiveOnlyTheDirectories. Every post-install runs as root over
 // trees the server's account can write, where a hard link can stand for any
 // file on the filesystem, so it gives that account the data and cache
-// directories themselves and never changes an owner or a mode inside them. The
+// directories themselves and never changes an owner or a mode inside them,
+// whatever the form: no chown, chmod or chgrp but those four lines, by any path
+// or through find or xargs. A directory the operator replaced with a symbolic
+// link is left alone, since chown and chmod follow a link they are given. The
 // data directory keeps group traverse: a member of the mochi group reaches the
-// admin socket under run/ through it.
+// admin socket under run/ through it. The rpm lays both directories at those
+// owners and modes, so no upgrade leaves them open before %post.
 func TestPackagesGiveOnlyTheDirectories(t *testing.T) {
-	recursive := regexp.MustCompile(`(?m)^\s*ch(own|mod|grp)\b[^\n]*\s-[A-Za-z]*R`)
+	mention := regexp.MustCompile(`\bch(own|mod|grp)\b`)
 	for name, test := range map[string]struct{ script, account string }{
 		"deb postinst":    {packaging_read(t, "build", "deb", "DEBIAN", "postinst"), "mochi:mochi"},
 		"rpm %post":       {packaging_section(packaging_read(t, "build", "rpm", "mochi-server.spec"), "%post"), "mochi:mochi"},
 		"pkg postinstall": {packaging_read(t, "build", "pkg", "scripts", "postinstall"), "_mochi:_mochi"},
 	} {
-		if line := recursive.FindString(test.script); line != "" {
-			t.Errorf("%s changes owners or modes recursively: %s", name, strings.TrimSpace(line))
-		}
-		for _, line := range []string{"chown " + test.account + " /var/lib/mochi /var/cache/mochi", "chmod 0710 /var/lib/mochi", "chmod 0700 /var/cache/mochi"} {
-			if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(line) + `$`).MatchString(test.script) {
-				t.Errorf("%s does not run %q", name, line)
+		var seen []string
+		for _, line := range strings.Split(test.script, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "#") && mention.MatchString(line) {
+				seen = append(seen, line)
 			}
+		}
+		var allowed []string
+		for _, directory := range []struct{ path, mode string }{{"/var/lib/mochi", "0710"}, {"/var/cache/mochi", "0700"}} {
+			owner, closing := "chown "+test.account+" "+directory.path, "chmod "+directory.mode+" "+directory.path
+			allowed = append(allowed, owner, closing)
+			if !strings.Contains(test.script, "if [ ! -L "+directory.path+" ]; then\n    "+owner+"\n    "+closing+"\nfi\n") {
+				t.Errorf("%s does not give %s only when it is not a symbolic link", name, directory.path)
+			}
+		}
+		if strings.Join(seen, "\n") != strings.Join(allowed, "\n") {
+			t.Errorf("%s changes owners or modes with %q, not only %q", name, seen, allowed)
+		}
+	}
+	// rpm 4.19 and later make a file owned by any account but root require a
+	// package providing that account, which nothing provides, so the package
+	// would not install; and rpm gives such a directory's owner to whatever a
+	// symbolic link in its place leads to. Every entry in %files is root's.
+	section := regexp.MustCompile(`(?s)\n%files\n(.*?)\n%(pre|post|preun|postun|changelog)\n`).FindStringSubmatch(packaging_read(t, "build", "rpm", "mochi-server.spec"))
+	if section == nil {
+		t.Fatalf("rpm spec has no %%files section")
+	}
+	files := section[1]
+	for _, attribute := range regexp.MustCompile(`%(def)?attr\(([^)]*)\)`).FindAllStringSubmatch(files, -1) {
+		fields := strings.Split(attribute[2], ",")
+		for _, owner := range fields[1:] {
+			if owner = strings.TrimSpace(owner); owner != "root" && owner != "-" {
+				t.Errorf("rpm %%files gives %q to %s", attribute[0], owner)
+			}
+		}
+	}
+	for _, line := range []string{"%dir /var/cache/mochi", "%dir /var/lib/mochi"} {
+		if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(line) + `$`).MatchString(files) {
+			t.Errorf("rpm %%files does not lay %q", line)
 		}
 	}
 }

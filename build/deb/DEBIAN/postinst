@@ -6,10 +6,17 @@
 # file on the filesystem. What the server writes there is already its own, and
 # private since UMask=0077; a file restored there as root is the operator's to
 # chown. Members of the mochi group get traverse only, to reach the sockets
-# under run/, whose mode the server sets itself.
-chown mochi:mochi /var/lib/mochi /var/cache/mochi
-chmod 0710 /var/lib/mochi
-chmod 0700 /var/cache/mochi
+# under run/, whose mode the server sets itself. A directory the operator
+# replaced with a symbolic link is theirs and left as it is: chown and chmod
+# follow a link given by name, and the account may control where it leads.
+if [ ! -L /var/lib/mochi ]; then
+    chown mochi:mochi /var/lib/mochi
+    chmod 0710 /var/lib/mochi
+fi
+if [ ! -L /var/cache/mochi ]; then
+    chown mochi:mochi /var/cache/mochi
+    chmod 0700 /var/cache/mochi
+fi
 
 # Earlier units granted the bind capability by writing it onto the binary; the
 # unit now grants it to the process, so clear the file capability.

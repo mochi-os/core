@@ -3690,11 +3690,39 @@ func TestClientsRestoredPushersAreKnown(t *testing.T) {
 }
 
 // TestClientsClosingOwnerKeepsAccountData: a closing owner's clients still
-// sign in, and what they keep of the account is kept, not dropped.
+// sign in, read, and keep what stays with the account, but send nothing
+// others would see, as nothing of a closing user is published (review #777).
 func TestClientsClosingOwnerKeepsAccountData(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	made, err := a.CreateRoom(t.Context(), &mautrix.ReqCreateRoom{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := url.PathEscape(string(made.RoomID))
 	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
+	// Leaving goes last: once out of the room, the requests in it would be
+	// refused for that alone.
+	for _, request := range []struct{ name, method, path string }{
+		{"a message", "PUT", "/_matrix/client/v3/rooms/" + room + "/send/m.room.message/closing-1"},
+		{"a state", "PUT", "/_matrix/client/v3/rooms/" + room + "/state/m.room.topic/"},
+		{"typing", "PUT", "/_matrix/client/v3/rooms/" + room + "/typing/@alice:example.com"},
+		{"presence", "PUT", "/_matrix/client/v3/presence/@alice:example.com/status"},
+		{"a profile", "PUT", "/_matrix/client/v3/profile/@alice:example.com/displayname"},
+		{"a new room", "POST", "/_matrix/client/v3/createRoom"},
+		{"leaving", "POST", "/_matrix/client/v3/rooms/" + room + "/leave"},
+	} {
+		if status, answer := clients_request(t, a, request.method, request.path, map[string]any{"msgtype": "m.text", "body": "while closing", "topic": "while closing", "typing": true, "presence": "online", "displayname": "Closing"}); status != http.StatusForbidden || answer["errcode"] != "M_FORBIDDEN" {
+			t.Errorf("THE POINT: a closing owner's client sent %s: %d %v", request.name, status, answer)
+		}
+	}
+	status, answer := clients_request(t, a, "GET", "/_matrix/client/v3/rooms/"+room+"/messages?dir=b&limit=50", nil)
+	if status != 200 {
+		t.Fatalf("a closing owner's read = %d %v", status, answer)
+	}
+	if strings.Contains(fmt.Sprint(answer["chunk"]), "while closing") {
+		t.Error("THE POINT: a closing owner's event reached the room")
+	}
 	t.Cleanup(func() { db_open("db/users.db").exec("update users set status='active' where uid=?", alice.UID) })
 	path := "/_matrix/client/v3/user/@alice:example.com/account_data/org.example.kept"
 	if status, answer := clients_request(t, a, "PUT", path, map[string]any{"kept": true}); status != 200 {
@@ -3708,6 +3736,64 @@ func TestClientsClosingOwnerKeepsAccountData(t *testing.T) {
 	if db := clients_database("@alice:example.com"); db != nil {
 		db.close()
 		t.Error("THE POINT: a restoring owner's networks.db, which the restore is replacing, was opened")
+	}
+}
+
+// TestClientsClosingAllowed: what a closing user's client may still do is
+// named, and anything else that is not a read is refused, a route added later
+// included.
+func TestClientsClosingAllowed(t *testing.T) {
+	for _, c := range []struct {
+		method  string
+		path    string
+		allowed bool
+	}{
+		{"GET", "rooms/!r:example.com/messages", true},
+		{"GET", "sync", true},
+		{"POST", "sync", true},
+		{"POST", "search", true},
+		{"POST", "keys/query", true},
+		{"POST", "keys/claim", false},
+		{"PUT", "room_keys/keys", true},
+		{"PUT", "user/@a:example.com/account_data/m.direct", true},
+		{"PUT", "user/@a:example.com/rooms/!r:example.com/account_data/org.example", true},
+		{"PUT", "user/@a:example.com/rooms/!r:example.com/tags/u.work", true},
+		{"POST", "user/@a:example.com/filter", true},
+		{"POST", "pushers/set", true},
+		{"PUT", "pushrules/global/override/x", true},
+		{"POST", "rooms/!r:example.com/forget", true},
+		{"POST", "rooms/!r:example.com/receipt/m.read.private/$e", true},
+		{"POST", "rooms/!r:example.com/report/$e", true},
+		{"POST", "users/@b:example.com/report", true},
+		{"PUT", "devices/DEVICE", true},
+		{"POST", "logout", true},
+		{"POST", "delete_devices", true},
+		{"PUT", "rooms/!r:example.com/send/m.room.message/t", false},
+		{"PUT", "rooms/!r:example.com/state/m.room.topic/", false},
+		{"PUT", "rooms/!r:example.com/redact/$e/t", false},
+		{"POST", "rooms/!r:example.com/join", false},
+		{"POST", "rooms/!r:example.com/leave", false},
+		{"POST", "rooms/!r:example.com/invite", false},
+		{"POST", "rooms/!r:example.com/upgrade", false},
+		{"POST", "rooms/!r:example.com/receipt/m.read/$e", false},
+		{"POST", "rooms/!r:example.com/read_markers", false},
+		{"PUT", "rooms/!r:example.com/typing/@a:example.com", false},
+		{"POST", "join/!r:example.com", false},
+		{"POST", "knock/!r:example.com", false},
+		{"POST", "createRoom", false},
+		{"PUT", "profile/@a:example.com/displayname", false},
+		{"PUT", "presence/@a:example.com/status", false},
+		{"PUT", "sendToDevice/m.room.encrypted/t", false},
+		{"POST", "keys/upload", false},
+		{"POST", "keys/device_signing/upload", false},
+		{"POST", "keys/signatures/upload", false},
+		{"PUT", "directory/room/#a:example.com", false},
+		{"PUT", "directory/list/room/!r:example.com", false},
+		{"POST", "org.example.future/route", false},
+	} {
+		if got := clients_closing_allowed(c.method, strings.Split(c.path, "/")); got != c.allowed {
+			t.Errorf("%s %s allowed = %v, want %v", c.method, c.path, got, c.allowed)
+		}
 	}
 }
 

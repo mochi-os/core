@@ -408,13 +408,13 @@ func TestBlueskyPassword(t *testing.T) {
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
 
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle, "password", "wrong")); !refused(err, "errors.link_failed", "did not accept") {
+	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "wrong")); !refused(err, "errors.link_failed", "did not accept") {
 		t.Errorf("wrong password: %v", err)
 	}
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle)); err == nil || !strings.Contains(err.Error(), "password") {
+	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle)); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Errorf("no password without a domain: %v", err)
 	}
-	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle, "password", "app-pass")))
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "app-pass")))
 	id := account["id"].(string)
 	if account["identifier"] != fake.handle || account["label"] != "Alice" || account["hosted"] != false || account["url"] != "https://bsky.app/profile/"+fake.did || account["avatar"] != fake.server.URL+"/xrpc/com.atproto.sync.getBlob?did="+url.QueryEscape(fake.did)+"&cid=bafyavatar" {
 		t.Fatalf("linked account = %v", account)
@@ -505,8 +505,9 @@ func TestBlueskyPassword(t *testing.T) {
 }
 
 // TestBlueskyUnlinkEndsTheSignin: unlinking a Bluesky account takes away the
-// sign-in its link gave, unless that sign-in is the user's last way in, which
-// stays.
+// sign-in the user holds with it, unless that sign-in is the user's last way
+// in, which stays. The link itself gives none (review #539): the sign-in is
+// the one signing in with the account makes (linked_signin).
 func TestBlueskyUnlinkEndsTheSignin(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	server_domain_name = ""
@@ -518,9 +519,13 @@ func TestBlueskyUnlinkEndsTheSignin(t *testing.T) {
 	}
 	link := func() string {
 		t.Helper()
-		account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle, "password", "app-pass")))
+		account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "app-pass")))
+		if signin() != 0 {
+			t.Fatalf("THE POINT: an app-password link gave %d sign-ins", signin())
+		}
+		linked_signin(alice, "bluesky", &linked_profile{ID: fake.did, Name: "Alice"})
 		if signin() != 1 {
-			t.Fatalf("the link gave %d sign-ins", signin())
+			t.Fatalf("signing in with the account gave %d sign-ins", signin())
 		}
 		return account["id"].(string)
 	}
@@ -577,7 +582,7 @@ func TestBlueskyClaimedHandle(t *testing.T) {
 	fake.lock.Unlock()
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
-	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", typed, "password", "app-pass")))
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", typed, "password", "app-pass")))
 	l := linked_get(alice, account["id"].(string))
 	l.set("handle", "")
 	l.save()
@@ -646,7 +651,7 @@ func TestBlueskyOAuth(t *testing.T) {
 	fn := sl.NewBuiltin("test", nil)
 	session := login_create(alice.UID, "", "")
 
-	begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle, "target", "/settings/networks")))
+	begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "target", "/settings/networks")))
 	fake.lock.Lock()
 	pushes := fake.pushes
 	fake.lock.Unlock()
@@ -667,7 +672,7 @@ func TestBlueskyOAuth(t *testing.T) {
 	}
 
 	// The callback must come from the issuer the request went to.
-	wrong := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("token", linked_stepup(t, alice), "handle", fake.handle, "target", "/settings/networks")))
+	wrong := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "target", "/settings/networks")))
 	wrong_state := oauth_hop(t, "bluesky", wrong["url"].(string), session).Query().Get("state")
 	if wrong_state == "" {
 		rows, _ := db_open("db/sessions.db").rows("select id from ceremonies where type='oauth' and id<>?", state)

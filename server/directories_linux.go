@@ -74,7 +74,9 @@ func directories_ensure() error {
 // server can write, so it must never follow a link out of the tree: a planted
 // data/x -> /usr/sbin/mochi-server would otherwise hand the server ownership of
 // its own binary. Symlinks are skipped outright and the chown is Lchown, which
-// acts on the link rather than its target.
+// acts on the link rather than its target. A regular file with a second name
+// is skipped too: the other name may be a file of root's outside the tree,
+// which a hard link the server made would otherwise hand it.
 func chown_recursive(dir string, uid, gid int) error {
 	return filepath.Walk(dir, func(path string, information os.FileInfo, err error) error {
 		if err != nil {
@@ -82,6 +84,11 @@ func chown_recursive(dir string, uid, gid int) error {
 		}
 		if information != nil && !information.Mode().IsRegular() && !information.Mode().IsDir() {
 			return nil
+		}
+		if information != nil && information.Mode().IsRegular() {
+			if status, ok := information.Sys().(*syscall.Stat_t); ok && status.Nlink > 1 {
+				return nil
+			}
 		}
 		if err := os.Lchown(path, uid, gid); err != nil && !os.IsPermission(err) {
 			return err

@@ -230,12 +230,14 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	}
 }
 
-// TestNetworkLoginAfterLink: a Mastodon or Bluesky account linked in
-// Settings is also a way to sign in, as a sign-in with one is also a link, so
-// the first sign-in with it goes straight in with no email asked for. An
-// account on another network is not, and an identity another user already
-// signs in with stays theirs.
-func TestNetworkLoginAfterLink(t *testing.T) {
+// TestNetworkLinkIsNoSignIn: a Mastodon or Bluesky account linked in Settings
+// lets Mochi act on it and is no way to sign in: the link's consent is not the
+// user's consent for the remote account, its server's operator or whoever
+// later takes it over to act on Mochi (review #539). The first sign-in with a
+// linked account is therefore a new identity, waiting on an email address, and
+// the login that proves the user joins it then, renewing the one linked
+// account. An identity another user signs in with stays theirs.
+func TestNetworkLinkIsNoSignIn(t *testing.T) {
 	alice := network_login_env(t)
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
@@ -243,57 +245,77 @@ func TestNetworkLoginAfterLink(t *testing.T) {
 	users := db_open("db/users.db")
 
 	linked_store(alice, "mastodon", &linked_profile{ID: subject, Address: "@alice@" + host, Name: "Alice", Server: host}, map[string]any{"token": "mtok"})
-	row, _ := users.row("select user, email, verified from oauth where provider='mastodon' and subject=?", subject)
-	if row == nil || row_string(row, "user") != alice.UID || row_string(row, "email") != alice.Username || row_int(row, "verified") != 1 {
-		t.Fatalf("THE POINT: the link made no way to sign in: %v", row)
+	if held, _ := users.exists("select 1 from oauth where provider='mastodon'"); held {
+		t.Fatal("THE POINT: a Mastodon link made a way to sign in")
 	}
-	// Linking again keeps the one.
-	linked_store(alice, "mastodon", &linked_profile{ID: subject, Address: "@alice@" + host, Name: "Alice", Server: host}, map[string]any{"token": "mtok"})
-	if n, _ := users.row("select count(*) as n from oauth where provider='mastodon'"); row_int(n, "n") != 1 {
-		t.Errorf("identities after a second link = %v", n)
-	}
-
-	// The first sign-in with the account goes straight in: no pending
-	// identity, no email page.
-	db_open("db/users.db").exec("update users set methods='oauth' where uid=?", alice.UID)
-	w := network_login_begin_request("mastodon", `{"server":"`+host+`","target":"/feeds/"}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("begin: %d %s", w.Code, w.Body.String())
-	}
-	var answer struct {
-		URL string `json:"url"`
-	}
-	json.Unmarshal(w.Body.Bytes(), &answer)
-	consent, err := url.Parse(answer.URL)
-	if err != nil {
-		t.Fatalf("consent = %q", answer.URL)
-	}
-	fake.lock.Lock()
-	fake.challenge = consent.Query().Get("code_challenge")
-	fake.lock.Unlock()
-	r := network_login_callback("mastodon", "state="+consent.Query().Get("state")+"&code=code-1", cookie_named(w, oauth_binding_cookie))
-	if r.Code != http.StatusFound || r.Header().Get("Location") != "/feeds/" {
-		t.Fatalf("THE POINT: the first sign-in after the link: %d %q", r.Code, r.Header().Get("Location"))
-	}
-	if pending := cookie_named(r, network_login_cookie); pending != nil && pending.Value != "" {
-		t.Error("the sign-in kept a pending identity")
-	}
-
-	// A Bluesky account is one too; a Lemmy account is not a way to sign in.
 	linked_store(alice, "bluesky", &linked_profile{ID: "did:plc:alice", Address: "alice.bsky.social", Name: "Alice"}, map[string]any{"token": "btok"})
-	if held, _ := users.exists("select 1 from oauth where user=? and provider='bluesky' and subject='did:plc:alice'", alice.UID); !held {
-		t.Error("THE POINT: a linked Bluesky account is no way to sign in")
+	if held, _ := users.exists("select 1 from oauth where provider='bluesky'"); held {
+		t.Error("THE POINT: a Bluesky link made a way to sign in")
 	}
 	linked_store(alice, "lemmy", &linked_profile{ID: "https://lemmy.example/u/alice", Address: "@alice@lemmy.example", Name: "Alice"}, map[string]any{"token": "ltok"})
 	if held, _ := users.exists("select 1 from oauth where provider='lemmy'"); held {
 		t.Error("a linked Lemmy account became a way to sign in")
 	}
 
+	begin := func() (string, *http.Cookie) {
+		t.Helper()
+		w := network_login_begin_request("mastodon", `{"server":"`+host+`","target":"/feeds/"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("begin: %d %s", w.Code, w.Body.String())
+		}
+		var answer struct {
+			URL string `json:"url"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		consent, err := url.Parse(answer.URL)
+		if err != nil {
+			t.Fatalf("consent = %q", answer.URL)
+		}
+		fake.lock.Lock()
+		fake.challenge = consent.Query().Get("code_challenge")
+		fake.lock.Unlock()
+		return consent.Query().Get("state"), cookie_named(w, oauth_binding_cookie)
+	}
+
+	// The first sign-in with the linked account waits on an email address.
+	state, binding := begin()
+	r := network_login_callback("mastodon", "state="+state+"&code=code-1", binding)
+	if r.Code != http.StatusFound || r.Header().Get("Location") != "/login/?network=mastodon" {
+		t.Fatalf("THE POINT: the first sign-in after the link: %d %q", r.Code, r.Header().Get("Location"))
+	}
+	pending := cookie_named(r, network_login_cookie)
+	if pending == nil || pending.Value == "" {
+		t.Fatal("no pending cookie")
+	}
+
+	// The login that proves alice joins the identity, to the account
+	// already linked rather than a second one.
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
+	c.Request.AddCookie(pending)
+	auth_establish_session(c, alice)
+	row, _ := users.row("select user, email, verified from oauth where provider='mastodon' and subject=?", subject)
+	if row == nil || row_string(row, "user") != alice.UID || row_string(row, "email") != alice.Username || row_int(row, "verified") != 1 {
+		t.Fatalf("identity after the login = %v", row)
+	}
+	if linked := accounts_network(alice, "mastodon"); len(linked) != 1 {
+		t.Errorf("linked Mastodon accounts after the login = %d", len(linked))
+	}
+
+	// From then on the account signs her in.
+	users.exec("update users set methods='oauth' where uid=?", alice.UID)
+	state, binding = begin()
+	r = network_login_callback("mastodon", "state="+state+"&code=code-1", binding)
+	if r.Code != http.StatusFound || r.Header().Get("Location") != "/feeds/" {
+		t.Fatalf("a sign-in once joined: %d %q", r.Code, r.Header().Get("Location"))
+	}
+
 	// An identity another user signs in with stays theirs.
 	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('someone', 'mastodon', 'https://elsewhere.example/@bob', 'bob@example.com', 1, 'Bob', 1)")
 	linked_store(alice, "mastodon", &linked_profile{ID: "https://elsewhere.example/@bob", Address: "@bob@elsewhere.example", Name: "Bob"}, map[string]any{"token": "mtok"})
 	if row, _ := users.row("select user from oauth where provider='mastodon' and subject='https://elsewhere.example/@bob'"); row_string(row, "user") != "someone" {
-		t.Errorf("THE POINT: another user's identity moved: %v", row)
+		t.Errorf("another user's identity moved: %v", row)
 	}
 }
 
@@ -487,55 +509,25 @@ func TestTokenListByKind(t *testing.T) {
 	}
 }
 
-// TestNetworkLinkNeedsStepUp: a Mastodon or Bluesky link becomes a way to
-// sign in, so it is refused without a step-up proof, or with one made in
-// another session, before anything is asked of the account's server.
-func TestNetworkLinkNeedsStepUp(t *testing.T) {
+// TestNetworkLinkAsksNoStepUp: a Mastodon link, like every other network's,
+// asks for no step-up proof, as a link alone is no way to sign in
+// (TestNetworkLinkIsNoSignIn): it goes straight to the account's server.
+// Bluesky's app-password link is pinned the same way in TestBlueskyPassword.
+func TestNetworkLinkAsksNoStepUp(t *testing.T) {
 	alice := network_login_env(t)
-	db_open("db/sessions.db").exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("mochi.account.link", api_account_link)
-	stepup := func(err error) bool { return refused(err, "errors.reauthentication_required", "") }
-
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")); !stepup(err) {
-		t.Errorf("THE POINT: a Mastodon link without a step-up = %v", err)
-	}
-	other, _ := reauthentication_advance(alice, "s-other", "email")
-	if other == "" {
-		t.Fatal("no proof minted in the other session")
-	}
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks", "token", other)); !stepup(err) {
-		t.Errorf("a Mastodon link with another session's step-up = %v", err)
-	}
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", "alice.example.com", "password", "app-pass")); !stepup(err) {
-		t.Errorf("THE POINT: a Bluesky link without a step-up = %v", err)
-	}
-	if begun, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='oauth' and user=?", alice.UID); begun {
-		t.Error("a refused link began a ceremony")
+	begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")))
+	if url, _ := begun["url"].(string); url == "" {
+		t.Errorf("THE POINT: a Mastodon link without a step-up did not begin: %v", begun)
 	}
 	fake.lock.Lock()
 	registrations := fake.registrations
 	fake.lock.Unlock()
-	if registrations != 0 {
-		t.Error("a refused link registered with the account's server")
-	}
-	if linked, _ := db_open("db/users.db").exists("select 1 from oauth where user=?", alice.UID); linked {
-		t.Error("a refused link made a way to sign in")
-	}
-
-	// A server that cannot be reached leaves the proof unspent, for the retry;
-	// the link that goes through spends it.
-	token := linked_stepup(t, alice)
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", "127.0.0.1:1", "target", "/settings/networks", "token", token)); !refused(err, "errors.link_failed", "") {
-		t.Errorf("a link to an unreachable server = %v", err)
-	}
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks", "token", token)); err != nil {
-		t.Errorf("THE POINT: the retry with the same proof: %v", err)
-	}
-	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks", "token", token)); !stepup(err) {
-		t.Errorf("a spent proof linked again = %v", err)
+	if registrations != 1 {
+		t.Errorf("THE POINT: a Mastodon link without a step-up registered %d times with the account's server", registrations)
 	}
 }
 

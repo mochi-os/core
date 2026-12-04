@@ -1,5 +1,6 @@
-// Mochi server: data and cache directory ACL hardening is Windows-only; the
-// Linux packaging achieves the same with UMask=0077 and chmod go-rwx.
+// Mochi server: data and cache directory ACL hardening is Windows-only; on
+// Linux and macOS the service's 0077 umask and the packages' 0710 data and
+// 0700 cache directories achieve the same.
 //
 // Copyright © 2026 Mochisoft OÜ
 // SPDX-License-Identifier: AGPL-3.0-only

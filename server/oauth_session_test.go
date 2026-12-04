@@ -177,7 +177,7 @@ func TestOauthStepupNativeReturn(t *testing.T) {
 	if token == "" {
 		t.Fatal("THE POINT: the session that began the step-up could not redeem its code")
 	}
-	if !reauthentication_held(user, began, token) {
+	if !reauthentication_consume(user, began, token) {
 		t.Error("THE POINT: the proof cannot be spent from the session that began the step-up")
 	}
 	if held() != 0 {

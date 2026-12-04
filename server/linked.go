@@ -314,17 +314,17 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 		linked_stop(user.UID, id)
 		linked_start(l)
 	}
-	linked_signin(user, kind, profile)
 	return row
 }
 
-// linked_signin makes a linked Mastodon or Bluesky account a way to sign in to
-// Mochi, as a sign-in with one is also a link (linked_login): the link's
-// consent proves the account as a sign-in's does. An identity another user
-// already signs in with stays theirs, and a user's own is left as it is. It is
-// removed where the user's sign-in methods are listed, or with the account as
-// it is unlinked (linked_signin_end), each with the guard against removing
-// the last.
+// linked_signin makes a Mastodon or Bluesky account the user has signed in to
+// Mochi with a way to sign in (network_login_apply). A link alone never makes
+// one: its consent lets Mochi act on the remote account, not the remote
+// account, its server's operator or whoever later takes it over act on Mochi.
+// An identity another user already signs in with stays theirs, and a user's
+// own is left as it is. It is removed where the user's sign-in methods are
+// listed, or with the account as it is unlinked (linked_signin_end), each with
+// the guard against removing the last.
 func linked_signin(user *User, kind string, profile *linked_profile) {
 	if !linked_signs_in(kind) {
 		return
@@ -342,8 +342,8 @@ func linked_signin(user *User, kind string, profile *linked_profile) {
 }
 
 // linked_signin_end takes away, as a linked Mastodon or Bluesky account is
-// unlinked, the sign-in it gave (linked_signin): the link and the sign-in go
-// together. A sign-in that is the user's last way in stays, under the guard
+// unlinked, the sign-in the user holds with it (linked_signin): the link and
+// the sign-in go together. A sign-in that is the user's last way in stays, under the guard
 // unlinking a sign-in has (api_user_oauth_unlink).
 func linked_signin_end(l *linked) {
 	subject := l.get("id")
@@ -432,7 +432,7 @@ func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.linking_unavailable", nil))
 	}
 	fields := map[string]string{}
-	var target, scheme, challenge, token string
+	var target, scheme, challenge string
 	for _, kv := range kwargs {
 		key := string(kv[0].(sl.String))
 		value, _ := sl.AsString(kv[1])
@@ -443,21 +443,9 @@ func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 			scheme = value
 		case "challenge":
 			challenge = value
-		case "token":
-			token = value
 		default:
 			fields[key] = strings.TrimSpace(value)
 		}
-	}
-	// A Mastodon or Bluesky link becomes a way to sign in (linked_signin), so
-	// it asks for the step-up a provider's sign-in link does: without it, a
-	// session alone could add its holder's own account as a sign-in. The proof
-	// is checked now and spent once the account's server has answered.
-	stepup := func() bool {
-		return !linked_signs_in(kind) || reauthentication_consume(user, reauthentication_session(t), token)
-	}
-	if linked_signs_in(kind) && !reauthentication_held(user, reauthentication_session(t), token) {
-		return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.reauthentication_required", nil))
 	}
 	link := provider_link(provider)
 	for _, f := range link.Fields {
@@ -466,7 +454,7 @@ func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		}
 	}
 	if link.Flow == "oauth" {
-		return linked_oauth_begin(t, fn, user, kind, fields, target, scheme, challenge, stepup)
+		return linked_oauth_begin(t, fn, user, kind, fields, target, scheme, challenge)
 	}
 	ctx, cancel := context.WithTimeout(thread_context(t), linked_timeout)
 	defer cancel()
@@ -486,9 +474,6 @@ func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if err != nil {
 		return sl_error(fn, "%v", linked_refusal(kind, err))
 	}
-	if !stepup() {
-		return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.reauthentication_required", nil))
-	}
 	return sl_encode(account_present(user, linked_store(user, kind, profile, data))), nil
 }
 
@@ -507,7 +492,7 @@ func linked_refusal(kind string, err error) error {
 // link: the ceremony is prepared, the protocol registers or pushes what it
 // must and names the consent URL, and the ceremony is stored bound to the
 // session as a grant's is.
-func linked_oauth_begin(t *sl.Thread, fn *sl.Builtin, user *User, kind string, fields map[string]string, target, scheme, challenge string, stepup func() bool) (sl.Value, error) {
+func linked_oauth_begin(t *sl.Thread, fn *sl.Builtin, user *User, kind string, fields map[string]string, target, scheme, challenge string) (sl.Value, error) {
 	action, _ := t.Local("action").(*Action)
 	if action == nil || action.web == nil {
 		return sl_error(fn, "no request context")
@@ -541,9 +526,6 @@ func linked_oauth_begin(t *sl.Thread, fn *sl.Builtin, user *User, kind string, f
 	}
 	if err != nil {
 		return sl_error(fn, "%v", linked_refusal(kind, err))
-	}
-	if !stepup() {
-		return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.reauthentication_required", nil))
 	}
 	url, returned, err := oauth_ceremony_begin(action.web, provider, kind, user.UID, state, st)
 	if err != nil {
@@ -923,11 +905,13 @@ func network_login_apply(c *gin.Context, user *User) {
 		return
 	}
 	// An identity another user took meanwhile joins nobody; otherwise the
-	// store links the account and makes it a way to sign in (linked_signin).
+	// account is linked and, as the user signed in with it, made a way to
+	// sign in.
 	if taken, _ := db_open("db/users.db").exists("select 1 from oauth where provider=? and subject=?", pending.Kind, pending.Subject); taken {
 		return
 	}
 	linked_store(user, pending.Kind, &pending.Profile, pending.Data)
+	linked_signin(user, pending.Kind, &pending.Profile)
 }
 
 // === Requests ===

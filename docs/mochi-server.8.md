@@ -130,10 +130,19 @@ file. Sensitive keys (anything whose name contains *password*, *secret*,
 :   Default data directory. Per-user app databases under
     *users/<id>/<app>/db/*, libp2p identity at *p2p/private.key*,
     installed app code under *apps/<entity-id>/*, runtime UDS at
-    *run/admin.sock*. Treat as essential for backups. The packages give
-    the server's account only the directory itself, never what is inside,
-    so files restored into it as root must be given to that account by hand
-    (**chown -R mochi:mochi /var/lib/mochi**; *\_mochi:\_mochi* on macOS).
+    *run/admin.sock*. Treat as essential for backups; **mochictl**(1)
+    shows a backup and restore that keep the files' owners. The packages
+    give the server's account only the
+    directory itself, never what is inside, and never a directory replaced
+    with a symbolic link. Files a server run as root wrote are given back
+    by hand, with every process of the account, such as **mochi-world**,
+    stopped (*\_mochi:\_mochi* on macOS):
+
+            find /var/lib/mochi -xdev \( -type d -o -type f -links 1 \) \
+                -exec chown -h mochi:mochi {} +
+
+    It follows no link and skips a file with a second name, which may be
+    another account's file; **chown -R** would change it.
 
 */var/cache/mochi/*
 :   Cache directory. Safe to delete; will be recreated.

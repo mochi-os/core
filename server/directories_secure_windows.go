@@ -79,8 +79,8 @@ func directories_guard() {
 //
 // The installer cannot do this: the MSI is built with wixl, which rejects both
 // <Permission> and the WiX-only <PermissionEx>. This is the Windows
-// counterpart of the UMask=0077 / chmod go-rwx the Linux packaging applies to
-// the same tree.
+// counterpart of the service's UMask=0077 and the 0710 data and 0700 cache
+// directories the Linux and macOS packages lay.
 func directories_secure(dir string, contents directories_contents) (bool, error) {
 	if dir == "" {
 		return true, nil

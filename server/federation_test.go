@@ -863,7 +863,8 @@ func matrix_invite(t *testing.T, r *matrix_remote, room string) {
 	t.Helper()
 	invitee := "@alice:example.com"
 	invite := r.build(room, r.user("bob"), spec.MRoomMember, &invitee, map[string]any{"membership": "invite"}, r.edge[room], r.state[room])
-	stripped := []gomatrixserverlib.InviteStrippedState{gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key("m.room.name", "")]])}
+	// The room's create event and name, as Synapse shows a room.
+	stripped := []gomatrixserverlib.InviteStrippedState{gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key(spec.MRoomCreate, "")]]), gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key("m.room.name", "")]])}
 	request, err := fclient.NewInviteV2Request(invite, stripped)
 	if err != nil {
 		t.Fatal(err)
@@ -1486,6 +1487,25 @@ func TestMatrixTransactions(t *testing.T) {
 	r.most = 0
 	if !shown("renamed after") || len(asked(since, "GET /_matrix/federation/v1/event_auth/")) != 0 {
 		t.Errorf("THE POINT: an auth event the state at a gap brings in was asked for: %v", asked(since, "GET"))
+	}
+
+	// A run of missed events each authorised by the one before it, a member
+	// renaming themselves over and over, is taken by the events fetched with
+	// it, each taken before the next: no auth chain is asked for, as a
+	// server that serves none would refuse it.
+	since = mark()
+	r.lock.Lock()
+	r.refuse["GET v1/event_auth"] = matrix_refusal{404, map[string]any{"errcode": "M_NOT_FOUND", "error": "Unknown event"}}
+	r.lock.Unlock()
+	for n := range 5 {
+		r.event(room, bob, spec.MRoomMember, &bob, map[string]any{"membership": "join", "displayname": fmt.Sprint("Robert ", n)})
+	}
+	results = r.push(t, "renaming", r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "renamed again"}))
+	r.lock.Lock()
+	delete(r.refuse, "GET v1/event_auth")
+	r.lock.Unlock()
+	if !shown("renamed again") || len(asked(since, "GET /_matrix/federation/v1/event_auth/")) != 0 {
+		t.Errorf("THE POINT: a run of missed events each authorised by the one before = %v, asked %v", results, asked(since, "GET"))
 	}
 
 	// Why an event was refused reads as the remote's refusal, not its bytes.
@@ -2342,6 +2362,46 @@ func TestMatrixGroup(t *testing.T) {
 		if !whole || !created {
 			t.Errorf("THE POINT: an invitation's room state = %v", state)
 		}
+	}
+}
+
+// TestMatrixInvitationShowsItsRoom: from version 12 an invitation whose room
+// state leaves out the room's create event is refused (MSC4311). Earlier
+// versions take one without it (TestMatrixDecline).
+func TestMatrixInvitationShowsItsRoom(t *testing.T) {
+	create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV12)
+	room := r.room("Shown", "invite")
+	invitee := "@alice:example.com"
+	r.lock.Lock()
+	name := gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key("m.room.name", "")]])
+	create := gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key(spec.MRoomCreate, "")]])
+	r.lock.Unlock()
+	invite := func(stripped ...gomatrixserverlib.InviteStrippedState) (int, map[string]any) {
+		t.Helper()
+		event := r.event(room, r.user("bob"), spec.MRoomMember, &invitee, map[string]any{"membership": "invite"})
+		request, err := fclient.NewInviteV2Request(event, stripped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.call(t, "PUT", "/_matrix/federation/v2/invite/"+url.PathEscape(room)+"/"+url.PathEscape(event.EventID()), request)
+	}
+	kept := func() bool {
+		found, _ := networks_database().exists("select 1 from invites where room=?", room)
+		return found
+	}
+	if status, body := invite(name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+		t.Errorf("THE POINT: a version 12 invitation showing no create event = %d %v", status, body)
+	}
+	var keyed gomatrixserverlib.InviteStrippedState
+	if err := json.Unmarshal([]byte(`{"type": "m.room.create", "state_key": "other", "sender": "`+r.user("bob")+`", "content": {}}`), &keyed); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := invite(keyed, name); status != 400 || kept() {
+		t.Errorf("THE POINT: one showing a create event under another state key = %d %v", status, body)
+	}
+	if status, body := invite(create, name); status != 200 || !kept() {
+		t.Errorf("control: one showing it = %d %v", status, body)
 	}
 }
 

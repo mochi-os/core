@@ -1522,8 +1522,8 @@ type rooms_rejection struct {
 // follows, those missing asked for where fill is set, and where they cannot
 // all be had, the state at each one still missing, which brings in auth
 // events it names that were not held; and its auth chain where its auth
-// events are not held. Each event fetched to be taken before it is gathered
-// for in turn. What is fetched is stored outside the timeline, which needs
+// events are neither held nor gathered before it. Each event fetched to be
+// taken before it is gathered for in turn. What is fetched is stored outside the timeline, which needs
 // no hold. It answers the events to take before it, oldest first, and why it
 // cannot be taken, where it cannot.
 func rooms_gather(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, fill bool) ([]gomatrixserverlib.PDU, error) {
@@ -1544,6 +1544,20 @@ func rooms_gather(ctx context.Context, local spec.ServerName, origin spec.Server
 		}
 		return list
 	}
+	// So are they an event's auth events: each is taken before the events
+	// gathered after it, so a run of them each authorised by the one before
+	// (a member renaming themselves) needs no auth chain asked for.
+	authorised := func(e gomatrixserverlib.PDU) error {
+		ids := rooms_auth_ids(version, e)
+		held := rooms_events(ids)
+		for _, id := range ids {
+			if held[id] == nil && !coming[id] {
+				_, err := rooms_auth(ctx, local, origin, version, e)
+				return err
+			}
+		}
+		return nil
+	}
 	var earlier []gomatrixserverlib.PDU
 	if len(missing(event)) > 0 && fill && remote {
 	fetched:
@@ -1557,7 +1571,7 @@ func rooms_gather(ctx context.Context, local spec.ServerName, origin spec.Server
 					continue fetched
 				}
 			}
-			if _, err := rooms_auth(ctx, local, origin, version, e); err != nil {
+			if err := authorised(e); err != nil {
 				debug("Matrix room %s: missing event %s: %v", room, e.EventID(), err)
 				continue
 			}
@@ -1579,7 +1593,7 @@ func rooms_gather(ctx context.Context, local spec.ServerName, origin spec.Server
 			return earlier, fmt.Errorf("prev event %s: %w", prev, err)
 		}
 	}
-	if _, err := rooms_auth(ctx, local, origin, version, event); err != nil {
+	if err := authorised(event); err != nil {
 		return earlier, err
 	}
 	return earlier, nil
@@ -3868,6 +3882,15 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 	identifier, err := spec.NewRoomID(room)
 	if err != nil || event.EventID() != id || event.Type() != spec.MRoomMember || event.StateKey() == nil {
 		federation_error(c, http.StatusBadRequest, "M_BAD_JSON", "not the invitation named")
+		return
+	}
+	// From version 12, where a room's id is its create event's, the state an
+	// invitation shows names its room by that event (MSC4311): without it,
+	// what the invited are shown of the room is the inviter's to make up.
+	if version, _ := gomatrixserverlib.GetRoomVersion(header.Version); version != nil && version.DomainlessRoomIDs() && !slices.ContainsFunc(request.InviteRoomState(), func(shown gomatrixserverlib.InviteStrippedState) bool {
+		return shown.Type() == spec.MRoomCreate && shown.StateKey() != nil && *shown.StateKey() == ""
+	}) {
+		federation_error(c, http.StatusBadRequest, "M_MISSING_PARAM", "the invitation shows no create event for its room")
 		return
 	}
 	membership, _ := event.Membership()

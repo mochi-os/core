@@ -144,8 +144,17 @@ file. Sensitive keys (anything whose name contains *password*, *secret*,
     It follows no link and skips a file with a second name, which may be
     another account's file; **chown -R** would change it.
 
+    To keep the data elsewhere, set *data* in **mochi.conf**(5) to a
+    directory the server's account owns, mode 0710, rather than replacing
+    this one with a symbolic link. No package touches a configured
+    directory, while the rpm package gives the directory a link here leads
+    to back to root, mode 0755, on every upgrade.
+
 */var/cache/mochi/*
-:   Cache directory. Safe to delete; will be recreated.
+:   Cache directory. Safe to delete; will be recreated. To keep it
+    elsewhere, set *cache* in **mochi.conf**(5) to a directory the server's
+    account owns, mode 0700, rather than replacing this one with a symbolic
+    link, for the same reason.
 
 */usr/lib/systemd/system/mochi-server.service*
 :   systemd unit shipped by the deb/rpm packages. Override it with a drop-in

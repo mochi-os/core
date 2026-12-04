@@ -169,4 +169,5 @@ func engines_start() {
 	engine_register(webmention_engine())
 	engine_register(host_meta_engine())
 	engine_register(xmpp_engine())
+	engine_register(passkey_engine())
 }

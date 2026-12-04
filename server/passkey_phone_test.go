@@ -1,7 +1,7 @@
-// Mochi server: who may complete a passkey ceremony. Only the page's own web
-// origin: the Mochi Android client signs for its certificate, which every
-// Mochi server would have to accept, so a server could hand on another's
-// ceremony until the client checks the site it is asked to sign for. A
+// Mochi server: who may complete a passkey ceremony. The page's own web origin
+// and the Mochi Android client's, which signs only for the site of the server
+// it is talking to, and which assetlinks.json names so that Credential Manager
+// lets it use the site's passkeys; no other app's. A
 // refused registration is a refusal, not a server error, and so is a ceremony
 // left open past its five minutes or answered with what does not parse; a
 // ceremony the server cannot read back is its own fault, and stays an error.
@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -121,14 +122,24 @@ func TestWebOriginRegistersAPasskey(t *testing.T) {
 	}
 }
 
+func TestAndroidClientRegistersAPasskey(t *testing.T) {
+	thread := passkey_test_thread(t)
+	ceremony, credential := passkey_test_registration(t, thread, passkey_test_android)
+
+	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result == sl.None {
+		t.Fatalf("THE POINT: a passkey the Mochi Android client made for the site was refused: %v %v", result, err)
+	}
+	if passkey_test_stored(t) != 1 {
+		t.Error("the passkey was not stored")
+	}
+}
+
 func TestRefusedPasskeyRegistrationIsARefusal(t *testing.T) {
 	other := sha256.Sum256([]byte("another app's certificate"))
 	for _, origin := range []string{
 		"https://elsewhere.example",
+		// THE POINT: only the Mochi client's certificate, not any app's.
 		"android:apk-key-hash:" + base64.RawURLEncoding.EncodeToString(other[:]),
-		// THE POINT: the Mochi app's own signature, which every Mochi server
-		// would accept alike, so one could relay another's ceremony.
-		passkey_test_android,
 	} {
 		thread := passkey_test_thread(t)
 		ceremony, credential := passkey_test_registration(t, thread, origin)
@@ -146,6 +157,62 @@ func TestRefusedPasskeyRegistrationIsARefusal(t *testing.T) {
 		if passkey_test_stored(t) != 0 {
 			t.Errorf("%s: a refused passkey was stored", origin)
 		}
+	}
+}
+
+// passkey_test_fingerprint is the Android client's release certificate as
+// assetlinks.json writes it, copied from clients/android/Makefile's
+// certificate, the one its sign step checks every release for.
+const passkey_test_fingerprint = "16:DF:6A:4B:95:22:92:3C:CA:3B:06:CE:0D:FF:DB:37:7A:59:D3:8A:9E:A8:CB:50:D6:0C:51:CA:5B:89:DC:8B"
+
+// TestAssetLinksNameTheAndroidClient: the engines core ships answer
+// /.well-known/assetlinks.json on any address, naming the Android client's
+// package and release certificate for passkeys and nothing more, so
+// Credential Manager lets the client use the site's passkeys and the site's
+// links still open in the browser.
+func TestAssetLinksNameTheAndroidClient(t *testing.T) {
+	engines_test_reset(t)
+	gin.SetMode(gin.TestMode)
+	engines_start()
+
+	for _, host := range []string{"mochi.example", "other.example:8443"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "https://"+host+"/.well-known/assetlinks.json", nil)
+		if !engine_route(c) {
+			t.Fatalf("THE POINT: no engine answers /.well-known/assetlinks.json at %s", host)
+		}
+		if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("%s: answered %d %q, want 200 JSON", host, w.Code, w.Header().Get("Content-Type"))
+		}
+		var links []struct {
+			Relation []string `json:"relation"`
+			Target   struct {
+				Namespace    string   `json:"namespace"`
+				Package      string   `json:"package_name"`
+				Fingerprints []string `json:"sha256_cert_fingerprints"`
+			} `json:"target"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &links); err != nil || len(links) != 1 {
+			t.Fatalf("%s: not one statement: %v %s", host, err, w.Body.String())
+		}
+		link := links[0]
+		if len(link.Relation) != 1 || link.Relation[0] != "delegate_permission/common.get_login_creds" {
+			t.Errorf("%s: relations %v, want passkeys alone", host, link.Relation)
+		}
+		if link.Target.Namespace != "android_app" || link.Target.Package != "org.mochios.mochi" {
+			t.Errorf("%s: names %s %s, not the Mochi Android client", host, link.Target.Namespace, link.Target.Package)
+		}
+		if len(link.Target.Fingerprints) != 1 || link.Target.Fingerprints[0] != passkey_test_fingerprint {
+			t.Errorf("%s: certificates %v, want the release certificate alone", host, link.Target.Fingerprints)
+		}
+	}
+
+	// The certificate assetlinks.json names is the one whose origin
+	// ceremonies are accepted from.
+	digest, _ := hex.DecodeString(strings.ReplaceAll(passkey_test_fingerprint, ":", ""))
+	if "android:apk-key-hash:"+base64.RawURLEncoding.EncodeToString(digest) != passkey_test_android {
+		t.Error("assetlinks.json and the accepted origin name different certificates")
 	}
 }
 

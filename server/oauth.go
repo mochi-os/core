@@ -749,14 +749,12 @@ func oauth_callback_destination(st *oauth_state, link_user string) string {
 // On failure it has already written the error redirect. The row is consumed
 // before the binding check, so a callback in the wrong browser is dead after.
 func oauth_callback_ceremony(c *gin.Context, name, state string) (*oauth_state, string, bool) {
-	db := db_open("db/sessions.db")
-	row, _ := db.row("select user, data from ceremonies where id=? and type='oauth' and expires>?", state, now())
+	row, _ := ceremony_take("user, data", "id=? and type='oauth'", state)
 	if row == nil {
 		audit_login_failed("", rate_limit_client_ip(c), "oauth_state_invalid")
 		oauth_error_redirect(c, "state_invalid", nil)
 		return nil, "", false
 	}
-	db.exec("delete from ceremonies where id=?", state)
 
 	var st oauth_state
 	if err := json.Unmarshal([]byte(row["data"].(string)), &st); err != nil {
@@ -1635,15 +1633,12 @@ func api_user_oauth_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, k
 		return sl_encode(result), nil
 	}
 
-	db := db_open("db/sessions.db")
-	row, _ := db.row("select id, data from ceremonies where challenge=? and type='reauthentication_oauth' and user=? and expires>?",
-		[]byte(challenge), user.UID, now())
+	// Two users may legitimately hold the same challenge now that it is not a
+	// key; the user filter is what makes each take its own row.
+	row, _ := ceremony_take("id, data", "challenge=? and type='reauthentication_oauth' and user=?", []byte(challenge), user.UID)
 	if row == nil {
 		return sl.None, nil
 	}
-	// Two users may legitimately hold the same challenge now that it is not a
-	// key; the user filter above is what makes each read its own row.
-	db.exec("delete from ceremonies where id=?", as_string(row["id"]))
 
 	var result map[string]any
 	if err := json.Unmarshal([]byte(row["data"].(string)), &result); err != nil {
@@ -2216,16 +2211,13 @@ func web_oauth_exchange(c *gin.Context) {
 		return
 	}
 
-	db := db_open("db/sessions.db")
-	row, _ := db.row("select challenge, data from ceremonies where id=? and type='oauth_exchange' and expires>?",
-		body.Code, now())
+	// Single-use: consume the row whether or not the verifier matches, so a
+	// brute-force search of verifiers can't try multiple times.
+	row, _ := ceremony_take("challenge, data", "id=? and type='oauth_exchange'", body.Code)
 	if row == nil {
 		respond_error(c, http.StatusNotFound, "exchange_invalid", "errors.exchange_invalid", nil)
 		return
 	}
-	// Single-use: consume the row whether or not the verifier matches, so a
-	// brute-force search of verifiers can't try multiple times.
-	db.exec("delete from ceremonies where id=?", body.Code)
 
 	// db.row() converts []byte columns to string, so the BLOB challenge column
 	// arrives as a string here, not a []byte. Reading it as a string keeps us

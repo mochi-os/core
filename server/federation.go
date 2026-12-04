@@ -1301,7 +1301,8 @@ func (federation_log) Write(line []byte) (int, error) {
 
 // federation_manager starts a worker for every destination with events
 // waiting at startup; federation_send starts the rest. Each day what waited
-// past its time for the key store's devices goes (keyring.go).
+// past its time for the key store's devices goes (keyring.go), and the
+// sign-in server's registrations that hold no token (client_sweep).
 func federation_manager() {
 	logrus.SetOutput(federation_log{})
 	logrus.SetLevel(logrus.WarnLevel)
@@ -1315,6 +1316,7 @@ func federation_manager() {
 	go func() {
 		for range time.Tick(24 * time.Hour) {
 			keyring_prune()
+			client_sweep()
 		}
 	}()
 	go func() {

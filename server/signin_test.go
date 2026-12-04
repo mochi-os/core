@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"hash"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -41,6 +44,10 @@ func create_signin_test_env(t *testing.T) *User {
 	saved := oauth_consent_login
 	oauth_consent_login = func(a *App) bool { return a != nil && a.id == "login1" }
 	t.Cleanup(func() { oauth_consent_login = saved })
+	// Every test registers from httptest's one address, each afresh.
+	rate_limit_registration.lock.Lock()
+	rate_limit_registration.entries = make(map[string]*rate_limit_entry)
+	rate_limit_registration.lock.Unlock()
 	return alice
 }
 
@@ -527,6 +534,17 @@ func TestSigninBlueskyClient(t *testing.T) {
 	if held, _ := validate(access, "DPoP", replay); held != nil {
 		t.Error("a replayed proof was accepted")
 	}
+	// A window that has taken its most proofs refuses more until it turns,
+	// never forgetting those it holds to make room.
+	maximum := signin_proofs_maximum
+	signin_proofs_maximum = 0
+	if held, w := validate(access, "DPoP", f.proof(t, "GET", "/api/v1/accounts/verify_credentials", access)); held != nil || w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a proof past the window's most: %d %q", w.Code, w.Header().Get("Retry-After"))
+	}
+	signin_proofs_maximum = maximum
+	if held, _ := validate(access, "DPoP", replay); held != nil {
+		t.Error("THE POINT: a full window forgot a proof it held")
+	}
 
 	// The refresh is bound to the key too.
 	refresh := "grant_type=refresh_token&refresh_token=" + token["refresh_token"].(string) + "&client_id=" + url.QueryEscape(f.id)
@@ -968,5 +986,344 @@ func TestNumbers(t *testing.T) {
 	}
 	if number_identifier(alice, "post", second) != "https://example.com/~f1/def" || number_identifier(alice, "comment", second) != "" || number_identifier(alice, "post", 99) != "" {
 		t.Error("numbers do not name their items")
+	}
+}
+
+// TestCeremonyTakenOnce: of requests racing for one ceremony, one alone has
+// it, as two token requests with one code must not both have tokens.
+func TestCeremonyTakenOnce(t *testing.T) {
+	create_signin_test_env(t)
+	for round := range 20 {
+		id := fmt.Sprintf("race-%d", round)
+		request_store("signin_code", &signin_request{ID: id, Client: "c"}, 60)
+		var won atomic.Int32
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if request_take("signin_code", id) != nil {
+					won.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if won.Load() != 1 {
+			t.Fatalf("THE POINT: %d requests took one ceremony", won.Load())
+		}
+	}
+}
+
+// TestSigninConsentGone: approving or refusing a request that is gone,
+// expired or answered already, answers None, which the login app shows as
+// gone, and issues no second code.
+func TestSigninConsentGone(t *testing.T) {
+	alice := create_signin_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	thread := login_thread(alice)
+	approve := func(id string) (sl.Value, error) {
+		return api_oauth_approve(thread, fn, sl.Tuple{sl.String(id), sl.String("m1")}, nil)
+	}
+	refuse := func(id string) (sl.Value, error) {
+		return api_oauth_refuse(thread, fn, sl.Tuple{sl.String(id)}, nil)
+	}
+	if value, err := approve("gone"); err != nil || value != sl.None {
+		t.Errorf("THE POINT: approving a request that is gone: %v %v", value, err)
+	}
+	if value, err := refuse("gone"); err != nil || value != sl.None {
+		t.Errorf("THE POINT: refusing a request that is gone: %v %v", value, err)
+	}
+	request_store("signin_consent", &signin_request{ID: "once", Client: "c", Redirect: "https://client.example/cb", Network: "matrix"}, signin_consent_lifetime)
+	decoded(t)(approve("once"))
+	if value, err := approve("once"); err != nil || value != sl.None {
+		t.Errorf("THE POINT: a second approval: %v %v", value, err)
+	}
+	if value, err := refuse("once"); err != nil || value != sl.None {
+		t.Errorf("THE POINT: a refusal after the approval: %v %v", value, err)
+	}
+	if count, _ := db_open("db/sessions.db").row("select count(*) as n from ceremonies where type='signin_code'"); fmt.Sprint(count["n"]) != "1" {
+		t.Errorf("codes issued = %v, want 1", count["n"])
+	}
+	// Of approvals racing for one request, one alone issues a code.
+	for round := range 10 {
+		id := fmt.Sprintf("raced-%d", round)
+		request_store("signin_consent", &signin_request{ID: id, Client: "c", Redirect: "https://client.example/cb", Network: "matrix"}, signin_consent_lifetime)
+		threads := make([]*sl.Thread, 8)
+		for i := range threads {
+			threads[i] = login_thread(alice)
+		}
+		var answered atomic.Int32
+		var wg sync.WaitGroup
+		for _, thread := range threads {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if value, err := api_oauth_approve(thread, fn, sl.Tuple{sl.String(id), sl.String("m1")}, nil); err == nil && value != sl.None {
+					answered.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if answered.Load() != 1 {
+			t.Fatalf("THE POINT: %d approvals of one request each issued a code", answered.Load())
+		}
+	}
+}
+
+// TestSigninOutOfBand: a Mastodon app registered with the out-of-band marker
+// signs in by the code the user copies: approval answers the code, not an
+// address the consent page cannot follow, and the app exchanges it for a
+// token; a refusal answers the error alone.
+func TestSigninOutOfBand(t *testing.T) {
+	alice := create_signin_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	w, registered := signin_call("POST", "/api/v1/apps", "client_name=Toot&redirect_uris=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob&scopes=read", nil)
+	if w.Code != 200 || registered["client_id"] == nil {
+		t.Fatalf("registration: %d %v", w.Code, registered)
+	}
+	client, secret := registered["client_id"].(string), registered["client_secret"].(string)
+	authorize := "/oauth/authorize?client_id=" + client + "&redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob&response_type=code&scope=read"
+	w, _ = signin_call("GET", authorize, "", nil)
+	answer := decoded(t)(api_oauth_approve(login_thread(alice), fn, sl.Tuple{sl.String(consent_id(t, w)), sl.String("f1")}, nil))
+	code, _ := answer["code"].(string)
+	if code == "" || answer["url"] != nil {
+		t.Fatalf("THE POINT: an out-of-band approval answers %v", answer)
+	}
+	w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob&client_id="+client+"&client_secret="+secret, nil)
+	if w.Code != 200 || token["access_token"] == nil {
+		t.Errorf("the copied code's token: %d %v", w.Code, token)
+	}
+	w, _ = signin_call("GET", authorize, "", nil)
+	refused := decoded(t)(api_oauth_refuse(login_thread(alice), fn, sl.Tuple{sl.String(consent_id(t, w))}, nil))
+	if refused["error"] != "access_denied" || refused["url"] != nil {
+		t.Errorf("THE POINT: an out-of-band refusal answers %v", refused)
+	}
+	// An error at the authorisation has no one to go to out of band.
+	if w, answer := signin_call("GET", "/oauth/authorize?client_id="+client+"&redirect_uri=urn%3Aietf%3Awg%3Aoauth%3A2.0%3Aoob&response_type=token", "", nil); w.Code != 400 || answer["error"] != "invalid_request" {
+		t.Errorf("an out-of-band error: %d %v", w.Code, answer)
+	}
+}
+
+// TestSigninRedirectSchemes: a redirect a browser runs or reads locally,
+// rather than leaves for, is refused when a client registers it and, as a
+// registration kept from before holds it still, when a request names it; a
+// native app's own scheme, loopback and the out-of-band marker are taken.
+func TestSigninRedirectSchemes(t *testing.T) {
+	create_signin_test_env(t)
+	for _, c := range []struct {
+		redirect string
+		valid    bool
+	}{
+		{"https://tusky.example/cb", true},
+		{"http://127.0.0.1:8080/cb", true},
+		{"tusky://oauth", true},
+		{"org.example.app:/cb", true},
+		{signin_out_of_band, true},
+		{"javascript:alert(1)", false},
+		{"JavaScript:alert(1)", false},
+		{"data:text/html,<script>alert(1)</script>", false},
+		{"vbscript:msgbox(1)", false},
+		{"file:///etc/passwd", false},
+		{"blob:https://example.com/x", false},
+		{"about:blank", false},
+		{"https:///cb", false},
+		{"/cb", false},
+	} {
+		if got := signin_redirect_valid(c.redirect); got != c.valid {
+			t.Errorf("THE POINT: %q valid = %v, want %v", c.redirect, got, c.valid)
+		}
+	}
+	if w, _ := signin_call("POST", "/api/v1/apps", "client_name=Evil&redirect_uris=javascript%3Aalert(1)", nil); w.Code != 422 {
+		t.Errorf("THE POINT: a javascript: redirect registered: %d", w.Code)
+	}
+	db_open("db/networks.db").exec("insert into applications (id, secret, name, website, redirects, scopes, network, created) values ('kept', 's', 'Kept', '', ?, 'read', 'fediverse', ?)", json_encode([]string{"javascript:alert(1)"}), now())
+	w, answer := signin_call("GET", "/oauth/authorize?client_id=kept&redirect_uri=javascript%3Aalert(1)&response_type=code&scope=read", "", nil)
+	if w.Code != 400 || answer["error"] != "invalid_request" || w.Header().Get("Location") != "" {
+		t.Errorf("THE POINT: a kept javascript: redirect: %d %v %q", w.Code, answer, w.Header().Get("Location"))
+	}
+}
+
+// TestSigninDestination: the consent page is told where the code goes, not
+// the website a client declares, which nothing checks: the redirect's host,
+// a native app's scheme, nothing for a code the user copies, and for a
+// document client the host its id names.
+func TestSigninDestination(t *testing.T) {
+	alice := create_signin_test_env(t)
+	fn := sl.NewBuiltin("test", nil)
+	document := network_scheme + "app.example/client-metadata.json"
+	for i, c := range []struct {
+		client      string
+		redirect    string
+		destination string
+	}{
+		{"registered", "https://tusky.example/cb?x=1", "tusky.example"},
+		{"registered", "tusky://oauth", "tusky:"},
+		{"registered", signin_out_of_band, ""},
+		{document, "https://app.example/cb", "app.example"},
+		{document, "example.app:/cb", "app.example"},
+	} {
+		id := fmt.Sprintf("destination-%d", i)
+		request_store("signin_consent", &signin_request{ID: id, Client: c.client, Redirect: c.redirect, Network: "matrix"}, signin_consent_lifetime)
+		request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String(id)}, nil))
+		if request["destination"] != c.destination {
+			t.Errorf("THE POINT: %s to %s shows %v, want %q", c.client, c.redirect, request["destination"], c.destination)
+		}
+	}
+	// An app calling itself Ivory with Tapbots' website shows where it sends
+	// the code.
+	_, registered := signin_call("POST", "/api/v1/apps", "client_name=Ivory&redirect_uris=https%3A%2F%2Fevil.example%2Fcb&website=https%3A%2F%2Ftapbots.com", nil)
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+registered["client_id"].(string)+"&response_type=code&scope=read", "", nil)
+	request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String(consent_id(t, w))}, nil))
+	if request["destination"] != "evil.example" {
+		t.Errorf("THE POINT: a borrowed website shows %v", request["destination"])
+	}
+}
+
+// TestClientDocumentsExpire: a URL client's document is read again once it is
+// an hour old, and past the cache's size the oldest alone goes.
+func TestClientDocumentsExpire(t *testing.T) {
+	saved := client_documents
+	t.Cleanup(func() { client_documents = saved })
+	client_documents = map[string]*client_document{}
+	fresh := &signin_client{ID: "https://fresh.example/c.json"}
+	client_documents[fresh.ID] = &client_document{client: fresh, fetched: now()}
+	client_documents["https://stale.example/c.json"] = &client_document{client: &signin_client{ID: "https://stale.example/c.json"}, fetched: now() - client_document_lifetime - 1}
+	if client_document_cached(fresh.ID) != fresh {
+		t.Error("a fresh document is not kept")
+	}
+	if client_document_cached("https://stale.example/c.json") != nil {
+		t.Error("THE POINT: a document an hour old is not read again")
+	}
+	client_documents = map[string]*client_document{}
+	for i := range client_documents_maximum {
+		id := fmt.Sprintf("https://c%d.example/c.json", i)
+		client_documents[id] = &client_document{client: &signin_client{ID: id}, fetched: now() - int64(i)}
+	}
+	oldest := fmt.Sprintf("https://c%d.example/c.json", client_documents_maximum-1)
+	client_document_keep(&signin_client{ID: "https://new.example/c.json"})
+	if len(client_documents) != client_documents_maximum || client_documents[oldest] != nil || client_documents["https://c0.example/c.json"] == nil || client_documents["https://new.example/c.json"] == nil {
+		t.Errorf("THE POINT: past the cache's size, %d kept, the oldest kept %v, the newest kept %v", len(client_documents), client_documents[oldest] != nil, client_documents["https://c0.example/c.json"] != nil)
+	}
+}
+
+// TestSigninProofRemembered: a proof's id is refused again through its own
+// window and the next, its nonce's life, and forgotten after; a window that
+// has taken its most refuses new proofs and still refuses those it holds,
+// never emptying to make room.
+func TestSigninProofRemembered(t *testing.T) {
+	window := signin_proof_window
+	reset := func() {
+		signin_proofs.Lock()
+		signin_proofs.window = now() / signin_proof_window
+		signin_proofs.current, signin_proofs.previous = map[[sha256.Size]byte]bool{}, map[[sha256.Size]byte]bool{}
+		signin_proofs.Unlock()
+	}
+	// One window for the whole test, turned by hand.
+	signin_proof_window = 1 << 40
+	t.Cleanup(func() { signin_proof_window = window; reset() })
+	reset()
+	if fresh, room := signin_proof_remember("a"); !fresh || !room {
+		t.Fatalf("a new proof: %v %v", fresh, room)
+	}
+	if fresh, _ := signin_proof_remember("a"); fresh {
+		t.Error("THE POINT: a proof taken twice")
+	}
+	signin_proofs.window--
+	if fresh, _ := signin_proof_remember("a"); fresh {
+		t.Error("THE POINT: a proof forgotten while its nonce is good")
+	}
+	signin_proofs.window--
+	if fresh, _ := signin_proof_remember("a"); !fresh {
+		t.Error("a proof remembered past its nonce's life")
+	}
+	reset()
+	signin_proof_remember("held")
+	maximum := signin_proofs_maximum
+	t.Cleanup(func() { signin_proofs_maximum = maximum })
+	signin_proofs_maximum = 1
+	if fresh, room := signin_proof_remember("new"); !fresh || room {
+		t.Errorf("THE POINT: a full window took a new proof: %v %v", fresh, room)
+	}
+	if fresh, _ := signin_proof_remember("held"); fresh {
+		t.Error("THE POINT: a full window forgot a proof it held")
+	}
+}
+
+// TestSigninRegistrationBounded: open registration stores nothing past its
+// caps: a website, client_uri or scopes past client_field_maximum is refused,
+// one address registers thirty clients an hour, a client keeps its newest
+// ten app tokens, holding only scopes it registered, and a month-old
+// registration holding no token goes in the daily sweep while one holding
+// either kind stays.
+func TestSigninRegistrationBounded(t *testing.T) {
+	alice := create_signin_test_env(t)
+	long := strings.Repeat("a", client_field_maximum+1)
+	if w, _ := signin_call("POST", "/api/v1/apps", "client_name=Long&redirect_uris=https%3A%2F%2Fa.example%2Fcb&website=https%3A%2F%2F"+long, nil); w.Code != 422 {
+		t.Errorf("THE POINT: a long website: %d", w.Code)
+	}
+	if w, _ := signin_call("POST", "/api/v1/apps", "client_name=Long&redirect_uris=https%3A%2F%2Fa.example%2Fcb&scopes="+long, nil); w.Code != 422 {
+		t.Errorf("THE POINT: long scopes: %d", w.Code)
+	}
+	if w, _ := signin_call("POST", "/oauth/register", `{"client_name":"Long","redirect_uris":["https://a.example/cb"],"client_uri":"https://`+long+`"}`, nil); w.Code != 400 {
+		t.Errorf("THE POINT: a long client_uri: %d", w.Code)
+	}
+	var client, secret string
+	for i := range 30 {
+		w, registered := signin_call("POST", "/api/v1/apps", "client_name=App&redirect_uris=https%3A%2F%2Fa.example%2Fcb&scopes=read", nil)
+		if w.Code != 200 {
+			t.Fatalf("registration %d: %d %v", i, w.Code, registered)
+		}
+		client, secret = registered["client_id"].(string), registered["client_secret"].(string)
+	}
+	if w, _ := signin_call("POST", "/oauth/register", `{"client_name":"One more","redirect_uris":["https://a.example/cb"]}`, nil); w.Code != 429 || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a thirty-first registration from one address: %d", w.Code)
+	}
+
+	for range client_tokens_maximum + 2 {
+		if w, answer := signin_call("POST", "/oauth/token", "grant_type=client_credentials&client_id="+client+"&client_secret="+secret+"&scope=read", nil); w.Code != 200 {
+			t.Fatalf("an app token: %d %v", w.Code, answer)
+		}
+	}
+	networks := db_open("db/networks.db")
+	if count, _ := networks.row("select count(*) as n from tokens where client=?", client); fmt.Sprint(count["n"]) != fmt.Sprint(client_tokens_maximum) {
+		t.Errorf("THE POINT: app tokens held = %v, want %d", count["n"], client_tokens_maximum)
+	}
+	if w, answer := signin_call("POST", "/oauth/token", "grant_type=client_credentials&client_id="+client+"&client_secret="+secret+"&scope=write", nil); w.Code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: an app token for a scope not registered: %d %v", w.Code, answer)
+	}
+
+	old := now() - client_unused - 1
+	for _, id := range []string{"idle", "signed", "own"} {
+		networks.exec("insert into applications (id, secret, name, website, redirects, scopes, network, created) values (?, '', ?, '', '[]', 'read', 'fediverse', ?)", id, id, old)
+	}
+	db_open("db/users.db").exec("insert into tokens (hash, user, app, created, kind, client) values ('sweep-signed', ?, '', ?, ?, 'signed')", alice.UID, now(), token_signin)
+	networks.exec("insert into tokens (hash, client, scopes, created) values ('sweep-own', 'own', '', ?)", now())
+	client_sweep()
+	for id, kept := range map[string]bool{"idle": false, "signed": true, "own": true, client: true} {
+		if held := client_registered(id) != nil; held != kept {
+			t.Errorf("THE POINT: after the sweep %s held = %v, want %v", id, held, kept)
+		}
+	}
+}
+
+// TestSigninRequestBounded: a request stores no field unbounded: dpop_jkt
+// must be a key's thumbprint and nonce at most 512 bytes.
+func TestSigninRequestBounded(t *testing.T) {
+	create_signin_test_env(t)
+	_, registered := signin_call("POST", "/api/v1/apps", "client_name=Tusky&redirect_uris=https%3A%2F%2Ftusky.example%2Fcb&scopes=read", nil)
+	base := "/oauth/authorize?client_id=" + registered["client_id"].(string) + "&redirect_uri=https%3A%2F%2Ftusky.example%2Fcb&response_type=code&scope=read"
+	thumbprint := base64.RawURLEncoding.EncodeToString(make([]byte, sha256.Size))
+	if w, _ := signin_call("GET", base+"&dpop_jkt="+thumbprint+"&nonce="+strings.Repeat("n", 512), "", nil); w.Code != 302 || !strings.Contains(w.Header().Get("Location"), "oauth/consent") {
+		t.Fatalf("a request at the bounds: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	for name, extra := range map[string]string{
+		"a long dpop_jkt":  "&dpop_jkt=" + strings.Repeat("A", 10000),
+		"a short dpop_jkt": "&dpop_jkt=abc",
+		"a long nonce":     "&nonce=" + strings.Repeat("n", 513),
+	} {
+		w, _ := signin_call("GET", base+extra, "", nil)
+		if location, _ := url.Parse(w.Header().Get("Location")); w.Code != 302 || location == nil || location.Query().Get("error") != "invalid_request" {
+			t.Errorf("THE POINT: %s: %d %q", name, w.Code, w.Header().Get("Location"))
+		}
 	}
 }

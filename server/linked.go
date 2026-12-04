@@ -889,12 +889,10 @@ func network_login_apply(c *gin.Context, user *User) {
 		return
 	}
 	network_login_unset(c)
-	sessions := db_open("db/sessions.db")
-	row, _ := sessions.row("select data from ceremonies where id=? and type='network_login' and expires>?", id, now())
+	row, _ := ceremony_take("data", "id=? and type='network_login'", id)
 	if row == nil {
 		return
 	}
-	sessions.exec("delete from ceremonies where id=?", id)
 	var pending struct {
 		Kind    string         `json:"kind"`
 		Subject string         `json:"subject"`

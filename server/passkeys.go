@@ -239,10 +239,8 @@ func web_passkey_login_finish(c *gin.Context) {
 		return
 	}
 
-	// Load ceremony session
-	db := db_open("db/sessions.db")
-	row, err := db.row("select data from ceremonies where id=? and type='login' and expires>?",
-		input.Ceremony, now())
+	// Take the ceremony session, used once
+	row, err := ceremony_take("data", "id=? and type='login'", input.Ceremony)
 	if err != nil {
 		warn("Passkey login ceremony not read: %v", err)
 		respond_error(c, http.StatusInternalServerError, "webauthn_error", "errors.webauthn_error", nil)
@@ -252,9 +250,6 @@ func web_passkey_login_finish(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "ceremony_expired", "errors.ceremony_expired", nil)
 		return
 	}
-
-	// Delete ceremony session
-	db.exec("delete from ceremonies where id=?", input.Ceremony)
 
 	var session webauthn.SessionData
 	if err := json.Unmarshal([]byte(row["data"].(string)), &session); err != nil {
@@ -463,9 +458,7 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 		return sl_error(fn, "invalid assertion")
 	}
 
-	db := db_open("db/sessions.db")
-	row, err := db.row("select data from ceremonies where id=? and type='reauthentication' and user=? and expires>?",
-		ceremony, user.UID, now())
+	row, err := ceremony_take("data", "id=? and type='reauthentication' and user=?", ceremony, user.UID)
 	if err != nil {
 		return sl_error(fn, "ceremony not read: %v", err)
 	}
@@ -474,7 +467,6 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 		// again, and nothing broke.
 		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
-	db.exec("delete from ceremonies where id=?", ceremony)
 
 	var session webauthn.SessionData
 	if err := json.Unmarshal([]byte(row["data"].(string)), &session); err != nil {
@@ -651,10 +643,8 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 		name, _ = sl.AsString(args[2])
 	}
 
-	// Load ceremony session
-	db := db_open("db/sessions.db")
-	row, err := db.row("select data from ceremonies where id=? and type='register' and user=? and expires>?",
-		ceremony, user.UID, now())
+	// Take the ceremony session, used once
+	row, err := ceremony_take("data", "id=? and type='register' and user=?", ceremony, user.UID)
 	if err != nil {
 		return sl_error(fn, "ceremony not read: %v", err)
 	}
@@ -663,9 +653,6 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 		// again, and nothing broke.
 		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.passkey_expired", nil))
 	}
-
-	// Delete ceremony session
-	db.exec("delete from ceremonies where id=?", ceremony)
 
 	var session webauthn.SessionData
 	if err := json.Unmarshal([]byte(row["data"].(string)), &session); err != nil {

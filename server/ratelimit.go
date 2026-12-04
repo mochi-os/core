@@ -1298,6 +1298,7 @@ func ratelimit_sweep() {
 	network_disowns.cleanup()
 	rate_limit_webmention.cleanup()
 	rate_limit_websub.cleanup()
+	rate_limit_registration.cleanup()
 	rate_limit_world_publish.cleanup()
 	rate_limit_world_gossip.cleanup()
 	rate_limit_world_inbound.cleanup()

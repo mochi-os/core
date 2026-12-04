@@ -305,24 +305,82 @@ func client_store(name string, website string, redirects []string, scopes string
 // client_name_maximum bounds what a client may call itself.
 const client_name_maximum = 100
 
-// signin_redirects_valid checks a client's redirect URIs: absolute, with a
-// scheme, and not naming this server's own paths. A native app's custom
-// scheme is allowed, as is Mastodon's out-of-band marker.
+// client_field_maximum bounds a client's website and scopes, and the scopes
+// asked of a token, as registration is open to anyone.
+const client_field_maximum = 1024
+
+// rate_limit_registration bounds the clients one address registers: thirty an
+// hour, many apps signing in from one office between them.
+var rate_limit_registration = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 30, window: 3600}
+
+// client_registration_allowed answers whether an address may register a
+// client now, writing the refusal when not.
+func client_registration_allowed(c *gin.Context) bool {
+	if rate_limit_registration.allow(rate_limit_client_key(c)) {
+		return true
+	}
+	c.Header("Retry-After", strconv.Itoa(rate_limit_registration.retry(rate_limit_client_key(c))))
+	signin_fail(c, http.StatusTooManyRequests, "too_many_requests", "too many registrations from this address")
+	return false
+}
+
+// client_unused is how long a registration may hold no token before it goes.
+var client_unused int64 = 30 * 86400
+
+// client_tokens_maximum bounds the app tokens one client holds, the oldest
+// going as it asks for more.
+const client_tokens_maximum = 10
+
+// client_sweep removes the registrations older than client_unused that hold
+// no token, a user's sign-in or the app's own, as Mastodon removes apps that
+// hold none: such an app registers again when it next signs someone in.
+func client_sweep() {
+	held := map[string]bool{}
+	rows, _ := db_open("db/users.db").rows("select distinct client from tokens where client!=''")
+	for _, row := range rows {
+		held[row_string(row, "client")] = true
+	}
+	networks := db_open("db/networks.db")
+	rows, _ = networks.rows("select id from applications where created<? and id not in (select client from tokens)", now()-client_unused)
+	for _, row := range rows {
+		if id := row_string(row, "id"); !held[id] {
+			networks.exec("delete from applications where id=?", id)
+		}
+	}
+}
+
+// signin_out_of_band is Mastodon's redirect for an app that takes the code
+// from the user, who copies it from the consent page.
+const signin_out_of_band = "urn:ietf:wg:oauth:2.0:oob"
+
+// signin_redirects_valid checks a client's redirect URIs (signin_redirect_valid),
+// one to ten of them.
 func signin_redirects_valid(redirects []string) bool {
 	if len(redirects) == 0 || len(redirects) > 10 {
 		return false
 	}
-	for _, r := range redirects {
-		if r == "urn:ietf:wg:oauth:2.0:oob" {
-			continue
-		}
-		u, err := url.Parse(r)
-		if err != nil || u.Scheme == "" || len(r) > 2048 || strings.ContainsAny(r, " \n\r") {
-			return false
-		}
-		if (u.Scheme == "http" || u.Scheme == "https") && u.Host == "" {
-			return false
-		}
+	return !slices.ContainsFunc(redirects, func(r string) bool { return !signin_redirect_valid(r) })
+}
+
+// signin_redirect_valid checks a redirect URI: absolute, with a scheme, and
+// not one a browser runs or reads locally rather than leaves for, since the
+// login app sends the browser there with the user's session open. A native
+// app's own scheme is allowed, as is the out-of-band marker. Checked when a
+// client registers and again when a request names the redirect, as a
+// registration kept from before holds what it held.
+func signin_redirect_valid(r string) bool {
+	if r == signin_out_of_band {
+		return true
+	}
+	u, err := url.Parse(r)
+	if err != nil || u.Scheme == "" || len(r) > 2048 || strings.ContainsAny(r, " \t\n\r") {
+		return false
+	}
+	switch u.Scheme {
+	case "javascript", "data", "vbscript", "file", "blob", "about", "filesystem":
+		return false
+	case "http", "https":
+		return u.Host != ""
 	}
 	return true
 }
@@ -358,11 +416,19 @@ func signin_register_mastodon(c *gin.Context) {
 		signin_fail(c, http.StatusUnprocessableEntity, "invalid_request", "client_name and redirect_uris are required")
 		return
 	}
-	scopes := strings.TrimSpace(body.Scopes)
+	scopes := strings.Join(strings.Fields(body.Scopes), " ")
 	if scopes == "" {
 		scopes = "read"
 	}
-	cl := client_store(name, strings.TrimSpace(body.Website), redirects, scopes, "fediverse", true)
+	website := strings.TrimSpace(body.Website)
+	if len(website) > client_field_maximum || len(scopes) > client_field_maximum {
+		signin_fail(c, http.StatusUnprocessableEntity, "invalid_request", "website or scopes is too long")
+		return
+	}
+	if !client_registration_allowed(c) {
+		return
+	}
+	cl := client_store(name, website, redirects, scopes, "fediverse", true)
 	webpush_ensure()
 	c.JSON(http.StatusOK, map[string]any{
 		"id":            cl.ID,
@@ -418,6 +484,11 @@ func signin_register(c *gin.Context) {
 		signin_fail(c, http.StatusBadRequest, "invalid_redirect_uri", "client_name and redirect_uris are required")
 		return
 	}
+	body.Scope = strings.Join(strings.Fields(body.Scope), " ")
+	if len(body.URI) > client_field_maximum || len(body.Scope) > client_field_maximum {
+		signin_fail(c, http.StatusBadRequest, "invalid_client_metadata", "client_uri or scope is too long")
+		return
+	}
 	for _, grant := range body.Grants {
 		if grant != "authorization_code" && grant != "refresh_token" {
 			signin_fail(c, http.StatusBadRequest, "invalid_client_metadata", "unsupported grant type "+grant)
@@ -427,6 +498,9 @@ func signin_register(c *gin.Context) {
 	secret := body.Method == "client_secret_basic" || body.Method == "client_secret_post"
 	if body.Method != "" && body.Method != "none" && !secret {
 		signin_fail(c, http.StatusBadRequest, "invalid_client_metadata", "unsupported token_endpoint_auth_method")
+		return
+	}
+	if !client_registration_allowed(c) {
 		return
 	}
 	network := "matrix"
@@ -457,9 +531,49 @@ func signin_register(c *gin.Context) {
 // client_document_maximum caps a client document.
 const client_document_maximum = 64 << 10
 
-// client_documents caches the documents of URL clients for an hour.
-var client_documents = map[string]*signin_client{}
+// client_documents caches the documents of URL clients for an hour
+// (client_document_lifetime), when each is fetched again: a client that
+// changes its redirects, keys or name is read anew. Past
+// client_documents_maximum the oldest goes.
+var client_documents = map[string]*client_document{}
 var client_documents_lock sync.Mutex
+
+// A client_document is a URL client as read from its document, and when.
+type client_document struct {
+	client  *signin_client
+	fetched int64
+}
+
+var client_document_lifetime int64 = 3600
+
+const client_documents_maximum = 1000
+
+// client_document_cached answers a URL client's document while it is fresh.
+func client_document_cached(id string) *signin_client {
+	client_documents_lock.Lock()
+	defer client_documents_lock.Unlock()
+	if held := client_documents[id]; held != nil && held.fetched > now()-client_document_lifetime {
+		return held.client
+	}
+	return nil
+}
+
+// client_document_keep caches a URL client's document, the oldest going to
+// make room.
+func client_document_keep(cl *signin_client) {
+	client_documents_lock.Lock()
+	defer client_documents_lock.Unlock()
+	if _, held := client_documents[cl.ID]; !held && len(client_documents) >= client_documents_maximum {
+		oldest := ""
+		for id, held := range client_documents {
+			if oldest == "" || held.fetched < client_documents[oldest].fetched {
+				oldest = id
+			}
+		}
+		delete(client_documents, oldest)
+	}
+	client_documents[cl.ID] = &client_document{client: cl, fetched: now()}
+}
 
 // client_fetch reads an AT Protocol client's document from the URL that is
 // its id: the redirects, the name, how it authenticates and its keys.
@@ -468,10 +582,7 @@ func client_fetch(c *gin.Context, id string) (*signin_client, error) {
 	if err != nil || u.Scheme+"://" != network_scheme || u.Host == "" || u.Fragment != "" || u.RawQuery != "" {
 		return nil, fmt.Errorf("a client id is an https URL")
 	}
-	client_documents_lock.Lock()
-	cached := client_documents[id]
-	client_documents_lock.Unlock()
-	if cached != nil {
+	if cached := client_document_cached(id); cached != nil {
 		return cached, nil
 	}
 	request, err := http.NewRequestWithContext(c.Request.Context(), "GET", id, nil)
@@ -523,12 +634,7 @@ func client_fetch(c *gin.Context, id string) (*signin_client, error) {
 			return nil, fmt.Errorf("the client's redirects are not on its host")
 		}
 	}
-	client_documents_lock.Lock()
-	if len(client_documents) > 1000 {
-		client_documents = map[string]*signin_client{}
-	}
-	client_documents[id] = cl
-	client_documents_lock.Unlock()
+	client_document_keep(cl)
 	return cl, nil
 }
 
@@ -685,10 +791,45 @@ func jwk_thumbprint(jwk map[string]any) string {
 // method, the URL, the time, a nonce this server gave it and, when a token is
 // sent, the token's hash. The nonce is made from the time, so it needs no
 // storage and is good for its own and the previous window; the proof's id is
-// remembered for the window against replay.
+// remembered as long against replay.
 
-var signin_proofs = map[string]int64{}
-var signin_proofs_lock sync.Mutex
+// signin_proofs holds the hashed ids of the proofs taken in this window and
+// the one before: a proof names a nonce good for its own window and the next,
+// so its id is kept that long and no longer, the older map dropped whole as a
+// window turns. A window that has taken signin_proofs_maximum refuses more
+// rather than forget any.
+var signin_proofs = struct {
+	sync.Mutex
+	window   int64
+	current  map[[sha256.Size]byte]bool
+	previous map[[sha256.Size]byte]bool
+}{current: map[[sha256.Size]byte]bool{}, previous: map[[sha256.Size]byte]bool{}}
+
+var signin_proofs_maximum = 500000
+
+// signin_proof_remember takes a proof's id: fresh says it was not taken
+// before, room that the window could keep it.
+func signin_proof_remember(jti string) (fresh bool, room bool) {
+	key := sha256.Sum256([]byte(jti))
+	signin_proofs.Lock()
+	defer signin_proofs.Unlock()
+	switch window := now() / signin_proof_window; {
+	case window == signin_proofs.window+1:
+		signin_proofs.previous, signin_proofs.current = signin_proofs.current, map[[sha256.Size]byte]bool{}
+		signin_proofs.window = window
+	case window != signin_proofs.window:
+		signin_proofs.previous, signin_proofs.current = map[[sha256.Size]byte]bool{}, map[[sha256.Size]byte]bool{}
+		signin_proofs.window = window
+	}
+	if signin_proofs.current[key] || signin_proofs.previous[key] {
+		return false, true
+	}
+	if len(signin_proofs.current) >= signin_proofs_maximum {
+		return true, false
+	}
+	signin_proofs.current[key] = true
+	return true, true
+}
 
 // signin_nonce is the current DPoP nonce, or the previous window's when
 // previous is set.
@@ -749,22 +890,16 @@ func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 			return "", false
 		}
 	}
-	signin_proofs_lock.Lock()
-	if _, seen := signin_proofs[jti]; seen {
-		signin_proofs_lock.Unlock()
+	fresh, room := signin_proof_remember(jti)
+	if !fresh {
 		signin_fail(c, http.StatusBadRequest, "invalid_dpop_proof", "the proof was already used")
 		return "", false
 	}
-	if len(signin_proofs) > 100000 {
-		signin_proofs = map[string]int64{}
+	if !room {
+		c.Header("Retry-After", strconv.FormatInt(signin_proof_window-now()%signin_proof_window, 10))
+		signin_fail(c, http.StatusServiceUnavailable, "temporarily_unavailable", "too many proofs in this window")
+		return "", false
 	}
-	signin_proofs[jti] = now()
-	for id, when := range signin_proofs {
-		if when < now()-2*signin_proof_window {
-			delete(signin_proofs, id)
-		}
-	}
-	signin_proofs_lock.Unlock()
 	return jwk_thumbprint(jwk), true
 }
 
@@ -775,14 +910,19 @@ func request_store(kind string, r *signin_request, lifetime int64) {
 	db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, ?, '', ?, ?, ?)", r.ID, kind, []byte(r.ID), json_encode(r), now()+lifetime)
 }
 
+// ceremony_take reads a ceremony and removes it in the same statement, so of
+// requests racing for one, one alone has it: the columns asked of the
+// unexpired row where matches, or nil.
+func ceremony_take(columns string, where string, values ...any) (map[string]any, error) {
+	return db_open("db/sessions.db").row("delete from ceremonies where "+where+" and expires>? returning "+columns, append(values, now())...)
+}
+
 // request_take reads and consumes a pending request of a kind, or answers nil.
 func request_take(kind string, id string) *signin_request {
-	db := db_open("db/sessions.db")
-	row, _ := db.row("select data from ceremonies where id=? and type=? and expires>?", id, kind, now())
+	row, _ := ceremony_take("data", "id=? and type=?", id, kind)
 	if row == nil {
 		return nil
 	}
-	db.exec("delete from ceremonies where id=?", id)
 	var r signin_request
 	if json.Unmarshal([]byte(row_string(row, "data")), &r) != nil || r.ID != id {
 		return nil
@@ -804,7 +944,9 @@ func request_read(kind string, id string) *signin_request {
 }
 
 // request_build reads a sign-in request's parameters against its client: the
-// redirect must be one the client registered, PKCE S256 is required of a
+// redirect must be one the client registered and still a valid one
+// (signin_redirect_valid), every stored parameter is bounded, dpop_jkt is a
+// key's thumbprint, PKCE S256 is required of a
 // public client and accepted from any, the response type is code, and a
 // Mastodon app asks only for scopes it registered, each one of them or under
 // one (signin_scopes_check), as Mastodon holds an app to them. A request that
@@ -817,6 +959,9 @@ func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signi
 	if !slices.Contains(cl.Redirects, redirect) {
 		return nil, "invalid_request", "the redirect is not one the client registered"
 	}
+	if !signin_redirect_valid(redirect) {
+		return nil, "invalid_request", "the redirect is not one a browser can be sent to"
+	}
 	if values.Get("response_type") != "code" {
 		return nil, "invalid_request", "response_type must be code"
 	}
@@ -827,8 +972,14 @@ func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signi
 	if challenge != "" && values.Get("code_challenge_method") != "S256" {
 		return nil, "invalid_request", "code_challenge_method must be S256"
 	}
-	if len(challenge) > 128 || len(values.Get("state")) > 512 || len(values.Get("scope")) > 1024 || len(values.Get("login_hint")) > 255 {
+	if len(challenge) > 128 || len(values.Get("state")) > 512 || len(values.Get("scope")) > 1024 || len(values.Get("login_hint")) > 255 || len(values.Get("nonce")) > 512 {
 		return nil, "invalid_request", "a parameter is too long"
+	}
+	// A key's thumbprint is its SHA-256 hash in base64url, 43 characters.
+	if key := values.Get("dpop_jkt"); key != "" {
+		if raw, err := base64.RawURLEncoding.DecodeString(key); err != nil || len(raw) != sha256.Size {
+			return nil, "invalid_request", "dpop_jkt is not a key's thumbprint"
+		}
 	}
 	mode, ok := signin_mode(values)
 	if !ok {
@@ -940,7 +1091,11 @@ func signin_authorize(c *gin.Context) {
 		var code, fault string
 		r, code, fault = request_build(c, cl, values)
 		if fault != "" {
-			if !slices.Contains(cl.Redirects, values.Get("redirect_uri")) || values.Get("redirect_uri") == "" {
+			// Only a redirect the client registered, and one a browser can
+			// follow, carries the error back; out of band there is no one
+			// there to read it.
+			redirect := values.Get("redirect_uri")
+			if redirect == "" || !slices.Contains(cl.Redirects, redirect) || !signin_redirect_valid(redirect) || redirect == signin_out_of_band {
 				signin_fail(c, http.StatusBadRequest, code, fault)
 				return
 			}
@@ -962,7 +1117,7 @@ func signin_redirect(redirect string, mode string, parameters map[string]string)
 			values.Set(key, value)
 		}
 	}
-	if redirect == "urn:ietf:wg:oauth:2.0:oob" {
+	if redirect == signin_out_of_band {
 		return redirect + "?" + values.Encode()
 	}
 	if mode == "fragment" {
@@ -1013,7 +1168,7 @@ func signin_writes(r *signin_request) bool {
 	return true
 }
 
-// mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), network, scope, the scopes as a list, writes (whether the client asks to post), hint (the account the client suggested), and accounts, the user's hosted accounts on the network the client may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission
+// mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), destination (where the code goes: the redirect's host, a native app's scheme, or "" for a code the user copies), network, scope, the scopes as a list, writes (whether the client asks to post), hint (the account the client suggested), and accounts, the user's hosted accounts on the network the client may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission
 func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id); err != nil {
@@ -1058,15 +1213,40 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		accounts = []map[string]any{}
 	}
 	return sl_encode(map[string]any{
-		"id":       r.ID,
-		"client":   map[string]any{"id": r.Client, "name": name, "website": website},
-		"network":  r.Network,
-		"scope":    r.Scope,
-		"scopes":   strings.Fields(r.Scope),
-		"writes":   signin_writes(r),
-		"hint":     r.Hint,
-		"accounts": accounts,
+		"id":          r.ID,
+		"client":      map[string]any{"id": r.Client, "name": name, "website": website},
+		"destination": signin_destination(r),
+		"network":     r.Network,
+		"scope":       r.Scope,
+		"scopes":      strings.Fields(r.Scope),
+		"writes":      signin_writes(r),
+		"hint":        r.Hint,
+		"accounts":    accounts,
 	}), nil
+}
+
+// signin_destination is where a request's code goes, to show the user in
+// place of the website the client declared, which nothing checks: the host a
+// document client's id names, which its document came from; else the
+// redirect's host, or a native app's scheme ("tusky:"); nothing for a code
+// the user copies out of band.
+func signin_destination(r *signin_request) string {
+	if strings.HasPrefix(r.Client, network_scheme) {
+		if u, err := url.Parse(r.Client); err == nil {
+			return u.Host
+		}
+	}
+	if r.Redirect == signin_out_of_band {
+		return ""
+	}
+	u, err := url.Parse(r.Redirect)
+	if err != nil {
+		return ""
+	}
+	if u.Scheme == "http" || u.Scheme == "https" {
+		return u.Host
+	}
+	return u.Scheme + ":"
 }
 
 // signin_client_describe names a client for the user: a registered
@@ -1077,16 +1257,14 @@ func signin_client_describe(id string) (string, string) {
 		return cl.Name, cl.Website
 	}
 	if strings.HasPrefix(id, network_scheme) {
-		client_documents_lock.Lock()
-		defer client_documents_lock.Unlock()
-		if cl := client_documents[id]; cl != nil {
+		if cl := client_document_cached(id); cl != nil {
 			return cl.Name, cl.Website
 		}
 	}
 	return id, ""
 }
 
-// mochi.oauth.approve(id, account, feed="") -> dict: Approve a sign-in for one of the user's hosted accounts on the request's network, naming the feed posts made from the client land in where the client asks to write and the account has no home feed yet (decision 42). Returns {url}, where the browser is sent: the client's redirect carrying the code. Only the login app holds the permission
+// mochi.oauth.approve(id, account, feed="") -> dict | None: Approve a sign-in for one of the user's hosted accounts on the request's network, naming the feed posts made from the client land in where the client asks to write and the account has no home feed yet (decision 42). Returns {url}, where the browser is sent: the client's redirect carrying the code; or {code}, for a client that takes the code out of band, for the user to copy into it. None for a request that is gone: expired, or already answered. Only the login app holds the permission
 func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id, account, feed string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id, "account", &account, "feed?", &feed); err != nil {
@@ -1098,7 +1276,7 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 	r := request_read("signin_consent", id)
 	if r == nil {
-		return sl_error(fn, "no such request")
+		return sl.None, nil
 	}
 	row := account_hosted_get(user, account)
 	if row == nil || row["type"] != r.Network || ((r.Network == "matrix" || r.Network == "xmpp") && hosted_identifier(user, row) == "") {
@@ -1107,21 +1285,28 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	if signin_down(row) {
 		return sl_error(fn, "the account has been taken down")
 	}
+	if feed != "" && !valid(feed, "entity") {
+		return sl_error(fn, "invalid feed")
+	}
+	// The request is answered once: of two answers racing, the one that
+	// takes it alone goes on.
+	if r = request_take("signin_consent", id); r == nil {
+		return sl.None, nil
+	}
 	if feed != "" {
-		if !valid(feed, "entity") {
-			return sl_error(fn, "invalid feed")
-		}
 		if err := db_user_brief(user, "user").account_data_set(account, map[string]any{"home": feed}); err != nil {
 			return sl_error(fn, "%v", err)
 		}
 	}
-	request_take("signin_consent", id)
 	code := &signin_request{ID: random_alphanumeric(40), Client: r.Client, Redirect: r.Redirect, Scope: r.Scope, State: r.State, Challenge: r.Challenge, Network: r.Network, Issuer: r.Issuer, Key: r.Key, Nonce: r.Nonce, Hint: user.UID + "/" + account}
 	request_store("signin_code", code, signin_code_lifetime)
+	if r.Redirect == signin_out_of_band {
+		return sl_encode(map[string]any{"code": code.ID}), nil
+	}
 	return sl_encode(map[string]any{"url": signin_redirect(r.Redirect, r.Mode, map[string]string{"code": code.ID, "state": r.State, "iss": r.Issuer})}), nil
 }
 
-// mochi.oauth.refuse(id) -> dict: Refuse a sign-in. Returns {url}, the client's redirect carrying the refusal. Only the login app holds the permission
+// mochi.oauth.refuse(id) -> dict | None: Refuse a sign-in. Returns {url}, the client's redirect carrying the refusal; or {error}, for a client that takes its answer out of band. None for a request that is gone: expired, or already answered. Only the login app holds the permission
 func api_oauth_refuse(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id); err != nil {
@@ -1132,7 +1317,10 @@ func api_oauth_refuse(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 	r := request_take("signin_consent", id)
 	if r == nil {
-		return sl_error(fn, "no such request")
+		return sl.None, nil
+	}
+	if r.Redirect == signin_out_of_band {
+		return sl_encode(map[string]any{"error": "access_denied"}), nil
 	}
 	return sl_encode(map[string]any{"url": signin_redirect(r.Redirect, r.Mode, map[string]string{"error": "access_denied", "state": r.State, "iss": r.Issuer})}), nil
 }
@@ -1364,10 +1552,22 @@ func signin_token_client(c *gin.Context, cl *signin_client) {
 		signin_fail(c, http.StatusUnauthorized, "invalid_client", "client credentials need a secret")
 		return
 	}
+	// The app's own token holds only scopes the app registered, as a
+	// sign-in's does (request_build).
+	scope := strings.Join(strings.Fields(c.PostForm("scope")), " ")
+	registered := &Token{Scopes: strings.Fields(cl.Scopes)}
+	for _, wanted := range strings.Fields(scope) {
+		if !signin_scopes_check(registered, wanted) {
+			signin_fail(c, http.StatusBadRequest, "invalid_scope", "the scope "+wanted+" is not one the app registered")
+			return
+		}
+	}
 	token := token_generate()
-	db_open("db/networks.db").exec("insert into tokens (hash, client, scopes, created) values (?, ?, ?, ?)", token_hash(token), cl.ID, c.PostForm("scope"), now())
+	db := db_open("db/networks.db")
+	db.exec("insert into tokens (hash, client, scopes, created) values (?, ?, ?, ?)", token_hash(token), cl.ID, scope, now())
+	db.exec("delete from tokens where client=? and rowid not in (select rowid from tokens where client=? order by rowid desc limit ?)", cl.ID, cl.ID, client_tokens_maximum)
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, map[string]any{"access_token": token, "token_type": "Bearer", "scope": c.PostForm("scope"), "created_at": now()})
+	c.JSON(http.StatusOK, map[string]any{"access_token": token, "token_type": "Bearer", "scope": scope, "created_at": now()})
 }
 
 // signin_revoke ends a token: an access or a refresh token of the client.

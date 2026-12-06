@@ -40,10 +40,12 @@ var api_user_passkey = sls.FromStringDict(sl.String("mochi.user.passkey"), sl.St
 // webauthn_for_origin returns a WebAuthn instance bound to the request's own
 // origin, so any address the server is reached at works without a port
 // allowlist. Never cached: the client-chosen Host header would grow the cache
-// without limit. The Mochi Android client's origin is accepted beside it: the
-// client signs only for the site of the server it is talking to (1.20 on),
-// and Credential Manager lets it use this site's passkeys because
-// assetlinks.json names it (passkey_engine).
+// without limit. The Mochi Android client's origins are accepted beside it,
+// and Credential Manager lets the client use this site's passkeys because
+// assetlinks.json names it (passkey_engine). From 1.20 the client signs only
+// for the site of the server it is talking to; clients up to 1.19 sign for any
+// site a server hands them, so another server can relay this one's ceremonies
+// through them until they update.
 func webauthn_for_origin(origin string) *webauthn.WebAuthn {
 	if origin == "" {
 		return nil
@@ -64,7 +66,7 @@ func webauthn_for_origin(origin string) *webauthn.WebAuthn {
 	instance, err := webauthn.New(&webauthn.Config{
 		RPDisplayName: "Mochi",
 		RPID:          domain,
-		RPOrigins:     []string{origin, passkey_android_origin()},
+		RPOrigins:     append([]string{origin}, passkey_android_origins()...),
 	})
 	if err != nil {
 		warn("Failed to initialize WebAuthn for %s: %v", origin, err)
@@ -74,46 +76,62 @@ func webauthn_for_origin(origin string) *webauthn.WebAuthn {
 }
 
 // passkey_android is the Mochi Android client as Credential Manager knows it:
-// its package, and the SHA-256 of the certificate every release is signed
-// with (the certificate clients/android/Makefile's sign checks for).
+// its package, and the SHA-256 of each certificate its releases are signed
+// with (the one clients/android/Makefile's sign checks for). A list, so a new
+// signing key can be added beside the old one and the old one dropped later.
 var passkey_android = struct {
-	application string
-	certificate string
-}{"org.mochios.mochi", "16df6a4b9522923cca3b06ce0dffdb377a59d38a9ea8cb50d60c51ca5b89dc8b"}
+	application  string
+	certificates []string
+}{"org.mochios.mochi", []string{"16df6a4b9522923cca3b06ce0dffdb377a59d38a9ea8cb50d60c51ca5b89dc8b"}}
 
-// passkey_android_origin is the origin the Android client's ceremonies carry:
-// android:apk-key-hash: and its certificate's SHA-256 in unpadded base64url.
-func passkey_android_origin() string {
-	digest, _ := hex.DecodeString(passkey_android.certificate)
-	return "android:apk-key-hash:" + base64.RawURLEncoding.EncodeToString(digest)
-}
-
-// passkey_android_fingerprint is the certificate's SHA-256 as assetlinks.json
-// writes it: upper-case hex bytes joined by colons.
-func passkey_android_fingerprint() string {
-	digest, _ := hex.DecodeString(passkey_android.certificate)
-	parts := make([]string, len(digest))
-	for i, b := range digest {
-		parts[i] = fmt.Sprintf("%02X", b)
+// passkey_android_origins are the origins the Android client's ceremonies
+// carry: android:apk-key-hash: and a certificate's SHA-256 in unpadded
+// base64url, one for each certificate.
+func passkey_android_origins() []string {
+	origins := make([]string, len(passkey_android.certificates))
+	for i, certificate := range passkey_android.certificates {
+		digest, _ := hex.DecodeString(certificate)
+		origins[i] = "android:apk-key-hash:" + base64.RawURLEncoding.EncodeToString(digest)
 	}
-	return strings.Join(parts, ":")
+	return origins
 }
 
-// passkey_engine answers /.well-known/assetlinks.json on every address the
-// server is reached at, saying the Android client may use the site's passkeys
-// (get_login_creds) and nothing more: no handle_all_urls, so the site's links
-// still open in the browser.
+// passkey_android_fingerprints are the certificates' SHA-256 as
+// assetlinks.json writes them: upper-case hex bytes joined by colons.
+func passkey_android_fingerprints() []string {
+	fingerprints := make([]string, len(passkey_android.certificates))
+	for i, certificate := range passkey_android.certificates {
+		digest, _ := hex.DecodeString(certificate)
+		parts := make([]string, len(digest))
+		for j, b := range digest {
+			parts[j] = fmt.Sprintf("%02X", b)
+		}
+		fingerprints[i] = strings.Join(parts, ":")
+	}
+	return fingerprints
+}
+
+// passkey_engine answers GET and HEAD for /.well-known/assetlinks.json on
+// every address the server is reached at, saying the Android client may use
+// the site's passkeys (get_login_creds) and nothing more: no handle_all_urls,
+// so the site's links still open in the browser. Any other method, or a path
+// below it, is not found.
 func passkey_engine() *engine {
 	return &engine{
 		name:     "passkeys",
 		prefixes: []string{"/.well-known/assetlinks.json"},
 		handler: func(c *gin.Context) bool {
+			method := c.Request.Method
+			if c.Request.URL.Path != "/.well-known/assetlinks.json" || (method != http.MethodGet && method != http.MethodHead) {
+				respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
+				return true
+			}
 			c.JSON(http.StatusOK, []gin.H{{
 				"relation": []string{"delegate_permission/common.get_login_creds"},
 				"target": gin.H{
 					"namespace":                "android_app",
 					"package_name":             passkey_android.application,
-					"sha256_cert_fingerprints": []string{passkey_android_fingerprint()},
+					"sha256_cert_fingerprints": passkey_android_fingerprints(),
 				},
 			}})
 			return true

@@ -50,10 +50,26 @@ func passkey_test_thread(t *testing.T) *sl.Thread {
 	return thread
 }
 
+// passkey_test_passkey is a passkey the tests' authenticator made: its key,
+// its credential id, and the signature count it last sent.
+type passkey_test_passkey struct {
+	key        *ecdsa.PrivateKey
+	identifier []byte
+	count      byte
+}
+
 // passkey_test_registration begins a registration and answers its ceremony
 // with the credential an authenticator makes for it, its client data naming
 // origin.
 func passkey_test_registration(t *testing.T, thread *sl.Thread, origin string) (string, string) {
+	t.Helper()
+	ceremony, credential, _ := passkey_test_made(t, thread, origin, "mochi.example")
+	return ceremony, credential
+}
+
+// passkey_test_made is passkey_test_registration with the site the
+// authenticator data names, and the passkey made, so a test can sign with it.
+func passkey_test_made(t *testing.T, thread *sl.Thread, origin string, site string) (string, string, *passkey_test_passkey) {
 	t.Helper()
 	begun, err := api_user_passkey_register_begin(thread, sl.NewBuiltin("mochi.user.passkey.register.begin", api_user_passkey_register_begin), nil, nil)
 	if err != nil {
@@ -79,7 +95,7 @@ func passkey_test_registration(t *testing.T, thread *sl.Thread, origin string) (
 	}
 	identifier := make([]byte, 16)
 	rand.Read(identifier)
-	party := sha256.Sum256([]byte("mochi.example"))
+	party := sha256.Sum256([]byte(site))
 	data := append(party[:], 0x45, 0, 0, 0, 0) // present, verified, attested; count 0
 	data = append(data, make([]byte, 16)...)   // no authenticator model
 	data = append(data, byte(len(identifier)>>8), byte(len(identifier)))
@@ -95,7 +111,80 @@ func passkey_test_registration(t *testing.T, thread *sl.Thread, origin string) (
 		"id": encode(identifier), "rawId": encode(identifier), "type": "public-key",
 		"response": map[string]any{"clientDataJSON": encode(client), "attestationObject": encode(attestation)},
 	})
-	return ceremony, string(credential)
+	return ceremony, string(credential), &passkey_test_passkey{key: key, identifier: identifier}
+}
+
+// passkey_test_assertion is the authenticator's answer to a sign-in or
+// step-up challenge with passkey: client data naming origin, authenticator
+// data naming site, signed with the passkey's key, for the user named. Each
+// answer counts one more signature, as a device-bound passkey does.
+func passkey_test_assertion(t *testing.T, passkey *passkey_test_passkey, challenge string, origin string, site string, user string) map[string]any {
+	t.Helper()
+	passkey.count++
+	party := sha256.Sum256([]byte(site))
+	data := append(party[:], 0x05, 0, 0, 0, passkey.count) // present, verified
+	client, _ := json.Marshal(map[string]any{"type": "webauthn.get", "challenge": challenge, "origin": origin})
+	hash := sha256.Sum256(client)
+	digest := sha256.Sum256(append(append([]byte{}, data...), hash[:]...))
+	signature, err := ecdsa.SignASN1(rand.Reader, passkey.key, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	return map[string]any{
+		"id": encode(passkey.identifier), "rawId": encode(passkey.identifier), "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON": encode(client), "authenticatorData": encode(data),
+			"signature": encode(signature), "userHandle": encode([]byte(user)),
+		},
+	}
+}
+
+// passkey_test_challenge is the challenge a ceremony was begun with.
+func passkey_test_challenge(t *testing.T, ceremony string) string {
+	t.Helper()
+	row, _ := db_open("db/sessions.db").row("select challenge from ceremonies where id=?", ceremony)
+	if row == nil {
+		t.Fatalf("no ceremony %q", ceremony)
+	}
+	return row["challenge"].(string)
+}
+
+// passkey_test_signin begins a sign-in at the site and answers it with an
+// assertion of passkey whose client data names origin and authenticator data
+// site, answering what sign-in finishes with.
+func passkey_test_signin(t *testing.T, passkey *passkey_test_passkey, origin string, site string) *httptest.ResponseRecorder {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/begin", nil)
+	web_passkey_login_begin(c)
+	var begun struct {
+		Ceremony string `json:"ceremony"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &begun); err != nil || begun.Ceremony == "" {
+		t.Fatalf("sign-in did not begin: %d %s", recorder.Code, recorder.Body.String())
+	}
+	assertion := passkey_test_assertion(t, passkey, passkey_test_challenge(t, begun.Ceremony), origin, site, "u-passkey")
+	assertion["ceremony"] = begun.Ceremony
+	body, _ := json.Marshal(assertion)
+
+	recorder = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/finish", strings.NewReader(string(body)))
+	web_passkey_login_finish(c)
+	return recorder
+}
+
+// passkey_test_kept registers a passkey from the site's own page, as a
+// browser does, and keeps it to sign with.
+func passkey_test_kept(t *testing.T, thread *sl.Thread) *passkey_test_passkey {
+	t.Helper()
+	ceremony, credential, passkey := passkey_test_made(t, thread, passkey_test_site, "mochi.example")
+	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result == sl.None {
+		t.Fatalf("CONTROL: registering the passkey from the site's page failed: %v %v", result, err)
+	}
+	return passkey
 }
 
 // passkey_test_finish answers the ceremony through register.finish.
@@ -131,6 +220,57 @@ func TestAndroidClientRegistersAPasskey(t *testing.T) {
 	}
 	if passkey_test_stored(t) != 1 {
 		t.Error("the passkey was not stored")
+	}
+}
+
+// A passkey registered from the site's page signs in through the Android
+// client, and confirms it is the user. The fixture's user also has an
+// authenticator, so the passkey is the first of two factors: the sign-in
+// answers a partial session waiting for the second.
+func TestAndroidClientSignsInAndStepsUpWithAPasskey(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	passkey := passkey_test_kept(t, thread)
+
+	answer := passkey_test_signin(t, passkey, passkey_test_android, "mochi.example")
+	var signed struct {
+		Factor  bool   `json:"mfa"`
+		Partial string `json:"partial"`
+	}
+	json.Unmarshal(answer.Body.Bytes(), &signed)
+	if answer.Code != http.StatusOK || !signed.Factor || signed.Partial == "" {
+		t.Errorf("THE POINT: a sign-in from the Android client answered %d %s, want the passkey factor accepted", answer.Code, answer.Body.String())
+	}
+
+	step := passkey_test_begin(t, thread)
+	assertion, _ := json.Marshal(passkey_test_assertion(t, passkey, passkey_test_challenge(t, step), passkey_test_android, "mochi.example", "u-passkey"))
+	if result, err := passkey_test_verify(thread, step, string(assertion)); err != nil || result == sl.None {
+		t.Errorf("THE POINT: a step-up from the Android client was refused: %v %v", result, err)
+	}
+}
+
+// The Android client's origin is not tied to a site, so the authenticator
+// data's site is what ties its ceremony to this server: a ceremony for
+// another site is refused whoever's origin it names.
+func TestAndroidCeremonyForAnotherSiteIsRefused(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	ceremony, credential, _ := passkey_test_made(t, thread, passkey_test_android, "elsewhere.example")
+	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result != sl.None {
+		t.Errorf("THE POINT: a registration for another site was not refused: %v %v", result, err)
+	}
+	if passkey_test_stored(t) != 0 {
+		t.Error("a passkey for another site was stored")
+	}
+
+	passkey := passkey_test_kept(t, thread)
+	if answer := passkey_test_signin(t, passkey, passkey_test_android, "elsewhere.example"); answer.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: a sign-in for another site answered %d, want 401", answer.Code)
+	}
+	step := passkey_test_begin(t, thread)
+	assertion, _ := json.Marshal(passkey_test_assertion(t, passkey, passkey_test_challenge(t, step), passkey_test_android, "elsewhere.example", "u-passkey"))
+	if result, err := passkey_test_verify(thread, step, string(assertion)); err != nil || result != sl.None {
+		t.Errorf("THE POINT: a step-up for another site was not refused: %v %v", result, err)
 	}
 }
 
@@ -205,6 +345,26 @@ func TestAssetLinksNameTheAndroidClient(t *testing.T) {
 		}
 		if len(link.Target.Fingerprints) != 1 || link.Target.Fingerprints[0] != passkey_test_fingerprint {
 			t.Errorf("%s: certificates %v, want the release certificate alone", host, link.Target.Fingerprints)
+		}
+	}
+
+	// Only a GET or HEAD of the path itself is answered; anything else is not
+	// found, rather than handed on to the home page.
+	load_core_labels()
+	for _, probe := range []struct {
+		method, path string
+		status       int
+	}{
+		{"HEAD", "/.well-known/assetlinks.json", http.StatusOK},
+		{"POST", "/.well-known/assetlinks.json", http.StatusNotFound},
+		{"PUT", "/.well-known/assetlinks.json", http.StatusNotFound},
+		{"GET", "/.well-known/assetlinks.json/other", http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(probe.method, "https://mochi.example"+probe.path, nil)
+		if !engine_route(c) || w.Code != probe.status {
+			t.Errorf("%s %s answered %d, want %d from the engine", probe.method, probe.path, w.Code, probe.status)
 		}
 	}
 

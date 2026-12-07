@@ -116,7 +116,7 @@ func TestVerifiersRefuseAnOperatorDisabledMethod(t *testing.T) {
 		t.Error("THE POINT: an OAuth step-up counted with OAuth switched off")
 	}
 	setting_set("auth_passkey", "disabled")
-	thread.SetLocal("origin", "http://example.com")
+	thread.SetLocal("origin", "http://localhost:8081")
 	result, err = api_user_passkey_verify_finish(thread, sl.NewBuiltin("mochi.user.passkey.verify.finish", api_user_passkey_verify_finish), sl.Tuple{sl.String("ceremony"), sl.String("{}")}, nil)
 	if err != nil || result != sl.None {
 		t.Errorf("THE POINT: a passkey step-up went on with passkeys switched off: %v %v", result, err)

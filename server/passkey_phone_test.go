@@ -47,6 +47,7 @@ func passkey_test_thread(t *testing.T) *sl.Thread {
 	user := guessing_env(t, "u-passkey", "passkey@example.com")
 	thread := create_test_thread(user, create_internal_app("settings"))
 	thread.SetLocal("origin", passkey_test_site)
+	passkey_host_registered(t, "mochi.example", true)
 	return thread
 }
 

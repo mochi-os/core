@@ -2,9 +2,9 @@
 // host is the ceremony's site, and an authenticator signs for whichever site
 // the page asking names, so the next owner of a custom domain that lapsed
 // could point it back at the server, ask the user for that site's passkey on
-// a page of their own, and sign in here as the user. A server with a domain
-// of its own refuses every ceremony, begun or finished, on any host but that
-// domain, its verified domains and loopback; a server with none refuses none.
+// a page of their own, and sign in here as the user. Every ceremony, begun or
+// finished, is refused on any host but a domain the server routes and
+// loopback; the configured [web] domain is no exception.
 //
 // Copyright © 2026 Mochisoft OU
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -25,7 +25,7 @@ import (
 	sl "go.starlark.net/starlark"
 )
 
-// passkey_host_domain gives the server domain as its own for the test.
+// passkey_host_domain sets the configured [web] domain for the test.
 func passkey_host_domain(t *testing.T, domain string) {
 	t.Helper()
 	saved := server_domain_name
@@ -122,7 +122,6 @@ func passkey_host_registration(thread *sl.Thread) error {
 func TestPasskeyCeremoniesOnALapsedDomainAreRefused(t *testing.T) {
 	load_core_labels()
 	thread := passkey_test_thread(t)
-	passkey_host_domain(t, "mochi.example")
 	passkey_host_registered(t, "lapsed.example", true)
 	const lapsed = "https://lapsed.example"
 	thread.SetLocal("origin", lapsed)
@@ -165,14 +164,13 @@ func TestPasskeyCeremoniesOnALapsedDomainAreRefused(t *testing.T) {
 	}
 }
 
-// Which hosts a server with a domain of its own runs ceremonies on: its
-// domain at any port, a verified domain and loopback; not another host, a
-// domain it has not verified, or an address it is reached at.
+// Which hosts a server runs ceremonies on: a verified domain (mochi.example,
+// which passkey_test_thread registers) at any port and in any case, and
+// loopback; not another host, a domain it has not verified, or an address it
+// is reached at.
 func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 	load_core_labels()
 	thread := passkey_test_thread(t)
-	passkey_host_domain(t, "Mochi.example")
-	passkey_host_registered(t, "custom.example", true)
 	passkey_host_registered(t, "pending.example", false)
 
 	for _, test := range []struct {
@@ -180,8 +178,7 @@ func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 		served bool
 	}{
 		{"https://mochi.example", true},
-		{"https://mochi.example:8443", true},
-		{"https://custom.example", true},
+		{"https://Mochi.example:8443", true},
 		{"http://localhost:8081", true},
 		{"http://127.0.0.1:8081", true},
 		{"http://[::1]:8081", true},
@@ -212,7 +209,6 @@ func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 func TestPasskeyCeremoniesFollowTheDomainVerificationSetting(t *testing.T) {
 	load_core_labels()
 	thread := passkey_test_thread(t)
-	passkey_host_domain(t, "mochi.example")
 	passkey_host_registered(t, "pending.example", false)
 	saved := setting_effective("domains_verification")
 	t.Cleanup(func() { setting_set("domains_verification", saved) })
@@ -235,20 +231,20 @@ func TestPasskeyCeremoniesFollowTheDomainVerificationSetting(t *testing.T) {
 	passkey_host_refused(t, "with verification on, a registration at an unverified domain", passkey_host_registration(thread))
 }
 
-// A server with no domain of its own is reached by whatever name its operator
-// gives it, and runs ceremonies on any host, as it always has.
-func TestPasskeyCeremoniesRunOnAnyHostWithoutAServerDomain(t *testing.T) {
+// The configured [web] domain is no domain of the server's unless it is
+// registered like any other, and a server configured with none still refuses
+// every host it has not registered.
+func TestPasskeyCeremoniesGiveTheConfiguredDomainNoPass(t *testing.T) {
 	load_core_labels()
 	thread := passkey_test_thread(t)
-	passkey_host_domain(t, "")
 
-	for _, origin := range []string{"https://anything.example", "http://192.0.2.1:8081"} {
-		thread.SetLocal("origin", origin)
-		if ceremony, answer := passkey_host_signin(origin); ceremony == "" {
-			t.Errorf("THE POINT: without a server domain, a sign-in at %s did not begin: %d %s", origin, answer.Code, answer.Body.String())
-		}
-		if err := passkey_host_registration(thread); err != nil {
-			t.Errorf("THE POINT: without a server domain, a registration at %s did not begin: %v", origin, err)
+	for _, configured := range []string{"configured.example", ""} {
+		passkey_host_domain(t, configured)
+		for _, origin := range []string{"https://configured.example", "https://anything.example"} {
+			thread.SetLocal("origin", origin)
+			_, answer := passkey_host_signin(origin)
+			passkey_host_answered(t, "with [web] domain "+configured+", a sign-in at "+origin, answer)
+			passkey_host_refused(t, "with [web] domain "+configured+", a registration at "+origin, passkey_host_registration(thread))
 		}
 	}
 }

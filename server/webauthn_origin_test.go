@@ -25,7 +25,7 @@ func TestOriginsAreNotRetained(t *testing.T) {
 	// Warm up first: the first calls pull in lazily-initialised library and
 	// runtime state, which would otherwise be charged to the measurement.
 	for i := 0; i < 1000; i++ {
-		webauthn_for_origin(fmt.Sprintf("http://warmup-%d.example", i))
+		webauthn_build(fmt.Sprintf("http://warmup-%d.example", i))
 	}
 
 	runtime.GC()
@@ -34,7 +34,7 @@ func TestOriginsAreNotRetained(t *testing.T) {
 
 	const origins = 50000
 	for i := 0; i < origins; i++ {
-		if instance, _ := webauthn_for_origin(fmt.Sprintf("http://attacker-chosen-%07d.example", i)); instance == nil {
+		if instance, _ := webauthn_build(fmt.Sprintf("http://attacker-chosen-%07d.example", i)); instance == nil {
 			t.Fatalf("origin %d produced no instance", i)
 		}
 	}
@@ -58,10 +58,10 @@ func TestOriginsAreNotRetained(t *testing.T) {
 // out a single shared instance, which would validate assertions against
 // whichever origin happened to be seen first.
 func TestEachOriginGetsItsOwnInstance(t *testing.T) {
-	first, _ := webauthn_for_origin("https://mochi-os.org")
-	second, _ := webauthn_for_origin("http://localhost:8081")
+	first, _ := webauthn_build("https://mochi-os.org")
+	second, _ := webauthn_build("http://localhost:8081")
 	if first == nil || second == nil {
-		t.Fatal("webauthn_for_origin returned nil for a well-formed origin")
+		t.Fatal("webauthn_build returned nil for a well-formed origin")
 	}
 	if first == second {
 		t.Fatal("two origins share one instance, so a ceremony would be validated against the wrong origin")
@@ -83,7 +83,7 @@ func TestRelyingPartyIdentifierStripsSchemeAndPort(t *testing.T) {
 		"https://mochi-os.org:8443",
 		"http://mochi-os.org:8081",
 	} {
-		instance, _ := webauthn_for_origin(origin)
+		instance, _ := webauthn_build(origin)
 		if instance == nil {
 			t.Fatalf("no instance for %q", origin)
 		}
@@ -120,10 +120,12 @@ func TestRequestOriginIsTheClientsHostHeader(t *testing.T) {
 // puts the unbounded map straight back, since the key is still the Host
 // header. The saving it would buy is 236ns on a per-session path.
 func TestNoWebauthnInstanceCacheRemains(t *testing.T) {
-	body := function_body(t, "passkeys.go", "func webauthn_for_origin(")
-	for _, marker := range []string{"webauthn_instances", "webauthn_mu"} {
-		if strings.Contains(body, marker) {
-			t.Errorf("webauthn_for_origin references %s again; an origin-keyed cache is an anonymous caller's memory leak", marker)
+	for _, function := range []string{"webauthn_for_origin", "webauthn_build"} {
+		body := function_body(t, "passkeys.go", "func "+function+"(")
+		for _, marker := range []string{"webauthn_instances", "webauthn_mu"} {
+			if strings.Contains(body, marker) {
+				t.Errorf("%s references %s again; an origin-keyed cache is an anonymous caller's memory leak", function, marker)
+			}
 		}
 	}
 }

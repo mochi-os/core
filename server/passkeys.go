@@ -55,14 +55,23 @@ func webauthn_for_origin(origin string) (*webauthn.WebAuthn, error) {
 	if origin == "" {
 		return nil, errors.New("webauthn not configured: the request has no origin")
 	}
-
-	host := origin
-	if i := strings.Index(host, "://"); i != -1 {
-		host = host[i+3:]
-	}
-	if !passkey_host_served(host) {
+	if !passkey_host_served(webauthn_host(origin)) {
 		return nil, refuse(http.StatusForbidden, "errors.passkey_disabled", nil)
 	}
+	return webauthn_build(origin)
+}
+
+// webauthn_host is an origin's host, port and all.
+func webauthn_host(origin string) string {
+	if i := strings.Index(origin, "://"); i != -1 {
+		return origin[i+3:]
+	}
+	return origin
+}
+
+// webauthn_build makes the WebAuthn instance for an origin, served or not.
+func webauthn_build(origin string) (*webauthn.WebAuthn, error) {
+	host := webauthn_host(origin)
 
 	// RPID is the registrable domain — the host portion stripped of
 	// scheme and port. The browser will only return credentials whose
@@ -91,12 +100,12 @@ func webauthn_for_origin(origin string) (*webauthn.WebAuthn, error) {
 // asking names: were every host accepted, the next owner of a custom domain
 // that lapsed could point it back at this server, ask the user for that site's
 // passkey on their own page, and hand the assertion on here to sign in as the
-// user. So the server's own domain and the domains it routes are accepted, and
-// loopback, where a development instance is reached and which only the user's
-// own machine serves. A domain is routed as domain_match routes it: verified,
-// or merely registered where the operator has switched verification off. A
-// server with no domain of its own is reached by whatever name its operator
-// gives it, so it refuses no host.
+// user. So only the domains the server routes are accepted, and loopback,
+// where a development instance is reached and which only the user's own
+// machine serves. A domain is routed as domain_match routes it: verified, or
+// merely registered where the operator has switched verification off. Every
+// domain is a row in the domains table and none is special, so a server
+// reached by a name it has not registered runs no ceremony there.
 func passkey_host_served(host string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
@@ -107,13 +116,6 @@ func passkey_host_served(host string) bool {
 	}
 	host = domain_normalise(host)
 	if host == "localhost" {
-		return true
-	}
-	own := server_domain()
-	if own == "" {
-		return true
-	}
-	if host == domain_normalise(own) {
 		return true
 	}
 	d := domain_lookup(host)

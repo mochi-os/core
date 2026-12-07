@@ -53,7 +53,7 @@ func TestSignInBodyIsCappedWhateverItSays(t *testing.T) {
 	r.POST("/_/auth/passkey/finish", web_passkey_login_finish)
 	body := &body_endless{size: 8 << 20}
 	w := httptest.NewRecorder()
-	request := httptest.NewRequest("POST", "/_/auth/passkey/finish", body)
+	request := httptest.NewRequest("POST", "http://localhost:8081/_/auth/passkey/finish", body)
 	request.Header.Set("Content-Type", "multipart/form-data; boundary=x")
 	r.ServeHTTP(w, request)
 	if w.Code != http.StatusBadRequest {

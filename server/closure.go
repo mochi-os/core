@@ -90,6 +90,9 @@ func user_close(user *User, language string) (int64, error) {
 	// Drop every active session so the account looks gone immediately; the user
 	// re-authenticates to reach the reactivation interstitial.
 	sessions_revoke_all(user.UID)
+	// Other networks see them offline from now, as nothing of a closing user
+	// is published (user_quiet).
+	presence_notify(user.UID)
 
 	email_account_closing(user, user.Username, purge, language)
 	return purge, nil
@@ -111,6 +114,8 @@ func web_auth_close_cancel(c *gin.Context) {
 
 	db := db_open("db/users.db")
 	db.exec("update users set status='active', purge=0 where uid=? and status='closing'", u.UID)
+	// Other networks see their presence again.
+	presence_notify(u.UID)
 
 	audit_account_reactivated(u.Username, rate_limit_client_ip(c))
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})

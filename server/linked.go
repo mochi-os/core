@@ -324,21 +324,22 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 // An identity another user already signs in with stays theirs, and a user's
 // own is left as it is. It is removed where the user's sign-in methods are
 // listed, or with the account as it is unlinked (linked_signin_end), each with
-// the guard against removing the last.
-func linked_signin(user *User, kind string, profile *linked_profile) {
+// the guard against removing the last. Taken in one statement, so of two
+// sign-ins racing for one identity exactly one has it; answers whether the
+// identity is now the user's, or whether there is none to hold.
+func linked_signin(user *User, kind string, profile *linked_profile) bool {
 	if !linked_signs_in(kind) {
-		return
+		return true
 	}
 	subject := linked_subject(kind, profile)
 	if subject == "" {
-		return
+		return true
 	}
 	users := db_open("db/users.db")
-	if held, _ := users.exists("select 1 from oauth where provider=? and subject=?", kind, subject); held {
-		return
-	}
-	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, ?, ?, ?, 1, ?, ?)",
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, ?, ?, ?, 1, ?, ?) on conflict(provider, subject) do nothing",
 		user.UID, kind, subject, user.Username, profile.Name, now())
+	holder, _ := users.row("select user from oauth where provider=? and subject=?", kind, subject)
+	return row_string(holder, "user") == user.UID
 }
 
 // linked_signin_end takes away, as a linked Mastodon or Bluesky account is
@@ -901,14 +902,14 @@ func network_login_apply(c *gin.Context, user *User) {
 	if err := json.Unmarshal([]byte(row_string(row, "data")), &pending); err != nil || !linked_kind(pending.Kind) || pending.Subject == "" || pending.Profile.ID == "" || pending.Data == nil {
 		return
 	}
-	// An identity another user took meanwhile joins nobody; otherwise the
-	// account is linked and, as the user signed in with it, made a way to
-	// sign in.
-	if taken, _ := db_open("db/users.db").exists("select 1 from oauth where provider=? and subject=?", pending.Kind, pending.Subject); taken {
+	// As the user signed in with the identity, it becomes a way to sign in,
+	// claimed before anything else so that of two sign-ins racing for it one
+	// has it; one another user holds joins nobody, and only its holder has the
+	// account linked.
+	if !linked_signin(user, pending.Kind, &pending.Profile) {
 		return
 	}
 	linked_store(user, pending.Kind, &pending.Profile, pending.Data)
-	linked_signin(user, pending.Kind, &pending.Profile)
 }
 
 // === Requests ===

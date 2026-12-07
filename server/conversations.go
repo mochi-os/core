@@ -114,11 +114,13 @@ var linked_inbound = func(user *User, account string, network string, events []m
 // === Presence ===
 
 // linked_presence is what a linked chat account shows of the user: their
-// status and its text while the app says the user shares it, else offline.
-// The status is one of Mochi's: online, away, busy, offline.
+// status and its text while the app says the user shares it, else offline,
+// as it is for a user closing their account or being restored, of whom
+// nothing is published (user_quiet). The status is one of Mochi's: online,
+// away, busy, offline.
 func linked_presence(l *linked) (string, string) {
 	fresh := linked_get(l.user, l.id)
-	if fresh == nil {
+	if fresh == nil || user_quiet(user_by_uid(l.user.UID)) {
 		return "offline", ""
 	}
 	if hidden, _ := fresh.value("hidden").(bool); hidden {

@@ -1436,9 +1436,10 @@ func xmpp_mochi_presence(a *xmpp_account) (string, bool) {
 
 // xmpp_mochi_shown is the status Mochi's own sessions show on an account and
 // its text, and whether they show one at all: not while the account is
-// hidden or the user is offline in Mochi. An account that shows none sends no
-// presence, so it advertises no notifications and other servers tell it of
-// no change to what their people publish.
+// hidden, the user is offline in Mochi, or they are closing their account or
+// being restored, when nothing of them is published (user_quiet). An account
+// that shows none sends no presence, so it advertises no notifications and
+// other servers tell it of no change to what their people publish.
 func xmpp_mochi_shown(a *xmpp_account) (string, string, bool) {
 	hidden := false
 	if row := account_hosted_get(a.user, a.id); row != nil {
@@ -1446,7 +1447,7 @@ func xmpp_mochi_shown(a *xmpp_account) (string, string, bool) {
 		hidden, _ = data["hidden"].(bool)
 	}
 	status, message := presence_without(a.user.UID, "xmpp")
-	if hidden || status == "offline" {
+	if hidden || status == "offline" || user_quiet(user_by_uid(a.user.UID)) {
 		return "", "", false
 	}
 	return status, message, true

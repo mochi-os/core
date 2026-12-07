@@ -9,12 +9,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -370,6 +372,67 @@ func TestNetworkLoginForeignAccount(t *testing.T) {
 	}
 	if n, _ := users.row("select count(*) as n from oauth"); row_int(n, "n") != 1 {
 		t.Errorf("identities after the refusals = %v, want 1", n)
+	}
+}
+
+// TestNetworkLoginRace: two users proving logins for one identity at once,
+// each with a pending sign-in of it, leave it one user's way to sign in and
+// that user's linked account alone; the other is joined to nothing, and an
+// identity another user already holds joins nobody.
+func TestNetworkLoginRace(t *testing.T) {
+	alice := network_login_env(t)
+	root := user_by_uid("u-root")
+	pending := func(subject string) string {
+		id := random_alphanumeric(32)
+		data := map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "racer.example", Name: "Racer", Server: "pds.example"}, "data": map[string]any{"token": "t"}}
+		db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'network_login', '', ?, ?, ?)", id, []byte(id), json_encode(data), now()+network_login_lifetime)
+		return id
+	}
+	apply := func(user *User, id string) (failure any) {
+		defer func() { failure = recover() }()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/login", nil)
+		c.Request.AddCookie(&http.Cookie{Name: network_login_cookie, Value: id})
+		network_login_apply(c, user)
+		return nil
+	}
+	linked := func(user *User, subject string) bool {
+		for _, row := range accounts_network(user, "bluesky") {
+			if data, _ := row["data"].(map[string]any); data["id"] == subject {
+				return true
+			}
+		}
+		return false
+	}
+	users := db_open("db/users.db")
+	for round := range 20 {
+		subject := fmt.Sprintf("did:plc:race%d", round)
+		ids := []string{pending(subject), pending(subject)}
+		var group sync.WaitGroup
+		failures := make([]any, 2)
+		for i, user := range []*User{alice, root} {
+			group.Go(func() { failures[i] = apply(user, ids[i]) })
+		}
+		group.Wait()
+		if failures[0] != nil || failures[1] != nil {
+			t.Fatalf("THE POINT: round %d: a racing login failed: %v", round, failures)
+		}
+		holder, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject)
+		if holder == nil {
+			t.Fatalf("round %d: neither login made the identity a way to sign in", round)
+		}
+		a, b := linked(alice, subject), linked(root, subject)
+		if a == b || (a && row_string(holder, "user") != alice.UID) || (b && row_string(holder, "user") != root.UID) {
+			t.Fatalf("THE POINT: round %d: alice linked %v, root linked %v, the sign-in is %s's", round, a, b, row_string(holder, "user"))
+		}
+	}
+
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:roots', 'root@example.com', 1, 'Root', 1)")
+	if failure := apply(alice, pending("did:plc:roots")); failure != nil {
+		t.Fatal(failure)
+	}
+	if linked(alice, "did:plc:roots") {
+		t.Error("an identity root signs in with was linked to alice")
 	}
 }
 

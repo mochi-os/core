@@ -362,7 +362,7 @@ func signals_presence(h *matrix_hosted, when int) {
 	db := networks_database()
 	row, _ := db.row("select hidden, shown, told from presence where account=?", h.id)
 	status, message := "offline", ""
-	if row_int(row, "hidden") == 0 && !user_quiet(user_by_uid(h.user.UID)) {
+	if row_int(row, "hidden") == 0 && !user_quiet_now(h.user.UID) {
 		var connections []presence_connection
 		status, _, connections = presence_user(h.user.UID)
 		for _, c := range connections {

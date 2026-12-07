@@ -8,7 +8,9 @@ package main
 import (
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
@@ -230,6 +232,44 @@ func TestWebsocketPresence(t *testing.T) {
 	}
 }
 
+// TestPresenceToldInOrder: a user's presence is told to each network one
+// telling at a time, so the last told reads what the state came to; other
+// users' are told meanwhile.
+func TestPresenceToldInOrder(t *testing.T) {
+	alice := create_presence_test_env(t)
+	saved_signals, saved_chat := presence_signals, presence_chat
+	t.Cleanup(func() { presence_signals, presence_chat = saved_signals, saved_chat })
+	var lock sync.Mutex
+	running, most, others := map[string]int{}, 0, 0
+	tell := func(uid string) {
+		lock.Lock()
+		running[uid]++
+		most = max(most, running[uid])
+		if len(running) > 1 {
+			others++
+		}
+		lock.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		lock.Lock()
+		if running[uid]--; running[uid] == 0 {
+			delete(running, uid)
+		}
+		lock.Unlock()
+	}
+	presence_signals, presence_chat = tell, func(string) {}
+	for range 4 {
+		presence_notify(alice.UID)
+	}
+	presence_notify("u-other")
+	presence_settle()
+	if most != 1 {
+		t.Errorf("THE POINT: %d tellings of one user's presence ran at once", most)
+	}
+	if others == 0 {
+		t.Error("CONTROL: another user's presence waited for this one's")
+	}
+}
+
 // TestPresenceQuietWhileClosing: of a user closing their account other
 // networks are shown nothing while Mochi is open: their hosted Matrix account
 // tells its rooms and this server's clients that they are offline, their
@@ -282,6 +322,12 @@ func TestPresenceQuietWhileClosing(t *testing.T) {
 	if shown() != "offline\n" {
 		t.Errorf("THE POINT: a closing user's status change shown to the Matrix account's rooms as %q", shown())
 	}
+	// Suspended as well, they are no less quiet.
+	db_open("db/users.db").exec("update users set suspended=1 where uid=?", alice.UID)
+	if linked() != "offline" || chat() {
+		t.Errorf("THE POINT: a closing user also suspended shows %q to a linked account, and to XMPP %v", linked(), chat())
+	}
+	db_open("db/users.db").exec("update users set suspended=0 where uid=?", alice.UID)
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)

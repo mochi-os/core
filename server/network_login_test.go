@@ -410,9 +410,14 @@ func TestNetworkLoginRace(t *testing.T) {
 		ids := []string{pending(subject), pending(subject)}
 		var group sync.WaitGroup
 		failures := make([]any, 2)
+		start := make(chan struct{})
 		for i, user := range []*User{alice, root} {
-			group.Go(func() { failures[i] = apply(user, ids[i]) })
+			group.Go(func() {
+				<-start
+				failures[i] = apply(user, ids[i])
+			})
 		}
+		close(start)
 		group.Wait()
 		if failures[0] != nil || failures[1] != nil {
 			t.Fatalf("THE POINT: round %d: a racing login failed: %v", round, failures)

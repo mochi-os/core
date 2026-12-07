@@ -73,6 +73,14 @@ func user_quiet(u *User) bool {
 	return u != nil && slices.Contains(user_quiet_statuses, u.Status)
 }
 
+// user_quiet_now is user_quiet for a user by id, read afresh, for what runs
+// apart from any request: suspended or not, and quiet too where the user
+// cannot be read, so that what is published fails closed.
+func user_quiet_now(uid string) bool {
+	row, err := db_open("db/users.db").row("select status from users where uid=?", uid)
+	return err != nil || row == nil || slices.Contains(user_quiet_statuses, row_string(row, "status"))
+}
+
 // user_quiet_statuses are the statuses user_quiet answers true for, for a
 // query that finds quiet users without loading each one.
 var user_quiet_statuses = []string{"pending-restore", "closing"}

@@ -511,7 +511,9 @@ func signin_redirects_valid(redirects []string) bool {
 // login app sends the browser there with the user's session open. A native
 // app's own scheme is allowed, as is the out-of-band marker. Plain http
 // carries the code in the clear, so only to the device itself, as a native
-// app listening on loopback does, as Mastodon and the AT Protocol allow it.
+// app listening on loopback does, as OAuth's security practice and the AT
+// Protocol allow it. Mastodon takes plain http to any host; an app relying
+// on that is refused here.
 // Checked when a client registers and again when a request names the
 // redirect, as a registration kept from before holds what it held.
 func signin_redirect_valid(r string) bool {
@@ -1374,9 +1376,11 @@ func signin_authorize(c *gin.Context) {
 			c.Redirect(http.StatusFound, signin_redirect(values.Get("redirect_uri"), mode, map[string]string{"error": code, "error_description": fault, "state": values.Get("state"), "iss": signin_issuer(c)}))
 			return
 		}
-	}
-	if !signin_request_allowed(c) {
-		return
+		// One given here is charged here; one pushed was charged as it was
+		// pushed, and taken up it takes its own place.
+		if !signin_request_allowed(c) {
+			return
+		}
 	}
 	request_store("signin_consent", r, signin_consent_lifetime)
 	c.Redirect(http.StatusFound, app_login_route("oauth/consent")+"?request="+r.ID)

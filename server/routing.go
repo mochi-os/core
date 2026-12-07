@@ -1447,7 +1447,7 @@ func xmpp_mochi_shown(a *xmpp_account) (string, string, bool) {
 		hidden, _ = data["hidden"].(bool)
 	}
 	status, message := presence_without(a.user.UID, "xmpp")
-	if hidden || status == "offline" || user_quiet(user_by_uid(a.user.UID)) {
+	if hidden || status == "offline" || user_quiet_now(a.user.UID) {
 		return "", "", false
 	}
 	return status, message, true

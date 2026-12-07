@@ -1634,12 +1634,23 @@ func TestMatrixGapHeld(t *testing.T) {
 		done <- rooms_gap(t.Context(), "example.com", r.name, r.version, room, unsent.EventID())
 	}()
 	wait(t, "the gap's event fetched", fetched)
-	time.Sleep(300 * time.Millisecond)
-	if stored() {
+	// Held, the gap cannot end, as it ends once it has stored its event:
+	// it is given time enough to, whatever the load.
+	var err error
+	ended := false
+	select {
+	case err = <-done:
+		ended = true
+	case <-time.After(2 * time.Second):
+	}
+	if ended || stored() {
 		t.Error("THE POINT: the gap's event was stored while its room was held")
 	}
 	release()
-	if err := <-done; err != nil {
+	if !ended {
+		err = <-done
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !rooms_point(unsent.EventID()) || rooms_known(unsent.EventID()) {

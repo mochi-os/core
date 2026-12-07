@@ -1170,7 +1170,8 @@ func TestSigninClientsHeld(t *testing.T) {
 
 // TestSigninRequestsLimited: one address leaves only so many sign-in
 // requests waiting through a domain, pushed or authorised alike, each kept
-// until it is answered or expires.
+// until it is answered or expires; a pushed request taken up is not charged
+// again, and another domain counts its own.
 func TestSigninRequestsLimited(t *testing.T) {
 	create_signin_test_env(t)
 	saved := rate_limit_authorize
@@ -1183,8 +1184,12 @@ func TestSigninRequestsLimited(t *testing.T) {
 		w, _ := signin_call("GET", "/oauth/authorize?"+asked, "", nil)
 		return w
 	}
+	var pushed string
 	push := func() *httptest.ResponseRecorder {
-		w, _ := signin_call("POST", "/oauth/par", asked+"&client_secret="+secret, nil)
+		w, answer := signin_call("POST", "/oauth/par", asked+"&client_secret="+secret, nil)
+		if uri, _ := answer["request_uri"].(string); uri != "" {
+			pushed = uri
+		}
 		return w
 	}
 	if w := authorize(); w.Code != 302 {
@@ -1198,6 +1203,18 @@ func TestSigninRequestsLimited(t *testing.T) {
 	}
 	if w := push(); w.Code != 429 {
 		t.Errorf("THE POINT: a pushed request past the limit: %d", w.Code)
+	}
+	// One pushed is charged as it is pushed, and taken up it takes its own
+	// place, so it is not charged again.
+	if w, _ := signin_call("GET", "/oauth/authorize?client_id="+client+"&request_uri="+url.QueryEscape(pushed), "", nil); w.Code != 302 || !strings.Contains(w.Header().Get("Location"), "oauth/consent?request=") {
+		t.Errorf("THE POINT: a pushed request taken up past the limit: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	// Each domain the server answers counts its own.
+	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	_, elsewhere := signin_call_at("other.example", "POST", "/api/v1/apps", "client_name=Tusky&redirect_uris=https%3A%2F%2Ftusky.example%2Fcb&scopes=read", nil)
+	there, _ := elsewhere["client_id"].(string)
+	if w, _ := signin_call_at("other.example", "GET", "/oauth/authorize?client_id="+there+"&redirect_uri=https%3A%2F%2Ftusky.example%2Fcb&response_type=code&scope=read", "", nil); w.Code != 302 || !strings.Contains(w.Header().Get("Location"), "oauth/consent?request=") {
+		t.Errorf("THE POINT: a request through another domain, from an address past this one's limit: %d %q", w.Code, w.Header().Get("Location"))
 	}
 }
 

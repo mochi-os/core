@@ -120,7 +120,7 @@ var linked_inbound = func(user *User, account string, network string, events []m
 // away, busy, offline.
 func linked_presence(l *linked) (string, string) {
 	fresh := linked_get(l.user, l.id)
-	if fresh == nil || user_quiet(user_by_uid(l.user.UID)) {
+	if fresh == nil || user_quiet_now(l.user.UID) {
 		return "offline", ""
 	}
 	if hidden, _ := fresh.value("hidden").(bool); hidden {
@@ -144,6 +144,23 @@ var (
 	presence_chat    func(string)
 )
 
+// presence_order holds a lock for each user and each network told of their
+// presence (presence_ordered).
+var presence_order sync.Map
+
+// presence_ordered runs one telling of a user's presence to a network with
+// the others for the same user and network held off, so that each reads the
+// user's state once it runs and the last to run tells what the state came
+// to: two told at once could each read it before the other wrote what it
+// read, leaving the older shown.
+func presence_ordered(key string, f func()) {
+	value, _ := presence_order.LoadOrStore(key, &sync.Mutex{})
+	lock := value.(*sync.Mutex)
+	lock.Lock()
+	defer lock.Unlock()
+	f()
+}
+
 // linked_presence_notify tells a user's sessions that their presence, or what
 // they share of it, may have changed. Each telling runs on a goroutine of its
 // own and reads rooms' snapshots, so each is guarded: nothing above them would
@@ -152,22 +169,26 @@ func linked_presence_notify(uid string) {
 	presence_pending.Add(2)
 	go func() {
 		defer presence_pending.Done()
-		guard("presence signals", nil, func() {
-			if presence_signals != nil {
-				presence_signals(uid)
-				return
-			}
-			signals_presence_notify(uid)
+		presence_ordered(uid+" signals", func() {
+			guard("presence signals", nil, func() {
+				if presence_signals != nil {
+					presence_signals(uid)
+					return
+				}
+				signals_presence_notify(uid)
+			})
 		})
 	}()
 	go func() {
 		defer presence_pending.Done()
-		guard("presence chat", nil, func() {
-			if presence_chat != nil {
-				presence_chat(uid)
-				return
-			}
-			xmpp_mochi_update(uid)
+		presence_ordered(uid+" chat", func() {
+			guard("presence chat", nil, func() {
+				if presence_chat != nil {
+					presence_chat(uid)
+					return
+				}
+				xmpp_mochi_update(uid)
+			})
 		})
 	}()
 	linked_lock.Lock()

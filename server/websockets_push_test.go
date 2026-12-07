@@ -40,7 +40,7 @@ func TestUnifiedPushReachesOnlyTheNotificationsApp(t *testing.T) {
 	theirs := websocket_ends(t, "u1", "app-hostile", "unifiedpush", "theirs")
 
 	data := map[string]any{"endpoint": "/notifications/-/push/inbound/abc123"}
-	if ok, _ := account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "Title", "the secret body", "", "tag", "", ""); !ok {
+	if ok, _, _ := account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "Title", "the secret body", "", "tag", "", ""); !ok {
 		t.Fatal("the local delivery reported failure")
 	}
 
@@ -88,7 +88,7 @@ func TestUnifiedPushFollowsTheServiceNotThePath(t *testing.T) {
 	service := websocket_ends(t, "u1", "service-app", "unifiedpush", "service")
 	path := websocket_ends(t, "u1", "path-app", "unifiedpush", "path")
 	data := map[string]any{"endpoint": "/notifications/-/push/inbound/abc123"}
-	if ok, _ := account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "Title", "the secret body", "", "tag", "", ""); !ok {
+	if ok, _, _ := account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "Title", "the secret body", "", "tag", "", ""); !ok {
 		t.Fatal("the local delivery reported failure")
 	}
 	read, cancel := context.WithTimeout(context.Background(), 3*time.Second)

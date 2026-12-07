@@ -285,32 +285,6 @@ func TestRepositoryGitDelete(t *testing.T) {
 	db.exec("DELETE FROM repositories WHERE id = ?", repo_id)
 }
 
-func TestRepositoryGitSize(t *testing.T) {
-	_, user, _ := create_repository_git_test_env(t)
-
-	repo_id := "size-test-repo"
-
-	// Initialize
-	err := git_init(user, test_app, repo_id)
-	if err != nil {
-		t.Fatalf("git_init failed: %v", err)
-	}
-
-	// Get size (should be small for empty repo)
-	size, err := git_size(user, test_app, repo_id)
-	if err != nil {
-		t.Fatalf("git_size failed: %v", err)
-	}
-	if size < 0 {
-		t.Errorf("git_size returned negative: %d", size)
-	}
-
-	// Size should be reasonable for a bare repo (typically 20-100KB)
-	if size > 1024*1024 {
-		t.Errorf("git_size unexpectedly large for empty repo: %d", size)
-	}
-}
-
 // ============ Repository Path Tests ============
 
 func TestRepositoryPathGeneration(t *testing.T) {
@@ -581,7 +555,7 @@ func TestRepositoryFullLifecycle(t *testing.T) {
 	db.exec("UPDATE repositories SET description = ? WHERE id = ?", "Updated description", repo_id)
 
 	// 5. Get size and update
-	size, _ := git_size(user, test_app, repo_id)
+	size, _ := dir_size(git_repo_path(user, test_app, repo_id))
 	db.exec("UPDATE repositories SET size = ? WHERE id = ?", size, repo_id)
 
 	// 6. Verify updates

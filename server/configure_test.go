@@ -31,6 +31,32 @@ func TestUrlConfigurePrivate(t *testing.T) {
 	}
 }
 
+// TestQidConfigureWikidata: a development server names a stand-in for
+// Wikidata, so a test run serves the answers and asks wikidata.org nothing; a
+// server that names none asks Wikidata.
+func TestQidConfigureWikidata(t *testing.T) {
+	previous := qid_endpoint
+	defer func() { qid_endpoint = previous }()
+
+	qid_endpoint = "http://left.over/"
+	qid_configure()
+	if qid_endpoint != qid_public {
+		t.Fatalf("no configuration: the endpoint is %q, want Wikidata's", qid_endpoint)
+	}
+
+	t.Setenv("MOCHI_DEVELOPMENT_WIKIDATA", "http://127.0.0.1:9000/w/api.php")
+	qid_configure()
+	if qid_endpoint != "http://127.0.0.1:9000/w/api.php" {
+		t.Fatalf("[development] wikidata gave the endpoint %q", qid_endpoint)
+	}
+
+	t.Setenv("MOCHI_DEVELOPMENT_WIKIDATA", "")
+	qid_configure()
+	if qid_endpoint != qid_public {
+		t.Fatalf("an empty [development] wikidata gave the endpoint %q, want Wikidata's", qid_endpoint)
+	}
+}
+
 func TestLimitsConfigureRequests(t *testing.T) {
 	previous := rate_limit_api.limit
 	defer func() { rate_limit_api.limit = previous }()

@@ -12,6 +12,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -547,7 +548,7 @@ func TestGitIncludeTag(t *testing.T) {
 	}
 
 	// The whole history, with no tag object in it yet.
-	objects, _, err := git_history(storage, []plumbing.Hash{commits[len(commits)-1]}, nil, nil)
+	objects, _, err := git_history(context.Background(), storage, []plumbing.Hash{commits[len(commits)-1]}, nil, nil)
 	if err != nil {
 		t.Fatalf("history: %v", err)
 	}

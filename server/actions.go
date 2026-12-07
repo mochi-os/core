@@ -1454,7 +1454,8 @@ func (r *stream_limit_reader) Read(p []byte) (int, error) {
 //
 // An ETag the action set with a.header answers a GET or HEAD whose
 // If-None-Match names it with 304 and no body, returning 0 and closing the
-// stream unread.
+// stream unread. Any other HEAD is answered with the headers alone, returning
+// 0 and closing the stream unread too.
 func (a *Action) sl_write_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var stream_value sl.Value
 	maximum := int64(stream_maximum_default)
@@ -1528,6 +1529,10 @@ func (a *Action) sl_write_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 	// Refuse an exhausted budget before writing: the status cannot be retracted.
 	if refusal := stream_bytes_refusal(client, app_id); refusal != nil {
 		return sl_error(fn, refusal)
+	}
+
+	if method == http.MethodHead {
+		return a.write_stream_head(stream, size)
 	}
 
 	limited := &stream_limit_reader{
@@ -1626,6 +1631,39 @@ func (a *Action) sl_write_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 	// arrived complete, so the tee may be committed to the cache.
 	filled = true
 	return sl.MakeInt64(n), nil
+}
+
+// write_stream_head answers a HEAD to a.write.stream with the headers a GET
+// would carry, as far as they are known before the body, and closes the far
+// end's stream unread. A HEAD gets no body, so relaying one would pull all of
+// it from the far end, and spend the caller's byte budget on it, only to
+// throw it away: the shell asks a download's address with a HEAD before it
+// follows a link there, and a relayed attachment came over twice.
+func (a *Action) write_stream_head(stream *Stream, size int64) (sl.Value, error) {
+	stream.close()
+	header := a.web.Writer.Header()
+	if header.Get("Content-Type") == "" {
+		a.web.Header("Content-Type", "application/octet-stream")
+	}
+	content_type := content_type_base(header.Get("Content-Type"))
+	switch {
+	case content_type == "image/svg+xml" && size > stream_svg_maximum:
+		a.web.Header("Content-Disposition", "attachment")
+	case content_type == "image/svg+xml":
+		a.web.Header("Content-Security-Policy", svg_content_policy)
+	case !content_type_inline(content_type) && header.Get("Content-Disposition") == "":
+		a.web.Header("Content-Disposition", "attachment")
+	}
+	// A sanitised SVG is not the far end's bytes, so its declared size is not
+	// the length a GET sends.
+	if size >= 0 && content_type != "image/svg+xml" {
+		a.web.Header("Content-Length", strconv.FormatInt(size, 10))
+	}
+	if !a.web.Writer.Written() {
+		a.web.Status(200)
+	}
+	a.web.Writer.WriteHeaderNow()
+	return sl.MakeInt64(0), nil
 }
 
 // write_stream_short reports a relay that ended before the size its far end

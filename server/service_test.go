@@ -42,6 +42,12 @@ def function_ping(context):
 
 def function_keep(context):
     return mochi.cache.write("kept", "bytes")
+
+def function_hooked(table, kind, row):
+    mochi.db.execute("insert into marks default values")
+
+def function_browser(context):
+    return mochi.account.add("browser", endpoint="https://push.example/subscription", auth="a", p256dh="p")
 `
 
 // service_test_apps registers a providing app with one function of each kind
@@ -61,14 +67,15 @@ func service_test_apps(t *testing.T) (provider *App, caller *App) {
 		t.Fatalf("writing the providing app: %v", err)
 	}
 	av := &AppVersion{Version: "1.0", Execute: []string{star}, Services: []string{"provider"}, Functions: map[string]AppFunction{
-		"closed": {Function: "function_caller"},
-		"open":   {Function: "function_caller", Open: true},
-		"gated":  {Function: "function_caller", Permission: "friends/read"},
-		"mark":   {Function: "function_mark", Open: true},
-		"name":   {Function: "function_name", Open: true},
-		"revoke": {Function: "function_revoke", Open: true},
-		"ping":   {Function: "function_ping", Open: true},
-		"keep":   {Function: "function_keep", Open: true},
+		"closed":  {Function: "function_caller"},
+		"open":    {Function: "function_caller", Open: true},
+		"gated":   {Function: "function_caller", Permission: "friends/read"},
+		"mark":    {Function: "function_mark", Open: true},
+		"name":    {Function: "function_name", Open: true},
+		"revoke":  {Function: "function_revoke", Open: true},
+		"ping":    {Function: "function_ping", Open: true},
+		"keep":    {Function: "function_keep", Open: true},
+		"browser": {Function: "function_browser", Open: true},
 	}}
 	av.Architecture.Engine = "starlark"
 	av.Architecture.Version = 4
@@ -151,6 +158,65 @@ func TestServiceCallUndeclaredFunctionAnswersNoOtherApp(t *testing.T) {
 	answer, err := app_call_as_server(user, provider, "closed", nil)
 	if err != nil || answer != "" {
 		t.Errorf("core's call answered %v, %v; want the empty app id", answer, err)
+	}
+}
+
+// TestServiceCallDepthIsBoundedBelowThePool: each nested call holds one of the
+// Starlark slots for the whole descent, so a bound sized like the pool (1000,
+// as the pool's default) let one self-calling function take every slot before
+// it stopped. The bound is the one commit hooks share.
+func TestServiceCallDepthIsBoundedBelowThePool(t *testing.T) {
+	_, caller := service_test_apps(t)
+	user := create_permission_test_user(t, "u1")
+	at := func(depth int) error {
+		thread := create_test_thread(user, caller)
+		thread.SetLocal("depth", depth)
+		_, err := service_test_call(thread, "open")
+		return err
+	}
+
+	if err := at(starlark_depth_maximum); err != nil {
+		t.Errorf("a call at the depth bound was refused: %v", err)
+	}
+	for _, depth := range []int{starlark_depth_maximum + 1, 100} {
+		if err := at(depth); err == nil || !strings.Contains(err.Error(), "maximum service recursion depth") {
+			t.Errorf("a call at depth %d was answered (%v); it holds %d slots", depth, err, depth)
+		}
+	}
+	if starlark_depth_maximum > 50 {
+		t.Errorf("starlark_depth_maximum is %d; real chains are a few levels deep and each level holds a slot", starlark_depth_maximum)
+	}
+}
+
+// TestServiceCallCarriesTheSignInToABrowserAccount: the menu registers a
+// browser's push subscription through the notifications service, so the
+// sign-in the account is bound to has to reach the function the request calls,
+// as "login"; "session", which a step-up is bound to, stays behind. A call no
+// signed-in user's own request made carries none.
+func TestServiceCallCarriesTheSignInToABrowserAccount(t *testing.T) {
+	provider, caller := service_test_apps(t)
+	user := create_permission_test_user(t, "u1")
+	permission_grant(user, provider.id, "accounts/write")
+	thread := create_test_thread(user, caller)
+	thread.SetLocal("action", &Action{})
+	thread.SetLocal("login", "signed-in")
+	thread.SetLocal("session", "signed-in")
+	if _, err := service_test_call(thread, "browser"); err != nil {
+		t.Fatalf("the function's add failed: %v", err)
+	}
+	row, _ := db_user(user, "user").row("select login from accounts where type='browser'")
+	if row_string(row, "login") != "signed-in" {
+		t.Errorf("THE POINT: the browser account the service added is bound to %q, not the request's sign-in", row_string(row, "login"))
+	}
+
+	db_user(user, "user").exec("delete from accounts")
+	background := create_test_thread(user, caller)
+	background.SetLocal("login", "signed-in")
+	if _, err := service_test_call(background, "browser"); err != nil {
+		t.Fatalf("the function's add failed: %v", err)
+	}
+	if row, _ := db_user(user, "user").row("select login from accounts where type='browser'"); row_string(row, "login") != "" {
+		t.Errorf("a call no signed-in request made bound the account to %q", row_string(row, "login"))
 	}
 }
 

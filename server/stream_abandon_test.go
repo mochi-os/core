@@ -314,6 +314,7 @@ func TestBulkWritersEndWithTheirCall(t *testing.T) {
 		{"streams.go", "func (s *Stream) sl_write_raw("},
 		{"streams.go", "func (s *Stream) sl_write_upload("},
 		{"git.go", "func api_git_archive("},
+		{"git.go", "func api_git_blob_write("},
 	} {
 		if !strings.Contains(function_body(t, writer.file, writer.signature), "stream_bound(") {
 			t.Errorf("%s does not bind its transfer to its call (stream_bound), so a peer that stops reading holds it past its limit", writer.signature)

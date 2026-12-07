@@ -321,7 +321,7 @@ func TestXMPPNotices(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	env.apps(t)
 	remote := env.remote(t, "remote.test")
-	db_open("db/queue.db").exec("create table if not exists pushes (id text primary key, user text not null, account text not null, type text not null, identifier text not null default '', data text not null default '', app text not null default '', category text not null default '', object text not null default '', title text not null default '', body text not null default '', link text not null default '', event text not null default '', attempts integer not null default 0, next_retry integer not null, created integer not null)")
+	db_open("db/queue.db").exec("create table if not exists pushes (id text primary key, user text not null, account text not null, app text not null default '', category text not null default '', object text not null default '', title text not null default '', body text not null default '', link text not null default '', event text not null default '', attempts integer not null default 0, next_retry integer not null, created integer not null)")
 	db_user(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l2', 'xmpp', '', 'carol@remote.test', '{}', 1, 1, 1)")
 	thread := linked_thread(env.alice)
 	app, _ := thread.Local("app").(*App)

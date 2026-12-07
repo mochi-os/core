@@ -3815,3 +3815,104 @@ func TestAccountAddRefusalTranslated(t *testing.T) {
 		t.Errorf("CONTROL: the refused account was left behind: %v", row)
 	}
 }
+
+// TestAccountAddOneHostedAccountPerHandle: "this handle already has an account
+// on this network" was a read, then an insert some statements later, so two
+// adds for one handle that overlapped - a double submit - both passed and
+// made two accounts on one address. The check and the making are one step.
+func TestAccountAddOneHostedAccountPerHandle(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	h, err := handle_reserve(root, "", "rootier", "handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := create_external_app("app2")
+	permission_grant(root, app.id, "accounts/write")
+	const adds = 6
+	// Each add that passes the check waits there for the others, up to a
+	// limit: unserialised, every add passes it before any makes an account.
+	var arrived atomic.Int32
+	account_hosted_checked = func() {
+		arrived.Add(1)
+		for limit := time.Now().Add(300 * time.Millisecond); arrived.Load() < adds && time.Now().Before(limit); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Cleanup(func() { account_hosted_checked = func() {} })
+	overlap := func(name string, add func() error) {
+		arrived.Store(0)
+		var made atomic.Int32
+		var wait sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < adds; i++ {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				<-start
+				if add() == nil {
+					made.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wait.Wait()
+		if arrived.Load() == 0 {
+			t.Fatalf("CONTROL: %s: no add reached the making of an account", name)
+		}
+		if n := made.Load(); n != 1 {
+			t.Errorf("THE POINT: %s: %d of %d overlapping adds for one handle made an account, want 1", name, n, adds)
+		}
+	}
+	overlap("mochi.account.add", func() error {
+		thread := create_test_thread(root, app)
+		thread.SetLocal("context", context.Background())
+		_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("rooty")}})
+		return err
+	})
+	overlap("account_hosted_add", func() error {
+		_, err := account_hosted_add(root, "matrix", h)
+		return err
+	})
+	if n := len(accounts_hosted(root, "fediverse")); n != 1 {
+		t.Errorf("the user has %d fediverse accounts on one handle", n)
+	}
+	if n := len(accounts_hosted(root, "matrix")); n != 1 {
+		t.Errorf("the user has %d matrix accounts on one handle", n)
+	}
+}
+
+// TestSharedInboxOnAnotherHostFetchesNothing: a delivery to the shared inbox
+// of a host this server does not serve (a domain it no longer serves) is
+// answered not found before anything is read or fetched, while the same
+// delivery on a served domain is taken.
+func TestSharedInboxOnAnotherHostFetchesNothing(t *testing.T) {
+	_, bob := create_activitypub_test_env(t)
+	fetched := 0
+	saved := resolve_fetch
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		fetched++
+		return saved(ctx, address, accept)
+	}
+	t.Cleanup(func() { resolve_fetch = saved })
+
+	body := []byte(json_encode(follow_activity(bob, "https://remote.example/follows/elsewhere")))
+	r := httptest.NewRequest("POST", "https://gone.example/~/inbox", bytes.NewReader(body))
+	r.Header.Set("Content-Type", activitypub_type)
+	if err := signature_sign(r, bob.key_id, bob.private, body); err != nil {
+		t.Fatal(err)
+	}
+	if w := activitypub_request(t, r); w.Code != http.StatusNotFound {
+		t.Errorf("THE POINT: a shared-inbox delivery on a host not served was answered %d, not 404", w.Code)
+	}
+	if fetched != 0 {
+		t.Errorf("THE POINT: a shared-inbox delivery on a host not served fetched %d documents, want none", fetched)
+	}
+
+	if w := signed_post(t, bob, "/~/inbox", follow_activity(bob, "https://remote.example/follows/here"), nil); w.Code != http.StatusAccepted {
+		t.Fatalf("control: the shared inbox on a served domain answered %d %s", w.Code, w.Body.String())
+	}
+}

@@ -241,3 +241,25 @@ func TestQueueCleanupTimeoutDedup(t *testing.T) {
 		t.Error("fresh row should survive cleanup")
 	}
 }
+
+// TestQueueLocationsCountTheLearnedRoutes is #669: the locations a timeout
+// reports are counted on the routes delivery uses, so a private member only
+// the sender's learned rows place is not reported gone, which removed them
+// from every chat after a week offline. An entity placed by no means is 0.
+func TestQueueLocationsCountTheLearnedRoutes(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	from, _ := new_entity_keys(t)
+	private := test_entity_id('v')
+	user := user_owning_entity(from)
+	if user == nil {
+		t.Fatal("fixture: the sender has no user")
+	}
+	db_user(user, "user").exec("insert into directory (entity, peer, created, seen) values (?, ?, ?, ?)", private, "12D3KooWLearnedPeerAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", now(), now())
+	if got := queue_locations(from, private); got != 1 {
+		t.Errorf("THE POINT: a private entity the sender's learned rows place counts %d locations, want 1", got)
+	}
+	if got := queue_locations(from, test_entity_id('g')); got != 0 {
+		t.Errorf("CONTROL: an entity nothing places counts %d locations", got)
+	}
+}

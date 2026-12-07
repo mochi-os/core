@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path"
@@ -472,19 +473,20 @@ func storage_size(root *os.Root, name string) int64 {
 
 var (
 	api_file = sls.FromStringDict(sl.String("mochi.file"), sl.StringDict{
-		"age":     sl.NewBuiltin("mochi.file.age", api_file_age),
-		"size":    sl.NewBuiltin("mochi.file.size", api_file_size),
-		"clean":   sl.NewBuiltin("mochi.file.clean", api_file_clean),
-		"copy":    sl.NewBuiltin("mochi.file.copy", api_file_copy),
-		"maximum": sl.NewBuiltin("mochi.file.maximum", api_file_maximum),
-		"delete":  sl.NewBuiltin("mochi.file.delete", api_file_delete),
-		"exists":  sl.NewBuiltin("mochi.file.exists", api_file_exists),
-		"head":    sl.NewBuiltin("mochi.file.head", api_file_head),
-		"list":    sl.NewBuiltin("mochi.file.list", api_file_list),
-		"move":    sl.NewBuiltin("mochi.file.move", api_file_move),
-		"read":    sl.NewBuiltin("mochi.file.read", api_file_read),
-		"type":    sl.NewBuiltin("mochi.file.type", api_file_type),
-		"write":   sl.NewBuiltin("mochi.file.write", api_file_write),
+		"age":       sl.NewBuiltin("mochi.file.age", api_file_age),
+		"size":      sl.NewBuiltin("mochi.file.size", api_file_size),
+		"clean":     sl.NewBuiltin("mochi.file.clean", api_file_clean),
+		"copy":      sl.NewBuiltin("mochi.file.copy", api_file_copy),
+		"maximum":   sl.NewBuiltin("mochi.file.maximum", api_file_maximum),
+		"remaining": sl.NewBuiltin("mochi.file.remaining", api_file_remaining),
+		"delete":    sl.NewBuiltin("mochi.file.delete", api_file_delete),
+		"exists":    sl.NewBuiltin("mochi.file.exists", api_file_exists),
+		"head":      sl.NewBuiltin("mochi.file.head", api_file_head),
+		"list":      sl.NewBuiltin("mochi.file.list", api_file_list),
+		"move":      sl.NewBuiltin("mochi.file.move", api_file_move),
+		"read":      sl.NewBuiltin("mochi.file.read", api_file_read),
+		"type":      sl.NewBuiltin("mochi.file.type", api_file_type),
+		"write":     sl.NewBuiltin("mochi.file.write", api_file_write),
 	})
 )
 
@@ -649,16 +651,32 @@ func user_storage_dir(u *User) string {
 	return fmt.Sprintf("%s/users/%s", data_dir, u.UID)
 }
 
-// Calculate total size of files in a directory
+// dir_size totals the sizes of the files under a directory. A file removed
+// between the walk listing its directory and reading it holds no bytes and is
+// passed over: a user's tree is where files come and go - SQLite removes a
+// database's -wal and -shm when its last connection closes, temporaries are
+// renamed away, another request deletes an attachment - and failing the walk
+// failed the write that asked for the figure. Any other error still fails it.
 func dir_size(path string) (int64, error) {
 	var size int64
-	err := filepath.Walk(path, func(_ string, information os.FileInfo, err error) error {
+	err := filepath.WalkDir(path, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		information, err := entry.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if information != nil && !information.IsDir() {
-			size += information.Size()
-		}
+		size += information.Size()
 		return nil
 	})
 	return size, err
@@ -804,8 +822,20 @@ func api_file_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 		return sl_error(fn, "storage limit exceeded")
 	}
 
-	written, err := root_write_file(root, destination, f)
+	// Written beside the destination and renamed over it. Opening the
+	// destination truncated it before a byte was read, so a copy onto its own
+	// source emptied the file and answered success, and a copy that failed
+	// part way left the destination truncated.
+	owner := storage_owner(root.Name())
+	temporary := filepath.Join(filepath.Dir(destination), "."+filepath.Base(destination)+".copy-"+uid())
+	written, err := root_write_file(root, temporary, f)
+	if err == nil {
+		err = storage_rename(root, owner, temporary, destination)
+	}
 	if err != nil {
+		if _, missing := root.Lstat(temporary); missing == nil {
+			storage_remove(root, owner, temporary)
+		}
 		return sl_error(fn, "unable to write file")
 	}
 
@@ -817,6 +847,25 @@ func api_file_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 // core enforces rather than keeping its own copy.
 func api_file_maximum(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	return sl.MakeInt64(object_maximum), nil
+}
+
+// mochi.file.remaining() -> integer: The bytes the storage account the app's
+// files go to may still store, counted as every write is checked against it,
+// so an app can refuse work that would not fit before starting it. An
+// administrator's storage has no quota: the answer is then the largest integer.
+func api_file_remaining(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 0 || len(kwargs) != 0 {
+		return sl_error(fn, "syntax: no arguments")
+	}
+	user, err := principal_storage(t)
+	if err != nil || user == nil {
+		return sl_error(fn, "no user")
+	}
+	remaining, err := storage_remaining(storage_request_of(t), user)
+	if err != nil {
+		return sl_error(fn, "unable to measure storage: %v", err)
+	}
+	return sl.MakeInt64(max(remaining, 0)), nil
 }
 
 // mochi.file.age(file) -> integer or None: Seconds since a file was last
@@ -1247,7 +1296,7 @@ func cache_manager() {
 	}
 }
 
-// Remove cache files older than cache_age_maximum and the directories apps'
+// Remove cache files unused for cache_age_maximum and the directories apps'
 // entries left empty for as long, then enforce the byte budget over the apps
 // namespace (cache_evict). The marker that keeps a locked Windows cache
 // directory from ever being empty (directories_marker) is left however old it
@@ -1255,11 +1304,20 @@ func cache_manager() {
 func cache_cleanup() {
 	cutoff := time.Now().Add(-cache_age_maximum)
 	marker := filepath.Join(cache_dir, directories_marker)
+	apps := filepath.Join(cache_dir, "apps") + string(os.PathSeparator)
 	filepath.Walk(cache_dir, func(path string, information os.FileInfo, err error) error {
 		if err != nil || information.IsDir() || path == marker {
 			return nil
 		}
-		if information.ModTime().Before(cutoff) {
+		// An app's entry ages from its last use, which cache_used records in
+		// the access time while the modification time stays the time it was
+		// written: a thumbnail read daily is not thrown away a week after it
+		// was made. Anything else here (the upload spool) ages from its write.
+		used := information.ModTime()
+		if strings.HasPrefix(path, apps) {
+			used = file_accessed(information)
+		}
+		if used.Before(cutoff) {
 			os.Remove(path)
 		}
 		return nil

@@ -295,6 +295,7 @@ func stream_dispatch(st *Stream, open *Frame, user *User, to, peer string) {
 		stream:          st,
 		user:            user,
 		payer:           st.payer,
+		opened:          true,
 	}
 
 	if err := e.route(); err != nil {

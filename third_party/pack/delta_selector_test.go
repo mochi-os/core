@@ -282,3 +282,84 @@ func TestEncodeSearchesABaselessDeltaOnlyBesideItsRelative(t *testing.T) {
 		t.Errorf("without Related, an object without its base went as %d deltas, want 1: it is searched, as a repack needs", deltas)
 	}
 }
+
+// panic_storer is a cycle_storer whose read of one object whole panics.
+type panic_storer struct {
+	*cycle_storer
+	fault plumbing.Hash
+}
+
+func (s *panic_storer) EncodedObject(kind plumbing.ObjectType, hash plumbing.Hash) (plumbing.EncodedObject, error) {
+	if hash == s.fault {
+		panic("cannot read " + hash.String())
+	}
+	return s.cycle_storer.EncodedObject(kind, hash)
+}
+
+// The delta search runs a goroutine per object type, and a panic in one -
+// the encoder panics on states it does not expect, in packs a pusher sent -
+// ended the server: no caller's recover sees another goroutine's panic. It
+// is the search's error.
+func TestEncodeReturnsASearchPanic(t *testing.T) {
+	store := &cycle_storer{Storage: memory.NewStorage(), deltas: map[plumbing.Hash]plumbing.EncodedObject{}}
+	text := strings.Repeat("a line of a file that changes a little between versions\n", 200)
+	base := cycle_blob(t, store.Storage, text+"base\n")
+	stored := cycle_blob(t, store.Storage, text+"stored against the base, and longer\n")
+	target := cycle_blob(t, store.Storage, text+"t\n")
+	store.deltas[stored.Hash()] = cycle_stored(t, base, stored)
+
+	var buffer bytes.Buffer
+	encoder := NewEncoder(&buffer, &panic_storer{cycle_storer: store, fault: stored.Hash()}, false)
+	_, err := encoder.Encode([]plumbing.Hash{base.Hash(), stored.Hash(), target.Hash()}, 10)
+	if err == nil || !strings.Contains(err.Error(), "delta search failed") {
+		t.Errorf("THE POINT: a panic in the delta search answered %v, want it as the search's error", err)
+	}
+}
+
+// The delta search read an object and every base it was tried against whole,
+// with an index of the base beside them, whatever their size: two versions of
+// a large file cost a fetch or a repack several times their size. One over
+// Maximum is neither searched nor offered as a base.
+func TestEncodeSearchesNoObjectOverTheMaximum(t *testing.T) {
+	store := memory.NewStorage()
+	text := strings.Repeat("a line of a file that changes a little between versions\n", 200)
+	one := cycle_blob(t, store, text+"one\n")
+	other := cycle_blob(t, store, text+"other\n")
+	deltas := func(maximum int64) int {
+		var buffer bytes.Buffer
+		encoder := NewEncoder(&buffer, store, false)
+		encoder.Maximum = maximum
+		if _, err := encoder.Encode([]plumbing.Hash{one.Hash(), other.Hash()}, 10); err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		scanner := packfile.NewScanner(bytes.NewReader(buffer.Bytes()))
+		_, count, err := scanner.Header()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := 0
+		for range count {
+			header, err := scanner.NextObjectHeader()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if header.Type == plumbing.OFSDeltaObject || header.Type == plumbing.REFDeltaObject {
+				found++
+			}
+			if _, _, err := scanner.NextObject(io.Discard); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return found
+	}
+
+	if found := deltas(0); found != 1 {
+		t.Fatalf("CONTROL: two versions of a file with no maximum went as %d deltas, want 1", found)
+	}
+	if found := deltas(one.Size() - 1); found != 0 {
+		t.Errorf("THE POINT: objects over the maximum were searched, and %d went as deltas", found)
+	}
+	if found := deltas(one.Size() + 100); found != 1 {
+		t.Errorf("objects under the maximum went as %d deltas, want 1", found)
+	}
+}

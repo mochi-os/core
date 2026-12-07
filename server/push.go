@@ -34,7 +34,10 @@ const (
 )
 
 // Push is one notification aimed at one account: everything the delivery
-// switch needs, and therefore everything a queued row has to carry.
+// switch needs. A queued row carries the notification and the account's id
+// alone; Type, Identifier and Data are read from the account row when the push
+// is sent (push_queue_process), so a retry goes to the registration as it is
+// then and no credential is copied out of the user's database.
 type Push struct {
 	User       *User
 	Account    string
@@ -48,6 +51,68 @@ type Push struct {
 	Body       string
 	Link       string
 	Event      string
+	// Login is the session a browser account was registered from, read with
+	// the account; "" for every other account.
+	Login string
+	// refused is set by a delivery whose service will never take this push as
+	// it is (larger than it accepts): it is dropped, not retried, and the
+	// account kept.
+	refused bool
+}
+
+// push_text_maximum bounds a push's title, body and link together, as JSON
+// escapes them. A Web Push is one 4096-byte record (webpush-go refuses a JSON
+// payload over about 3990 bytes) and FCM a data message of 4096 bytes, and
+// either refusal is deterministic: a push over it failed every retry. The
+// rest of the budget is the tag, path, app and id beside them.
+const push_text_maximum = 3000
+
+// bound fits the push's title, body and link into push_text_maximum: the body
+// is shortened first, ending in an ellipsis, then a link that does not fit is
+// dropped (a tap then opens the app) and the body tried whole again, then the
+// title shortened. Measured as JSON escapes the text, which a body of markup
+// grows several times over.
+func (p *Push) bound() {
+	fits := func() bool {
+		encoded, _ := json.Marshal(map[string]string{"title": p.Title, "body": p.Body, "link": p.Link})
+		return len(encoded) <= push_text_maximum
+	}
+	// shorten keeps the longest start of *field, on a character, that fits
+	// with an ellipsis after it, and reports whether any did; the encoded size
+	// grows with the start kept, so the longest is found by halving.
+	shorten := func(field *string) bool {
+		const ellipsis = "…"
+		whole := *field
+		*field = ""
+		if !fits() {
+			*field = whole
+			return false
+		}
+		low, high := 0, len(whole)
+		for low < high {
+			middle := (low + high + 1) / 2
+			*field = text_cut(whole, middle) + ellipsis
+			if fits() {
+				low = middle
+			} else {
+				high = middle - 1
+			}
+		}
+		*field = ""
+		if keep := text_cut(whole, low); keep != "" {
+			*field = keep + ellipsis
+		}
+		return true
+	}
+	if fits() || shorten(&p.Body) {
+		return
+	}
+	p.Link = ""
+	if fits() || shorten(&p.Body) {
+		return
+	}
+	p.Body = ""
+	shorten(&p.Title)
 }
 
 // tag is the collapse key the client groups notifications by.
@@ -75,7 +140,15 @@ func (p *Push) path() string {
 // provider is wired once; push_test asserts every notify provider has an entry.
 var push_deliverers = map[string]func(*Push) (success, retire bool){
 	"browser": func(p *Push) (bool, bool) {
-		return account_deliver_browser(p.Data, p.Title, p.Body, p.Link, p.tag(), p.path())
+		// The sign-in that registered it has ended: signed out, revoked or
+		// expired. The account goes, so the browser no longer shows the
+		// user's notifications to whoever is at it now.
+		if p.Login != "" && !account_login_live(p.Login) {
+			return false, true
+		}
+		success, retire, refused := account_deliver_browser(p.Data, p.Title, p.Body, p.Link, p.tag(), p.path())
+		p.refused = refused
+		return success, retire
 	},
 	"email": func(p *Push) (bool, bool) {
 		return account_deliver_email(p.Identifier, p.Title, p.Body, p.Link), false
@@ -94,18 +167,21 @@ var push_deliverers = map[string]func(*Push) (success, retire bool){
 		server, _ := p.Data["server"].(string)
 		topic, _ := p.Data["topic"].(string)
 		token, _ := p.Data["token"].(string)
-		return account_deliver_ntfy(server, topic, token, p.Title, p.Body, p.Link), false
+		return account_deliver_ntfy(server, topic, token, p.Title, p.Body, p.Link)
 	},
 	"unifiedpush": func(p *Push) (bool, bool) {
-		return account_deliver_unifiedpush(p.User, p.Account, p.Data, p.Title, p.Body, p.Link, p.tag(), p.App, p.Event)
+		success, retire, refused := account_deliver_unifiedpush(p.User, p.Account, p.Data, p.Title, p.Body, p.Link, p.tag(), p.App, p.Event)
+		p.refused = refused
+		return success, retire
 	},
 	"fcm": func(p *Push) (bool, bool) {
-		success, retire, _ := account_deliver_fcm(p.Data, p.Title, p.Body, p.Link, p.tag(), p.App, p.Event)
+		success, retire, refused, _ := account_deliver_fcm(p.Data, p.Title, p.Body, p.Link, p.tag(), p.App, p.Event)
+		p.refused = refused
 		return success, retire
 	},
 	"url": func(p *Push) (bool, bool) {
 		secret, _ := p.Data["secret"].(string)
-		return account_deliver_url(p.Identifier, secret, p.App, p.Category, p.Object, p.Title, p.Body, p.Link), false
+		return account_deliver_url(p.Identifier, secret, p.App, p.Category, p.Object, p.Title, p.Body, p.Link)
 	},
 }
 
@@ -140,14 +216,11 @@ func account_deliver(p *Push) (success, retire, handled bool) {
 }
 
 // push_queue_insert writes p as a row tried attempts times and due at due, and
-// answers its id, or "" when the row could not be written.
+// answers its id, or "" when the row could not be written. The row names the
+// account and carries the notification; the destination's credentials stay in
+// the user's own database, read again when the row is sent.
 func push_queue_insert(p *Push, attempts int, due int64) string {
 	if p.User == nil || p.Account == "" {
-		return ""
-	}
-	data, err := json.Marshal(p.Data)
-	if err != nil {
-		debug("Push not queuing %q: payload will not encode: %v", p.Account, err)
 		return ""
 	}
 	db := db_open("db/queue.db")
@@ -156,10 +229,10 @@ func push_queue_insert(p *Push, attempts int, due int64) string {
 		return ""
 	}
 	id := uid()
-	if err := push_write(db, `insert into pushes (id, user, account, type, identifier, data, app, category,
+	if err := push_write(db, `insert into pushes (id, user, account, app, category,
 			object, title, body, link, event, attempts, next_retry, created)
-		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, p.User.UID, p.Account, p.Type, p.Identifier, string(data),
+		values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, p.User.UID, p.Account,
 		p.App, p.Category, p.Object, p.Title, p.Body, p.Link, p.Event,
 		attempts, due, now()); err != nil {
 		info("Push not queuing %q: %v", p.Account, err)
@@ -365,7 +438,7 @@ func push_settle(id string, attempts int, p *Push, success, retire, handled bool
 	switch {
 	case success:
 		write("delete from pushes where id=?", id)
-		db_user_brief(p.User, "user").exec_bg("push delivered", "update accounts set last_delivered=? where id=?", now(), p.Account)
+		db_user_brief(p.User, "user").exec_bg("push delivered", "update accounts set last_delivered=?, failures=0 where id=?", now(), p.Account)
 	case retire || !handled:
 		// Permanently dead, or a provider this build does not know or this
 		// server has not configured. Retrying any of them forever is how a
@@ -373,21 +446,75 @@ func push_settle(id string, attempts int, p *Push, success, retire, handled bool
 		write("delete from pushes where id=?", id)
 		if retire {
 			db_user_brief(p.User, "user").exec_bg("push retire", "delete from accounts where id=?", p.Account)
+			account_removed(p.User, p.Account)
 		}
-	case attempts+1 >= push_attempts_maximum:
-		// The notification is lost, and this is the one moment in the path
-		// worth an operator's attention: every failure that reaches here was
-		// transient by construction, and this is where that stops being true.
-		// The email throttle keys on the format, so a provider outage costs one
-		// mail rather than one per push.
-		warn("Push giving up on %s destination %q after %d attempts",
-			p.Type, p.Account, attempts+1)
+	case p.refused:
+		// The service will never take this push as it is, which says nothing
+		// of the destination: dropped, the account kept, no one mailed.
+		info("Push to %s destination %q dropped: the service refuses its size", p.Type, p.Account)
 		write("delete from pushes where id=?", id)
+	case attempts+1 >= push_attempts_maximum:
+		write("delete from pushes where id=?", id)
+		push_exhausted(p, attempts+1)
 	case id == "":
 		push_queue_insert(p, attempts+1, queue_next_retry(attempts))
 	default:
 		write("update pushes set attempts=?, next_retry=? where id=?",
 			attempts+1, queue_next_retry(attempts), id)
+	}
+}
+
+// push_failures_maximum is how many pushes in a row a destination may lose,
+// each after every attempt, before its account is switched off and its owner
+// told. A webhook, ntfy server, Pushbullet token or notices room that never
+// works again was otherwise tried five times for every notification its user
+// received, for ever.
+const push_failures_maximum = 5
+
+// push_tell sends a user a notification from core; a test stands its own in.
+var push_tell = func(user *User, args Map) error {
+	return service_call_as_server(user.UID, "notifications", "send", args)
+}
+
+// push_exhausted records a push lost after its last attempt. FCM is the
+// operator's to configure, so its losses are mailed to the administrator and
+// count nothing against the user's account. Any other destination is the
+// user's: the loss is logged, counted on the account (cleared by any
+// delivery), and the account switched off at push_failures_maximum, with its
+// owner told why.
+func push_exhausted(p *Push, attempts int) {
+	if p.Type == "fcm" {
+		// The email throttle keys on the format, so a provider outage costs
+		// one mail rather than one per push.
+		warn("Push giving up on %s destination %q after %d attempts", p.Type, p.Account, attempts)
+		return
+	}
+	info("Push giving up on %s destination %q after %d attempts", p.Type, p.Account, attempts)
+	db := db_user(p.User, "user")
+	defer db.close()
+	if db == nil {
+		return
+	}
+	db.exec_bg("push failed", "update accounts set failures=failures+1 where id=?", p.Account)
+	row, err := db.row("select id, type, label, identifier, enabled, failures from accounts where id=?", p.Account)
+	if err != nil || row == nil || row_int(row, "failures") < push_failures_maximum || row_int(row, "enabled") == 0 {
+		return
+	}
+	db.exec_bg("push disabled", "update accounts set enabled=0, failures=0 where id=?", p.Account)
+	info("Push destination %s %q switched off after %d lost pushes in a row", p.Type, p.Account, push_failures_maximum)
+	language := user_language(p.User)
+	err = push_tell(p.User, Map{
+		"topic":  "accounts/disabled",
+		"object": p.Account,
+		"title":  resolve_core_label(language, "push.disabled.title", nil),
+		"body":   resolve_core_label(language, "push.disabled.body", map[string]any{"account": account_display_label(row, language)}),
+		"url":    "/settings/user/accounts",
+		"label":  resolve_core_label(language, "push.disabled.topic", nil),
+		"event":  "accounts/disabled:" + p.Account + ":" + itoa(int(now())),
+		"count":  int64(1),
+	})
+	if err != nil {
+		info("Push destination %q switched off; telling its owner failed: %v", p.Account, err)
 	}
 }
 
@@ -491,12 +618,18 @@ func push_queue_process() int {
 		user := push_lookup(a.user)
 		// The account must still exist and still be verified: a user who
 		// removed a destination should not have it retried at them, and one
-		// that went away with its user has nothing to deliver to.
-		have := false
+		// that went away with its user has nothing to deliver to. Its
+		// destination is read as it is now: a registration refreshed since
+		// the push was queued (an FCM token, updated in place) is sent to as
+		// refreshed, so a retire always names the live registration.
+		var account map[string]any
 		if user != nil {
-			have, _ = db_user_brief(user, "user").exists("select 1 from accounts where id=? and verified > 0", a.account)
+			if accounts := db_user(user, "user"); accounts != nil {
+				account, _ = accounts.row("select type, identifier, data, login from accounts where id=? and verified > 0", a.account)
+				accounts.close()
+			}
 		}
-		if !have {
+		if account == nil {
 			taken = taken[:len(taken)-1]
 			push_flight.release(a.user, a.account, a.attempts > 0, false)
 			if !write("delete from pushes where id=?", a.id) {
@@ -507,12 +640,12 @@ func push_queue_process() int {
 		}
 
 		var data map[string]any
-		if raw := row_string(row, "data"); raw != "" {
+		if raw := row_string(account, "data"); raw != "" {
 			json.Unmarshal([]byte(raw), &data)
 		}
 		a.push = &Push{
-			User: user, Account: a.account, Type: row_string(row, "type"),
-			Identifier: row_string(row, "identifier"), Data: data,
+			User: user, Account: a.account, Type: row_string(account, "type"),
+			Identifier: row_string(account, "identifier"), Data: data, Login: row_string(account, "login"),
 			App: row_string(row, "app"), Category: row_string(row, "category"),
 			Object: row_string(row, "object"), Title: row_string(row, "title"),
 			Body: row_string(row, "body"), Link: row_string(row, "link"),
@@ -637,29 +770,37 @@ func account_sync_signal(user *User, kind string) {
 	wait := account_sync_window - time.Since(state.last)
 	if wait <= 0 {
 		state.last = time.Now()
-		go account_sync_deliver(user, kind)
+		// Under guard, as push_deliver is: a panic in a provider here, off
+		// any request, would otherwise end the process.
+		go guard("account sync", nil, func() { account_sync_deliver(user, kind) })
 		return
 	}
 	state.timer = time.AfterFunc(wait, func() {
-		// Asked before the lock, as it may read users.db.
-		absent := user_absent(user.UID)
-		account_sync_lock.Lock()
-		// Forgotten while this waited for the lock: the user was purged.
-		if account_sync_states[key] != state {
-			account_sync_lock.Unlock()
-			return
-		}
-		// Set beside a purge, after its forget: the account went meanwhile.
-		if absent {
-			delete(account_sync_states, key)
-			account_sync_lock.Unlock()
-			return
-		}
-		state.timer = nil
-		state.last = time.Now()
-		account_sync_lock.Unlock()
-		account_sync_deliver(user, kind)
+		guard("account sync", nil, func() { account_sync_close(user, kind, key, state) })
 	})
+}
+
+// account_sync_close sends the signal held back at the close of a window,
+// unless the user was purged meanwhile.
+func account_sync_close(user *User, kind, key string, state *account_sync_state) {
+	// Asked before the lock, as it may read users.db.
+	absent := user_absent(user.UID)
+	account_sync_lock.Lock()
+	// Forgotten while this waited for the lock: the user was purged.
+	if account_sync_states[key] != state {
+		account_sync_lock.Unlock()
+		return
+	}
+	// Set beside a purge, after its forget: the account went meanwhile.
+	if absent {
+		delete(account_sync_states, key)
+		account_sync_lock.Unlock()
+		return
+	}
+	state.timer = nil
+	state.last = time.Now()
+	account_sync_lock.Unlock()
+	account_sync_deliver(user, kind)
 }
 
 // account_sync_forget cancels a user's pending sync signals and forgets their
@@ -686,7 +827,13 @@ func account_sync_forget(uid string) {
 // keys as a notification is. A signal that fails is not retried; the device's
 // scheduled sync catches up.
 func account_sync_send(user *User, kind string) {
-	rows, err := db_user_brief(user, "user").rows("select id, type, data from accounts where verified>0 and type in ('fcm', 'unifiedpush')")
+	// nil when the user's database cannot be opened.
+	db := db_user(user, "user")
+	defer db.close()
+	if db == nil {
+		return
+	}
+	rows, err := db.rows("select id, type, data from accounts where verified>0 and type in ('fcm', 'unifiedpush')")
 	if err != nil {
 		return
 	}

@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	sl "go.starlark.net/starlark"
 )
 
 // schema_source is a development app at either schema: version 2 adds a
@@ -265,5 +267,127 @@ func TestScheduledEventReadsTheDevelopmentManifest(t *testing.T) {
 	}
 	if n := db.integer("select count(*) from alpha where extra='ran'"); n != 1 {
 		t.Error("the scheduled handler's write is missing: it queried the column before the upgrade added it")
+	}
+}
+
+// schema_service_manifest is schema_manifest for an app that provides a
+// service, whose one function writes the version 2 column.
+func schema_service_manifest(schema int) string {
+	return `{"version":"1.0","label":"schema","architecture":{"engine":"starlark","version":` +
+		itoa(app_version_maximum) + `},"execute":["app.star"],"services":["schemaservice"],` +
+		`"functions":{"tick":{"function":"tick","open":true}},"database":{"file":"schema.db","schema":` +
+		itoa(schema) + `,"create":{"function":"database_create"},"upgrade":{"function":"database_upgrade"}}}`
+}
+
+// TestServiceCallReadsTheDevelopmentManifest: mochi.service.call is a way in
+// too. It ran a development provider's new code without rereading its
+// manifest, so a provider reached only through service calls met the schema
+// its old manifest named, and its first query of the new table failed.
+func TestServiceCallReadsTheDevelopmentManifest(t *testing.T) {
+	test_data_directory(t)
+	a, av, manifest := schema_app(t, "schemaservice", schema_source)
+	schema_file(t, manifest, schema_service_manifest(1), time.Now().Add(-time.Minute))
+	reload_now(av)
+	if len(av.Services) != 1 || av.Functions["tick"].Function != "tick" {
+		t.Fatalf("the app did not load its service from the manifest: %v %v", av.Services, av.Functions)
+	}
+	caller := create_external_app("schemacaller")
+	original := apps
+	apps = map[string]*App{a.id: a}
+	t.Cleanup(func() { apps = original; resolution_invalidate() })
+	resolution_invalidate()
+
+	u := create_permission_test_user(t, "schemaserviceuser")
+	if db := db_app(u, a); db == nil || db.integer("pragma user_version") != 1 {
+		t.Fatal("the database was not created at schema 1")
+	}
+
+	schema_file(t, manifest, schema_service_manifest(2), schema_settled())
+	thread := create_test_thread(u, caller)
+	if _, err := api_service_call(thread, sl.NewBuiltin("mochi.service.call", nil), sl.Tuple{sl.String("schemaservice"), sl.String("tick")}, nil); err != nil {
+		t.Errorf("THE POINT: the call ran the provider's new code against its old schema: %v", err)
+	}
+
+	db := db_app(u, a)
+	if v := db.integer("pragma user_version"); v != 2 {
+		t.Errorf("user_version = %d after a service call into the raised app, want 2", v)
+	}
+	if n := db.integer("select count(*) from alpha where extra='ran'"); n != 1 {
+		t.Error("the function's write is missing: it queried the column before the upgrade added it")
+	}
+}
+
+// TestRereadMigratesAFileWoundBack: a test of a schema step winds a user's
+// file back a version, as it was before the step, while the handle open on it
+// is ready at the app's schema. On a development server mochi.development.reread
+// has the next open read the file's version and run the step again; without
+// it the handle keeps the fast path and the step never runs. It reaches the
+// caller's handles alone, and elsewhere does nothing.
+func TestRereadMigratesAFileWoundBack(t *testing.T) {
+	test_data_directory(t)
+	a, av, manifest := schema_app(t, "schemareread", schema_source)
+	original := apps
+	apps = map[string]*App{a.id: a}
+	t.Cleanup(func() { apps = original; resolution_invalidate() })
+	resolution_invalidate()
+	saved := development_values
+	t.Cleanup(func() { development_values = saved })
+
+	u := &User{UID: "schemarereaduser"}
+	other := &User{UID: "schemarereadother"}
+	// Each file is made at schema 1 and brought to 2 by the step, as a user's
+	// file is before a flow winds it back.
+	for _, user := range []*User{u, other} {
+		if db := db_app(user, a); db == nil || db.integer("pragma user_version") != 1 {
+			t.Fatalf("the database of %s was not made at schema 1", user.UID)
+		}
+	}
+	schema_file(t, manifest, schema_manifest(2), schema_settled())
+	av.reload()
+	wind := func(user *User) {
+		db := db_app(user, a)
+		if db == nil || db.integer("pragma user_version") != 2 || !schema_column(db) {
+			t.Fatalf("the database of %s was not made at schema 2", user.UID)
+		}
+		db.exec("alter table alpha drop column extra")
+		db.exec("pragma user_version=1")
+	}
+	reread := func(user *User) sl.Value {
+		got, err := api_development_reread(create_test_thread(user, create_external_app("test")), sl.NewBuiltin("mochi.development.reread", api_development_reread), sl.Tuple{sl.String(a.id)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	version := func(user *User) int {
+		db := db_app(user, a)
+		if db == nil {
+			t.Fatalf("db_app returned nil for %s", user.UID)
+		}
+		return db.integer("pragma user_version")
+	}
+	wind(u)
+	wind(other)
+
+	development_values = false
+	if got := reread(u); got != sl.False {
+		t.Errorf("a server not in development answered %v, want False", got)
+	}
+	if v := version(u); v != 1 {
+		t.Errorf("user_version = %d after a reread on a server not in development, want 1: it reached the handle", v)
+	}
+
+	development_values = true
+	if got := reread(u); got != sl.True {
+		t.Errorf("a development server answered %v, want True", got)
+	}
+	if v := version(u); v != 2 {
+		t.Errorf("THE POINT: user_version = %d on the open after a reread, want 2: the handle kept the fast path, so the wound-back file was never migrated", v)
+	}
+	if db := db_app(u, a); !schema_column(db) {
+		t.Error("THE POINT: the version 2 step's column is missing after the reread")
+	}
+	if v := version(other); v != 1 {
+		t.Errorf("user_version = %d for another user after the caller's reread, want 1: it reached a handle not the caller's", v)
 	}
 }

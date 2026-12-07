@@ -44,9 +44,17 @@ const starlark_queue_timeout = 60 * time.Second
 // before the rest queue. Sized for what the pool actually holds rather than for
 // core count: a slot is held for the handler's whole wall-clock, and most
 // handlers spend it blocked on SQLite, a P2P stream or an outbound fetch rather
-// than on a CPU. Nesting also means a slot is not a request - every commit-hook
-// level takes one, up to commit_hook_depth_maximum.
+// than on a CPU. Nesting also means a slot is not a request - every service-call
+// and commit-hook level takes one, up to starlark_depth_maximum.
 const starlark_concurrency_default = 1000
+
+// starlark_depth_maximum bounds how deep mochi.service.call and commit hooks
+// nest, on one counter (the thread's "depth"), since a chain alternating
+// between the two nests as deep and holds as many slots. Each level keeps its
+// concurrency slot for the whole descent, so a function that calls itself held
+// the whole pool before a bound sized like the pool stopped it, and every other
+// request on the server queued behind it. Real chains are a few levels deep.
+const starlark_depth_maximum = 16
 
 // Default bound for a call that is streaming a response to the client.
 const starlark_file_default = 900 * time.Second
@@ -1126,9 +1134,11 @@ func (s *Starlark) call(function string, args sl.Tuple, kwargs ...[]sl.Tuple) (s
 		default:
 		}
 		// The call did not stop — it is stuck in a built-in that does not check
-		// for cancellation. Abandon it. The goroutine runs its own cleanup and
-		// frees its semaphore slot when it eventually exits; touching the
-		// thread, its streams or its transaction from here would race with it.
+		// for cancellation. Abandon it. Its semaphore slot is returned now, by
+		// the deferred release at the acquire, so the abandoned goroutine runs
+		// on outside the pool, unbounded by it, until its built-in returns and
+		// it runs its own cleanup; touching the thread, its streams or its
+		// transaction from here would race with it.
 		debug("Starlark %s() timed out after %s", function, deadline)
 		return nil, &starlark_abandonment{err: fmt.Errorf("starlark: timeout after %s: %w", deadline, starlark_abandoned), finished: finished}
 	}

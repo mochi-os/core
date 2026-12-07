@@ -107,6 +107,7 @@ func api_table() sl.StringDict {
 				"integer":      sl.NewBuiltin("mochi.random.integer", api_random_integer),
 				"unambiguous":  sl.NewBuiltin("mochi.random.unambiguous", api_random_unambiguous),
 			}),
+			"development": api_development,
 			"server": sls.FromStringDict(sl.String("mochi.server"), sl.StringDict{
 				"id":          sl.NewBuiltin("mochi.server.id", api_server_id),
 				"fingerprint": sl.NewBuiltin("mochi.server.fingerprint", api_server_fingerprint),
@@ -155,6 +156,7 @@ func api_table() sl.StringDict {
 				"patch":   sl.NewBuiltin("mochi.url.patch", api_url_request),
 				"post":    sl.NewBuiltin("mochi.url.post", api_url_request),
 				"card":    sl.NewBuiltin("mochi.url.card", api_url_card),
+				"picture": sl.NewBuiltin("mochi.url.picture", api_url_picture),
 				"preview": sl.NewBuiltin("mochi.url.preview", api_url_preview),
 				"quote":   sl.NewBuiltin("mochi.url.quote", api_url_quote),
 				"put":     sl.NewBuiltin("mochi.url.put", api_url_request),
@@ -403,13 +405,12 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "invalid function")
 	}
 
-	// Check for deep recursion
+	// Check for deep recursion, on the counter commit hooks share.
 	depth := 1
-	depth_var := t.Local("depth")
-	if depth_var != nil {
-		depth = depth_var.(int)
+	if v, ok := t.Local("depth").(int); ok && v > 0 {
+		depth = v
 	}
-	if depth > 1000 {
+	if depth > starlark_depth_maximum {
 		return sl_error(fn, "reached maximum service recursion depth")
 	}
 
@@ -428,6 +429,13 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if a == nil {
 		// Return None for missing service (allows graceful degradation during bootstrap)
 		return sl.None, nil
+	}
+	// A development provider's code is read from disk on every call, so its
+	// manifest is read again here too, as a request, an event or a scheduled
+	// run reads it: otherwise new code reached only through service calls
+	// meets the schema its old manifest named.
+	if dev_reload && a.latest != nil {
+		a.latest.reload()
 	}
 	av := a.active(user)
 	if av == nil {
@@ -514,9 +522,13 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		s.set("visibility", true)
 	}
 	// Carried so a function a signed-in user's own action reaches still works
-	// for them as the action would (principal_interactive).
+	// for them as the action would (principal_interactive), and binds a
+	// browser push account it adds to the user's sign-in (login).
 	if principal_interactive(t) != nil {
 		s.set("interactive", true)
+		if login, ok := t.Local("login").(string); ok && login != "" {
+			s.set("login", login)
+		}
 	}
 
 	// Build call args based on target app's architecture version
@@ -1187,21 +1199,9 @@ func api_time_parse(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		return sl.MakeInt64(parsed.Unix()), nil
 	}
 
-	// Naive format — assume the user's timezone (mirroring local's direction)
-	user := principal_caller(t)
-	timezone := "UTC"
-	if user != nil {
-		timezone = user_preference_get(user, "timezone", "UTC")
-	}
-	if timezone == "auto" {
-		timezone = "UTC"
-	}
-	loc, err := gotime.LoadLocation(timezone)
-	if err != nil {
-		loc = gotime.UTC
-	}
-
-	parsed, err := gotime.ParseInLocation(format, s, loc)
+	// Naive format: read in the zone local writes it in, the preference or,
+	// on "auto", the zone the user's device last reported.
+	parsed, err := gotime.ParseInLocation(format, s, user_timezone(principal_caller(t)))
 	if err != nil {
 		return sl.None, nil
 	}
@@ -1257,13 +1257,16 @@ func api_url_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	// Collect all granted url: domains for redirect validation
 	url_domains := permission_url_domains(t, app)
 
+	// None stands for an absent options or headers argument, so a caller can
+	// pass a body without either; anything else that is not a dictionary is
+	// still refused by sl_decode_strings with its warning.
 	var options map[string]string
-	if len(args) > 1 {
+	if len(args) > 1 && args[1] != sl.None {
 		options = sl_decode_strings(args[1])
 	}
 
 	var headers map[string]string
-	if len(args) > 2 {
+	if len(args) > 2 && args[2] != sl.None {
 		headers = sl_decode_strings(args[2])
 	}
 

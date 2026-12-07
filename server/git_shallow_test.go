@@ -14,6 +14,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -26,8 +27,10 @@ import (
 
 	"core/third_party/pack"
 
+	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
+	"github.com/go-git/go-git/v5/plumbing/format/pktline"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/plumbing/transport"
@@ -347,6 +350,149 @@ func TestGitCloneShallowExclude(t *testing.T) {
 	}
 }
 
+// TestGitDeepenNotIsBounded. Every deepen-not line was kept, and the history
+// walked from each separately: a request body of a few compressed kilobytes
+// naming one ref hundreds of thousands of times was hours of walking. A name
+// given twice counts once, and more than git_exclusions_maximum different
+// names refuse the request, in both protocols.
+func TestGitDeepenNotIsBounded(t *testing.T) {
+	want := strings.Repeat("a", 40)
+	decoders := map[string]func(names []string) (*git_request, error){
+		"0": func(names []string) (*git_request, error) {
+			var body bytes.Buffer
+			encoder := pktline.NewEncoder(&body)
+			encoder.Encodef("want %s\n", want)
+			for _, name := range names {
+				encoder.Encodef("deepen-not %s\n", name)
+			}
+			encoder.Flush()
+			return git_request_decode(&body)
+		},
+		"2": func(names []string) (*git_request, error) {
+			arguments := []string{"want " + want}
+			for _, name := range names {
+				arguments = append(arguments, "deepen-not "+name)
+			}
+			return git_v2_fetch_request(arguments)
+		},
+	}
+	var repeated, distinct []string
+	for i := 0; i < 1000; i++ {
+		repeated = append(repeated, "v1")
+	}
+	for i := 0; i <= git_exclusions_maximum; i++ {
+		distinct = append(distinct, fmt.Sprintf("v%d", i))
+	}
+	for version, decode := range decoders {
+		request, err := decode(repeated)
+		if err != nil {
+			t.Fatalf("protocol v%s: one name repeated: %v", version, err)
+		}
+		if len(request.exclude) != 1 {
+			t.Errorf("THE POINT: protocol v%s kept one name given 1000 times as %d exclusions", version, len(request.exclude))
+		}
+		if _, err := decode(distinct[:git_exclusions_maximum]); err != nil {
+			t.Errorf("protocol v%s refused %d names: %v", version, git_exclusions_maximum, err)
+		}
+		if _, err := decode(distinct); err == nil {
+			t.Errorf("THE POINT: protocol v%s took %d different deepen-not names", version, len(distinct))
+		}
+	}
+}
+
+// TestGitExcludedWalksOnce. The history was walked from each deepen-not name
+// on its own, so names reaching the same history read it once per name. It is
+// walked once from all of them.
+func TestGitExcludedWalksOnce(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	user, _ := create_git_test_env(t)
+	repo_path, hashes := git_shallow_repo(t, user, "excludedonce", 8)
+	repo, err := git.PlainOpen(repo_path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	counted, counter := read_counted(t, repo)
+	names := []string{"main", "refs/heads/main", "heads/main", "v1", "refs/tags/v1", hashes[5].String()}
+	excluded, err := git_excluded(context.Background(), counted.Storer, names)
+	if err != nil {
+		t.Fatalf("excluded: %v", err)
+	}
+	if len(excluded) != len(hashes) {
+		t.Fatalf("CONTROL: %d commits excluded, want all %d", len(excluded), len(hashes))
+	}
+	if reads := counter.reads[plumbing.CommitObject]; reads > 2*len(hashes)+len(names) {
+		t.Errorf("THE POINT: %d names over a history of %d commits read %d commits", len(names), len(hashes), reads)
+	}
+}
+
+// TestGitSelectStopsWithItsClient. Of the walks a fetch makes, only the
+// negotiation's took the request's context: a clone, and every shallow walk,
+// went on to the end of the history after the client had gone.
+func TestGitSelectStopsWithItsClient(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	user, _ := create_git_test_env(t)
+	repo_path, hashes := git_shallow_repo(t, user, "stopping", 8)
+	storage, err := (&git_loader{}).Load(&transport.Endpoint{Path: repo_path})
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	tip := []plumbing.Hash{hashes[7]}
+	requests := map[string]func() *git_request{
+		"clone": func() *git_request {
+			return &git_request{capabilities: capability.NewList(), wants: tip, done: true}
+		},
+		"shallow clone": func() *git_request {
+			return &git_request{capabilities: capability.NewList(), wants: tip, depth: 3, done: true}
+		},
+		"clone excluding a tag": func() *git_request {
+			return &git_request{capabilities: capability.NewList(), wants: tip, exclude: []string{"v1"}, done: true}
+		},
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, request := range requests {
+		if _, err := git_upload_pack_select(context.Background(), storage, request(), nil, true); err != nil {
+			t.Fatalf("CONTROL: %s: %v", name, err)
+		}
+		if _, err := git_upload_pack_select(gone, storage, request(), nil, true); !errors.Is(err, context.Canceled) {
+			t.Errorf("THE POINT: a %s whose client had gone answered %v, want its walk stopped", name, err)
+		}
+	}
+}
+
+// shallow_faulty is a store whose every read of an object panics.
+type shallow_faulty struct {
+	*memory.Storage
+}
+
+func (s shallow_faulty) EncodedObject(plumbing.ObjectType, plumbing.Hash) (plumbing.EncodedObject, error) {
+	panic("a damaged store")
+}
+
+// TestGitPackEncoderPanicCostsOneFetch. The goroutine encoding a fetch's pack
+// had no recover, and a recover sees only its own goroutine's panics: one
+// panic in the encoder, which panics on states it does not expect, ended the
+// server. It fails that fetch.
+func TestGitPackEncoderPanicCostsOneFetch(t *testing.T) {
+	store := memory.NewStorage()
+	blob := store.NewEncodedObject()
+	blob.SetType(plumbing.BlobObject)
+	blob.SetSize(0)
+	hash, err := store.SetEncodedObject(blob)
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	var buffer bytes.Buffer
+	err = git_upload_pack_send(context.Background(), &git_band{target: &buffer}, shallow_faulty{store}, &git_selection{objects: []plumbing.Hash{hash}})
+	if err == nil {
+		t.Error("THE POINT: a fetch whose encoder panicked was answered as sent")
+	}
+}
+
 // TestGitHistoryBoundary — the walk itself, on a diamond, where the boundary is
 // not simply "the oldest commit reached".
 //
@@ -391,7 +537,7 @@ func TestGitHistoryBoundary(t *testing.T) {
 		{2, []plumbing.Hash{d, b, c}, []plumbing.Hash{b, c}},
 		{3, []plumbing.Hash{d, b, c, a}, nil},
 	} {
-		reached, boundary, err := git_history(storage, []plumbing.Hash{d}, nil, git_depth_limit(expected.depth))
+		reached, boundary, err := git_history(context.Background(), storage, []plumbing.Hash{d}, nil, git_depth_limit(expected.depth))
 		if err != nil {
 			t.Fatalf("depth %d: %v", expected.depth, err)
 		}
@@ -405,7 +551,7 @@ func TestGitHistoryBoundary(t *testing.T) {
 
 	// A commit named as cut is a graft root: reached, but nothing behind it,
 	// and shallow because its parents were withheld.
-	reached, boundary, err := git_history(storage, []plumbing.Hash{d}, git_hash_set([]plumbing.Hash{b}), nil)
+	reached, boundary, err := git_history(context.Background(), storage, []plumbing.Hash{d}, git_hash_set([]plumbing.Hash{b}), nil)
 	if err != nil {
 		t.Fatalf("cut walk: %v", err)
 	}
@@ -652,7 +798,7 @@ func TestGitShallowCloneSendsBaselessFilesWhole(t *testing.T) {
 			t.Fatalf("select: %v", err)
 		}
 		var buffer bytes.Buffer
-		if err := git_upload_pack_send(&git_band{target: &buffer}, store, selection); err != nil {
+		if err := git_upload_pack_send(context.Background(), &git_band{target: &buffer}, store, selection); err != nil {
 			t.Fatalf("send: %v", err)
 		}
 		_, deltas := store_count(t, buffer.Bytes())

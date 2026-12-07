@@ -839,6 +839,72 @@ func TestShellInitMintsNoMenuTokenWithoutIdentity(t *testing.T) {
 	}
 }
 
+// The shell init says which way the user's language is written, so the shell
+// and the apps keep no list of right-to-left languages of their own (#1074):
+// theirs had Kurmanji, written in Latin script, as right to left.
+func TestShellInitSaysTheDirection(t *testing.T) {
+	shell_token_test_env(t)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/_/shell", web_shell_init)
+	for accept, want := range map[string]string{"ar": "rtl", "ku": "ltr", "ckb": "rtl", "en": "ltr"} {
+		req := httptest.NewRequest("POST", "/_/shell", nil)
+		req.AddCookie(&http.Cookie{Name: "session", Value: "token-test-session"})
+		req.AddCookie(&http.Cookie{Name: "mochi_language", Value: accept})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %v", accept, w.Code, err)
+		}
+		if resp["language"] != accept || resp["direction"] != want {
+			t.Errorf("THE POINT: language %v is written %v, want %s %s", resp["language"], resp["direction"], accept, want)
+		}
+	}
+}
+
+// The token a frame is minted with carries the domain route serving the
+// frame's own address (#2263): a shell loaded under a routed subpath told every
+// frame it showed later it was routed, from the one address /_/shell read.
+// Where no route serves the address it is null; a shell naming no address is
+// told nothing, and keeps the domain /_/shell gave it.
+func TestShellTokenCarriesTheFramesDomainRoute(t *testing.T) {
+	session := shell_routed(t)
+	if _, err := domain_register("part.test"); err != nil {
+		t.Fatal(err)
+	}
+	db_open("db/domains.db").exec("update domains set verified=1 where domain='part.test'")
+	if _, err := route_create("part.test", "/feed", "app", "bearertest", "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(domains_middleware())
+	r.POST("/_/token", web_shell_token)
+	token := func(body string) map[string]any {
+		request := httptest.NewRequest("POST", "/_/token", strings.NewReader(body))
+		request.Host = "part.test"
+		request.Header.Set("Content-Type", "application/json")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, request)
+		answer := map[string]any{}
+		_ = json.Unmarshal(recorder.Body.Bytes(), &answer)
+		return answer
+	}
+	routed := token(`{"app":"feed","path":"/feed/post"}`)
+	if domain, _ := routed["domain"].(map[string]any); domain["method"] != "app" {
+		t.Errorf("THE POINT: a frame at the routed /feed/post was told domain %v", routed["domain"])
+	}
+	plain := token(`{"app":"bearertest","path":"/bearertest/"}`)
+	if domain, found := plain["domain"]; !found || domain != nil {
+		t.Errorf("THE POINT: a frame at /bearertest/, which no route serves, was told domain %v (present %t)", domain, found)
+	}
+	if _, found := token(`{"app":"bearertest"}`)["domain"]; found {
+		t.Error("a shell naming no address was told a domain")
+	}
+}
+
 // A direct entity URL, /<fingerprint>, names no app in its path: the shell
 // asks for the token by the fingerprint, and the page there is served by the
 // app for the entity's class. Without this the page runs signed out.

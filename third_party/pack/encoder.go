@@ -2,8 +2,8 @@
 // 2018 Sourced Technologies, S.L.; licensed under the Apache License 2.0 in
 // LICENSE beside this file.
 //
-// Changed for Mochi: Names, Search and Related, handed to the delta selector,
-// and Reuse, which copies an entry as a pack on disk stores it.
+// Changed for Mochi: Names, Search, Related and Maximum, handed to the delta
+// selector, and Reuse, which copies an entry as a pack on disk stores it.
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -47,6 +47,13 @@ type Encoder struct {
 	// copied rather than inflated and deflated again; only a delta's offset
 	// to its base is written afresh. nil encodes every object.
 	Reuse func(plumbing.Hash) (Entry, bool)
+
+	// Changed for Mochi: Maximum is the largest object the delta search
+	// reads, as git's core.bigFileThreshold is: one larger is neither
+	// searched for a base nor offered as one, and goes as it is stored or
+	// whole. The search holds an object and each base it is tried against in
+	// memory, with an index of the base. 0 searches every object.
+	Maximum int64
 
 	selector *deltaSelector
 	w        *offsetWriter
@@ -97,6 +104,7 @@ func (e *Encoder) Encode(
 	e.selector.names = e.Names
 	e.selector.search = e.Search
 	e.selector.related = e.Related
+	e.selector.maximum = e.Maximum
 	objects, err := e.selector.ObjectsToPack(hashes, packWindow)
 	if err != nil {
 		return plumbing.ZeroHash, err

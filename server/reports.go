@@ -61,7 +61,7 @@ var report_outcomes = []string{"dismissed", "blocked", "suspended"}
 func report_tables(db *DB) {
 	db.exec("create table if not exists reports (id text not null primary key, network text not null, reporter text not null, person text not null default '', user text not null default '', room text not null default '', objects text not null default '[]', category text not null default '', comment text not null default '', content text not null default '', names text not null default '{}', host text not null default '', created integer not null, resolved integer not null default 0, outcome text not null default '')")
 	db.exec("create index if not exists reports_resolved on reports(resolved, created)")
-	db.exec("create table if not exists blocked (actor text not null primary key, created integer not null)")
+	db.exec("create table if not exists blocked (actor text not null primary key, created integer not null, name text not null default '', address text not null default '')")
 }
 
 // A report is what one says, as the network carried it: who sent it, the
@@ -357,11 +357,14 @@ func server_blocked(actor string) bool {
 // until it ends, their follows are the old server's accounts', and telling
 // the person's server they have ended, or dropping them, is the settling's,
 // which applies every block as it ends (restore_complete).
-func server_blocked_add(actor string) error {
+func server_blocked_add(actor string, name string, address string) error {
 	if person_ours(actor) {
 		return fmt.Errorf("a person on this server is suspended, not blocked")
 	}
-	networks_database().exec("insert or ignore into blocked (actor, created) values (?, ?)", actor, now())
+	// The name and address the person was known by when blocked, kept so the
+	// administrator's list shows whom, not the bare id; a block made again
+	// with them keeps its date and takes them.
+	networks_database().exec("insert into blocked (actor, created, name, address) values (?, ?, ?, ?) on conflict (actor) do update set name=excluded.name, address=excluded.address where excluded.name!='' or excluded.address!=''", actor, now(), name, address)
 	copies_forget(actor)
 	rows, _ := db_open("db/users.db").rows("select uid from users where status!='pending-restore'")
 	for _, row := range rows {

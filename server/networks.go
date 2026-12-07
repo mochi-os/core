@@ -435,6 +435,7 @@ func accounts_hosted_remove(user *User, domain string, name string) error {
 			}
 			keypairs_delete(db, id)
 			db.row_remove(reg_accounts, map[string]any{"id": id})
+			account_removed(user, id)
 		}
 	}
 	return nil
@@ -1540,7 +1541,11 @@ func api_server_block_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "%v", err)
 	}
 	db := networks_database()
-	return sl_encode(append(blocks_list(db), actor_list(db, "blocked")...)), nil
+	people, _ := db.rows("select actor, created, name, address from blocked order by created")
+	if people == nil {
+		people = []map[string]any{}
+	}
+	return sl_encode(append(blocks_list(db), people...)), nil
 }
 
 // mochi.server.key.replace(domain) -> string: Replace the Matrix signing key of one of the server's domains and return the new key's id. The old key is published among the domain's old keys, so what it signed stays verifiable. Requires settings/write
@@ -1565,17 +1570,35 @@ func api_server_block_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs 
 	return sl.String(block_refusal(target)), nil
 }
 
-// mochi.server.block.add(target) -> None: Block a domain for the whole server,
+// mochi.server.block.add(target, name="", address="") -> None: Block a domain for the whole server,
 // or a person by their id on their network: a fediverse id, a Bluesky did, a
 // Matrix user id or an XMPP address as xmpp:name@host. A person of this
-// server's own is suspended instead.
+// server's own is suspended instead. A person's name and address, as the
+// caller knows them (a report names both), are kept with the block and listed
+// with it by mochi.server.block.list, so the block need not be shown by its id.
 func api_server_block_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	_, target, err := block_call(t, fn, args, "settings/write", "<target: string>")
+	var name, address string
+	for _, kv := range kwargs {
+		key, _ := sl.AsString(kv[0])
+		value, ok := sl.AsString(kv[1])
+		if !ok || (value != "" && !valid(value, "line")) {
+			return sl_error(fn, "invalid %s", key)
+		}
+		switch key {
+		case "name":
+			name = value
+		case "address":
+			address = value
+		default:
+			return sl_error(fn, "unknown parameter %q", key)
+		}
+	}
+	_, target, err := block_call(t, fn, args, "settings/write", "<target: string>, [name: string], [address: string]")
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	if actor, ok := block_target(target); ok {
-		if err := server_blocked_add(actor); err != nil {
+		if err := server_blocked_add(actor, name, address); err != nil {
 			return sl_error(fn, "%v", err)
 		}
 		return sl.None, nil

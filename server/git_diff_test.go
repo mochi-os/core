@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 
+	"core/third_party/unified"
+
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
@@ -217,6 +219,35 @@ func TestDiffOfAFirstCommit(t *testing.T) {
 
 	if _, err := read_call(t, thread, api_git_diff, sl.String(id), sl.String("main"), sl.None); err == nil {
 		t.Error("a diff with no head was accepted")
+	}
+}
+
+// TestDiffQuotesPathsAsGitDoes. File names went into the patch's header lines
+// as they were, so a quote or a backslash in one was read back wrongly, and a
+// control character in one could end the line and spell another. Paths are
+// quoted as git quotes them.
+func TestDiffQuotesPathsAsGitDoes(t *testing.T) {
+	id, thread := diff_repository(t, "quoted",
+		map[string]read_file{"plain.txt": read_text("a\n"), `say "hi"`: read_text("x\n")},
+		map[string]read_file{"plain.txt": read_text("b\n"), `back\slash`: read_text("y\n")})
+	patch := diff_patch(t, thread, sl.String(id), sl.String("base"), sl.String("head"))
+	want := []string{
+		`diff --git "a/back\\slash" "b/back\\slash"`,
+		`diff --git "a/say \"hi\"" "b/say \"hi\""`,
+		"diff --git a/plain.txt b/plain.txt",
+	}
+	if got := diff_headers(patch); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("THE POINT: the patch's headers are %q, want %q", got, want)
+	}
+	for _, line := range []string{`+++ "b/back\\slash"`, `--- "a/say \"hi\""`, "+++ /dev/null", "--- a/plain.txt"} {
+		if !strings.Contains(patch, "\n"+line+"\n") {
+			t.Errorf("THE POINT: the patch has no line %q:\n%s", line, patch)
+		}
+	}
+	// go-git's tree walk refuses a name holding a control character before
+	// any diff is made; the quoting covers it all the same.
+	if got := unified.Quote("a/evil\ndiff --git x\x7f"); got != `"a/evil\ndiff --git x\177"` {
+		t.Errorf("a name holding a newline quotes as %s", got)
 	}
 }
 

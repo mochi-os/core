@@ -96,11 +96,11 @@ var (
 // account_deliver_fcm sends a notification to one user's FCM token, which lives
 // in the account row's data blob (`{"token": "...", "auth": "...", "p256dh":
 // "..."}`). retire=true means the token is permanently dead and the caller
-// should delete the row.
-func account_deliver_fcm(data map[string]any, title, body, link, tag, app, id string) (success bool, retire bool, detail string) {
+// should delete the row; refused=true that this message can never be sent.
+func account_deliver_fcm(data map[string]any, title, body, link, tag, app, id string) (success, retire, refused bool, detail string) {
 	token, _ := data["token"].(string)
 	if token == "" {
-		return false, true, "Account has no token"
+		return false, true, false, "Account has no token"
 	}
 	return fcm_send(data, map[string]string{
 		"title": title,
@@ -169,36 +169,37 @@ func fcm_plaintext(fields map[string]string) []byte {
 // fcm_send posts one data-only message to an account's device: a
 // notification's fields, or a sync signal, sealed to the device's keys when
 // the account holds them (fcm_message). retire=true means the token is
-// permanently dead.
-func fcm_send(data map[string]any, fields map[string]string) (success bool, retire bool, detail string) {
+// permanently dead; refused=true that this message can never be sent, being
+// larger than FCM takes, so it is dropped and the token kept.
+func fcm_send(data map[string]any, fields map[string]string) (success, retire, refused bool, detail string) {
 	token, _ := data["token"].(string)
 	message, err := fcm_message(data, fields)
 	if err != nil {
 		// The keys were sealed to when they were stored (api_account_add),
 		// so this is a row no registration made.
 		warn("FCM: seal message: %v", err)
-		return false, false, fmt.Sprintf("Encryption failed: %v", err)
+		return false, false, false, fmt.Sprintf("Encryption failed: %v", err)
 	}
 
 	sa_raw := setting_effective("fcm.service_account")
 	if sa_raw == "" {
 		debug("FCM: fcm_send called but fcm.service_account is empty")
-		return false, false, "FCM service account not configured"
+		return false, false, false, "FCM service account not configured"
 	}
 	sa, err := fcm_parse_service_account(sa_raw)
 	if err != nil {
 		warn("FCM: parse service account: %v", err)
-		return false, false, fmt.Sprintf("Service account JSON invalid: %v", err)
+		return false, false, false, fmt.Sprintf("Service account JSON invalid: %v", err)
 	}
 
 	access_token, err := fcm_access_token(sa)
 	if err != nil {
-		if errors.Is(err, fcm_transport_error) {
+		if errors.Is(err, fcm_transport_error) || errors.Is(err, fcm_mint_failed) {
 			debug("FCM: mint access token: %v", err)
 		} else {
 			warn("FCM: mint access token: %v", err)
 		}
-		return false, false, fmt.Sprintf("OAuth2 token mint failed: %v", err)
+		return false, false, false, fmt.Sprintf("OAuth2 token mint failed: %v", err)
 	}
 
 	envelope := map[string]any{
@@ -214,7 +215,7 @@ func fcm_send(data map[string]any, fields map[string]string) (success bool, reti
 	payload, err := json.Marshal(envelope)
 	if err != nil {
 		warn("FCM: marshal envelope: %v", err)
-		return false, false, fmt.Sprintf("Envelope marshal failed: %v", err)
+		return false, false, false, fmt.Sprintf("Envelope marshal failed: %v", err)
 	}
 
 	url := fmt.Sprintf(fcm_send_url_format, sa.ProjectID)
@@ -223,22 +224,27 @@ func fcm_send(data map[string]any, fields map[string]string) (success bool, reti
 	if err != nil {
 		if errors.Is(err, fcm_request_error) {
 			warn("FCM: build request: %v", err)
-			return false, false, fmt.Sprintf("Request build failed: %v", err)
+			return false, false, false, fmt.Sprintf("Request build failed: %v", err)
 		}
 		debug("FCM: send: %v", err)
-		return false, false, fmt.Sprintf("Network error: %v", err)
+		return false, false, false, fmt.Sprintf("Network error: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 200 {
-		return true, false, ""
+		return true, false, false, ""
 	}
 	body_bytes, _ := io.ReadAll(resp.Body)
 	retire = fcm_retire(resp.StatusCode, body_bytes)
+	refused = !retire && fcm_too_big(resp.StatusCode, body_bytes)
 	switch {
 	case retire:
 		// Expected end-of-life for a device token: the retire plus the
 		// phone's next register is the renewal cycle, so no warn email.
 		debug("FCM: send returned %d %s, retiring token", resp.StatusCode, fcm_error_code(body_bytes))
+	case refused:
+		// The message, not the token or the credentials: no retry sends it,
+		// and nothing for the operator to fix.
+		debug("FCM: send returned %d, message too big: dropped", resp.StatusCode)
 	case fcm_transient(resp.StatusCode):
 		// Google's own fault, and the class fcm_post has already retried
 		// once. The push queue retries it again over the next quarter hour,
@@ -250,7 +256,17 @@ func fcm_send(data map[string]any, fields map[string]string) (success bool, reti
 		// malformed envelope, an exhausted quota. Retrying will not help.
 		warn("FCM: send returned %d: %s", resp.StatusCode, string(body_bytes))
 	}
-	return false, retire, fcm_summarise_error(resp.StatusCode, body_bytes)
+	return false, retire, refused, fcm_summarise_error(resp.StatusCode, body_bytes)
+}
+
+// fcm_too_big reports whether a non-200 response refuses the message for its
+// size: a 400 INVALID_ARGUMENT whose message says the payload is too big
+// (FCM's data limit is 4096 bytes). From FCM's documentation; the wording has
+// not been observed here.
+func fcm_too_big(status int, body []byte) bool {
+	text := strings.ToLower(string(body))
+	return status == 400 && fcm_error_code(body) == "INVALID_ARGUMENT" &&
+		(strings.Contains(text, "too big") || strings.Contains(text, "too large"))
 }
 
 // fcm_post sends one prepared envelope, retrying once on a 5xx or a transport
@@ -293,11 +309,16 @@ func fcm_transient(status int) bool {
 }
 
 // fcm_retire reports whether a non-200 response names the token itself as dead:
-// 404 UNREGISTERED, or 400 INVALID_ARGUMENT blaming the registration token.
-// Retiring on a bare 404 or INVALID_ARGUMENT would delete live registrations.
+// 404 UNREGISTERED, 400 INVALID_ARGUMENT blaming the registration token, or 403
+// SENDER_ID_MISMATCH, a token issued under another Firebase project - which
+// every token becomes when its account is restored onto another server or the
+// operator changes the server's project, and which can never work here; the
+// phone's next registration makes a fresh row under this project. Retiring on
+// a bare 404, 403 or INVALID_ARGUMENT would delete live registrations.
 func fcm_retire(status int, body []byte) bool {
 	code := fcm_error_code(body)
 	return (status == 404 && code == "UNREGISTERED") ||
+		(status == 403 && code == "SENDER_ID_MISMATCH") ||
 		(status == 400 && code == "INVALID_ARGUMENT" &&
 			bytes.Contains(body, []byte("registration token")))
 }
@@ -354,29 +375,98 @@ func fcm_parse_service_account(raw string) (*fcm_service_account, error) {
 	return &sa, nil
 }
 
+// fcm_mint_backoff is how long a failed mint is remembered: pushes in the
+// meantime fail at once, to be retried from the push queue, rather than each
+// spending the token endpoint's timeout.
+const fcm_mint_backoff = 30 * time.Second
+
+// fcm_mint_failed marks a mint not tried because one failed within
+// fcm_mint_backoff; the failure itself was reported when it happened.
+var fcm_mint_failed = errors.New("a recent token mint failed")
+
+// fcm_minting is one mint in flight, which callers arriving meanwhile with the
+// same credentials wait on and share.
+type fcm_minting struct {
+	key     string
+	done    chan struct{}
+	token   string
+	expires time.Time
+	err     error
+}
+
+var (
+	fcm_access_token_flight  *fcm_minting
+	fcm_access_token_failure error
+	fcm_access_token_failed  time.Time
+	fcm_access_token_failkey string
+)
+
+// fcm_mint makes a token; a var so a test can stand in for Google.
+var fcm_mint = fcm_mint_access_token
+
 // fcm_access_token returns a cached or freshly-minted OAuth2 Bearer token
 // authorising sends against sa.ProjectID. Mints by signing a JWT with the
 // service account's private key (RS256) and exchanging it at the OAuth2
-// token endpoint.
+// token endpoint. The mint runs outside the cache's lock, one at a time per
+// credential: holding the lock across a request with a 15-second timeout made
+// every FCM push queue behind a slow token endpoint, each holding one of the
+// places every other kind of push is sent from.
 func fcm_access_token(sa *fcm_service_account) (string, error) {
-	fcm_access_token_mu.Lock()
-	defer fcm_access_token_mu.Unlock()
-
 	hash := sha256.Sum256([]byte(sa.PrivateKey + "|" + sa.ClientEmail))
 	cache_key := base64.RawURLEncoding.EncodeToString(hash[:])
 
+	fcm_access_token_mu.Lock()
 	if fcm_access_token_cache_key == cache_key &&
 		time.Now().Add(fcm_access_token_margin).Before(fcm_access_token_cache.expires) {
-		return fcm_access_token_cache.token, nil
+		token := fcm_access_token_cache.token
+		fcm_access_token_mu.Unlock()
+		return token, nil
 	}
+	if fcm_access_token_failkey == cache_key && time.Now().Before(fcm_access_token_failed.Add(fcm_mint_backoff)) {
+		failure := fcm_access_token_failure
+		fcm_access_token_mu.Unlock()
+		return "", fmt.Errorf("%w: %v", fcm_mint_failed, failure)
+	}
+	flight := fcm_access_token_flight
+	minting := flight == nil || flight.key != cache_key
+	if minting {
+		flight = &fcm_minting{key: cache_key, done: make(chan struct{})}
+		fcm_access_token_flight = flight
+	}
+	fcm_access_token_mu.Unlock()
 
-	token, expires, err := fcm_mint_access_token(sa)
-	if err != nil {
-		return "", err
+	if minting {
+		// Settled however the mint ends, a panic included, so no waiter is
+		// left on a flight that never lands.
+		func() {
+			flight.err = errors.New("token mint did not finish")
+			defer func() {
+				fcm_access_token_mu.Lock()
+				if flight.err == nil {
+					fcm_access_token_cache = fcm_access_token_record{token: flight.token, expires: flight.expires}
+					fcm_access_token_cache_key = cache_key
+				} else {
+					fcm_access_token_failure, fcm_access_token_failed, fcm_access_token_failkey = flight.err, time.Now(), cache_key
+				}
+				if fcm_access_token_flight == flight {
+					fcm_access_token_flight = nil
+				}
+				fcm_access_token_mu.Unlock()
+				close(flight.done)
+			}()
+			flight.token, flight.expires, flight.err = fcm_mint(sa)
+		}()
+		if flight.err != nil {
+			return "", flight.err
+		}
+		return flight.token, nil
 	}
-	fcm_access_token_cache = fcm_access_token_record{token: token, expires: expires}
-	fcm_access_token_cache_key = cache_key
-	return token, nil
+	<-flight.done
+	if flight.err != nil {
+		// Reported by the caller that minted.
+		return "", fmt.Errorf("%w: %v", fcm_mint_failed, flight.err)
+	}
+	return flight.token, nil
 }
 
 func fcm_mint_access_token(sa *fcm_service_account) (string, time.Time, error) {

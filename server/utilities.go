@@ -111,10 +111,14 @@ func any_to_string(value any) string {
 	}
 }
 
+// base58_decode decodes in, answering def when it does not decode. The value is
+// never logged, only its length: entity_sign passes a private key, and
+// entity_verify a signature and an entity id that peers and apps choose, at any
+// length. A caller that knows what the value is adds its own context.
 func base58_decode(in string, def string) []byte {
 	out, _, err := base58.CheckDecode(in)
 	if err != nil {
-		info("Base58 decoding error for %q; returning default %q: %s", in, def, err)
+		info("Base58 decoding error for a value of %d bytes: %s", len(in), err)
 		return []byte(def)
 	}
 	return out
@@ -501,6 +505,21 @@ func url_address_allowed(address string) error {
 	if ip == nil {
 		return fmt.Errorf("blocked outbound request to unresolvable address %q", address)
 	}
+	// An address in a NAT64 prefix reaches the IPv4 address it embeds, so it
+	// is judged as that address: on an IPv6-only host behind DNS64 that is how
+	// every IPv4-only site is reached, and a private or metadata address is
+	// reached the same way.
+	if embedded, ok := url_nat64(ip); ok {
+		if len(embedded) == 0 {
+			return fmt.Errorf("blocked outbound request to %s, which reaches no IPv4 address", ip)
+		}
+		for _, inner := range embedded {
+			if err := url_address_allowed(inner.String()); err != nil {
+				return fmt.Errorf("blocked outbound request to %s, which reaches %s: %w", ip, inner, err)
+			}
+		}
+		return nil
+	}
 	// A cloud metadata service hands out the machine's credentials, which no
 	// development server needs either, so its addresses are refused whatever
 	// name led to them and whatever url_allow_private allows.
@@ -538,6 +557,7 @@ func url_address_allowed(address string) error {
 var url_blocked_networks = func() []*net.IPNet {
 	blocks := []*net.IPNet{}
 	for _, cidr := range []string{
+		"0.0.0.0/8",       // RFC 6890 "this network", which some stacks route to the host itself
 		"100.64.0.0/10",   // RFC 6598 carrier-grade NAT / shared address space
 		"192.0.0.0/24",    // RFC 6890 IETF protocol assignments
 		"192.0.2.0/24",    // RFC 5737 documentation (TEST-NET-1)
@@ -545,7 +565,6 @@ var url_blocked_networks = func() []*net.IPNet {
 		"198.51.100.0/24", // RFC 5737 documentation (TEST-NET-2)
 		"203.0.113.0/24",  // RFC 5737 documentation (TEST-NET-3)
 		"240.0.0.0/4",     // RFC 1112 reserved, includes 255.255.255.255
-		"64:ff9b::/96",    // RFC 6052 IPv4/IPv6 translation
 		"100::/64",        // RFC 6666 discard-only
 		"2001:db8::/32",   // RFC 3849 documentation
 	} {
@@ -557,6 +576,47 @@ var url_blocked_networks = func() []*net.IPNet {
 	}
 	return blocks
 }()
+
+// The NAT64 prefixes: the well-known one (RFC 6052), always a /96, and the
+// local-use one (RFC 8215), within which a network chooses its own prefix of
+// 48 to 96 bits.
+var (
+	url_nat64_known = &net.IPNet{IP: net.ParseIP("64:ff9b::"), Mask: net.CIDRMask(96, 128)}
+	url_nat64_local = &net.IPNet{IP: net.ParseIP("64:ff9b:1::"), Mask: net.CIDRMask(48, 128)}
+)
+
+// url_nat64 answers the IPv4 addresses an address in a NAT64 prefix reaches,
+// and whether it is in one. The well-known prefix carries the address in its
+// last four bytes. Within the local-use prefix the layout follows the length
+// the network chose (RFC 6052 section 2.2: 48, 56, 64 or 96 bits, skipping
+// the reserved octet), which the address does not say, so each layout's
+// address is answered and all must be allowed. A layout reading as 0.0.0.0/8
+// is not the one in use - no translator maps to that block, and a prefix
+// padded with zeros reads as it in every shorter layout - and is left out.
+func url_nat64(ip net.IP) ([]net.IP, bool) {
+	if ip.To4() != nil {
+		return nil, false
+	}
+	b := ip.To16()
+	switch {
+	case url_nat64_known.Contains(ip):
+		return []net.IP{net.IPv4(b[12], b[13], b[14], b[15])}, true
+	case url_nat64_local.Contains(ip):
+		var embedded []net.IP
+		for _, candidate := range []net.IP{
+			net.IPv4(b[6], b[7], b[9], b[10]),
+			net.IPv4(b[7], b[9], b[10], b[11]),
+			net.IPv4(b[9], b[10], b[11], b[12]),
+			net.IPv4(b[12], b[13], b[14], b[15]),
+		} {
+			if candidate.To4()[0] != 0 {
+				embedded = append(embedded, candidate)
+			}
+		}
+		return embedded, true
+	}
+	return nil, false
+}
 
 // url_dialer dials with the address guard. Its Control hook runs per
 // connection, so the check applies to the initial request and to every
@@ -814,10 +874,18 @@ func valid_with(s string, match string, compile func(string) *regexp.Regexp) boo
 	case "json":
 		match = "^[0-9a-zA-Z{}:\"]{1,1000}$"
 	case "display":
-		// A name rendered to people other than whoever chose it. The global filter
-		// excludes Cc but not Cf, so bidirectional overrides pass and no HTML
-		// escaping helps - the effect is in the text layer, not the markup.
+		// A name rendered to people other than whoever chose it: an entity's
+		// name where it is written (entities.go) and where every other server
+		// receives its directory row (entry_store), so a name accepted here is
+		// one the network accepts. The global filter excludes Cc but not Cf, so
+		// bidirectional overrides would pass and no HTML escaping helps - the
+		// effect is in the text layer, not the markup. Cf is refused except the
+		// zero-width non-joiner and joiner, which are ordinary Persian and Indic
+		// orthography and join every composite emoji.
 		for _, character := range s {
+			if character == '‌' || character == '‍' {
+				continue
+			}
 			if unicode.Is(unicode.Cf, character) {
 				return false
 			}

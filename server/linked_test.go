@@ -499,6 +499,52 @@ func TestLemmyAddress(t *testing.T) {
 	}
 }
 
+// TestLinkedMultipartEscapesTheFileName: the part's header was written by
+// hand with only double quotes removed from the file name, a name people
+// attach and others send, so a line break added header lines or ended the
+// headers early and a trailing backslash escaped the closing quote. It is
+// written as mime/multipart writes one, reduced to its last element.
+func TestLinkedMultipartEscapesTheFileName(t *testing.T) {
+	alice := create_linked_test_env(t)
+	type received struct{ name, kind, body string }
+	var parts []received
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reader, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for {
+			part, err := reader.NextPart()
+			if err != nil {
+				break
+			}
+			body, _ := io.ReadAll(part)
+			parts = append(parts, received{part.FileName(), part.Header.Get("Content-Type"), string(body)})
+		}
+		w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	l := &linked{user: alice, id: "l-multipart", kind: "lemmy", data: map[string]any{"server": "lemmy.example"}}
+	for _, name := range []string{
+		"cat\r\nContent-Type: text/html\r\n\r\nsmuggled.png",
+		`cat\`,
+		`folder/sub/cat "quoted".png`,
+	} {
+		parts = nil
+		if _, _, err := l.multipart(context.Background(), server.URL+"/pictrs/image", "images[]", name, "image/png", []byte("PNG"), nil, nil); err != nil {
+			t.Fatalf("%q: %v", name, err)
+		}
+		if len(parts) != 1 || parts[0].kind != "image/png" || parts[0].body != "PNG" {
+			t.Errorf("THE POINT: the name %q changed the part the server read: %+v", name, parts)
+			continue
+		}
+		if strings.ContainsAny(parts[0].name, "\r\n/\\") {
+			t.Errorf("the server read the file name %q from %q", parts[0].name, name)
+		}
+	}
+}
+
 // TestLinkedUploadFailure: an upload through a linked account that fails
 // answers why, for the app to tell the user rather than go on without the
 // file: the status a server refused it with, or that it did not answer within

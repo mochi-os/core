@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -1036,8 +1037,12 @@ func (l *linked) multipart(ctx context.Context, address string, field string, na
 			writer.WriteField(key, value)
 		}
 	}
+	// The name is a file someone attached, possibly someone elsewhere: reduced
+	// to its last element and written as mime/multipart writes one, its quotes
+	// and backslashes escaped and its line breaks encoded, so it cannot end the
+	// part's headers early, add one, or escape its own closing quote.
 	header := make(map[string][]string)
-	header["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name="%s"; filename="%s"`, field, strings.ReplaceAll(name, `"`, ""))}
+	header["Content-Disposition"] = []string{multipart.FileContentDisposition(field, path.Base(strings.ReplaceAll(name, `\`, "/")))}
 	header["Content-Type"] = []string{kind}
 	part, err := writer.CreatePart(header)
 	if err != nil {

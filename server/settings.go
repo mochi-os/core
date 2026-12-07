@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	sl "go.starlark.net/starlark"
@@ -486,15 +487,17 @@ func api_setting_set(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "not administrator")
 	}
 
-	// Read-only settings cannot be modified
+	// Read-only settings cannot be modified. Both refusals are the
+	// administrator's to act on, from a page that offers any value, so they
+	// answer in the caller's language rather than as a server error.
 	if def.ReadOnly {
-		return sl_error(fn, "setting %q is read-only", name)
+		return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.setting_read_only", nil))
 	}
 
 	// Validate the value. The default is always accepted so clearable
 	// settings (e.g. empty-default OAuth credentials) can be reset.
 	if value != def.Default && !valid(value, def.Pattern) {
-		return sl_error(fn, "invalid value for setting %q", name)
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.setting_invalid", nil))
 	}
 
 	// Switching email codes off drops them from every account's sign-in, so
@@ -787,4 +790,114 @@ func setting_set(name string, value string) {
 		return
 	}
 	db.exec("replace into settings ( name, value ) values ( ?, ? )", name, value)
+}
+
+// development_values is whether mochi.development.value answers the values
+// set for it ([development] values, on where [development] apps names a
+// directory of apps in development): a test harness sets an app's budgets,
+// part sizes and throttles there rather than rewriting the app's source.
+// Never on a production server, where every call answers its default.
+var development_values bool
+
+var api_development = sls.FromStringDict(sl.String("mochi.development"), sl.StringDict{
+	"reread": sl.NewBuiltin("mochi.development.reread", api_development_reread),
+	"value":  sl.NewBuiltin("mochi.development.value", api_development_value),
+})
+
+// mochi.development.reread(app) -> bool: On a development server, makes the calling user's next open of each of app's databases read the file's version afresh, so a file a test wound back a version is brought up to the app's schema by the next request, and answers True. app is an app's id, fingerprint or path. Everywhere else does nothing and answers False. For a test of an app's schema steps
+func api_development_reread(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var name string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "app", &name); err != nil {
+		return sl_error(fn, "syntax: <app: string>")
+	}
+	if !development_values {
+		return sl.False, nil
+	}
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "not signed in")
+	}
+	app := app_by_any(user, name)
+	if app == nil {
+		return sl_error(fn, "no such app %q", name)
+	}
+	db_app_unready(user, app.id)
+	return sl.True, nil
+}
+
+// development_setting is the system setting a development value of an app's
+// is kept under, as a harness writes it: development/<app id>/<name>.
+func development_setting(app string, name string) string {
+	return "development/" + app + "/" + name
+}
+
+// development_account is the setting a development value of an app's is kept
+// under for one account: development/<app id>/<name>@<uid>. A harness sets it
+// for the users of the test it runs, so a value one test sets reaches only
+// that test's users, and two tests on one server never read or put back each
+// other's. "@" is in no name, so it is apart from every server-wide setting.
+func development_account(app string, name string, uid string) string {
+	return development_setting(app, name) + "@" + uid
+}
+
+// mochi.development.value(name, default) -> value: On a development server, the value set for the calling app under name, read as the type of default: an integer, a float, a boolean ("true" or "false") or a string. The value set for the account the call runs as (the system setting development/<app id>/<name>@<uid>) comes first, then the server's (development/<app id>/<name>). Everywhere else, and where none is set or it does not read as that type, default. For a test to change a budget, a part size or a throttle without changing the app's source
+func api_development_value(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var name string
+	var fallback sl.Value
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "name", &name, "default", &fallback); err != nil {
+		return sl_error(fn, "syntax: <name: string>, <default: value>")
+	}
+	if !valid(name, "constant") {
+		return sl_error(fn, "invalid name %q", name)
+	}
+	if !development_values {
+		return fallback, nil
+	}
+	app := principal_app(t)
+	db := setting_database()
+	if app == nil || db == nil {
+		return fallback, nil
+	}
+	// The account the call operates on: an action's caller (or the owner it
+	// reads for), an event's recipient, a schedule's or a service call's user.
+	// A call with none - an anonymous request on the app's own path, module
+	// load - reads the server's value alone.
+	var s Setting
+	found := false
+	if storage, err := principal_storage(t); err == nil && storage != nil {
+		found = db.scan(&s, "select * from settings where name=?", development_account(app.id, name, storage.UID))
+	}
+	if !found && !db.scan(&s, "select * from settings where name=?", development_setting(app.id, name)) {
+		return fallback, nil
+	}
+	value, ok := development_read(s.Value, fallback)
+	if !ok {
+		info("mochi.development.value %q of app %q: %q does not read as a %s; answering the default", name, app.id, s.Value, fallback.Type())
+		return fallback, nil
+	}
+	return value, nil
+}
+
+// development_read reads a development value as the type of fallback.
+func development_read(text string, fallback sl.Value) (sl.Value, bool) {
+	text = strings.TrimSpace(text)
+	switch fallback.(type) {
+	case sl.Int:
+		number, err := strconv.ParseInt(text, 10, 64)
+		return sl.MakeInt64(number), err == nil
+	case sl.Float:
+		number, err := strconv.ParseFloat(text, 64)
+		return sl.Float(number), err == nil
+	case sl.Bool:
+		switch text {
+		case "true":
+			return sl.True, true
+		case "false":
+			return sl.False, true
+		}
+		return fallback, false
+	case sl.String:
+		return sl.String(text), true
+	}
+	return fallback, false
 }

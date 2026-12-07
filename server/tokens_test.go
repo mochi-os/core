@@ -467,7 +467,9 @@ func TestTokenCreateAndDeleteRefuseACarriedCredential(t *testing.T) {
 // TestTokenListAndDeleteShareDeviceCredentials: a device credential (the dav
 // scope) is shared by the apps that serve DAV, so mochi.token.list("dav")
 // lists the user's from every app and either app may delete one; an app's
-// plain listing, and a token of another scope, stay the app's own.
+// plain listing, and a token of another scope, stay the app's own. The apps
+// are Starlark apps holding tokens/create, as people and calendars do, and
+// not user/sessions/write, under which the Sessions page revokes any app's.
 func TestTokenListAndDeleteShareDeviceCredentials(t *testing.T) {
 	dav_auth_env(t)
 	user := user_by_uid("u-dav")
@@ -477,10 +479,15 @@ func TestTokenListAndDeleteShareDeviceCredentials(t *testing.T) {
 	phone := token_create("u-dav", "people", "phone", []string{"dav"}, 0, "carddav/*path", "")
 	tablet := token_create("u-dav", "calendars", "tablet", []string{"dav"}, 0, "caldav/*path", "")
 	ics := token_create("u-dav", "calendars", "ics", []string{"ics"}, 0, ":calendar/calendar.ics", "c1")
+	for _, app := range []string{"people", "calendars"} {
+		if err := permission_grant(user, app, "tokens/create"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	thread := func(app string) *sl.Thread {
 		thread := &sl.Thread{}
 		thread.SetLocal("user", user)
-		thread.SetLocal("app", &App{id: app, internal: &AppVersion{}})
+		thread.SetLocal("app", &App{id: app})
 		return thread
 	}
 	list := sl.NewBuiltin("mochi.token.list", api_token_list)

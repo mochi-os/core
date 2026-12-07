@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
+	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/storage"
 	sl "go.starlark.net/starlark"
 )
@@ -241,6 +243,40 @@ func TestBlobContentRefusesAnOversizedFile(t *testing.T) {
 	}
 }
 
+// TestBlobWriteServesTheBytesAsHeld is #1016: a file's Download is its bytes
+// as the repository holds them, of any size and in any encoding - text that
+// is not UTF-8 went through a JSON string and came out with every invalid
+// byte replaced, and a file over git_read_maximum had no Download at all. A
+// file not there writes nothing and answers None.
+func TestBlobWriteServesTheBytesAsHeld(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "download")
+	latin := []byte("caf\xe9 cr\xe8me")
+	big := bytes.Repeat([]byte{0, 1, 2, 3}, int(git_read_maximum)/4+1)
+	tree := read_snapshot(t, repo, map[string]read_file{
+		"latin.txt": {mode: filemode.Regular, data: latin},
+		"big.bin":   {mode: filemode.Regular, data: big},
+	})
+	read_branch(t, repo, "main", read_commit(t, repo, nil, tree, "files"))
+	for path, want := range map[string][]byte{"latin.txt": latin, "big.bin": big} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		thread.SetLocal("action", &Action{web: c})
+		value, err := read_call(t, thread, api_git_blob_write, sl.String(id), sl.String("main"), sl.String(path))
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if !bytes.Equal(recorder.Body.Bytes(), want) || value != sl.MakeInt(len(want)) {
+			t.Errorf("THE POINT: %s served %d bytes (answered %v), not the %d it holds", path, recorder.Body.Len(), value, len(want))
+		}
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	thread.SetLocal("action", &Action{web: c})
+	if value, err := read_call(t, thread, api_git_blob_write, sl.String(id), sl.String("main"), sl.String("absent.txt")); err != nil || value != sl.None || recorder.Body.Len() != 0 {
+		t.Errorf("a file not there answered %v, %v and wrote %d bytes", value, err, recorder.Body.Len())
+	}
+}
+
 // TestArchiveSkipsAnImplausibleSymlink. The archive writer reads a symlink's
 // target with Contents(), and a pusher can store any blob under symlink mode.
 // A target longer than any path the OS accepts is left out of the archive.
@@ -261,7 +297,7 @@ func TestArchiveSkipsAnImplausibleSymlink(t *testing.T) {
 	}
 
 	var buffer bytes.Buffer
-	if err := git_archive_write_tar(&buffer, root, "p/", time.Unix(0, 0)); err != nil {
+	if err := git_archive_write_tar(&buffer, repo.Storer, root, "p/", time.Unix(0, 0)); err != nil {
 		t.Fatalf("archive: %v", err)
 	}
 	names := map[string]string{}
@@ -284,6 +320,181 @@ func TestArchiveSkipsAnImplausibleSymlink(t *testing.T) {
 	}
 	if _, ok := names["p/enormous"]; ok {
 		t.Error("a symlink with a target over git_link_maximum was archived, so its blob was read whole")
+	}
+}
+
+// TestBlobGetReadsNoWholeFile. Stores were opened with no large-object
+// threshold, so go-git read a loose object whole when it was looked up and
+// inflated a packed one whole before its first byte: blob.get, which reads 8 KB
+// to see whether a file is text, cost the file's whole size per request,
+// loose or packed.
+func TestBlobGetReadsNoWholeFile(t *testing.T) {
+	id, owner, repo, thread := read_env(t, "blobget")
+	size := 64 << 20
+	tree := read_snapshot(t, repo, map[string]read_file{"large.bin": {mode: filemode.Regular, data: make([]byte, size)}})
+	read_branch(t, repo, "main", read_commit(t, repo, nil, tree, "large"))
+	allocated := func() uint64 {
+		t.Helper()
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		value, err := read_call(t, thread, api_git_blob_get, sl.String(id), sl.String("main"), sl.String("large.bin"))
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatalf("blob.get: %v", err)
+		}
+		if result := read_dict(t, value); result["binary"] != true || result["size"] != size {
+			t.Fatalf("blob.get answered %v", result)
+		}
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	if got := allocated(); got > uint64(size/4) {
+		t.Errorf("THE POINT: blob.get of a loose %d byte file allocated %d bytes", size, got)
+	}
+	if err := git_repack(git_repo_path(owner, test_app, id)); err != nil {
+		t.Fatalf("repack: %v", err)
+	}
+	if got := allocated(); got > uint64(size/4) {
+		t.Errorf("THE POINT: blob.get of a packed %d byte file allocated %d bytes", size, got)
+	}
+}
+
+// read_short is a writer with room for so many bytes, failing the write that
+// would take it past them: a disk filling, a peer gone.
+type read_short struct {
+	room int
+}
+
+func (w *read_short) Write(p []byte) (int, error) {
+	if len(p) > w.room {
+		written := w.room
+		w.room = 0
+		return written, errors.New("no room left")
+	}
+	w.room -= len(p)
+	return len(p), nil
+}
+
+// TestArchiveReportsItsLastWrite. Every archive's last bytes - the zip
+// central directory, the tar end blocks, the compressor's final block - are
+// written by Close, whose error was dropped: an archive cut short there was
+// reported whole, and a peer told it had the archive.
+func TestArchiveReportsItsLastWrite(t *testing.T) {
+	_, repo, _ := read_env_repo(t, "archiveclose")
+	tree := read_snapshot(t, repo, map[string]read_file{"file": read_text("content")})
+	commit, err := repo.CommitObject(read_commit(t, repo, nil, tree, "files"))
+	if err != nil {
+		t.Fatalf("commit object: %v", err)
+	}
+	root, err := commit.Tree()
+	if err != nil {
+		t.Fatalf("tree: %v", err)
+	}
+	for format, write := range read_archive_writers {
+		var whole bytes.Buffer
+		if err := write(&whole, repo.Storer, root, "p/", time.Unix(0, 0)); err != nil {
+			t.Fatalf("CONTROL: %s archive: %v", format, err)
+		}
+		if err := write(&read_short{room: whole.Len() - 1}, repo.Storer, root, "p/", time.Unix(0, 0)); err == nil {
+			t.Errorf("THE POINT: a %s archive whose last byte could not be written was reported whole", format)
+		}
+	}
+}
+
+// read_archive_writers are the archive writers by format.
+var read_archive_writers = map[string]func(io.Writer, storer.EncodedObjectStorer, *object.Tree, string, time.Time) error{
+	"zip":     git_archive_write_zip,
+	"tar":     git_archive_write_tar,
+	"tar.gz":  git_archive_write_targz,
+	"tar.bz2": git_archive_write_tarbz2,
+}
+
+// TestTreeWalksReportAnUnreadableDirectory. Diffs, archives and the path walks
+// of thin packs and filters walked trees with go-git's tree walker, which ends
+// with no error at a directory it cannot read: a diff or an archive past a
+// damaged or missing directory came back short, reported whole. Each now
+// fails, naming the directory.
+func TestTreeWalksReportAnUnreadableDirectory(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "unreadable")
+	blob := func(text string) plumbing.Hash { return read_blob(t, repo, []byte(text)) }
+	missing := plumbing.NewHash(strings.Repeat("d", 40))
+	// "b" sorts before "c": the walk meets the missing directory with a file
+	// still to come after it.
+	damaged := read_tree(t, repo,
+		object.TreeEntry{Name: "a", Mode: filemode.Regular, Hash: blob("a")},
+		object.TreeEntry{Name: "b", Mode: filemode.Dir, Hash: missing},
+		object.TreeEntry{Name: "c", Mode: filemode.Regular, Hash: blob("c")})
+	whole := read_tree(t, repo,
+		object.TreeEntry{Name: "a", Mode: filemode.Regular, Hash: blob("a")},
+		object.TreeEntry{Name: "b", Mode: filemode.Dir, Hash: read_tree(t, repo, object.TreeEntry{Name: "x", Mode: filemode.Regular, Hash: blob("x")})},
+		object.TreeEntry{Name: "c", Mode: filemode.Regular, Hash: blob("c")})
+	tree := func(hash plumbing.Hash) *object.Tree {
+		t.Helper()
+		found, err := repo.TreeObject(hash)
+		if err != nil {
+			t.Fatalf("tree: %v", err)
+		}
+		return found
+	}
+
+	changes, err := git_changes(context.Background(), repo, nil, tree(whole), "")
+	if err != nil || len(changes) != 3 {
+		t.Fatalf("CONTROL: a whole tree's diff answered %d changes, %v; want 3", len(changes), err)
+	}
+	if changes, err := git_changes(context.Background(), repo, nil, tree(damaged), ""); err == nil {
+		t.Errorf("THE POINT: a diff past a missing directory answered %d changes and no error", len(changes))
+	} else if !strings.Contains(err.Error(), `"b"`) {
+		t.Errorf("the diff's error %q does not name the directory", err)
+	}
+
+	for format, write := range read_archive_writers {
+		if err := write(io.Discard, repo.Storer, tree(whole), "p/", time.Unix(0, 0)); err != nil {
+			t.Fatalf("CONTROL: a whole tree's %s archive: %v", format, err)
+		}
+		if err := write(io.Discard, repo.Storer, tree(damaged), "p/", time.Unix(0, 0)); err == nil {
+			t.Errorf("THE POINT: a %s archive past a missing directory was reported whole", format)
+		}
+	}
+
+	commits := map[string]plumbing.Hash{
+		"whole":   read_commit(t, repo, nil, whole, "whole"),
+		"damaged": read_commit(t, repo, nil, damaged, "damaged"),
+	}
+	var paths []string
+	if err := git_walk_paths(context.Background(), repo.Storer, []plumbing.Hash{commits["whole"]}, func(path string, _ plumbing.Hash) { paths = append(paths, path) }); err != nil {
+		t.Fatalf("CONTROL: walking a whole tree: %v", err)
+	}
+	if fmt.Sprint(paths) != "[ a b b/x c]" {
+		t.Errorf("CONTROL: a whole tree walked %q, want [ a b b/x c]", paths)
+	}
+	if err := git_walk_paths(context.Background(), repo.Storer, []plumbing.Hash{commits["damaged"]}, func(string, plumbing.Hash) {}); err == nil {
+		t.Error("THE POINT: a path walk past a missing directory reported no error")
+	}
+
+	// Over HTTP the 200 and the archive's first files are out when the walk
+	// fails, and the writer then closes it as an archive of fewer files: the
+	// action is marked broken, so web_action_written aborts the response.
+	for name, hash := range commits {
+		read_branch(t, repo, name, hash)
+	}
+	archive := func(ref string) (*Action, error) {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/repositories/archive", nil)
+		action := &Action{web: c}
+		thread.SetLocal("action", action)
+		_, err := read_call(t, thread, api_git_archive, sl.String(id), sl.String(ref), sl.String("zip"))
+		return action, err
+	}
+	if action, err := archive("whole"); err != nil || action.broken.Load() {
+		t.Fatalf("CONTROL: a whole tree's archive over HTTP answered %v, broken %v", err, action.broken.Load())
+	}
+	action, err := archive("damaged")
+	if err == nil {
+		t.Error("THE POINT: an archive over HTTP past a missing directory reported no error")
+	}
+	if !action.broken.Load() {
+		t.Error("THE POINT: an archive over HTTP that failed part way left its response to end as though whole")
 	}
 }
 
@@ -1442,7 +1653,7 @@ func TestGitHandlerServesTheEntityItIsGiven(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest("GET", "/x/git/info/refs?service=git-upload-pack", nil)
-		if !git_http_handler(c, test_app, owner, nil, e, "info/refs") {
+		if !git_http_handler(c, test_app, owner, e, "info/refs") {
 			t.Fatal("handler did not handle the request")
 		}
 		return recorder
@@ -1684,6 +1895,80 @@ func TestTreeSizesComeFromTheHeader(t *testing.T) {
 	}
 }
 
+// TestTreeListsADirectoryInPages. A listing built a map for every entry of the
+// directory and encoded them all, and a directory may be as large as any
+// object a push stores: one of a few million entries was gigabytes per
+// request to a public action. A listing is read entry by entry, answered in
+// pages of at most git_list_maximum, and a directory over git_tree_maximum is
+// refused before it is read.
+func TestTreeListsADirectoryInPages(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "treepages")
+	blob := read_blob(t, repo, []byte("content"))
+	var entries []object.TreeEntry
+	for i := 0; i < 25; i++ {
+		entries = append(entries, object.TreeEntry{Name: fmt.Sprintf("f%02d", i), Mode: filemode.Regular, Hash: blob})
+	}
+	inner := read_tree(t, repo, object.TreeEntry{Name: "inside", Mode: filemode.Regular, Hash: blob})
+	entries = append(entries, object.TreeEntry{Name: "sub", Mode: filemode.Dir, Hash: inner}, object.TreeEntry{Name: "sub.c", Mode: filemode.Regular, Hash: blob})
+	read_branch(t, repo, "main", read_commit(t, repo, nil, read_tree(t, repo, entries...), "many"))
+
+	names := func(value sl.Value) []string {
+		var out []string
+		for _, entry := range read_value(t, value).([]any) {
+			out = append(out, entry.(map[string]any)["name"].(string))
+		}
+		return out
+	}
+	value, err := read_call(t, thread, api_git_tree, sl.String(id), sl.String("main"))
+	if err != nil {
+		t.Fatalf("CONTROL: tree: %v", err)
+	}
+	whole := names(value)
+	if len(whole) != 27 {
+		t.Fatalf("CONTROL: the whole listing holds %d entries, want 27", len(whole))
+	}
+
+	var paged []string
+	after := ""
+	for pages := 0; ; pages++ {
+		if pages > 5 {
+			t.Fatal("THE POINT: the pages never ended")
+		}
+		value, err := api_git_tree(thread, nil, sl.Tuple{sl.String(id), sl.String("main"), sl.None},
+			[]sl.Tuple{{sl.String("after"), sl.String(after)}, {sl.String("limit"), sl.MakeInt(10)}})
+		if err != nil {
+			t.Fatalf("page: %v", err)
+		}
+		page := read_dict(t, value)
+		listed, _ := page["entries"].([]any)
+		if len(listed) > 10 {
+			t.Errorf("THE POINT: a page of 10 held %d entries", len(listed))
+		}
+		for _, entry := range listed {
+			after = entry.(map[string]any)["name"].(string)
+			paged = append(paged, after)
+		}
+		if page["more"] != true {
+			break
+		}
+	}
+	if fmt.Sprint(paged) != fmt.Sprint(whole) {
+		t.Errorf("THE POINT: the pages listed %v, want %v", paged, whole)
+	}
+
+	value, err = read_call(t, thread, api_git_tree, sl.String(id), sl.String("main"), sl.String("sub"))
+	if err != nil || fmt.Sprint(names(value)) != "[inside]" {
+		t.Errorf("a listing of sub answered %v, %v", value, err)
+	}
+
+	previous := git_tree_maximum
+	git_tree_maximum = 100
+	t.Cleanup(func() { git_tree_maximum = previous })
+	if _, err := read_call(t, thread, api_git_tree, sl.String(id), sl.String("main")); err == nil {
+		t.Error("THE POINT: a directory over git_tree_maximum was listed")
+	}
+}
+
 // read_gitlink stores a tree holding a.txt and a submodule at sub pointing at
 // pointer.
 func read_gitlink(t *testing.T, repo *git.Repository, text string, pointer plumbing.Hash) plumbing.Hash {
@@ -1797,6 +2082,395 @@ func TestMergeTakesSubmoduleChanges(t *testing.T) {
 	}
 	if entry, err := tree.FindEntry("sub"); err != nil || entry.Hash != second {
 		t.Errorf("THE POINT: the rebase holds sub at %v (%v), want the replayed move to %s", entry, err, second)
+	}
+}
+
+// read_tip_file reads the text of path in branch's tip, and whether it is
+// there.
+func read_tip_file(t *testing.T, repo *git.Repository, branch, path string) (string, bool) {
+	t.Helper()
+	commit, err := repo.CommitObject(*read_resolve(t, repo, branch))
+	if err != nil {
+		t.Fatalf("tip of %s: %v", branch, err)
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		t.Fatalf("tree of %s: %v", branch, err)
+	}
+	file, err := tree.File(path)
+	if err != nil {
+		return "", false
+	}
+	text, err := file.Contents()
+	if err != nil {
+		t.Fatalf("%s in %s: %v", path, branch, err)
+	}
+	return text, true
+}
+
+// read_tree stores a tree of entries as given, in git's order: for trees no
+// read_snapshot makes, one naming an object the repository does not hold.
+func read_tree(t *testing.T, repo *git.Repository, entries ...object.TreeEntry) plumbing.Hash {
+	t.Helper()
+	key := func(e object.TreeEntry) string {
+		if e.Mode == filemode.Dir {
+			return e.Name + "/"
+		}
+		return e.Name
+	}
+	sort.Slice(entries, func(i, j int) bool { return key(entries[i]) < key(entries[j]) })
+	obj := repo.Storer.NewEncodedObject()
+	if err := (&object.Tree{Entries: entries}).Encode(obj); err != nil {
+		t.Fatalf("encode tree: %v", err)
+	}
+	hash, err := repo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatalf("store tree: %v", err)
+	}
+	return hash
+}
+
+// read_merge runs merge.perform of source into target by method.
+func read_merge(t *testing.T, thread *sl.Thread, id, source, target, method string) map[string]any {
+	t.Helper()
+	value, err := read_call(t, thread, api_git_merge_perform, sl.String(id), sl.String(source), sl.String(target),
+		sl.String(method), sl.String("Merger"), sl.String("merger@example.com"), sl.String(method))
+	if err != nil {
+		t.Fatalf("%s of %s into %s: %v", method, source, target, err)
+	}
+	return read_dict(t, value)
+}
+
+// TestRebaseReplaysWhatOnlyTheSourceReaches. The rebase walked first parents
+// from the source until it met the merge base. A source that has merged the
+// target in reaches the base only through that merge's second parent, so the
+// walk went on to the root and replayed the repository's whole first-parent
+// history onto the target, reverting the target's edits since the base. A
+// rebase replays the commits the source reaches and the target does not,
+// leaving the merge among them out.
+func TestRebaseReplaysWhatOnlyTheSourceReaches(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "rebasereach")
+	files := func(pairs ...string) plumbing.Hash {
+		snapshot := map[string]read_file{}
+		for i := 0; i < len(pairs); i += 2 {
+			snapshot[pairs[i]] = read_text(pairs[i+1])
+		}
+		return read_snapshot(t, repo, snapshot)
+	}
+	m0 := read_commit(t, repo, nil, files("a", "a0", "b", "b0"), "m0")
+	f1 := read_commit(t, repo, []plumbing.Hash{m0}, files("a", "a0", "b", "b0", "f", "f1"), "f1")
+	m1 := read_commit(t, repo, []plumbing.Hash{m0}, files("a", "a0", "b", "b0", "m", "m1"), "m1")
+	x := read_commit(t, repo, []plumbing.Hash{f1, m1}, files("a", "a0", "b", "b0", "f", "f1", "m", "m1"), "update feature")
+	f2 := read_commit(t, repo, []plumbing.Hash{x}, files("a", "a0", "b", "b0", "f", "f2", "m", "m1"), "f2")
+	m2 := read_commit(t, repo, []plumbing.Hash{m1}, files("a", "a2", "b", "b0", "m", "m1"), "m2")
+	read_branch(t, repo, "main", m2)
+	read_branch(t, repo, "feature", f2)
+
+	if result := read_merge(t, thread, id, "feature", "main", "rebase"); result["success"] != true {
+		t.Fatalf("rebase answered %v", result)
+	}
+	if text, _ := read_tip_file(t, repo, "main", "a"); text != "a2" {
+		t.Errorf("THE POINT: the rebase left a = %q, reverting the target's edit", text)
+	}
+	if text, _ := read_tip_file(t, repo, "main", "f"); text != "f2" {
+		t.Errorf("the rebase left f = %q, want the source's f2", text)
+	}
+	tip, err := repo.CommitObject(*read_resolve(t, repo, "main"))
+	if err != nil {
+		t.Fatalf("tip: %v", err)
+	}
+	var replayed []string
+	for tip.Hash != m2 && len(replayed) < 10 {
+		replayed = append(replayed, strings.TrimSpace(tip.Message))
+		if len(tip.ParentHashes) != 1 {
+			t.Fatalf("rebased commit %q has %d parents", tip.Message, len(tip.ParentHashes))
+		}
+		if tip, err = repo.CommitObject(tip.ParentHashes[0]); err != nil {
+			t.Fatalf("parent: %v", err)
+		}
+	}
+	if fmt.Sprint(replayed) != "[f2 f1]" {
+		t.Errorf("THE POINT: the rebase put %v onto main, want [f2 f1]", replayed)
+	}
+}
+
+// TestRebaseStopsAtAChangeTheTargetMade. Each replayed commit's files were
+// written over the running tree whatever it held, the conflicts judged once
+// on the net change: a file the source changed and changed back was no
+// conflict, yet its replay overwrote the target's edit with the base's. A
+// change must find the file as its commit did.
+func TestRebaseStopsAtAChangeTheTargetMade(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "rebasecheck")
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"x": read_text("1"), "k": read_text("k")}), "base")
+	f1 := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"x": read_text("2"), "k": read_text("k")}), "f1")
+	f2 := read_commit(t, repo, []plumbing.Hash{f1}, read_snapshot(t, repo, map[string]read_file{"x": read_text("1"), "k": read_text("k"), "z": read_text("z")}), "f2")
+	t1 := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"x": read_text("3"), "k": read_text("k")}), "t1")
+	read_branch(t, repo, "feature", f2)
+	read_branch(t, repo, "onto", t1)
+	read_branch(t, repo, "main", t1)
+
+	result := read_merge(t, thread, id, "feature", "onto", "rebase")
+	if result["success"] != false || fmt.Sprint(result["conflicts"]) != "[x]" {
+		t.Errorf("THE POINT: the rebase answered %v, want a conflict on x", result)
+	}
+	if *read_resolve(t, repo, "onto") != t1 {
+		t.Error("a rebase that met a conflict moved the target")
+	}
+
+	// CONTROL: a merge takes the net change, which leaves x alone.
+	if result := read_merge(t, thread, id, "feature", "main", "merge"); result["success"] != true {
+		t.Fatalf("CONTROL: merge answered %v", result)
+	}
+	if text, _ := read_tip_file(t, repo, "main", "x"); text != "3" {
+		t.Errorf("CONTROL: the merge left x = %q, want the target's 3", text)
+	}
+	if text, _ := read_tip_file(t, repo, "main", "z"); text != "z" {
+		t.Errorf("CONTROL: the merge left z = %q, want the source's z", text)
+	}
+}
+
+// TestMergeRefusesATargetThatIsNoBranch. The target was resolved as any ref,
+// and the branch of its name then moved by compare-and-set, which go-git
+// starts by creating the branch's file: a merge into a tag left an empty
+// refs/heads/<tag> that every reference listing then failed on, taking the
+// repository offline for git clients.
+func TestMergeRefusesATargetThatIsNoBranch(t *testing.T) {
+	id, owner, repo, thread := read_env(t, "mergetag")
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	feature := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"a": read_text("a"), "b": read_text("b")}), "feature")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "feature", feature)
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(plumbing.NewTagReferenceName("v1"), base)); err != nil {
+		t.Fatalf("tag: %v", err)
+	}
+
+	_, err := read_call(t, thread, api_git_merge_perform, sl.String(id), sl.String("feature"), sl.String("v1"),
+		sl.String("merge"), sl.String("Merger"), sl.String("merger@example.com"))
+	if err == nil {
+		t.Error("a merge into a tag was performed")
+	}
+	if _, err := os.Stat(filepath.Join(git_repo_path(owner, test_app, id), "refs", "heads", "v1")); !os.IsNotExist(err) {
+		t.Errorf("THE POINT: a merge into a tag left refs/heads/v1 behind (%v)", err)
+	}
+	references, err := repo.References()
+	if err != nil {
+		t.Fatalf("references: %v", err)
+	}
+	if err := references.ForEach(func(*plumbing.Reference) error { return nil }); err != nil {
+		t.Errorf("listing references after a merge into a tag: %v", err)
+	}
+}
+
+// TestMergeTreatsAFileAndADirectoryOfOneNameAsAConflict. Conflicts were paths
+// changed on both sides, so a file added as a on one side and a/b on the other
+// was none, and the merge committed a tree holding two entries named a. A
+// file taking the place of a directory its own side emptied is no conflict.
+func TestMergeTreatsAFileAndADirectoryOfOneNameAsAConflict(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergeclash")
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"k": read_text("k"), "d/x": read_text("x")}), "base")
+	file := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"k": read_text("k"), "d/x": read_text("x"), "a": read_text("file")}), "a file")
+	directory := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"k": read_text("k"), "d/x": read_text("x"), "a/b": read_text("nested")}), "a directory")
+	read_branch(t, repo, "file", file)
+	read_branch(t, repo, "directory", directory)
+
+	value, err := read_call(t, thread, api_git_merge_check, sl.String(id), sl.String("file"), sl.String("directory"))
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if result := read_dict(t, value); fmt.Sprint(result["conflicts"]) != "[a a/b]" || result["mergeable"] != false {
+		t.Errorf("THE POINT: a file and a directory of one name checked as %v, want a conflict on a and a/b", result)
+	}
+	if result := read_merge(t, thread, id, "file", "directory", "merge"); fmt.Sprint(result["conflicts"]) != "[a a/b]" {
+		t.Errorf("THE POINT: the merge answered %v, want a conflict on a and a/b", result)
+	}
+	if *read_resolve(t, repo, "directory") != directory {
+		t.Error("a merge that met a conflict moved the target")
+	}
+
+	// CONTROL: d becomes a file on one side, which empties the directory d
+	// on that side first.
+	replaced := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"k": read_text("k"), "d": read_text("now a file")}), "d a file")
+	other := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"k": read_text("k"), "d/x": read_text("x"), "t": read_text("t")}), "t")
+	read_branch(t, repo, "replaced", replaced)
+	read_branch(t, repo, "other", other)
+	if result := read_merge(t, thread, id, "replaced", "other", "merge"); result["success"] != true {
+		t.Fatalf("CONTROL: a file replacing its own side's directory answered %v", result)
+	}
+	if text, _ := read_tip_file(t, repo, "other", "d"); text != "now a file" {
+		t.Errorf("CONTROL: the merge holds d = %q, want the file", text)
+	}
+	if _, found := read_tip_file(t, repo, "other", "d/x"); found {
+		t.Error("CONTROL: the merge kept d/x beside the file d")
+	}
+}
+
+// TestMergeTakesAChangeBothSidesMadeAlike. A path both sides changed was a
+// conflict whatever the change, so a fix cherry-picked to both branches made
+// a request the product could not merge. git merges it cleanly.
+func TestMergeTakesAChangeBothSidesMadeAlike(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergealike")
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"x": read_text("1"), "k": read_text("k")}), "base")
+	source := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"x": read_text("2"), "k": read_text("k"), "s": read_text("s")}), "source")
+	target := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"x": read_text("2"), "k": read_text("k"), "t": read_text("t")}), "target")
+	read_branch(t, repo, "source", source)
+	read_branch(t, repo, "target", target)
+
+	value, err := read_call(t, thread, api_git_merge_check, sl.String(id), sl.String("source"), sl.String("target"))
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if result := read_dict(t, value); result["mergeable"] != true || result["can_merge"] != true {
+		t.Errorf("THE POINT: a change both sides made alike checked as %v, want mergeable", result)
+	}
+	if result := read_merge(t, thread, id, "source", "target", "merge"); result["success"] != true {
+		t.Fatalf("THE POINT: the merge answered %v", result)
+	}
+	for path, want := range map[string]string{"x": "2", "s": "s", "t": "t", "k": "k"} {
+		if text, _ := read_tip_file(t, repo, "target", path); text != want {
+			t.Errorf("the merge holds %s = %q, want %q", path, text, want)
+		}
+	}
+}
+
+// TestMergeCheckCountsByReachability. ahead and behind counted the commits
+// newer than the base, so a source that did its work before merging the
+// target in counted its merge alone. They count what one side reaches and the
+// other does not, and say when the walk's bound cut the count short.
+func TestMergeCheckCountsByReachability(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergecount")
+	tree := read_snapshot(t, repo, map[string]read_file{"a": read_text("a")})
+	at := func(n int64) time.Time { return time.Unix(1800000000+n, 0) }
+	m0 := read_commit_at(t, repo, nil, tree, "m0", at(1))
+	f1 := read_commit_at(t, repo, []plumbing.Hash{m0}, tree, "f1", at(2))
+	f2 := read_commit_at(t, repo, []plumbing.Hash{f1}, tree, "f2", at(3))
+	m1 := read_commit_at(t, repo, []plumbing.Hash{m0}, tree, "m1", at(4))
+	m2 := read_commit_at(t, repo, []plumbing.Hash{m1}, tree, "m2", at(5))
+	x := read_commit_at(t, repo, []plumbing.Hash{f2, m2}, tree, "update feature", at(6))
+	read_branch(t, repo, "main", m2)
+	read_branch(t, repo, "feature", x)
+
+	value, err := read_call(t, thread, api_git_merge_check, sl.String(id), sl.String("feature"), sl.String("main"))
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	result := read_dict(t, value)
+	if result["ahead"] != 3 || result["behind"] != 0 || result["partial"] != false {
+		t.Errorf("THE POINT: ahead %v, behind %v, partial %v; want 3, 0, false as git counts them", result["ahead"], result["behind"], result["partial"])
+	}
+
+	previous := git_between_maximum
+	git_between_maximum = 2
+	t.Cleanup(func() { git_between_maximum = previous })
+	value, err = read_call(t, thread, api_git_merge_check, sl.String(id), sl.String("feature"), sl.String("main"))
+	if err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if result := read_dict(t, value); result["partial"] != true {
+		t.Errorf("a count the walk's bound cut short answered %v, want partial", result)
+	}
+}
+
+// TestMergeKeepsADirectoryNoChangeReaches. A merge flattened the target's
+// whole tree, skipping without an error any directory it could not read, so
+// the merge commit deleted that directory and reported success. A merge reads
+// only the directories its changes reach and keeps every other by its hash.
+func TestMergeKeepsADirectoryNoChangeReaches(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergekeep")
+	unreadable := plumbing.NewHash(strings.Repeat("d", 40))
+	blob := func(text string) plumbing.Hash { return read_blob(t, repo, []byte(text)) }
+	kept := object.TreeEntry{Name: "kept", Mode: filemode.Dir, Hash: unreadable}
+	k := object.TreeEntry{Name: "k", Mode: filemode.Regular, Hash: blob("k")}
+	base := read_commit(t, repo, nil, read_tree(t, repo, k, kept), "base")
+	source := read_commit(t, repo, []plumbing.Hash{base}, read_tree(t, repo, k, kept,
+		object.TreeEntry{Name: "s", Mode: filemode.Regular, Hash: blob("s")}), "source")
+	target := read_commit(t, repo, []plumbing.Hash{base}, read_tree(t, repo, k, kept,
+		object.TreeEntry{Name: "t", Mode: filemode.Regular, Hash: blob("t")}), "target")
+	read_branch(t, repo, "source", source)
+	read_branch(t, repo, "target", target)
+
+	if result := read_merge(t, thread, id, "source", "target", "merge"); result["success"] != true {
+		t.Fatalf("merge answered %v", result)
+	}
+	tip, err := repo.CommitObject(*read_resolve(t, repo, "target"))
+	if err != nil {
+		t.Fatalf("tip: %v", err)
+	}
+	tree, err := repo.TreeObject(tip.TreeHash)
+	if err != nil {
+		t.Fatalf("tree: %v", err)
+	}
+	var names []string
+	for _, entry := range tree.Entries {
+		names = append(names, entry.Name)
+		if entry.Name == "kept" && entry.Hash != unreadable {
+			t.Errorf("kept is %s, want its hash %s kept", entry.Hash, unreadable)
+		}
+	}
+	if fmt.Sprint(names) != "[k kept s t]" {
+		t.Errorf("THE POINT: the merged tree holds %v, want [k kept s t]", names)
+	}
+}
+
+// TestMergeCheckReportsAFailedDiff. Both diffs dropped their error, so a pair
+// whose trees could not be compared checked as mergeable with no conflicts.
+func TestMergeCheckReportsAFailedDiff(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergediff")
+	k := object.TreeEntry{Name: "k", Mode: filemode.Regular, Hash: read_blob(t, repo, []byte("k"))}
+	directory := func(fill string) object.TreeEntry {
+		return object.TreeEntry{Name: "d", Mode: filemode.Dir, Hash: plumbing.NewHash(strings.Repeat(fill, 40))}
+	}
+	base := read_commit(t, repo, nil, read_tree(t, repo, k, directory("1")), "base")
+	source := read_commit(t, repo, []plumbing.Hash{base}, read_tree(t, repo, k, directory("2")), "source")
+	target := read_commit(t, repo, []plumbing.Hash{base}, read_tree(t, repo, directory("1"),
+		object.TreeEntry{Name: "t", Mode: filemode.Regular, Hash: read_blob(t, repo, []byte("t"))}), "target")
+	read_branch(t, repo, "source", source)
+	read_branch(t, repo, "target", target)
+
+	value, err := read_call(t, thread, api_git_merge_check, sl.String(id), sl.String("source"), sl.String("target"))
+	if err == nil {
+		t.Errorf("THE POINT: trees that could not be compared checked as %v", read_dict(t, value))
+	}
+}
+
+// TestMergeChangesPairNoRenames. The merge diffs paired renames by content,
+// unbounded and uncancellable; a merge takes a moved file as removed and
+// added, and stops with its call.
+func TestMergeChangesPairNoRenames(t *testing.T) {
+	_, repo, _ := read_env_repo(t, "mergerenames")
+	content := strings.Repeat("the same content\n", 20)
+	before := read_snapshot(t, repo, map[string]read_file{"a": read_text(content)})
+	after := read_snapshot(t, repo, map[string]read_file{"b": read_text(content)})
+	changes, err := git_merge_changes(context.Background(), repo.Storer, before, after)
+	if err != nil {
+		t.Fatalf("changes: %v", err)
+	}
+	if a, b := changes["a"], changes["b"]; len(changes) != 2 || a.from == nil || a.to != nil || b.from != nil || b.to == nil {
+		t.Errorf("THE POINT: a moved file read as %v, want a removed and b added", changes)
+	}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := git_merge_changes(cancelled, repo.Storer, before, after); err == nil {
+		t.Error("THE POINT: a cancelled call still diffed the trees")
+	}
+}
+
+// TestMergeAnswersSingleWordKeys. merge.perform answers forwarded and
+// current, with fast_forward and up_to_date beside them for one release.
+func TestMergeAnswersSingleWordKeys(t *testing.T) {
+	id, repo, thread := read_env_repo(t, "mergekeys")
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	feature := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"a": read_text("b")}), "feature")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "feature", feature)
+
+	result := read_merge(t, thread, id, "feature", "main", "merge")
+	if result["forwarded"] != true || result["fast_forward"] != true {
+		t.Errorf("a fast-forward answered %v", result)
+	}
+	result = read_merge(t, thread, id, "feature", "main", "merge")
+	if result["current"] != true || result["up_to_date"] != true || result["forwarded"] != false {
+		t.Errorf("a target holding the source answered %v", result)
 	}
 }
 

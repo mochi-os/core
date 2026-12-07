@@ -1426,10 +1426,10 @@ func TestARemovedUsersPushIsNotStaged(t *testing.T) {
 	removed_absent(t, u.UID, "THE POINT: the staged push laid the removed user's repository again")
 }
 
-// TestARemovedUsersRepositoryIsNotRewritten: the HEAD settled after a push and
-// the startup sweep of old placeholder commits write a repository through
-// git_live (git_kept), as a push does, so neither writes into one whose owner
-// was forgotten while its folders are being removed.
+// TestARemovedUsersRepositoryIsNotRewritten: the HEAD settled after a push
+// writes a repository through git_live (git_kept), as a push does, so it does
+// not write into one whose owner was forgotten while its folders are being
+// removed.
 func TestARemovedUsersRepositoryIsNotRewritten(t *testing.T) {
 	a, u := removed_test_env(t, "u-settled")
 
@@ -1446,31 +1446,11 @@ func TestARemovedUsersRepositoryIsNotRewritten(t *testing.T) {
 	}
 	git_close(store)
 
-	// The placeholder commit's main, packed: the sweep removes it by
-	// rewriting packed-refs.
-	placeholder := git_repo_path(u, a, "placeholder")
-	sweep_placeholder_repo(t, placeholder)
-	loose := filepath.Join(placeholder, "refs", "heads", "main")
-	hash, err := os.ReadFile(loose)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(placeholder, "packed-refs"), []byte(strings.TrimSpace(string(hash))+" refs/heads/main\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(loose); err != nil {
-		t.Fatal(err)
-	}
-
 	removed_forget(t, u.UID)
 
-	git_head_settle(settled)
+	git_head_settle(settled, nil)
 	if head, err := os.ReadFile(filepath.Join(settled, "HEAD")); err != nil || string(head) != "ref: refs/heads/main\n" {
 		t.Errorf("THE POINT: the settle rewrote the forgotten user's HEAD to %q (%v)", head, err)
-	}
-	git_placeholder_sweep()
-	if packed, err := os.ReadFile(filepath.Join(placeholder, "packed-refs")); err != nil || !strings.Contains(string(packed), "refs/heads/main") {
-		t.Errorf("THE POINT: the sweep rewrote the forgotten user's packed-refs to %q (%v)", packed, err)
 	}
 }
 

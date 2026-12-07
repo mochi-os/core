@@ -255,6 +255,11 @@ func cmd_version(args []string) error {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
+	// An error body rendered through the version formatter would print as a
+	// version and exit 0, as cmd_health explains for its own formatter.
+	if resp.StatusCode/100 != 2 {
+		return http_error(resp.StatusCode, body)
+	}
 
 	// Decode the server response so we can attach the mochictl version.
 	var server map[string]any
@@ -430,6 +435,8 @@ func cmd_restore(args []string) error {
 	}
 	count := 0
 	sidecars := 0
+	var superseded []string
+	restored := map[string]bool{}
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -450,6 +457,18 @@ func cmd_restore(args []string) error {
 		if directory, err := filepath.Rel(root, filepath.Dir(p)); err != nil || !paths.Database(directory) {
 			return nil
 		}
+		// A legacy .snap (the suffix was retired for .backup) is older than a
+		// .backup of the same database by definition, and a backup copy synced
+		// without deletion keeps both. The .backup is the one restored, in
+		// either visiting order: the .snap is left where it is and reported,
+		// never renamed over it.
+		if strings.HasSuffix(name, ".db.snap") {
+			if _, err := os.Stat(live + ".backup"); err == nil || restored[live] {
+				superseded = append(superseded, p)
+				return nil
+			}
+		}
+		restored[live] = true
 		if err := os.Rename(p, live); err != nil {
 			return fmt.Errorf("rename %s -> %s: %w", p, live, err)
 		}
@@ -487,6 +506,9 @@ func cmd_restore(args []string) error {
 	fmt.Printf("Renamed %d snapshot file(s) under %s\n", count, root)
 	if sidecars > 0 {
 		fmt.Printf("Removed %d stale WAL/SHM file(s) beside them\n", sidecars)
+	}
+	for _, p := range superseded {
+		fmt.Printf("Left %s in place: the .backup beside it is newer and was restored\n", p)
 	}
 	return nil
 }

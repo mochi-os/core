@@ -59,7 +59,7 @@ func entity_by_any(s string) *Entity {
 // Create a new entity in the database
 func entity_create(u *User, class string, name string, privacy string, data string) (*Entity, error) {
 	db := db_open("db/users.db")
-	if !valid(name, "name") {
+	if !valid(name, "display") {
 		return nil, fmt.Errorf("Invalid name")
 	}
 	user_exists, _ := db.exists("select uid from users where uid=?", u.UID)
@@ -176,7 +176,7 @@ func entity_privacy_set(e *Entity, privacy string) error {
 // rename to prevent impersonation: an attacker can't squat a name early and
 // then later rename to it to appear first in search results.
 func entity_name_set(e *Entity, name string) error {
-	if !valid(name, "name") {
+	if !valid(name, "display") {
 		return fmt.Errorf("invalid name")
 	}
 	if name == e.Name {
@@ -351,7 +351,10 @@ func entity_peers(id string) []string {
 	if local {
 		return []string{net_id}
 	}
-	rows, _ := db_open("db/directory.db").rows("select peer from entries where entity=? and peer!=? and seen > ? order by seen desc", id, net_id, now()-30*86400)
+	// At most entry_peers_maximum, the freshest: entry_store keeps no more for
+	// an entity, and a directory.db filled before it did still fans out no
+	// wider.
+	rows, _ := db_open("db/directory.db").rows("select peer from entries where entity=? and peer!=? and seen > ? order by seen desc limit ?", id, net_id, now()-directory_retention, entry_peers_maximum)
 	out := make([]string, 0, len(rows))
 	for _, r := range rows {
 		if peer, ok := r["peer"].(string); ok && peer != "" {
@@ -378,7 +381,7 @@ func entity_peers_for(from string, id string) []string {
 		seen int64
 	}
 	candidates := []located{}
-	rows, _ := db_open("db/directory.db").rows("select peer, seen from entries where entity=? and peer!=? and seen > ? order by seen desc", id, net_id, now()-30*86400)
+	rows, _ := db_open("db/directory.db").rows("select peer, seen from entries where entity=? and peer!=? and seen > ? order by seen desc limit ?", id, net_id, now()-directory_retention, entry_peers_maximum)
 	for _, r := range rows {
 		if peer, ok := r["peer"].(string); ok && peer != "" {
 			candidates = append(candidates, located{peer, row_int(r, "seen")})
@@ -433,14 +436,18 @@ func entity_peers_failover(id string) []string {
 	db := db_open("db/directory.db")
 	now_ts := now()
 	active_cutoff := now_ts - directory_active_window
-	stale_cutoff := now_ts - 30*86400
+	stale_cutoff := now_ts - directory_retention
 
-	active, _ := db.rows("select peer from entries where entity=? and peer!=? and seen > ? order by seen desc", id, net_id, active_cutoff)
-	stale, _ := db.rows("select peer from entries where entity=? and peer!=? and seen > ? and seen <= ? order by seen desc", id, net_id, stale_cutoff, active_cutoff)
+	// At most entry_peers_maximum together, as entity_peers.
+	active, _ := db.rows("select peer from entries where entity=? and peer!=? and seen > ? order by seen desc limit ?", id, net_id, active_cutoff, entry_peers_maximum)
+	stale, _ := db.rows("select peer from entries where entity=? and peer!=? and seen > ? and seen <= ? order by seen desc limit ?", id, net_id, stale_cutoff, active_cutoff, entry_peers_maximum)
 
 	seen_peer := map[string]bool{}
 	out := make([]string, 0, len(active)+len(stale))
 	for _, r := range append(active, stale...) {
+		if len(out) == entry_peers_maximum {
+			break
+		}
 		if p, ok := r["peer"].(string); ok && p != "" && !seen_peer[p] {
 			seen_peer[p] = true
 			out = append(out, p)
@@ -666,7 +673,7 @@ func api_entity_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 
 	name, ok := sl.AsString(args[1])
-	if !ok || !valid(name, "name") {
+	if !ok || !valid(name, "display") {
 		return sl_error(fn, "invalid name %q", name)
 	}
 
@@ -1106,7 +1113,7 @@ func api_entity_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		value, ok := sl.AsString(kv[1])
 		switch key {
 		case "name":
-			if !ok || !valid(value, "name") {
+			if !ok || !valid(value, "display") {
 				return sl_error(fn, "invalid name %q", value)
 			}
 		case "data":

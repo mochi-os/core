@@ -155,6 +155,8 @@ func main_serve() int {
 	cache_dir = ini_string("directories", "cache", default_cache)
 	data_dir = ini_string("directories", "data", default_data)
 	url_configure()
+	qid_configure()
+	ai_configure()
 	limits_configure()
 	if err := directories_ensure(); err != nil {
 		main_failure("directories.ensure failed: %v", err)
@@ -250,6 +252,7 @@ func main_serve() int {
 
 	dev_apps_dir = ini_string("development", "apps", "")
 	dev_reload = ini_bool("development", "reload", false)
+	development_values = ini_bool("development", "values", dev_apps_dir != "")
 	networks_development = ini_bool("development", "networks", false)
 	// A development server whose Matrix client interface takes registrations,
 	// for a test suite that registers its people (clients.go).
@@ -303,7 +306,6 @@ func main_serve() int {
 	}
 	domains_init_acme()
 	apps_start()
-	go git_placeholder_sweep()
 	// A Windows service asked to stop once its directories were locked stops
 	// here, before it listens on any port or serves anything.
 	if directories_stopping.Load() {

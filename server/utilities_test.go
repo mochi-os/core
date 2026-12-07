@@ -19,6 +19,23 @@ import (
 	"unicode/utf8"
 )
 
+// TestBase58DecodeLogsNoValue: a value that did not decode was written to the
+// log whole, a damaged private key among them, and a peer's signature at any
+// length it chose.
+func TestBase58DecodeLogsNoValue(t *testing.T) {
+	logged := capture_log(t)
+	value := "privatekeymaterial0OIl" + strings.Repeat("x", 5000)
+	if got := base58_decode(value, "fallback"); string(got) != "fallback" {
+		t.Fatalf("CONTROL: an undecodable value answered %q, want the default", got)
+	}
+	if strings.Contains(logged.String(), "privatekeymaterial") || strings.Contains(logged.String(), "fallback") {
+		t.Errorf("the log carries the value or the default: %.200q", logged.String())
+	}
+	if !strings.Contains(logged.String(), fmt.Sprintf("%d bytes", len(value))) {
+		t.Errorf("the log does not say how long the value was: %.200q", logged.String())
+	}
+}
+
 // Test atoi function
 func TestAtoi(t *testing.T) {
 	tests := []struct {
@@ -801,6 +818,8 @@ func TestURLAddressBlocked(t *testing.T) {
 		// Special-purpose ranges the standard library's helpers do not
 		// classify. Carrier-grade NAT is the one that bites in practice:
 		// hosting providers and mesh VPNs run internal services there.
+		"0.1.2.3:80",             // RFC 6890 "this network", past 0.0.0.0 itself
+		"[::ffff:0.1.2.3]:80",    // 4-in-6 "this network"
 		"100.64.0.1:80",          // RFC 6598 carrier-grade NAT
 		"100.127.255.255:80",     // RFC 6598 upper bound
 		"[::ffff:100.64.0.1]:80", // 4-in-6 carrier-grade NAT
@@ -812,16 +831,25 @@ func TestURLAddressBlocked(t *testing.T) {
 		"240.0.0.1:80",           // reserved
 		"255.255.255.255:80",     // broadcast
 		"[64:ff9b::7f00:1]:80",   // NAT64-mapped loopback
-		"[100::1]:80",            // discard-only
-		"[2001:db8::1]:80",       // documentation
+		"[64:ff9b::a00:1]:80",    // NAT64-mapped 10.0.0.1
+		"[64:ff9b::6440:1]:80",   // NAT64-mapped carrier-grade NAT
+		"[64:ff9b::]:80",         // NAT64-mapped 0.0.0.0
+		// The local-use NAT64 prefix (RFC 8215), in the /96 and /64 layouts.
+		"[64:ff9b:1::7f00:1]:80",
+		"[64:ff9b:1::c0a8:101]:80",
+		"[64:ff9b:1:0:7f:0:100:0]:80",
+		"[64:ff9b:1::]:80",
+		"[100::1]:80",      // discard-only
+		"[2001:db8::1]:80", // documentation
 	}
 	for _, address := range blocked {
 		if err := url_address_allowed(address); err == nil {
 			t.Errorf("url_address_allowed(%q) allowed a non-public destination", address)
 		}
 	}
-
-	for _, address := range []string{"93.184.216.34:80", "[2606:2800:220:1:248:1893:25c8:1946]:443"} {
+	// On an IPv6-only host behind DNS64 every IPv4-only site is reached
+	// through a NAT64 prefix: 93.184.216.34 in each.
+	for _, address := range []string{"93.184.216.34:80", "[2606:2800:220:1:248:1893:25c8:1946]:443", "[64:ff9b::5db8:d822]:443", "[64:ff9b:1::5db8:d822]:443", "[64:ff9b:1:0:5d:b8d8:2200:0]:443"} {
 		if err := url_address_allowed(address); err != nil {
 			t.Errorf("url_address_allowed(%q) blocked a public destination: %v", address, err)
 		}
@@ -840,7 +868,8 @@ func TestURLMetadataBlockedWhenPrivateAllowed(t *testing.T) {
 		"169.254.170.2:80",                       // AWS ECS task credentials
 		"169.254.170.23:80", "[fd00:ec2::23]:80", // EKS Pod Identity
 		"100.100.100.200:80", "[::ffff:100.100.100.200]:80", // Alibaba Cloud
-		"169.254.0.23:80", // Tencent Cloud
+		"169.254.0.23:80",         // Tencent Cloud
+		"[64:ff9b::a9fe:a9fe]:80", // the first, through NAT64
 	} {
 		if err := url_address_allowed(address); err == nil {
 			t.Errorf("url_address_allowed(%q) allowed a cloud metadata address", address)

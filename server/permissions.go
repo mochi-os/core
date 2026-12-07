@@ -184,7 +184,6 @@ var permissions = []Permission{
 	{"user/verification/write", true, false},
 	{"users/read", true, true},
 	{"users/write", true, true},
-	{"webpush/send", true, false},
 }
 
 var api_permission = sls.FromStringDict(sl.String("mochi.permission"), sl.StringDict{

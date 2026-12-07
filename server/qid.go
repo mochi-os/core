@@ -48,6 +48,20 @@ const (
 	qid_user_agent = "Mochi/1.0 (+https://mochi-os.org)"
 )
 
+// qid_public is Wikidata's API, which every server asks.
+const qid_public = "https://www.wikidata.org/w/api.php"
+
+// qid_configure reads the stand-in a development server asks in Wikidata's
+// place, [development] wikidata, so a test run serves the answers itself and
+// asks the public service nothing; a server that sets nothing asks Wikidata.
+// Called once at startup, after the configuration file is loaded.
+func qid_configure() {
+	qid_endpoint = qid_public
+	if address := ini_string("development", "wikidata", ""); address != "" {
+		qid_endpoint = address
+	}
+}
+
 var api_qid = sls.FromStringDict(sl.String("mochi.qid"), sl.StringDict{
 	"lookup": sl.NewBuiltin("mochi.qid.lookup", api_qid_lookup),
 	"search": sl.NewBuiltin("mochi.qid.search", api_qid_search),
@@ -62,8 +76,9 @@ var (
 	// qid_endpoint is the whole of the outbound surface: both requests are
 	// built from it, no app input reaches it, and that is what makes a url:
 	// grant unnecessary here - the grant answers which host an app may reach,
-	// and core has already answered it.
-	qid_endpoint      = "https://www.wikidata.org/w/api.php"
+	// and core has already answered it. Wikidata's unless a development
+	// server names a stand-in (qid_configure).
+	qid_endpoint      = qid_public
 	qid_rate_lock     sync.Mutex
 	qid_rate_last     time.Time
 	qid_backoff_lock  sync.Mutex

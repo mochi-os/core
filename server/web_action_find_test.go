@@ -8,6 +8,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -187,6 +188,63 @@ func TestActionFindSeparator(t *testing.T) {
 		if aa := av.find_action(path); aa != nil {
 			t.Errorf("THE POINT: %q resolved to %q; want a miss", path, aa.name)
 		}
+	}
+}
+
+// TestActionRoutesOnEscapedSegments: core routed on the decoded path, so a "/"
+// a client percent-encoded inside an id split it: x%2Fdelete as a forum post
+// became the path to the post's delete action, and an id holding a "/" (a
+// fediverse author's address) could not be routed at all. The path is split
+// as escaped and each value bound decoded; a splat and a file path decode as
+// they always did.
+func TestActionRoutesOnEscapedSegments(t *testing.T) {
+	segments := func(address string) []string {
+		parsed, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return web_segments(parsed)
+	}
+	if got := strings.Join(segments("/forums/abc/-/x%2Fdelete"), "|"); got != "forums|abc|-|x%2Fdelete" {
+		t.Errorf("THE POINT: the segments are %q; the encoded / split its segment", got)
+	}
+	if got := strings.Join(segments("/feeds/f1/-/members/https:%2F%2Fsocial.example%2Fusers%2Fann/asset"), "|"); got != "feeds|f1|-|members|https:%2F%2Fsocial.example%2Fusers%2Fann|asset" {
+		t.Errorf("an author's address in a path splits it: %q", got)
+	}
+	if got := strings.Join(segments("/files/100%25%20off.png"), "|"); got != "files|100%25 off.png" {
+		t.Errorf("a %% and a space in a segment: %q", got)
+	}
+	if segments("/") != nil {
+		t.Error("the root has segments")
+	}
+
+	av := &AppVersion{Actions: map[string]AppAction{
+		":forum/-/:post":              {Function: "action_post"},
+		":forum/-/:post/delete":       {Function: "action_delete"},
+		":feed/-/members/:user/asset": {Function: "action_asset", Asset: true},
+		"files":                       {Files: "web/files"},
+		"dav/*path":                   {Function: "action_dav"},
+	}}
+	av.app = &App{id: "escaped", latest: av, versions: map[string]*AppVersion{"1.0": av}}
+	find := func(address string) *AppAction {
+		return av.find_action(strings.Join(segments(address), "/"))
+	}
+	post := find("/abc/-/x%2Fdelete")
+	if post == nil || post.name != ":forum/-/:post" || post.parameters["post"] != "x/delete" {
+		t.Errorf("THE POINT: x%%2Fdelete routed to %v; want the post x/delete", post)
+	}
+	if deleted := find("/abc/-/x/delete"); deleted == nil || deleted.name != ":forum/-/:post/delete" || deleted.parameters["post"] != "x" {
+		t.Errorf("an unencoded / no longer separates: %v", deleted)
+	}
+	author := find("/f1/-/members/https:%2F%2Fsocial.example%2Fusers%2Fann/asset")
+	if author == nil || author.name != ":feed/-/members/:user/asset" || author.parameters["user"] != "https://social.example/users/ann" {
+		t.Errorf("THE POINT: an author's address could not be routed: %v", author)
+	}
+	if file := find("/files/sub%2Fdir/100%25.png"); file == nil || file.filepath != "sub/dir/100%.png" {
+		t.Errorf("a file path no longer decodes as the decoded path names it: %v", file)
+	}
+	if dav := find("/dav/a%2Fb/c"); dav == nil || dav.parameters["path"] != "a/b/c" {
+		t.Errorf("a splat no longer joins the decoded segments: %v", dav)
 	}
 }
 

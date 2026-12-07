@@ -32,7 +32,6 @@ import (
 	"sync"
 	"time"
 
-	webpush "github.com/SherClockHolmes/webpush-go"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
 )
@@ -636,6 +635,7 @@ func account_oauth_unlinked(user *User, provider string, subjects []string) {
 		}
 		if data.Refresh == "" {
 			db.row_remove(reg_accounts, map[string]any{"id": row["id"]})
+			account_removed(user, row_string(row, "id"))
 		}
 	}
 }
@@ -984,6 +984,14 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	identifier := ""
 	data := make(map[string]any)
 
+	// A browser's push subscription belongs to the sign-in that made it: it
+	// goes when that session ends (account_login_live), or the browser goes on
+	// showing the user's notifications to whoever is at it after them.
+	login := ""
+	if ptype == "browser" {
+		login, _ = t.Local("login").(string)
+	}
+
 	switch ptype {
 	case "email":
 		address, _ := fields["address"].(string)
@@ -1014,13 +1022,15 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		if ptype == "caldav" {
 			address, _ = fields["url"].(string)
 			address = strings.TrimSpace(address)
+			// What the user typed, refused in their language: the add form's
+			// address is a plain text field.
 			if (!strings.HasPrefix(address, "https://") && !strings.HasPrefix(address, "http://")) || !valid(address, "url") {
-				return sl_error(fn, "invalid server URL")
+				return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.server_url_invalid", nil))
 			}
 			identifier = address
 		} else {
 			if !email_valid(username) {
-				return sl_error(fn, "invalid Apple ID")
+				return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.invalid_email", nil))
 			}
 			identifier = username
 		}
@@ -1041,7 +1051,8 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		// Check for existing subscription with same endpoint
 		existing, _ := db.row("select id from accounts where type='browser' and identifier=?", endpoint)
 		if existing != nil {
-			// Update existing instead of creating duplicate
+			// Update existing instead of creating duplicate, bound now to the
+			// sign-in registering it (login).
 			auth, _ := fields["auth"].(string)
 			p256dh, _ := fields["p256dh"].(string)
 			data["endpoint"] = endpoint
@@ -1049,7 +1060,7 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 			data["p256dh"] = p256dh
 			data_json, _ := json.Marshal(data)
 
-			db.exec("update accounts set data=?, created=? where id=?", string(data_json), now, existing["id"])
+			db.exec("update accounts set data=?, created=?, login=? where id=?", string(data_json), now, login, existing["id"])
 			superseded := account_device_bind(db, row_string(existing, "id"), device)
 			row, _ := db.row("select id, type, label, identifier, created, verified, enabled, \"default\", device from accounts where id=?", existing["id"])
 			return sl_encode(account_superseded(account_redact(row), superseded)), nil
@@ -1079,6 +1090,10 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	case "mcp":
 		url, _ := fields["url"].(string)
 		token, _ := fields["token"].(string)
+		url = strings.TrimSpace(url)
+		if !account_address_valid(url) {
+			return sl_error(fn, "invalid URL")
+		}
 		identifier = url
 		data["token"] = token
 
@@ -1086,8 +1101,12 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		topic, _ := fields["topic"].(string)
 		server, _ := fields["server"].(string)
 		token, _ := fields["token"].(string)
+		server = strings.TrimSpace(server)
 		if server == "" {
 			server = "https://ntfy.sh"
+		}
+		if topic == "" || !account_address_valid(server+"/"+topic) {
+			return sl_error(fn, "invalid server URL or topic")
 		}
 		identifier = server + "/" + topic
 		data["topic"] = topic
@@ -1099,6 +1118,10 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	case "url":
 		url, _ := fields["url"].(string)
 		secret, _ := fields["secret"].(string)
+		url = strings.TrimSpace(url)
+		if !account_address_valid(url) {
+			return sl_error(fn, "invalid URL")
+		}
 		identifier = url
 		if secret != "" {
 			data["secret"] = secret
@@ -1205,9 +1228,17 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		default:
 			return sl_error(fn, "invalid kind %q", kind)
 		}
+		// The check and the making of the account - its row, keys, actor
+		// and, for Bluesky, its identity - are one step per user: two
+		// requests for one handle that overlap, a double submit, both
+		// passed the check and made two accounts on one address.
+		hosted := account_hosted_lock(user)
+		hosted.Lock()
+		defer hosted.Unlock()
 		if account_hosted(user, ptype, h.Domain, h.Name) != nil {
 			return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display."+ptype))
 		}
+		account_hosted_checked()
 		identifier = network_address(ptype, h.Name, h.Domain)
 		data["hosted"] = true
 		data["handle"] = h.Name
@@ -1244,8 +1275,8 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	// referenced rows get text uids (stable across export/restore).
 	id := uid()
 	_, err := db.internal.Exec(
-		"insert into accounts (id, type, label, identifier, data, created, verified, device) values (?, ?, ?, ?, ?, ?, ?, ?)",
-		id, ptype, label, identifier, data_json, now, verified, device,
+		"insert into accounts (id, type, label, identifier, data, created, verified, device, login) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		id, ptype, label, identifier, data_json, now, verified, device, login,
 	)
 	if err != nil {
 		return sl_error(fn, "database error: %v", err)
@@ -1310,11 +1341,48 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	}), nil
 }
 
+// account_login_live reports whether the session a browser push account was
+// registered from (its stored hash) is still signed in. A session ends by
+// sign-out, by revocation from the sessions list, by expiry, or by a purge of
+// the sessions; each is seen here, where a push is about to go.
+func account_login_live(login string) bool {
+	live, err := db_open("db/sessions.db").exists("select 1 from sessions where code=? and expires>=?", login, now())
+	// A read that failed says nothing of the session: the push goes, and the
+	// next one asks again.
+	return live || err != nil
+}
+
+// account_login_end removes a user's browser push accounts bound to a session
+// that has just ended, at sign-out, before any push looks.
+func account_login_end(user *User, login string) {
+	if user == nil || login == "" {
+		return
+	}
+	db_user_brief(user, "user").exec_bg("sign-out", "delete from accounts where type='browser' and login=?", login)
+}
+
+// account_hosted_lock is held while a user's hosted account is checked for and
+// made, so one handle gets one account on each network.
+func account_hosted_lock(user *User) *sync.Mutex {
+	return lock("accounts hosted " + user.UID)
+}
+
+// account_hosted_checked runs between the check for a hosted account and its
+// making; tests hold overlapping adds there.
+var account_hosted_checked = func() {}
+
 // account_hosted_add makes a hosted account on a handle the user holds, with
 // its keys and its actor, as mochi.account.add makes one, for a caller in
 // core: a registration in development (clients.go). Not for Bluesky, whose
 // identity the directory must hold first. Answers the account's id.
 func account_hosted_add(user *User, ptype string, h *handle) (string, error) {
+	hosted := account_hosted_lock(user)
+	hosted.Lock()
+	defer hosted.Unlock()
+	if account_hosted(user, ptype, h.Domain, h.Name) != nil {
+		return "", fmt.Errorf("the handle already has an account on %s", ptype)
+	}
+	account_hosted_checked()
 	db := db_user(user, "user")
 	defer db.close()
 	id := uid()
@@ -1897,8 +1965,53 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 	keypairs_delete(db, id)
 	db.row_remove(reg_accounts, map[string]any{"id": id})
+	account_removed(user, id)
 	return sl.True, nil
 }
+
+// account_removal_function is the function of the notifications app that
+// core calls once an account is gone (account_removed).
+const account_removal_function = "accounts/removed"
+
+// account_removed tells the notifications app, which keeps its destinations
+// and queued pushes by account, that one of a user's accounts is gone, from
+// every path that removes one: the user removing it, a handle released by
+// the user or the administrator, an identity unlinked, a device forgotten, a
+// push destination its service retired. So no caller has to remember, and
+// none leaves orphan rows. Called once the account's row is gone, as the
+// server, with id=<the account's id>, the way core calls an app's service
+// function elsewhere (service_call_as_server): the app's own removal ends in
+// mochi.account.remove and is told too, so its function only forgets what it
+// keeps and removes no account. An app that declares no such function is left
+// as it is, and a failure is logged: the removal has happened either way.
+func account_removed(user *User, id string) {
+	if user == nil || id == "" {
+		return
+	}
+	guard("account removed", nil, func() {
+		a := app_for_service(user, "notifications")
+		if a == nil {
+			return
+		}
+		av := a.active(user)
+		if av == nil {
+			return
+		}
+		apps_lock.Lock()
+		_, declared := av.Functions[account_removal_function]
+		apps_lock.Unlock()
+		if !declared || user_pending(user) {
+			return
+		}
+		if _, err := account_removed_call(user, a, account_removal_function, Map{"id": id}); err != nil {
+			info("Account %s of user %s: the notifications app was not told it is gone: %v", id, user.UID, err)
+		}
+	})
+}
+
+// account_removed_call is how account_removed calls the app: app_call_as_server,
+// a var so a test can see the calls.
+var account_removed_call = app_call_as_server
 
 // mochi.account.grant(provider, capability, target, account="", scheme="", challenge="") -> dict: Start the OAuth consent that grants a capability to an account of the provider, answering {url} for the browser to visit; it returns to target with granted=<capability> and the account's id. With a native app's scheme and PKCE challenge the consent runs in the system browser, answers {url, nonce}, returns on the app's deep link, and the grant lands at the exchange
 func api_account_grant(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -2264,11 +2377,8 @@ func api_account_test(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	case "email":
 		result = account_test_email(identifier, language, label)
 
-	case "browser":
-		result = account_test_browser(data, language, label)
-
-	case "unifiedpush":
-		result = account_test_unifiedpush(data, language, label)
+	case "browser", "unifiedpush":
+		result = account_test_webpush(ptype, data, language, label)
 
 	case "fcm":
 		var retire bool
@@ -2279,6 +2389,7 @@ func api_account_test(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 			// the phone replaces it cleanly. Without this, every Test
 			// click re-hits Google with the same dead token forever.
 			db.exec("delete from accounts where id=?", id)
+			account_removed(user, id)
 		}
 
 	case "pushbullet":
@@ -2375,9 +2486,11 @@ func account_test_email(address string, language string, account_label string) A
 	return AccountTestResult{Success: true, Message: resolve_core_label(language, "accounts.test.email_sent", nil)}
 }
 
-// account_test_browser sends a test browser push notification, localised to
-// the recipient user's language preference.
-func account_test_browser(data map[string]any, language string, account_label string) AccountTestResult {
+// account_test_webpush sends a test push, localised to the recipient user's
+// language preference, to a Web Push subscription: a browser's, or the
+// endpoint a UnifiedPush distributor allocated (opaque, ours or a third
+// party's). provider names which in a failure's log line.
+func account_test_webpush(provider string, data map[string]any, language string, account_label string) AccountTestResult {
 	webpush_ensure()
 	if webpush_public == "" || webpush_private == "" {
 		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.push_not_configured", nil)}
@@ -2396,83 +2509,13 @@ func account_test_browser(data map[string]any, language string, account_label st
 		"body":  resolve_core_label(language, "push.test.body", map[string]any{"account": account_label}),
 	})
 
-	sub := webpush.Subscription{
-		Endpoint: endpoint,
-		Keys: webpush.Keys{
-			Auth:   auth,
-			P256dh: p256dh,
-		},
-	}
-
-	resp, err := webpush.SendNotification(payload, &sub, &webpush.Options{
-		HTTPClient:      account_client(15 * time.Second),
-		Subscriber:      "mailto:webpush@localhost",
-		VAPIDPublicKey:  webpush_public,
-		VAPIDPrivateKey: webpush_private,
-		TTL:             60,
-	})
-
+	status, err := webpush_send(endpoint, auth, p256dh, payload, 60)
 	if err != nil {
-		return account_failure(language, "accounts.test.push_failed", "browser", err)
+		return account_failure(language, "accounts.test.push_failed", provider, err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 201 {
+	if status == http.StatusCreated {
 		return AccountTestResult{Success: true, Message: resolve_core_label(language, "accounts.test.notification_sent", nil)}
-	} else if resp.StatusCode == 404 || resp.StatusCode == 410 {
-		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.subscription_expired", nil)}
-	}
-
-	return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.push_failed", nil)}
-}
-
-// account_test_unifiedpush sends a test push notification via UnifiedPush.
-// Uses RFC 8030 Web Push to whatever endpoint URL the distributor allocated;
-// works for our own distributor and for third-party distributors (ntfy etc.)
-// alike — endpoint is opaque.
-func account_test_unifiedpush(data map[string]any, language string, account_label string) AccountTestResult {
-	webpush_ensure()
-	if webpush_public == "" || webpush_private == "" {
-		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.push_not_configured", nil)}
-	}
-
-	endpoint, _ := data["endpoint"].(string)
-	auth, _ := data["auth"].(string)
-	p256dh, _ := data["p256dh"].(string)
-
-	if endpoint == "" || auth == "" || p256dh == "" {
-		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.subscription_invalid", nil)}
-	}
-
-	payload, _ := json.Marshal(map[string]string{
-		"title": resolve_core_label(language, "push.test.title", nil),
-		"body":  resolve_core_label(language, "push.test.body", map[string]any{"account": account_label}),
-	})
-
-	sub := webpush.Subscription{
-		Endpoint: endpoint,
-		Keys: webpush.Keys{
-			Auth:   auth,
-			P256dh: p256dh,
-		},
-	}
-
-	resp, err := webpush.SendNotification(payload, &sub, &webpush.Options{
-		HTTPClient:      account_client(15 * time.Second),
-		Subscriber:      "mailto:webpush@localhost",
-		VAPIDPublicKey:  webpush_public,
-		VAPIDPrivateKey: webpush_private,
-		TTL:             60,
-	})
-
-	if err != nil {
-		return account_failure(language, "accounts.test.push_failed", "unifiedpush", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == 201 {
-		return AccountTestResult{Success: true, Message: resolve_core_label(language, "accounts.test.notification_sent", nil)}
-	} else if resp.StatusCode == 404 || resp.StatusCode == 410 {
+	} else if webpush_gone(status) {
 		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.subscription_expired", nil)}
 	}
 
@@ -2488,7 +2531,7 @@ func account_test_fcm(data map[string]any, language string, account_label string
 	}
 	title := resolve_core_label(language, "push.test.title", nil)
 	body := resolve_core_label(language, "push.test.body", map[string]any{"account": account_label})
-	success, retire, detail := account_deliver_fcm(data, title, body, "", "notifications-test-", "notifications", "")
+	success, retire, _, detail := account_deliver_fcm(data, title, body, "", "notifications-test-", "notifications", "")
 	if success {
 		return AccountTestResult{Success: true, Message: resolve_core_label(language, "accounts.test.notification_sent", nil)}, false
 	}
@@ -2627,7 +2670,10 @@ func account_test_mcp(url, token, language string) AccountTestResult {
 		},
 	})
 
-	req, _ := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	if err != nil {
+		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.url_not_allowed", nil)}
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -2677,7 +2723,10 @@ func account_test_ntfy(server, topic, token string, language string, account_lab
 	}
 	title := resolve_core_label(language, "push.test.title", nil)
 	body := resolve_core_label(language, "push.test.body", map[string]any{"account": account_label})
-	req, _ := http.NewRequest("POST", url, bytes.NewReader([]byte(body)))
+	req, err := http.NewRequest("POST", url, bytes.NewReader([]byte(body)))
+	if err != nil {
+		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.url_not_allowed", nil)}
+	}
 	req.Header.Set("Title", title)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -2711,7 +2760,10 @@ func account_test_url(url, secret, language string) AccountTestResult {
 
 	// Send a test notification
 	payload := []byte(`{"test":true}`)
-	req, _ := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	if err != nil {
+		return AccountTestResult{Success: false, Message: resolve_core_label(language, "accounts.test.url_not_allowed", nil)}
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Mochi-Event", "test")
 
@@ -2776,10 +2828,11 @@ func api_account_notify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// Opportunistic TTL: drop unifiedpush rows undelivered for 366 days (a year
 	// plus leap drift, so a once-a-year push never trips it). last_delivered > 0
 	// spares freshly-registered subscriptions.
-	db.exec(
-		"delete from accounts where type='unifiedpush' and last_delivered > 0 and last_delivered < ?",
-		time.Now().Unix()-366*86400,
-	)
+	stale, _ := db.rows("select id from accounts where type='unifiedpush' and last_delivered > 0 and last_delivered < ?", time.Now().Unix()-366*86400)
+	for _, row := range stale {
+		db.exec("delete from accounts where id=?", row["id"])
+		account_removed(user, row_string(row, "id"))
+	}
 
 	// Get verified accounts with notify capability (optionally filtered by account ID)
 	var rows []map[string]any
@@ -2787,9 +2840,9 @@ func api_account_notify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// enabled is the account's "Notify by default" switch, and the settings app
 	// also holds it off while it wires a new account into the categories.
 	if account != "" {
-		rows, err = db.rows("select id, type, identifier, data from accounts where verified>0 and enabled>0 and id=?", account)
+		rows, err = db.rows("select id, type, identifier, data, login from accounts where verified>0 and enabled>0 and id=?", account)
 	} else {
-		rows, err = db.rows("select id, type, identifier, data from accounts where verified>0 and enabled>0")
+		rows, err = db.rows("select id, type, identifier, data, login from accounts where verified>0 and enabled>0")
 	}
 	if err != nil {
 		return sl_error(fn, "database error: %v", err)
@@ -2822,8 +2875,9 @@ func api_account_notify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		p := &Push{
 			User: user, Account: account, Type: ptype, Identifier: identifier, Data: data,
 			App: app, Category: category, Object: object,
-			Title: title, Body: body, Link: link, Event: id,
+			Title: title, Body: body, Link: link, Event: id, Login: row_string(row, "login"),
 		}
+		p.bound()
 
 		// Queued, the caller goes on at once: the push is a row, sent from
 		// here by another goroutine, and retried like any other.
@@ -2867,22 +2921,7 @@ func api_account_notify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 // account_deliver_browser sends a push notification to a browser. path is the
 // path the sending app is served at, from which the service worker takes the
 // notification's icons; "" for none.
-func account_deliver_browser(data map[string]any, title, body, link, tag, path string) (success, retire bool) {
-	webpush_ensure()
-	if webpush_public == "" || webpush_private == "" {
-		return false, false
-	}
-
-	endpoint, _ := data["endpoint"].(string)
-	auth, _ := data["auth"].(string)
-	p256dh, _ := data["p256dh"].(string)
-
-	if endpoint == "" || auth == "" || p256dh == "" || !webpush_keys_usable(auth, p256dh) {
-		// A subscription stored without what a push needs, or with keys no
-		// push can be encrypted to, can never deliver.
-		return false, true
-	}
-
+func account_deliver_browser(data map[string]any, title, body, link, tag, path string) (success, retire, refused bool) {
 	fields := map[string]string{
 		"title": title,
 		"body":  body,
@@ -2892,41 +2931,26 @@ func account_deliver_browser(data map[string]any, title, body, link, tag, path s
 	if path != "" {
 		fields["path"] = path
 	}
+	return webpush_deliver(data, fields)
+}
+
+// webpush_deliver sends fields as JSON to a Web Push subscription held in an
+// account's data, a browser's or a UnifiedPush distributor's, in delivery's
+// terms (webpush_outcome). A subscription stored without what a push needs, or
+// with keys no push can be encrypted to, can never deliver.
+func webpush_deliver(data map[string]any, fields map[string]string) (success, retire, refused bool) {
+	webpush_ensure()
+	if webpush_public == "" || webpush_private == "" {
+		return false, false, false
+	}
+	endpoint, _ := data["endpoint"].(string)
+	auth, _ := data["auth"].(string)
+	p256dh, _ := data["p256dh"].(string)
+	if endpoint == "" || auth == "" || p256dh == "" || !webpush_keys_usable(auth, p256dh) {
+		return false, true, false
+	}
 	payload, _ := json.Marshal(fields)
-
-	sub := webpush.Subscription{
-		Endpoint: endpoint,
-		Keys: webpush.Keys{
-			Auth:   auth,
-			P256dh: p256dh,
-		},
-	}
-
-	resp, err := webpush.SendNotification(payload, &sub, &webpush.Options{
-		// Without an explicit client, webpush-go falls back to a bare
-		// http.Client with no timeout; a hanging push endpoint then
-		// blocks the notifications commit hook until the Starlark
-		// execution cap kills it (and the caller's service.call with it).
-		HTTPClient:      account_client(15 * time.Second),
-		Subscriber:      "mailto:webpush@localhost",
-		VAPIDPublicKey:  webpush_public,
-		VAPIDPrivateKey: webpush_private,
-		TTL:             86400,
-	})
-
-	if err != nil {
-		return false, false
-	}
-	resp.Body.Close()
-
-	// A 403 is the push service refusing the credentials this server signs
-	// with for the subscription (RFC 8292). Most often the subscription was made
-	// against another key, as one is when the keys were made again or the
-	// account came from another server, and no retry changes that; the browser
-	// subscribes afresh when push is next turned on. A fault in this server's
-	// own signing, such as a clock a day out, retires subscriptions too, as any
-	// failure did before.
-	return resp.StatusCode == 201, webpush_gone(resp.StatusCode) || resp.StatusCode == http.StatusForbidden
+	return webpush_outcome(webpush_send(endpoint, auth, p256dh, payload, 86400))
 }
 
 // webpush_keys_usable reports whether a subscription's keys decode as a push
@@ -2966,7 +2990,7 @@ func webpush_gone(status int) bool {
 // account_deliver_unifiedpush sends to the distributor the user picked. A
 // path-only endpoint is our own: forward the cleartext payload over the user's
 // WebSocket. An absolute URL is a third-party distributor: RFC 8030 Web Push.
-func account_deliver_unifiedpush(user *User, account string, data map[string]any, title, body, link, tag, app, id string) (success, retire bool) {
+func account_deliver_unifiedpush(user *User, account string, data map[string]any, title, body, link, tag, app, id string) (success, retire, refused bool) {
 	return unifiedpush_send(user, account, data, map[string]string{
 		"title": title,
 		"body":  body,
@@ -2978,12 +3002,12 @@ func account_deliver_unifiedpush(user *User, account string, data map[string]any
 }
 
 // unifiedpush_send delivers one payload, a notification's fields or a sync
-// signal, to a UnifiedPush account. retire is true when the distributor says
-// the subscription is gone.
-func unifiedpush_send(user *User, account string, data map[string]any, fields map[string]string) (success, retire bool) {
+// signal, to a UnifiedPush account. A third-party distributor is reached by
+// Web Push, in its terms (webpush_deliver).
+func unifiedpush_send(user *User, account string, data map[string]any, fields map[string]string) (success, retire, refused bool) {
 	endpoint, _ := data["endpoint"].(string)
 	if endpoint == "" {
-		return false, false
+		return false, false, false
 	}
 
 	payload, _ := json.Marshal(fields)
@@ -3010,44 +3034,10 @@ func unifiedpush_send(user *User, account string, data map[string]any, fields ma
 				"account": account,
 			})
 		}
-		return true, false
+		return true, false, false
 	}
 
-	webpush_ensure()
-	if webpush_public == "" || webpush_private == "" {
-		return false, false
-	}
-
-	auth, _ := data["auth"].(string)
-	p256dh, _ := data["p256dh"].(string)
-	if auth == "" || p256dh == "" {
-		return false, false
-	}
-
-	sub := webpush.Subscription{
-		Endpoint: endpoint,
-		Keys: webpush.Keys{
-			Auth:   auth,
-			P256dh: p256dh,
-		},
-	}
-
-	resp, err := webpush.SendNotification(payload, &sub, &webpush.Options{
-		// Bounded client for the same reason as account_deliver_browser.
-		HTTPClient:      account_client(15 * time.Second),
-		Subscriber:      "mailto:webpush@localhost",
-		VAPIDPublicKey:  webpush_public,
-		VAPIDPrivateKey: webpush_private,
-		TTL:             86400,
-	})
-
-	if err != nil {
-		return false, false
-	}
-	resp.Body.Close()
-
-	// 201 Created is success; 404 and 410 say the subscription is dead.
-	return resp.StatusCode == 201, webpush_gone(resp.StatusCode)
+	return webpush_deliver(data, fields)
 }
 
 // account_deliver_email sends a notification via email
@@ -3108,10 +3098,11 @@ func account_deliver_pushbullet(token, title, body, link string) bool {
 	return resp.StatusCode == 200
 }
 
-// account_deliver_ntfy sends a notification via ntfy
-func account_deliver_ntfy(server, topic, token, title, body, link string) bool {
+// account_deliver_ntfy sends a notification via ntfy. retire is an address
+// that cannot even make a request, which no retry changes.
+func account_deliver_ntfy(server, topic, token, title, body, link string) (success, retire bool) {
 	if topic == "" {
-		return false
+		return false, false
 	}
 	if server == "" {
 		server = "https://ntfy.sh"
@@ -3119,9 +3110,12 @@ func account_deliver_ntfy(server, topic, token, title, body, link string) bool {
 
 	url := server + "/" + topic
 	if url_is_cloud_metadata(url) {
-		return false
+		return false, false
 	}
-	req, _ := http.NewRequest("POST", url, bytes.NewReader([]byte(body)))
+	req, err := http.NewRequest("POST", url, bytes.NewReader([]byte(body)))
+	if err != nil {
+		return false, true
+	}
 	req.Header.Set("Title", title)
 	if link != "" {
 		req.Header.Set("Click", link)
@@ -3133,17 +3127,18 @@ func account_deliver_ntfy(server, topic, token, title, body, link string) bool {
 	client := account_client(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer resp.Body.Close()
 
-	return resp.StatusCode == 200
+	return resp.StatusCode == 200, false
 }
 
-// account_deliver_url sends a notification to an external URL
-func account_deliver_url(url, secret, app, category, object, title, body, link string) bool {
+// account_deliver_url sends a notification to an external URL. retire is an
+// address that cannot even make a request, which no retry changes.
+func account_deliver_url(url, secret, app, category, object, title, body, link string) (success, retire bool) {
 	if url == "" || url_is_cloud_metadata(url) {
-		return false
+		return false, false
 	}
 
 	payload, _ := json.Marshal(map[string]any{
@@ -3156,7 +3151,10 @@ func account_deliver_url(url, secret, app, category, object, title, body, link s
 		"created":  time.Now().Unix(),
 	})
 
-	req, _ := http.NewRequest("POST", url, bytes.NewReader(payload))
+	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	if err != nil {
+		return false, true
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Mochi-Event", "notification")
 
@@ -3170,11 +3168,24 @@ func account_deliver_url(url, secret, app, category, object, title, body, link s
 	client := account_client(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer resp.Body.Close()
 
-	return resp.StatusCode >= 200 && resp.StatusCode < 300
+	return resp.StatusCode >= 200 && resp.StatusCode < 300, false
+}
+
+// account_address_valid reports whether an address a user typed for a
+// destination can make a request: http or https, the shape valid(..., "url")
+// admits, and one http.NewRequest parses (a stray "%" passes the shape and
+// fails the parse). Refused when the account is added, so a sender never
+// holds an address no request can be made from.
+func account_address_valid(address string) bool {
+	if (!strings.HasPrefix(address, "https://") && !strings.HasPrefix(address, "http://")) || !valid(address, "url") {
+		return false
+	}
+	_, err := http.NewRequest("POST", address, nil)
+	return err == nil
 }
 
 // account_url_signature generates HMAC-SHA256 signature for external URL requests

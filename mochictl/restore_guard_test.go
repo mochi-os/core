@@ -111,6 +111,40 @@ func TestRestoreProceedsWhenNothingIsListening(t *testing.T) {
 	}
 }
 
+// TestRestorePrefersTheBackupOverALegacySnap. WalkDir visits "users.db.backup"
+// before "users.db.snap", so the older .snap was renamed over the database just
+// restored. The .backup must win and the .snap stay where it is; a .snap alone
+// is still restored.
+func TestRestorePrefersTheBackupOverALegacySnap(t *testing.T) {
+	restore_isolate(t)
+	root := restore_tree(t)
+	snap := filepath.Join(root, "db", "users.db.snap")
+	if err := os.WriteFile(snap, []byte("months old"), 0o644); err != nil {
+		t.Fatalf("write legacy snap: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "db", "sessions.db.snap"), []byte("only snap"), 0o644); err != nil {
+		t.Fatalf("write lone snap: %v", err)
+	}
+
+	if err := cmd_restore([]string{root}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	live, err := os.ReadFile(filepath.Join(root, "db", "users.db"))
+	if err != nil {
+		t.Fatalf("read restored database: %v", err)
+	}
+	if string(live) != "snapshot" {
+		t.Errorf("restored database holds %q, want the .backup's %q", live, "snapshot")
+	}
+	if kept, err := os.ReadFile(snap); err != nil || string(kept) != "months old" {
+		t.Errorf("the superseded .snap was not left in place: %q, %v", kept, err)
+	}
+	if lone, err := os.ReadFile(filepath.Join(root, "db", "sessions.db")); err != nil || string(lone) != "only snap" {
+		t.Errorf("a .snap with no .backup beside it was not restored: %q, %v", lone, err)
+	}
+}
+
 // A socket file with no listener is what a crashed server leaves behind. It
 // must not be mistaken for a live one, or restore becomes unusable exactly when
 // it is needed.

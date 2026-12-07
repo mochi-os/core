@@ -98,7 +98,7 @@ func TestPermissionRestrictedRestricted(t *testing.T) {
 		"users/read",
 		"settings/write",
 		"permissions/write",
-		"webpush/send",
+		"user/export",
 		// Mints MFA-bypassing recovery codes and replaces the stored
 		// authenticator, so it must be granted from settings rather than by a
 		// consent dialog the app raises at a moment of its choosing.
@@ -459,15 +459,15 @@ func TestPermissionRevoke(t *testing.T) {
 	app_id := "test-app-123"
 
 	// Grant then revoke
-	permission_grant(user, app_id, "webpush/send")
+	permission_grant(user, app_id, "user/export")
 
-	if !permission_granted(user, app_id, "webpush/send") {
+	if !permission_granted(user, app_id, "user/export") {
 		t.Error("permission_granted after grant = false, want true")
 	}
 
-	permission_revoke(user, app_id, "webpush/send")
+	permission_revoke(user, app_id, "user/export")
 
-	if permission_granted(user, app_id, "webpush/send") {
+	if permission_granted(user, app_id, "user/export") {
 		t.Error("permission_granted after revoke = true, want false")
 	}
 }
@@ -1091,10 +1091,10 @@ func TestDefaultPermissionsLazyGrant(t *testing.T) {
 	// Run app_user_setup (simulates first access to app)
 	app_user_setup(user, notifications_app_id)
 
-	// Check if webpush/send is granted
-	granted := permission_granted(user, notifications_app_id, "webpush/send")
+	// Check if tokens/create is granted
+	granted := permission_granted(user, notifications_app_id, "tokens/create")
 	if !granted {
-		t.Error("Default permission webpush/send not granted for notifications app")
+		t.Error("Default permission tokens/create not granted for notifications app")
 	}
 
 	// Verify setup timestamp was set
@@ -1299,7 +1299,7 @@ func TestAPIPermissionLevel(t *testing.T) {
 		{"groups/write", "standard"},
 		{"url:example.com", "standard"},
 		// restricted: requires user to enable from app settings
-		{"webpush/send", "restricted"},
+		{"user/export", "restricted"},
 		{"url:*", "restricted"},
 		// administrator: admin role required to grant
 		{"users/read", "administrator"},
@@ -1572,7 +1572,7 @@ func TestAllDefinedPermissionRestriction(t *testing.T) {
 		"users/read":        true,
 		"settings/write":    true,
 		"permissions/write": true,
-		"webpush/send":      true,
+		"user/export":       true,
 	}
 
 	for perm := range standard_perms {
@@ -1597,7 +1597,7 @@ func TestAllDefinedPermissionAdminFlags(t *testing.T) {
 
 	all_perms := []string{
 		"groups/write", "users/read", "settings/write",
-		"permissions/write", "webpush/send",
+		"permissions/write", "user/export",
 	}
 
 	for _, perm := range all_perms {
@@ -1800,19 +1800,19 @@ func TestMultipleAppsPerUser(t *testing.T) {
 
 	// Grant different permissions to different apps
 	permission_grant(user, app1, "groups/write")
-	permission_grant(user, app2, "webpush/send")
+	permission_grant(user, app2, "user/export")
 
 	// Verify app1 has its permission but not app2's
 	if !permission_granted(user, app1, "groups/write") {
 		t.Error("App1 should have group/manage")
 	}
-	if permission_granted(user, app1, "webpush/send") {
-		t.Error("App1 should NOT have webpush/send")
+	if permission_granted(user, app1, "user/export") {
+		t.Error("App1 should NOT have user/export")
 	}
 
 	// Verify app2 has its permission but not app1's
-	if !permission_granted(user, app2, "webpush/send") {
-		t.Error("App2 should have webpush/send")
+	if !permission_granted(user, app2, "user/export") {
+		t.Error("App2 should have user/export")
 	}
 	if permission_granted(user, app2, "groups/write") {
 		t.Error("App2 should NOT have group/manage")
@@ -2097,32 +2097,6 @@ func TestAPISettingSetDeniedForNonAdmin(t *testing.T) {
 	_, err := api_setting_set(thread, fn, sl.Tuple{sl.String("signup_enabled"), sl.String("true")}, nil)
 	if err == nil {
 		t.Error("api_setting_set should deny non-admin even with setting/write permission")
-	}
-}
-
-// --- WebPush API Permission Tests ---
-
-func TestAPIWebPushSendRequiresPermission(t *testing.T) {
-	setup_test_data_dir(t)
-	defer cleanup_test_data_dir(t)
-
-	user := create_permission_test_user(t, "u1")
-	app := create_external_app("test-app")
-	thread := create_test_thread(user, app)
-	fn := sl.NewBuiltin("mochi.webpush.send", nil)
-
-	// Without permission
-	_, err := api_webpush_send(thread, fn, sl.Tuple{
-		sl.String("https://fcm.googleapis.com/test"),
-		sl.String("auth"),
-		sl.String("p256dh"),
-		sl.String("payload"),
-	}, nil)
-	if err == nil {
-		t.Error("api_webpush_send should require webpush/send permission")
-	}
-	if !contains_permission_error(err) {
-		t.Errorf("api_webpush_send error should mention permission: %v", err)
 	}
 }
 

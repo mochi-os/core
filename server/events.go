@@ -35,6 +35,10 @@ type Event struct {
 	db              *DB
 	stream          *Stream
 	payer           *remote_payer // loopback only: the caller on this server whose request this is (remote_caller)
+	// opened is set when the event came in on a stream opened for it
+	// (stream_dispatch), the only way an internal stream protocol is served
+	// (event_stream).
+	opened bool
 }
 
 var (
@@ -299,6 +303,10 @@ func (e *Event) route() error {
 	if !found {
 		debug("Event dropping to unknown event %q in app %q for service %q", e.event, a.id, e.service)
 		return event_refuse(fail_unsupported, "unknown event %q", e.event)
+	}
+	if ae.stream && !e.opened {
+		debug("Event dropping stream protocol %q for service %q from peer %q: not on a stream", e.event, e.service, e.peer)
+		return event_refuse(fail_unsupported, "stream event %q off a stream", e.event)
 	}
 
 	// Seed the app's default permissions, as web_action does for an HTTP action:

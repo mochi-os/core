@@ -151,7 +151,13 @@ func TestAccountProvidersUseGuardedTransport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read accounts.go: %v", err)
 	}
-	text := string(source)
+	// Every Web Push - a browser's, a UnifiedPush distributor's, and the test
+	// of either - is sent by webpush_send.
+	pushes, err := os.ReadFile("webpush.go")
+	if err != nil {
+		t.Fatalf("read webpush.go: %v", err)
+	}
+	text := string(source) + string(pushes)
 
 	// Every provider that takes an address from the account rather than a
 	// fixed vendor endpoint.
@@ -159,11 +165,9 @@ func TestAccountProvidersUseGuardedTransport(t *testing.T) {
 		"account_test_mcp",
 		"account_test_ntfy",
 		"account_test_url",
-		"account_test_browser",
-		"account_test_unifiedpush",
 		"account_deliver_ntfy",
 		"account_deliver_url",
-		"unifiedpush_send",
+		"webpush_send",
 	} {
 		t.Run(name, func(t *testing.T) {
 			start := strings.Index(text, "func "+name+"(")

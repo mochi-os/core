@@ -222,9 +222,9 @@ func TestGitStorageBudgetBoundary(t *testing.T) {
 
 	// How conservative is it in practice? Store compressible content and
 	// compare what the meter charged against what reached the disk.
-	before, err := git_size(user, test_app, "repo1")
+	before, err := dir_size(git_repo_path(user, test_app, "repo1"))
 	if err != nil {
-		t.Fatalf("git_size: %v", err)
+		t.Fatalf("dir_size: %v", err)
 	}
 	body := bytes.Repeat([]byte("the quick brown fox jumps over the lazy dog\n"), 4096)
 	unmetered, err := (&git_loader{}).Load(endpoint)
@@ -234,9 +234,9 @@ func TestGitStorageBudgetBoundary(t *testing.T) {
 	if err := store(unmetered, body); err != nil {
 		t.Fatalf("unmetered store: %v", err)
 	}
-	after, err := git_size(user, test_app, "repo1")
+	after, err := dir_size(git_repo_path(user, test_app, "repo1"))
 	if err != nil {
-		t.Fatalf("git_size: %v", err)
+		t.Fatalf("dir_size: %v", err)
 	}
 	charged, landed := int64(len(body)), after-before
 	if landed <= 0 {

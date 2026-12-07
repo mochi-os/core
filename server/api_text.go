@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
@@ -113,8 +114,10 @@ func api_text_sortkey(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 }
 
 // regex_session_maximum bounds one Starlark session's regex cache. A session is
-// a single action or event invocation, and starlark_semaphore caps concurrency
-// at 32, so the worst case is 32 caches of this size, all released on return.
+// a single action or event invocation, and starlark_semaphore caps how many run
+// at once (starlark_concurrency_default unless [starlark] concurrency sets
+// another), so the worst case is that many caches of this size, all released
+// on return.
 const regex_session_maximum = 1000
 
 // regex_session compiles an app-supplied pattern into a per-thread cache. The
@@ -145,7 +148,7 @@ func regex_session(t *sl.Thread, pattern string) (*regexp.Regexp, error) {
 
 // mochi.text.valid(string, pattern) -> bool: Check if a string matches a validation pattern
 func api_text_valid(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if len(args) < 1 || len(args) > 2 {
+	if len(args) != 2 {
 		return sl_error(fn, "syntax: <string to check: string>, <pattern to match: string>")
 	}
 
@@ -229,9 +232,38 @@ func text_sortkey(s string) string {
 	return strings.ToLower(out)
 }
 
+// mochi.text.cut(text, length) -> string: text cut to at most length
+// characters (Unicode code points), never splitting one, with nothing
+// appended. A Starlark string is a byte sequence, so text[:n] can end inside a
+// multi-byte character and store or send invalid UTF-8.
+func api_text_cut(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var text string
+	var length int
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "text", &text, "length", &length); err != nil {
+		return nil, err
+	}
+	if length < 0 {
+		return sl_error(fn, "length must not be negative")
+	}
+	return sl.String(text_head(text, length)), nil
+}
+
+// text_head returns the first length characters of text. A byte that is not
+// valid UTF-8 counts as one character, as Starlark's codepoints() counts it,
+// and is kept as it was.
+func text_head(text string, length int) string {
+	offset := 0
+	for count := 0; count < length && offset < len(text); count++ {
+		_, size := utf8.DecodeRuneInString(text[offset:])
+		offset += size
+	}
+	return text[:offset]
+}
+
 var api_text = sls.FromStringDict(sl.String("mochi.text"), sl.StringDict{
 	"clean":     sl.NewBuiltin("mochi.text.clean", api_text_clean),
 	"compare":   sl.NewBuiltin("mochi.text.compare", api_text_compare),
+	"cut":       sl.NewBuiltin("mochi.text.cut", api_text_cut),
 	"fediverse": sl.NewBuiltin("mochi.text.fediverse", api_text_fediverse),
 	"links":     sl.NewBuiltin("mochi.text.links", api_text_links),
 	"markdown":  sl.NewBuiltin("mochi.text.markdown", api_text_markdown),

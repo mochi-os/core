@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -152,24 +153,32 @@ func TestEachUserReadsTheirOwnProof(t *testing.T) {
 }
 
 // TestFinishScopesOnUserAndChallenge pins the read shape. A lookup on the
-// challenge alone would now return whichever row came first.
+// challenge alone would now return whichever row came first, and a consume on
+// it alone would let one user's step-up delete another's stored proof. The
+// proof is read and consumed in one statement (ceremony_take: delete ...
+// returning), so it is single-use.
 func TestFinishScopesOnUserAndChallenge(t *testing.T) {
 	body := function_body(t, "oauth.go", "func api_user_oauth_verify_finish(")
 
-	if !strings.Contains(body, "where challenge=?") {
-		t.Error("verify.finish no longer looks the proof up by the challenge column")
+	take := regexp.MustCompile(`ceremony_take\("[^"]*", "([^"]*)"`).FindStringSubmatch(body)
+	if take == nil {
+		t.Fatal("verify.finish no longer reads and consumes the proof in one statement through ceremony_take")
 	}
-	if !strings.Contains(body, "user=?") {
-		t.Error("verify.finish does not scope its lookup to the calling user; two accounts may now hold the same challenge")
+	where := take[1]
+	if !strings.HasPrefix(where, "challenge=?") {
+		t.Errorf("verify.finish no longer looks the proof up by the challenge column: %q", where)
 	}
-	if strings.Contains(body, "where id=? and type='reauthentication_oauth'") {
+	if !strings.Contains(where, "user=?") {
+		t.Errorf("verify.finish does not scope its lookup to the calling user; two accounts may now hold the same challenge: %q", where)
+	}
+	if !strings.Contains(where, "type='reauthentication_oauth'") {
+		t.Errorf("verify.finish does not scope its lookup to the step-up proof's type: %q", where)
+	}
+	if strings.Contains(body, "id=? and type='reauthentication_oauth'") {
 		t.Error("verify.finish still treats the caller's challenge as the row id")
 	}
-	if strings.Contains(body, `delete from ceremonies where challenge=?`) {
-		t.Error("verify.finish consumes by challenge, so one user's step-up deletes another's stored proof")
-	}
-	if !strings.Contains(body, `delete from ceremonies where id=?`) {
-		t.Error("verify.finish does not delete the row it read by id, so the proof is not reliably single-use")
+	if strings.Contains(body, "delete from ceremonies") {
+		t.Error("verify.finish deletes ceremonies apart from the read, so the proof's consumption no longer matches what it read")
 	}
 }
 

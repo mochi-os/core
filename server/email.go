@@ -75,9 +75,8 @@ func email_send_dedup(u *User, event_id, to, subject, body string) error {
 	return nil
 }
 
-// email_dedup_db opens the per-user notifications DB (shared with
-// webpush_delivered) and lazily creates the email_delivered table. The caller
-// closes it.
+// email_dedup_db opens the per-user notifications DB, whose versioned steps
+// lay the email_delivered table. The caller closes it.
 func email_dedup_db(u *User) *DB {
 	return db_user(u, "notifications") // handle-ok: returned to the caller, which closes it
 }
@@ -102,8 +101,9 @@ func email_mark_delivered(u *User, address, event_id string) {
 	db.exec("delete from email_delivered where ts < ?", ts-email_dedup_ttl)
 }
 
-// Dedup TTL — same 24h window as webpush_dedup so the two backends'
-// rolloff is uniform from the user's point of view.
+// Dedup TTL — long enough that a retry or a restart still sees the previous
+// delivery, short enough that an address reusing an event_id a day later is
+// not blocked.
 const email_dedup_ttl int64 = 24 * 3600
 
 // email_deliverable reports whether an address could ever receive mail. It

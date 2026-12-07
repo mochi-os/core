@@ -224,7 +224,8 @@ func TestPubsubReceiveRoutesDirectory(t *testing.T) {
 	setup_replication_test(t)
 	setup_users_test_schema()
 	ddb := db_open("db/directory.db")
-	ddb.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	ddb.exec(entries_schema)
+	ddb.exec(tombstones_schema)
 
 	entity, ek := test_identity(t)
 	peer, hk := test_host(t)
@@ -239,20 +240,32 @@ func TestPubsubReceiveRoutesDirectory(t *testing.T) {
 		return n, row_int(row, "version")
 	}
 
-	// Newer row (version 200) routes, verifies, and writes.
+	// A row announced by any peer but the one it names is not that peer's
+	// to bring.
 	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Alice Smith", 200, 50, base), ek, fresh), "relayZ", "")
+	if name, _ := name_at(); name != "" {
+		t.Fatalf("THE POINT: a row naming %q announced with no originator was stored", peer)
+	}
+	other, _ := test_host(t)
+	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Alice Smith", 200, 50, base), ek, fresh), "relayZ", other)
+	if name, _ := name_at(); name != "" {
+		t.Fatalf("THE POINT: a row naming %q originated by %q was stored", peer, other)
+	}
+
+	// Newer row (version 200) routes, verifies, and writes.
+	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Alice Smith", 200, 50, base), ek, fresh), "relayZ", peer)
 	if name, ver := name_at(); name != "Alice Smith" || ver != 200 {
 		t.Fatalf("after v200 frame: name=%q version=%d, want Alice Smith/200", name, ver)
 	}
 
 	// Older row (version 100) is dropped by LWW.
-	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Alice", 100, 50, base+1), ek, fresh), "relayZ", "")
+	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Alice", 100, 50, base+1), ek, fresh), "relayZ", peer)
 	if name, ver := name_at(); name != "Alice Smith" || ver != 200 {
 		t.Errorf("stale v100 frame clobbered record: name=%q version=%d, want Alice Smith/200", name, ver)
 	}
 
 	// Expired frame is dropped at the freshness check, before routing.
-	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Expired", 300, 50, base+2), ek, i64toa(now()-1)), "relayZ", "")
+	pubsub_receive(directory_announcement(t, test_entry(t, entity, ek, peer, hk, "Expired", 300, 50, base+2), ek, i64toa(now()-1)), "relayZ", peer)
 	if name, ver := name_at(); name != "Alice Smith" || ver != 200 {
 		t.Errorf("expired v300 frame was applied: name=%q version=%d, want Alice Smith/200", name, ver)
 	}

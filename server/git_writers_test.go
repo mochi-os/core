@@ -15,6 +15,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -796,5 +797,56 @@ func TestWritersHeadSettle(t *testing.T) {
 		if head.Target() != test.want {
 			t.Errorf("with %s writers a collaborator's first push left HEAD on %s, want %s", test.writers, head.Target(), test.want)
 		}
+	}
+}
+
+// TestBranchCreateNeverMovesABranch. Creating a branch under a name that
+// exists moved that branch to the new commit, the owner's call included, and
+// the commits only it reached were pruned later. A source that named no ref
+// and began with two hex digits - "develop", a short SHA - resolved to a
+// made-up hash, written as the branch, which every clone then failed on.
+func TestBranchCreateNeverMovesABranch(t *testing.T) {
+	id, _, repo, thread := read_env(t, "branchcreate")
+	base := read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "base")
+	work := read_commit(t, repo, []plumbing.Hash{base}, read_snapshot(t, repo, map[string]read_file{"a": read_text("b")}), "work")
+	read_branch(t, repo, "main", base)
+	read_branch(t, repo, "release", work)
+	create := func(name, source string) error {
+		_, err := read_call(t, thread, api_git_branch_create, sl.String(id), sl.String(name), sl.String(source))
+		return err
+	}
+	exists := func(name string) bool {
+		_, err := repo.Storer.Reference(plumbing.NewBranchReferenceName(name))
+		return err == nil
+	}
+
+	err := create("release", "main")
+	var refusal *Refusal
+	if !errors.As(err, &refusal) || refusal.Key != "errors.branch_exists" {
+		t.Errorf("THE POINT: creating release over the existing one answered %v, want errors.branch_exists", err)
+	}
+	if tip := read_resolve(t, repo, "release"); *tip != work {
+		t.Errorf("THE POINT: creating release again moved it from %s to %s", work, tip)
+	}
+
+	for _, source := range []string{"develop", "deadbeef", base.String()[:7], strings.Repeat("d", 40), base.String()[:39] + "z"} {
+		if hash, err := git_resolve_ref(repo, source); err == nil {
+			t.Errorf("THE POINT: %q, which is no ref and no object here, resolved to %s", source, hash)
+		}
+	}
+	for _, source := range []string{"develop", "deadbeef", base.String()[:7], strings.Repeat("d", 40), read_blob(t, repo, []byte("a blob")).String()} {
+		if err := create("made", source); err == nil {
+			t.Errorf("THE POINT: a branch was created from %q, which names no commit", source)
+		}
+		if exists("made") {
+			t.Fatalf("THE POINT: a branch made from %q is in the repository", source)
+		}
+	}
+
+	if err := create("made", base.String()); err != nil {
+		t.Errorf("CONTROL: a branch could not be created from a commit's full name: %v", err)
+	}
+	if err := create("other", "release"); err != nil {
+		t.Errorf("CONTROL: a branch could not be created from a branch: %v", err)
 	}
 }

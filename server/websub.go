@@ -251,10 +251,10 @@ func websub_subscribe(id string) {
 	if row == nil {
 		return
 	}
-	db.exec("update websub set attempts=attempts+1, asked=? where id=?", now(), id)
+	db.exec_bg("websub subscribe", "update websub set attempts=attempts+1, asked=? where id=?", now(), id)
 	if err := websub_ask(row, "subscribe"); err != nil {
 		info("WebSub subscription to %s at %s failed: %v", row_string(row, "topic"), row_string(row, "hub"), err)
-		db.exec("update websub set state='failed' where id=? and state='pending'", id)
+		db.exec_bg("websub subscribe", "update websub set state='failed' where id=? and state='pending'", id)
 	}
 }
 
@@ -489,7 +489,7 @@ func websub_intake(c *gin.Context) {
 	websub_pending.Add(1)
 	go func() {
 		defer websub_pending.Done()
-		websub_intent(user, mode, topic, callback, secret, lease)
+		guard("websub intent", nil, func() { websub_intent(user, mode, topic, callback, secret, lease) })
 	}()
 }
 
@@ -519,13 +519,13 @@ func websub_intent(user *User, mode string, topic string, callback string, secre
 	}
 	db := networks_database()
 	if mode == "unsubscribe" {
-		db.exec("delete from subscribers where topic=? and callback=?", topic, callback)
+		db.exec_bg("websub intent", "delete from subscribers where topic=? and callback=?", topic, callback)
 		return
 	}
 	host := websub_host(callback)
 	condition, room := websub_room(topic, callback, host)
 	values := append([]any{topic, callback, host, secret, now() + lease, now()}, room...)
-	db.exec("insert into subscribers (topic, callback, host, secret, expires, created) select ?, ?, ?, ?, ?, ? where "+condition+" on conflict(topic, callback) do update set host=excluded.host, secret=excluded.secret, expires=excluded.expires", values...)
+	db.exec_bg("websub intent", "insert into subscribers (topic, callback, host, secret, expires, created) select ?, ?, ?, ?, ?, ? where "+condition+" on conflict(topic, callback) do update set host=excluded.host, secret=excluded.secret, expires=excluded.expires", values...)
 	if held, _ := db.exists("select 1 from subscribers where topic=? and callback=?", topic, callback); !held {
 		debug("WebSub subscriber %s not kept: %s holds as many subscribers as it takes", callback, topic)
 	}
@@ -677,7 +677,7 @@ func websub_work() {
 				topics[d.topic]++
 				sending++
 				lock.Unlock()
-				websub_deliver(d)
+				guard("websub delivery", nil, func() { websub_deliver(d) })
 				lock.Lock()
 				delete(hosts, d.host)
 				topics[d.topic]--
@@ -853,7 +853,7 @@ func websub_run(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-tend.C:
-				websub_tend()
+				guard("websub tending", nil, websub_tend)
 			}
 		}
 	}()
@@ -948,12 +948,12 @@ func api_websub_subscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		}
 		db.exec("delete from websub where id=?", row_string(row, "id"))
 		if state == "active" || state == "pending" {
-			go websub_ask(row, "unsubscribe")
+			go guard("websub unsubscribe", nil, func() { websub_ask(row, "unsubscribe") })
 		}
 	}
 	id := random_alphanumeric(32)
 	db.exec("insert into websub (id, user, app, source, topic, hub, secret, state, created) values (?, ?, ?, ?, ?, ?, ?, 'pending', ?)", id, user.UID, a.id, source, topic, hub, random_alphanumeric(40), now())
-	go websub_subscribe(id)
+	go guard("websub subscribe", nil, func() { websub_subscribe(id) })
 	return sl.True, nil
 }
 

@@ -738,9 +738,27 @@ release-publish-platforms:
 	  '$(generated)' '$(version)' '$(version)' '$(version)' "$$size" "$$sha" > ../packages/windows/versions.json
 	cp $(pkg_amd64) ../packages/macos/mochi-server-amd64.pkg
 	cp $(pkg_arm64) ../packages/macos/mochi-server-arm64.pkg
-	echo '{"generated": $(generated), "platform": "macos", "tracks": {"production": "$(version)"}}' > ../packages/macos/versions.json
+	# Each package's size and digest, as the Windows manifest gives the
+	# installer's: keyed by version and architecture, a version having a
+	# package for each.
+	@releases=; for architecture in amd64 arm64; do \
+	    file=mochi-server-$$architecture.pkg; \
+	    size=$$(stat -c %s ../packages/macos/$$file) && sha=$$(sha256sum ../packages/macos/$$file) || exit 1; \
+	    releases="$$releases$${releases:+, }\"$(version)-$$architecture\": {\"file\": \"$$file\", \"size\": $$size, \"sha256\": \"$${sha%% *}\"}"; \
+	done; \
+	printf '{"generated": %s, "platform": "macos", "tracks": {"production": "%s"}, "releases": {%s}}\n' \
+	    '$(generated)' '$(version)' "$$releases" > ../packages/macos/versions.json
 	mkdir -p ../packages/docker
 	echo '{"generated": $(generated), "platform": "docker", "tracks": {"production": "$(version)"}}' > ../packages/docker/versions.json
+	# Checksums of every installer and package this release publishes, signed
+	# with the release key mochi.asc publishes, beside them: the installers
+	# carry no signature of their own (Authenticode, Developer ID) until the
+	# certificates are bought. Written after the rpm reindex, which signs the
+	# rpms and so changes their bytes.
+	cd ../packages && sha256sum windows/mochi-server-$(version).msi macos/mochi-server-amd64.pkg macos/mochi-server-arm64.pkg \
+	    $(addprefix rpm/Packages/,$(notdir $(rpm_x86_64) $(rpm_aarch64) $(rpm_armv7hl))) \
+	    $(addprefix apt/pool/$(pool)/,$(notdir $(deb_amd64) $(deb_arm64) $(deb_armhf))) > SHA256SUMS
+	gpg --batch --yes --armor --detach-sign --local-user `cat local/gpg.txt | tr -d '\n'` -o ../packages/SHA256SUMS.asc ../packages/SHA256SUMS
 
 release-publish-sign:
 	# Sign every versions.json with the release key: the server verifies this
@@ -797,7 +815,7 @@ replaced = $(if $(publish),/pool/development/mochi-server_*.deb,/apt/pool/main/m
 # by the late one, after the image is pushed. indexed is what an apt suite's
 # reindex (release-publish-suite) writes under its dists/<suite>/.
 indexed = Release.base Release InRelease $(foreach architecture,amd64 arm64 armhf,main/binary-$(architecture)/Packages main/binary-$(architecture)/Packages.gz)
-written = $(if $(publish),$(addprefix /dists/development/,$(indexed)) /versions.json /versions.json.sig /mochi.list /mochi.sources /mochi.gpg,/mochi.asc \
+written = $(if $(publish),$(addprefix /dists/development/,$(indexed)) /versions.json /versions.json.sig /mochi.list /mochi.sources /mochi.gpg,/mochi.asc /SHA256SUMS /SHA256SUMS.asc \
     /docker/versions.json /docker/versions.json.sig $(foreach platform,apt rpm windows macos,/$(platform)/versions.json /$(platform)/versions.json.sig) \
     $(addprefix /apt/dists/stable/,$(indexed)) $(if $(filter both,$(track)),$(addprefix /apt/dists/development/,$(indexed))) \
     /apt/mochi.list /apt/mochi.sources /apt/mochi.gpg /rpm/mochi.repo /windows/mochi-server.msi \

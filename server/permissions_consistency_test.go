@@ -25,7 +25,6 @@ var permission_verbs_exempt = map[string]bool{
 	"apps/install": true, "camera": true, "entity/sign": true, "microphone": true,
 	"notifications/send": true, "server/update": true, "tokens/create": true,
 	"user/authentication/sign": true, "user/close": true, "user/export": true,
-	"webpush/send": true,
 	// oauth/consent: consenting is the act - the login app answers another
 	// client's sign-in for the user; it neither reads nor writes a record.
 	"oauth/consent": true,
@@ -200,13 +199,14 @@ func TestEveryAppRegistryAPIIsGated(t *testing.T) {
 		t.Fatalf("read apps.go: %v", err)
 	}
 	// Need no grant: the first six read only the calling app's own namespace,
-	// and app.presets is pure computation over three static density bundles.
+	// app.presets is pure computation over three static density bundles, and
+	// app.language answers the caller's own language, as app.label uses it.
 	confined := map[string]bool{
 		"api_app_package_get": true, "api_app_asset_exists": true,
 		"api_app_asset_list": true, "api_app_asset_read": true,
 		"api_app_asset_contains": true,
 		"api_app_label":          true, "api_app_url": true, "api_app_services": true,
-		"api_app_presets": true,
+		"api_app_presets": true, "api_app_language": true,
 	}
 	functions := regexp.MustCompile(`(?sm)^func (api_app[a-z_0-9]*)\(t \*sl\.Thread.*?\n\}$`)
 	found := 0

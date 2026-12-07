@@ -57,9 +57,47 @@ func TestDbQuarantineLifecycle(t *testing.T) {
 	if !db_quarantined(path) {
 		t.Error("path should stay quarantined after a second flag")
 	}
-	db_quarantine_clear(path)
+	db_purge_prefix("test")
 	if db_quarantined(path) {
-		t.Error("db_quarantine_clear should lift the flag (fresh copy swapped in)")
+		t.Error("purging the file's directory should lift the flag (a fresh copy is swapped in)")
+	}
+}
+
+// TestPurgeForgetsTheReplacedFiles: a restore replaces a user's files under
+// the same paths while the server runs, purging their handles first. What was
+// recorded of the old files - a quarantine, WAL strikes, a reported upgrade
+// failure - went on applying to the new ones until a restart, so a restored
+// user.db kept skipping every background write. Another user's records stay.
+func TestPurgeForgetsTheReplacedFiles(t *testing.T) {
+	test_data_directory(t)
+	restored := filepath.Join(data_dir, "users", "restored", "user.db")
+	other := filepath.Join(data_dir, "users", "restoredother", "user.db")
+	relative := filepath.Join("users", "restored", "chat", "app.db")
+	t.Cleanup(func() {
+		for _, key := range []string{restored, other, relative} {
+			db_integrity_state.Delete(key)
+			db_wal_strikes.Delete(key)
+			db_upgrade_warned.Delete(key)
+		}
+	})
+	db_quarantine(restored, "test", errors.New("database disk image is malformed"))
+	db_quarantine(other, "test", errors.New("database disk image is malformed"))
+	db_wal_strikes.Store(restored, 2)
+	db_upgrade_warned.Store(relative, true)
+
+	db_purge_prefix(filepath.Join("users", "restored"))
+
+	if db_quarantined(restored) {
+		t.Error("THE POINT: the restored user's database is still quarantined, so its background writes are skipped")
+	}
+	if _, ok := db_wal_strikes.Load(restored); ok {
+		t.Error("the replaced file's WAL strikes were kept")
+	}
+	if _, ok := db_upgrade_warned.Load(relative); ok {
+		t.Error("the replaced file's reported upgrade failure was kept, so a failure of the new file is never reported")
+	}
+	if !db_quarantined(other) {
+		t.Error("another user's quarantine, whose name shares the prefix's text, was lifted")
 	}
 }
 

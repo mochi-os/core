@@ -6,9 +6,11 @@
 
 """Static check for hardcoded user-facing English in Starlark and Go server code.
 
-Flags Starlark `a.error(...)` that is not `a.error.label(...)`, and Go answers
-whose body is a literal (c.JSON "error"/"message", c.String/Data on a non-2xx,
-http.Error). Log and internal error strings are not checked.
+Flags Starlark `a.error(...)` that is not `a.error.label(...)`, a Starlark
+English phrase under an "error", "message", "title" or "body" key (an event
+answer, a value handed on), and Go answers whose body is a literal (c.JSON
+"error"/"message", c.String/Data on a non-2xx, http.Error). Log and internal
+error strings are not checked.
 
 Usage: check-i18n-server.py [--check] [path ...]   (defaults to apps/ and core/server/)
 
@@ -30,6 +32,14 @@ GATE = 'check-i18n-server'
 # Outside apps/test/ the monorepo has no legitimate a.error() call.
 STAR_ERROR_LITERAL = re.compile(
     r'\ba\.error\s*\(\s*([^)]*)'
+)
+
+# Starlark: English that reaches a reader by another route - an event answer's
+# "error" or "message" the calling app shows, a "title" or "body" handed on.
+# Two or more words under one of those keys; a label key ("errors.x") has no
+# space and is not matched. Protocol text no one reads carries `# i18n-ok:`.
+STAR_ANSWER_LITERAL = re.compile(
+    r'"(?:error|message|title|body)"\s*:\s*("[A-Za-z][^"\\]*\s[^"\\]*")'
 )
 
 # Go: c.JSON(..., gin.H{"error": "literal"}) — flag the literal value.
@@ -215,6 +225,10 @@ func h(c *gin.Context) {
 SELFTEST_STAR = [
     ('literal a.error', True, 'def f(a):\n    a.error(400, "Not found")\n'),
     ('label form', False, 'def f(a):\n    a.error.label(400, "errors.not_found")\n'),
+    ('english event answer', True, 'def event_get(e):\n    e.write({"status": "404", "message": "App not found"})\n'),
+    ('label key in an answer', False, 'def event_get(e):\n    e.write({"status": "404", "error": "errors.not_found"})\n'),
+    ('annotated protocol text', False,
+     'def event_get(e):\n    e.write({"status": "404", "error": "Not found"})  # i18n-ok: protocol frame\n'),
 ]
 
 
@@ -236,7 +250,7 @@ def selftest():
         for name, expected, body in SELFTEST_STAR:
             path = root / (name.replace(' ', '_') + '.star')
             path.write_text(body)
-            got = bool(scan_file(path, [STAR_ERROR_LITERAL]))
+            got = bool(scan_file(path, [STAR_ERROR_LITERAL, STAR_ANSWER_LITERAL]))
             if got != expected:
                 print(f'  FAIL starlark/{name}: reported={got} expected={expected}')
                 failures += 1
@@ -281,7 +295,7 @@ def main(argv):
     star_hits = []
     for path in starlark_files(roots):
         scanned += 1
-        for n, line, snippet in scan_file(path, [STAR_ERROR_LITERAL]):
+        for n, line, snippet in scan_file(path, [STAR_ERROR_LITERAL, STAR_ANSWER_LITERAL]):
             star_hits.append((path, n, line, snippet))
 
     go_hits = []
@@ -299,11 +313,12 @@ def main(argv):
     print(f'{GATE}: scanned {scanned} files', file=sys.stderr)
 
     if star_hits:
-        print(f'Starlark hardcoded a.error literals ({len(star_hits)}):')
+        print(f'Starlark hardcoded a.error or answer literals ({len(star_hits)}):')
         for path, n, line, snippet in star_hits:
             rel = path.relative_to(REPO) if path.is_relative_to(REPO) else path
             print(f'  {rel}:{n}: {line}')
-        print('  -> migrate to a.error.label(status, "errors.<key>", ...)')
+        print('  -> migrate to a.error.label(status, "errors.<key>", ...), answer a label key,')
+        print('     or mark protocol text no one reads with a trailing # i18n-ok: <reason>')
         print()
 
     if go_hits:

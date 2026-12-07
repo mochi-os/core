@@ -603,8 +603,33 @@ func TestTokenListByKind(t *testing.T) {
 		t.Errorf("revoking a password: %v", err)
 	}
 	users.exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires) values ('h-other', ?, 'other', 'Other', '[]', '', '', 40, 0)", alice.UID)
-	if _, err := api_token_delete(thread, remove, sl.Tuple{sl.String("h-other")}, nil); err == nil {
-		t.Error("another app's plain token was revoked")
+
+	// #992: every app's tokens are listed with their app under the sessions
+	// permission, and revoked under the one that revokes sessions; an app
+	// with neither reaches no other app's token.
+	every := []sl.Tuple{{sl.String("all"), sl.True}}
+	all := listed(every)
+	hashes := map[string]string{}
+	for _, row := range all {
+		token := row.(map[string]any)
+		application, _ := token["app"].(map[string]any)
+		hashes[token["hash"].(string)], _ = application["id"].(string)
+	}
+	if len(all) != 2 || hashes["h-plain"] != "app1" || hashes["h-other"] != "other" {
+		t.Errorf("THE POINT: every app's tokens = %v, want h-plain of app1 and h-other of other, and no sign-in or password", all)
+	}
+	stranger := create_test_thread(alice, create_external_app("app2"))
+	if _, err := api_token_list(stranger, list, nil, every); err == nil {
+		t.Error("THE POINT: every app's tokens were listed without user/sessions/read")
+	}
+	if _, err := api_token_delete(stranger, remove, sl.Tuple{sl.String("h-other")}, nil); err == nil {
+		t.Error("THE POINT: another app's plain token was revoked without user/sessions/write")
+	}
+	if _, err := api_token_delete(thread, remove, sl.Tuple{sl.String("h-other")}, nil); err != nil {
+		t.Errorf("THE POINT: the Sessions page could not revoke another app's token it lists: %v", err)
+	}
+	if has, _ := users.exists("select 1 from tokens where hash='h-other'"); has {
+		t.Error("THE POINT: another app's token was not revoked")
 	}
 }
 

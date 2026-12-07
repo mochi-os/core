@@ -10,11 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -82,11 +84,103 @@ func TestFcmRetire(t *testing.T) {
 		{"400 INVALID_ARGUMENT on payload does not retire", 400, fcm_body_payload_invalid, false},
 		{"500 does not retire", 500, `{"error":{"status":"INTERNAL"}}`, false},
 		{"401 does not retire", 401, `{"error":{"status":"UNAUTHENTICATED"}}`, false},
+		// A token of another Firebase project, as every token becomes when its
+		// account is restored onto another server: it can never work here.
+		{"403 SENDER_ID_MISMATCH retires", 403, `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"SENDER_ID_MISMATCH"}]}}`, true},
+		{"403 without SENDER_ID_MISMATCH does not retire", 403, `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`, false},
 	}
 	for _, c := range cases {
 		if got := fcm_retire(c.status, []byte(c.body)); got != c.retire {
 			t.Errorf("%s: fcm_retire(%d, ...) = %v, want %v", c.name, c.status, got, c.retire)
 		}
+	}
+	if !fcm_too_big(400, []byte(`{"error":{"code":400,"message":"Message is too big","status":"INVALID_ARGUMENT"}}`)) {
+		t.Error("a message FCM refuses as too big is not recognised, so it is retried every time")
+	}
+	if fcm_too_big(400, []byte(fcm_body_payload_invalid)) {
+		t.Error("an envelope fault was read as a message too big")
+	}
+}
+
+// TestFcmMintsOutsideTheLock: the cache's lock was held across the token
+// mint, a request with a 15-second timeout, and a failure was not remembered,
+// so during an outage every FCM push waited its turn and then its own timeout,
+// each holding a place every other push is sent from. Callers now share one
+// mint in flight, and a failure fails the pushes behind it at once until the
+// backoff ends.
+func TestFcmMintsOutsideTheLock(t *testing.T) {
+	previous := fcm_mint
+	var mints int32
+	release := make(chan struct{})
+	failing := false
+	fcm_mint = func(*fcm_service_account) (string, time.Time, error) {
+		atomic.AddInt32(&mints, 1)
+		<-release
+		if failing {
+			return "", time.Time{}, errors.New("token endpoint down")
+		}
+		return "minted", time.Now().Add(time.Hour), nil
+	}
+	fcm_access_token_mu.Lock()
+	saved := []any{fcm_access_token_cache, fcm_access_token_cache_key, fcm_access_token_failure, fcm_access_token_failed, fcm_access_token_failkey}
+	fcm_access_token_mu.Unlock()
+	t.Cleanup(func() {
+		fcm_mint = previous
+		fcm_access_token_mu.Lock()
+		fcm_access_token_cache = saved[0].(fcm_access_token_record)
+		fcm_access_token_cache_key = saved[1].(string)
+		fcm_access_token_failure, _ = saved[2].(error)
+		fcm_access_token_failed = saved[3].(time.Time)
+		fcm_access_token_failkey = saved[4].(string)
+		fcm_access_token_mu.Unlock()
+	})
+
+	sa := &fcm_service_account{PrivateKey: "key-" + uid(), ClientEmail: "single@example.com"}
+	results := make(chan string, 5)
+	for i := 0; i < 5; i++ {
+		go func() {
+			token, _ := fcm_access_token(sa)
+			results <- token
+		}()
+	}
+	// While the mint is in flight, the lock is free.
+	locked := make(chan struct{})
+	go func() {
+		fcm_access_token_mu.Lock()
+		fcm_access_token_mu.Unlock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("THE POINT: the cache's lock is held while a token is minted")
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	for i := 0; i < 5; i++ {
+		if token := <-results; token != "minted" {
+			t.Errorf("a caller got %q, want the shared token", token)
+		}
+	}
+	if n := atomic.LoadInt32(&mints); n != 1 {
+		t.Errorf("THE POINT: %d mints for five callers at once, want one shared", n)
+	}
+
+	// A failure is remembered: the next caller fails at once, minting nothing.
+	failing = true
+	release = make(chan struct{})
+	close(release)
+	down := &fcm_service_account{PrivateKey: "key-" + uid(), ClientEmail: "down@example.com"}
+	if _, err := fcm_access_token(down); err == nil {
+		t.Fatal("CONTROL: the failing mint answered a token")
+	}
+	before := atomic.LoadInt32(&mints)
+	if _, err := fcm_access_token(down); !errors.Is(err, fcm_mint_failed) {
+		t.Errorf("a caller inside the backoff was answered %v, want the remembered failure", err)
+	}
+	if atomic.LoadInt32(&mints) != before {
+		t.Error("THE POINT: a caller inside the backoff minted again, spending the endpoint's timeout")
 	}
 }
 
@@ -349,10 +443,10 @@ func fcm_test_capture(t *testing.T) (*User, *fcm_test_transport) {
 func TestFcmSendSealsNotificationsAndSyncSignals(t *testing.T) {
 	user, transport := fcm_test_capture(t)
 
-	if success, _, detail := account_deliver_fcm(fcm_test_keyed("t1"), "Ann", "Meet at noon", "/chat/c1", "chat-message-c1", "chat", "n1"); !success {
+	if success, _, _, detail := account_deliver_fcm(fcm_test_keyed("t1"), "Ann", "Meet at noon", "/chat/c1", "chat-message-c1", "chat", "n1"); !success {
 		t.Fatalf("sealed delivery failed: %s", detail)
 	}
-	if success, _, detail := account_deliver_fcm(map[string]any{"token": "t2"}, "Bob", "Hello", "/chat/c2", "chat-message-c2", "chat", "n2"); !success {
+	if success, _, _, detail := account_deliver_fcm(map[string]any{"token": "t2"}, "Bob", "Hello", "/chat/c2", "chat-message-c2", "chat", "n2"); !success {
 		t.Fatalf("plain delivery failed: %s", detail)
 	}
 	db := db_user(user, "user")

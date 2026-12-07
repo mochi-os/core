@@ -827,12 +827,19 @@ func TestMastodonSnapshotsPrune(t *testing.T) {
 // TestMastodonPushPolicy: a push subscription asking for notifications only
 // from those the account follows, or only from its followers, is pushed only
 // those; a notification from someone in Mochi, in no follow list, is pushed
-// either way; one asking for none is pushed nothing.
+// either way; one asking for none is pushed nothing. Each push is signed with
+// the server's contact (webpush_subject), as every other Web Push it sends.
 func TestMastodonPushPolicy(t *testing.T) {
 	alice, _ := create_mastodon_test_env(t)
 	token := mastodon_token(t, alice, "read write push")
+	webpush_ensure()
+	previous := webpush_subject
+	t.Cleanup(func() { webpush_subject = previous })
+	webpush_subject = "operator@mochi.example"
 	pushed := make(chan struct{}, 8)
+	var authorization string // set before each push is signalled
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorization = r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusCreated)
 		pushed <- struct{}{}
 	}))
@@ -867,6 +874,16 @@ func TestMastodonPushPolicy(t *testing.T) {
 	user.exec("insert into following (account, actor, inbox, activity, accepted, created) values ('f1', ?, 'https://remote.example/inbox', 'y', 0, 1)", carol)
 	if !push(bob) {
 		t.Error("THE POINT: followed did not push someone the account follows")
+	}
+	// webpush-go writes "mailto:" before a contact that is not an https
+	// address: the contact given as "mailto:webpush@<domain>" went out as
+	// "mailto:mailto:webpush@<domain>".
+	parts := strings.Split(strings.TrimPrefix(strings.SplitN(authorization, ",", 2)[0], "vapid t="), ".")
+	if len(parts) != 3 {
+		t.Fatalf("no VAPID token in %q", authorization)
+	}
+	if claims, _ := base64.RawURLEncoding.DecodeString(parts[1]); !strings.Contains(string(claims), `"sub":"mailto:operator@mochi.example"`) {
+		t.Errorf("THE POINT: the push was signed with the claims %s, not the server's contact", claims)
 	}
 	if push(carol) {
 		t.Error("THE POINT: followed pushed someone whose follow is not accepted")

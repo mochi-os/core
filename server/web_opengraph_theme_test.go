@@ -178,3 +178,28 @@ func TestAnonymousPageIsMarked(t *testing.T) {
 		t.Errorf("a signed-in requester's page is marked anonymous:\n%s", body)
 	}
 }
+
+// A page names its app's id beside its path, as /_/token names it to the
+// shell, so a page outside the shell keys its browser storage as the shell
+// does. An app with no id names none.
+func TestPageNamesItsAppIdentifier(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	page := "<!doctype html>\n<html><head><title>Page</title></head><body></body></html>"
+	inject := func(a *App) string {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "/wikis/", nil)
+		c.Set("mochi_app_path", "wikis")
+		return web_inject_meta_tags(c, a, nil, page)
+	}
+
+	body := inject(&App{id: `1app"id`})
+	if !strings.Contains(body, `<meta name="mochi:app:identifier" content="1app&quot;id">`) {
+		t.Errorf("THE POINT: the page names its app's id, escaped:\n%s", body)
+	}
+	if !strings.Contains(body, `<meta name="mochi:app" content="wikis">`) {
+		t.Errorf("the page no longer names its app's path:\n%s", body)
+	}
+	if body := inject(&App{}); strings.Contains(body, "mochi:app:identifier") {
+		t.Errorf("an app with no id named one:\n%s", body)
+	}
+}

@@ -931,17 +931,14 @@ func api_user_passkey_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	// Refuse if deleting the last passkey would leave no way to sign in.
 	row, _ := db.row("select count(*) as count from credentials where user=?", user.UID)
 	if row != nil && row["count"].(int64) <= 1 {
-		switch user_factor_removal_blocked(user, "passkey") {
-		case "required":
-			return sl_error(fn, "cannot delete the last passkey while it is a required method")
-		case "last":
-			return sl_error(fn, "cannot delete your only remaining sign-in method")
+		if refusal := user_factor_removal_refusal(user, "passkey"); refusal != nil {
+			return sl_error(fn, "%v", refusal)
 		}
 	}
 
 	exists, _ := db.exists("select id from credentials where id=? and user=?", id, user.UID)
 	if !exists {
-		return sl_error(fn, "credential not found")
+		return sl_error(fn, "%v", refuse(http.StatusNotFound, "errors.credential_not_found", nil))
 	}
 
 	db.exec("delete from credentials where id=? and user=?", id, user.UID)

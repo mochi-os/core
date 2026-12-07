@@ -735,6 +735,72 @@ func TestWriteStreamRevalidates(t *testing.T) {
 	}
 }
 
+// TestWriteStreamAnswersAHeadUnread: a HEAD is answered with the headers a
+// GET would carry and the far end's stream is closed unread, so a download the
+// shell asks with a HEAD before following a link to it is not relayed twice.
+// A GET of the same stream is relayed whole.
+func TestWriteStreamAnswersAHeadUnread(t *testing.T) {
+	stream_bytes_reset()
+	t.Cleanup(stream_bytes_reset)
+	for _, c := range []struct {
+		name        string
+		method      string
+		content     string
+		size        int
+		length      string
+		disposition string
+		policy      bool
+	}{
+		{"an image of a declared size", "HEAD", "image/png", 6, "6", "", false},
+		{"an archive of no declared size", "HEAD", "application/zip", -1, "", "attachment", false},
+		{"an SVG, whose sanitised length is unknown", "HEAD", "image/svg+xml", 6, "", "", true},
+		{"a GET", "GET", "image/png", 6, "6", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			web, _ := gin.CreateTestContext(w)
+			web.Request = httptest.NewRequest(c.method, "/feeds/entity/-/attachments/id", nil)
+			reader := &write_stream_closer{Reader: strings.NewReader("BYTES!")}
+			if _, err := write_stream_relay(t, web, reader, c.content, 0, c.size); err != nil {
+				t.Fatalf("a.write.stream: %v", err)
+			}
+			if status := web.Writer.Status(); status != 200 {
+				t.Fatalf("answered %d, want 200", status)
+			}
+			if c.method == "GET" {
+				if w.Body.String() != "BYTES!" {
+					t.Errorf("relayed %q, want the whole body", w.Body.String())
+				}
+				return
+			}
+			if reader.Len() != len("BYTES!") {
+				t.Errorf("THE POINT: read %d bytes of the far end's body for a HEAD", len("BYTES!")-reader.Len())
+			}
+			if w.Body.Len() != 0 {
+				t.Errorf("a HEAD carried %d bytes of body", w.Body.Len())
+			}
+			if !reader.closed {
+				t.Error("the far end's stream was left open")
+			}
+			if !web.Writer.Written() {
+				t.Error("the headers were not sent")
+			}
+			if got := w.Header().Get("Content-Type"); got != c.content {
+				t.Errorf("Content-Type %q, want %q", got, c.content)
+			}
+			if got := w.Header().Get("Content-Length"); got != c.length {
+				t.Errorf("Content-Length %q, want %q", got, c.length)
+			}
+			if got := w.Header().Get("Content-Disposition"); got != c.disposition {
+				t.Errorf("Content-Disposition %q, want %q", got, c.disposition)
+			}
+			if got := w.Header().Get("Content-Security-Policy") == svg_content_policy; got != c.policy {
+				t.Errorf("SVG content policy set %v, want %v", got, c.policy)
+			}
+		})
+	}
+}
+
 // write_stream_failing yields its body and then fails with failure, as a
 // peer's stream does when its connection drops part way through a relay.
 type write_stream_failing struct {

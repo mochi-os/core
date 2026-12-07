@@ -19,7 +19,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
 
@@ -76,11 +78,11 @@ func push_test_user(t *testing.T, name, account, endpoint string) *User {
 func push_test_queue_for(t *testing.T, id, user, account, endpoint string, attempts int, next_retry, created int64) {
 	t.Helper()
 	db_open("db/queue.db").exec(`insert into pushes
-		(id, user, account, type, identifier, data, app, category, object,
+		(id, user, account, app, category, object,
 			title, body, link, event, attempts, next_retry, created)
-		values (?, ?, ?, 'url', ?, '{}', 'test', 'message', 'o1',
+		values (?, ?, ?, 'test', 'message', 'o1',
 			'Title', 'Body', '', 'e1', ?, ?, ?)`,
-		id, user, account, endpoint, attempts, next_retry, created)
+		id, user, account, attempts, next_retry, created)
 }
 
 // push_test_fill takes every place of a kind, as though that many pushes of
@@ -124,11 +126,11 @@ func push_test_held() (fresh, retry, users, accounts int) {
 func push_test_queue(t *testing.T, id, endpoint string, attempts int, next_retry, created int64) {
 	t.Helper()
 	db_open("db/queue.db").exec(`insert into pushes
-		(id, user, account, type, identifier, data, app, category, object,
+		(id, user, account, app, category, object,
 			title, body, link, event, attempts, next_retry, created)
-		values (?, 'push-user', 'acct', 'url', ?, '{}', 'test', 'message', 'o1',
+		values (?, 'push-user', 'acct', 'test', 'message', 'o1',
 			'Title', 'Body', '', 'e1', ?, ?, ?)`,
-		id, endpoint, attempts, next_retry, created)
+		id, attempts, next_retry, created)
 }
 
 func push_test_row(t *testing.T, id string) map[string]any {
@@ -389,11 +391,12 @@ func TestPushQueueDropsRowsForADepartedUser(t *testing.T) {
 func TestPushQueueDropsRowsForAnUnknownProvider(t *testing.T) {
 	server, _ := push_test_server(http.StatusOK)
 	defer server.Close()
-	push_test_setup(t, server.URL)
+	user := push_test_setup(t, server.URL)
 
+	db_user(user, "user").exec("insert into accounts (id, type, identifier, created, verified) values ('pigeon', 'carrier-pigeon', '', ?, 1)", now())
 	db_open("db/queue.db").exec(`insert into pushes
-		(id, user, account, type, identifier, next_retry, created)
-		values ('alien', 'push-user', 'acct', 'carrier-pigeon', '', ?, ?)`,
+		(id, user, account, next_retry, created)
+		values ('alien', 'push-user', 'pigeon', ?, ?)`,
 		now()-1, now())
 	push_test_pass()
 
@@ -459,6 +462,12 @@ func TestPushesTableOnAnUpgrade(t *testing.T) {
 
 	if have, _ := db.exists("select 1 from sqlite_master where type='table' and name='pushes'"); !have {
 		t.Error("db_upgrade left a schema-7 install without the pushes table: every existing server would fail its retry inserts")
+	}
+	// Step 8 laid the destination's copies, and step 50 takes them out.
+	for _, column := range []string{"type", "identifier", "data"} {
+		if have, _ := db.exists("select 1 from pragma_table_info('pushes') where name=?", column); have {
+			t.Errorf("the upgraded pushes table keeps a %s column", column)
+		}
 	}
 	// Against schema_version rather than a literal: the assertion is that the
 	// upgrade ran to completion, and pinning the number here means every later
@@ -760,8 +769,8 @@ func TestPushQueueDropsRowsForAnUnconfiguredProvider(t *testing.T) {
 	db_user(user, "user").exec(
 		"insert into accounts (id, type, identifier, data, created, verified) values ('fcm', 'fcm', 'probe', '{\"token\":\"t\"}', ?, 1)", now())
 	db_open("db/queue.db").exec(`insert into pushes
-		(id, user, account, type, identifier, data, next_retry, created)
-		values ('unconfigured', 'push-user', 'fcm', 'fcm', 'probe', '{"token":"t"}', ?, ?)`,
+		(id, user, account, next_retry, created)
+		values ('unconfigured', 'push-user', 'fcm', ?, ?)`,
 		now()-1, now())
 	push_test_pass()
 
@@ -1249,4 +1258,293 @@ func TestBrowserPushNamesTheAppPath(t *testing.T) {
 	if paths[1] != "" {
 		t.Errorf("a push from an app this server lacks names path %q, want none", paths[1])
 	}
+}
+
+// TestPushQueueSendsToTheAccountAsItIsNow: a queued row copied the account's
+// type, address and credentials, so a retry went to a registration since
+// replaced (an FCM token refreshed in place), and a retire then deleted the
+// row holding the new one; and every user's credentials sat in a database
+// the whole server shares. The row now names the account alone.
+func TestPushQueueSendsToTheAccountAsItIsNow(t *testing.T) {
+	old, old_hits := push_test_server(http.StatusOK)
+	defer old.Close()
+	fresh, fresh_hits := push_test_server(http.StatusOK)
+	defer fresh.Close()
+	user := push_test_setup(t, old.URL)
+
+	push_test_queue(t, "p1", old.URL, 1, now()-1, now())
+	db_user(user, "user").exec("update accounts set identifier=? where id='acct'", fresh.URL)
+	push_test_pass()
+
+	if atomic.LoadInt32(old_hits) != 0 || atomic.LoadInt32(fresh_hits) != 1 {
+		t.Errorf("THE POINT: the retry went to the address queued (%d) rather than the account's current one (%d)", *old_hits, *fresh_hits)
+	}
+	queue := db_open("db/queue.db")
+	for _, column := range []string{"type", "identifier", "data"} {
+		if have, _ := queue.exists("select 1 from pragma_table_info('pushes') where name=?", column); have {
+			t.Errorf("THE POINT: queue.db's pushes still has a %s column, a copy of the destination out of the user's database", column)
+		}
+	}
+}
+
+// TestPushIsBoundedWhereItIsBuilt: title, body and link went into a push at
+// any length; a Web Push past one record and an FCM message past 4096 bytes
+// are refused every time, so the push failed every retry and mailed the
+// administrator. Bound at construction, the body is shortened first, then the
+// link dropped, then the title shortened.
+func TestPushIsBoundedWhereItIsBuilt(t *testing.T) {
+	size := func(p *Push) int {
+		encoded, _ := json.Marshal(map[string]string{"title": p.Title, "body": p.Body, "link": p.Link})
+		return len(encoded)
+	}
+	short := &Push{Title: "Ann", Body: "Hello", Link: "/chat/c1"}
+	short.bound()
+	if short.Title != "Ann" || short.Body != "Hello" || short.Link != "/chat/c1" {
+		t.Errorf("a push inside the bound was changed: %+v", short)
+	}
+
+	// Escaping grows a body of markup six times over, which the bound counts.
+	long := &Push{Title: "Ann", Body: strings.Repeat("<a>é ", 2000), Link: "/chat/" + strings.Repeat("c", 2000)}
+	long.bound()
+	if size(long) > push_text_maximum {
+		t.Errorf("THE POINT: a bounded push encodes to %d bytes, past %d", size(long), push_text_maximum)
+	}
+	if !strings.HasSuffix(long.Body, "…") || !utf8.ValidString(long.Body) || long.Title != "Ann" {
+		t.Errorf("the body was not shortened on a character, ending in an ellipsis, or the title was touched: %q / %q", long.Title, long.Body[max(0, len(long.Body)-20):])
+	}
+
+	huge := &Push{Title: strings.Repeat("T", 5000), Body: "", Link: strings.Repeat("l", 5000)}
+	huge.bound()
+	if size(huge) > push_text_maximum || huge.Link != "" {
+		t.Errorf("a push whose title alone overruns encodes to %d bytes with link %d bytes", size(huge), len(huge.Link))
+	}
+}
+
+// TestPushRefusedForItsSizeIsDropped: a push its service will never take as it
+// is - larger than it accepts - is dropped at once, its account kept, and
+// neither retried nor counted against the destination.
+func TestPushRefusedForItsSizeIsDropped(t *testing.T) {
+	server, _ := push_test_server(http.StatusOK)
+	defer server.Close()
+	user := push_test_setup(t, server.URL)
+	push_deliverers["probe"] = func(p *Push) (bool, bool) {
+		p.refused = true
+		return false, false
+	}
+	t.Cleanup(func() { delete(push_deliverers, "probe") })
+	db_user(user, "user").exec("insert into accounts (id, type, identifier, created, verified) values ('probe', 'probe', '', ?, 1)", now())
+	db_open("db/queue.db").exec(`insert into pushes (id, user, account, next_retry, created) values ('big', 'push-user', 'probe', ?, ?)`, now()-1, now())
+
+	push_test_pass()
+
+	if push_test_row(t, "big") != nil {
+		t.Error("THE POINT: a push its service refuses for its size was kept to be retried")
+	}
+	row, _ := db_user(user, "user").row("select failures from accounts where id='probe'")
+	if row == nil {
+		t.Fatal("the account was removed; only this push was at fault")
+	}
+	if row_int(row, "failures") != 0 {
+		t.Error("a refused push was counted against its destination")
+	}
+}
+
+// TestPushDestinationSwitchedOffAfterRepeatedLosses: a destination of the
+// user's own that never works again was tried five times for every
+// notification and mailed the administrator each time. Its losses are now
+// counted on the account, cleared by a delivery, and at the limit the account
+// is switched off and its owner told why. FCM's losses are the operator's and
+// count nothing against the account.
+func TestPushDestinationSwitchedOffAfterRepeatedLosses(t *testing.T) {
+	status := int32(http.StatusInternalServerError)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(int(atomic.LoadInt32(&status)))
+	}))
+	defer server.Close()
+	user := push_test_setup(t, server.URL)
+	var told []Map
+	previous := push_tell
+	push_tell = func(user *User, args Map) error {
+		told = append(told, args)
+		return nil
+	}
+	t.Cleanup(func() { push_tell = previous })
+	account := func() map[string]any {
+		row, _ := db_user(user, "user").row("select enabled, failures from accounts where id='acct'")
+		return row
+	}
+	lose := func(id string) {
+		push_test_queue(t, id, server.URL, push_attempts_maximum-1, now()-1, now())
+		push_test_pass()
+	}
+
+	lose("first")
+	if got := row_int(account(), "failures"); got != 1 {
+		t.Fatalf("CONTROL: a lost push counted %d failures, want 1", got)
+	}
+	atomic.StoreInt32(&status, http.StatusOK)
+	push_test_queue(t, "landed", server.URL, 1, now()-1, now())
+	push_test_pass()
+	if got := row_int(account(), "failures"); got != 0 {
+		t.Errorf("a delivery left %d failures counted; only losses in a row count", got)
+	}
+
+	atomic.StoreInt32(&status, http.StatusInternalServerError)
+	for i := 0; i < push_failures_maximum-1; i++ {
+		lose("loss-" + itoa(i))
+	}
+	if row_int(account(), "enabled") == 0 || len(told) != 0 {
+		t.Fatal("the account was switched off before the limit")
+	}
+	lose("last")
+	if row_int(account(), "enabled") != 0 {
+		t.Error("THE POINT: a destination that lost every push of the last five is still switched on")
+	}
+	if len(told) != 1 || told[0]["topic"] != "accounts/disabled" || told[0]["object"] != "acct" || told[0]["title"] == "" || told[0]["body"] == "" {
+		t.Errorf("the owner was not told why, or told %d times: %v", len(told), told)
+	}
+
+	// FCM is the operator's to configure: its losses count nothing.
+	db_user(user, "user").exec("insert into accounts (id, type, identifier, data, created, verified) values ('phone', 'fcm', 'install', '{\"token\":\"t\"}', ?, 1)", now())
+	push_exhausted(&Push{User: user, Account: "phone", Type: "fcm"}, push_attempts_maximum)
+	if row, _ := db_user(user, "user").row("select failures from accounts where id='phone'"); row_int(row, "failures") != 0 {
+		t.Error("an FCM loss, the operator's to fix, was counted against the user's account")
+	}
+}
+
+// TestWebPushSendIsGone: mochi.webpush.send, which no app called, had drifted
+// from the path browsers are pushed by and kept its own permission and dedup
+// table. The builtin, the permission and its grants, and the table go.
+func TestWebPushSendIsGone(t *testing.T) {
+	if send, _ := api_webpush.Attr("send"); send != nil {
+		t.Error("mochi.webpush.send is still registered")
+	}
+	if key, _ := api_webpush.Attr("key"); key == nil {
+		t.Error("mochi.webpush.key, which the browser subscribes with, went too")
+	}
+	for _, p := range permissions {
+		if p.Name == "webpush/send" {
+			t.Error("the webpush/send permission is still defined")
+		}
+	}
+
+	test_data_directory(t)
+	notifications := db_open("db/steps-notifications.db")
+	if err := notifications_upgrade_1(notifications); err != nil {
+		t.Fatal(err)
+	}
+	if err := notifications_upgrade_2(notifications); err != nil {
+		t.Fatal(err)
+	}
+	if have, _ := notifications.exists("select 1 from sqlite_master where name in ('webpush_delivered', 'webpush_delivered_ts')"); have {
+		t.Error("notifications_upgrade_2 left the webpush dedup table")
+	}
+	if have, _ := notifications.exists("select 1 from sqlite_master where name='email_delivered'"); !have {
+		t.Error("notifications_upgrade_2 took the email dedup table too")
+	}
+
+	users := db_open("db/steps-user.db")
+	users.permissions_setup()
+	users.permissions_upsert("notifications", "webpush/send", "", 1)
+	users.permissions_upsert("notifications", "accounts/notify", "", 1)
+	if err := user_upgrade_9(users); err != nil {
+		t.Fatal(err)
+	}
+	if have, _ := users.exists("select 1 from permissions where permission='webpush/send'"); have {
+		t.Error("user_upgrade_9 kept a grant of the removed permission")
+	}
+	if have, _ := users.exists("select 1 from permissions where permission='accounts/notify'"); !have {
+		t.Error("user_upgrade_9 took another grant with it")
+	}
+}
+
+// TestBrowserPushEndsWithItsSignIn: signing out removed neither the browser's
+// push account nor its subscription, so the server went on pushing the
+// signed-out user's notifications to the browser, shown to whoever was at it.
+// A browser account is bound to the sign-in that registered it and goes when
+// that session ends: at sign-out at once, and at the next push for a session
+// revoked or expired.
+func TestBrowserPushEndsWithItsSignIn(t *testing.T) {
+	user := push_test_setup(t, "http://127.0.0.1:1")
+	setup_vapid(t)
+	auth, p256dh := generate_subscription_keys(t)
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	code := login_create(user.UID, "127.0.0.1", "test")
+	live := session_hash(code)
+	permission_grant(user, "notifier", "accounts/write")
+
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("user", user)
+	thread.SetLocal("app", &App{id: "notifier"})
+	thread.SetLocal("login", live)
+	added, err := api_account_add(thread, sl.NewBuiltin("mochi.account.add", api_account_add), sl.Tuple{sl.String("browser")}, []sl.Tuple{
+		{sl.String("endpoint"), sl.String(server.URL + "/push/a")},
+		{sl.String("auth"), sl.String(auth)},
+		{sl.String("p256dh"), sl.String(p256dh)},
+	})
+	if err != nil {
+		t.Fatalf("mochi.account.add: %v", err)
+	}
+	id, _ := sl_decode_map(added)["id"].(string)
+	row, _ := db_user(user, "user").row("select login, data from accounts where id=?", id)
+	if row_string(row, "login") != live {
+		t.Fatalf("THE POINT: the browser account is bound to %q, not the sign-in that registered it", row_string(row, "login"))
+	}
+	var data map[string]any
+	json.Unmarshal([]byte(row_string(row, "data")), &data)
+
+	if success, _ := push_deliverers["browser"](&Push{User: user, Account: id, Type: "browser", Data: data, Login: live, Title: "T"}); !success || atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("CONTROL: a push while the sign-in lasts was not delivered (%d sent)", hits)
+	}
+	if success, retire := push_deliverers["browser"](&Push{User: user, Account: id, Type: "browser", Data: data, Login: "ended", Title: "T"}); success || !retire || atomic.LoadInt32(&hits) != 1 {
+		t.Errorf("THE POINT: a push for a sign-in that has ended: success %v, retire %v, %d sent; want it retired unsent", success, retire, hits)
+	}
+	if success, _ := push_deliverers["browser"](&Push{User: user, Account: id, Type: "browser", Data: data, Title: "T"}); !success {
+		t.Error("a browser account registered before the binding, with no sign-in, was not delivered to")
+	}
+
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/logout", nil)
+	c.Request.AddCookie(&http.Cookie{Name: "session", Value: code})
+	web_logout(c)
+	if have, _ := db_user(user, "user").exists("select 1 from accounts where id=?", id); have {
+		t.Error("THE POINT: signing out left the browser's push account to be pushed to")
+	}
+}
+
+// TestSyncSignalSurvivesAPanickingSender: the signal was sent from a bare
+// goroutine and a timer callback, so a panic in a provider there ended the
+// process. Both now run under guard.
+func TestSyncSignalSurvivesAPanickingSender(t *testing.T) {
+	test_data_directory(t)
+	previous, window := account_sync_deliver, account_sync_window
+	ran := make(chan struct{}, 2)
+	account_sync_deliver = func(*User, string) {
+		ran <- struct{}{}
+		panic("probe fault in a sync sender")
+	}
+	account_sync_window = 50 * time.Millisecond
+	t.Cleanup(func() {
+		account_sync_forget("sync-panic")
+		account_sync_deliver, account_sync_window = previous, window
+	})
+	user := &User{UID: "sync-panic"}
+	account_sync_signal(user, "contacts")
+	account_sync_signal(user, "contacts")
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("signal %d was never sent", i+1)
+		}
+	}
+	// A panic that escaped would have ended the test binary before here.
+	time.Sleep(50 * time.Millisecond)
 }

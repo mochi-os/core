@@ -207,7 +207,7 @@ func TestDeliveredSettleQuarantinesACorruptQueue(t *testing.T) {
 	db.exec("create trigger corrupt before insert on delivered begin select raise(abort, 'database disk image is malformed'); end")
 	t.Cleanup(func() {
 		db.exec("drop trigger if exists corrupt")
-		db_quarantine_clear(db.path)
+		db_integrity_state.Delete(db.path)
 	})
 
 	queue_ack_async(sibling)

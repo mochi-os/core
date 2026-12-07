@@ -1877,7 +1877,7 @@ func api_user_oauth_unlink(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	db := db_open("db/users.db")
 	exists, _ := db.exists("select 1 from oauth where user=? and provider=?", user.UID, provider)
 	if !exists {
-		return sl_error(fn, "provider not linked")
+		return sl_error(fn, "%v", refuse(http.StatusNotFound, "errors.provider_not_linked", nil))
 	}
 
 	// Safety: do not let the user remove their only path back in. Unlinking the
@@ -1886,11 +1886,8 @@ func api_user_oauth_unlink(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	// server-wide "email is allowed" answer alone is not enough.
 	remaining, _ := db.exists("select 1 from oauth where user=? and provider!=?", user.UID, provider)
 	if !remaining {
-		switch user_factor_removal_blocked(user, "oauth") {
-		case "required":
-			return sl_error(fn, "cannot unlink the last provider while OAuth is a required method")
-		case "last":
-			return sl_error(fn, "cannot unlink your only remaining sign-in method")
+		if refusal := user_factor_removal_refusal(user, "oauth"); refusal != nil {
+			return sl_error(fn, "%v", refusal)
 		}
 	}
 

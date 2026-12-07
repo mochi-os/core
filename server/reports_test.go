@@ -306,11 +306,30 @@ func TestReportsBlockPerson(t *testing.T) {
 		t.Error("THE POINT: this server's own domain was blocked")
 	}
 
-	if _, err := api_server_block_add(thread, fn, sl.Tuple{sl.String(bob.id)}, nil); err != nil {
+	if _, err := api_server_block_add(thread, fn, sl.Tuple{sl.String(bob.id)}, []sl.Tuple{{sl.String("name"), sl.String("Bob")}, {sl.String("address"), sl.String("@bob@remote.example")}}); err != nil {
 		t.Fatal(err)
 	}
 	if !server_blocked(bob.id) {
 		t.Fatal("THE POINT: the person is not blocked")
+	}
+	// #980: the administrator's list shows whom, by the name and address the
+	// block was made with, not the bare id.
+	listed, err := api_server_block_list(thread, fn, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := false
+	for _, entry := range sl_decode(listed).([]any) {
+		row := entry.(map[string]any)
+		if row["actor"] == bob.id && row["name"] == "Bob" && row["address"] == "@bob@remote.example" {
+			named = true
+		}
+	}
+	if !named {
+		t.Errorf("THE POINT: the block is listed without its name and address: %v", sl_decode(listed))
+	}
+	if _, err := api_server_block_add(thread, fn, sl.Tuple{sl.String(bob.id)}, []sl.Tuple{{sl.String("name"), sl.String("Bob\nAdmin")}}); err == nil {
+		t.Error("a name of two lines was kept")
 	}
 	if found, _ := db.exists("select 1 from followers where actor=?", bob.id); found {
 		t.Error("THE POINT: the blocked person is still a follower")
@@ -484,7 +503,7 @@ func TestServerBlockPassesOverARestoringUser(t *testing.T) {
 	db_open("db/users.db").exec("insert into users (uid, username, role, status) values ('u-restoring', 'restoring@example.com', 'user', 'pending-restore')")
 	followers := db_user(alice, "user")
 	followers.exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
-	if err := server_blocked_add(bob.id); err != nil {
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); found {
@@ -506,7 +525,7 @@ func TestServerBlockReachesAUserReactivated(t *testing.T) {
 	followers.exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
 	db_user_brief(alice, "networks").exec("insert into snapshots (kind, key, document, created, updated) values ('account', ?, '{}', 1, 1)", bob.id)
 	db_open("db/users.db").exec("update users set suspended=1 where uid=?", alice.UID)
-	if err := server_blocked_add(bob.id); err != nil {
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if rows := delivery_rows(t); len(rows) != 0 {
@@ -542,7 +561,7 @@ func TestServerBlockEndsFollowsAtTheirServer(t *testing.T) {
 	copies.exec("insert into copies (object, account, actor, created) values (?, 'g1', ?, ?)", bob.id+"/notes/2", bob.id, now())
 	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", carol+"/notes/1", carol, now())
 
-	if err := server_blocked_add(bob.id); err != nil {
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -587,7 +606,7 @@ func TestServerBlockCopiesByKey(t *testing.T) {
 		copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", object, bob.id, now())
 	}
 	copies.exec("insert into copies (object, account, actor, created) values (?, 'f1', ?, ?)", carol+"/notes/1", carol, now())
-	if err := server_blocked_add(bob.id); err != nil {
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	rows, _ := copies.rows("select object from copies where actor=?", bob.id)
@@ -616,7 +635,7 @@ func TestServerBlockCopiesByKey(t *testing.T) {
 // them this server's.
 func TestServerBlockRestoreTellsNoOne(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
-	if err := server_blocked_add(bob.id); err != nil {
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	db := db_user(alice, "user")
@@ -652,7 +671,7 @@ func TestReportsMatrixBlocked(t *testing.T) {
 	if !shown("before the block") {
 		t.Fatal("CONTROL: a message before the block was not shown")
 	}
-	if err := server_blocked_add(bob); err != nil {
+	if err := server_blocked_add(bob, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	r.push(t, "after", r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after the block"}))
@@ -714,7 +733,7 @@ func TestReportsXMPP(t *testing.T) {
 
 	remote := env.remote(t, "remote.test")
 	fake.allow(env.alice, "carol@remote.test")
-	if err := server_blocked_add("xmpp:carol@remote.test"); err != nil {
+	if err := server_blocked_add("xmpp:carol@remote.test", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	x, answer := remote.link(t, false)
@@ -895,7 +914,7 @@ func TestReportsBlockedElsewhere(t *testing.T) {
 	if count() != 1 {
 		t.Fatal("CONTROL: the notification is not there unblocked")
 	}
-	if err := server_blocked_add("did:plc:bobbobbobbobbobbobbobbob"); err != nil {
+	if err := server_blocked_add("did:plc:bobbobbobbobbobbobbobbob", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if count() != 0 {
@@ -907,7 +926,7 @@ func TestReportsBlockedElsewhere(t *testing.T) {
 	if len(mastodon_statuses(s, posts)) != 1 {
 		t.Fatal("CONTROL: the status is not there unblocked")
 	}
-	if err := server_blocked_add(mastodon_string(mastodon_post(s, posts[0])["account"].(map[string]any), "uri")); err != nil {
+	if err := server_blocked_add(mastodon_string(mastodon_post(s, posts[0])["account"].(map[string]any), "uri"), "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(mastodon_statuses(s, posts)) != 0 {

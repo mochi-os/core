@@ -4,8 +4,9 @@
 // this file.
 //
 // Changed for Mochi: lines are split with strings.SplitAfter rather than a
-// regular expression (see splitLines), and the types this file shares with
-// go-git's diff package are named from there. Return to go-git's own encoder
+// regular expression (see splitLines), paths in header lines are quoted as git
+// quotes them (Quote), and the types this file shares with go-git's diff
+// package are named from there. Return to go-git's own encoder
 // once it splits lines without a regular expression.
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -119,8 +120,8 @@ func (e *UnifiedEncoder) writeFilePatchHeader(sb *strings.Builder, filePatch dif
 	case from != nil && to != nil:
 		hashEquals := from.Hash() == to.Hash()
 		lines = append(lines,
-			fmt.Sprintf("diff --git %s%s %s%s",
-				e.srcPrefix, from.Path(), e.dstPrefix, to.Path()),
+			fmt.Sprintf("diff --git %s %s",
+				Quote(e.srcPrefix+from.Path()), Quote(e.dstPrefix+to.Path())),
 		)
 		if from.Mode() != to.Mode() {
 			lines = append(lines,
@@ -130,8 +131,8 @@ func (e *UnifiedEncoder) writeFilePatchHeader(sb *strings.Builder, filePatch dif
 		}
 		if from.Path() != to.Path() {
 			lines = append(lines,
-				fmt.Sprintf("rename from %s", from.Path()),
-				fmt.Sprintf("rename to %s", to.Path()),
+				fmt.Sprintf("rename from %s", Quote(from.Path())),
+				fmt.Sprintf("rename to %s", Quote(to.Path())),
 			)
 		}
 		if from.Mode() != to.Mode() && !hashEquals {
@@ -148,14 +149,14 @@ func (e *UnifiedEncoder) writeFilePatchHeader(sb *strings.Builder, filePatch dif
 		}
 	case from == nil:
 		lines = append(lines,
-			fmt.Sprintf("diff --git %s %s", e.srcPrefix+to.Path(), e.dstPrefix+to.Path()),
+			fmt.Sprintf("diff --git %s %s", Quote(e.srcPrefix+to.Path()), Quote(e.dstPrefix+to.Path())),
 			fmt.Sprintf("new file mode %o", to.Mode()),
 			fmt.Sprintf("index %s..%s", plumbing.ZeroHash, to.Hash()),
 		)
 		lines = e.appendPathLines(lines, "/dev/null", e.dstPrefix+to.Path(), isBinary)
 	case to == nil:
 		lines = append(lines,
-			fmt.Sprintf("diff --git %s %s", e.srcPrefix+from.Path(), e.dstPrefix+from.Path()),
+			fmt.Sprintf("diff --git %s %s", Quote(e.srcPrefix+from.Path()), Quote(e.dstPrefix+from.Path())),
 			fmt.Sprintf("deleted file mode %o", from.Mode()),
 			fmt.Sprintf("index %s..%s", from.Hash(), plumbing.ZeroHash),
 		)
@@ -175,13 +176,60 @@ func (e *UnifiedEncoder) writeFilePatchHeader(sb *strings.Builder, filePatch dif
 func (e *UnifiedEncoder) appendPathLines(lines []string, fromPath, toPath string, isBinary bool) []string {
 	if isBinary {
 		return append(lines,
-			fmt.Sprintf("Binary files %s and %s differ", fromPath, toPath),
+			fmt.Sprintf("Binary files %s and %s differ", Quote(fromPath), Quote(toPath)),
 		)
 	}
 	return append(lines,
-		fmt.Sprintf("--- %s", fromPath),
-		fmt.Sprintf("+++ %s", toPath),
+		fmt.Sprintf("--- %s", Quote(fromPath)),
+		fmt.Sprintf("+++ %s", Quote(toPath)),
 	)
+}
+
+// Changed for Mochi: Quote writes a path as git writes it in a diff's header
+// lines: as it is, unless it holds a control character, a double quote or a
+// backslash, and then in double quotes with those escaped as C escapes them,
+// so that no file name can end a header line and spell another. Bytes past
+// ASCII are left as they are, as git leaves them with core.quotePath off.
+func Quote(path string) string {
+	plain := true
+	for i := 0; i < len(path) && plain; i++ {
+		c := path[i]
+		plain = c >= 0x20 && c != 0x7f && c != '"' && c != '\\'
+	}
+	if plain {
+		return path
+	}
+	var quoted strings.Builder
+	quoted.WriteByte('"')
+	for i := 0; i < len(path); i++ {
+		switch c := path[i]; c {
+		case '\a':
+			quoted.WriteString(`\a`)
+		case '\b':
+			quoted.WriteString(`\b`)
+		case '\t':
+			quoted.WriteString(`\t`)
+		case '\n':
+			quoted.WriteString(`\n`)
+		case '\v':
+			quoted.WriteString(`\v`)
+		case '\f':
+			quoted.WriteString(`\f`)
+		case '\r':
+			quoted.WriteString(`\r`)
+		case '"', '\\':
+			quoted.WriteByte('\\')
+			quoted.WriteByte(c)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&quoted, `\%03o`, c)
+			} else {
+				quoted.WriteByte(c)
+			}
+		}
+	}
+	quoted.WriteByte('"')
+	return quoted.String()
 }
 
 type hunksGenerator struct {

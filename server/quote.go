@@ -16,7 +16,10 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -108,10 +111,16 @@ func quote_activitypub(ctx context.Context, user *User, link string, follow bool
 	return quote, nil
 }
 
+// quote_secure keeps a picture's address as quote_fetch keeps a link: https,
+// or http where development allows private addresses.
+func quote_secure(address string) bool {
+	return resolve_secure(address) || url_allow_private && strings.HasPrefix(address, "http://")
+}
+
 // quote_image is an object's picture: its image property, else its first
 // attachment that is one.
 func quote_image(image any, attachments any) string {
-	if found := resolve_icon(image); found != "" {
+	if found := resolve_picture(image, quote_secure); found != "" {
 		return found
 	}
 	list, ok := attachments.([]any)
@@ -128,10 +137,10 @@ func quote_image(image any, attachments any) string {
 		kind, _ := attachment["type"].(string)
 		media, _ := attachment["mediaType"].(string)
 		if strings.EqualFold(kind, "Image") || strings.HasPrefix(media, "image/") {
-			if found := resolve_first_url(attachment["url"]); found != "" {
+			if found := resolve_link(attachment["url"], quote_secure); found != "" {
 				return found
 			}
-			if found := resolve_first_url(attachment["href"]); found != "" {
+			if found := resolve_link(attachment["href"], quote_secure); found != "" {
 				return found
 			}
 		}
@@ -229,4 +238,108 @@ func api_url_quote(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 		return sl.None, nil
 	}
 	return sl_encode(quote), nil
+}
+
+// quote_picture_maximum bounds a quoted post's picture.
+const quote_picture_maximum = 4 << 20
+
+// quote_picture_kinds are the pictures of a quoted post mochi.url.picture
+// fetches: the post's own image and its author's avatar.
+var quote_picture_kinds = map[string]bool{"image": true, "avatar": true}
+
+// quote_picture_fetch reads a picture a quoted post names, for the user whose
+// blocks apply, under the host policy on every hop and the server's request
+// guards, up to one byte past the cap so an over-size picture can be told.
+var quote_picture_fetch = func(ctx context.Context, user *User, network string, address string) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, "GET", address, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Accept", "image/*")
+	response, err := network_request(ctx, user, network, request, 5)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return nil, fmt.Errorf("%s answered %d", address, response.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(response.Body, quote_picture_maximum+1))
+}
+
+// quote_picture_type is a picture's type from its bytes: a raster image a
+// browser shows, or "" for anything else, an SVG included.
+func quote_picture_type(body []byte) string {
+	if len(body) >= 12 && string(body[4:8]) == "ftyp" {
+		head := body[:min(len(body), 64)]
+		end := len(head)
+		if size := int(binary.BigEndian.Uint32(head)); size >= 16 && size <= len(head) {
+			end = size
+		}
+		brands := []string{string(head[8:12])}
+		for offset := 16; offset+4 <= end; offset += 4 {
+			brands = append(brands, string(head[offset:offset+4]))
+		}
+		for _, brand := range brands {
+			if brand == "avif" || brand == "avis" {
+				return "image/avif"
+			}
+		}
+		for _, brand := range brands {
+			switch brand {
+			case "heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1":
+				return "image/heif"
+			}
+		}
+		return ""
+	}
+	switch kind := http.DetectContentType(body); kind {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/x-icon":
+		return kind
+	}
+	return ""
+}
+
+// mochi.url.picture(url, picture) -> dict | None: A picture of the post at a
+// link on another network, fetched by this server: "image", the post's own,
+// or "avatar", its author's. The post is read as mochi.url.quote reads it, so
+// the picture is one the post itself names and, like the quote, needs no url
+// grant. Answers {type, body}, or None where the post cannot be read, names
+// no such picture, or the picture is not a raster image of at most 4 MB
+func api_url_picture(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var link, picture string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "url", &link, "picture", &picture); err != nil {
+		return nil, err
+	}
+	if !quote_picture_kinds[picture] {
+		return sl_error(fn, "invalid picture %q", picture)
+	}
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+	ctx := thread_context(t)
+	quote, err := quote_fetch(ctx, user, strings.TrimSpace(link))
+	if err != nil {
+		return sl.None, nil
+	}
+	address, _ := quote["image"].(string)
+	if picture == "avatar" {
+		author, _ := quote["author"].(map[string]any)
+		address, _ = author["avatar"].(string)
+	}
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" || u.Scheme != "https" && !(u.Scheme == "http" && url_allow_private) {
+		return sl.None, nil
+	}
+	network, _ := quote["network"].(string)
+	body, err := quote_picture_fetch(ctx, user, network, address)
+	if err != nil || len(body) == 0 || len(body) > quote_picture_maximum {
+		return sl.None, nil
+	}
+	kind := quote_picture_type(body)
+	if kind == "" {
+		return sl.None, nil
+	}
+	return sl_encode(map[string]any{"type": kind, "body": body}), nil
 }

@@ -246,36 +246,6 @@ func TestGitOpenMultipleTimes(t *testing.T) {
 	}
 }
 
-// ============ Size Tests ============
-
-func TestGitSizeEmpty(t *testing.T) {
-	user, _ := create_git_test_env(t)
-
-	repo_id := "size-test-repo"
-	git_init(user, test_app, repo_id)
-
-	size, err := git_size(user, test_app, repo_id)
-	if err != nil {
-		t.Errorf("git_size failed: %v", err)
-	}
-	if size < 0 {
-		t.Error("git_size should return non-negative value")
-	}
-	// Empty repo should have some size (git metadata)
-	if size == 0 {
-		t.Log("Warning: empty repo reports 0 size")
-	}
-}
-
-func TestGitSizeNonExistent(t *testing.T) {
-	user, _ := create_git_test_env(t)
-
-	_, err := git_size(user, test_app, "non-existent")
-	if err == nil {
-		t.Error("git_size should fail for non-existent repository")
-	}
-}
-
 // ============ Ref Resolution Tests ============
 
 func TestGitResolveRefHEAD(t *testing.T) {
@@ -772,7 +742,10 @@ func TestGitWriteCollaboratorReads(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest("GET", "/x/git/info/refs?service="+service, nil)
-		if !git_http_handler(c, test_app, owner, u, &Entity{ID: repo, Class: "repository"}, "info/refs") {
+		if u != nil {
+			c.Request.SetBasicAuth(u.UID, token_create(u.UID, test_app.id, "git", []string{"git"}, 0, "", ""))
+		}
+		if !git_http_handler(c, test_app, owner, &Entity{ID: repo, Class: "repository"}, "info/refs") {
 			t.Fatal("handler did not handle the request")
 		}
 		return recorder.Code
@@ -905,6 +878,8 @@ func TestGitRequestDecodeRefusesMalformed(t *testing.T) {
 	for _, c := range []struct{ name, body string }{
 		{"short object name", pkt("want 722cd94\n")},
 		{"object name that is not hex", pkt("want zzzzd9468569ef931a61b731279583fa268254b2\n")},
+		{"object name whose tail is not hex", pkt("want aa" + strings.Repeat("x", 38) + "\n")},
+		{"have whose tail is not hex", pkt("want "+a+"\n") + pkt("have 722cd9468569ef931a61b731279583fa26825xyz\n")},
 		{"all-zero object name", pkt("want 0000000000000000000000000000000000000000\n")},
 		{"depth that is not a number", pkt("want "+a+"\n") + pkt("deepen soon\n")},
 		{"negative depth", pkt("want "+a+"\n") + pkt("deepen -1\n")},
@@ -988,7 +963,7 @@ func TestGitUpdateBranchRefusesChangedTarget(t *testing.T) {
 	next := plumbing.NewHash("2222222222222222222222222222222222222222")
 
 	// Target no longer holds what the merge read: refuse.
-	if err := git_update_branch(repo, "main", other, next); err == nil {
+	if err := git_update_branch(repo, user.UID, "main", other, next); err == nil {
 		t.Error("git_update_branch overwrote a branch that had moved, want refusal")
 	}
 	reference, err := repo.Reference(plumbing.NewBranchReferenceName("main"), false)
@@ -1000,7 +975,7 @@ func TestGitUpdateBranchRefusesChangedTarget(t *testing.T) {
 	}
 
 	// Target still holds what the merge read: proceed.
-	if err := git_update_branch(repo, "main", current, next); err != nil {
+	if err := git_update_branch(repo, user.UID, "main", current, next); err != nil {
 		t.Errorf("git_update_branch on an unchanged branch = %v, want success", err)
 	}
 	reference, err = repo.Reference(plumbing.NewBranchReferenceName("main"), false)
@@ -1012,8 +987,21 @@ func TestGitUpdateBranchRefusesChangedTarget(t *testing.T) {
 	}
 
 	// An invalid target name is refused rather than written.
-	if err := git_update_branch(repo, "../../config", next, next); err == nil {
+	if err := git_update_branch(repo, user.UID, "../../config", next, next); err == nil {
 		t.Error("git_update_branch accepted a traversing branch name")
+	}
+
+	// A branch that does not exist is refused without a file being left for
+	// it: go-git's compare created one, empty, and every reference listing
+	// failed on it from then on.
+	if err := git_update_branch(repo, user.UID, "absent", next, next); err == nil {
+		t.Error("git_update_branch moved a branch that does not exist")
+	}
+	if _, err := os.Stat(filepath.Join(git_repo_path(user, test_app, "repo1"), "refs", "heads", "absent")); !os.IsNotExist(err) {
+		t.Errorf("THE POINT: a merge onto a missing branch left its file behind (%v)", err)
+	}
+	if _, err := repo.References(); err != nil {
+		t.Errorf("listing references after a merge onto a missing branch: %v", err)
 	}
 }
 
@@ -1041,7 +1029,7 @@ func TestGitUpdateBranchConcurrentWritersLoseAtMostOne(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			results[i] = git_update_branch(repo, "main", start, candidates[i])
+			results[i] = git_update_branch(repo, user.UID, "main", start, candidates[i])
 		}(i)
 	}
 	wg.Wait()
@@ -1098,7 +1086,7 @@ func TestGitHandlerRefusesWithoutAppDatabase(t *testing.T) {
 	c.Request = httptest.NewRequest("GET", "/x/git/info/refs?service=git-upload-pack", nil)
 
 	entity := &Entity{ID: repo, Class: "repository"}
-	if !git_http_handler(c, test_app, user, nil, entity, "info/refs") {
+	if !git_http_handler(c, test_app, user, entity, "info/refs") {
 		t.Fatal("handler did not handle the request")
 	}
 	if recorder.Code != http.StatusInternalServerError {

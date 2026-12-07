@@ -634,7 +634,7 @@ func TestKeyringFederation(t *testing.T) {
 		t.Errorf("THE POINT: bob's device change reached alice's device: %v", got["changed"])
 	}
 	// Nothing bob sends a device here once the owner blocks him.
-	if err := server_blocked_add(r.user("bob")); err != nil {
+	if err := server_blocked_add(r.user("bob"), "", ""); err != nil {
 		t.Fatal(err)
 	}
 	r.signal(t, "e4", matrix_edu("m.direct_to_device", map[string]any{"sender": r.user("bob"), "type": "m.room.encrypted", "message_id": "m4", "messages": map[string]any{"@alice:example.com": map[string]any{ad: map[string]any{"ciphertext": "from blocked bob"}}}}))

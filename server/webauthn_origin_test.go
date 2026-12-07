@@ -68,11 +68,24 @@ func TestEachOriginGetsItsOwnInstance(t *testing.T) {
 	if first == second {
 		t.Fatal("two origins share one instance, so a ceremony would be validated against the wrong origin")
 	}
-	if got := first.Config.RPOrigins; len(got) != 1 || got[0] != "https://mochi-os.org" {
-		t.Errorf("RPOrigins = %v, want the caller's own origin", got)
+	// Beside the caller's own origin an instance carries only the Android
+	// client's apk-key-hash origins, never another web origin.
+	for _, instance := range []struct {
+		origins []string
+		own     string
+	}{{first.Config.RPOrigins, "https://mochi-os.org"}, {second.Config.RPOrigins, "http://localhost:8081"}} {
+		if len(instance.origins) == 0 || instance.origins[0] != instance.own {
+			t.Errorf("RPOrigins = %v, want the caller's own origin %s first", instance.origins, instance.own)
+			continue
+		}
+		for _, other := range instance.origins[1:] {
+			if !strings.HasPrefix(other, "android:apk-key-hash:") {
+				t.Errorf("RPOrigins for %s carry %q, which is neither the caller's origin nor the Android client's", instance.own, other)
+			}
+		}
 	}
-	if got := second.Config.RPOrigins; len(got) != 1 || got[0] != "http://localhost:8081" {
-		t.Errorf("RPOrigins = %v, want the caller's own origin", got)
+	if got, want := len(first.Config.RPOrigins)-1, len(passkey_android_origins()); got != want {
+		t.Errorf("RPOrigins carry %d Android origins, want the %d certificates' own", got, want)
 	}
 }
 

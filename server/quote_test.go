@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	sl "go.starlark.net/starlark"
@@ -130,5 +131,171 @@ func TestQuoteBluesky(t *testing.T) {
 	value, err = api_url_quote(thread, fn, sl.Tuple{sl.String("https://example.com/page")}, nil)
 	if err != nil || value != sl.None {
 		t.Errorf("quote of an unanswered page = %v, %v", value, err)
+	}
+}
+
+// TestQuotePicture: mochi.url.picture fetches only a picture the quoted post
+// itself names - its image or its author's avatar, read as mochi.url.quote
+// reads the post - under the post's network, and answers a raster image of at
+// most the cap; a post with no such picture, an SVG, a page or an over-size
+// picture answers None without anything served.
+func TestQuotePicture(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	status := func(id string, image string) string {
+		attachment := ""
+		if image != "" {
+			attachment = `,"attachment":[{"type":"Document","mediaType":"image/png","url":"` + image + `"}]`
+		}
+		return `{"id":"https://mastodon.social/users/alice/statuses/` + id + `","type":"Note","content":"<p>Hello</p>","attributedTo":"https://mastodon.social/users/alice"` + attachment + `}`
+	}
+	resolve_test_install(t, map[string]string{
+		"https://mastodon.social/@alice/1":    status("1", "https://files.example/a.png"),
+		"https://mastodon.social/@alice/2":    status("2", ""),
+		"https://mastodon.social/@alice/3":    status("3", "https://files.example/drawing.svg"),
+		"https://mastodon.social/@alice/4":    status("4", "https://files.example/big.png"),
+		"https://mastodon.social/@alice/5":    status("5", "https://files.example/page.html"),
+		"https://mastodon.social/users/alice": `{"id":"https://mastodon.social/users/alice","type":"Person","preferredUsername":"alice","name":"Alice","url":"https://mastodon.social/@alice","icon":{"type":"Image","url":"https://files.example/alice.jpg"}}`,
+	})
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	jpeg := []byte("\xff\xd8\xff\xe0\x00\x10JFIF\x00")
+	pictures := map[string][]byte{
+		"https://files.example/a.png":       png,
+		"https://files.example/alice.jpg":   jpeg,
+		"https://files.example/drawing.svg": []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+		"https://files.example/big.png":     append(append([]byte{}, png...), make([]byte, quote_picture_maximum)...),
+		"https://files.example/page.html":   []byte("<!DOCTYPE html><html><script>alert(1)</script></html>"),
+	}
+	var asked []string
+	var networks []string
+	saved := quote_picture_fetch
+	quote_picture_fetch = func(ctx context.Context, user *User, network string, address string) ([]byte, error) {
+		asked = append(asked, address)
+		networks = append(networks, network)
+		body, ok := pictures[address]
+		if !ok {
+			return nil, fmt.Errorf("no picture at %s", address)
+		}
+		return body, nil
+	}
+	t.Cleanup(func() { quote_picture_fetch = saved })
+
+	thread := create_test_thread(alice, create_external_app("app1"))
+	fn := sl.NewBuiltin("mochi.url.picture", api_url_picture)
+	picture := func(link, kind string) (sl.Value, error) {
+		return api_url_picture(thread, fn, sl.Tuple{sl.String(link), sl.String(kind)}, nil)
+	}
+	field := func(value sl.Value, key string) sl.Value {
+		dict, ok := value.(*sl.Dict)
+		if !ok {
+			return nil
+		}
+		v, _, _ := dict.Get(sl.String(key))
+		return v
+	}
+
+	value, err := picture("https://mastodon.social/@alice/1", "image")
+	if err != nil || field(value, "type") != sl.String("image/png") || field(value, "body") != sl.Bytes(png) {
+		t.Errorf("post image = %v, %v", value, err)
+	}
+	if len(asked) != 1 || asked[0] != "https://files.example/a.png" || networks[0] != "fediverse" {
+		t.Errorf("asked %v on %v, want the post's own image on the fediverse", asked, networks)
+	}
+	value, err = picture("https://mastodon.social/@alice/1", "avatar")
+	if err != nil || field(value, "type") != sl.String("image/jpeg") || field(value, "body") != sl.Bytes(jpeg) {
+		t.Errorf("author avatar = %v, %v", value, err)
+	}
+	if len(asked) != 2 || asked[1] != "https://files.example/alice.jpg" {
+		t.Errorf("asked %v, want the author's avatar", asked)
+	}
+
+	// A post with no image asks for nothing.
+	if value, err := picture("https://mastodon.social/@alice/2", "image"); err != nil || value != sl.None || len(asked) != 2 {
+		t.Errorf("post with no image = %v, %v, asked %v", value, err, asked)
+	}
+	// What the post names is served only when it is a raster image within the cap.
+	for _, link := range []string{"https://mastodon.social/@alice/3", "https://mastodon.social/@alice/4", "https://mastodon.social/@alice/5"} {
+		if value, err := picture(link, "image"); err != nil || value != sl.None {
+			t.Errorf("%s = type %v, %v, want None", link, field(value, "type"), err)
+		}
+	}
+	// A link that is not a post, and a picture that is neither kind.
+	if value, err := picture("https://example.com/page", "image"); err != nil || value != sl.None {
+		t.Errorf("an unanswered page = %v, %v", value, err)
+	}
+	if _, err := picture("https://mastodon.social/@alice/1", "banner"); err == nil {
+		t.Error("a picture kind other than image or avatar was accepted")
+	}
+}
+
+// TestQuotePictureType: the raster types a browser shows are named by their
+// bytes, an ISO media file by its brand, and anything else is refused.
+func TestQuotePictureType(t *testing.T) {
+	ftyp := func(brands ...string) []byte {
+		box := []byte{0, 0, 0, byte(8 + 4*len(brands) + 4)}
+		box = append(box, "ftyp"...)
+		box = append(box, brands[0]...)
+		box = append(box, 0, 0, 0, 0)
+		for _, brand := range brands[1:] {
+			box = append(box, brand...)
+		}
+		return append(box, make([]byte, 32)...)
+	}
+	cases := []struct {
+		body []byte
+		want string
+	}{
+		{[]byte("\x89PNG\r\n\x1a\n\x00\x00"), "image/png"},
+		{[]byte("\xff\xd8\xff\xe0\x00\x10JFIF"), "image/jpeg"},
+		{[]byte("GIF89a\x01\x00\x01\x00"), "image/gif"},
+		{[]byte("RIFF\x00\x00\x00\x00WEBPVP8 "), "image/webp"},
+		{ftyp("avif", "mif1", "miaf"), "image/avif"},
+		{ftyp("mif1", "heic"), "image/heif"},
+		{ftyp("isom", "mp42"), ""},
+		{[]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`), ""},
+		{[]byte("<!DOCTYPE html><html></html>"), ""},
+		{[]byte("%PDF-1.7"), ""},
+	}
+	for _, c := range cases {
+		if got := quote_picture_type(c.body); got != c.want {
+			t.Errorf("quote_picture_type(%q) = %q, want %q", c.body[:min(len(c.body), 16)], got, c.want)
+		}
+	}
+}
+
+// A quote keeps a picture whose address is https, and one whose address is
+// http only where development allows private addresses, as it keeps the link
+// itself; the readers other callers use stay https only.
+func TestQuoteImageAddresses(t *testing.T) {
+	saved := url_allow_private
+	t.Cleanup(func() { url_allow_private = saved })
+	image := func(address string) any { return map[string]any{"type": "Image", "url": address} }
+	attachment := func(address string) any {
+		return []any{map[string]any{"type": "Document", "mediaType": "image/png", "url": address}}
+	}
+	for _, allow := range []bool{false, true} {
+		url_allow_private = allow
+		cases := []struct {
+			name   string
+			image  any
+			attach any
+			want   string
+		}{
+			{"https image", image("https://files.example/a.png"), nil, "https://files.example/a.png"},
+			{"https attachment", nil, attachment("https://files.example/b.png"), "https://files.example/b.png"},
+			{"http image", image("http://127.0.0.1:9/a.png"), nil, map[bool]string{false: "", true: "http://127.0.0.1:9/a.png"}[allow]},
+			{"http attachment", nil, attachment("http://127.0.0.1:9/b.png"), map[bool]string{false: "", true: "http://127.0.0.1:9/b.png"}[allow]},
+			{"script", image("javascript:alert(1)"), attachment("data:image/png;base64,AA"), ""},
+		}
+		for _, c := range cases {
+			if got := quote_image(c.image, c.attach); got != c.want {
+				t.Errorf("private=%v %s: quote_image = %q, want %q", allow, c.name, got, c.want)
+			}
+		}
+		if got := resolve_icon(image("http://127.0.0.1:9/a.png")); got != "" {
+			t.Errorf("private=%v: resolve_icon kept an http address: %q", allow, got)
+		}
+		if got := resolve_first_url("http://127.0.0.1:9/a"); got != "" {
+			t.Errorf("private=%v: resolve_first_url kept an http address: %q", allow, got)
+		}
 	}
 }

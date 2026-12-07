@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	sl "go.starlark.net/starlark"
 )
 
 func TestParseAcceptLanguage(t *testing.T) {
@@ -296,6 +297,43 @@ func TestUserLanguageValidatesBothStoredPreferences(t *testing.T) {
 
 	if got := user_language(nil); got != "en" {
 		t.Errorf("user_language(nil) = %q, want \"en\"", got)
+	}
+}
+
+// TestLanguageDirectionOfTheShippedLocales is #1074: the direction the shell's
+// init carries - Sorani (ckb) right to left, Kurmanji (ku), written in Latin,
+// not - and the developer pseudo-locale laid out right to left as lib/web's.
+func TestLanguageDirectionOfTheShippedLocales(t *testing.T) {
+	for _, tag := range []string{"ar", "he", "ur", "fa", "yi", "ps", "ckb", "sd", "en-x-pseudo-rtl"} {
+		if got := language_direction(tag); got != "rtl" {
+			t.Errorf("THE POINT: %s is written %s, want rtl", tag, got)
+		}
+	}
+	for _, tag := range []string{"ku", "en", "de-ch", "zh-hant", "ja", "tr", "az", "uz", "sr", "en-x-pseudo", "en-us"} {
+		if got := language_direction(tag); got != "ltr" {
+			t.Errorf("THE POINT: %s is written %s, want ltr", tag, got)
+		}
+	}
+}
+
+// TestAppLanguageResolvesAsCoreDoes is #804/#856: mochi.app.language answers
+// the language core answers the caller in - "auto" or no preference resolving
+// to the language their requests resolved, an anonymous caller's from the
+// request - so a template is written in the caller's language, not "auto" or
+// English.
+func TestAppLanguageResolvesAsCoreDoes(t *testing.T) {
+	fn := sl.NewBuiltin("mochi.app.language", api_app_language)
+	for _, test := range []struct{ language, last, want string }{{"auto", "de", "de"}, {"", "fr", "fr"}, {"pt-br", "de", "pt-br"}} {
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("user", &User{UID: "u", Preferences: map[string]string{"language": test.language, "last_language": test.last}})
+		if got, err := api_app_language(thread, fn, nil, nil); err != nil || got != sl.String(test.want) {
+			t.Errorf("THE POINT: language %q, last %q answered %v, %v; want %q", test.language, test.last, got, err, test.want)
+		}
+	}
+	anonymous := &sl.Thread{Name: "test"}
+	anonymous.SetLocal("language", "es")
+	if got, _ := api_app_language(anonymous, fn, nil, nil); got != sl.String("es") {
+		t.Errorf("an anonymous caller's request language answered %v", got)
 	}
 }
 

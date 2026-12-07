@@ -73,19 +73,71 @@ func TestCommitFireRefusesPastTheDepthCap(t *testing.T) {
 	// At and below the cap the call proceeds. The app is not installed here, so
 	// commit_hook_fire resolves nothing and returns - the point is that it is
 	// not the DEPTH that stopped it.
-	for _, depth := range []any{nil, 1, commit_hook_depth_maximum} {
+	for _, depth := range []any{nil, 1, starlark_depth_maximum} {
 		if err := at(depth); err != nil {
 			t.Errorf("depth %v was refused: %v", depth, err)
 		}
 	}
 
 	// Past it, refused.
-	err := at(commit_hook_depth_maximum + 1)
+	err := at(starlark_depth_maximum + 1)
 	if err == nil {
 		t.Fatal("a call past the depth cap was allowed")
 	}
 	if !strings.Contains(err.Error(), "maximum commit hook depth") {
 		t.Errorf("refused with %q, want the depth error", err)
+	}
+}
+
+// TestCommitFireFollowsTheStorageAccount: the write a fire follows went to
+// principal_storage, so the hook is logged and run for that account. For a
+// signed-in visitor on a domain route the handler ran against the visitor's
+// database, where the row does not exist; for an anonymous request to a public
+// action the fire failed after the write had committed.
+func TestCommitFireFollowsTheStorageAccount(t *testing.T) {
+	provider, _ := service_test_apps(t)
+	provider.internal.Commit.Function = "function_hooked"
+	setup_users_test_schema()
+	users := db_open("db/users.db")
+	for _, uid := range []string{"visitor", "owner"} {
+		users.exec("insert into users (uid, username) values (?, ?)", uid, uid+"@example.com")
+		users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, ?, 'person', ?)", "entity-"+uid, "print"+uid, uid, uid)
+	}
+	visitor, owner := user_by_uid("visitor"), user_by_uid("owner")
+	if visitor == nil || owner == nil {
+		t.Fatal("CONTROL: the test accounts do not resolve")
+	}
+	fn := sl.NewBuiltin("mochi.db.commit.fire", nil)
+	args := []sl.Tuple{
+		{sl.String("table"), sl.String("posts")},
+		{sl.String("kind"), sl.String("insert")},
+		{sl.String("row_uid"), sl.String("abc")},
+	}
+
+	site := create_test_thread(visitor, provider)
+	site.SetLocal("owner", owner)
+	site.SetLocal("action", &Action{domain: &DomainInfo{route: &DomainRouteInfo{context: "site"}}, definition: &AppAction{Site: true}})
+	if _, err := api_commit_fire(site, fn, nil, args); err != nil {
+		t.Fatalf("a site action's fire failed: %v", err)
+	}
+	if !service_test_database(owner, provider) {
+		t.Error("THE POINT: the hook did not run against the owner's database, which the site action wrote")
+	}
+	if service_test_database(visitor, provider) {
+		t.Error("THE POINT: the hook ran against the visitor's database")
+	}
+
+	anonymous := &sl.Thread{Name: "test"}
+	anonymous.SetLocal("app", provider)
+	anonymous.SetLocal("owner", owner)
+	if _, err := api_commit_fire(anonymous, fn, nil, args); err != nil {
+		t.Errorf("THE POINT: an anonymous request's fire failed after its write had committed: %v", err)
+	}
+
+	nobody := &sl.Thread{Name: "test"}
+	nobody.SetLocal("app", provider)
+	if _, err := api_commit_fire(nobody, fn, nil, args); err == nil {
+		t.Error("a fire with no storage account at all was accepted")
 	}
 }
 
@@ -95,9 +147,9 @@ func TestCommitFireRefusesPastTheDepthCap(t *testing.T) {
 func TestCommitDepthCapProtectsTheSlotPool(t *testing.T) {
 	// Compared against the constant rather than a copy of its value, so moving
 	// the default cannot leave this assertion measuring a stale number.
-	if commit_hook_depth_maximum >= starlark_concurrency_default {
-		t.Errorf("commit_hook_depth_maximum is %d, at or above the default slot count of %d - the guard cannot prevent slot exhaustion",
-			commit_hook_depth_maximum, starlark_concurrency_default)
+	if starlark_depth_maximum >= starlark_concurrency_default {
+		t.Errorf("starlark_depth_maximum is %d, at or above the default slot count of %d - the guard cannot prevent slot exhaustion",
+			starlark_depth_maximum, starlark_concurrency_default)
 	}
 }
 
@@ -121,7 +173,7 @@ func TestCommitDepthReachesTheNestedThread(t *testing.T) {
 	if !strings.Contains(fire, `t.Local("depth")`) {
 		t.Error("api_commit_fire does not read the inherited depth")
 	}
-	if !strings.Contains(fire, "commit_hook_depth_maximum") {
+	if !strings.Contains(fire, "starlark_depth_maximum") {
 		t.Error("api_commit_fire does not check the depth cap")
 	}
 

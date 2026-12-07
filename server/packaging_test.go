@@ -577,13 +577,17 @@ func TestDeployScriptNamesNoRetiredHost(t *testing.T) {
 // version; the generation time is its second argument.
 func TestManifestsCarryGenerationTimeAndPlatform(t *testing.T) {
 	out := packaging_dry(t, "release-publish")
-	for _, platform := range []string{"rpm", "macos", "docker"} {
+	for _, platform := range []string{"rpm", "docker"} {
 		if !regexp.MustCompile(`"generated": \d+, "platform": "` + platform + `", "tracks"`).MatchString(out) {
 			t.Errorf("the %s manifest carries no generation time or platform", platform)
 		}
 	}
-	if !strings.Contains(out, `"generated": %s, "platform": "windows", "tracks"`) {
-		t.Errorf("the windows manifest carries no generation time or platform")
+	// The Windows and macOS manifests list each installer's size and digest,
+	// so printf writes them, taking the generation time as an argument.
+	for _, platform := range []string{"windows", "macos"} {
+		if !strings.Contains(out, `"generated": %s, "platform": "`+platform+`", "tracks"`) {
+			t.Errorf("the %s manifest carries no generation time or platform", platform)
+		}
 	}
 	times := map[string]bool{}
 	for _, match := range regexp.MustCompile(`"generated": (\d+)`).FindAllStringSubmatch(out, -1) {
@@ -602,8 +606,8 @@ func TestManifestsCarryGenerationTimeAndPlatform(t *testing.T) {
 		t.Errorf("the manifests of one publish disagree on the generation time: %v", times)
 	}
 	for value := range times {
-		if !strings.Contains(out, "'"+value+"' '") {
-			t.Errorf("the windows manifest is not stamped with the same generation time %s", value)
+		if strings.Count(out, "'"+value+"' '") < 2 {
+			t.Errorf("the windows and macos manifests are not both stamped with the same generation time %s", value)
 		}
 	}
 }

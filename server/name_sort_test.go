@@ -75,10 +75,10 @@ func TestQueriesDoNotSortByName(t *testing.T) {
 // case-folded one rather than SQLite's byte order.
 func TestDirectorySortFoldsCaseAndAccents(t *testing.T) {
 	ds := []map[string]any{
-		{"id": "e1", "name": "Zurich", "created": int64(10)},
-		{"id": "e2", "name": "ana", "created": int64(20)},
-		{"id": "e3", "name": "Ávila", "created": int64(30)},
-		{"id": "e4", "name": "Bogotá", "created": int64(40)},
+		{"entity": "e1", "name": "Zurich", "created": int64(10), "first": int64(10)},
+		{"entity": "e2", "name": "ana", "created": int64(20), "first": int64(20)},
+		{"entity": "e3", "name": "Ávila", "created": int64(30), "first": int64(30)},
+		{"entity": "e4", "name": "Bogotá", "created": int64(40), "first": int64(40)},
 	}
 	directory_sort(ds)
 
@@ -94,38 +94,29 @@ func TestDirectorySortFoldsCaseAndAccents(t *testing.T) {
 	}
 }
 
-// Equal names are ordered oldest first, so an impersonator registering the
-// same name later cannot sort above the original. This is the tie-break
-// apps/people already applied for itself; doing it here gives it to every
-// caller, including the ones that truncate.
+// Equal names are ordered first seen here first, so an impersonator
+// registering the same name later cannot sort above the original - even one
+// whose host signs the earliest created there is: created is the publisher's
+// to choose, first-seen this node's own. Entities first seen together fall
+// back on created. This is the tie-break apps/people already applied for
+// itself; doing it here gives it to every caller, including the ones that
+// truncate.
 func TestDirectorySortPutsTheOlderDuplicateFirst(t *testing.T) {
 	ds := []map[string]any{
-		{"id": "impostor", "name": "Alistair", "created": int64(900)},
-		{"id": "original", "name": "alistair", "created": int64(100)},
+		{"entity": "impostor", "name": "Alistair", "created": int64(1), "first": int64(900)},
+		{"entity": "original", "name": "alistair", "created": int64(100), "first": int64(100)},
 	}
 	directory_sort(ds)
-
-	if ds[0]["id"] != "original" {
-		t.Errorf("first entry is %q, want the older \"original\": a later registration of the same name must not sort above it", ds[0]["id"])
+	if ds[0]["entity"] != "original" {
+		t.Errorf("THE POINT: first entry is %q, want \"original\", seen here first: a later registration claiming an earlier created must not sort above it", ds[0]["entity"])
 	}
-}
 
-// sl_encode hands numbers back in whatever shape the driver produced, so the
-// tie-break must not silently read every created stamp as zero.
-func TestDirectorySortReadsEveryNumericShape(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		value any
-	}{
-		{"int64", int64(7)},
-		{"int", 7},
-		{"float64", float64(7)},
-	} {
-		if got := created_of(map[string]any{"created": c.value}); got != 7 {
-			t.Errorf("created_of(%s) = %d, want 7", c.name, got)
-		}
+	together := []map[string]any{
+		{"entity": "later", "name": "Alistair", "created": int64(900), "first": int64(500)},
+		{"entity": "earlier", "name": "alistair", "created": int64(100), "first": int64(500)},
 	}
-	if got := created_of(map[string]any{}); got != 0 {
-		t.Errorf("created_of(missing) = %d, want 0", got)
+	directory_sort(together)
+	if together[0]["entity"] != "earlier" {
+		t.Errorf("entities first seen together sort %q first, want the one created earlier", together[0]["entity"])
 	}
 }

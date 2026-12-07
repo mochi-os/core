@@ -7,9 +7,9 @@
 // Operator-customisable Markdown documents (server rules, terms and
 // conditions, privacy notice). Bundled defaults live in core/server/documents/
 // and are embedded into the binary; operator overrides are stored in
-// db/settings.db.documents keyed by (name, language). The resolver applies
-// a four-step fallback chain (override → bundled, language → en) and
-// renders {{operator.*}} and {{server.host}} placeholders at read time.
+// db/settings.db.documents keyed by (name, language). The resolver walks the
+// language fallback chain labels use (override then bundled at each step,
+// ending at en) and renders the {{operator.*}} placeholders at read time.
 
 package main
 
@@ -30,7 +30,7 @@ var documents_fs embed.FS
 var document_names = []string{"rules", "terms", "privacy"}
 
 // document_get returns the body that would be served for (name, language).
-// Applies the four-step fallback chain and template interpolation.
+// Applies the language fallback chain and template interpolation.
 func document_get(name, language string) string {
 	if !document_name_valid(name) {
 		return ""
@@ -52,23 +52,21 @@ func document_name_valid(name string) bool {
 	return false
 }
 
-// document_lookup returns the raw (un-rendered) body via the four-step
-// fallback chain: operator override in language, bundled default in language,
-// operator override in en, bundled default in en. Returns "" if nothing is
-// found (which shouldn't happen — bundled en is always shipped).
+// document_lookup returns the raw (un-rendered) body for the first language
+// of language_fallbacks(language) that has one, trying the operator override
+// then the bundled default at each step, so a regional variant (de-ch, es-ar,
+// nn) reads its parent's document as it reads its parent's labels. Returns ""
+// if nothing is found (which shouldn't happen - bundled en is always shipped).
 func document_lookup(name, language string) string {
-	if language != "" && language != "en" {
-		if body := document_override(name, language); body != "" {
+	for _, candidate := range language_fallbacks(language) {
+		if body := document_override(name, candidate); body != "" {
 			return body
 		}
-		if body := document_bundled(name, language); body != "" {
+		if body := document_bundled(name, candidate); body != "" {
 			return body
 		}
 	}
-	if body := document_override(name, "en"); body != "" {
-		return body
-	}
-	return document_bundled(name, "en")
+	return ""
 }
 
 // document_override reads an operator override from db/settings.db. Returns

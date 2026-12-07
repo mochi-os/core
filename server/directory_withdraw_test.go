@@ -39,11 +39,13 @@ func create_test_directory_db(t *testing.T) {
 	users.exec("create table entities (id text not null primary key, private text not null, fingerprint text not null, user text not null, parent text not null default '', class text not null, name text not null, privacy text not null default 'public', data text not null default '', published integer not null default 0)")
 
 	db := db_open("db/directory.db")
-	db.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	db.exec(entries_schema)
 	db.exec(withdrawals_schema)
+	db.exec(tombstones_schema)
 
 	previous_id := net_id
-	net_id = "12D3KooWDirectoryWithdrawTestPeer"
+	// Shaped as a peer id, as entry_store checks a row's peer is.
+	net_id = "12D3KooWDirectoryWithdrawTestPeerAAAAAAAAAAAAAAAAAAA"
 	t.Cleanup(func() { net_id = previous_id })
 }
 
@@ -172,7 +174,7 @@ func TestEntryStoreRefusesForeignRowForLocalEntity(t *testing.T) {
 	users.exec("insert into users (uid, username) values ('u-own', 'own@example.com')")
 	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'u-own', 'person', 'Owned')", owned, fingerprint(owned))
 
-	foreign := withdraw_test_row_for(t, owned, key, "12D3KooWSomeForeignClonePeer")
+	foreign := withdraw_test_row_for(t, owned, key, "12D3KooWSomeForeignCopyPeerAAAAAAAAAAAAAAAAAAAAAAAAA")
 	if entry_store(foreign, "test") {
 		t.Error("foreign row for a locally-owned entity must be refused")
 	}
@@ -258,7 +260,7 @@ func TestEntryStoreIgnoresUnsignedForeignRow(t *testing.T) {
 	users.exec("insert into entities (id, private, fingerprint, user, class, name) values (?, '', ?, 'u-own', 'person', 'Owned')", owned, fingerprint(owned))
 
 	foreign := withdraw_test_row_unsigned(owned)
-	foreign.Peer = "12D3KooWSomeForeignClonePeer"
+	foreign.Peer = "12D3KooWSomeForeignCopyPeerAAAAAAAAAAAAAAAAAAAAAAAAA"
 	if entry_store(foreign, "push") {
 		t.Error("unsigned foreign row must not be stored")
 	}
@@ -273,7 +275,7 @@ func TestEntryStoreVerifiesBeforeSideEffects(t *testing.T) {
 		t.Fatalf("read directory.go: %v", err)
 	}
 	body := string(source)
-	body = body[strings.Index(body, "func entry_store("):]
+	body = body[strings.Index(body, "func entry_keep("):]
 	body = body[:strings.Index(body, "\n}\n")]
 
 	verify := strings.Index(body, "if !entry_verify(en)")
@@ -1189,12 +1191,17 @@ func TestEntryDeleteSelfRemovesTheQueuedPublishFirst(t *testing.T) {
 	directory := db_open("db/directory.db")
 	directory.exec("alter table withdrawals rename to aside")
 	db_open("db/users.db").exec("update entities set privacy='private' where id=?", e.ID)
+	// The failed transaction is logged, not raised: the sweep and the pubsub
+	// loop withdraw rows too, where a panic would end the server.
 	stopped := func() (stopped bool) {
 		defer func() { stopped = recover() != nil }()
 		entry_delete_self(e.ID)
 		return false
 	}()
-	if !stopped {
+	if stopped {
+		t.Fatal("a withdrawal that could not be recorded raised")
+	}
+	if n := directory.integer("select count(*) from aside where entity=?", e.ID); n != 0 {
 		t.Fatal("CONTROL: the withdrawal was recorded with no table to record it in")
 	}
 	if n := withdrawals_test_queued(queue, e.ID); n != 0 {

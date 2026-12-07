@@ -12,6 +12,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -238,5 +240,52 @@ func TestAiClaudeRequestSetsEffortOnlyForTheDefault(t *testing.T) {
 	named := ai_claude_request("claude-sonnet-4-5-20250929", "hello", 100)
 	if _, ok := named["output_config"]; ok {
 		t.Errorf("a named model's request carries output_config %v, want none", named["output_config"])
+	}
+}
+
+// TestAiConfigureStandin: a development server names a stand-in for the AI
+// providers, [development] ai, and each provider's call reaches that server at
+// the provider's own path, with the account's key, in the provider's shape, so
+// a test run asks no provider; a server that names none asks the providers.
+func TestAiConfigureStandin(t *testing.T) {
+	previous := ai_endpoints
+	defer func() { ai_endpoints = previous }()
+
+	asked := map[string]string{}
+	standin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/messages":
+			asked["claude"] = r.Header.Get("x-api-key")
+			w.Write([]byte(`{"content":[{"type":"text","text":"from the stand-in"}]}`))
+		case "/v1/chat/completions":
+			asked["openai"] = r.Header.Get("Authorization")
+			w.Write([]byte(`{"choices":[{"message":{"content":"from the stand-in"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer standin.Close()
+
+	ai_configure()
+	if ai_endpoints["claude"] != ai_public["claude"] || ai_endpoints["openai"] != ai_public["openai"] {
+		t.Fatalf("no configuration: the endpoints are %v, want the providers'", ai_endpoints)
+	}
+
+	t.Setenv("MOCHI_DEVELOPMENT_AI", standin.URL+"/")
+	ai_configure()
+	if got := ai_call_claude("claude-key", "m", "p", 10); got.status != 200 || got.text != "from the stand-in" {
+		t.Errorf("THE POINT: a Claude call with [development] ai set answered %+v, not the stand-in's text", got)
+	}
+	if got := ai_call_openai("openai-key", "m", "p", 10); got.status != 200 || got.text != "from the stand-in" {
+		t.Errorf("THE POINT: an OpenAI call with [development] ai set answered %+v, not the stand-in's text", got)
+	}
+	if asked["claude"] != "claude-key" || asked["openai"] != "Bearer openai-key" {
+		t.Errorf("the stand-in was asked with %v, want each account's own key", asked)
+	}
+
+	t.Setenv("MOCHI_DEVELOPMENT_AI", "")
+	ai_configure()
+	if ai_endpoints["claude"] != ai_public["claude"] {
+		t.Fatalf("an empty [development] ai gave the endpoints %v, want the providers'", ai_endpoints)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -54,7 +55,6 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/capability"
 	"github.com/go-git/go-git/v5/plumbing/protocol/packp/sideband"
-	"github.com/go-git/go-git/v5/plumbing/revlist"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/server"
@@ -62,6 +62,7 @@ import (
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 	"github.com/go-git/go-git/v5/utils/merkletrie"
+	"github.com/go-git/go-git/v5/utils/merkletrie/noder"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
 	"golang.org/x/text/cases"
@@ -71,8 +72,6 @@ import (
 var api_git = sls.FromStringDict(sl.String("mochi.git"), sl.StringDict{
 	"init":     sl.NewBuiltin("mochi.git.init", api_git_init),
 	"delete":   sl.NewBuiltin("mochi.git.delete", api_git_delete),
-	"path":     sl.NewBuiltin("mochi.git.path", api_git_path),
-	"size":     sl.NewBuiltin("mochi.git.size", api_git_size),
 	"refs":     sl.NewBuiltin("mochi.git.refs", api_git_refs),
 	"branches": sl.NewBuiltin("mochi.git.branches", api_git_branches),
 	"tags":     sl.NewBuiltin("mochi.git.tags", api_git_tags),
@@ -103,6 +102,7 @@ var api_git = sls.FromStringDict(sl.String("mochi.git"), sl.StringDict{
 	"blob": sls.FromStringDict(sl.String("mochi.git.blob"), sl.StringDict{
 		"content": sl.NewBuiltin("mochi.git.blob.content", api_git_blob_content),
 		"get":     sl.NewBuiltin("mochi.git.blob.get", api_git_blob_get),
+		"write":   sl.NewBuiltin("mochi.git.blob.write", api_git_blob_write),
 	}),
 	"diff": &git_diff_module{},
 	"merge": sls.FromStringDict(sl.String("mochi.git.merge"), sl.StringDict{
@@ -132,14 +132,14 @@ func (l *git_loader) Load(ep *transport.Endpoint) (storer.Storer, error) {
 		return nil, transport.ErrRepositoryNotFound
 	}
 	wrapped := &git_storage{
-		Storer: filesystem.NewStorageWithOptions(fs, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: l.keep}),
+		Storer: filesystem.NewStorageWithOptions(fs, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: l.keep, LargeObjectThreshold: git_held_maximum}),
 		meter:  git_meter{remaining: l.budget, metered: l.budget > 0},
 		path:   ep.Path,
 	}
 	// The staging store makes its folders through git_live as the repository
 	// does, so a push across its owner's purge does not lay them again.
 	if l.staging != "" {
-		wrapped.staging = filesystem.NewStorage(git_live{Filesystem: osfs.New(l.staging)}, cache.NewObjectLRUDefault())
+		wrapped.staging = filesystem.NewStorageWithOptions(git_live{Filesystem: osfs.New(l.staging)}, cache.NewObjectLRUDefault(), filesystem.Options{LargeObjectThreshold: git_held_maximum})
 	}
 	return wrapped, nil
 }
@@ -347,10 +347,10 @@ func (r *git_refusal) Error() string {
 // git_object_maximum is the largest single object a push may add.
 //
 // A whole object's size is in its pack entry's header, and git_index refuses
-// it there, before it is inflated. A delta's size is known only once go-git's
-// parser has resolved it, in memory, so for a delta the limit bounds the
-// repository rather than the memory the parse takes; and a push stored object
-// by object (git_loosen) is charged for each object only once it is inflated.
+// it there, before it is inflated; a delta's, in the first bytes of its
+// content, which git_index reads in the same pass (git_delta_maximum). A push
+// stored object by object (git_loosen) is charged for each object only once
+// it is inflated, but only a pack git_index has scanned whole reaches it.
 // Metering that parse earlier is not available to this package: go-git's
 // parser streams an object straight to disk only for a storage satisfying its
 // `lazyObjectWriter`, whose header-callback result type
@@ -359,6 +359,57 @@ func (r *git_refusal) Error() string {
 // the identical underlying signature, does not either. Verified by assertion
 // against go-git v5.19.2, not inferred.
 const git_object_maximum int64 = 2 << 30 // 2GB
+
+// git_delta_maximum is the largest object a pushed delta may make, the largest
+// base it may apply to and the most instructions it may carry. go-git's parse
+// resolves a delta in memory - its instructions, its base and what it makes,
+// beside a cache of up to 96 MiB of resolved bases - so one delta costs about
+// three times this: some 400 MiB, against the 2 GiB a whole object may already
+// take in the same parse. It is over the 100 MB at which GitHub refuses a
+// file, so a repository GitHub holds pushes here, and git itself makes no
+// delta of a file over its own 512 MiB core.bigFileThreshold.
+const git_delta_maximum int64 = 128 << 20 // 128MB
+
+// git_delta_sizes keeps the first bytes of a delta as it is inflated, which
+// say the size of the object it applies to and of the object it makes, and
+// throws the rest away.
+type git_delta_sizes struct {
+	head []byte
+}
+
+// git_delta_head is the most the two sizes take: ten bytes each, seven bits a
+// byte, as any 64-bit size needs.
+const git_delta_head = 20
+
+func (d *git_delta_sizes) Write(p []byte) (int, error) {
+	if room := git_delta_head - len(d.head); room > 0 {
+		d.head = append(d.head, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// sizes reads the base's size and the result's, each a little-endian base-128
+// number as git writes them, and whether both were there.
+func (d *git_delta_sizes) sizes() (base, result uint64, ok bool) {
+	rest := d.head
+	read := func() (uint64, bool) {
+		var size uint64
+		for i := 0; i < git_delta_head/2 && len(rest) > 0; i++ {
+			b := rest[0]
+			rest = rest[1:]
+			size |= uint64(b&0x7f) << (7 * i)
+			if b&0x80 == 0 {
+				return size, true
+			}
+		}
+		return 0, false
+	}
+	if base, ok = read(); !ok {
+		return 0, 0, false
+	}
+	result, ok = read()
+	return base, result, ok
+}
 
 // git_push_maximum is the largest receive-pack body accepted, whatever the
 // pusher's quota says. Without it the body limit IS the quota - up to
@@ -482,8 +533,15 @@ func git_open(owner *User, app *App, entity string) (*git.Repository, error) {
 // walk, a fetch or a clone. A kept pack is one file position, so the store
 // serves one goroutine at a time (git_serial for the pack encoder's).
 func git_kept(path string) *filesystem.Storage {
-	return filesystem.NewStorageWithOptions(git_live{Filesystem: osfs.New(path)}, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: true})
+	return filesystem.NewStorageWithOptions(git_live{Filesystem: osfs.New(path)}, cache.NewObjectLRUDefault(), filesystem.Options{KeepDescriptors: true, LargeObjectThreshold: git_held_maximum})
 }
+
+// git_held_maximum is the largest object a store reads whole into memory when
+// it is looked up or read; a larger one is streamed from its file. Without it
+// go-git read a loose object whole when it was looked up, and inflated a
+// packed one whole before its first byte was returned: reading 8 KB of a
+// pushed 2 GB file to see whether it was text cost 2 GB, per request.
+const git_held_maximum int64 = 1 << 20 // 1MB
 
 // git_close releases the pack files a store opened by git_open, git_kept or a
 // keeping git_loader holds. Each opener's caller defers it: a descriptor left
@@ -573,9 +631,10 @@ func git_can_write(t *sl.Thread, owner *User, app *App, entity string) bool {
 // "*" read grant - holds repository/<entity> read or write: a write grant
 // carries read, and a collaborator is given write alone. Unlike git_can_write
 // it does not fail closed on a missing identity, so anonymous read of public
-// repositories survives. It cannot see that core runs a `public: true` action
-// as the entity OWNER and a service call as the CALLING user; refusing those is
-// the app's job.
+// repositories survives: an anonymous caller has no identity, even in a
+// `public: true` action that runs on the owner's storage, and passes only on a
+// "*" grant. A service call carries the calling user. A P2P event runs as the
+// entity's owner, so an app answering one checks its verified sender itself.
 func git_can_read(t *sl.Thread, owner *User, app *App, entity string) bool {
 	if owner == nil || app == nil || entity == "" {
 		return false
@@ -636,6 +695,10 @@ func git_init(owner *User, app *App, entity string) error {
 	return repo.Storer.SetReference(head)
 }
 
+// git_default_branches are the branches a repository's default is looked for
+// among, in order: the one git_init points HEAD at, then git's older default.
+var git_default_branches = []string{"main", "master"}
+
 // git_head_settle points an unresolvable HEAD at a branch that now exists.
 // git_init leaves HEAD symbolic to refs/heads/main so the first push lands as
 // main, which holds only when the client's branch IS main: push master and the
@@ -646,7 +709,13 @@ func git_init(owner *User, app *App, entity string) error {
 // retarget it, and an owner's explicit default must stick. The repository is
 // opened through git_live (git_kept), so a settle across the owner's purge
 // writes no HEAD into a repository being removed.
-func git_head_settle(path string) {
+//
+// The branch is the first that exists of git_default_branches, then of the
+// branches commands pushed, in the order the push named them - the client's
+// own first branch - and only then the first branch listed. Taking the first
+// listed alone settled `git push --all` of bugfix-1, develop and master on
+// bugfix-1.
+func git_head_settle(path string, commands []*packp.Command) {
 	storage := git_kept(path)
 	defer git_close(storage)
 	repo, err := git.Open(storage, nil)
@@ -656,99 +725,42 @@ func git_head_settle(path string) {
 	if _, err := repo.Head(); err == nil {
 		return
 	}
-	branches, err := repo.Branches()
-	if err != nil {
-		return
+	var preferred []plumbing.ReferenceName
+	for _, name := range git_default_branches {
+		preferred = append(preferred, plumbing.NewBranchReferenceName(name))
 	}
-	defer branches.Close()
-	var chosen *plumbing.Reference
-	branches.ForEach(func(r *plumbing.Reference) error {
-		// main wins when the push carried it, so a repository that gets both
-		// main and a topic branch at once settles where git_init intended.
-		if chosen == nil || r.Name() == plumbing.NewBranchReferenceName("main") {
-			chosen = r
+	for _, command := range commands {
+		if command.Name.IsBranch() && command.Action() != packp.Delete {
+			preferred = append(preferred, command.Name)
 		}
-		return nil
-	})
-	if chosen == nil {
+	}
+	var chosen plumbing.ReferenceName
+	for _, name := range preferred {
+		if _, err := repo.Reference(name, true); err == nil {
+			chosen = name
+			break
+		}
+	}
+	if chosen == "" {
+		branches, err := repo.Branches()
+		if err != nil {
+			return
+		}
+		branches.ForEach(func(r *plumbing.Reference) error {
+			if chosen == "" {
+				chosen = r.Name()
+			}
+			return nil
+		})
+		branches.Close()
+	}
+	if chosen == "" {
 		return
 	}
-	head := plumbing.NewSymbolicReference(plumbing.HEAD, chosen.Name())
+	head := plumbing.NewSymbolicReference(plumbing.HEAD, chosen)
 	if err := repo.Storer.SetReference(head); err != nil {
 		info("git_head_settle: %s: %v", path, err)
 	}
-}
-
-// git_placeholder_sweep restores repositories created before git_init stopped
-// manufacturing a placeholder commit, so a first push is not refused as
-// unrelated history. Runs once at startup. The glob spans every app directory
-// because app.id is the app's entity id on a published install, not the app's
-// name. Each repository is opened through git_live (git_kept), so one whose
-// owner is purged meanwhile is not written to.
-func git_placeholder_sweep() {
-	candidates, err := filepath.Glob(filepath.Join(data_dir, "users", "*", "*", "*"))
-	if err != nil {
-		return
-	}
-	swept := 0
-	for _, path := range candidates {
-		if !file_exists(filepath.Join(path, "HEAD")) {
-			continue
-		}
-		if git_placeholder_clear(path) {
-			swept++
-		}
-	}
-	if swept > 0 {
-		info("git: returned %d repository/repositories holding only the old placeholder commit to empty", swept)
-	}
-}
-
-// git_placeholder_clear removes the placeholder commit's main from the
-// repository at path when that is the only reference it holds, and reports
-// whether it did.
-func git_placeholder_clear(path string) bool {
-	const empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-	storage := git_kept(path)
-	defer git_close(storage)
-	repo, err := git.Open(storage, nil)
-	if err != nil {
-		return false
-	}
-	refs, err := repo.References()
-	if err != nil {
-		return false
-	}
-	var only *plumbing.Reference
-	count := 0
-	refs.ForEach(func(r *plumbing.Reference) error {
-		if r.Type() == plumbing.HashReference {
-			count++
-			only = r
-		}
-		return nil
-	})
-	if count != 1 || only == nil || only.Name() != plumbing.NewBranchReferenceName("main") {
-		return false
-	}
-	commit, err := repo.CommitObject(only.Hash())
-	if err != nil {
-		return false
-	}
-	if commit.NumParents() != 0 || commit.TreeHash.String() != empty_tree ||
-		strings.TrimSpace(commit.Message) != "Initial commit" ||
-		commit.Author.Name != "Mochi" || commit.Author.Email != "mochi@localhost" {
-		return false
-	}
-	if err := repo.Storer.RemoveReference(only.Name()); err != nil {
-		if errors.Is(err, error_user_absent) {
-			info("git: placeholder ref in %q left: its owner was removed", path)
-		} else {
-			warn("git: unable to remove placeholder ref in %q: %v", path, err)
-		}
-		return false
-	}
-	return true
 }
 
 // Delete a repository
@@ -756,29 +768,16 @@ func git_delete(owner *User, app *App, entity string) error {
 	path := git_repo_path(owner, app, entity)
 	// Under the owner's push lock, which a tag pack holds (git_tags_pack): a
 	// repository removed under a pack was recreated by it, holding only a
-	// packed-refs.
+	// packed-refs. And under the repository's own, which a repack holds for
+	// its run: one removed under a repack was laid again by the pack it
+	// closed, holding the names of every object its owner deleted.
 	lock := git_push_lock(owner.UID)
 	lock.Lock()
 	defer lock.Unlock()
+	repository := git_repository_lock(path)
+	repository.Lock()
+	defer repository.Unlock()
 	return os.RemoveAll(path)
-}
-
-// Get repository size in bytes
-func git_size(owner *User, app *App, entity string) (int64, error) {
-	path := git_repo_path(owner, app, entity)
-	var size int64
-
-	err := filepath.Walk(path, func(_ string, information os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !information.IsDir() {
-			size += information.Size()
-		}
-		return nil
-	})
-
-	return size, err
 }
 
 // git_branch_reference builds refs/heads/<name> and validates it before any
@@ -802,14 +801,25 @@ func git_tag_reference(name string) (plumbing.ReferenceName, error) {
 	return reference, nil
 }
 
-// git_update_branch points branch at hash, but only while the branch still
-// holds expected. A merge does tree work after resolving its target, so an
-// unconditional SetReference would silently discard a push that landed
+// git_update_branch points branch at hash, but only while the branch exists
+// and still holds expected. A merge does tree work after resolving its target,
+// so an unconditional SetReference would silently discard a push that landed
 // meanwhile; CheckAndSetReference returns storage.ErrReferenceHasChanged
-// instead.
-func git_update_branch(repo *git.Repository, branch string, expected plumbing.Hash, hash plumbing.Hash) error {
+// instead. go-git's compare creates the branch's file before it reads it, and
+// a branch that does not exist was left an empty file every reference listing
+// then fails on, so the branch is read first, under the owner's push lock that
+// a push and a branch's creation and deletion hold as well.
+func git_update_branch(repo *git.Repository, account, branch string, expected plumbing.Hash, hash plumbing.Hash) error {
 	name, err := git_branch_reference(branch)
 	if err != nil {
+		return err
+	}
+	lock := git_push_lock(account)
+	lock.Lock()
+	defer lock.Unlock()
+	if _, err := repo.Storer.Reference(name); errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return fmt.Errorf("branch %q does not exist", branch)
+	} else if err != nil {
 		return err
 	}
 	err = repo.Storer.CheckAndSetReference(
@@ -1014,7 +1024,7 @@ func git_resolve_ref(repo *git.Repository, ref string) (*plumbing.Hash, error) {
 		}
 		// HEAD might point to a non-existent branch (e.g., master when main was pushed)
 		// Try common default branch names
-		for _, branch := range []string{"main", "master"} {
+		for _, branch := range git_default_branches {
 			branch_ref, err := repo.Reference(plumbing.NewBranchReferenceName(branch), true)
 			if err == nil {
 				hash := branch_ref.Hash()
@@ -1052,15 +1062,28 @@ func git_resolve_ref(repo *git.Repository, ref string) (*plumbing.Hash, error) {
 		}
 	}
 
-	// Try as a commit hash
-	if len(ref) >= 4 {
-		hash := plumbing.NewHash(ref)
-		if !hash.IsZero() {
-			return &hash, nil
-		}
+	// A full object name the repository holds. plumbing.NewHash decodes as
+	// many leading hex pairs as it finds and fills the rest with zeros, so
+	// any name opening with two hex digits - "develop", "deploy", a short
+	// SHA - became a hash of nothing, and a branch created from one named an
+	// object no clone could fetch.
+	if hash, ok := git_object_name(ref); ok && repo.Storer.HasEncodedObject(hash) == nil {
+		return &hash, nil
 	}
 
 	return nil, fmt.Errorf("cannot resolve ref %q", ref)
+}
+
+// git_object_name reads text as a whole object name: forty hexadecimal digits.
+func git_object_name(text string) (plumbing.Hash, bool) {
+	var hash plumbing.Hash
+	if len(text) != 2*len(hash) {
+		return hash, false
+	}
+	if _, err := hex.Decode(hash[:], []byte(text)); err != nil {
+		return hash, false
+	}
+	return hash, true
 }
 
 // mochi.git.init(entity) -> bool: Initialize a bare git repository
@@ -1125,65 +1148,6 @@ func api_git_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 
 	return sl.True, nil
-}
-
-// mochi.git.path(entity) -> string: Get the filesystem path to a repository
-func api_git_path(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if len(args) != 1 {
-		return sl_error(fn, "syntax: <entity: string>")
-	}
-
-	entity, ok := sl.AsString(args[0])
-	if !ok || !valid(entity, "entity") {
-		return sl_error(fn, "invalid entity")
-	}
-
-	owner := principal_owner(t)
-	app := principal_app(t)
-	if owner == nil {
-		return sl_error(fn, "no owner")
-	}
-	if app == nil {
-		return sl_error(fn, "no app")
-	}
-
-	if !git_can_read(t, owner, app, entity) {
-		return sl_error(fn, "permission denied: repository read required to read a repository path")
-	}
-
-	return sl.String(git_repo_path(owner, app, entity)), nil
-}
-
-// mochi.git.size(entity) -> int: Get repository size in bytes
-func api_git_size(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if len(args) != 1 {
-		return sl_error(fn, "syntax: <entity: string>")
-	}
-
-	entity, ok := sl.AsString(args[0])
-	if !ok || !valid(entity, "entity") {
-		return sl_error(fn, "invalid entity")
-	}
-
-	owner := principal_owner(t)
-	app := principal_app(t)
-	if owner == nil {
-		return sl_error(fn, "no owner")
-	}
-	if app == nil {
-		return sl_error(fn, "no app")
-	}
-
-	if !git_can_read(t, owner, app, entity) {
-		return sl_error(fn, "permission denied: repository read required to read the repository size")
-	}
-
-	size, err := git_size(owner, app, entity)
-	if err != nil {
-		return sl_error(fn, "failed to get size: %v", err)
-	}
-
-	return sl.MakeInt64(size), nil
 }
 
 // mochi.git.refs(entity) -> list: List all refs (branches and tags)
@@ -1530,35 +1494,41 @@ func api_git_branch_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	if err != nil {
 		return sl_error(fn, "failed to resolve ref: %v", err)
 	}
-
-	_, err = repo.Storer.Reference(branch_ref)
-	created := errors.Is(err, plumbing.ErrReferenceNotFound)
-	// As a push's create is refused (git_reference_pushable, git_names.taken).
-	if created {
-		if git_names_reserved(branch_ref) {
-			return sl_error(fn, "invalid branch name %q: a lock file's or a device's name", name)
-		}
-		names, err := git_names_read(repo.Storer)
-		if err != nil {
-			return sl_error(fn, "failed to read references: %v", err)
-		}
-		if other := names.taken(branch_ref); other != "" {
-			return sl_error(fn, "%q exists; cannot create %q", other.String(), branch_ref.String())
-		}
+	// A branch names a commit: one on a tree, a blob or nothing at all is a
+	// branch no clone or fetch can follow.
+	if _, err := repo.CommitObject(*hash); err != nil {
+		return sl_error(fn, "%q names no commit: %v", ref, err)
 	}
-	new_reference := plumbing.NewHashReference(branch_ref, *hash)
-	err = repo.Storer.SetReference(new_reference)
+
+	// Creating a branch never moves one: written over, a branch someone else
+	// made lost every commit only it reached. The push lock held above
+	// keeps another creator from passing this check at the same time.
+	if _, err = repo.Storer.Reference(branch_ref); !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		if err != nil {
+			return sl_error(fn, "failed to read branch: %v", err)
+		}
+		return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.branch_exists", nil))
+	}
+	// As a push's create is refused (git_reference_pushable, git_names.taken).
+	if git_names_reserved(branch_ref) {
+		return sl_error(fn, "invalid branch name %q: a lock file's or a device's name", name)
+	}
+	names, err := git_names_read(repo.Storer)
 	if err != nil {
+		return sl_error(fn, "failed to read references: %v", err)
+	}
+	if other := names.taken(branch_ref); other != "" {
+		return sl_error(fn, "%q exists; cannot create %q", other.String(), branch_ref.String())
+	}
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(branch_ref, *hash)); err != nil {
 		return sl_error(fn, "failed to create branch: %v", err)
 	}
-	if created {
-		creator := person
-		if owning {
-			creator = ""
-		}
-		if err := git_creators_record(repo.Storer, map[plumbing.ReferenceName]string{branch_ref: creator}); err != nil {
-			warn("git: unable to record the creator of branch %q: %v", name, err)
-		}
+	creator := person
+	if owning {
+		creator = ""
+	}
+	if err := git_creators_record(repo.Storer, map[plumbing.ReferenceName]string{branch_ref: creator}); err != nil {
+		warn("git: unable to record the creator of branch %q: %v", name, err)
 	}
 
 	return sl.True, nil
@@ -3054,25 +3024,38 @@ func git_newest_first(commits []*object.Commit) {
 	})
 }
 
-// mochi.git.tree(entity, ref, path) -> list: List directory contents
+// mochi.git.tree(entity, ref, path, after, limit) -> list or dict: List
+// directory contents. With limit (or after) it answers one page,
+// {"entries": [...], "more": bool}: at most limit entries, git_list_maximum at
+// most, in tree order, starting after the entry named after. Without either it
+// answers the whole list, refusing a directory of more than
+// git_offset_maximum entries.
 func api_git_tree(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if len(args) < 1 || len(args) > 3 {
-		return sl_error(fn, "syntax: <entity: string>, [ref: string], [path: string]")
+	var entity, after string
+	var ref_value, path_value sl.Value = sl.None, sl.None
+	limit := 0
+	if err := sl.UnpackArgs("mochi.git.tree", args, kwargs, "entity", &entity, "ref?", &ref_value, "path?", &path_value, "after?", &after, "limit?", &limit); err != nil {
+		return sl_error(fn, "syntax: <entity: string>, [ref: string], [path: string], [after: string], [limit: int]")
 	}
-
-	entity, ok := sl.AsString(args[0])
-	if !ok || !valid(entity, "entity") {
+	if !valid(entity, "entity") {
 		return sl_error(fn, "invalid entity")
+	}
+	if limit < 0 {
+		return sl_error(fn, "invalid limit")
+	}
+	paged := limit > 0 || after != ""
+	if paged && (limit == 0 || limit > git_list_maximum) {
+		limit = git_list_maximum
 	}
 
 	ref := "HEAD"
-	if len(args) > 1 && args[1] != sl.None {
-		ref, _ = sl.AsString(args[1])
+	if ref_value != sl.None {
+		ref, _ = sl.AsString(ref_value)
 	}
 
 	path := ""
-	if len(args) > 2 && args[2] != sl.None {
-		path, _ = sl.AsString(args[2])
+	if path_value != sl.None {
+		path, _ = sl.AsString(path_value)
 	}
 
 	owner := principal_owner(t)
@@ -3104,21 +3087,50 @@ func api_git_tree(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		return sl.None, nil // commit not found
 	}
 
-	tree, err := commit.Tree()
-	if err != nil {
-		return sl.None, nil // tree not found
-	}
-
-	// Navigate to path if specified
+	// Each directory on the path, and the one listed, is read entry by entry
+	// as stored: decoded whole, a directory of millions of entries cost
+	// gigabytes on every request.
+	directory := commit.TreeHash
 	if path != "" {
-		tree, err = tree.Tree(path)
-		if err != nil {
-			return sl.None, nil // path not found
+		for _, part := range strings.Split(path, "/") {
+			found := false
+			err := git_tree_scan(repo.Storer, directory, func(entry object.TreeEntry) bool {
+				if entry.Name != part {
+					return true
+				}
+				found = entry.Mode == filemode.Dir
+				directory = entry.Hash
+				return false
+			})
+			if errors.Is(err, error_git_tree_large) {
+				return sl_error(fn, "%v", err)
+			}
+			if err != nil || !found {
+				return sl.None, nil // path not found
+			}
 		}
 	}
 
-	var entries []map[string]any
-	for _, entry := range tree.Entries {
+	entries := []map[string]any{}
+	more := false
+	started := after == ""
+	err = git_tree_scan(repo.Storer, directory, func(entry object.TreeEntry) bool {
+		// The page starts after the entry named after, or, were it gone
+		// meanwhile, at the first entry git orders after it.
+		if !started {
+			started = entry.Name == after || git_tree_order(entry) > after+"/"
+			if entry.Name == after {
+				return true
+			}
+			if !started {
+				return true
+			}
+		}
+		if (paged && len(entries) == limit) || len(entries) == git_offset_maximum {
+			more = true
+			return false
+		}
+
 		entry_type := "file"
 		if entry.Mode == filemode.Dir {
 			entry_type = "dir"
@@ -3144,12 +3156,117 @@ func api_git_tree(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple
 		}
 
 		entries = append(entries, e)
+		return true
+	})
+	if errors.Is(err, error_git_tree_large) {
+		return sl_error(fn, "%v", err)
+	}
+	if err != nil {
+		return sl.None, nil // tree not found
 	}
 
 	// Deliberately unsorted: the consumer sorts user-facing strings (the web
 	// re-sorts with naturalCompare). Entries arrive in git's own tree order.
-
+	if paged {
+		return sl_encode(map[string]any{"entries": entries, "more": more}), nil
+	}
+	if more {
+		return sl_error(fn, "the directory holds more than %d entries: list it in pages", git_offset_maximum)
+	}
 	return sl_encode(entries), nil
+}
+
+// git_tree_maximum is the largest directory a listing reads. A listing reads
+// the whole of one, entry by entry, for each page, so this bounds a request's
+// time; a directory of entries of ordinary names this size holds some 300,000.
+// A var so tests can shorten it.
+var git_tree_maximum int64 = 16 << 20 // 16MB
+
+// error_git_tree_large is a directory over git_tree_maximum.
+var error_git_tree_large = errors.New("the directory is over the size a listing reads")
+
+// git_tree_scan reads the tree hash entry by entry as it is stored, calling
+// each with every entry, its mode as go-git gives it, until each answers false.
+// A tree over git_tree_maximum is refused before a byte of it is read.
+func git_tree_scan(store storer.EncodedObjectStorer, hash plumbing.Hash, each func(object.TreeEntry) bool) error {
+	size, err := store.EncodedObjectSize(hash)
+	if err != nil {
+		return err
+	}
+	if size > git_tree_maximum {
+		return error_git_tree_large
+	}
+	stored, err := store.EncodedObject(plumbing.TreeObject, hash)
+	if err != nil {
+		return err
+	}
+	return git_tree_parse(stored, func(mode filemode.FileMode, name string, hash plumbing.Hash) bool {
+		return each(object.TreeEntry{Name: name, Mode: git_tree_mode(mode), Hash: hash})
+	})
+}
+
+// git_tree_mode is the mode go-git's decoder gives an entry stored with mode:
+// the kind its type bits name.
+func git_tree_mode(mode filemode.FileMode) filemode.FileMode {
+	switch mode & 0o170000 {
+	case 0o040000:
+		return filemode.Dir
+	case 0o100000:
+		if mode&0o111 != 0 {
+			return filemode.Executable
+		}
+		return filemode.Regular
+	case 0o120000:
+		return filemode.Symlink
+	}
+	return filemode.Submodule
+}
+
+// git_tree_order is an entry's place in git's order of a tree: its name, a
+// directory's with a "/" after it.
+func git_tree_order(entry object.TreeEntry) string {
+	if entry.Mode == filemode.Dir {
+		return entry.Name + "/"
+	}
+	return entry.Name
+}
+
+// error_git_tree_malformed is a stored tree that is not a list of entries.
+var error_git_tree_malformed = errors.New("malformed tree")
+
+// git_tree_parse reads a stored tree's entries in order, each mode as it is
+// written, calling each until it answers false, without holding the tree.
+func git_tree_parse(stored plumbing.EncodedObject, each func(mode filemode.FileMode, name string, hash plumbing.Hash) bool) error {
+	reader, err := stored.Reader()
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	buffered := bufio.NewReader(reader)
+	for {
+		mode, err := buffered.ReadString(' ')
+		if err == io.EOF && mode == "" {
+			return nil
+		}
+		if err != nil {
+			return error_git_tree_malformed
+		}
+		value, err := strconv.ParseUint(mode[:len(mode)-1], 8, 32)
+		if err != nil {
+			return error_git_tree_malformed
+		}
+		name, err := buffered.ReadString(0)
+		if err != nil {
+			return error_git_tree_malformed
+		}
+		var hash plumbing.Hash
+		if _, err := io.ReadFull(buffered, hash[:]); err != nil {
+			return error_git_tree_malformed
+		}
+		if !each(filemode.FileMode(value), name[:len(name)-1], hash) {
+			return nil
+		}
+	}
 }
 
 // mochi.git.blob.content(entity, ref, path) -> string: Get file contents
@@ -3284,8 +3401,10 @@ func api_git_blob_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 	defer reader.Close()
 
+	// Through the store's stream (git_held_maximum): the first 8 KB is read,
+	// not the file.
 	buf := make([]byte, 8192)
-	n, _ := reader.Read(buf)
+	n, _ := io.ReadFull(reader, buf)
 	binary := false
 	for i := 0; i < n; i++ {
 		if buf[i] == 0 {
@@ -3301,13 +3420,106 @@ func api_git_blob_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}), nil
 }
 
+// mochi.git.blob.write(entity, ref, path, [stream]) -> int or None: Stream a file's bytes, as the repository holds them, to the action's HTTP response (default) or to a Stream, answering the bytes written, or None where the ref or the file is not there and nothing was written. Of any size and any encoding: the caller sets its Content-Type and Content-Disposition first, as for mochi.git.archive
+func api_git_blob_write(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) < 3 || len(args) > 4 {
+		return sl_error(fn, "syntax: <entity: string>, <ref: string>, <path: string>, [stream: Stream]")
+	}
+	entity, ok := sl.AsString(args[0])
+	if !ok || !valid(entity, "entity") {
+		return sl_error(fn, "invalid entity")
+	}
+	ref, ok := sl.AsString(args[1])
+	if !ok || ref == "" {
+		ref = "HEAD"
+	}
+	path, ok := sl.AsString(args[2])
+	if !ok || path == "" {
+		return sl_error(fn, "invalid path")
+	}
+	var stream *Stream
+	if len(args) > 3 && args[3] != sl.None {
+		if stream, ok = args[3].(*Stream); !ok {
+			return sl_error(fn, "invalid stream")
+		}
+	}
+
+	owner := principal_owner(t)
+	app := principal_app(t)
+	if owner == nil {
+		return sl_error(fn, "no owner")
+	}
+	if app == nil {
+		return sl_error(fn, "no app")
+	}
+	if !git_can_read(t, owner, app, entity) {
+		return sl_error(fn, "permission denied: repository read required to download a file")
+	}
+
+	repo, err := git_open(owner, app, entity)
+	if err != nil {
+		return sl_error(fn, "failed to open repository: %v", err)
+	}
+	defer git_close(repo.Storer)
+	hash, err := git_resolve_ref(repo, ref)
+	if err != nil {
+		return sl.None, nil
+	}
+	commit, err := repo.CommitObject(*hash)
+	if err != nil {
+		return sl.None, nil
+	}
+	file, err := commit.File(path)
+	if err != nil {
+		return sl.None, nil
+	}
+	reader, err := file.Reader()
+	if err != nil {
+		return sl_error(fn, "failed to read file: %v", err)
+	}
+	defer reader.Close()
+
+	var dest io.Writer
+	var destination *stream_destination
+	if stream != nil {
+		// As mochi.git.archive: a transfer ending with its call, reset if it
+		// fails so the far end cannot take part of the file for the whole.
+		defer stream.close_write()
+		stop := stream_bound(t, stream)
+		defer stop()
+		destination = &stream_destination{writer: stream.writer}
+		dest = destination
+	} else {
+		action, ok := t.Local("action").(*Action)
+		if !ok || action == nil {
+			return sl_error(fn, "called from non-action and no stream provided")
+		}
+		starlark_serving_set(t, action.web.Writer)
+		if !action.web.Writer.Written() {
+			action.web.Status(http.StatusOK)
+		}
+		dest = action.web.Writer
+	}
+	written, err := io.Copy(dest, reader)
+	if err != nil && stream != nil {
+		if destination.failed != nil {
+			stream.abandoned = true
+		}
+		stream.reset()
+	}
+	if err != nil && !is_client_disconnect(err) {
+		return sl_error(fn, "failed to write file: %v", err)
+	}
+	return sl.MakeInt64(written), nil
+}
+
 // git_changes lists what changed from base to head, renames paired, limited
 // to path when it is not empty. A nil base is the empty tree, so every file in
 // head is added. The tree walk stops when ctx is cancelled. Renames are paired
 // after the walk rather than by its own option so that their cost can be
 // checked before go-git starts on them.
 func git_changes(ctx context.Context, repo *git.Repository, base, head *object.Tree, path string) (object.Changes, error) {
-	changes, err := object.DiffTreeWithOptions(ctx, base, head, nil)
+	changes, err := git_diff_trees(ctx, repo.Storer, base, head)
 	if err != nil {
 		return nil, err
 	}
@@ -3328,6 +3540,126 @@ func git_changes(ctx context.Context, repo *git.Repository, base, head *object.T
 		}
 	}
 	return within, nil
+}
+
+// git_diff_trees is go-git's tree diff (object.DiffTreeWithOptions without
+// options) over git_noder in place of go-git's own node, which lists a
+// directory with its tree walker: that walker ends, with no error, at a
+// subdirectory it cannot read, so a diff past a damaged or missing directory
+// came back short. A nil tree is the empty tree.
+func git_diff_trees(ctx context.Context, store storer.EncodedObjectStorer, base, head *object.Tree) (object.Changes, error) {
+	equal := func(one, other noder.Hasher) bool { return bytes.Equal(one.Hash(), other.Hash()) }
+	found, err := merkletrie.DiffTreeContext(ctx, git_noder_root(store, base), git_noder_root(store, head), equal)
+	if errors.Is(err, merkletrie.ErrCanceled) {
+		return nil, object.ErrCanceled
+	}
+	if err != nil {
+		return nil, err
+	}
+	changes := make(object.Changes, len(found))
+	for i, change := range found {
+		from, err := git_change_entry(change.From)
+		if err != nil {
+			return nil, err
+		}
+		to, err := git_change_entry(change.To)
+		if err != nil {
+			return nil, err
+		}
+		changes[i] = &object.Change{From: from, To: to}
+	}
+	return changes, nil
+}
+
+// git_change_entry is the side of a change a diff path names: the entry, the
+// tree holding it and its whole path. A nil path is no entry.
+func git_change_entry(path noder.Path) (object.ChangeEntry, error) {
+	if path == nil {
+		return object.ChangeEntry{}, nil
+	}
+	node, ok := path.Last().(*git_noder)
+	if !ok {
+		return object.ChangeEntry{}, fmt.Errorf("%q is not a tree entry", path.String())
+	}
+	return object.ChangeEntry{
+		Name:      path.String(),
+		Tree:      node.parent,
+		TreeEntry: object.TreeEntry{Name: node.name, Mode: node.mode, Hash: node.hash},
+	}, nil
+}
+
+// git_noder is a tree entry as go-git's merkletrie compares it, the same as
+// go-git's own node except in how a directory is listed: its tree is read by
+// hash, and one that cannot be read is an error. A name go-git's walker
+// refuses is refused here too (git_name_valid).
+type git_noder struct {
+	store    storer.EncodedObjectStorer
+	parent   *object.Tree // the tree holding the entry, and for the root the root itself
+	path     string
+	name     string
+	mode     filemode.FileMode
+	hash     plumbing.Hash
+	root     bool
+	children []noder.Noder
+}
+
+// git_noder_root is the node of a whole tree, an empty one for nil.
+func git_noder_root(store storer.EncodedObjectStorer, tree *object.Tree) noder.Noder {
+	if tree == nil {
+		return &git_noder{store: store}
+	}
+	return &git_noder{store: store, parent: tree, mode: filemode.Dir, hash: tree.Hash, root: true}
+}
+
+// Hash is the entry's hash and mode, a deprecated file mode read as a
+// regular file, so a changed mode is a changed entry.
+func (n *git_noder) Hash() []byte {
+	mode := n.mode
+	if mode == filemode.Deprecated {
+		mode = filemode.Regular
+	}
+	return append(n.hash[:], mode.Bytes()...)
+}
+
+func (n *git_noder) String() string { return "git_noder <" + n.path + ">" }
+func (n *git_noder) Name() string   { return n.name }
+func (n *git_noder) IsDir() bool    { return n.mode == filemode.Dir }
+func (n *git_noder) Skip() bool     { return false }
+
+// Children lists a directory's entries, reading its tree the first time.
+func (n *git_noder) Children() ([]noder.Noder, error) {
+	if n.mode != filemode.Dir {
+		return noder.NoChildren, nil
+	}
+	if n.children != nil {
+		return n.children, nil
+	}
+	tree := n.parent
+	if !n.root {
+		var err error
+		tree, err = object.GetTree(n.store, n.hash)
+		if err != nil {
+			return nil, fmt.Errorf("directory %q (%s) cannot be read: %w", n.path, n.hash, err)
+		}
+	}
+	children := make([]noder.Noder, 0, len(tree.Entries))
+	for _, entry := range tree.Entries {
+		path := entry.Name
+		if n.path != "" {
+			path = n.path + "/" + entry.Name
+		}
+		if !git_name_valid(entry.Name) {
+			return nil, fmt.Errorf("%q is not a valid tree entry name", path)
+		}
+		children = append(children, &git_noder{store: n.store, parent: tree, path: path, name: entry.Name, mode: entry.Mode, hash: entry.Hash})
+	}
+	n.children = children
+	return children, nil
+}
+
+func (n *git_noder) NumChildren() (int, error) {
+	children, err := n.Children()
+	return len(children), err
 }
 
 // git_within reports whether name is path or lies under it, on whole
@@ -3475,9 +3807,15 @@ func git_patch(ctx context.Context, changes object.Changes) (string, error) {
 			fmt.Fprintf(&out, "# diff truncated: %d more files\n", len(changes)-i)
 			break
 		}
+		// Paths quoted as git quotes them (unified.Quote): a name holding a
+		// newline spelled further header lines, hunks or notes.
 		name, previous, status := git_status(change)
+		renamed := func() {
+			fmt.Fprintf(&out, "diff --git %s %s\nrename from %s\nrename to %s\n",
+				unified.Quote("a/"+previous), unified.Quote("b/"+name), unified.Quote(previous), unified.Quote(name))
+		}
 		if git_identical(change) {
-			fmt.Fprintf(&out, "diff --git a/%s b/%s\nrename from %s\nrename to %s\n", previous, name, previous, name)
+			renamed()
 			continue
 		}
 		ok, err := git_comparable(change)
@@ -3486,9 +3824,9 @@ func git_patch(ctx context.Context, changes object.Changes) (string, error) {
 		}
 		if !ok {
 			if status == "renamed" {
-				fmt.Fprintf(&out, "diff --git a/%s b/%s\nrename from %s\nrename to %s\n", previous, name, previous, name)
+				renamed()
 			} else {
-				fmt.Fprintf(&out, "diff --git a/%s b/%s\n", name, name)
+				fmt.Fprintf(&out, "diff --git %s %s\n", unified.Quote("a/"+name), unified.Quote("b/"+name))
 			}
 			fmt.Fprintf(&out, "# not compared: over the %d byte limit\n", git_compare_maximum)
 			continue
@@ -3842,84 +4180,228 @@ func api_git_merge_check(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	}
 	if len(bases) == 0 {
 		return sl_encode(map[string]any{
+			"mergeable": false,
 			"can_merge": false,
 			"conflicts": []string{},
 			"error":     "no common ancestor",
 		}), nil
 	}
+	ctx := starlark_context(t)
 
-	// Count ahead/behind
-	ahead := 0
-	behind := 0
-	base_hash := bases[0].Hash
-	source_iter := object.NewCommitIterCTime(source_commit, nil, nil)
-	source_iter.ForEach(func(c *object.Commit) error {
-		if c.Hash == base_hash {
-			return io.EOF
-		}
-		ahead++
-		return nil
-	})
-	target_iter := object.NewCommitIterCTime(target_commit, nil, nil)
-	target_iter.ForEach(func(c *object.Commit) error {
-		if c.Hash == base_hash {
-			return io.EOF
-		}
-		behind++
-		return nil
-	})
-
-	// Check for conflicts by comparing trees
-	source_tree, err := source_commit.Tree()
+	// What each side holds that the other does not, counted by reachability:
+	// the commits newer than the base are not that once a side has merged the
+	// other in after doing its own work.
+	ahead, ahead_cut, err := git_merge_count(ctx, repo, source_commit, target_commit)
 	if err != nil {
-		return sl_error(fn, "failed to get source tree: %v", err)
+		return sl_error(fn, "failed to count the source's commits: %v", err)
 	}
-
-	target_tree, err := target_commit.Tree()
+	behind, behind_cut, err := git_merge_count(ctx, repo, target_commit, source_commit)
 	if err != nil {
-		return sl_error(fn, "failed to get target tree: %v", err)
+		return sl_error(fn, "failed to count the target's commits: %v", err)
 	}
 
-	base_tree, err := bases[0].Tree()
+	source_changes, err := git_merge_changes(ctx, repo.Storer, bases[0].TreeHash, source_commit.TreeHash)
 	if err != nil {
-		return sl_error(fn, "failed to get base tree: %v", err)
+		return sl_error(fn, "failed to diff base to source: %v", err)
 	}
-
-	// Get changes from base to source and base to target
-	source_changes, _ := base_tree.Diff(source_tree)
-	target_changes, _ := base_tree.Diff(target_tree)
-
-	// Check for overlapping changes (potential conflicts). The names come
-	// from the tree diff itself: change.Files() read both sides' blobs whole
-	// to answer them, and dropped any change to a submodule.
-	source_files := make(map[string]bool)
-	for _, change := range source_changes {
-		if change.From.Name != "" {
-			source_files[change.From.Name] = true
-		}
-		if change.To.Name != "" {
-			source_files[change.To.Name] = true
-		}
+	target_changes, err := git_merge_changes(ctx, repo.Storer, bases[0].TreeHash, target_commit.TreeHash)
+	if err != nil {
+		return sl_error(fn, "failed to diff base to target: %v", err)
 	}
+	conflicts := git_merge_conflicts(source_changes, target_changes)
 
-	var conflicts []string
-	for _, change := range target_changes {
-		name := change.From.Name
-		if name == "" {
-			name = change.To.Name
-		}
-		if name != "" && source_files[name] {
-			conflicts = append(conflicts, name)
-		}
-	}
-
+	// can_merge is mergeable's name of the release before, kept beside it
+	// until the apps read the new one.
 	return sl_encode(map[string]any{
+		"mergeable": len(conflicts) == 0,
 		"can_merge": len(conflicts) == 0,
 		"conflicts": conflicts,
 		"base":      bases[0].Hash.String(),
 		"ahead":     ahead,
 		"behind":    behind,
+		"partial":   ahead_cut || behind_cut,
 	}), nil
+}
+
+// git_merge_count counts the commits one reaches and other does not, reading at
+// most git_between_maximum commits; cut says the walk stopped there with more
+// of one's own still to count.
+func git_merge_count(ctx context.Context, repo *git.Repository, one, other *object.Commit) (int, bool, error) {
+	marks, order, _, cut, err := git_paint(ctx, repo.CommitObject, []*object.Commit{one}, []*object.Commit{other}, git_between_maximum)
+	if err != nil {
+		return 0, false, err
+	}
+	count := 0
+	for _, hash := range order {
+		if marks[hash] == git_from_head {
+			count++
+		}
+	}
+	return count, cut, nil
+}
+
+// git_merge_change is what one side of a merge, or one replayed commit, did to
+// a path: the entry it found there and the entry it left, nil where there was
+// none - a path added has no from, a path removed no to. Paths are files - a
+// blob, a symlink or a submodule - since a tree diff reports no directories.
+type git_merge_change struct {
+	from *object.TreeEntry
+	to   *object.TreeEntry
+}
+
+// git_merge_changes is what changed from the tree from to the tree to, by
+// path, under ctx: each file one holds that the other does not hold alike. A
+// zero hash is the empty tree, and a directory both hold alike is not read.
+// Renames are not paired: a merge takes a moved file as removed and added, and
+// go-git's pairing is unbounded and runs to completion once started
+// (git_rename_maximum). go-git's tree diff is not used either: its walk ends,
+// with no error, at a directory it cannot read, so every change past one went
+// missing and a merge made without them reverted them.
+func git_merge_changes(ctx context.Context, store storer.EncodedObjectStorer, from, to plumbing.Hash) (map[string]git_merge_change, error) {
+	changes := map[string]git_merge_change{}
+	if err := git_merge_walk(ctx, store, from, to, "", 0, changes); err != nil {
+		return nil, err
+	}
+	return changes, nil
+}
+
+// git_tree_depth is the deepest directory a merge or a tree walk reads, as
+// go-git's own walk bounds it: a deeper tree is damaged or made to cost.
+const git_tree_depth = 1024
+
+// git_merge_walk adds to changes what differs between the directories from
+// and to, which lie at prefix, depth levels down.
+func git_merge_walk(ctx context.Context, store storer.EncodedObjectStorer, from, to plumbing.Hash, prefix string, depth int, changes map[string]git_merge_change) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > git_tree_depth {
+		return fmt.Errorf("%q is nested over %d directories deep", prefix, git_tree_depth)
+	}
+	before, err := git_tree_entries(store, from)
+	if err != nil {
+		return err
+	}
+	after, err := git_tree_entries(store, to)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(before)+len(after))
+	for name := range before {
+		names = append(names, name)
+	}
+	for name := range after {
+		if _, ok := before[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		old, had := before[name]
+		current, has := after[name]
+		if had && has && old.Hash == current.Hash && old.Mode == current.Mode {
+			continue
+		}
+		path := name
+		if prefix != "" {
+			path = prefix + "/" + name
+		}
+		// A directory is walked into; a file on either side is a change of
+		// its own, so a file that became a directory is removed and its new
+		// entries added.
+		var change git_merge_change
+		var below_from, below_to plumbing.Hash
+		if had {
+			if old.Mode == filemode.Dir {
+				below_from = old.Hash
+			} else {
+				change.from = &old
+			}
+		}
+		if has {
+			if current.Mode == filemode.Dir {
+				below_to = current.Hash
+			} else {
+				change.to = &current
+			}
+		}
+		if change.from != nil || change.to != nil {
+			changes[path] = change
+		}
+		if !below_from.IsZero() || !below_to.IsZero() {
+			if err := git_merge_walk(ctx, store, below_from, below_to, path, depth+1, changes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// git_tree_entries reads the tree hash's entries by name, none for a zero
+// hash. A tree naming one entry twice is refused, as git's fsck refuses it:
+// only one of them could be answered.
+func git_tree_entries(store storer.EncodedObjectStorer, hash plumbing.Hash) (map[string]object.TreeEntry, error) {
+	if hash.IsZero() {
+		return map[string]object.TreeEntry{}, nil
+	}
+	tree, err := object.GetTree(store, hash)
+	if err != nil {
+		return nil, err
+	}
+	entries := make(map[string]object.TreeEntry, len(tree.Entries))
+	for _, entry := range tree.Entries {
+		if _, ok := entries[entry.Name]; ok {
+			return nil, fmt.Errorf("tree %s names %q twice", hash, entry.Name)
+		}
+		entries[entry.Name] = entry
+	}
+	return entries, nil
+}
+
+// git_merge_same reports whether two entries a path may hold agree: both none,
+// or the same content in the same mode.
+func git_merge_same(one, other *object.TreeEntry) bool {
+	if one == nil || other == nil {
+		return one == nil && other == nil
+	}
+	return one.Hash == other.Hash && one.Mode == other.Mode
+}
+
+// git_merge_conflicts lists, sorted, the paths where two sides' changes since
+// their base cannot both be taken: a path both changed to different results,
+// and a file one side leaves where the other leaves a path under it - a file
+// and a directory of one name, which no tree may hold. A path both sides
+// changed alike merges cleanly, as in git.
+func git_merge_conflicts(source, target map[string]git_merge_change) []string {
+	found := map[string]bool{}
+	for path, ours := range source {
+		if theirs, ok := target[path]; ok && !git_merge_same(ours.to, theirs.to) {
+			found[path] = true
+		}
+	}
+	// Each side's tree is a valid one, so a clash needs a path from each.
+	clash := func(one, other map[string]git_merge_change) {
+		for path, change := range one {
+			if change.to == nil {
+				continue
+			}
+			for end := strings.LastIndexByte(path, '/'); end > 0; end = strings.LastIndexByte(path[:end], '/') {
+				if above, ok := other[path[:end]]; ok && above.to != nil {
+					found[path[:end]] = true
+					found[path] = true
+				}
+			}
+		}
+	}
+	clash(source, target)
+	clash(target, source)
+	conflicts := make([]string, 0, len(found))
+	for path := range found {
+		conflicts = append(conflicts, path)
+	}
+	sort.Strings(conflicts)
+	return conflicts
 }
 
 // mochi.git.merge.perform(entity, source, target, message, author_name, author_email) -> dict: Perform a merge
@@ -3989,24 +4471,31 @@ func api_git_merge_perform(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 	defer git_close(repo.Storer)
 
+	target_ref, err := git_branch_reference(target)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
 	if !git_owning(t, owner) {
-		target_ref, err := git_branch_reference(target)
-		if err != nil {
-			return sl_error(fn, "%v", err)
-		}
 		if !git_writable(repo.Storer, owner, git_person(principal_caller(t)), target_ref) {
 			return sl_error(fn, "permission denied: only the creator of %q or the repository's owner may write to it", target)
 		}
 	}
 
+	// The target is a branch and nothing else: a tag, a commit or HEAD names
+	// no branch to move, and moving refs/heads/<target> where there is none
+	// would make one.
+	target_reference, err := repo.Reference(target_ref, true)
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return sl_error(fn, "target branch %q does not exist", target)
+	}
+	if err != nil {
+		return sl_error(fn, "failed to resolve target: %v", err)
+	}
+	target_hash := target_reference.Hash()
+
 	source_hash, err := git_resolve_ref(repo, source)
 	if err != nil {
 		return sl_error(fn, "failed to resolve source: %v", err)
-	}
-
-	target_hash, err := git_resolve_ref(repo, target)
-	if err != nil {
-		return sl_error(fn, "failed to resolve target: %v", err)
 	}
 
 	source_commit, err := repo.CommitObject(*source_hash)
@@ -4014,13 +4503,13 @@ func api_git_merge_perform(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "failed to get source commit: %v", err)
 	}
 
-	target_commit, err := repo.CommitObject(*target_hash)
+	target_commit, err := repo.CommitObject(target_hash)
 	if err != nil {
 		return sl_error(fn, "failed to get target commit: %v", err)
 	}
 
-	// Find merge base
-	bases, err := git_merge_bases(starlark_context(t), repo.CommitObject, source_commit, target_commit)
+	ctx := starlark_context(t)
+	bases, err := git_merge_bases(ctx, repo.CommitObject, source_commit, target_commit)
 	if err != nil {
 		return sl_error(fn, "failed to find merge base: %v", err)
 	}
@@ -4028,473 +4517,462 @@ func api_git_merge_perform(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "no common ancestor between source and target")
 	}
 	base_commit := bases[0]
+	author := object.Signature{Name: author_name, Email: author_email, When: time.Now()}
 
-	// Fast-forward: if target is the merge base, just update the ref (all methods)
-	if base_commit.Hash == *target_hash {
+	// The source is the base: the target holds it already, the source itself
+	// included.
+	if base_commit.Hash == *source_hash {
+		return sl_encode(git_merge_current(target_hash)), nil
+	}
+
+	// The target is the base: every method but squash moves it onto the source.
+	if base_commit.Hash == target_hash {
 		if method == "squash" {
-			// Squash: create a single commit with source tree on top of target
-			return git_merge_squash(repo, source_commit, target_hash, target, message, author_name, author_email)
+			return git_merge_commit(fn, repo, owner.UID, target, target_hash, source_commit.TreeHash, nil, message, author)
 		}
-		// Merge and rebase: fast-forward
-		if err := git_update_branch(repo, target, *target_hash, *source_hash); err != nil {
+		if err := git_update_branch(repo, owner.UID, target, target_hash, *source_hash); err != nil {
 			return sl_error(fn, "failed to fast-forward: %v", err)
 		}
-		return sl_encode(map[string]any{
-			"success":      true,
-			"commit":       source_hash.String(),
-			"fast_forward": true,
-		}), nil
+		return sl_encode(git_merge_answer(*source_hash, true)), nil
 	}
 
-	// Already up to date: source is an ancestor of target
-	if base_commit.Hash == *source_hash {
-		return sl_encode(map[string]any{
-			"success":      true,
-			"commit":       target_hash.String(),
-			"fast_forward": false,
-			"up_to_date":   true,
-		}), nil
+	if method == "rebase" {
+		return git_merge_rebase(ctx, fn, repo, owner.UID, source_commit, target_commit, target, author)
 	}
 
-	// Three-way merge required
-	base_tree, err := base_commit.Tree()
-	if err != nil {
-		return sl_error(fn, "failed to get base tree: %v", err)
-	}
-
-	source_tree, err := source_commit.Tree()
-	if err != nil {
-		return sl_error(fn, "failed to get source tree: %v", err)
-	}
-
-	target_tree, err := target_commit.Tree()
-	if err != nil {
-		return sl_error(fn, "failed to get target tree: %v", err)
-	}
-
-	// Compute diffs from base to each branch
-	source_changes, err := base_tree.Diff(source_tree)
+	source_changes, err := git_merge_changes(ctx, repo.Storer, base_commit.TreeHash, source_commit.TreeHash)
 	if err != nil {
 		return sl_error(fn, "failed to diff base to source: %v", err)
 	}
-
-	target_changes, err := base_tree.Diff(target_tree)
+	target_changes, err := git_merge_changes(ctx, repo.Storer, base_commit.TreeHash, target_commit.TreeHash)
 	if err != nil {
 		return sl_error(fn, "failed to diff base to target: %v", err)
 	}
-
-	// Build map of source-side changes
-	type file_change struct {
-		action string // "add", "modify", "delete"
-		hash   plumbing.Hash
-		mode   filemode.FileMode
+	if conflicts := git_merge_conflicts(source_changes, target_changes); len(conflicts) > 0 {
+		return sl_encode(map[string]any{"success": false, "conflicts": conflicts}), nil
 	}
-	// Names, hashes and modes come from the tree diff's entries, as in
-	// mochi.git.merge.check: no blob is read, and a submodule's new pointer is
-	// merged like a file's new content rather than dropped.
-	source_file_changes := make(map[string]*file_change)
-	for _, change := range source_changes {
-		from, to := change.From, change.To
-		if from.Name != "" && to.Name == "" {
-			source_file_changes[from.Name] = &file_change{action: "delete"}
-		} else if from.Name == "" && to.Name != "" {
-			source_file_changes[to.Name] = &file_change{action: "add", hash: to.TreeEntry.Hash, mode: to.TreeEntry.Mode}
-		} else if from.Name != "" && to.Name != "" {
-			if from.Name != to.Name {
-				source_file_changes[from.Name] = &file_change{action: "delete"}
-				source_file_changes[to.Name] = &file_change{action: "add", hash: to.TreeEntry.Hash, mode: to.TreeEntry.Mode}
-			} else {
-				source_file_changes[to.Name] = &file_change{action: "modify", hash: to.TreeEntry.Hash, mode: to.TreeEntry.Mode}
-			}
+
+	// The target's tree with the source's changes made to it: every path the
+	// source changed and the target did not change alike.
+	edit, err := git_edit_open(repo.Storer, target_commit.TreeHash)
+	if err != nil {
+		return sl_error(fn, "failed to read target tree: %v", err)
+	}
+	var taking []string
+	for path, change := range source_changes {
+		if theirs, ok := target_changes[path]; ok && git_merge_same(theirs.to, change.to) {
+			continue
 		}
+		taking = append(taking, path)
 	}
-
-	// Build map of target-side changes for conflict detection
-	target_changed_files := make(map[string]bool)
-	for _, change := range target_changes {
-		if change.From.Name != "" {
-			target_changed_files[change.From.Name] = true
-		}
-		if change.To.Name != "" {
-			target_changed_files[change.To.Name] = true
-		}
+	clash, err := git_merge_edit(edit, source_changes, taking)
+	if err != nil {
+		return sl_error(fn, "failed to build merged tree: %v", err)
 	}
-
-	// Check for conflicts (same file changed on both sides)
-	var conflicts []string
-	for name := range source_file_changes {
-		if target_changed_files[name] {
-			conflicts = append(conflicts, name)
-		}
+	if clash != "" {
+		return sl_encode(map[string]any{"success": false, "conflicts": []string{clash}}), nil
 	}
-	if len(conflicts) > 0 {
-		sort.Strings(conflicts)
-		return sl_encode(map[string]any{
-			"success":   false,
-			"conflicts": conflicts,
-		}), nil
-	}
-
-	// Build merged tree: start from target tree, apply source changes
-	merged_entries := make(map[string]object.TreeEntry)
-	git_tree_flatten(target_tree, "", merged_entries)
-
-	// Apply source changes
-	for name, change := range source_file_changes {
-		switch change.action {
-		case "delete":
-			delete(merged_entries, name)
-		case "add", "modify":
-			merged_entries[name] = object.TreeEntry{
-				Name: name,
-				Mode: change.mode,
-				Hash: change.hash,
-			}
-		}
-	}
-
-	// Build the merged tree object hierarchy and store it
-	merged_tree_hash, err := git_build_tree(repo, merged_entries)
+	tree, err := edit.store(ctx)
 	if err != nil {
 		return sl_error(fn, "failed to build merged tree: %v", err)
 	}
 
-	now := time.Now()
-	author := object.Signature{
-		Name:  author_name,
-		Email: author_email,
-		When:  now,
+	// A merge commit has both tips as parents, a squash the target's alone.
+	var source_parent []plumbing.Hash
+	if method == "merge" {
+		source_parent = []plumbing.Hash{*source_hash}
 	}
-
-	switch method {
-	case "squash":
-		// Create a single commit with merged tree, only target as parent
-		squash_commit := &object.Commit{
-			Author:       author,
-			Committer:    author,
-			Message:      message,
-			TreeHash:     merged_tree_hash,
-			ParentHashes: []plumbing.Hash{*target_hash},
-		}
-		obj := repo.Storer.NewEncodedObject()
-		obj.SetType(plumbing.CommitObject)
-		err = squash_commit.Encode(obj)
-		if err != nil {
-			return sl_error(fn, "failed to encode squash commit: %v", err)
-		}
-		commit_hash, err := repo.Storer.SetEncodedObject(obj)
-		if err != nil {
-			return sl_error(fn, "failed to store squash commit: %v", err)
-		}
-		if err := git_update_branch(repo, target, *target_hash, commit_hash); err != nil {
-			return sl_error(fn, "failed to update target branch: %v", err)
-		}
-		return sl_encode(map[string]any{
-			"success":      true,
-			"commit":       commit_hash.String(),
-			"fast_forward": false,
-		}), nil
-
-	case "rebase":
-		// Replay source commits from merge base to HEAD on top of target
-		return git_merge_rebase(repo, source_commit, &base_commit.Hash, target_hash, target, author_name, author_email)
-
-	default:
-		// Standard merge commit with two parents
-		merge_commit := &object.Commit{
-			Author:       author,
-			Committer:    author,
-			Message:      message,
-			TreeHash:     merged_tree_hash,
-			ParentHashes: []plumbing.Hash{*target_hash, *source_hash},
-		}
-		obj := repo.Storer.NewEncodedObject()
-		obj.SetType(plumbing.CommitObject)
-		err = merge_commit.Encode(obj)
-		if err != nil {
-			return sl_error(fn, "failed to encode merge commit: %v", err)
-		}
-		commit_hash, err := repo.Storer.SetEncodedObject(obj)
-		if err != nil {
-			return sl_error(fn, "failed to store merge commit: %v", err)
-		}
-		if err := git_update_branch(repo, target, *target_hash, commit_hash); err != nil {
-			return sl_error(fn, "failed to update target branch: %v", err)
-		}
-		return sl_encode(map[string]any{
-			"success":      true,
-			"commit":       commit_hash.String(),
-			"fast_forward": false,
-		}), nil
-	}
+	return git_merge_commit(fn, repo, owner.UID, target, target_hash, tree, source_parent, message, author)
 }
 
-// git_merge_squash creates a single squash commit with source tree on top of target (for fast-forward case)
-func git_merge_squash(repo *git.Repository, source_commit *object.Commit, target_hash *plumbing.Hash, target, message, author_name, author_email string) (sl.Value, error) {
-	now := time.Now()
-	author := object.Signature{Name: author_name, Email: author_email, When: now}
-	squash := &object.Commit{
+// git_merge_commit commits tree onto branch's tip, expected, with parents after
+// it, and moves the branch there.
+func git_merge_commit(fn *sl.Builtin, repo *git.Repository, account, branch string, expected, tree plumbing.Hash, parents []plumbing.Hash, message string, author object.Signature) (sl.Value, error) {
+	hash, err := git_commit_store(repo, &object.Commit{
 		Author:       author,
 		Committer:    author,
 		Message:      message,
-		TreeHash:     source_commit.TreeHash,
-		ParentHashes: []plumbing.Hash{*target_hash},
-	}
-	obj := repo.Storer.NewEncodedObject()
-	obj.SetType(plumbing.CommitObject)
-	if err := squash.Encode(obj); err != nil {
-		return sl_error(nil, "failed to encode squash commit: %v", err)
-	}
-	commit_hash, err := repo.Storer.SetEncodedObject(obj)
+		TreeHash:     tree,
+		ParentHashes: append([]plumbing.Hash{expected}, parents...),
+	})
 	if err != nil {
-		return sl_error(nil, "failed to store squash commit: %v", err)
+		return sl_error(fn, "failed to store merge commit: %v", err)
 	}
-	if err := git_update_branch(repo, target, *target_hash, commit_hash); err != nil {
-		return sl_error(nil, "failed to update target branch: %v", err)
+	if err := git_update_branch(repo, account, branch, expected, hash); err != nil {
+		return sl_error(fn, "failed to update target branch: %v", err)
 	}
-	return sl_encode(map[string]any{
-		"success":      true,
-		"commit":       commit_hash.String(),
-		"fast_forward": false,
-	}), nil
+	return sl_encode(git_merge_answer(hash, false)), nil
 }
 
-// git_merge_rebase replays source commits from merge base to HEAD on top of target
-func git_merge_rebase(repo *git.Repository, source_commit *object.Commit, base_hash, target_hash *plumbing.Hash, target, author_name, author_email string) (sl.Value, error) {
-	// Collect commits from source back to merge base
-	var commits []*object.Commit
-	current := source_commit
-	for current.Hash != *base_hash {
-		commits = append(commits, current)
-		if len(current.ParentHashes) == 0 {
-			break
-		}
-		parent, err := repo.CommitObject(current.ParentHashes[0])
-		if err != nil {
-			return sl_error(nil, "failed to walk commit history: %v", err)
-		}
-		current = parent
+// git_commit_store stores a commit and answers its hash.
+func git_commit_store(repo *git.Repository, commit *object.Commit) (plumbing.Hash, error) {
+	obj := repo.Storer.NewEncodedObject()
+	if err := commit.Encode(obj); err != nil {
+		return plumbing.ZeroHash, err
+	}
+	return repo.Storer.SetEncodedObject(obj)
+}
+
+// git_merge_answer is what mochi.git.merge.perform answers for a merge that
+// landed: the target's new tip, and whether it was moved onto the source's own
+// commit. fast_forward is forwarded's name of the release before, kept beside
+// it until the apps read the new one.
+func git_merge_answer(commit plumbing.Hash, forwarded bool) map[string]any {
+	return map[string]any{
+		"success":      true,
+		"commit":       commit.String(),
+		"forwarded":    forwarded,
+		"fast_forward": forwarded,
+	}
+}
+
+// git_merge_current is the answer for a target that holds the source already,
+// left where it was. up_to_date is current's name of the release before.
+func git_merge_current(commit plumbing.Hash) map[string]any {
+	answer := git_merge_answer(commit, false)
+	answer["current"] = true
+	answer["up_to_date"] = true
+	return answer
+}
+
+// git_merge_rebase replays onto target the commits source reaches and target
+// does not, parents before children, as `git rebase` does: each commit's own
+// changes against its first parent, made to the tree the commit before it
+// left. A merge commit is not replayed; the commits on both its sides are.
+// Each change must find its path as the commit found it, or already as the
+// commit left it, or the rebase stops with that path as a conflict and moves
+// nothing, so a change the target made meanwhile is never overwritten. A
+// commit whose every change the target holds already is dropped.
+func git_merge_rebase(ctx context.Context, fn *sl.Builtin, repo *git.Repository, account string, source, target *object.Commit, branch string, committer object.Signature) (sl.Value, error) {
+	replay, err := git_merge_replayed(ctx, repo, source, target)
+	if err != nil {
+		return sl_error(fn, "failed to list the commits to replay: %v", err)
+	}
+	edit, err := git_edit_open(repo.Storer, target.TreeHash)
+	if err != nil {
+		return sl_error(fn, "failed to read target tree: %v", err)
+	}
+	conflict := func(paths ...string) (sl.Value, error) {
+		sort.Strings(paths)
+		return sl_encode(map[string]any{"success": false, "conflicts": paths}), nil
 	}
 
-	// Reverse to replay in chronological order
-	for i, j := 0, len(commits)-1; i < j; i, j = i+1, j-1 {
-		commits[i], commits[j] = commits[j], commits[i]
-	}
-
-	// Replay each commit on top of target
-	current_parent := *target_hash
-	now := time.Now()
-	for _, c := range commits {
-		// Get this commit's tree and its parent's tree
-		commit_tree, err := c.Tree()
-		if err != nil {
-			return sl_error(nil, "failed to get commit tree: %v", err)
+	tip := target.Hash
+	for _, c := range replay {
+		if err := ctx.Err(); err != nil {
+			return sl_error(fn, "rebase stopped: %v", err)
 		}
-
-		var parent_tree *object.Tree
+		var before plumbing.Hash
 		if len(c.ParentHashes) > 0 {
-			parent_commit, err := repo.CommitObject(c.ParentHashes[0])
+			parent, err := repo.CommitObject(c.ParentHashes[0])
 			if err != nil {
-				return sl_error(nil, "failed to get parent commit: %v", err)
+				return sl_error(fn, "failed to get parent commit: %v", err)
 			}
-			parent_tree, err = parent_commit.Tree()
+			before = parent.TreeHash
+		}
+		changes, err := git_merge_changes(ctx, repo.Storer, before, c.TreeHash)
+		if err != nil {
+			return sl_error(fn, "failed to diff commit: %v", err)
+		}
+
+		var taking, conflicts []string
+		for path, change := range changes {
+			current, err := edit.get(path)
 			if err != nil {
-				return sl_error(nil, "failed to get parent tree: %v", err)
+				return sl_error(fn, "failed to read rebased tree: %v", err)
+			}
+			if git_merge_same(current, change.from) {
+				taking = append(taking, path)
+			} else if !git_merge_same(current, change.to) {
+				conflicts = append(conflicts, path)
 			}
 		}
-
-		// Get the current base tree we're replaying onto
-		base_commit, err := repo.CommitObject(current_parent)
+		if len(conflicts) > 0 {
+			return conflict(conflicts...)
+		}
+		if len(changes) > 0 && len(taking) == 0 {
+			continue
+		}
+		clash, err := git_merge_edit(edit, changes, taking)
 		if err != nil {
-			return sl_error(nil, "failed to get base commit for replay: %v", err)
+			return sl_error(fn, "failed to build rebased tree: %v", err)
 		}
-		base_tree, err := base_commit.Tree()
+		if clash != "" {
+			return conflict(clash)
+		}
+		tree, err := edit.store(ctx)
 		if err != nil {
-			return sl_error(nil, "failed to get base tree for replay: %v", err)
+			return sl_error(fn, "failed to build rebased tree: %v", err)
 		}
-
-		// Diff the commit against its parent to get its changes
-		var changes object.Changes
-		if parent_tree != nil {
-			changes, err = parent_tree.Diff(commit_tree)
-		} else {
-			changes, err = (&object.Tree{}).Diff(commit_tree)
-		}
-		if err != nil {
-			return sl_error(nil, "failed to diff commit: %v", err)
-		}
-
-		// Apply changes to base tree
-		entries := make(map[string]object.TreeEntry)
-		git_tree_flatten(base_tree, "", entries)
-
-		for _, change := range changes {
-			from, to := change.From, change.To
-			if from.Name != "" && to.Name == "" {
-				delete(entries, from.Name)
-			} else if from.Name == "" && to.Name != "" {
-				entries[to.Name] = object.TreeEntry{Name: to.Name, Mode: to.TreeEntry.Mode, Hash: to.TreeEntry.Hash}
-			} else if from.Name != "" && to.Name != "" {
-				if from.Name != to.Name {
-					delete(entries, from.Name)
-				}
-				entries[to.Name] = object.TreeEntry{Name: to.Name, Mode: to.TreeEntry.Mode, Hash: to.TreeEntry.Hash}
-			}
-		}
-
-		new_tree_hash, err := git_build_tree(repo, entries)
-		if err != nil {
-			return sl_error(nil, "failed to build rebased tree: %v", err)
-		}
-
-		// Create new commit preserving original author and message
-		committer := object.Signature{Name: author_name, Email: author_email, When: now}
-		rebased := &object.Commit{
+		tip, err = git_commit_store(repo, &object.Commit{
 			Author:       c.Author,
 			Committer:    committer,
 			Message:      c.Message,
-			TreeHash:     new_tree_hash,
-			ParentHashes: []plumbing.Hash{current_parent},
-		}
-		obj := repo.Storer.NewEncodedObject()
-		obj.SetType(plumbing.CommitObject)
-		if err := rebased.Encode(obj); err != nil {
-			return sl_error(nil, "failed to encode rebased commit: %v", err)
-		}
-		hash, err := repo.Storer.SetEncodedObject(obj)
-		if err != nil {
-			return sl_error(nil, "failed to store rebased commit: %v", err)
-		}
-		current_parent = hash
-	}
-
-	// Update target branch ref
-	if err := git_update_branch(repo, target, *target_hash, current_parent); err != nil {
-		return sl_error(nil, "failed to update target branch: %v", err)
-	}
-
-	return sl_encode(map[string]any{
-		"success":      true,
-		"commit":       current_parent.String(),
-		"fast_forward": false,
-	}), nil
-}
-
-// git_tree_flatten collects all entries from a tree into a flat map keyed by path
-func git_tree_flatten(tree *object.Tree, prefix string, entries map[string]object.TreeEntry) {
-	for _, entry := range tree.Entries {
-		path := entry.Name
-		if prefix != "" {
-			path = prefix + "/" + entry.Name
-		}
-		if entry.Mode == filemode.Dir {
-			// Recurse into subtree
-			subtree, err := tree.Tree(entry.Name)
-			if err == nil {
-				git_tree_flatten(subtree, path, entries)
-			}
-		} else {
-			entries[path] = object.TreeEntry{
-				Name: path,
-				Mode: entry.Mode,
-				Hash: entry.Hash,
-			}
-		}
-	}
-}
-
-// git_dir_node represents a directory in a tree being built
-type git_dir_node struct {
-	entries  []object.TreeEntry
-	children map[string]*git_dir_node
-}
-
-// git_build_tree builds a tree object hierarchy from a flat map of path→entry and stores it in the repo
-func git_build_tree(repo *git.Repository, entries map[string]object.TreeEntry) (plumbing.Hash, error) {
-	root := &git_dir_node{children: make(map[string]*git_dir_node)}
-
-	// Sort paths for deterministic output
-	paths := make([]string, 0, len(entries))
-	for path := range entries {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-
-	for _, path := range paths {
-		entry := entries[path]
-		parts := strings.Split(path, "/")
-		node := root
-		for i := 0; i < len(parts)-1; i++ {
-			child, exists := node.children[parts[i]]
-			if !exists {
-				child = &git_dir_node{children: make(map[string]*git_dir_node)}
-				node.children[parts[i]] = child
-			}
-			node = child
-		}
-		node.entries = append(node.entries, object.TreeEntry{
-			Name: parts[len(parts)-1],
-			Mode: entry.Mode,
-			Hash: entry.Hash,
+			Encoding:     c.Encoding,
+			TreeHash:     tree,
+			ParentHashes: []plumbing.Hash{tip},
 		})
+		if err != nil {
+			return sl_error(fn, "failed to store rebased commit: %v", err)
+		}
 	}
 
-	// Recursively build tree objects from leaves up
-	return git_store_tree(repo, root)
+	if tip == target.Hash {
+		return sl_encode(git_merge_current(tip)), nil
+	}
+	if err := git_update_branch(repo, account, branch, target.Hash, tip); err != nil {
+		return sl_error(fn, "failed to update target branch: %v", err)
+	}
+	return sl_encode(git_merge_answer(tip, false)), nil
 }
 
-// git_store_tree recursively stores tree objects and returns the hash
-func git_store_tree(repo *git.Repository, node *git_dir_node) (plumbing.Hash, error) {
-	var all_entries []object.TreeEntry
-
-	// Process child directories first
-	child_names := make([]string, 0, len(node.children))
-	for name := range node.children {
-		child_names = append(child_names, name)
+// git_merge_replayed lists the commits a rebase of source onto target replays:
+// those source reaches and target does not, each after its parents among them,
+// merge commits left out. Under ctx it reads at most git_between_maximum
+// commits and lists at most git_list_maximum, refusing a longer range rather
+// than replaying part of it.
+func git_merge_replayed(ctx context.Context, repo *git.Repository, source, target *object.Commit) ([]*object.Commit, error) {
+	marks, _, loaded, cut, err := git_paint(ctx, repo.CommitObject, []*object.Commit{source}, []*object.Commit{target}, git_between_maximum)
+	if err != nil {
+		return nil, err
 	}
-	sort.Strings(child_names)
+	if cut {
+		return nil, error_git_walk_exceeded
+	}
 
-	for _, name := range child_names {
-		child := node.children[name]
-		child_hash, err := git_store_tree(repo, child)
+	// Depth first from the source, each commit listed once its parents in the
+	// range are, so a parent is always replayed before its child.
+	type frame struct {
+		commit *object.Commit
+		next   int
+	}
+	seen := map[plumbing.Hash]bool{source.Hash: true}
+	stack := []frame{{commit: source}}
+	var replay []*object.Commit
+	for len(stack) > 0 {
+		top := &stack[len(stack)-1]
+		if top.next < len(top.commit.ParentHashes) {
+			parent := top.commit.ParentHashes[top.next]
+			top.next++
+			if !seen[parent] && marks[parent] == git_from_head {
+				seen[parent] = true
+				stack = append(stack, frame{commit: loaded[parent]})
+			}
+			continue
+		}
+		commit := top.commit
+		stack = stack[:len(stack)-1]
+		if len(commit.ParentHashes) > 1 {
+			continue
+		}
+		if len(replay) == git_list_maximum {
+			return nil, error_git_walk_exceeded
+		}
+		replay = append(replay, commit)
+	}
+	return replay, nil
+}
+
+// git_merge_edit makes the changes at paths to edit, the removals first so a
+// file may take the place of a directory the same changes empty. It answers the
+// path of a change that would leave a file and a directory of one name, and
+// makes no further change once it meets one.
+func git_merge_edit(edit *git_edit, changes map[string]git_merge_change, paths []string) (string, error) {
+	sort.Strings(paths)
+	for _, removing := range []bool{true, false} {
+		for _, path := range paths {
+			to := changes[path].to
+			if (to == nil) != removing {
+				continue
+			}
+			err := edit.set(path, to)
+			var clash *git_edit_clash
+			if errors.As(err, &clash) {
+				return clash.path, nil
+			}
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return "", nil
+}
+
+// git_edit is a tree a merge changes path by path. A directory is read only
+// when a change reaches into it, and every directory no change reaches is kept
+// by its hash, so a merge reads and writes the directories on its changed
+// paths and no others.
+type git_edit struct {
+	storer   storer.EncodedObjectStorer
+	hash     plumbing.Hash               // the tree as read or last stored
+	entries  map[string]object.TreeEntry // by name
+	children map[string]*git_edit        // the directories read, by name
+	changed  bool                        // entries differ from hash's
+}
+
+// git_edit_clash is a change that would leave a file and a directory of one
+// name: a file where a directory holds entries, or a path under a file.
+type git_edit_clash struct {
+	path string
+}
+
+func (c *git_edit_clash) Error() string {
+	return fmt.Sprintf("%q is both a file and a directory", c.path)
+}
+
+// git_edit_open reads the tree hash for editing; a zero hash is a directory the
+// edit makes.
+func git_edit_open(store storer.EncodedObjectStorer, hash plumbing.Hash) (*git_edit, error) {
+	entries, err := git_tree_entries(store, hash)
+	if err != nil {
+		return nil, err
+	}
+	return &git_edit{storer: store, hash: hash, entries: entries, children: map[string]*git_edit{}, changed: hash.IsZero()}, nil
+}
+
+// child answers the directory e holds under name, read on first use, or nil
+// when e holds none there.
+func (e *git_edit) child(name string) (*git_edit, error) {
+	if child, ok := e.children[name]; ok {
+		return child, nil
+	}
+	entry, ok := e.entries[name]
+	if !ok || entry.Mode != filemode.Dir {
+		return nil, nil
+	}
+	child, err := git_edit_open(e.storer, entry.Hash)
+	if err != nil {
+		return nil, err
+	}
+	e.children[name] = child
+	return child, nil
+}
+
+// get answers the file at path - a blob, a symlink or a submodule - or nil
+// where none is: a directory at path is no file.
+func (e *git_edit) get(path string) (*object.TreeEntry, error) {
+	parts := strings.Split(path, "/")
+	node := e
+	for _, part := range parts[:len(parts)-1] {
+		next, err := node.child(part)
+		if err != nil || next == nil {
+			return nil, err
+		}
+		node = next
+	}
+	entry, ok := node.entries[parts[len(parts)-1]]
+	if !ok || entry.Mode == filemode.Dir {
+		return nil, nil
+	}
+	return &entry, nil
+}
+
+// set puts entry's content and mode at path, or with a nil entry removes the
+// file there; a directory left empty goes with it, as git keeps none. Putting a
+// file where a directory holds entries, or a path under a file, is refused as a
+// git_edit_clash.
+func (e *git_edit) set(path string, entry *object.TreeEntry) error {
+	parts := strings.Split(path, "/")
+	trail := []*git_edit{e}
+	node := e
+	for i, part := range parts[:len(parts)-1] {
+		next, err := node.child(part)
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			if entry == nil {
+				return nil
+			}
+			if _, ok := node.entries[part]; ok {
+				return &git_edit_clash{path: strings.Join(parts[:i+1], "/")}
+			}
+			next, _ = git_edit_open(node.storer, plumbing.ZeroHash)
+			node.children[part] = next
+			node.entries[part] = object.TreeEntry{Name: part, Mode: filemode.Dir}
+		}
+		node = next
+		trail = append(trail, node)
+	}
+
+	name := parts[len(parts)-1]
+	existing, exists := node.entries[name]
+	if entry == nil {
+		if !exists || existing.Mode == filemode.Dir {
+			return nil
+		}
+		delete(node.entries, name)
+		// Empty directories go, the deepest first.
+		for i := len(trail) - 1; i > 0 && len(trail[i].entries) == 0; i-- {
+			delete(trail[i-1].entries, parts[i-1])
+			delete(trail[i-1].children, parts[i-1])
+		}
+	} else {
+		if exists && existing.Mode == filemode.Dir {
+			child, err := node.child(name)
+			if err != nil {
+				return err
+			}
+			if len(child.entries) > 0 {
+				return &git_edit_clash{path: path}
+			}
+			delete(node.children, name)
+		}
+		node.entries[name] = object.TreeEntry{Name: name, Mode: entry.Mode, Hash: entry.Hash}
+	}
+	for _, changed := range trail {
+		changed.changed = true
+	}
+	return nil
+}
+
+// store writes the directories the edit changed, from the leaves up, and
+// answers the tree's hash. A tree the repository holds already is not written
+// again: go-git writes a loose copy of any object not already loose, packed
+// or not.
+func (e *git_edit) store(ctx context.Context) (plumbing.Hash, error) {
+	if !e.changed {
+		return e.hash, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return plumbing.ZeroHash, err
+	}
+	for name, child := range e.children {
+		if !child.changed {
+			continue
+		}
+		hash, err := child.store(ctx)
 		if err != nil {
 			return plumbing.ZeroHash, err
 		}
-		all_entries = append(all_entries, object.TreeEntry{
-			Name: name,
-			Mode: filemode.Dir,
-			Hash: child_hash,
-		})
+		e.entries[name] = object.TreeEntry{Name: name, Mode: filemode.Dir, Hash: hash}
 	}
 
-	// Add file entries
-	all_entries = append(all_entries, node.entries...)
-
-	// Sort entries (git requires sorted tree entries)
-	sort.Slice(all_entries, func(i, j int) bool {
-		// Git sorts directories with trailing slash
-		ni := all_entries[i].Name
-		nj := all_entries[j].Name
-		if all_entries[i].Mode == filemode.Dir {
-			ni += "/"
+	entries := make([]object.TreeEntry, 0, len(e.entries))
+	for _, entry := range e.entries {
+		entries = append(entries, entry)
+	}
+	// git orders a directory as its name with a "/" after it.
+	key := func(entry object.TreeEntry) string {
+		if entry.Mode == filemode.Dir {
+			return entry.Name + "/"
 		}
-		if all_entries[j].Mode == filemode.Dir {
-			nj += "/"
-		}
-		return ni < nj
-	})
+		return entry.Name
+	}
+	sort.Slice(entries, func(i, j int) bool { return key(entries[i]) < key(entries[j]) })
 
-	tree := &object.Tree{Entries: all_entries}
-	obj := repo.Storer.NewEncodedObject()
-	obj.SetType(plumbing.TreeObject)
-	err := tree.Encode(obj)
-	if err != nil {
+	obj := e.storer.NewEncodedObject()
+	if err := (&object.Tree{Entries: entries}).Encode(obj); err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("failed to encode tree: %v", err)
 	}
-	hash, err := repo.Storer.SetEncodedObject(obj)
-	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("failed to store tree: %v", err)
+	hash := obj.Hash()
+	if e.storer.HasEncodedObject(hash) != nil {
+		if _, err := e.storer.SetEncodedObject(obj); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("failed to store tree: %v", err)
+		}
 	}
+	e.hash = hash
+	e.changed = false
 	return hash, nil
 }
 
@@ -4571,6 +5049,7 @@ func api_git_archive(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	var dest io.Writer
 	var destination *stream_destination
+	var served *Action
 	if stream != nil {
 		defer stream.close_write()
 		// A transfer to a peer, ending with its call (stream_bound) and reset
@@ -4591,6 +5070,7 @@ func api_git_archive(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 			action.web.Status(http.StatusOK)
 		}
 		dest = action.web.Writer
+		served = action
 	}
 
 	mtime := commit.Author.When
@@ -4598,17 +5078,23 @@ func api_git_archive(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	switch format {
 	case "zip":
-		err = git_archive_write_zip(w, tree, prefix, mtime)
+		err = git_archive_write_zip(w, repo.Storer, tree, prefix, mtime)
 	case "tar.gz":
-		err = git_archive_write_targz(w, tree, prefix, mtime)
+		err = git_archive_write_targz(w, repo.Storer, tree, prefix, mtime)
 	case "tar.bz2":
-		err = git_archive_write_tarbz2(w, tree, prefix, mtime)
+		err = git_archive_write_tarbz2(w, repo.Storer, tree, prefix, mtime)
 	}
 	if err != nil && stream != nil {
 		if destination.failed != nil {
 			stream.abandoned = true
 		}
 		stream.reset()
+	}
+	if err != nil && served != nil {
+		// The 200 and part of the archive may be out, closed as an archive
+		// of fewer files: the response is aborted (web_action_written), so
+		// the client sees the download fail rather than take it for whole.
+		served.broken.Store(true)
 	}
 	if err != nil && !is_client_disconnect(err) {
 		return sl_error(fn, "failed to write archive: %v", err)
@@ -4629,10 +5115,29 @@ func (c *git_archive_counter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// git_tree_files visits each file under tree with its path, as go-git's file
+// iterator does - not directories, nor submodules, which name a commit in
+// another repository - but through git_tree_walk, so a directory that cannot
+// be read is an error rather than the end of the files.
+func git_tree_files(store storer.EncodedObjectStorer, tree *object.Tree, visit func(*object.File) error) error {
+	return git_tree_walk(context.Background(), store, tree, func(path string, entry object.TreeEntry) error {
+		if entry.Mode == filemode.Dir || entry.Mode == filemode.Submodule {
+			return nil
+		}
+		blob, err := object.GetBlob(store, entry.Hash)
+		if err != nil {
+			return fmt.Errorf("file %q (%s) cannot be read: %w", path, entry.Hash, err)
+		}
+		return visit(object.NewFile(path, entry.Mode, blob))
+	})
+}
+
 // git_archive_write_zip walks the tree and writes a zip archive
-func git_archive_write_zip(w io.Writer, tree *object.Tree, prefix string, mtime time.Time) error {
+func git_archive_write_zip(w io.Writer, store storer.EncodedObjectStorer, tree *object.Tree, prefix string, mtime time.Time) (err error) {
 	zw := zip.NewWriter(w)
-	defer zw.Close()
+	// Close writes the central directory: an archive whose last write failed
+	// is not one, and the caller must hear so.
+	defer func() { err = errors.Join(err, zw.Close()) }()
 
 	// Always include the prefix directory entry — extracting an empty repo's
 	// archive should still yield <prefix>/ rather than a pile of nothing.
@@ -4648,14 +5153,7 @@ func git_archive_write_zip(w io.Writer, tree *object.Tree, prefix string, mtime 
 		}
 	}
 
-	files := tree.Files()
-	defer files.Close()
-
-	return files.ForEach(func(f *object.File) error {
-		if f.Mode == filemode.Submodule {
-			return nil
-		}
-
+	return git_tree_files(store, tree, func(f *object.File) error {
 		hdr := &zip.FileHeader{
 			Name:     prefix + f.Name,
 			Method:   zip.Deflate,
@@ -4685,27 +5183,31 @@ func git_archive_write_zip(w io.Writer, tree *object.Tree, prefix string, mtime 
 	})
 }
 
-// git_archive_write_targz walks the tree and writes a gzipped tar archive
-func git_archive_write_targz(w io.Writer, tree *object.Tree, prefix string, mtime time.Time) error {
+// git_archive_write_targz walks the tree and writes a gzipped tar archive. The
+// compressor's Close writes its last block and trailer, so its error is the
+// archive's.
+func git_archive_write_targz(w io.Writer, store storer.EncodedObjectStorer, tree *object.Tree, prefix string, mtime time.Time) error {
 	gz := gzip.NewWriter(w)
-	defer gz.Close()
-	return git_archive_write_tar(gz, tree, prefix, mtime)
+	err := git_archive_write_tar(gz, store, tree, prefix, mtime)
+	return errors.Join(err, gz.Close())
 }
 
-// git_archive_write_tarbz2 walks the tree and writes a bzip2-compressed tar archive
-func git_archive_write_tarbz2(w io.Writer, tree *object.Tree, prefix string, mtime time.Time) error {
+// git_archive_write_tarbz2 walks the tree and writes a bzip2-compressed tar
+// archive, its last block written by Close.
+func git_archive_write_tarbz2(w io.Writer, store storer.EncodedObjectStorer, tree *object.Tree, prefix string, mtime time.Time) error {
 	bz, err := bzip2.NewWriter(w, &bzip2.WriterConfig{Level: bzip2.DefaultCompression})
 	if err != nil {
 		return err
 	}
-	defer bz.Close()
-	return git_archive_write_tar(bz, tree, prefix, mtime)
+	err = git_archive_write_tar(bz, store, tree, prefix, mtime)
+	return errors.Join(err, bz.Close())
 }
 
-// git_archive_write_tar walks the tree and writes a tar archive to w
-func git_archive_write_tar(w io.Writer, tree *object.Tree, prefix string, mtime time.Time) error {
+// git_archive_write_tar walks the tree and writes a tar archive to w, its end
+// blocks written by Close.
+func git_archive_write_tar(w io.Writer, store storer.EncodedObjectStorer, tree *object.Tree, prefix string, mtime time.Time) (err error) {
 	tw := tar.NewWriter(w)
-	defer tw.Close()
+	defer func() { err = errors.Join(err, tw.Close()) }()
 
 	// Always include the prefix directory entry — extracting an empty repo's
 	// archive should still yield <prefix>/ rather than a pile of nothing.
@@ -4720,14 +5222,7 @@ func git_archive_write_tar(w io.Writer, tree *object.Tree, prefix string, mtime 
 		}
 	}
 
-	files := tree.Files()
-	defer files.Close()
-
-	return files.ForEach(func(f *object.File) error {
-		if f.Mode == filemode.Submodule {
-			return nil
-		}
-
+	return git_tree_files(store, tree, func(f *object.File) error {
 		hdr := &tar.Header{
 			Name:    prefix + f.Name,
 			Size:    f.Size,
@@ -4782,7 +5277,13 @@ func git_archive_write_tar(w io.Writer, tree *object.Tree, prefix string, mtime 
 // handler takes it rather than looking it up again - it used to re-query
 // users.db by fingerprint on every git request, in a second copy of this
 // function that served the path-routed URL.
-func git_http_handler(c *gin.Context, a *App, owner *User, user *User, e *Entity, path string) bool {
+//
+// Who is asking comes from a git credential alone - a token of this app
+// minted for git, sent as Basic auth (git_authenticate) - never from the user
+// web_action resolved from the session cookie or a Bearer token: no git client
+// sends a cookie, and a token minted for another purpose must not clone or
+// push. With none the caller is anonymous.
+func git_http_handler(c *gin.Context, a *App, owner *User, e *Entity, path string) bool {
 	if owner == nil || e == nil {
 		c.String(http.StatusNotFound, "Repository not found") // i18n-ok: git protocol, read by the client not a person
 		return true
@@ -4817,10 +5318,7 @@ func git_http_handler(c *gin.Context, a *App, owner *User, user *User, e *Entity
 	// Determine if this is a read or write operation
 	is_write := service == "git-receive-pack"
 
-	// Try to authenticate if credentials are provided
-	if user == nil {
-		user = git_authenticate(c, a)
-	}
+	user := git_authenticate(c, a)
 
 	// A missing app-system database is refused, not skipped: db_app_system
 	// returns nil when the handle cannot be created at all, and treating that
@@ -4994,7 +5492,7 @@ type git_filter_rule func(kind plumbing.ObjectType, size int64, depth int) bool
 // has been told we honour it. A filter never removes an object named as a want,
 // only ones reached from them - otherwise a lazy fetch could never retrieve its
 // blob.
-func git_filter_apply(storage storer.Storer, objects []plumbing.Hash, specification string, wants []plumbing.Hash) ([]plumbing.Hash, error) {
+func git_filter_apply(ctx context.Context, storage storer.Storer, objects []plumbing.Hash, specification string, wants []plumbing.Hash) ([]plumbing.Hash, error) {
 	rules, measured, err := git_filter_parse(specification)
 	if err != nil {
 		return nil, err
@@ -5003,13 +5501,16 @@ func git_filter_apply(storage storer.Storer, objects []plumbing.Hash, specificat
 
 	depths := map[plumbing.Hash]int{}
 	if measured {
-		if depths, err = git_object_depths(storage, objects); err != nil {
+		if depths, err = git_object_depths(ctx, storage, objects); err != nil {
 			return nil, err
 		}
 	}
 
 	kept := make([]plumbing.Hash, 0, len(objects))
 	for _, hash := range objects {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if requested[hash] {
 			kept = append(kept, hash)
 			continue
@@ -5139,9 +5640,9 @@ func git_filter_kind(name string) (plumbing.ObjectType, error) {
 // git_object_depths measures how far each tree and blob sits from the root tree
 // of a commit carrying it: the root tree is 0, its own entries 1, and so on.
 // An object reached by several paths takes the shallowest.
-func git_object_depths(storage storer.Storer, objects []plumbing.Hash) (map[plumbing.Hash]int, error) {
+func git_object_depths(ctx context.Context, storage storer.Storer, objects []plumbing.Hash) (map[plumbing.Hash]int, error) {
 	depths := map[plumbing.Hash]int{}
-	err := git_walk_paths(storage, git_commit_roots(storage, objects), func(path string, hash plumbing.Hash) {
+	err := git_walk_paths(ctx, storage, git_commit_roots(storage, objects), func(path string, hash plumbing.Hash) {
 		depth := 0
 		if path != "" {
 			depth = strings.Count(path, "/") + 1
@@ -5227,6 +5728,27 @@ func (r *git_request) shallow() bool {
 	return len(r.shallows) > 0 || r.deepening()
 }
 
+// git_exclusions_maximum is the most different deepen-not names one request
+// may give. git sends one per --shallow-exclude it is given; a request body of
+// up to git_negotiation_maximum compressed held hundreds of thousands, each
+// read and resolved.
+const git_exclusions_maximum = 64
+
+// exclusion adds a deepen-not name, once however often it is given, and
+// refuses one past git_exclusions_maximum.
+func (r *git_request) exclusion(name string) error {
+	for _, given := range r.exclude {
+		if given == name {
+			return nil
+		}
+	}
+	if len(r.exclude) == git_exclusions_maximum {
+		return fmt.Errorf("more than %d deepen-not lines", git_exclusions_maximum)
+	}
+	r.exclude = append(r.exclude, name)
+	return nil
+}
+
 // git_request_decode reads a whole upload-pack request body in one pass: every
 // line in the v0 grammar is tagged by its keyword, so the sections need not be
 // tracked, and flush packets carry nothing and are skipped.
@@ -5289,7 +5811,9 @@ func git_request_decode(reader io.Reader) (*git_request, error) {
 			request.since = time.Unix(seconds, 0).UTC()
 
 		case "deepen-not":
-			request.exclude = append(request.exclude, argument)
+			if err := request.exclusion(argument); err != nil {
+				return nil, err
+			}
 
 		case "filter":
 			request.filter = argument
@@ -5305,12 +5829,14 @@ func git_request_decode(reader io.Reader) (*git_request, error) {
 	return request, scanner.Err()
 }
 
-// git_request_hash parses an object name. plumbing.NewHash reports nothing for
-// malformed input - it returns the zero hash, which is indistinguishable from a
-// client genuinely naming all zeroes - so the text is checked here.
+// git_request_hash parses an object name: forty hexadecimal digits
+// (git_object_name), not all zero, which names no object. plumbing.NewHash
+// reports nothing for malformed input - it decodes the leading hexadecimal
+// pairs and stops, so "aa" and 38 x's read as aa000... - so the text is
+// checked here.
 func git_request_hash(text string) (plumbing.Hash, error) {
-	hash := plumbing.NewHash(text)
-	if len(text) != 40 || hash.IsZero() {
+	hash, ok := git_object_name(text)
+	if !ok || hash.IsZero() {
 		return plumbing.ZeroHash, fmt.Errorf("malformed object name %q", text)
 	}
 	return hash, nil
@@ -5436,6 +5962,32 @@ func git_storage_budget(owner *User) int64 {
 		remaining = file_maximum_storage
 	}
 	return remaining
+}
+
+// git_storage_room is what owner may still store, measured for a push whose
+// pack, held bytes, was in its staging directory by landed. A walk of the
+// owner's storage begun since then counted that pack, which is not stored
+// yet, so it is given back; one begun before counted none of it, or some,
+// and nothing is given back.
+func git_storage_room(owner *User, held int64, landed time.Time) int64 {
+	remaining := git_storage_budget(owner)
+	if held <= 0 || remaining >= file_maximum_storage {
+		return remaining
+	}
+	figure := storage_figure_of(owner.UID)
+	figure.lock.Lock()
+	walked := figure.measured.After(landed)
+	figure.lock.Unlock()
+	if !walked {
+		return remaining
+	}
+	// Measured afresh: git_storage_budget answers none for a pack that took
+	// the figure past the quota, and that pack's own bytes are given back.
+	remaining, err := user_storage_remaining(owner)
+	if err != nil {
+		return 0
+	}
+	return min(max(remaining+held, 0), file_maximum_storage)
 }
 
 // git_budget_needed reports whether a service spends the owner's storage budget.
@@ -5895,7 +6447,7 @@ func git_v2_fetch(c *gin.Context, storage storer.Storer, repo_path string, argum
 	// the client opts into here; git_v2_fetch_request sets the capability.
 	band := git_band_open(c.Writer, request.capabilities)
 	band.message("Enumerating objects: %d, done.\n", len(selection.objects))
-	if err := git_upload_pack_send(band, storage, selection); err != nil {
+	if err := git_upload_pack_send(c.Request.Context(), band, storage, selection); err != nil {
 		info("git_v2_fetch: encoding the packfile for %s failed: %v", repo_path, err)
 		band.fail("packfile generation failed")
 	}
@@ -5951,7 +6503,9 @@ func git_v2_fetch_request(arguments []string) (*git_request, error) {
 			request.since = time.Unix(seconds, 0).UTC()
 
 		case "deepen-not":
-			request.exclude = append(request.exclude, value)
+			if err := request.exclusion(value); err != nil {
+				return nil, err
+			}
 
 		case "deepen-relative":
 			request.relative = true
@@ -6006,14 +6560,21 @@ func git_upload_pack_select(ctx context.Context, storage storer.Storer, request 
 		if !pack {
 			return selection, nil
 		}
-		// A clone holds nothing, so everything the wants reach goes, and
-		// revlist walks that directly.
+		// A clone holds nothing, so everything the wants reach goes: every
+		// commit behind them, and what their trees reach.
 		if len(known) == 0 {
-			var err error
-			if selection.objects, err = revlist.Objects(storage, request.wants, nil); err != nil {
+			tips, tags, named, err := git_wants(storage, request.wants)
+			if err != nil {
 				return nil, err
 			}
-			return selection, git_upload_pack_trim(storage, request, selection)
+			commits, _, err := git_history(ctx, storage, tips, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+			if selection.objects, err = git_objects(ctx, storage, commits, nil, tags, named); err != nil {
+				return nil, err
+			}
+			return selection, git_upload_pack_trim(ctx, storage, request, selection)
 		}
 		// The ordinary case, walked as git walks it: the commits the wants
 		// reach and the haves do not, then what their trees reach less what
@@ -6033,10 +6594,10 @@ func git_upload_pack_select(ctx context.Context, storage storer.Storer, request 
 			return nil, err
 		}
 		selection.edges = edge
-		if selection.objects, err = git_objects(storage, wanted, edge, tags, named); err != nil {
+		if selection.objects, err = git_objects(ctx, storage, wanted, edge, tags, named); err != nil {
 			return nil, err
 		}
-		return selection, git_upload_pack_trim(storage, request, selection)
+		return selection, git_upload_pack_trim(ctx, storage, request, selection)
 	}
 
 	tips, tags, named, err := git_wants(storage, request.wants)
@@ -6050,7 +6611,7 @@ func git_upload_pack_select(ctx context.Context, storage storer.Storer, request 
 	var included []plumbing.Hash
 	if request.deepening() {
 		var boundary []plumbing.Hash
-		if included, boundary, err = git_upload_pack_history(storage, request, tips); err != nil {
+		if included, boundary, err = git_upload_pack_history(ctx, storage, request, tips); err != nil {
 			return nil, err
 		}
 		edge := git_hash_set(boundary)
@@ -6070,7 +6631,7 @@ func git_upload_pack_select(ctx context.Context, storage storer.Storer, request 
 	// What the client already holds, its own boundary respected. A walk that
 	// ran past that boundary would conclude it has objects it does not, and
 	// the pack would arrive missing them.
-	held, _, err := git_history(storage, known, git_hash_set(request.shallows), nil)
+	held, _, err := git_history(ctx, storage, known, git_hash_set(request.shallows), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -6088,7 +6649,7 @@ func git_upload_pack_select(ctx context.Context, storage storer.Storer, request 
 		for _, hash := range held {
 			cut[hash] = true
 		}
-		reached, _, err := git_history(storage, tips, cut, nil)
+		reached, _, err := git_history(ctx, storage, tips, cut, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -6116,10 +6677,10 @@ func git_upload_pack_select(ctx context.Context, storage storer.Storer, request 
 		}
 	}
 	selection.edges = edge
-	if selection.objects, err = git_objects(storage, included, edge, tags, named); err != nil {
+	if selection.objects, err = git_objects(ctx, storage, included, edge, tags, named); err != nil {
 		return nil, err
 	}
-	return selection, git_upload_pack_trim(storage, request, selection)
+	return selection, git_upload_pack_trim(ctx, storage, request, selection)
 }
 
 // git_wants sorts a fetch's wants. A commit is a tip to walk history from; a
@@ -6228,7 +6789,7 @@ func git_edges(storage storer.EncodedObjectStorer, commits []plumbing.Hash, held
 // git_upload_pack_trim adds the tags include-tag asked to travel with the pack,
 // drops whatever a partial-clone filter excludes, and settles the order. Tags
 // first, since a filter is entitled to remove one again.
-func git_upload_pack_trim(storage storer.Storer, request *git_request, selection *git_selection) error {
+func git_upload_pack_trim(ctx context.Context, storage storer.Storer, request *git_request, selection *git_selection) error {
 	var err error
 	if request.tags {
 		if selection.objects, err = git_include_tags(storage, selection.objects); err != nil {
@@ -6236,7 +6797,7 @@ func git_upload_pack_trim(storage storer.Storer, request *git_request, selection
 		}
 	}
 	if request.filter != "" {
-		if selection.objects, err = git_filter_apply(storage, selection.objects, request.filter, request.wants); err != nil {
+		if selection.objects, err = git_filter_apply(ctx, storage, selection.objects, request.filter, request.wants); err != nil {
 			return err
 		}
 	}
@@ -6253,34 +6814,34 @@ func git_sort_hashes(hashes []plumbing.Hash) {
 
 // git_upload_pack_history works out which commits a shallow fetch covers, and
 // which of them end up on the boundary.
-func git_upload_pack_history(storage storer.Storer, request *git_request, tips []plumbing.Hash) (included, boundary []plumbing.Hash, err error) {
+func git_upload_pack_history(ctx context.Context, storage storer.Storer, request *git_request, tips []plumbing.Hash) (included, boundary []plumbing.Hash, err error) {
 	// deepen-relative measures depth from where the client's history stops, so the
 	// new boundary comes from its shallow commits first. Counting a shallow commit
 	// itself as 1, depth+1 adds exactly the generations asked for.
 	if request.relative && request.depth > 0 && len(request.shallows) > 0 {
-		_, edge, err := git_history(storage, request.shallows, nil, git_depth_limit(request.depth+1))
+		_, edge, err := git_history(ctx, storage, request.shallows, nil, git_depth_limit(request.depth+1))
 		if err != nil {
 			return nil, nil, err
 		}
-		return git_history(storage, tips, git_hash_set(edge), nil)
+		return git_history(ctx, storage, tips, git_hash_set(edge), nil)
 	}
 
-	follow, err := git_upload_pack_limit(storage, request)
+	follow, err := git_upload_pack_limit(ctx, storage, request)
 	if err != nil {
 		return nil, nil, err
 	}
-	return git_history(storage, tips, nil, follow)
+	return git_history(ctx, storage, tips, nil, follow)
 }
 
 // git_upload_pack_limit builds the rule deciding how far back a deepening
 // request reaches. It returns nil when the client named no limit at all, which
 // means walk the whole history - `git fetch --unshallow` arrives as a depth of
 // 2147483647 and amounts to the same thing.
-func git_upload_pack_limit(storage storer.Storer, request *git_request) (func(*object.Commit, int) bool, error) {
+func git_upload_pack_limit(ctx context.Context, storage storer.Storer, request *git_request) (func(*object.Commit, int) bool, error) {
 	var excluded map[plumbing.Hash]bool
 	if len(request.exclude) > 0 {
 		var err error
-		if excluded, err = git_excluded(storage, request.exclude); err != nil {
+		if excluded, err = git_excluded(ctx, storage, request.exclude); err != nil {
 			return nil, err
 		}
 	}
@@ -6306,8 +6867,11 @@ func git_depth_limit(depth int) func(*object.Commit, int) bool {
 
 // git_excluded resolves the refs a deepen-not names and returns every commit
 // reachable from them: --shallow-exclude means "stop where this history begins".
-func git_excluded(storage storer.Storer, refs []string) (map[plumbing.Hash]bool, error) {
-	excluded := map[plumbing.Hash]bool{}
+// The history is walked once from all of them together, however many name the
+// same commit, so its cost is one walk whatever the request says.
+func git_excluded(ctx context.Context, storage storer.Storer, refs []string) (map[plumbing.Hash]bool, error) {
+	var roots []plumbing.Hash
+	named := map[plumbing.Hash]bool{}
 	for _, name := range refs {
 		hash, err := git_reference_hash(storage, name)
 		if err != nil {
@@ -6317,15 +6881,16 @@ func git_excluded(storage storer.Storer, refs []string) (map[plumbing.Hash]bool,
 		if err != nil {
 			return nil, err
 		}
-		reached, _, err := git_history(storage, []plumbing.Hash{commit}, nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		for _, hash := range reached {
-			excluded[hash] = true
+		if !named[commit] {
+			named[commit] = true
+			roots = append(roots, commit)
 		}
 	}
-	return excluded, nil
+	reached, _, err := git_history(ctx, storage, roots, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return git_hash_set(reached), nil
 }
 
 // git_reference_hash resolves a name the client gave, trying the abbreviations
@@ -6349,8 +6914,11 @@ func git_reference_hash(storage storer.ReferenceStorer, name string) (plumbing.H
 //
 // follow decides each parent edge, given the parent and its distance from a
 // root, counting a root as 1; nil follows every edge. Commits in cut are
-// grafted roots: they are reached, but nothing behind them is.
+// grafted roots: they are reached, but nothing behind them is. The walk stops
+// with ctx's error once ctx is done, so a request whose client has gone does
+// not walk on to the end of the history.
 func git_history(
+	ctx context.Context,
 	storage storer.EncodedObjectStorer,
 	roots []plumbing.Hash,
 	cut map[plumbing.Hash]bool,
@@ -6363,6 +6931,9 @@ func git_history(
 
 	parents := map[plumbing.Hash][]plumbing.Hash{}
 	included := map[plumbing.Hash]bool{}
+	// Parents read to ask follow about them, kept until they are walked so
+	// each commit is read once.
+	loaded := map[plumbing.Hash]*object.Commit{}
 	queue := make([]step, 0, len(roots))
 	for _, root := range roots {
 		queue = append(queue, step{hash: root, depth: 1})
@@ -6372,13 +6943,18 @@ func git_history(
 	// its shortest path from a root. A depth limit that saw a longer path
 	// first would cut away history the client asked for.
 	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		current := queue[0]
 		queue = queue[1:]
 		if included[current.hash] {
 			continue
 		}
-		commit, err := object.GetCommit(storage, current.hash)
-		if err != nil {
+		commit, ok := loaded[current.hash]
+		if ok {
+			delete(loaded, current.hash)
+		} else if commit, err = object.GetCommit(storage, current.hash); err != nil {
 			return nil, nil, err
 		}
 		included[current.hash] = true
@@ -6392,15 +6968,18 @@ func git_history(
 			if included[parent] {
 				continue
 			}
-			ancestor, err := object.GetCommit(storage, parent)
-			if err != nil {
-				// A parent this repository does not hold ends the history
-				// here as surely as a depth limit does.
-				continue
+			ancestor, ok := loaded[parent]
+			if !ok {
+				if ancestor, err = object.GetCommit(storage, parent); err != nil {
+					// A parent this repository does not hold ends the
+					// history here as surely as a depth limit does.
+					continue
+				}
 			}
 			if follow != nil && !follow(ancestor, current.depth+1) {
 				continue
 			}
+			loaded[parent] = ancestor
 			queue = append(queue, step{hash: parent, depth: current.depth + 1})
 		}
 	}
@@ -6423,7 +7002,7 @@ func git_history(
 // their trees reach and the edge commits' trees do not (git_edges), plus the
 // commits and tag objects. Only trees are walked, never parents - the caller
 // has already decided which commits are in play.
-func git_objects(storage storer.Storer, wanted, edge, tags, named []plumbing.Hash) ([]plumbing.Hash, error) {
+func git_objects(ctx context.Context, storage storer.Storer, wanted, edge, tags, named []plumbing.Hash) ([]plumbing.Hash, error) {
 	edge_trees, err := git_trees(storage, edge)
 	if err != nil {
 		return nil, err
@@ -6432,17 +7011,21 @@ func git_objects(storage storer.Storer, wanted, edge, tags, named []plumbing.Has
 	if err != nil {
 		return nil, err
 	}
-	// revlist expands the edge trees into everything they reach, once, and
-	// walks the wanted trees against that. Only trees go in, so neither walk
+	// The edge trees are expanded into everything they reach, once, and the
+	// wanted trees walked against that. Only trees go in, so neither walk
 	// reaches a parent commit the client does not hold. Objects named
 	// directly by the client are walked the same way, so a tree asked for by
 	// name brings what it contains.
-	objects, err := revlist.Objects(storage, append(wanted_trees, named...), edge_trees)
+	walked := map[plumbing.Hash]bool{}
+	if _, err := git_tree_objects(ctx, storage, edge_trees, walked, true); err != nil {
+		return nil, err
+	}
+	objects, err := git_tree_objects(ctx, storage, append(wanted_trees, named...), walked, false)
 	if err != nil {
 		return nil, err
 	}
 
-	// revlist saw only trees, so the commits and tags are not in the list yet.
+	// Only trees were walked, so the commits and tags are not in the list yet.
 	seen := git_hash_set(edge)
 	for _, hash := range append(append([]plumbing.Hash{}, wanted...), tags...) {
 		if !seen[hash] {
@@ -6451,6 +7034,57 @@ func git_objects(storage storer.Storer, wanted, edge, tags, named []plumbing.Has
 		}
 	}
 	return objects, nil
+}
+
+// git_tree_objects answers the trees and blobs roots reach that seen does not
+// hold, adding each to seen, and stops with ctx's error once ctx is done. A
+// root is a tree or a blob. A tree's entries are followed by their mode, so a
+// blob is named without being read, and a submodule's entry - a commit in
+// another repository - is left out. With absent set an object the store does
+// not hold is passed over, for the client's side of a fetch, which revlist
+// read the same way; without it, it fails the walk.
+func git_tree_objects(ctx context.Context, storage storer.EncodedObjectStorer, roots []plumbing.Hash, seen map[plumbing.Hash]bool, absent bool) ([]plumbing.Hash, error) {
+	var found []plumbing.Hash
+	pending := append([]plumbing.Hash{}, roots...)
+	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hash := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if seen[hash] {
+			continue
+		}
+		// Only a root or a directory is read: a root to learn its type, a
+		// directory for its entries.
+		obj, err := storage.EncodedObject(plumbing.AnyObject, hash)
+		if absent && errors.Is(err, plumbing.ErrObjectNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		seen[hash] = true
+		found = append(found, hash)
+		if obj.Type() != plumbing.TreeObject {
+			continue
+		}
+		tree, err := object.DecodeTree(storage, obj)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range tree.Entries {
+			switch {
+			case seen[entry.Hash] || entry.Mode == filemode.Submodule:
+			case entry.Mode == filemode.Dir:
+				pending = append(pending, entry.Hash)
+			default:
+				seen[entry.Hash] = true
+				found = append(found, entry.Hash)
+			}
+		}
+	}
+	return found, nil
 }
 
 // git_trees returns the tree each commit points at.
@@ -6649,7 +7283,7 @@ func git_upload_pack(c *gin.Context, repo_path string, reader io.ReadCloser) boo
 	band := git_band_open(c.Writer, request.capabilities)
 	band.message("Enumerating objects: %d, done.\n", len(selection.objects))
 
-	if err := git_upload_pack_send(band, storage, selection); err != nil {
+	if err := git_upload_pack_send(c.Request.Context(), band, storage, selection); err != nil {
 		// Past this point the status and the acknowledgements have gone out,
 		// so there is no HTTP error left to send. With a side band the client
 		// gets the reason; without one it sees a truncated pack and says so
@@ -6675,9 +7309,10 @@ const git_progress_interval = 1 << 20
 // holding two candidate packs in memory to compare them is not.
 const git_thin_maximum = 50000
 
-// Largest object a delta is computed for. Both sides are held in memory to
-// diff them, so a pathological blob would otherwise decide how much memory a
-// fetch takes.
+// Largest object a delta is computed for, in a thin pack and in the encoder's
+// search alike (pack.Encoder.Maximum). Both sides are held in memory to diff
+// them, so a pathological blob would otherwise decide how much memory a fetch
+// or a repack takes.
 const git_thin_object_maximum = 64 << 20
 
 // Most a candidate pack may occupy in memory. Comparing thin against whole
@@ -6710,7 +7345,7 @@ func (c *git_capped) Write(p []byte) (int, error) {
 // what the client already holds, the ordinary encoder deltifies within the pack,
 // and neither wins every time (git_upload_pack_candidate). Oversize fetches
 // skip the comparison.
-func git_upload_pack_send(band *git_band, storage storer.Storer, selection *git_selection) error {
+func git_upload_pack_send(ctx context.Context, band *git_band, storage storer.Storer, selection *git_selection) error {
 	if whole := git_pack_whole(storage, selection.objects); whole != nil {
 		defer whole.Close()
 		written, err := band.send(whole)
@@ -6720,7 +7355,7 @@ func git_upload_pack_send(band *git_band, storage storer.Storer, selection *git_
 		band.message("Sending objects: %s, done.\n", git_bytes(written))
 		return nil
 	}
-	if chosen := git_upload_pack_candidate(storage, selection); chosen != nil {
+	if chosen := git_upload_pack_candidate(ctx, storage, selection); chosen != nil {
 		written, err := band.send(bytes.NewReader(chosen))
 		if err != nil {
 			return err
@@ -6732,21 +7367,29 @@ func git_upload_pack_send(band *git_band, storage storer.Storer, selection *git_
 	// The encoder runs beside the send and reads the store, so the send
 	// waits for it to stop before the request closes the store: a client
 	// gone mid-pack closes the pipe, and the encoder ends at its next write.
+	// It runs under guard, since recover sees only its own goroutine's
+	// panics: the encoder panics on states it does not expect, in a pack a
+	// pusher sent, and a panic here ended the server for one fetch.
 	reader, writer := io.Pipe()
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		encoder, done := git_encoder(writer, storage)
-		defer done()
-		// History cut short leaves nearly every file stored against an older
-		// version of itself that is not sent. Searching each for another base
-		// ran it against a window of unrelated files, which found almost
-		// nothing, for most of a core-size repository's shallow clone: only
-		// one with another version in the pack is searched (Related). A fetch
-		// keeps the search, which finds the other versions it carries.
-		encoder.Related = selection.cut
-		_, err := encoder.Encode(selection.objects, git_pack_window)
-		writer.CloseWithError(err)
+		guard("git pack encoder", func() {
+			writer.CloseWithError(errors.New("the pack could not be encoded"))
+		}, func() {
+			encoder, done := git_encoder(writer, storage)
+			defer done()
+			// History cut short leaves nearly every file stored against an
+			// older version of itself that is not sent. Searching each for
+			// another base ran it against a window of unrelated files, which
+			// found almost nothing, for most of a core-size repository's
+			// shallow clone: only one with another version in the pack is
+			// searched (Related). A fetch keeps the search, which finds the
+			// other versions it carries.
+			encoder.Related = selection.cut
+			_, err := encoder.Encode(selection.objects, git_pack_window)
+			writer.CloseWithError(err)
+		})
 	}()
 	written, err := band.send(reader)
 	reader.Close()
@@ -6761,8 +7404,8 @@ func git_upload_pack_send(band *git_band, storage storer.Storer, selection *git_
 // git_upload_pack_candidate returns the pack to send when a thin one was worth
 // building and both candidates fitted in memory to be compared, and nil when
 // the streamed encoder is the answer.
-func git_upload_pack_candidate(storage storer.Storer, selection *git_selection) []byte {
-	thin, compare := git_thin_candidate(storage, selection)
+func git_upload_pack_candidate(ctx context.Context, storage storer.Storer, selection *git_selection) []byte {
+	thin, compare := git_thin_candidate(ctx, storage, selection)
 	if thin == nil {
 		return nil
 	}
@@ -6812,11 +7455,11 @@ func git_upload_pack_candidate(storage storer.Storer, selection *git_selection) 
 // trees of the commits where the client's history meets the pack's, as git
 // takes them for a thin pack, rather than from every commit the client
 // offered, whose trees cost the search more than the rest of it.
-func git_thin_candidate(storage storer.Storer, selection *git_selection) ([]byte, bool) {
+func git_thin_candidate(ctx context.Context, storage storer.Storer, selection *git_selection) ([]byte, bool) {
 	if !selection.thin || len(selection.objects) > git_thin_maximum || len(selection.edges) == 0 {
 		return nil, false
 	}
-	bases, err := git_thin_bases(storage, selection.objects, selection.edges)
+	bases, err := git_thin_bases(ctx, storage, selection.objects, selection.edges)
 	if err != nil || len(bases) == 0 {
 		if err != nil {
 			debug("git_thin_candidate: choosing delta bases failed: %v", err)
@@ -6916,6 +7559,7 @@ func git_pack_plain(storage storer.Storer, objects []plumbing.Hash) ([]byte, err
 func git_encoder(writer io.Writer, storage storer.Storer) (encoder *pack.Encoder, done func()) {
 	encoder = pack.NewEncoder(writer, &git_serial{Storer: storage}, false)
 	encoder.Search = git_loose(storage)
+	encoder.Maximum = git_thin_object_maximum
 	stored := git_stored_open(storage)
 	if stored == nil {
 		return encoder, func() {}
@@ -7312,9 +7956,9 @@ func git_pack_entry(writer io.Writer, kind plumbing.ObjectType, size int64) erro
 // already holds at the same path. Path is the signal git's own "preferred base"
 // selection uses; matching by size or similarity would mean scanning the
 // client's whole store per object.
-func git_thin_bases(storage storer.Storer, objects []plumbing.Hash, known []plumbing.Hash) (map[plumbing.Hash]plumbing.Hash, error) {
+func git_thin_bases(ctx context.Context, storage storer.Storer, objects []plumbing.Hash, known []plumbing.Hash) (map[plumbing.Hash]plumbing.Hash, error) {
 	held := map[string]plumbing.Hash{}
-	if err := git_walk_paths(storage, known, func(path string, hash plumbing.Hash) {
+	if err := git_walk_paths(ctx, storage, known, func(path string, hash plumbing.Hash) {
 		if _, seen := held[path]; !seen {
 			held[path] = hash
 		}
@@ -7336,7 +7980,7 @@ func git_thin_bases(storage storer.Storer, objects []plumbing.Hash, known []plum
 
 	sending := git_hash_set(objects)
 	bases := map[plumbing.Hash]plumbing.Hash{}
-	if err := git_walk_paths(storage, roots, func(path string, hash plumbing.Hash) {
+	if err := git_walk_paths(ctx, storage, roots, func(path string, hash plumbing.Hash) {
 		if !sending[hash] {
 			return
 		}
@@ -7355,8 +7999,7 @@ func git_thin_bases(storage storer.Storer, objects []plumbing.Hash, known []plum
 // git_walk_paths visits every path in the given commits' trees, root tree
 // included, skipping submodule entries - those name a commit in another
 // repository, which this one does not hold.
-func git_walk_paths(storage storer.EncodedObjectStorer, commits []plumbing.Hash, visit func(path string, hash plumbing.Hash)) error {
-	seen := map[plumbing.Hash]bool{}
+func git_walk_paths(ctx context.Context, storage storer.EncodedObjectStorer, commits []plumbing.Hash, visit func(path string, hash plumbing.Hash)) error {
 	for _, hash := range commits {
 		commit, err := object.GetCommit(storage, hash)
 		if err != nil {
@@ -7367,23 +8010,58 @@ func git_walk_paths(storage storer.EncodedObjectStorer, commits []plumbing.Hash,
 			return err
 		}
 		visit("", tree.Hash)
-
-		walker := object.NewTreeWalker(tree, true, seen)
-		for {
-			name, entry, err := walker.Next()
-			if err == io.EOF {
-				break
+		if err := git_tree_walk(ctx, storage, tree, func(path string, entry object.TreeEntry) error {
+			if entry.Mode != filemode.Submodule {
+				visit(path, entry.Hash)
 			}
-			if err != nil {
-				walker.Close()
-				return err
-			}
-			if entry.Mode == filemode.Submodule {
-				continue
-			}
-			visit(name, entry.Hash)
+			return nil
+		}); err != nil {
+			return err
 		}
-		walker.Close()
+	}
+	return nil
+}
+
+// git_tree_walk visits every entry under tree with its path, a directory
+// before what it holds, in the tree's order, while ctx lasts. It walks as
+// go-git's tree walker does but for a directory it cannot read: the walker
+// ends there with no error, so a walk or an archive past a damaged or missing
+// directory came back short. Here that is an error, as is a name the walker
+// refuses (git_name_valid) and a tree nested past git_tree_depth.
+func git_tree_walk(ctx context.Context, store storer.EncodedObjectStorer, tree *object.Tree, visit func(path string, entry object.TreeEntry) error) error {
+	return git_tree_walk_below(ctx, store, tree, "", 0, visit)
+}
+
+// git_tree_walk_below walks the directory tree, which lies at prefix, depth
+// levels down.
+func git_tree_walk_below(ctx context.Context, store storer.EncodedObjectStorer, tree *object.Tree, prefix string, depth int, visit func(path string, entry object.TreeEntry) error) error {
+	if depth > git_tree_depth {
+		return fmt.Errorf("%q is nested over %d directories deep", prefix, git_tree_depth)
+	}
+	for _, entry := range tree.Entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		path := entry.Name
+		if prefix != "" {
+			path = prefix + "/" + entry.Name
+		}
+		if !git_name_valid(entry.Name) {
+			return fmt.Errorf("%q is not a valid tree entry name", path)
+		}
+		if err := visit(path, entry); err != nil {
+			return err
+		}
+		if entry.Mode != filemode.Dir {
+			continue
+		}
+		below, err := object.GetTree(store, entry.Hash)
+		if err != nil {
+			return fmt.Errorf("directory %q (%s) cannot be read: %w", path, entry.Hash, err)
+		}
+		if err := git_tree_walk_below(ctx, store, below, path, depth+1, visit); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -7530,16 +8208,81 @@ func git_bytes(n int64) string {
 	return fmt.Sprintf("%d bytes", n)
 }
 
-// git_push_locks serialises receive-pack per owner. Striped rather than one
-// lock per owner so the table cannot grow with the account list; a collision
-// only makes two owners take turns, which a push already does.
-var git_push_locks [64]sync.Mutex
+// git_push_locks serialises each owner's pushes, and every other writer of
+// their references and repositories, one lock per owner: with the 64 stripes
+// it replaced, one owner's push held one account in 64 of everyone else's
+// too. An owner's entry is there only while someone holds or waits for its
+// lock, so the table holds the owners at work, not every account seen.
+var git_push_locks = struct {
+	lock    sync.Mutex
+	entries map[string]*git_push_entry
+}{entries: map[string]*git_push_entry{}}
 
-// git_push_lock returns the stripe an owner's pushes serialise on.
-func git_push_lock(account string) *sync.Mutex {
-	sum := fnv.New32a()
-	sum.Write([]byte(account))
-	return &git_push_locks[sum.Sum32()%uint32(len(git_push_locks))]
+// git_push_entry is one owner's lock, and how many hold or wait for it.
+type git_push_entry struct {
+	mutex sync.Mutex
+	users int
+}
+
+// git_push_hold is an owner's push lock as one caller takes it.
+type git_push_hold struct {
+	account string
+	entry   *git_push_entry
+}
+
+// git_push_lock answers the lock an owner's pushes serialise on.
+func git_push_lock(account string) *git_push_hold {
+	return &git_push_hold{account: account}
+}
+
+// enter answers the owner's entry, counted as used.
+func (h *git_push_hold) enter() *git_push_entry {
+	entry := git_push_locks.entries[h.account]
+	if entry == nil {
+		entry = &git_push_entry{}
+		git_push_locks.entries[h.account] = entry
+	}
+	entry.users++
+	return entry
+}
+
+// leave counts the entry unused once more, dropping it when nobody holds or
+// waits for it.
+func (h *git_push_hold) leave(entry *git_push_entry) {
+	entry.users--
+	if entry.users == 0 {
+		delete(git_push_locks.entries, h.account)
+	}
+}
+
+func (h *git_push_hold) Lock() {
+	git_push_locks.lock.Lock()
+	entry := h.enter()
+	git_push_locks.lock.Unlock()
+	entry.mutex.Lock()
+	h.entry = entry
+}
+
+// TryLock takes the lock only when nobody holds it.
+func (h *git_push_hold) TryLock() bool {
+	git_push_locks.lock.Lock()
+	defer git_push_locks.lock.Unlock()
+	entry := h.enter()
+	if !entry.mutex.TryLock() {
+		h.leave(entry)
+		return false
+	}
+	h.entry = entry
+	return true
+}
+
+func (h *git_push_hold) Unlock() {
+	entry := h.entry
+	h.entry = nil
+	entry.mutex.Unlock()
+	git_push_locks.lock.Lock()
+	h.leave(entry)
+	git_push_locks.lock.Unlock()
 }
 
 // git_quarantine_maximum is how long a staging directory may outlive its push.
@@ -7646,6 +8389,15 @@ func git_repack_consider(repo_path string) {
 			defer git_repack_running.Delete(repo_path)
 			git_repack_slot <- struct{}{}
 			defer func() { <-git_repack_slot }()
+			// Under the repository's own lock, which git_delete takes before
+			// removing it, and only while it is still there: a pack closed
+			// into a repository removed under it laid its folders again.
+			lock := git_repository_lock(repo_path)
+			lock.Lock()
+			defer lock.Unlock()
+			if !file_exists(filepath.Join(repo_path, "HEAD")) {
+				return
+			}
 			if objects {
 				if err := git_repack_dispatch(repo_path); err != nil {
 					// What a failed repack left says nothing about what the
@@ -7660,6 +8412,17 @@ func git_repack_consider(repo_path string) {
 			}
 		})
 	}()
+}
+
+// git_repository_locks holds a lock for each repository directory a repack has
+// run in, by path: a repack holds it for its run, and git_delete takes it
+// before removing the repository.
+var git_repository_locks sync.Map
+
+// git_repository_lock answers the lock of the repository at path.
+func git_repository_lock(path string) *sync.Mutex {
+	lock, _ := git_repository_locks.LoadOrStore(path, &sync.Mutex{})
+	return lock.(*sync.Mutex)
 }
 
 // git_repack_read repacks, in the background, a repository a clone or fetch has
@@ -7712,9 +8475,8 @@ func git_tags_loose(repo_path string) int {
 // loose file it packed without checking it still holds what was packed, and a
 // writer that opened the file before the delete then writes into a file no
 // longer linked: the update is lost. A push is the only writer of a tag, and
-// it holds the same lock, so no tag moves while it is packed. Branches are
-// also written by merges and the branch functions, which take no such lock,
-// and stay loose; there are few of them. A view of the repository that shows
+// it holds the same lock, so no tag moves while it is packed. Branches stay
+// loose; there are few of them. A view of the repository that shows
 // only refs/tags under refs keeps PackRefs to the tags, while it keeps every
 // entry packed-refs already holds; the new file is written and flushed before
 // any loose tag goes (git_durable), so a crash leaves both forms or the old.
@@ -7807,7 +8569,7 @@ func git_repack(repo_path string) error {
 	// On a filesystem that flushes what it writes before the repack deletes
 	// what that replaces (git_durable).
 	durable := git_durable{Filesystem: git_live{Filesystem: osfs.New(repo_path)}, root: repo_path}
-	repo, err := git.Open(filesystem.NewStorage(durable, cache.NewObjectLRUDefault()), nil)
+	repo, err := git.Open(filesystem.NewStorageWithOptions(durable, cache.NewObjectLRUDefault(), filesystem.Options{LargeObjectThreshold: git_held_maximum}), nil)
 	if err != nil {
 		return err
 	}
@@ -8102,6 +8864,7 @@ func git_pack(storage storage.Storer, reachable map[plumbing.Hash]struct{}, name
 	encoder := pack.NewEncoder(writer, storage, false)
 	encoder.Names = names
 	encoder.Search = search
+	encoder.Maximum = git_thin_object_maximum
 	written, err := encoder.Encode(hashes, settings.Pack.Window)
 	if err != nil {
 		writer.Close()
@@ -8574,26 +9337,64 @@ func git_quarantine(repo_path string) (string, error) {
 // git_push_pack names the copy of a push's pack kept in its staging directory.
 const git_push_pack = "push.pack"
 
-// git_receive takes a push's pack whole into its staging directory and readies
-// it there: indexed, to be kept as it came (git_index), or, when it cannot be
-// kept, its objects stored one by one (git_loosen). It answers the index, or
-// nil for a push stored object by object. budget, when positive, is the
-// decoded bytes the account may still store. An error refuses the push, and
-// nothing has reached the repository.
-func git_receive(pack io.Reader, staging, repo_path string, budget int64) (*idxfile.MemoryIndex, error) {
+// git_spool takes a push's pack whole into its staging directory, off the
+// network, before the owner's push lock is taken (git_receive_pack): taken
+// first, a client sending a byte a minute held the lock, and with it every
+// push and repository deletion of the owner's, for as long as it liked. While
+// they arrive the bytes count against account's storage, as an upload's do
+// (multipart_inflight), and the spool is refused once the account's bytes in
+// flight pass budget, when budget is positive: pushes spooling at once cannot
+// each take the whole of it. The caller closes the file.
+func git_spool(pack io.Reader, staging, account string, budget int64) (*os.File, error) {
 	file, err := os.OpenFile(filepath.Join(staging, git_push_pack), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
-	copied, err := io.Copy(file, pack)
-	if err != nil {
-		return nil, err
+	copied := int64(0)
+	defer func() {
+		if account != "" {
+			multipart_inflight_add(account, -copied)
+		}
+	}()
+	buffer := make([]byte, 32<<10)
+	for {
+		n, err := pack.Read(buffer)
+		if n > 0 {
+			copied += int64(n)
+			if account != "" {
+				multipart_inflight_add(account, int64(n))
+				if budget > 0 && multipart_inflight_total(account) > budget {
+					file.Close()
+					return nil, &git_refusal{reason: "push exceeds the storage available to this account"}
+				}
+			}
+			if _, failure := file.Write(buffer[:n]); failure != nil {
+				file.Close()
+				return nil, failure
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			file.Close()
+			return nil, err
+		}
 	}
 	if copied == 0 {
+		file.Close()
 		return nil, packfile.ErrEmptyPackfile
 	}
+	return file, nil
+}
 
+// git_receive readies a push's pack, spooled into its staging directory by
+// git_spool: indexed, to be kept as it came (git_index), or, when it cannot be
+// kept, its objects stored one by one (git_loosen). It answers the index, or
+// nil for a push stored object by object. budget, when positive, is the
+// decoded bytes the account may still store. An error refuses the push, and
+// nothing has reached the repository.
+func git_receive(file *os.File, staging, repo_path string, budget int64) (*idxfile.MemoryIndex, error) {
 	index, err := git_index(file, repo_path, git_meter{remaining: budget, metered: budget > 0})
 	if err == nil {
 		return index, nil
@@ -8614,7 +9415,7 @@ func git_receive(pack io.Reader, staging, repo_path string, budget int64) (*idxf
 // index-pack --fix-thin does, since a stored pack must hold every base its
 // deltas need. The pack is then parsed once, charging the meter for each object
 // it holds and building its index, which is answered; nil for a pack of no
-// objects.
+// objects. The parse's work is bounded (git_resolving).
 //
 // A refusal by the meter refuses the push. Any other error leaves the file as
 // it came, for the push to be stored object by object, by the parse that
@@ -8622,8 +9423,8 @@ func git_receive(pack io.Reader, staging, repo_path string, budget int64) (*idxf
 // sound, as it always has.
 func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile.MemoryIndex, err error) {
 	// A first pass reads what the entries' headers say: each whole object's
-	// size, charged before any object is inflated, and the bases of reference
-	// deltas. go-git's parser resolves a delta whose base is not in the pack
+	// size and each delta's, charged before any object is resolved, and the
+	// bases of reference deltas. go-git's parser resolves a delta whose base is not in the pack
 	// only from a store it has written every object of the pack to, and that
 	// writing is what storing a push object by object costs.
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
@@ -8646,28 +9447,60 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 	referenced := map[plumbing.Hash]struct{}{}
 	var candidates []plumbing.Hash
 	var short error
+	// What each entry resolves to, by where it starts, for git_resolving.
+	sizes := map[int64]int64{}
+	var resolved int64
 	for range count {
 		header, err := scanner.NextObjectHeader()
 		if err != nil {
 			return nil, err
 		}
+		var content io.Writer = io.Discard
+		var delta *git_delta_sizes
 		switch header.Type {
 		case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
 			if err := scan.charge(header.Length); err != nil {
 				return nil, err
 			}
-		case plumbing.OFSDeltaObject:
-		case plumbing.REFDeltaObject:
-			if _, found := referenced[header.Reference]; !found {
-				referenced[header.Reference] = struct{}{}
-				candidates = append(candidates, header.Reference)
+			sizes[header.Offset] = header.Length
+			resolved += header.Length
+		case plumbing.OFSDeltaObject, plumbing.REFDeltaObject:
+			if header.Type == plumbing.REFDeltaObject {
+				if _, found := referenced[header.Reference]; !found {
+					referenced[header.Reference] = struct{}{}
+					candidates = append(candidates, header.Reference)
+				}
 			}
+			if header.Length > git_delta_maximum {
+				return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta of %d bytes, over the %d limit", header.Length, git_delta_maximum)}
+			}
+			delta = &git_delta_sizes{}
+			content = delta
 		default:
 			return nil, &git_refusal{reason: fmt.Sprintf("the pack holds an entry of unknown type %d", int(header.Type))}
 		}
-		written, _, err := scanner.NextObject(io.Discard)
+		written, _, err := scanner.NextObject(content)
 		if err != nil {
 			return nil, err
+		}
+		// What a delta makes is known only from its own first bytes, and
+		// go-git's parse builds it whole in memory before saying how large it
+		// was: a few kilobytes of copy instructions declared an object of tens
+		// of gigabytes. The declared sizes are true bounds, since the patch
+		// refuses a delta whose base or result is not the size it declares.
+		if delta != nil {
+			base, result, ok := delta.sizes()
+			if !ok {
+				return nil, &git_refusal{reason: "the pack holds a delta whose sizes cannot be read"}
+			}
+			if base > uint64(git_delta_maximum) || result > uint64(git_delta_maximum) {
+				return nil, &git_refusal{reason: fmt.Sprintf("the pack holds a delta of a %d byte object onto a %d byte one, over the %d limit", result, base, git_delta_maximum)}
+			}
+			if err := scan.charge(int64(result)); err != nil {
+				return nil, err
+			}
+			sizes[header.Offset] = int64(result)
+			resolved += int64(result)
 		}
 		if written != header.Length && short == nil {
 			short = fmt.Errorf("an entry declaring %d bytes inflates to %d", header.Length, written)
@@ -8710,6 +9543,7 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 	repository := git_kept(repo_path)
 	defer repository.Close()
 	var bases []plumbing.Hash
+	var lengths []int64
 	var appended int64
 	for _, hash := range candidates {
 		base, err := repository.EncodedObject(plumbing.AnyObject, hash)
@@ -8720,6 +9554,7 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 			return nil, err
 		}
 		bases = append(bases, hash)
+		lengths = append(lengths, base.Size())
 		appended += base.Size()
 	}
 	// The bases are whole copies of objects the repository holds, and the
@@ -8742,16 +9577,22 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 				}
 			}
 		}()
-		if err := git_thicken(file, repository, count, bases); err != nil {
+		offsets, err := git_thicken(file, repository, count, bases)
+		if err != nil {
 			return nil, err
 		}
+		for i, offset := range offsets {
+			sizes[offset] = lengths[i]
+		}
+		resolved += appended
 	}
 
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
 	indexer := &git_indexer{meter: meter, end: end}
-	parser, err := packfile.NewParser(packfile.NewScanner(file), indexer)
+	reader := &git_resolving{file: file, sizes: sizes, remaining: git_resolve_factor * resolved, resolved: resolved}
+	parser, err := packfile.NewParser(packfile.NewScanner(reader), indexer)
 	if err != nil {
 		return nil, err
 	}
@@ -8773,6 +9614,43 @@ func git_index(file *os.File, repo_path string, meter git_meter) (index *idxfile
 		return nil, fmt.Errorf("the pack holds %d objects and its index %d: one is in the pack twice", held, listed)
 	}
 	return index, nil
+}
+
+// git_resolve_factor bounds the work of indexing a pushed pack, as a multiple
+// of what its objects resolve to (git_resolving). Resolving each object once
+// costs once over, and go-git's parser reads each delta about twice. A var so
+// a test can lower it.
+var git_resolve_factor int64 = 16
+
+// git_resolving is a pushed pack as go-git's parser reads it to resolve its
+// deltas, charging the parse, each time it goes back to an entry, for what the
+// entry resolves to: sizes, by where each entry starts. The parser keeps the
+// objects deltas are based on in a cache of 96 MiB, and resolves one it no
+// longer holds again from its chain's root, so a pack whose bases fall out of
+// the cache - one larger than the cache, or chains interleaved past it - costs
+// the square of what it holds. The parse stops once it has cost
+// git_resolve_factor times what the pack resolves to, and the pack is then not
+// kept but stored object by object (git_loosen), whose parse resolves each
+// object once.
+type git_resolving struct {
+	file      *os.File
+	sizes     map[int64]int64
+	remaining int64
+	resolved  int64 // what the pack's objects resolve to, for the error
+}
+
+func (r *git_resolving) Read(buffer []byte) (int, error) {
+	return r.file.Read(buffer)
+}
+
+func (r *git_resolving) Seek(offset int64, whence int) (int64, error) {
+	if size, ok := r.sizes[offset]; ok && whence == io.SeekStart {
+		r.remaining -= size
+		if r.remaining < 0 {
+			return 0, fmt.Errorf("resolving the pack's deltas costs over %d times the %d bytes its objects hold", git_resolve_factor, r.resolved)
+		}
+	}
+	return r.file.Seek(offset, whence)
 }
 
 // git_indexer builds a pack's index as go-git's parser resolves it, charging
@@ -8965,64 +9843,70 @@ func (f git_durable_file) Close() error {
 
 // git_thicken appends bases, whole, to the pack in file, whose deltas need them
 // but which does not carry them, and rewrites the pack's object count and
-// checksum to match.
-func git_thicken(file *os.File, store storer.EncodedObjectStorer, count uint32, bases []plumbing.Hash) error {
+// checksum to match. It answers where each base's entry starts, in the order
+// of bases.
+func git_thicken(file *os.File, store storer.EncodedObjectStorer, count uint32, bases []plumbing.Hash) ([]int64, error) {
 	information, err := file.Stat()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	end := information.Size() - sha1.Size
 	if end < 12 {
-		return fmt.Errorf("pack too short to hold %d objects", count)
+		return nil, fmt.Errorf("pack too short to hold %d objects", count)
 	}
 	if err := file.Truncate(end); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := file.Seek(end, io.SeekStart); err != nil {
-		return err
+		return nil, err
 	}
-	writer := bufio.NewWriter(file)
+	buffered := bufio.NewWriter(file)
+	writer := &git_archive_counter{w: buffered}
 	compressor := zlib.NewWriter(writer)
+	offsets := make([]int64, 0, len(bases))
 	for _, hash := range bases {
 		base, err := store.EncodedObject(plumbing.AnyObject, hash)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		offsets = append(offsets, end+writer.n)
 		if err := git_pack_entry(writer, base.Type(), base.Size()); err != nil {
-			return err
+			return nil, err
 		}
 		content, err := base.Reader()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		compressor.Reset(writer)
 		_, err = io.Copy(compressor, content)
 		content.Close()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := compressor.Close(); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := writer.Flush(); err != nil {
-		return err
+	if err := buffered.Flush(); err != nil {
+		return nil, err
 	}
 
 	var total [4]byte
 	binary.BigEndian.PutUint32(total[:], count+uint32(len(bases)))
 	if _, err := file.WriteAt(total[:], 8); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
+		return nil, err
 	}
 	digest := sha1.New()
 	if _, err := io.Copy(digest, file); err != nil {
-		return err
+		return nil, err
 	}
-	_, err = file.Write(digest.Sum(nil))
-	return err
+	if _, err := file.Write(digest.Sum(nil)); err != nil {
+		return nil, err
+	}
+	return offsets, nil
 }
 
 // git_thin undoes git_thicken: the pack in file is cut back to its own objects,
@@ -9117,14 +10001,14 @@ func (p *git_pushed_pack) EncodedObject(_ plumbing.ObjectType, hash plumbing.Has
 func git_pushed_open(staging string, index *idxfile.MemoryIndex) (git_pushed, func(), error) {
 	fs := osfs.New(staging)
 	if index == nil {
-		store := filesystem.NewStorage(fs, cache.NewObjectLRUDefault())
+		store := filesystem.NewStorageWithOptions(fs, cache.NewObjectLRUDefault(), filesystem.Options{LargeObjectThreshold: git_held_maximum})
 		return store, func() { git_close(store) }, nil
 	}
 	file, err := fs.Open(git_push_pack)
 	if err != nil {
 		return nil, nil, err
 	}
-	pack := packfile.NewPackfile(index, fs, file, 0)
+	pack := packfile.NewPackfile(index, fs, file, git_held_maximum)
 	return &git_pushed_pack{index: index, pack: pack}, func() { pack.Close() }, nil
 }
 
@@ -9150,7 +10034,7 @@ func git_pushed_open(staging string, index *idxfile.MemoryIndex) (git_pushed, fu
 // differs from its parent's. Blobs are only looked up, never read. A tag's
 // target is followed as whatever it is, not as the type the tag declares, and
 // each object is settled once for every command that reaches it.
-func git_unconnected(commands []*packp.Command, pushed git_pushed, repository storer.Storer) (map[plumbing.ReferenceName]bool, error) {
+func git_unconnected(commands []*packp.Command, pushed git_pushed, repository storer.Storer) (map[plumbing.ReferenceName]string, error) {
 	carried := func(hash plumbing.Hash) bool {
 		return pushed.HasEncodedObject(hash) == nil
 	}
@@ -9329,12 +10213,14 @@ func git_unconnected(commands []*packp.Command, pushed git_pushed, repository st
 	whole := map[plumbing.Hash]bool{}
 	// named reads what an object names: a commit's tree and parents, a tree's
 	// entries but its submodules, a tag's target as whatever it is. Each comes
-	// with the type it must have, so a blob is looked up and not read.
+	// with the type it must have, so a blob is looked up and not read. A tree
+	// the push carries is refused, with error_git_tree_invalid, when it holds
+	// an entry git's fsck refuses.
 	type name struct {
 		hash plumbing.Hash
 		kind plumbing.ObjectType
 	}
-	named := func(stored plumbing.EncodedObject) ([]name, error) {
+	named := func(hash plumbing.Hash, stored plumbing.EncodedObject) ([]name, error) {
 		var names []name
 		switch stored.Type() {
 		case plumbing.CommitObject:
@@ -9347,6 +10233,9 @@ func git_unconnected(commands []*packp.Command, pushed git_pushed, repository st
 				names = append(names, name{parent, plumbing.CommitObject})
 			}
 		case plumbing.TreeObject:
+			if carried(hash) && !git_tree_valid(stored) {
+				return nil, error_git_tree_invalid
+			}
 			tree, err := object.DecodeTree(nil, stored)
 			if err != nil {
 				return nil, err
@@ -9413,7 +10302,10 @@ func git_unconnected(commands []*packp.Command, pushed git_pushed, repository st
 		names []name
 		next  int
 	}
-	refused := map[plumbing.ReferenceName]bool{}
+	// invalid records an object settled as not whole for a tree under it
+	// holding an entry git refuses, rather than for an object missing.
+	invalid := map[plumbing.Hash]bool{}
+	refused := map[plumbing.ReferenceName]string{}
 	for _, command := range commands {
 		if command.Action() == packp.Delete {
 			continue
@@ -9425,13 +10317,26 @@ func git_unconnected(commands []*packp.Command, pushed git_pushed, repository st
 		if open != nil {
 			// Depth first, without recursion: a pushed history may be a long
 			// chain of parents. An object is whole when everything it names
-			// is, and the first missing name settles it and every object
-			// above it on the stack as not whole.
-			names, err := named(open)
-			if err != nil {
-				return nil, err
+			// is, and the first missing or refused name settles it and every
+			// object above it on the stack as not whole.
+			var stack []frame
+			fail := func(hash plumbing.Hash, refusing bool) {
+				whole[hash] = false
+				invalid[hash] = refusing
+				for _, f := range stack {
+					whole[f.hash] = false
+					invalid[f.hash] = refusing
+				}
+				stack = nil
 			}
-			stack := []frame{{hash: command.New, names: names}}
+			names, err := named(command.New, open)
+			if errors.Is(err, error_git_tree_invalid) {
+				fail(command.New, true)
+			} else if err != nil {
+				return nil, err
+			} else {
+				stack = []frame{{hash: command.New, names: names}}
+			}
 			for len(stack) > 0 {
 				top := &stack[len(stack)-1]
 				if top.next == len(top.names) {
@@ -9446,7 +10351,11 @@ func git_unconnected(commands []*packp.Command, pushed git_pushed, repository st
 					return nil, err
 				}
 				if open != nil {
-					names, err := named(open)
+					names, err := named(item.hash, open)
+					if errors.Is(err, error_git_tree_invalid) {
+						fail(item.hash, true)
+						continue
+					}
 					if err != nil {
 						return nil, err
 					}
@@ -9454,26 +10363,95 @@ func git_unconnected(commands []*packp.Command, pushed git_pushed, repository st
 					continue
 				}
 				if !ok {
-					for _, f := range stack {
-						whole[f.hash] = false
-					}
-					stack = nil
+					fail(item.hash, invalid[item.hash])
 				}
 			}
 			done = whole[command.New]
 		}
 		if !done {
-			refused[command.Name] = true
+			refused[command.Name] = "missing necessary objects"
+			if invalid[command.New] {
+				refused[command.Name] = "tree has an invalid entry"
+			}
 		}
 	}
 	return refused, nil
 }
 
+// error_git_tree_invalid is a pushed tree holding an entry git's fsck refuses.
+var error_git_tree_invalid = errors.New("tree has an invalid entry")
+
+// git_tree_valid reports whether a stored tree holds only entries git's fsck
+// accepts and go-git's tree walker reads: every mode one git knows; no name
+// holding a "/" or one git_name_valid refuses; and no name twice. Such an
+// entry went into archives as a member outside their folder, or over the
+// repository itself once checked out, and one the walker refuses failed every
+// diff and archive of each commit holding it. The tree is read as stored:
+// go-git's decoder turns any mode it does not know into one it does.
+func git_tree_valid(stored plumbing.EncodedObject) bool {
+	names := map[string]bool{}
+	valid := true
+	err := git_tree_parse(stored, func(mode filemode.FileMode, name string, _ plumbing.Hash) bool {
+		switch mode {
+		case filemode.Regular, filemode.Executable, filemode.Deprecated, filemode.Symlink, filemode.Dir, filemode.Submodule:
+		default:
+			valid = false
+		}
+		if strings.Contains(name, "/") || !git_name_valid(name) || names[name] {
+			valid = false
+		}
+		names[name] = true
+		return valid
+	})
+	return err == nil && valid
+}
+
+// git_name_valid reports whether go-git's tree walker takes a tree entry's
+// name, by the rule of its pathutil.ValidTreePath (internal to go-git): no
+// control character; and split at "/" and "\", at least one part and none
+// ".", ".." or a spelling of ".git" (git_dotgit).
+func git_name_valid(name string) bool {
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return false
+		}
+	}
+	parts := strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' })
+	if len(parts) == 0 || filepath.VolumeName(name) != "" {
+		return false
+	}
+	for _, part := range parts {
+		if part == "." || part == ".." || git_dotgit(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// git_dotgit reports whether a name stands for ".git" on some filesystem:
+// in any case; with the characters HFS+ ignores; with the dots and spaces
+// NTFS drops from a name's end, or followed by an NTFS stream (":"); or as
+// NTFS's short name for it.
+func git_dotgit(name string) bool {
+	folded := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x200c && r <= 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x206a && r <= 0x206f, r == 0xfeff:
+			return -1
+		}
+		return r
+	}, name)
+	if stream := strings.IndexByte(folded, ':'); stream >= 0 {
+		folded = folded[:stream]
+	}
+	folded = strings.ToLower(strings.TrimRight(folded, ". "))
+	return folded == ".git" || folded == "git~1"
+}
+
 // git_push_refused answers the commands git_unconnected refuses, reading what
 // the push staged and the repository as it was before the push. On an error
 // every command but a delete is refused, as nothing it reaches is known whole.
-func git_push_refused(ep *transport.Endpoint, staging string, index *idxfile.MemoryIndex, commands []*packp.Command) (map[plumbing.ReferenceName]bool, error) {
-	refused, err := func() (map[plumbing.ReferenceName]bool, error) {
+func git_push_refused(ep *transport.Endpoint, staging string, index *idxfile.MemoryIndex, commands []*packp.Command) (map[plumbing.ReferenceName]string, error) {
+	refused, err := func() (map[plumbing.ReferenceName]string, error) {
 		pushed, done, err := git_pushed_open(staging, index)
 		if err != nil {
 			return nil, err
@@ -9487,10 +10465,10 @@ func git_push_refused(ep *transport.Endpoint, staging string, index *idxfile.Mem
 		return git_unconnected(commands, pushed, repository)
 	}()
 	if err != nil {
-		refused = map[plumbing.ReferenceName]bool{}
+		refused = map[plumbing.ReferenceName]string{}
 		for _, command := range commands {
 			if command.Action() != packp.Delete {
-				refused[command.Name] = true
+				refused[command.Name] = "missing necessary objects"
 			}
 		}
 	}
@@ -9938,33 +10916,9 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 	person := git_person(pusher)
 	ep := &transport.Endpoint{Path: repo_path}
 	ctx := context.Background()
-
-	// One push per owner at a time. budget was measured before this call from
-	// the owner's on-disk total, so pushes running together were each handed the
-	// whole remaining quota and the account could overshoot its allowance once
-	// per concurrent client.
 	account := ""
 	if owner != nil {
 		account = owner.UID
-	}
-	lock := git_push_lock(account)
-	lock.Lock()
-	defer lock.Unlock()
-	// Measured again under the lock: budget was measured before it, so a push
-	// that waited here behind another would otherwise spend room the other has
-	// just filled. The storage figure carries what each push stored.
-	if owner != nil {
-		budget = min(budget, git_storage_budget(owner))
-		// The push is staged beside the repository, where a walk may count it
-		// before storage_add does when it lands.
-		defer storage_expire(owner.UID, time.Now())
-	}
-
-	// A budget of 0 would read as "unmetered", and a push with no room left
-	// must store nothing at all: meter it at one byte, which every real object
-	// exceeds.
-	if budget <= 0 {
-		budget = 1
 	}
 
 	// The pack lands here first, and it or its objects move into the
@@ -9979,14 +10933,11 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		return true
 	}
 	defer os.RemoveAll(staging)
-
-	session, err := git_transport.NewReceivePackSession(ep, nil)
-	if err != nil {
-		info("git_receive_pack: failed to create session for %s: %v", repo_path, err)
-		c.String(http.StatusInternalServerError, "Failed to create session") // i18n-ok: git protocol, read by the client not a person
-		return true
+	if owner != nil {
+		// The push is staged beside the repository, where a walk may count it
+		// before storage_add does when it lands.
+		defer storage_expire(owner.UID, time.Now())
 	}
-	defer session.Close()
 
 	// Decode the reference update request from the client
 	req := packp.NewReferenceUpdateRequest()
@@ -10012,18 +10963,77 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		req.Packfile = nil
 	}
 
-	// go-git is handed no pack, which leaves the call the protocol: git_receive
-	// takes the pack whole into staging and readies it there, so it can be kept
-	// as it came. go-git's own handling parsed every pushed object into a file
-	// of its own, which cost most of the push and was thrown away when the pack
-	// was kept.
+	// go-git is handed no pack, which leaves the call the protocol: the pack
+	// is taken whole into staging (git_spool) and readied there (git_receive),
+	// so it can be kept as it came. go-git's own handling parsed every pushed
+	// object into a file of its own, which cost most of the push and was
+	// thrown away when the pack was kept. It is taken before the owner's lock,
+	// however slowly it arrives; its refusal is reported once the lock is held.
 	pack := req.Packfile
 	req.Packfile = nil
+	var spooled *os.File
+	var refusal error
+	if pack != nil {
+		spooled, refusal = git_spool(pack, staging, account, budget)
+	}
+	landed := time.Now()
+
+	// One push per owner at a time, and only for what must be serial: the
+	// budget measured again, the pack indexed and metered, its connectivity
+	// checked, its objects stored and the references moved. budget was
+	// measured before this call from the owner's on-disk total, so pushes
+	// running together were each handed the whole remaining quota and the
+	// account could overshoot its allowance once per concurrent client.
+	lock := git_push_lock(account)
+	lock.Lock()
+	defer lock.Unlock()
+	// What is left of the staging directory goes before the lock is let go,
+	// so the next push's measure does not count a pack refused here.
+	defer func() {
+		if spooled != nil {
+			spooled.Close()
+		}
+		os.RemoveAll(staging)
+	}()
+	// Measured again under the lock, so a push that waited here behind another
+	// does not spend room the other has just filled. The storage figure
+	// carries what each push stored.
+	if owner != nil {
+		held := int64(0)
+		if spooled != nil {
+			if information, err := spooled.Stat(); err == nil {
+				held = information.Size()
+			}
+		}
+		budget = min(budget, git_storage_room(owner, held, landed))
+	}
+
+	// A budget of 0 would read as "unmetered", and a push with no room left
+	// must store nothing at all: meter it at one byte, which every real object
+	// exceeds.
+	if budget <= 0 {
+		budget = 1
+	}
+
+	session, err := git_transport.NewReceivePackSession(ep, nil)
+	if err != nil {
+		info("git_receive_pack: failed to create session for %s: %v", repo_path, err)
+		c.String(http.StatusInternalServerError, "Failed to create session") // i18n-ok: git protocol, read by the client not a person
+		return true
+	}
+	defer session.Close()
 
 	status, err := session.ReceivePack(ctx, req)
 	var index *idxfile.MemoryIndex
 	if err == nil && pack != nil {
-		index, err = git_receive(pack, staging, repo_path, budget)
+		err = refusal
+		if err == nil {
+			index, err = git_receive(spooled, staging, repo_path, budget)
+			// Closed before the pack is moved into the repository, which a
+			// system that cannot rename an open file refuses.
+			spooled.Close()
+			spooled = nil
+		}
 		if err != nil && status != nil {
 			// As go-git reports a pack it could not store.
 			status.UnpackStatus = err.Error()
@@ -10043,15 +11053,11 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 		if err != nil {
 			info("git_receive_pack: %s: unable to check what the push reaches: %v", repo_path, err)
 		}
-		for name := range refused {
-			info("git_receive_pack: %s: %s names an object neither the push nor the repository holds", repo_path, name)
-		}
-		missing := map[plumbing.ReferenceName]string{}
-		for name := range refused {
-			missing[name] = "missing necessary objects"
+		for name, reason := range refused {
+			info("git_receive_pack: %s: %s refused: %s", repo_path, name, reason)
 		}
 		commands = git_commands_refused(commands, status, git_funny_commands(commands))
-		commands = git_commands_refused(commands, status, missing)
+		commands = git_commands_refused(commands, status, refused)
 		if !owning {
 			commands = git_commands_refused(commands, status, git_unwritable_commands(repo_path, owner, person, commands))
 		}
@@ -10095,7 +11101,7 @@ func git_receive_pack(c *gin.Context, repo_path string, reader io.ReadCloser, ow
 	// branch, which with "creator" writers is the owner's alone: there only the
 	// owner's push settles it.
 	if owning || !git_creator_mode(repo_path) {
-		git_head_settle(repo_path)
+		git_head_settle(repo_path, commands)
 	}
 
 	// Always send the report status back to the client if available,

@@ -68,13 +68,19 @@ func api_remote_peer(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, err)
 	}
 
-	peer, err := peer_connect_url(url)
+	peer, err := peer_connect_url(thread_context(t), url)
 	if err != nil {
 		return sl.None, nil
 	}
 
 	return sl.String(peer), nil
 }
+
+// peer_information_maximum bounds the answer peer_connect_url reads from a
+// server's /_/p2p/info: a peer id and a handful of addresses. A host that
+// streams more for the request's whole timeout would otherwise have the
+// server hold all of it.
+const peer_information_maximum = 64 << 10
 
 // remote_https is the scheme a server name gets when it carries none.
 func remote_https(url string) string {
@@ -84,12 +90,13 @@ func remote_https(url string) string {
 	return url
 }
 
-// Connect to a peer by server URL or peer ID, returning the peer ID
-func peer_connect_url(url string) (string, error) {
+// Connect to a peer by server URL or peer ID, returning the peer ID. Gives up
+// once ctx ends: the calling script's, so an abandoned action ends the fetch.
+func peer_connect_url(ctx context.Context, url string) (string, error) {
 	// Handle p2p/ prefixed peer IDs (e.g. from directory location field)
 	if strings.HasPrefix(url, "p2p/") {
 		peer := strings.TrimPrefix(url, "p2p/")
-		if peer_connect_waiting(context.Background(), peer) {
+		if peer_connect_waiting(ctx, peer) {
 			return peer, nil
 		}
 		return "", fmt.Errorf("failed to connect to peer %s", peer)
@@ -110,7 +117,7 @@ func peer_connect_url(url string) (string, error) {
 		return "", fmt.Errorf("invalid server URL scheme %q", parsed.Scheme)
 	}
 	info_url := parsed.Scheme + "://" + parsed.Host + "/_/p2p/info"
-	resp, err := url_request(context.Background(), "GET", info_url, nil, nil, nil)
+	resp, err := url_request(ctx, "GET", info_url, nil, nil, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch net info: %v", err)
 	}
@@ -120,9 +127,12 @@ func peer_connect_url(url string) (string, error) {
 		return "", fmt.Errorf("server returned status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, peer_information_maximum+1))
 	if err != nil {
 		return "", fmt.Errorf("failed to read response: %v", err)
+	}
+	if len(body) > peer_information_maximum {
+		return "", fmt.Errorf("net info longer than %d bytes", peer_information_maximum)
 	}
 
 	// Parse JSON response
@@ -140,7 +150,7 @@ func peer_connect_url(url string) (string, error) {
 
 	// Add peer and connect
 	peer_add_known(information.Peer, information.Addresses)
-	if !peer_connect_waiting(context.Background(), information.Peer) {
+	if !peer_connect_waiting(ctx, information.Peer) {
 		return "", fmt.Errorf("failed to connect to peer %s", information.Peer)
 	}
 
@@ -264,12 +274,27 @@ func remote_quiet(ctx context.Context) bool {
 // (remote_hush), and the call fails.
 func remote_dial(ctx context.Context, from string, entity_id string, peer string) (string, error) {
 	if peer != "" {
+		// Only an entity id or a peer id names a host. Anything else would
+		// reach remote_reach, which asks the whole mesh for the string's
+		// addresses and waits for an answer, once a minute for each distinct
+		// string.
+		entity := valid(peer, "entity")
+		if !entity && peer != net_id && !valid(peer, "peer") {
+			return "", fmt.Errorf("invalid peer")
+		}
+		// A private entity of another user here is answered as one nothing
+		// places: its host is this server, and saying so would tell the caller
+		// it exists, which a call naming it as the target does not
+		// (api_remote_ping, and the handler for request and stream).
+		if entity && entity_private_local_foreign(from, peer) {
+			return "", fmt.Errorf("entity not found in directory")
+		}
 		// If peer is an entity ID, resolve it first (single shot —
 		// caller asked for that specific entity's location), from the public
 		// directory and then the calling user's learned rows, which alone
 		// place a private friend. One neither places is asked after on the
 		// network, charged to the user the call is made for.
-		if valid(peer, "entity") {
+		if entity {
 			named := peer
 			peer = ""
 			if peers := entity_peers_failover_for(from, named); len(peers) > 0 {
@@ -307,84 +332,126 @@ func remote_dial(ctx context.Context, from string, entity_id string, peer string
 	return "", fmt.Errorf("failed to connect to any peer for entity %s", entity_id)
 }
 
-// mochi.remote.request(entity_id, service, event, payload, peer) -> dict: Make a request to a remote entity
-func api_remote_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	// Parse arguments
-	var entity_id, service, event, peer string
-	var payload sl.Value
+// remote_call is one mochi.remote.request or mochi.remote.stream call, read
+// from its arguments (remote_call_read).
+type remote_call struct {
+	entity, service, event, peer string
+	payload                      any
+	// anonymous sends no identity, though the call is made for a signed-in
+	// caller (remote_from).
+	anonymous bool
+}
 
+// remote_call_read reads and checks a request's or a stream's arguments,
+// then charges the call to the remote call budget.
+func remote_call_read(t *sl.Thread, args sl.Tuple, kwargs []sl.Tuple) (*remote_call, error) {
 	if len(args) < 4 {
-		return sl_error(fn, "syntax: <entity_id: string>, <service: string>, <event: string>, <payload: dict>, [peer: string]")
+		return nil, fmt.Errorf("syntax: <entity_id: string>, <service: string>, <event: string>, <payload: dict>, [peer: string], [anonymous=bool]")
 	}
-
+	c := &remote_call{payload: sl_decode(args[3])}
 	var ok bool
-	entity_id, ok = sl.AsString(args[0])
-	if !ok || (!valid(entity_id, "entity") && !valid(entity_id, "fingerprint")) {
-		return sl_error(fn, "invalid entity_id")
+	c.entity, ok = sl.AsString(args[0])
+	if !ok || (!valid(c.entity, "entity") && !valid(c.entity, "fingerprint")) {
+		return nil, fmt.Errorf("invalid entity_id")
 	}
+	c.service, ok = sl.AsString(args[1])
+	if !ok || !valid(c.service, "constant") {
+		return nil, fmt.Errorf("invalid service")
+	}
+	c.event, ok = sl.AsString(args[2])
+	if !ok || !valid(c.event, "constant") {
+		return nil, fmt.Errorf("invalid event")
+	}
+	if len(args) > 4 && args[4] != sl.None {
+		if c.peer, ok = sl.AsString(args[4]); !ok {
+			return nil, fmt.Errorf("invalid peer")
+		}
+	}
+	for _, kv := range kwargs {
+		switch key, _ := sl.AsString(kv[0]); key {
+		case "anonymous":
+			c.anonymous = bool(kv[1].Truth())
+		default:
+			return nil, fmt.Errorf("unknown parameter %q", key)
+		}
+	}
+	if err := remote_rate_limit(t, c.entity); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
 
-	if err := remote_rate_limit(t, entity_id); err != nil {
+// remote_from is the identity a remote call goes as. Every remote call
+// (request, requests, stream, streams, ping) takes one rule: a signed-in
+// caller goes as their identity; an anonymous caller may make every one of
+// them, as no one, charged to the address its request came from
+// (remote_caller, remote_rate_limit), and the receiving handler decides
+// whether to answer it. A call asked to be anonymous goes as no one too, for a
+// read of public data the far host has no need to know the reader of.
+func remote_from(t *sl.Thread, anonymous bool) string {
+	if anonymous {
+		return ""
+	}
+	if user := principal_caller(t); user != nil && user.Identity != nil {
+		return user.Identity.ID
+	}
+	return ""
+}
+
+// remote_context is the context a remote call on t opens under: the script's
+// own, so an abandoned action ends it, carrying the call's payer, and marked
+// to ask the network nothing (remote_hush) where the call serves no signed-in
+// user's own request (remote_quieted) or is anonymous: such a call is placed by
+// the public directory alone, and a caller falling back to its own identity
+// asks.
+func remote_context(t *sl.Thread, anonymous bool) context.Context {
+	ctx := remote_quieted(context.WithValue(thread_context(t), remote_payer_context{}, remote_caller(t)), t)
+	if anonymous {
+		ctx = remote_hush(ctx)
+	}
+	return ctx
+}
+
+// remote_sender is the app a remote call on t goes from, and the services it
+// declares.
+func remote_sender(t *sl.Thread) (string, []string) {
+	app, _ := t.Local("app").(*App)
+	if app == nil {
+		return "", nil
+	}
+	return app.id, app_services(app, principal_caller(t))
+}
+
+// mochi.remote.request(entity_id, service, event, payload, peer?, anonymous=False) -> dict: Send a request to a remote entity and answer the first segment of its answer, or a dict of error, code and transport where it could not be sent or answered. anonymous sends no identity, for a read of public data: the entity is then placed by the public directory alone.
+func api_remote_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	c, err := remote_call_read(t, args, kwargs)
+	if err != nil {
 		return sl_error(fn, err)
 	}
+	from_app, services := remote_sender(t)
+	ctx, cancel := context.WithCancel(remote_context(t, c.anonymous))
+	defer cancel()
 
-	service, ok = sl.AsString(args[1])
-	if !ok || !valid(service, "constant") {
-		return sl_error(fn, "invalid service")
-	}
-
-	event, ok = sl.AsString(args[2])
-	if !ok || !valid(event, "constant") {
-		return sl_error(fn, "invalid event")
-	}
-
-	payload = args[3]
-
-	if len(args) > 4 {
-		peer, _ = sl.AsString(args[4])
-	}
-
-	// Get user and app from context
-	user := principal_caller(t)
-	if user == nil {
-		return sl_error(fn, "no user")
-	}
-
-	if user.Identity == nil {
-		return sl_error(fn, "user has no identity")
-	}
-
-	app, _ := t.Local("app").(*App)
-	from_app := ""
-	var services []string
-	if app != nil {
-		from_app = app.id
-		services = app_services(app, user)
-	}
-
-	// Connect to remote
-	peer, err := remote_dial(remote_quieted(context.Background(), t), user.Identity.ID, entity_id, peer)
-	if err != nil {
-		return sl_encode(map[string]any{"error": err.Error(), "code": 502, "transport": true}), nil
-	}
-
-	// Create stream
-	from := user.Identity.ID
-	s, err := stream_to_peer(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), peer, from, entity_id, service, event, from_app, services, stream_content(sl_decode(payload)))
+	s, err := remote_open(ctx, remote_from(t, c.anonymous), c.entity, c.peer, c.service, c.event, from_app, services, c.payload, false)
 	if err != nil {
 		return sl_encode(map[string]any{"error": err.Error(), "code": 502, "transport": true}), nil
 	}
 	defer s.close()
+	// A read waiting on an answer the script no longer wants ends with it.
+	stop := context.AfterFunc(ctx, s.close)
+	defer stop()
 
-	// Read response
 	var response any
-	err = s.read(&response)
-	if err != nil {
+	if err := s.read(&response); err != nil {
+		if ctx.Err() != nil {
+			return sl_encode(map[string]any{"error": "request abandoned", "code": 504, "transport": true}), nil
+		}
 		// A clean EOF means the far end closed without answering (its
 		// handler failed before the error-segment fix, or it died
 		// mid-request). Say that in operator terms; the stream id and
 		// raw error stay in the log for correlation.
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			info("Remote request %s/%s to %q: far end closed without answering: %v", service, event, entity_id, err)
+			info("Remote request %s/%s to %q: far end closed without answering: %v", c.service, c.event, c.entity, err)
 			return sl_encode(map[string]any{"error": "remote host closed the stream without answering", "code": 504, "transport": true}), nil
 		}
 		return sl_encode(map[string]any{"error": fmt.Sprintf("failed to read response: %v", err), "code": 504, "transport": true}), nil
@@ -393,59 +460,21 @@ func api_remote_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	return sl_encode(response), nil
 }
 
-// mochi.remote.stream(entity_id, service, event, payload, peer) -> Stream: Open a stream to a remote entity
+// mochi.remote.stream(entity_id, service, event, payload, peer?, anonymous=False) -> Stream: Open a stream to a remote entity, or None where it could not be opened. anonymous sends no identity, as mochi.remote.request.
 func api_remote_stream(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	// Parse arguments
-	var entity_id, service, event, peer string
-	var payload sl.Value
-
-	if len(args) < 4 {
-		return sl_error(fn, "syntax: <entity_id: string>, <service: string>, <event: string>, <payload: dict>, [peer: string]")
-	}
-
-	var ok bool
-	entity_id, ok = sl.AsString(args[0])
-	if !ok || (!valid(entity_id, "entity") && !valid(entity_id, "fingerprint")) {
-		return sl_error(fn, "invalid entity_id")
-	}
-
-	if err := remote_rate_limit(t, entity_id); err != nil {
+	c, err := remote_call_read(t, args, kwargs)
+	if err != nil {
 		return sl_error(fn, err)
 	}
+	from_app, services := remote_sender(t)
 
-	service, ok = sl.AsString(args[1])
-	if !ok || !valid(service, "constant") {
-		return sl_error(fn, "invalid service")
+	// The stream is the script's to read after the call returns, so it opens
+	// under the payer's context alone; the script's end closes it (streams).
+	ctx := remote_quieted(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), t)
+	if c.anonymous {
+		ctx = remote_hush(ctx)
 	}
-
-	event, ok = sl.AsString(args[2])
-	if !ok || !valid(event, "constant") {
-		return sl_error(fn, "invalid event")
-	}
-
-	payload = args[3]
-
-	if len(args) > 4 {
-		peer, _ = sl.AsString(args[4])
-	}
-
-	// Get user and app from context. Anonymous (user==nil) is permitted —
-	// the receiving event handler decides whether to honour anonymous calls.
-	user := principal_caller(t)
-
-	app, _ := t.Local("app").(*App)
-	from_app := ""
-	var services []string
-	if app != nil {
-		from_app = app.id
-		services = app_services(app, user)
-	}
-	caller := ""
-	if user != nil && user.Identity != nil {
-		caller = user.Identity.ID
-	}
-
-	s, err := remote_open(remote_quieted(context.WithValue(context.Background(), remote_payer_context{}, remote_caller(t)), t), caller, entity_id, peer, service, event, from_app, services, sl_decode(payload), false)
+	s, err := remote_open(ctx, remote_from(t, c.anonymous), c.entity, c.peer, c.service, c.event, from_app, services, c.payload, false)
 	if err != nil {
 		return sl.None, nil
 	}
@@ -498,7 +527,7 @@ const remote_segments_maximum = 16
 
 // remote_streams_keys are the keys a request may hold: a misspelt one would
 // otherwise send its stream nothing.
-var remote_streams_keys = map[string]bool{"entity": true, "service": true, "event": true, "payload": true, "peer": true}
+var remote_streams_keys = map[string]bool{"entity": true, "service": true, "event": true, "payload": true, "peer": true, "anonymous": true}
 
 // remote_ask is one request of a mochi.remote.streams or mochi.remote.requests
 // call; refused is set when the remote call budget turned it down.
@@ -508,6 +537,8 @@ type remote_ask struct {
 	refused                      bool
 	// held keeps the payload for the far side's ack (remote_open).
 	held bool
+	// anonymous sends no identity (remote_from).
+	anonymous bool
 }
 
 // remote_asks reads and checks a call's requests, each as mochi.remote.stream
@@ -550,6 +581,9 @@ func remote_asks(t *sl.Thread, fn *sl.Builtin, list sl.Indexable) ([]remote_ask,
 			return nil, fmt.Errorf("request %d: no payload", i)
 		}
 		r.payload = sl_decode(payload)
+		if anonymous, found, _ := d.Get(sl.String("anonymous")); found {
+			r.anonymous = bool(anonymous.Truth())
+		}
 		asks[i] = r
 	}
 	for i, r := range asks {
@@ -583,20 +617,9 @@ func remote_timeout(value sl.Value, ceiling time.Duration) (time.Duration, error
 // under ends too, so a late open sends nothing more, and a result that comes
 // afterwards is handed to discard rather than returned.
 func remote_together(t *sl.Thread, asks []remote_ask, limit time.Duration, use func(ctx context.Context, s *Stream) any, discard func(any)) []any {
-	user := principal_caller(t)
-	app, _ := t.Local("app").(*App)
-	from_app := ""
-	var services []string
-	if app != nil {
-		from_app = app.id
-		services = app_services(app, user)
-	}
-	caller := ""
-	if user != nil && user.Identity != nil {
-		caller = user.Identity.ID
-	}
-
-	ctx, cancel := context.WithCancel(remote_quieted(context.WithValue(thread_context(t), remote_payer_context{}, remote_caller(t)), t))
+	from_app, services := remote_sender(t)
+	identity := remote_from(t, false)
+	ctx, cancel := context.WithCancel(remote_context(t, false))
 	defer cancel()
 	var lock sync.Mutex
 	results := make([]any, len(asks))
@@ -611,7 +634,11 @@ func remote_together(t *sl.Thread, asks []remote_ask, limit time.Duration, use f
 			defer wait.Done()
 			var result any
 			guard("remote_together", nil, func() {
-				if s, err := remote_open(ctx, caller, r.entity, r.peer, r.service, r.event, from_app, services, r.payload, r.held); err == nil {
+				open, from := ctx, identity
+				if r.anonymous {
+					open, from = remote_hush(ctx), ""
+				}
+				if s, err := remote_open(open, from, r.entity, r.peer, r.service, r.event, from_app, services, r.payload, r.held); err == nil {
 					result = use(ctx, s)
 				}
 			})
@@ -649,7 +676,7 @@ func remote_together(t *sl.Thread, asks []remote_ask, limit time.Duration, use f
 	return ready
 }
 
-// mochi.remote.streams(requests, timeout) -> list: Open several streams to remote entities at once. Each request is a dict of entity, service, event and payload, and optionally peer, as mochi.remote.stream takes them. The streams come back in the order asked, None where one could not be opened, was refused by the remote call budget, or was not open within timeout seconds when one is given; a request not open in time is not delivered. Each open waits on its own handshake, so opening them together costs about one open rather than one per stream. At most 32 requests a call.
+// mochi.remote.streams(requests, timeout) -> list: Open several streams to remote entities at once. Each request is a dict of entity, service, event and payload, and optionally peer and anonymous, as mochi.remote.stream takes them. The streams come back in the order asked, None where one could not be opened, was refused by the remote call budget, or was not open within timeout seconds when one is given; a request not open in time is not delivered. Each open waits on its own handshake, so opening them together costs about one open rather than one per stream. At most 32 requests a call.
 func api_remote_streams(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var list sl.Indexable
 	var timeout sl.Value = sl.None
@@ -721,7 +748,7 @@ func remote_answer(ctx context.Context, s *Stream, segments int, deadline time.T
 	return answer
 }
 
-// mochi.remote.requests(requests, timeout, segments) -> list: Send several requests to remote entities at once and collect their answers. Each request is a dict of entity, service, event and payload, and optionally peer, as mochi.remote.stream takes them. For each, in the order asked: the list of the first segments its far end answered, up to segments (default 1, at most 16) and fewer where its answer ended sooner, or None where it could not be opened, was refused by the remote call budget, or did not answer in full within timeout seconds when one is given. Nothing is sent once timeout has passed, but a request whose open was still under way then may yet run on the far side, its answer not waited for. The requests are sent and their answers read together, so a call costs about as long as its slowest answer. At most 32 requests a call.
+// mochi.remote.requests(requests, timeout, segments) -> list: Send several requests to remote entities at once and collect their answers. Each request is a dict of entity, service, event and payload, and optionally peer and anonymous, as mochi.remote.stream takes them. For each, in the order asked: the list of the first segments its far end answered, up to segments (default 1, at most 16) and fewer where its answer ended sooner, or None where it could not be opened, was refused by the remote call budget, or did not answer in full within timeout seconds when one is given. Nothing is sent once timeout has passed, but a request whose open was still under way then may yet run on the far side, its answer not waited for. The requests are sent and their answers read together, so a call costs about as long as its slowest answer. At most 32 requests a call.
 func api_remote_requests(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var list sl.Indexable
 	var timeout sl.Value = sl.None
@@ -795,20 +822,19 @@ func api_remote_ping(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	if len(args) > 1 {
 		peer, _ = sl.AsString(args[1])
 	}
-	caller := ""
-	if user := principal_caller(t); user != nil && user.Identity != nil {
-		caller = user.Identity.ID
-	}
+	caller := remote_from(t, false)
 
 	// A bare ping must not confirm a private local entity's existence to an
-	// unrelated caller. An explicit peer is a deliberate probe and is allowed;
-	// request/stream are not gated, since the receiving handler is their boundary.
+	// unrelated caller. An explicit peer id is a deliberate probe of a host and
+	// is allowed; an entity id given as the peer is gated in remote_dial, as
+	// for every remote call. request/stream are not gated on their target,
+	// since the receiving handler is their boundary.
 	if peer == "" && entity_private_local_foreign(caller, entity_id) {
 		return sl_encode(map[string]any{"reachable": false}), nil
 	}
 
 	// Try to connect
-	peer, err := remote_dial(remote_quieted(context.Background(), t), caller, entity_id, peer)
+	peer, err := remote_dial(remote_context(t, false), caller, entity_id, peer)
 	if err != nil {
 		return sl_encode(map[string]any{"reachable": false, "error": err.Error()}), nil
 	}

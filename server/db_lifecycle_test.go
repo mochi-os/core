@@ -108,6 +108,44 @@ def database_create():
 	}
 }
 
+// TestAppDatabaseUnreadableStateIsNotEmpty: db_app chose between create,
+// upgrade and nothing from two reads whose errors it dropped, so a version it
+// could not read was version 0 and tables it could not list were none, and the
+// create ran again over the current database. Now either failure answers nil,
+// leaves the handle unready, and the next open reads again.
+func TestAppDatabaseUnreadableStateIsNotEmpty(t *testing.T) {
+	app, _ := lifecycle_test_app(t, `
+def database_create():
+    mochi.db.execute("create table if not exists creates (marks integer not null)")
+    mochi.db.execute("insert into creates (marks) values (1)")
+`)
+	u := &User{UID: "unreadableuser"}
+
+	db := db_app(u, app)
+	if db == nil {
+		t.Fatal("CONTROL: the first open failed")
+	}
+	// The read fails as one meeting an I/O error or a lock past the busy
+	// timeout does: the handle is reused, no longer ready, and cannot read.
+	databases_lock.Lock()
+	db.ready = false
+	databases_lock.Unlock()
+	db.internal.Close()
+
+	if again := db_app(u, app); again != nil {
+		t.Error("THE POINT: db_app answered a handle whose schema state it could not read")
+	}
+
+	db_purge_prefix("users")
+	db = db_app(u, app)
+	if db == nil {
+		t.Fatal("the next open, with the state readable, failed")
+	}
+	if creates := db.integer("select count(*) from creates"); creates != 1 {
+		t.Errorf("THE POINT: database_create ran %d times; an unreadable state was taken for an empty database", creates)
+	}
+}
+
 // TestDatabaseFileCreateKeepsExisting: of openers racing to a new database
 // that each found it missing, the one that makes the file says so, and one
 // coming later leaves alone the file another made, which may already hold the
@@ -473,7 +511,7 @@ def database_upgrade(version):
 	if db == nil {
 		t.Fatal("db_app returned nil with the upgrade waiting")
 	}
-	if schema := db_app_schema_get(db); schema != 1 {
+	if schema, _ := db_app_schema_get(db); schema != 1 {
 		t.Errorf("THE POINT: the upgrade ran to %d while app.db's export step was failing, so it read no attachments", schema)
 	}
 
@@ -486,7 +524,7 @@ def database_upgrade(version):
 	if db == nil {
 		t.Fatal("db_app returned nil once the step could run")
 	}
-	if schema := db_app_schema_get(db); schema != 2 {
+	if schema, _ := db_app_schema_get(db); schema != 2 {
 		t.Errorf("the upgrade did not run once app.db's steps had: schema %d", schema)
 	}
 	if !file_exists(filepath.Join(files, attachment_export_file)) {

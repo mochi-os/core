@@ -189,3 +189,38 @@ func TestEmailCannotBeSwitchedOffWhileAnAccountHasNoOtherWay(t *testing.T) {
 		t.Error("the switch was not written")
 	}
 }
+
+// TestExpectedRefusalsAnswerInTheUserLanguage is #971: what a settings page
+// offers whatever the state - removing the last way in, unlinking a provider
+// not linked, deleting a passkey that is gone, a setting value its pattern
+// refuses, a calendar server typed without its scheme - is refused with a
+// 4xx and a label in the user's language, not aborted as a server error.
+func TestExpectedRefusalsAnswerInTheUserLanguage(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, role, disabled) values ('u-only', 'only@example.com', 'administrator', 'email')")
+	users.exec("insert into totp (user, secret, verified, created) values ('u-only', 'JBSWY3DPEHPK3PXP', 1, 1)")
+	var user User
+	if !users.scan(&user, "select uid, username, role, methods, disabled, status from users where uid='u-only'") || user.Disabled != "email" {
+		t.Fatalf("CONTROL: the user was not read: %+v", user)
+	}
+	thread := create_test_thread(&user, create_internal_app("settings"))
+	refused := func(what string, status int, key string, err error) {
+		t.Helper()
+		var refusal *Refusal
+		if !errors.As(err, &refusal) || refusal.Status != status || refusal.Key != key {
+			t.Errorf("THE POINT: %s answered %v, want a %d refusal %s", what, err, status, key)
+		}
+	}
+	_, err := api_user_totp_disable(thread, sl.NewBuiltin("mochi.user.totp.disable", api_user_totp_disable), nil, nil)
+	refused("disabling the only way in", http.StatusConflict, "errors.method_last", err)
+	_, err = api_user_oauth_unlink(thread, sl.NewBuiltin("mochi.user.oauth.unlink", api_user_oauth_unlink), sl.Tuple{sl.String("google")}, nil)
+	refused("unlinking a provider not linked", http.StatusNotFound, "errors.provider_not_linked", err)
+	_, err = api_user_passkey_delete(thread, sl.NewBuiltin("mochi.user.passkey.delete", api_user_passkey_delete), sl.Tuple{sl.String("AQID")}, nil)
+	refused("deleting a passkey that is gone", http.StatusNotFound, "errors.credential_not_found", err)
+	_, err = api_setting_set(thread, sl.NewBuiltin("mochi.setting.set", api_setting_set), sl.Tuple{sl.String("auth_email"), sl.String("sometimes")}, nil)
+	refused("a setting value its pattern refuses", http.StatusBadRequest, "errors.setting_invalid", err)
+	_, err = api_account_add(thread, sl.NewBuiltin("mochi.account.add", api_account_add), sl.Tuple{sl.String("caldav")}, []sl.Tuple{{sl.String("url"), sl.String("calendar.example.com")}, {sl.String("username"), sl.String("only")}, {sl.String("password"), sl.String("secret")}})
+	refused("a calendar server with no scheme", http.StatusBadRequest, "errors.server_url_invalid", err)
+}

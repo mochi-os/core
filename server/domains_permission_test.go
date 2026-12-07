@@ -15,6 +15,41 @@ import (
 	sl "go.starlark.net/starlark"
 )
 
+// TestDomainClassesAreTheDeclaredOnes is #2248: mochi.domain.classes answers
+// the classes whose entities have a page on a domain route - those the app
+// handling each declares in its manifest's domains - so settings offers no
+// calendar or chat, whose pages need class-level actions a domain route
+// cannot reach.
+func TestDomainClassesAreTheDeclaredOnes(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	install := func(id string, classes []string, domains []string) {
+		version := &AppVersion{Version: "1.0", Classes: classes, Domains: domains}
+		a := &App{id: id, internal: version}
+		version.app = a
+		apps_lock.Lock()
+		apps[id] = a
+		apps_lock.Unlock()
+		t.Cleanup(func() {
+			apps_lock.Lock()
+			delete(apps, id)
+			apps_lock.Unlock()
+			resolution_invalidate()
+		})
+	}
+	install("feeds-domain", []string{"feed"}, []string{"feed"})
+	install("calendars-domain", []string{"calendar"}, nil)
+	// Declares calendars too, and serves them on a domain, but is not the app
+	// that handles them here.
+	install("claims-domain", []string{"note", "calendar"}, []string{"note", "calendar"})
+	apps_class_set("calendar", "calendars-domain")
+	user := &User{UID: "u-domain"}
+	got := domain_classes(user)
+	if len(got) != 2 || got[0] != "feed" || got[1] != "note" {
+		t.Errorf("THE POINT: domain classes = %v, want feed and note: the app handling calendars declares none, and another app's claim on them does not count", got)
+	}
+}
+
 // TestEveryDomainAPIIsGated. Without require_permission any app an
 // administrator opened could repoint a hostname or read the DNS verification
 // token. The read/write split matches what the API does; domain_can_manage

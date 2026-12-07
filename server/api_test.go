@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -222,6 +223,7 @@ func TestAPIURLRequestSendsJSONWithoutHeaders(t *testing.T) {
 	data := sl.NewDict(1)
 	data.SetKey(sl.String("a"), sl.MakeInt(1))
 	fn := sl.NewBuiltin("mochi.url.post", api_url_request)
+	logged := capture_log(t)
 	var out sl.Value
 	func() {
 		defer func() {
@@ -230,7 +232,7 @@ func TestAPIURLRequestSendsJSONWithoutHeaders(t *testing.T) {
 			}
 		}()
 		var err error
-		out, err = api_url_request(thread, fn, sl.Tuple{sl.String(server.URL), sl.NewDict(0), sl.None, data}, nil)
+		out, err = api_url_request(thread, fn, sl.Tuple{sl.String(server.URL), sl.None, sl.None, data}, nil)
 		if err != nil {
 			t.Errorf("api_url_request: %v", err)
 		}
@@ -240,6 +242,11 @@ func TestAPIURLRequestSendsJSONWithoutHeaders(t *testing.T) {
 	}
 	if answer := sl_decode(out).(map[string]any); answer["status"] != int64(200) || kind != "application/json" || sent != `{"a":1}` {
 		t.Errorf("answer %v; the server read %q as %q, want the JSON body", answer, sent, kind)
+	}
+	// None is an absent argument, not a malformed one: the decode warning
+	// mails the administrator on every such call.
+	if strings.Contains(logged.String(), "decode strings unknown type") {
+		t.Errorf("None for options or headers was warned of as a bad value: %q", logged.String())
 	}
 }
 

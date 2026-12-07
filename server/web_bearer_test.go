@@ -12,6 +12,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -744,13 +745,20 @@ func TestBearerGateDomainGitSetsAsideAssetToken(t *testing.T) {
 	if anonymous != 401 {
 		t.Fatalf("a push with no credential got %d; want 401", anonymous)
 	}
-	// Control: the app's own token reaches the push, which then finds no
-	// commands in the empty body.
-	if status, body := push("Bearer " + victim["app"]); status == 401 {
-		t.Fatalf("a push with the app's own token got %d %s; want it past authentication", status, body)
+	// Control: a git token of the app, as git sends it, reaches the push,
+	// which then finds no commands in the empty body.
+	credential := token_create("bearer-user", app.id, "git", []string{"git"}, 0, "", "")
+	basic := "Basic " + base64.StdEncoding.EncodeToString([]byte("bearer-user:"+credential))
+	if status, body := push(basic); status == 401 {
+		t.Fatalf("a push with a git token got %d %s; want it past authentication", status, body)
 	}
 	if status, body := push("Bearer " + victim["asset"]); status != 401 {
 		t.Errorf("a push with the victim's asset token got %d %s; want 401 as with no credential", status, body)
+	}
+	// Who pushes comes from a git credential alone: the app's own session
+	// token, minted for its pages and not for git, is none.
+	if status, body := push("Bearer " + victim["app"]); status != 401 {
+		t.Errorf("THE POINT: a push with the app's session token got %d %s; want 401 as with no credential", status, body)
 	}
 }
 

@@ -334,6 +334,19 @@ the sending host, or the mail will be filed as spam.
 :   When **true**, dev apps reload on file change without a server
     restart. Defaults to **false**.
 
+**values** = **true** | **false**
+:   When **true**, *mochi.development.value* answers the value set for an
+    app in the system setting *development/<app id>/<name>@<uid>* for the
+    account the call runs as, or else *development/<app id>/<name>*, so a
+    test harness changes an app's budgets, part sizes and throttles for its
+    own test users without changing the app's source, and
+    *mochi.development.reread* makes the calling
+    user's next open of an app's databases read each file's version afresh,
+    so a test can wind a file back a version and have the next request
+    migrate it. When **false**, every value answers its default and a reread
+    does nothing. Defaults to **true** where **apps** is set, otherwise
+    **false**. Never set this on a production server.
+
 **private** = **true** | **false**
 :   When **true**, outbound requests made on behalf of apps (URL
     fetches, RSS feeds, link previews) may reach loopback, private and
@@ -368,6 +381,18 @@ the sending host, or the mail will be filed as spam.
 **appview_did** = *did*
 :   The identifier of the index **appview** names, in place of
     *did:web:api.bsky.app*; the token's audience.
+
+**wikidata** = *url*
+:   The Wikidata API asked for entity labels and searches, in place of
+    *https://www.wikidata.org/w/api.php*: a stand-in on this machine
+    serving a test run's answers. Never set this on a production server.
+
+**ai** = *url*
+:   A stand-in on this machine asked in place of the AI providers, such
+    as *http://127.0.0.1:2598*. A Claude call goes to *url/v1/messages*
+    and an OpenAI call to *url/v1/chat/completions*, each with the
+    account's key, and the stand-in answers in that provider's shape, so
+    a test run asks no provider. Never set this on a production server.
 
 ## [update]
 

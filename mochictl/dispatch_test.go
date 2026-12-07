@@ -199,6 +199,54 @@ func TestAdministratorAddPostsTheUsername(t *testing.T) {
 	}
 }
 
+// TestVersionRefusesAnErrorStatus: an error answer from the admin socket was
+// decoded and printed as the version, with mochictl_version added, and the
+// command exited 0.
+func TestVersionRefusesAnErrorStatus(t *testing.T) {
+	dir, err := os.MkdirTemp("", "mochictl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "admin.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := http.StatusInternalServerError
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_/admin/version", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			fmt.Fprint(w, `{"server_version":"2.0.1","schema_version":1}`)
+		} else {
+			fmt.Fprint(w, `{"error":"database unavailable"}`)
+		}
+	})
+	server := &http.Server{Handler: mux}
+	go server.Serve(listener)
+	t.Cleanup(func() { server.Close() })
+	previous := socket
+	socket = path
+	t.Cleanup(func() { socket = previous })
+
+	var failure error
+	out := capture_stdout(t, func() { failure = cmd_version(nil) })
+	if failure == nil {
+		t.Errorf("version exited 0 on a %d answer, printing %q", status, out)
+	}
+	if strings.Contains(out, "database unavailable") {
+		t.Errorf("version printed an error answer to stdout as a version: %q", out)
+	}
+
+	status = http.StatusOK
+	out = capture_stdout(t, func() { failure = cmd_version(nil) })
+	if failure != nil || !strings.Contains(out, "2.0.1") {
+		t.Errorf("version on a 200 answer: %v, %q", failure, out)
+	}
+}
+
 // TestBroadcastThresholdRejectsBadValues. A threshold that did not parse was
 // dropped silently, so `broadcast lag 1O` printed every row under a filter the
 // operator believed was applied.

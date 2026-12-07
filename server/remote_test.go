@@ -119,7 +119,7 @@ func TestPeerConnectUrlHttpHandling(t *testing.T) {
 			server := peer_connect_tls(t, tt.handler)
 			defer server.Close()
 
-			_, err := peer_connect_url(server.URL)
+			_, err := peer_connect_url(context.Background(), server.URL)
 			if tt.expect_error_nil && err != nil {
 				t.Errorf("expected no error, got %v", err)
 			}
@@ -144,7 +144,7 @@ func TestPeerConnectUrlPath(t *testing.T) {
 		w.WriteHeader(500) // Return error to stop further processing
 	}))
 
-	peer_connect_url(server.URL)
+	peer_connect_url(context.Background(), server.URL)
 
 	if requested_path != "/_/p2p/info" {
 		t.Errorf("expected request path /_/p2p/info, got %q", requested_path)
@@ -167,7 +167,7 @@ func TestPeerConnectUrlNormalizesScheme(t *testing.T) {
 	// Extract host:port from server URL
 	host_port := strings.TrimPrefix(server.URL, "https://")
 
-	peer_connect_url(server.URL)
+	peer_connect_url(context.Background(), server.URL)
 	if received_host != host_port {
 		t.Errorf("with full URL, expected host %q, got %q", host_port, received_host)
 	}
@@ -194,17 +194,130 @@ func TestRemoteConnectDirectoryLookup(t *testing.T) {
 	}
 }
 
-// Test remote_dial with invalid peer
+// TestRemoteConnectInvalidPeer is #211: a peer that is neither an entity id
+// nor a peer id is refused before anything is dialled, or asked of the whole
+// network for its addresses.
 func TestRemoteConnectInvalidPeer(t *testing.T) {
-	// Skip this test if Net subsystem isn't initialized
-	// (peer_connect will panic on nil config)
-	t.Skip("requires Net subsystem initialization")
+	setup_replication_test(t)
+	setup_users_test_schema()
+	for _, peer := range []string{"invalid-peer-id", strings.Repeat("x", 300)} {
+		start := time.Now()
+		_, err := remote_dial(context.Background(), "", strings.Repeat("a", 50), peer)
+		if err == nil || err.Error() != "invalid peer" {
+			t.Errorf("THE POINT: a peer %q answered %v", peer, err)
+		}
+		if time.Since(start) > time.Second {
+			t.Errorf("THE POINT: a peer %q waited %s", peer, time.Since(start))
+		}
+	}
+}
 
-	valid_entity_id := strings.Repeat("a", 50)
-	_, err := remote_dial(context.Background(), "", valid_entity_id, "invalid-peer-id")
+// TestRemoteDialHidesAPrivateEntityNamedAsThePeer is #213: another user's
+// private entity here, named as the peer of a remote call, answers as one
+// nothing places, as a bare ping of it does; its owner reaches it.
+func TestRemoteDialHidesAPrivateEntityNamedAsThePeer(t *testing.T) {
+	setup_replication_test(t)
+	setup_users_test_schema()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username) values ('u-owner', 'owner@example.com'), ('u-other', 'other@example.com')")
+	private, owner, other := test_entity_id('p'), test_entity_id('o'), test_entity_id('x')
+	for _, e := range []struct{ id, user, privacy string }{{private, "u-owner", "private"}, {owner, "u-owner", "public"}, {other, "u-other", "public"}} {
+		users.exec("insert into entities (id, private, fingerprint, user, class, name, privacy) values (?, '', ?, ?, 'person', 'Name', ?)", e.id, fingerprint(e.id), e.user, e.privacy)
+	}
+	quiet := remote_hush(context.Background())
+	target := test_entity_id('t')
+	_, missing := remote_dial(quiet, other, target, test_entity_id('m'))
+	if missing == nil {
+		t.Fatal("CONTROL: an entity nowhere was reached")
+	}
+	for _, caller := range []string{other, ""} {
+		if _, err := remote_dial(quiet, caller, target, private); err == nil || err.Error() != missing.Error() {
+			t.Errorf("THE POINT: caller %q naming another user's private entity as the peer got %v, want %v as for one nowhere", caller, err, missing)
+		}
+	}
+	if peer, err := remote_dial(quiet, owner, target, private); err != nil || peer != net_id {
+		t.Errorf("CONTROL: the owner naming their private entity got %q, %v", peer, err)
+	}
+}
 
-	if err == nil {
-		t.Error("expected error for invalid peer")
+// TestPeerConnectUrlKeepsToItsBounds is #212: the answer of /_/p2p/info is
+// read up to a bound and refused past it, and the fetch ends with the calling
+// script.
+func TestPeerConnectUrlKeepsToItsBounds(t *testing.T) {
+	allow_private_for_test(t)
+	server := peer_connect_tls(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"peer": "12D3KooWTestPeerIdMockValue123456789", "addresses": []string{strings.Repeat("/ip4/127.0.0.1/tcp/1", 5000)}})
+	}))
+	if _, err := peer_connect_url(context.Background(), server.URL); err == nil || !strings.Contains(err.Error(), "longer than") {
+		t.Errorf("THE POINT: an answer of over %d bytes gave %v", peer_information_maximum, err)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := peer_connect_url(ended, server.URL); err == nil || !strings.Contains(err.Error(), "failed to fetch") {
+		t.Errorf("THE POINT: a fetch for a script that has ended gave %v", err)
+	}
+}
+
+// remote_test_script marks the context a test's script runs under.
+type remote_test_script struct{}
+
+// remote_opened stands in remote_open for one call, answering segment, and
+// records who the call went as and the context it opened under.
+func remote_opened(t *testing.T, segment any) (*string, *context.Context) {
+	t.Helper()
+	var caller string
+	var opened context.Context
+	saved := remote_open
+	remote_open = func(ctx context.Context, from string, entity_id string, peer string, service string, event string, from_app string, services []string, payload any, held bool) (*Stream, error) {
+		caller, opened = from, ctx
+		var written bytes.Buffer
+		stream_rw(nil, remote_buffer{&written}).write(segment)
+		return stream_rw(io.NopCloser(bytes.NewReader(written.Bytes())), remote_buffer{&bytes.Buffer{}}), nil
+	}
+	t.Cleanup(func() { remote_open = saved })
+	return &caller, &opened
+}
+
+// TestRemoteRequestFollowsTheOneCallerRule is #233 and #711: mochi.remote.request
+// goes through remote_open as the other remote calls do - an anonymous caller
+// may make it, as no one, and it opens under the script's own context, so an
+// abandoned action ends it - and a signed-in caller may ask to go as no one,
+// placed by the public directory alone.
+func TestRemoteRequestFollowsTheOneCallerRule(t *testing.T) {
+	setup_replication_test(t)
+	caller, opened := remote_opened(t, map[string]any{"answer": "yes"})
+	fn := sl.NewBuiltin("mochi.remote.request", api_remote_request)
+	args := sl.Tuple{sl.String(test_entity_id('r')), sl.String("people"), sl.String("avatar"), sl.NewDict(0)}
+
+	anonymous := &sl.Thread{Name: "test"}
+	script, end := context.WithCancel(context.WithValue(context.Background(), remote_test_script{}, "script"))
+	defer end()
+	anonymous.SetLocal("context", script)
+	answer, err := api_remote_request(anonymous, fn, args, nil)
+	if err != nil {
+		t.Fatalf("THE POINT: an anonymous caller was refused: %v", err)
+	}
+	if got, _ := sl_decode(answer).(map[string]any); got["answer"] != "yes" || *caller != "" {
+		t.Errorf("an anonymous request answered %v as %q", got, *caller)
+	}
+	if (*opened).Value(remote_test_script{}) != "script" {
+		t.Error("THE POINT: the request did not open under the script's context")
+	}
+
+	identity := test_entity_id('i')
+	signed := create_test_thread(&User{UID: "u", Identity: &Entity{ID: identity}}, nil)
+	signed.SetLocal("interactive", true)
+	if _, err := api_remote_request(signed, fn, args, nil); err != nil || *caller != identity || remote_quiet(*opened) {
+		t.Errorf("CONTROL: a signed-in request went as %q, asking the network %t: %v", *caller, !remote_quiet(*opened), err)
+	}
+	if _, err := api_remote_request(signed, fn, args, []sl.Tuple{{sl.String("anonymous"), sl.True}}); err != nil || *caller != "" || !remote_quiet(*opened) {
+		t.Errorf("THE POINT: a request asked to be anonymous went as %q, asking the network %t: %v", *caller, !remote_quiet(*opened), err)
+	}
+	if _, err := api_remote_stream(signed, sl.NewBuiltin("mochi.remote.stream", api_remote_stream), args, []sl.Tuple{{sl.String("anonymous"), sl.True}}); err != nil || *caller != "" {
+		t.Errorf("THE POINT: a stream asked to be anonymous went as %q: %v", *caller, err)
+	}
+	if _, err := api_remote_request(signed, fn, args, []sl.Tuple{{sl.String("anonymus"), sl.True}}); err == nil {
+		t.Error("a misspelt keyword was accepted")
 	}
 }
 
@@ -221,7 +334,7 @@ func BenchmarkPeerConnectUrlJsonParsing(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		peer_connect_url(server.URL)
+		peer_connect_url(context.Background(), server.URL)
 	}
 }
 
@@ -243,7 +356,7 @@ func TestPeerConnectUrlRequiresHttps(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	if _, err := peer_connect_url(server.URL); err == nil {
+	if _, err := peer_connect_url(context.Background(), server.URL); err == nil {
 		t.Error("plain http was accepted: the addresses this fetch returns are dialled, so the hop must be authenticated")
 	}
 	if hit.Load() {
@@ -254,7 +367,7 @@ func TestPeerConnectUrlRequiresHttps(t *testing.T) {
 	// still normalises to https and gets as far as the request.
 	hit.Store(false)
 	host := strings.TrimPrefix(server.URL, "http://")
-	if _, err := peer_connect_url("ftp://" + host); err == nil {
+	if _, err := peer_connect_url(context.Background(), "ftp://"+host); err == nil {
 		t.Error("a non-http scheme was accepted")
 	}
 	if hit.Load() {

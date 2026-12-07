@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	sl "go.starlark.net/starlark"
 )
@@ -24,6 +25,24 @@ func text_valid_call(t *testing.T, thread *sl.Thread, s, match string) (sl.Value
 	t.Helper()
 	fn := sl.NewBuiltin("mochi.text.valid", api_text_valid)
 	return api_text_valid(thread, fn, sl.Tuple{sl.String(s), sl.String(match)}, nil)
+}
+
+// TestTextValidNeedsBothArguments: one argument passed the length test and
+// then indexed args[1], a panic instead of the syntax error.
+func TestTextValidNeedsBothArguments(t *testing.T) {
+	fn := sl.NewBuiltin("mochi.text.valid", api_text_valid)
+	for _, args := range []sl.Tuple{{sl.String("x")}, {sl.None}, {}, {sl.String("x"), sl.String("text"), sl.String("y")}} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("mochi.text.valid with %d argument(s) panicked: %v", len(args), r)
+				}
+			}()
+			if _, err := api_text_valid(&sl.Thread{}, fn, args, nil); err == nil || !strings.Contains(err.Error(), "syntax") {
+				t.Errorf("mochi.text.valid with %d argument(s) answered %v, want the syntax error", len(args), err)
+			}
+		}()
+	}
 }
 
 func TestTextValidBadPatternIsAnError(t *testing.T) {
@@ -217,5 +236,57 @@ func TestValidTimezone(t *testing.T) {
 		if valid(s, "timezone") {
 			t.Errorf("valid(%q, timezone) = true, want false", s)
 		}
+	}
+}
+
+// TestTextCutKeepsWholeCharacters: mochi.text.cut counts characters (code
+// points), never bytes, so a cut never ends inside a multi-byte character, and
+// appends nothing.
+func TestTextCutKeepsWholeCharacters(t *testing.T) {
+	fn := sl.NewBuiltin("mochi.text.cut", api_text_cut)
+	cut := func(text string, length int) string {
+		t.Helper()
+		value, err := api_text_cut(&sl.Thread{}, fn, sl.Tuple{sl.String(text), sl.MakeInt(length)}, nil)
+		if err != nil {
+			t.Fatalf("mochi.text.cut(%q, %d): %v", text, length, err)
+		}
+		return string(value.(sl.String))
+	}
+	for _, c := range []struct {
+		text   string
+		length int
+		want   string
+	}{
+		{"hello", 3, "hel"},
+		{"hello", 5, "hello"},
+		{"hello", 10, "hello"},
+		{"hello", 0, ""},
+		{"", 4, ""},
+		{"Café Olé", 4, "Café"},
+		{"東京サーバー", 2, "東京"},
+		{"a😀b", 2, "a😀"},
+		{"👨‍👩", 1, "👨"},
+		{"\xffabc", 2, "\xffa"},
+	} {
+		got := cut(c.text, c.length)
+		if got != c.want {
+			t.Errorf("mochi.text.cut(%q, %d) = %q, want %q", c.text, c.length, got, c.want)
+		}
+		if utf8.ValidString(c.text) && !utf8.ValidString(got) {
+			t.Errorf("mochi.text.cut(%q, %d) = %q, which is not valid UTF-8", c.text, c.length, got)
+		}
+	}
+
+	if _, err := api_text_cut(&sl.Thread{}, fn, sl.Tuple{sl.String("x"), sl.MakeInt(-1)}, nil); err == nil {
+		t.Error("a negative length was accepted")
+	}
+	if _, err := api_text_cut(&sl.Thread{}, fn, sl.Tuple{sl.String("x")}, nil); err == nil {
+		t.Error("a call without a length was accepted")
+	}
+	if _, err := api_text_cut(&sl.Thread{}, fn, sl.Tuple{sl.MakeInt(3), sl.MakeInt(1)}, nil); err == nil {
+		t.Error("a text that is not a string was accepted")
+	}
+	if v, err := api_text.Attr("cut"); err != nil || v == nil {
+		t.Error("mochi.text.cut is not registered in mochi.text")
 	}
 }

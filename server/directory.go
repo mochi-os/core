@@ -13,10 +13,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"slices"
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
@@ -36,7 +39,62 @@ type Entry struct {
 	Message     string // the announcement's frame id
 	Expires     string // the announcement's signed freshness bound
 	Signature   string // the entity's signature over the whole announcement
+	// First is when this node first stored a row for the entity, which no
+	// publisher chooses (directory_sort). A sync carries the serving node's,
+	// which a fresh node takes once (directory_sync_from_peer); every other
+	// path ignores it.
+	First int64
+	// Received is when the serving node wrote the row or the withdrawal, by its
+	// own clock (entries.received, tombstones.received). A sync asked from a
+	// requester's cursors answers in its order, and the requester goes on from
+	// the latest it read (directory_sync_read); every other path ignores it. A
+	// node that keeps none sends none.
+	Received int64 `cbor:",omitempty"`
+	// Withdrawn and Attestation make the record a received withdrawal
+	// (tombstones) rather than a row: a sync serves them after the rows.
+	Withdrawn   int64  `cbor:",omitempty"`
+	Attestation string `cbor:",omitempty"`
 }
+
+const (
+	// directory_retention is how long a row or a withdrawal is kept since it
+	// was last seen: older rows are swept, refused on arrival and left out of
+	// every reader, so a copy of a row withdrawn or abandoned cannot be listed
+	// again past it.
+	directory_retention = 30 * 86400
+	// entry_peers_maximum bounds the rows one entity may list: one host, or a
+	// host and its successor during a move, with room for a second move. Every
+	// row is a queue row per message sent to the entity, so an entity signing
+	// rows for many peers would multiply every sender's queue.
+	entry_peers_maximum = 4
+	// directory_peer_rows_maximum bounds the rows naming one peer, which only
+	// that peer can bring (directory_publish_event, directory_push_event).
+	directory_peer_rows_maximum = 100000
+	// directory_data_maximum bounds a row's data in bytes. Apps keep a short
+	// description there; a public entity whose data is longer is listed with
+	// it cut (directory_data).
+	directory_data_maximum = 16384
+	// entry_signature_maximum bounds a row's signature: an ed25519 signature
+	// is 64 bytes, under 90 characters in base58.
+	entry_signature_maximum = 128
+)
+
+// tombstones_schema is the current shape of directory.db's tombstones: the
+// withdrawals this node received, each kept for directory_retention so a copy
+// of the row it withdrew is refused (entry_store) and served by sync to nodes
+// that missed it. Shared by db_create and the tests; a released step lays its
+// own copy.
+const tombstones_schema = "create table if not exists tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, received integer not null default 0, primary key ( entity, peer ) )"
+
+// entries_schema is the current shape of directory.db's entries, shared by
+// db_create and the tests as withdrawals_schema is.
+const entries_schema = "create table if not exists entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', first integer not null default 0, received integer not null default 0, primary key ( entity, peer ) )"
+
+// cursors_schema is the current shape of directory.db's cursors: for each peer
+// this node syncs from, the latest received of the rows (entries) and of the
+// withdrawals (tombstones) it has read from that peer's answers, where its next
+// sync asks from (directory_sync_from_peer). Shared by db_create and the tests.
+const cursors_schema = "create table if not exists cursors ( peer text not null primary key, entries integer not null default 0, tombstones integer not null default 0 )"
 
 // A row's own signature is the pubsub announcement's, so it carries
 // pubsub_domain. Only the host-key withdrawal needs a domain of its own.
@@ -56,8 +114,11 @@ func directory_init() {
 	a.event_anonymous("publish", directory_publish_event)
 	a.event_anonymous("delete", directory_delete_event)
 	a.event_anonymous("request", directory_request_event)
-	a.event_anonymous("sync", directory_sync_event)
-	a.event_anonymous("push", directory_push_event)
+	// Stream protocols: entered from pubsub or the queue, e.peer would be
+	// whoever relayed the announcement, and their limits would be charged to
+	// an honest neighbour.
+	a.event_stream("sync", directory_sync_event)
+	a.event_stream("push", directory_push_event)
 }
 
 // entry_content projects a row back to the content map its announcement
@@ -95,16 +156,42 @@ func entry_delete_signable(entity, peer string, time int64) ([]byte, error) {
 	})
 }
 
+// entry_valid checks the fields of a row as it arrives: every field the
+// entity's signature covers is the signer's choice, so each is bounded here.
+// A peer that is no peer id would be a queue target that never delivers.
+func entry_valid(en *Entry) bool {
+	return valid(en.Entity, "entity") && valid(en.Peer, "peer") && valid(en.Name, "display") &&
+		valid(en.Class, "constant") && len(en.Data) <= directory_data_maximum && valid(en.Data, "text") &&
+		en.Message != "" && len(en.Message) <= id_length_maximum &&
+		valid(en.Expires, "integer") && atoi(en.Expires, 0) > 0 &&
+		en.Signature != "" && len(en.Signature) <= entry_signature_maximum
+}
+
 // entry_store is the single gate every received row passes through —
 // live publish and sync alike: validate fields, verify the signature,
 // apply the ordering rules, upsert. Returns whether the row was stored.
 func entry_store(en *Entry, source string) bool {
-	if !valid(en.Entity, "entity") || !valid(en.Name, "display") || !valid(en.Class, "constant") || !valid(en.Data, "text") {
+	return entry_keep(en, source, 0)
+}
+
+// entry_keep is entry_store, with first the first-seen stamp a row for an
+// entity this node holds no row for takes: zero for now, or a stamp a sync
+// hands over (directory_sync_from_peer). A row for an entity held already
+// takes the entity's own.
+func entry_keep(en *Entry, source string, first int64) bool {
+	if !entry_valid(en) {
 		debug("Directory dropping invalid row for %q from %s", en.Entity, source)
 		return false
 	}
 	if en.Version <= 0 || en.Created <= 0 || en.Seen <= 0 || en.Seen > now()+entry_seen_ahead {
 		debug("Directory dropping row with bad timestamps for %q from %s", en.Entity, source)
+		return false
+	}
+	// A row its host has not refreshed within the retention is one the sweep
+	// would delete: a copy kept since the entity was withdrawn, made private or
+	// moved, which anyone may replay.
+	if en.Seen <= now()-directory_retention {
+		debug("Directory dropping row for %q from %s: seen %d is past the retention", en.Entity, source, en.Seen)
 		return false
 	}
 	// Verify before the branches below act on the row: the ghost branch answers
@@ -135,7 +222,22 @@ func entry_store(en *Entry, source string) bool {
 	}
 
 	db := db_open("db/directory.db")
-	row, _ := db.row("select version, seen from entries where entity=? and peer=?", en.Entity, en.Peer)
+	// A row its host withdrew, as of the withdrawal's time, stays withdrawn
+	// whoever offers a copy of it.
+	withdrawn, err := db.exists("select 1 from tombstones where entity=? and peer=? and time>=?", en.Entity, en.Peer, en.Seen)
+	if err != nil {
+		info("Directory unable to read the withdrawals of %q: %v", en.Entity, err)
+		return false
+	}
+	if withdrawn {
+		debug("Directory dropping row for %q from %s: withdrawn by peer %q", en.Entity, source, en.Peer)
+		return false
+	}
+	row, err := db.row("select version, seen from entries where entity=? and peer=?", en.Entity, en.Peer)
+	if err != nil {
+		info("Directory unable to read the row for %q: %v", en.Entity, err)
+		return false
+	}
 	if row != nil {
 		version, _ := row["version"].(int64)
 		seen, _ := row["seen"].(int64)
@@ -143,14 +245,94 @@ func entry_store(en *Entry, source string) bool {
 		if !newer {
 			return false
 		}
+	} else {
+		// A new (entity, peer): the entity lists at most entry_peers_maximum
+		// peers, the freshest, so one that already lists as many at least as
+		// fresh as this keeps them; one listing fewer takes it, and the
+		// stalest beyond the bound goes below.
+		if db.integer("select count(*) from entries where entity=? and seen>=?", en.Entity, en.Seen) >= entry_peers_maximum {
+			debug("Directory dropping row for %q from %s: the entity lists %d fresher peers", en.Entity, source, entry_peers_maximum)
+			return false
+		}
+		if db.integer("select count(*) from entries where peer=?", en.Peer) >= directory_peer_rows_maximum {
+			info("Directory dropping row for %q from %s: peer %q already lists %d entities", en.Entity, source, en.Peer, directory_peer_rows_maximum)
+			return false
+		}
 	}
 
-	// Fingerprint is derived locally, never trusted from the wire.
-	db.exec("replace into entries (entity, peer, name, class, data, fingerprint, version, created, seen, message, expires, signature) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		en.Entity, en.Peer, en.Name, en.Class, en.Data, fingerprint(en.Entity), en.Version, en.Created, en.Seen, en.Message, en.Expires, en.Signature)
+	// When this node first stored a row for the entity: the entity's own,
+	// else the stamp given, else now. Never the publisher's created, which it
+	// chooses (directory_sort).
+	if held := db.integer64("select coalesce(min(first), 0) from entries where entity=? and first>0", en.Entity); held > 0 {
+		first = held
+	} else if first <= 0 || first > now() {
+		first = now()
+	}
+
+	// Fingerprint is derived locally, never trusted from the wire, and received
+	// is this node's own stamp (entry_received).
+	if err := db.exec_e("replace into entries (entity, peer, name, class, data, fingerprint, version, created, seen, message, expires, signature, first, received) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "+entry_received("entries")+")",
+		en.Entity, en.Peer, en.Name, en.Class, en.Data, fingerprint(en.Entity), en.Version, en.Created, en.Seen, en.Message, en.Expires, en.Signature, first, now()); err != nil {
+		info("Directory unable to store the row for %q from %s: %v", en.Entity, source, err)
+		return false
+	}
+	if row == nil {
+		if err := db.exec_e("delete from entries where entity=? and peer not in (select peer from entries where entity=? order by seen desc, peer limit ?)", en.Entity, en.Entity, entry_peers_maximum); err != nil {
+			info("Directory unable to bound the rows for %q: %v", en.Entity, err)
+		}
+	}
 
 	queue_checks.add(en.Entity)
 	return true
+}
+
+// entry_withdrawn applies a host's withdrawal of its row for an entity, made at
+// time, once its attestation is verified: deletes the row where it is seen no
+// later, and keeps the withdrawal for directory_retention so a copy of the row
+// is refused (entry_store) and a sync serves it on. A time further ahead than a
+// row may be (entry_seen_ahead) is refused as such a row is: kept, it would
+// outlive the sweep and refuse the host's rows long after. Reports whether the
+// withdrawal was applied.
+func entry_withdrawn(entity, peer string, when int64, attestation string, source string) bool {
+	if !valid(entity, "entity") || !valid(peer, "peer") || when <= 0 || attestation == "" || len(attestation) > entry_signature_maximum {
+		return false
+	}
+	if peer == net_id {
+		return false // we are authoritative for our own rows
+	}
+	if when <= now()-directory_retention || when > now()+entry_seen_ahead {
+		debug("Directory dropping delete from %s for %q by %q: time %d outside the window", source, entity, peer, when)
+		return false
+	}
+	signable, err := entry_delete_signable(entity, peer, when)
+	if err != nil {
+		return false
+	}
+	if !server_verify(peer, signable, base58_decode(attestation, "")) {
+		info("Directory dropping delete with bad attestation from %s: entity=%q peer=%q", source, entity, peer)
+		return false
+	}
+	db := db_open("db/directory.db")
+	if err := db.exec_e("delete from entries where entity=? and peer=? and seen<=?", entity, peer, when); err != nil {
+		info("Directory unable to remove the row withdrawn for %q by %q: %v", entity, peer, err)
+		return true
+	}
+	// Received is stamped as a row's is (entry_received), and again whenever a
+	// later withdrawal replaces the time, so a sync serves the change on.
+	if err := db.exec_e("insert into tombstones (entity, peer, time, attestation, received) values (?, ?, ?, ?, "+entry_received("tombstones")+") on conflict (entity, peer) do update set time=excluded.time, attestation=excluded.attestation, received=excluded.received where excluded.time>tombstones.time", entity, peer, when, attestation, now()); err != nil {
+		info("Directory unable to keep the withdrawal of %q by %q: %v", entity, peer, err)
+	}
+	debug("Directory removed row entity=%q peer=%q (withdrawal from %s)", entity, peer, source)
+	return true
+}
+
+// entry_received is the SQL value a write to table (entries or tombstones)
+// stamps received with, its one parameter now: this node's clock, or the
+// latest stamp the table already holds where that is later, since a clock set
+// back would otherwise stamp a write behind items a requester has already read
+// past (directory_sync_answer), and the requester would never ask for it.
+func entry_received(table string) string {
+	return "max(?, coalesce((select max(received) from " + table + "), 0))"
 }
 
 // entry_seen_ahead is how many seconds ahead of now a row's seen may be, for
@@ -485,6 +667,7 @@ func directory_lay(caller *Entity) {
 	}
 	e := &current[0]
 	now := now()
+	data := directory_data(e.Data)
 
 	db := db_open("db/directory.db")
 	var existing Entry
@@ -492,11 +675,15 @@ func directory_lay(caller *Entity) {
 
 	version := now
 	created := now
-	if have && existing.Name == e.Name && existing.Class == e.Class && existing.Data == e.Data {
+	first := now
+	if have && existing.Name == e.Name && existing.Class == e.Class && existing.Data == data {
 		version = existing.Version
 		created = existing.Created
 	} else if have && existing.Name == e.Name {
 		created = existing.Created
+	}
+	if have && existing.First > 0 {
+		first = existing.First
 	}
 
 	// Past the last withdrawal sent for the entity, which peers apply to the
@@ -513,9 +700,9 @@ func directory_lay(caller *Entity) {
 
 	// Mint the announcement this row IS: the same signed artifact the network
 	// receives, kept so the sync stream can re-serve it without re-signing.
-	en := Entry{Entity: e.ID, Peer: net_id, Name: e.Name, Class: e.Class, Data: e.Data,
+	en := Entry{Entity: e.ID, Peer: net_id, Name: e.Name, Class: e.Class, Data: data,
 		Version: version, Created: created, Seen: seen,
-		Message: uid(), Expires: i64toa(now + pubsub_expires_ttl)}
+		Message: uid(), Expires: i64toa(now + pubsub_expires_ttl), First: first}
 	sig := pubsub_sign(en.Message, en.Entity, "directory", "publish", en.Expires, entry_content(&en))
 	if sig == nil {
 		if !entity_present(e.ID) {
@@ -527,12 +714,36 @@ func directory_lay(caller *Entity) {
 	}
 	en.Signature = base58_encode(sig)
 
-	db.exec("replace into entries (entity, peer, name, class, data, fingerprint, version, created, seen, message, expires, signature) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		en.Entity, en.Peer, en.Name, en.Class, en.Data, fingerprint(en.Entity), en.Version, en.Created, en.Seen, en.Message, en.Expires, en.Signature)
+	// A write that fails leaves the row as it was, to be laid again by the next
+	// republish: this runs on the manager's goroutine too, where a panic would
+	// end the server. Received is stamped as a learned row's is
+	// (entry_received), so a sync serves this host's own rows on as they are
+	// laid.
+	if err := db.exec_e("replace into entries (entity, peer, name, class, data, fingerprint, version, created, seen, message, expires, signature, first, received) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "+entry_received("entries")+")",
+		en.Entity, en.Peer, en.Name, en.Class, en.Data, fingerprint(en.Entity), en.Version, en.Created, en.Seen, en.Message, en.Expires, en.Signature, en.First, now); err != nil {
+		warn("Directory unable to lay the row for %q: %v", e.ID, err)
+		return
+	}
 	// The entity is listed again, so a withdrawal still waiting for it would
 	// only chase the row just laid: one made in the same second deletes it.
-	db.exec("delete from withdrawals where entity=?", e.ID)
+	if err := db.exec_e("delete from withdrawals where entity=?", e.ID); err != nil {
+		warn("Directory unable to remove the withdrawal waiting for %q: %v", e.ID, err)
+	}
 	directory_ghost_remove(e.ID)
+}
+
+// directory_data is an entity's data as its row carries it: cut to
+// directory_data_maximum bytes, on a character boundary, so a public entity
+// with longer data is listed rather than refused by every receiver.
+func directory_data(data string) string {
+	if len(data) <= directory_data_maximum {
+		return data
+	}
+	end := directory_data_maximum
+	for end > 0 && !utf8.RuneStart(data[end]) {
+		end--
+	}
+	return data[:end]
 }
 
 // directory_publish broadcasts this host's row for a local entity to the
@@ -681,21 +892,37 @@ func entry_withdraw(entity string, floor int64) {
 		debug("Directory keeping this host's row for %q: the entity is public", entity)
 		return
 	}
-	db := db_open("db/directory.db")
-	tx, err := db.internal.Begin()
-	must(err)
-	defer tx.Rollback()
-	t := now()
-	_, err = tx.Exec(`replace into withdrawals (entity, time) values (?, max(?, min(?, max(
-		coalesce((select seen from entries where entity=? and peer=?), 0),
-		coalesce((select time from withdrawals where entity=?), 0), ?))))`,
-		entity, t, t+entry_seen_ahead, entity, net_id, entity, floor)
-	must(err)
-	_, err = tx.Exec("delete from entries where entity=? and peer=?", entity, net_id)
-	must(err)
-	must(tx.Commit())
+	// A write that fails leaves the row listed, for the sweep to withdraw
+	// (directory_withdraw_orphans): the sweep and the pubsub loop come here,
+	// where a panic would end the server.
+	if err := entry_withdraw_record(entity, floor); err != nil {
+		warn("Directory unable to withdraw this host's row for %q; it is left until the next sweep: %v", entity, err)
+		return
+	}
 	directory_ghost_remove(entity)
 	directory_withdrawals_wake()
+}
+
+// entry_withdraw_record removes this host's row for an entity and records its
+// withdrawal, in one transaction (entry_withdraw).
+func entry_withdraw_record(entity string, floor int64) error {
+	db := db_open("db/directory.db")
+	tx, err := db.internal.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	t := now()
+	if _, err := tx.Exec(`replace into withdrawals (entity, time) values (?, max(?, min(?, max(
+		coalesce((select seen from entries where entity=? and peer=?), 0),
+		coalesce((select time from withdrawals where entity=?), 0), ?))))`,
+		entity, t, t+entry_seen_ahead, entity, net_id, entity, floor); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("delete from entries where entity=? and peer=?", entity, net_id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // directory_withdrawals_waiting wakes the withdrawal sender when a withdrawal
@@ -907,6 +1134,14 @@ func directory_publish_event(e *Event) {
 		Expires:   e.expires,
 		Signature: base58_encode(e.signature),
 	}
+	// A host announces only its own rows (directory_flood), so a row is taken
+	// only from the peer it names, as GossipSub authenticates the originator:
+	// anyone else naming a host would spend that host's rows
+	// (directory_peer_rows_maximum). A direct message carries no originator.
+	if e.origin == "" || en.Peer != e.origin {
+		debug("Directory dropping publish of %q naming peer %q from originator %q", en.Entity, en.Peer, e.origin)
+		return
+	}
 	entry_store(&en, "publish")
 }
 
@@ -914,26 +1149,7 @@ func directory_publish_event(e *Event) {
 // row. Only rows naming the signing peer can be affected, so the worst any
 // sender can do is withdraw its own listings.
 func directory_delete_event(e *Event) {
-	entity := e.get("entity", "")
-	peer := e.get("peer", "")
-	t := atoi(e.get("time", ""), 0)
-	if !valid(entity, "entity") || peer == "" || t <= 0 {
-		return
-	}
-	if peer == net_id {
-		return // we are authoritative for our own rows
-	}
-	signable, err := entry_delete_signable(entity, peer, t)
-	if err != nil {
-		return
-	}
-	if !server_verify(peer, signable, base58_decode(e.get("attestation", ""), "")) {
-		info("Directory dropping delete with bad attestation: entity=%q peer=%q", entity, peer)
-		return
-	}
-	db := db_open("db/directory.db")
-	db.exec("delete from entries where entity=? and peer=? and seen<=?", entity, peer, t)
-	debug("Directory removed row entity=%q peer=%q (withdrawal)", entity, peer)
+	entry_withdrawn(e.get("entity", ""), e.get("peer", ""), atoi(e.get("time", ""), 0), e.get("attestation", ""), "delete")
 }
 
 // Reply to a directory request if we hold the requested public entity, once
@@ -1018,35 +1234,75 @@ func directory_push_to_peer(peer string) {
 			return
 		}
 	}
-	directory_push_watermark[peer] = rows[len(rows)-1].Seen
-	debug("Directory pushed %d rows to peer %q", len(rows), peer)
+	// The end of the rows, then the receiver's word that it has read them:
+	// rows the receiver did not take (a push it refused for its rate, a stream
+	// cut short) are offered again next time rather than passed by.
+	s.close_write()
+	var answer struct {
+		Read int `cbor:"read"`
+	}
+	if err := s.read(&answer); err != nil {
+		debug("Directory push to peer %q not acknowledged: %v", peer, err)
+		return
+	}
+	read := answer.Read
+	if watermark, ok := directory_push_reached(rows, read); ok {
+		directory_push_watermark[peer] = watermark
+	}
+	debug("Directory pushed %d rows to peer %q, %d read", len(rows), peer, read)
+}
+
+// directory_push_reached is the watermark a push whose receiver read the first
+// read of rows reaches: the seen up to which every row went, so a row sharing
+// its seen with one not read is offered again. False when it reaches none.
+func directory_push_reached(rows []Entry, read int) (int64, bool) {
+	read = min(read, len(rows))
+	if read <= 0 {
+		return 0, false
+	}
+	if read == len(rows) {
+		return rows[read-1].Seen, true
+	}
+	next := rows[read].Seen
+	for i := read - 1; i >= 0; i-- {
+		if rows[i].Seen < next {
+			return rows[i].Seen, true
+		}
+	}
+	return 0, false
 }
 
 // directory_push_rows_maximum bounds one push stream. The stream's own cap is
 // cumulative bytes; the cost here is per ROW - four validators, up to three
-// SQLite queries and an ed25519 verification each - and far above any
-// legitimate push.
-const directory_push_rows_maximum = 100000
+// SQLite queries and an ed25519 verification each. A push carries the
+// pusher's own rows alone, of which no peer may list more.
+const directory_push_rows_maximum = directory_peer_rows_maximum
 
-// directory_push_event receives a peer's directory rows over a stream. Every
-// row passes the same verification gate as a live publish, so the sender is
-// only a carrier. Anonymous, so bounded on both axes: push rate and rows per
-// push.
+// directory_push_event receives a peer's directory rows over a stream: its
+// own, each passing the same verification gate as a live publish. Anonymous,
+// so bounded on both axes: push rate and rows per push. Once the pusher ends
+// its rows it is told how many were read, and it pushes them no more.
 func directory_push_event(e *Event) {
 	if e.peer != "" && !rate_limit_directory_push.allow(e.peer) {
 		debug("Directory push refused: peer %q over the push rate limit", e.peer)
 		return
 	}
 	stored := 0
-	for read := 0; read < directory_push_rows_maximum; read++ {
+	read := 0
+	for ; read < directory_push_rows_maximum; read++ {
 		var en Entry
 		if err := e.stream.read(&en); err != nil {
 			debug("Directory push from peer %q finished: %d rows stored", e.peer, stored)
+			// An end the pusher wrote is acknowledged; a broken stream is not.
+			if errors.Is(err, io.EOF) {
+				_ = e.stream.write(map[string]any{"read": read})
+			}
 			return
 		}
-		// A push carries the pusher's own rows (directory_push_rows), never
-		// this host's.
-		if en.Peer == net_id {
+		// A push carries the pusher's own rows (directory_push_rows): a row
+		// naming any other peer, this host included, is not the pusher's to
+		// bring, and would spend that peer's rows (directory_peer_rows_maximum).
+		if en.Peer != e.peer {
 			continue
 		}
 		if entry_store(&en, "push") {
@@ -1055,29 +1311,35 @@ func directory_push_event(e *Event) {
 	}
 	// Counted on rows READ, not stored: a row rejected by entry_store still
 	// cost the validation that rejected it.
+	_ = e.stream.write(map[string]any{"read": read})
 	debug("Directory push from peer %q truncated at %d rows: %d stored", e.peer, directory_push_rows_maximum, stored)
 }
 
-// directory_sync_from_peer pulls rows updated since our watermark from one peer
-// over /mochi/2/stream. The watermark is max(seen) minus an hour of overlap;
-// entry_store makes the overlap idempotent and verifies every row.
+// directory_sync_from_peer pulls from one peer over /mochi/2/stream the rows
+// and withdrawals it wrote since this node's cursors for it
+// (directory_sync_request); entry_store makes the overlap idempotent and
+// verifies every row.
 func directory_sync_from_peer(peer string) bool {
-	start := int64(0)
 	db := db_open("db/directory.db")
-	if row, err := db.row("select max(seen) as seen from entries"); err == nil && row != nil {
-		if v, ok := row["seen"].(int64); ok {
-			start = v
-		}
+	content, err := directory_sync_request(db, peer)
+	if err != nil {
+		warn("Directory unable to read where to sync from peer %q: %v", peer, err)
+		return false
 	}
-	if start > 3600 {
-		start -= 3600
+	// A node holding no other host's row has seen no entity first-hand, so
+	// once, as it fills, it takes the order the serving node saw them in
+	// (Entry.First); every later sync stamps an entity new here with the
+	// sync's own time. Rows first seen in one sync tie, and fall back on
+	// created (directory_sort).
+	stamp := now()
+	fresh, err := db.exists("select 1 from entries where peer<>? limit 1", net_id)
+	if err != nil {
+		warn("Directory unable to read the rows held: %v", err)
+		return false
 	}
-	debug("Directory syncing rows since %s from peer %q", time_local(nil, start), peer)
+	fresh = !fresh
+	debug("Directory syncing from peer %q: rows it wrote from %s, withdrawals from %s, or rows seen since %s", peer, content["entries"], content["tombstones"], content["start"])
 
-	content := map[string]any{
-		"start":   i64toa(start),
-		"version": build_version,
-	}
 	s, err := stream_open_or_self(context.Background(), peer, "", "", "directory", "sync", "", nil, content)
 	if err != nil || s == nil {
 		debug("Directory stream unable to open to peer %q: %v", peer, err)
@@ -1085,26 +1347,113 @@ func directory_sync_from_peer(peer string) bool {
 	}
 	defer s.close()
 
-	for {
+	directory_sync_read(s, peer, fresh, stamp)
+	return true
+}
+
+// directory_sync_request is what a sync from peer asks for: the rows and the
+// withdrawals the peer wrote at or after this node's cursors for it, the latest
+// received it has read of each (0, all within the retention, while it has
+// read none); and start, the seen-based watermark (directory_sync_watermark),
+// for a peer that keeps no received stamps and answers from that.
+func directory_sync_request(db *DB, peer string) (map[string]any, error) {
+	entries, tombstones := int64(0), int64(0)
+	row, err := db.row("select entries, tombstones from cursors where peer=?", peer)
+	if err != nil {
+		return nil, err
+	}
+	if row != nil {
+		entries, tombstones = row_int(row, "entries"), row_int(row, "tombstones")
+	}
+	return map[string]any{
+		"start":      i64toa(directory_sync_watermark(db)),
+		"entries":    i64toa(entries),
+		"tombstones": i64toa(tombstones),
+		"version":    build_version,
+	}, nil
+}
+
+// directory_sync_watermark is where a sync asks a peer that keeps no received
+// stamps to start (directory_sync_request): the latest seen of the rows learned
+// from other hosts, less an hour of overlap; 0, the whole directory, while it
+// holds none. This host's own rows are left out: startup lays them at now, so
+// counting them asked only for the last hour, and rows of hosts offline for
+// longer were never learned until republished. A row such a peer learned late,
+// seen before the watermark, still waits for its host to republish it.
+func directory_sync_watermark(db *DB) int64 {
+	start := int64(0)
+	if row, err := db.row("select max(seen) as seen from entries where peer<>?", net_id); err == nil && row != nil {
+		if v, ok := row["seen"].(int64); ok {
+			start = v
+		}
+	}
+	if start > 3600 {
+		start -= 3600
+	}
+	return start
+}
+
+// directory_sync_read takes the rows and withdrawals peer's sync answer
+// carries until it ends: each row through entry_store's gate, stamped
+// first-seen as stamp, or as the serving node saw it where fresh; each
+// withdrawal through entry_withdrawn, which verifies its host's attestation.
+// Each kind arrives in the order the peer wrote it (directory_sync_answer), so
+// this node's cursor for each goes on to the received of every one it has
+// taken, kept each page read and when the answer ends however it ends: an
+// answer cut short loses nothing, and the next sync asks from there. A row
+// with no received (a peer that keeps none) leaves the cursor where it is.
+func directory_sync_read(s *Stream, peer string, fresh bool, stamp int64) {
+	entries, tombstones := int64(0), int64(0)
+	defer func() { directory_sync_advance(peer, entries, tombstones) }()
+	for read := 1; ; read++ {
 		var en Entry
 		if err := s.read(&en); err != nil {
 			debug("Directory sync finished")
-			return true
+			return
 		}
-		entry_store(&en, "sync")
+		if en.Withdrawn > 0 {
+			entry_withdrawn(en.Entity, en.Peer, en.Withdrawn, en.Attestation, "sync")
+			tombstones = max(tombstones, en.Received)
+		} else {
+			first := stamp
+			if fresh && en.First > 0 {
+				first = en.First
+			}
+			entry_keep(&en, "sync", first)
+			entries = max(entries, en.Received)
+		}
+		if read%directory_sync_page == 0 {
+			directory_sync_advance(peer, entries, tombstones)
+		}
 	}
 }
 
-// Serve a directory sync request: stream every row at or after the
-// requester's watermark. Rows carry their signatures, so the requester
-// verifies each one itself.
+// directory_sync_advance moves this node's cursors for peer on to the received
+// stamps given, where they are later: a stamp of 0, from an answer that
+// carried none, leaves its cursor where it is.
+func directory_sync_advance(peer string, entries, tombstones int64) {
+	if entries <= 0 && tombstones <= 0 {
+		return
+	}
+	if err := db_open("db/directory.db").exec_e("insert into cursors (peer, entries, tombstones) values (?, ?, ?) on conflict (peer) do update set entries=max(entries, excluded.entries), tombstones=max(tombstones, excluded.tombstones)", peer, max(entries, 0), max(tombstones, 0)); err != nil {
+		info("Directory unable to keep how far it has read peer %q: %v", peer, err)
+	}
+}
+
+// Serve a directory sync request: stream the rows, then the withdrawals
+// received, that the requester asks for. A request carrying cursors
+// (directory_sync_request) is answered from them (directory_sync_answer); one
+// carrying only start, from a node that keeps none, with every row seen and
+// every withdrawal made at or after it. Rows carry their signatures, so the
+// requester verifies each one itself.
 func directory_sync_event(e *Event) {
 	start := atoi(e.get("start", ""), 0)
+	entries, tombstones := e.get("entries", ""), e.get("tombstones", "")
 	remote := ""
 	if e.stream != nil {
 		remote = e.stream.remote
 	}
-	debug("Directory received sync request from peer %q at %q since %s", e.peer, remote, time_local(nil, start))
+	debug("Directory received sync request from peer %q at %q: rows written from %q, withdrawals from %q, or since %s", e.peer, remote, entries, tombstones, time_local(nil, start))
 
 	// Anonymous by design, and answering costs a full read of every row at or
 	// after the watermark. Nothing bounds how often a peer may ask, so one
@@ -1114,38 +1463,110 @@ func directory_sync_event(e *Event) {
 		return
 	}
 
+	db := db_open("db/directory.db")
+	if entries != "" || tombstones != "" {
+		directory_sync_answer(e.stream, db, max(atoi(entries, 0), 0), max(atoi(tombstones, 0), 0))
+		return
+	}
+
+	// Nothing past the retention: the requester would refuse it.
+	start = max(start, now()-directory_retention)
+
 	// Paged rather than materialised: with start=0 one scan held the whole
 	// directory in memory per request, and peer ids are free, so concurrent
-	// requests from minted identities multiplied the resident copies.
-	db := db_open("db/directory.db")
-	offset := 0
-	for {
-		var results []Entry
-		err := db.scans(&results,
-			"select * from entries where seen>=? order by seen limit ? offset ?",
-			start, directory_sync_page, offset)
-		if err != nil {
-			warn("Database error loading directory rows: %v", err)
-			return
-		}
-		for _, en := range results {
-			if err := e.stream.write(en); err != nil {
-				// The requesting peer closed the stream early: a transient, so debug rather
-				// than an admin-emailing warn.
-				debug("Directory sync to %q interrupted (peer closed stream): %v", en.Entity, err)
+	// requests from minted identities multiplied the resident copies. The
+	// rows, then the withdrawals received (tombstones), so a node that missed
+	// one learns it. Each page goes on from the last item the one before it
+	// served, by time and then (entity, peer), as directory_sync_answer does:
+	// a row rewritten while the answer runs moves on ahead, and the rows
+	// behind it are not shifted past a page boundary unserved.
+	pages := []struct {
+		query string
+		time  func(Entry) int64
+	}{
+		{"select * from entries where (seen, entity, peer)>(?, ?, ?) order by seen, entity, peer limit ?", func(en Entry) int64 { return en.Seen }},
+		{"select entity, peer, time as withdrawn, attestation from tombstones where (time, entity, peer)>(?, ?, ?) order by time, entity, peer limit ?", func(en Entry) int64 { return en.Withdrawn }},
+	}
+	for _, page := range pages {
+		// Past ('', '') at start is every item at start: no entity or peer is
+		// empty (entry_valid, entry_withdrawn).
+		at, entity, peer := start, "", ""
+		for {
+			var results []Entry
+			if err := db.scans(&results, page.query, at, entity, peer, directory_sync_page); err != nil {
+				warn("Database error loading directory rows: %v", err)
 				return
 			}
+			for _, en := range results {
+				// Seen order, not received: a requester that keeps cursors
+				// takes no received from this answer.
+				en.Received = 0
+				if err := e.stream.write(en); err != nil {
+					// The requesting peer closed the stream early: a transient, so debug rather
+					// than an admin-emailing warn.
+					debug("Directory sync to %q interrupted (peer closed stream): %v", en.Entity, err)
+					return
+				}
+			}
+			if len(results) < directory_sync_page {
+				break
+			}
+			last := results[len(results)-1]
+			at, entity, peer = page.time(last), last.Entity, last.Peer
 		}
-		if len(results) < directory_sync_page {
-			return
-		}
-		offset += len(results)
 	}
 }
 
-// directory_sync_page is how many rows one sync answer reads at a time. The
-// requester verifies every row's signature itself, so a page boundary that
-// repeats or skips a row under a concurrent write costs nothing.
+// directory_sync_answer streams the rows this node wrote at or after entries,
+// then the withdrawals it received at or after tombstones, each kind in the
+// order it was written, carrying each one's received for the requester's
+// cursor (directory_sync_read). A row its host has not refreshed within the
+// retention, or a withdrawal made before it, is left out: the requester would
+// refuse it. Each page goes on from the last item the one before it served,
+// by received and then (entity, peer), never by count: a row rewritten while
+// the answer runs takes a later received, so it moves on ahead and is served
+// there, and the rows behind it are not shifted past a page boundary unserved
+// while the requester's cursor goes beyond them.
+func directory_sync_answer(s *Stream, db *DB, entries, tombstones int64) {
+	cutoff := now() - directory_retention
+	pages := []struct {
+		query string
+		from  int64
+	}{
+		{"select * from entries where (received, entity, peer)>(?, ?, ?) and seen>? order by received, entity, peer limit ?", entries},
+		{"select entity, peer, time as withdrawn, attestation, received from tombstones where (received, entity, peer)>(?, ?, ?) and time>? order by received, entity, peer limit ?", tombstones},
+	}
+	for _, page := range pages {
+		// Past ('', '') at from is every item at from: no entity or peer is
+		// empty (entry_valid, entry_withdrawn).
+		received, entity, peer := page.from, "", ""
+		for {
+			var results []Entry
+			if err := db.scans(&results, page.query, received, entity, peer, cutoff, directory_sync_page); err != nil {
+				warn("Database error loading directory rows: %v", err)
+				return
+			}
+			for _, en := range results {
+				if err := s.write(en); err != nil {
+					// The requesting peer closed the stream early: a transient, so debug rather
+					// than an admin-emailing warn.
+					debug("Directory sync to %q interrupted (peer closed stream): %v", en.Entity, err)
+					return
+				}
+			}
+			if len(results) < directory_sync_page {
+				break
+			}
+			last := results[len(results)-1]
+			received, entity, peer = last.Received, last.Entity, last.Peer
+		}
+	}
+}
+
+// directory_sync_page is how many rows one sync answer reads at a time, and
+// how many items a sync takes between keeping its cursors. Both answers page
+// by key, the seen-based one (to a requester keeping no cursors) by time and
+// the one from cursors by received (directory_sync_answer).
 const directory_sync_page = 1000
 
 // directory_location_age_maximum is how long a directory row may remain
@@ -1160,9 +1581,9 @@ const directory_location_age_maximum = 14 * 86400 // 14 days
 func directory_cleanup_manager() {
 	// Stagger the first sweep so it doesn't pile on startup work.
 	time.Sleep(5 * time.Minute)
-	directory_cleanup_dead_peers()
+	guard("directory cleanup", nil, directory_cleanup_dead_peers)
 	for range time.Tick(time.Hour) {
-		directory_cleanup_dead_peers()
+		guard("directory cleanup", nil, directory_cleanup_dead_peers)
 	}
 }
 
@@ -1213,9 +1634,14 @@ func directory_forget_peer(peer string) {
 	queue_n := count_rows(qdb, "select count(*) from queue where target=?", peer)
 	addr_n := count_rows(pdb, "select count(*) from peers where id=?", peer)
 
-	ddb.exec("delete from entries where peer=?", peer)
+	// Logged, not raised: the hourly sweep runs this, where a panic would end
+	// the server. What a failed delete leaves, the next sweep tries again.
+	if err := ddb.exec_e("delete from entries where peer=?", peer); err != nil {
+		warn("Directory unable to forget the rows of peer %q: %v", peer, err)
+		return
+	}
 	qdb.exec_bg("directory forget peer", "delete from queue where target=?", peer)
-	pdb.exec("delete from peers where id=?", peer)
+	pdb.exec_bg("directory forget peer", "delete from peers where id=?", peer)
 
 	// In-memory caches.
 	peer_mark_reachable(peer)
@@ -1253,32 +1679,57 @@ func directory_manager() {
 	// startup by db_create (db_rebuilt_dbs).
 	time.Sleep(3 * time.Second)
 
-	directory_startup()
-	directory_sync()
+	// Each pass under guard, and the directory's writes logged rather than
+	// raised: a directory.db that cannot be written (a full disk, the page cap,
+	// damage) leaves the directory not updated, never the server ended - and
+	// this runs three seconds after every start.
+	guard("directory startup", nil, func() {
+		directory_startup()
+		directory_sync()
+	})
 
 	// Zero, not now(): a host restarted daily would never reach the 24h mark and
 	// never clean at all. The sweep is idempotent and cheap.
 	cleanup := int64(0)
 	for range time.Tick(5 * time.Minute) {
-		directory_sync()
+		guard("directory sync", nil, directory_sync)
 		if now()-cleanup > 24*60*60 {
 			cleanup = now()
-			debug("Directory deleting stale entries")
-			db := db_open("db/directory.db")
-			db.exec("delete from entries where seen<?", now()-30*86400)
+			guard("directory sweep", nil, directory_sweep)
+		}
+	}
+}
 
-			directory_withdraw_orphans()
+// directory_sweep is the daily clean: rows and received withdrawals past the
+// retention, this host's rows for entities it no longer lists, and other
+// hosts' rows for entities it owns.
+func directory_sweep() {
+	debug("Directory deleting stale entries")
+	db := db_open("db/directory.db")
+	cutoff := now() - directory_retention
+	if err := db.exec_e("delete from entries where seen<?", cutoff); err != nil {
+		warn("Directory unable to delete stale entries: %v", err)
+	}
+	if err := db.exec_e("delete from tombstones where time<?", cutoff); err != nil {
+		warn("Directory unable to delete stale withdrawals: %v", err)
+	}
 
-			// Owner-authoritative purge: clones and backups sign valid rows for our
-			// entities, so ownership decides. Clears any stored before entry_store began
-			// refusing them.
-			rows, _ := db.rows("select distinct entity from entries where peer<>?", net_id)
-			for _, row := range rows {
-				id := row["entity"].(string)
-				if local, ok := entity_local(id); ok && local {
-					debug("Directory dropping foreign rows for locally-owned %q", id)
-					db.exec("delete from entries where entity=? and peer<>?", id, net_id)
-				}
+	directory_withdraw_orphans()
+
+	// Owner-authoritative purge: clones and backups sign valid rows for our
+	// entities, so ownership decides. Clears any stored before entry_store began
+	// refusing them.
+	rows, err := db.rows("select distinct entity from entries where peer<>?", net_id)
+	if err != nil {
+		warn("Directory unable to read the entities other hosts list: %v", err)
+		return
+	}
+	for _, row := range rows {
+		id, _ := row["entity"].(string)
+		if local, ok := entity_local(id); ok && local {
+			debug("Directory dropping foreign rows for locally-owned %q", id)
+			if err := db.exec_e("delete from entries where entity=? and peer<>?", id, net_id); err != nil {
+				warn("Directory unable to drop foreign rows for %q: %v", id, err)
 			}
 		}
 	}
@@ -1384,7 +1835,7 @@ func api_directory_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	}
 
 	db := db_open("db/directory.db")
-	d, err := db.row("select * from entries where entity=? order by version desc, seen desc limit 1", id)
+	d, err := db.row("select * from entries where entity=? and seen>? order by version desc, seen desc limit 1", id, now()-directory_retention)
 	if err != nil {
 		return sl_error(fn, "database error: %v", err)
 	}
@@ -1421,37 +1872,41 @@ func api_directory_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // order. text_sortkey is the same fold mochi.text.sortkey gives Starlark, so
 // the answer matches what a caller sorting for itself would get.
 //
-// Oldest first on equal names: an impersonator registering the same name later
-// cannot sort above the original.
-func directory_sort(ds []map[string]any) {
-	key := make(map[string]string, len(ds))
-	for _, d := range ds {
-		name, _ := d["name"].(string)
-		id, _ := d["id"].(string)
-		key[id] = text_sortkey(name)
+// The first seen here first on equal names: an impersonator registering the
+// same name later cannot sort above the original. First-seen is this node's
+// own stamp (Entry.First); created is the publisher's to choose, so it only
+// orders entities first seen together, and the id last, so the order holds
+// from one call to the next.
+//
+// rows are the database's, carrying first, which the answer leaves out.
+func directory_sort(rows []map[string]any) {
+	key := make([]string, len(rows))
+	for i, row := range rows {
+		name, _ := row["name"].(string)
+		key[i] = text_sortkey(name)
 	}
-	sort.SliceStable(ds, func(i, j int) bool {
-		a, _ := ds[i]["id"].(string)
-		b, _ := ds[j]["id"].(string)
-		if key[a] != key[b] {
-			return key[a] < key[b]
+	order := make([]int, len(rows))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool {
+		a, b := rows[order[i]], rows[order[j]]
+		if key[order[i]] != key[order[j]] {
+			return key[order[i]] < key[order[j]]
 		}
-		return created_of(ds[i]) < created_of(ds[j])
+		if first_a, first_b := row_int(a, "first"), row_int(b, "first"); first_a != first_b {
+			return first_a < first_b
+		}
+		if created_a, created_b := row_int(a, "created"), row_int(b, "created"); created_a != created_b {
+			return created_a < created_b
+		}
+		return row_string(a, "entity") < row_string(b, "entity")
 	})
-}
-
-// created_of reads a directory entry's created stamp, which sl_encode may hand
-// back as any of the numeric shapes the database driver produces.
-func created_of(d map[string]any) int64 {
-	switch v := d["created"].(type) {
-	case int64:
-		return v
-	case int:
-		return int64(v)
-	case float64:
-		return int64(v)
+	sorted := make([]map[string]any, len(rows))
+	for i, index := range order {
+		sorted[i] = rows[index]
 	}
-	return 0
+	copy(rows, sorted)
 }
 
 // mochi.directory.search(class, search, include_self, fingerprint="") -> list: Search the directory
@@ -1488,20 +1943,21 @@ func api_directory_search(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	db := db_open("db/directory.db")
 	var rows []map[string]any
 	var err error
+	cutoff := now() - directory_retention
 	if fp_search != "" {
-		rows, err = db.rows("select * from (select *, row_number() over (partition by entity order by version desc, seen desc) ranked from entries where class=? and fingerprint=?) where ranked=1 order by created", class, fp_search)
+		rows, err = db.rows("select * from (select *, row_number() over (partition by entity order by version desc, seen desc) ranked from entries where class=? and fingerprint=? and seen>?) where ranked=1 order by first", class, fp_search, cutoff)
 	} else {
-		rows, err = db.rows("select * from (select *, row_number() over (partition by entity order by version desc, seen desc) ranked from entries where class=? and name like ? escape '\\') where ranked=1 order by created", class, "%"+like_escape(search)+"%")
+		rows, err = db.rows("select * from (select *, row_number() over (partition by entity order by version desc, seen desc) ranked from entries where class=? and name like ? escape '\\' and seen>?) where ranked=1 order by first", class, "%"+like_escape(search)+"%", cutoff)
 	}
 	if err != nil {
 		return sl_error(fn, "database error: %v", err)
 	}
 
+	directory_sort(rows)
 	ds := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		ds = append(ds, entry_legacy(row))
 	}
-	directory_sort(ds)
 
 	if u == nil || include_self || class != "person" {
 		return sl_encode(ds), nil

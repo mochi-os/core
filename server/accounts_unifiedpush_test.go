@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -91,7 +92,7 @@ func TestUnifiedPushDeliverLocalFastPath(t *testing.T) {
 		"endpoint": "/notifications/-/push/inbound/abc123",
 	}
 
-	ok, _ := account_deliver_unifiedpush(user, "42", data, "Title", "Body", "", "tag", "", "")
+	ok, _, _ := account_deliver_unifiedpush(user, "42", data, "Title", "Body", "", "tag", "", "")
 	if !ok {
 		t.Error("account_deliver_unifiedpush returned false for local fast-path; want true")
 	}
@@ -122,7 +123,7 @@ func TestUnifiedPushDeliverRemote(t *testing.T) {
 		"p256dh":   p256dh,
 	}
 
-	ok, _ := account_deliver_unifiedpush(user, "42", data, "Title", "Body", "", "tag", "", "")
+	ok, _, _ := account_deliver_unifiedpush(user, "42", data, "Title", "Body", "", "tag", "", "")
 	if !ok {
 		t.Errorf("account_deliver_unifiedpush returned false for remote endpoint; want true")
 	}
@@ -151,68 +152,154 @@ func TestUnifiedPushDeliverRemoteGone(t *testing.T) {
 		"p256dh":   p256dh,
 	}
 
-	if ok, _ := account_deliver_unifiedpush(user, "42", data, "T", "B", "", "tag", "", ""); ok {
+	if ok, _, _ := account_deliver_unifiedpush(user, "42", data, "T", "B", "", "tag", "", ""); ok {
 		t.Error("delivery should fail when push service returns 410 Gone")
 	}
 }
 
 // TestWebPushGoneRetires: a push service that says the subscription is gone
-// (404 or 410) retires the account, for UnifiedPush and browsers alike, and a
-// browser's subscription is retired too when its push service refuses this
-// server's key (403) or it was stored without its keys. Any other failure is
-// retried. Unretired, a dead subscription was retried five times for every
-// notification and then mailed the administrator.
+// (404 or 410), or refuses this server's key (403), retires the account, and
+// so does a subscription stored without its keys or with keys no push can be
+// encrypted to - for UnifiedPush and browsers alike, one sender behind both;
+// the UnifiedPush copy had drifted and retried all of these for ever. A 413 is
+// this push refused, its subscription kept. Any other failure is retried.
 func TestWebPushGoneRetires(t *testing.T) {
 	private_endpoints_allowed(t)
 	setup_vapid(t)
 	auth, p256dh := generate_subscription_keys(t)
+	unifiedpush := func(data map[string]any) (bool, bool, bool) {
+		return account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "T", "B", "", "tag", "", "")
+	}
+	browser := func(data map[string]any) (bool, bool, bool) {
+		return account_deliver_browser(data, "T", "B", "", "tag", "")
+	}
 	for _, c := range []struct {
-		status      int
-		unifiedpush bool
-		browser     bool
+		status  int
+		retire  bool
+		refused bool
 	}{
-		{http.StatusNotFound, true, true},
-		{http.StatusGone, true, true},
-		{http.StatusForbidden, false, true},
+		{http.StatusNotFound, true, false},
+		{http.StatusGone, true, false},
+		{http.StatusForbidden, true, false},
 		{http.StatusUnauthorized, false, false},
 		{http.StatusInternalServerError, false, false},
 		{http.StatusTooManyRequests, false, false},
-		{http.StatusRequestEntityTooLarge, false, false},
+		{http.StatusRequestEntityTooLarge, false, true},
 		{http.StatusCreated, false, false},
 	} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(c.status)
 		}))
 		data := map[string]any{"endpoint": server.URL + "/push/abc", "auth": auth, "p256dh": p256dh}
-
-		ok, retire := account_deliver_unifiedpush(&User{UID: "u1"}, "42", data, "T", "B", "", "tag", "", "")
-		if ok != (c.status == http.StatusCreated) || retire != c.unifiedpush {
-			t.Errorf("UnifiedPush answered %d: success %v, retire %v; want success %v, retire %v", c.status, ok, retire, c.status == http.StatusCreated, c.unifiedpush)
-		}
-		ok, retire = account_deliver_browser(data, "T", "B", "", "tag", "")
-		if ok != (c.status == http.StatusCreated) || retire != c.browser {
-			t.Errorf("browser push answered %d: success %v, retire %v; want success %v, retire %v", c.status, ok, retire, c.status == http.StatusCreated, c.browser)
+		for name, deliver := range map[string]func(map[string]any) (bool, bool, bool){"UnifiedPush": unifiedpush, "browser push": browser} {
+			ok, retire, refused := deliver(data)
+			if ok != (c.status == http.StatusCreated) || retire != c.retire || refused != c.refused {
+				t.Errorf("%s answered %d: success %v, retire %v, refused %v; want success %v, retire %v, refused %v", name, c.status, ok, retire, refused, c.status == http.StatusCreated, c.retire, c.refused)
+			}
 		}
 		server.Close()
 	}
 
-	for _, bad := range []struct{ auth, p256dh string }{
-		{"not base64!", p256dh},
-		{auth, "not base64!"},
-		{auth, "BAECAwQ"},
-	} {
-		data := map[string]any{"endpoint": "https://push.example/abc", "auth": bad.auth, "p256dh": bad.p256dh}
-		if ok, retire := account_deliver_browser(data, "T", "B", "", "tag", ""); ok || !retire {
-			t.Errorf("a browser subscription with keys %q, %q no push can be encrypted to: success %v, retire %v; want it retired", bad.auth, bad.p256dh, ok, retire)
+	for name, deliver := range map[string]func(map[string]any) (bool, bool, bool){"UnifiedPush": unifiedpush, "browser push": browser} {
+		for _, bad := range []struct{ auth, p256dh string }{
+			{"not base64!", p256dh},
+			{auth, "not base64!"},
+			{auth, "BAECAwQ"},
+		} {
+			data := map[string]any{"endpoint": "https://push.example/abc", "auth": bad.auth, "p256dh": bad.p256dh}
+			if ok, retire, _ := deliver(data); ok || !retire {
+				t.Errorf("a %s subscription with keys %q, %q no push can be encrypted to: success %v, retire %v; want it retired", name, bad.auth, bad.p256dh, ok, retire)
+			}
+		}
+		for _, missing := range []string{"auth", "p256dh"} {
+			data := map[string]any{"endpoint": "https://push.example/abc", "auth": auth, "p256dh": p256dh}
+			delete(data, missing)
+			if ok, retire, _ := deliver(data); ok || !retire {
+				t.Errorf("a %s subscription stored without its %s: success %v, retire %v; want it retired, as it can never deliver", name, missing, ok, retire)
+			}
 		}
 	}
+	data := map[string]any{"auth": auth, "p256dh": p256dh}
+	if ok, retire, _ := browser(data); ok || !retire {
+		t.Errorf("a browser subscription stored without its endpoint: success %v, retire %v; want it retired", ok, retire)
+	}
+}
 
-	for _, missing := range []string{"endpoint", "auth", "p256dh"} {
-		data := map[string]any{"endpoint": "https://push.example/abc", "auth": auth, "p256dh": p256dh}
-		delete(data, missing)
-		if ok, retire := account_deliver_browser(data, "T", "B", "", "tag", ""); ok || !retire {
-			t.Errorf("a browser subscription stored without its %s: success %v, retire %v; want it retired, as it can never deliver", missing, ok, retire)
-		}
+// TestWebPushSignsWithAContact: every server signed its pushes with the
+// unreachable mailto:webpush@localhost, which a push service may refuse - and
+// a 403 retires the subscription. The contact is the administrator's address,
+// else the server's own domain; the placeholder is left only to a server that
+// names neither.
+func TestWebPushSignsWithAContact(t *testing.T) {
+	previous := server_domain_name
+	t.Cleanup(func() { server_domain_name = previous })
+
+	// An address is given bare: the library writes the "mailto:" itself.
+	server_domain_name = ""
+	if got := webpush_contact(); got != "webpush@localhost" {
+		t.Errorf("with neither, the contact is %q", got)
+	}
+	server_domain_name = "Mochi.Example"
+	if got := webpush_contact(); got != "https://mochi.example" {
+		t.Errorf("THE POINT: with a domain, the contact is %q, want the server's https address", got)
+	}
+	t.Setenv("MOCHI_EMAIL_ADMIN", "operator@mochi.example")
+	if got := webpush_contact(); got != "operator@mochi.example" {
+		t.Errorf("THE POINT: with an administrator, the contact is %q, want their address", got)
+	}
+	t.Setenv("MOCHI_EMAIL_ADMIN", "not an address")
+	if got := webpush_contact(); got != "https://mochi.example" {
+		t.Errorf("an administrator setting that is no address gave the contact %q", got)
+	}
+
+	// What a push service is sent: the VAPID token's subject claim.
+	private_endpoints_allowed(t)
+	setup_vapid(t)
+	t.Setenv("MOCHI_EMAIL_ADMIN", "operator@mochi.example")
+	webpush_subject = webpush_contact()
+	auth, p256dh := generate_subscription_keys(t)
+	var header string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	data := map[string]any{"endpoint": server.URL + "/push/abc", "auth": auth, "p256dh": p256dh}
+	if ok, _, _ := account_deliver_browser(data, "T", "B", "", "tag", ""); !ok {
+		t.Fatal("CONTROL: the push was not delivered")
+	}
+	token := strings.TrimPrefix(strings.SplitN(header, ",", 2)[0], "vapid t=")
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatalf("no VAPID token in %q", header)
+	}
+	claims, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	if !strings.Contains(string(claims), `"sub":"mailto:operator@mochi.example"`) {
+		t.Errorf("THE POINT: the push was signed with the claims %s, not the server's contact", claims)
+	}
+}
+
+// TestWebPushRefusesAPayloadPastOneRecord: a payload larger than one record
+// holds is refused by the library before anything is sent, every time; it is
+// this push that can never go, not the subscription, so it is neither retried
+// nor retired.
+func TestWebPushRefusesAPayloadPastOneRecord(t *testing.T) {
+	private_endpoints_allowed(t)
+	setup_vapid(t)
+	auth, p256dh := generate_subscription_keys(t)
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	data := map[string]any{"endpoint": server.URL + "/push/abc", "auth": auth, "p256dh": p256dh}
+	ok, retire, refused := account_deliver_browser(data, "T", strings.Repeat("<>", 2500), "", "tag", "")
+	if ok || retire || !refused {
+		t.Errorf("an oversized browser push: success %v, retire %v, refused %v; want it refused alone", ok, retire, refused)
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Error("an oversized push reached the push service")
 	}
 }
 
@@ -225,10 +312,10 @@ func setup_vapid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateVAPIDKeys: %v", err)
 	}
-	orig_pub, orig_priv := webpush_public, webpush_private
-	webpush_public, webpush_private = pub, priv
+	orig_pub, orig_priv, orig_subject := webpush_public, webpush_private, webpush_subject
+	webpush_public, webpush_private, webpush_subject = pub, priv, webpush_contact()
 	webpush_once.Do(func() {}) // mark consumed
-	t.Cleanup(func() { webpush_public, webpush_private = orig_pub, orig_priv })
+	t.Cleanup(func() { webpush_public, webpush_private, webpush_subject = orig_pub, orig_priv, orig_subject })
 }
 
 // TestUnifiedPushDeliverEmptyEndpoint guards against silent success when an
@@ -236,7 +323,7 @@ func setup_vapid(t *testing.T) {
 func TestUnifiedPushDeliverEmptyEndpoint(t *testing.T) {
 	user := &User{UID: "u1"}
 	data := map[string]any{} // no endpoint
-	if ok, _ := account_deliver_unifiedpush(user, "42", data, "T", "B", "", "tag", "", ""); ok {
+	if ok, _, _ := account_deliver_unifiedpush(user, "42", data, "T", "B", "", "tag", "", ""); ok {
 		t.Error("delivery should fail when endpoint is empty")
 	}
 }
@@ -266,7 +353,7 @@ func TestUnifiedPushDeliverRoutesToStoredEndpoint(t *testing.T) {
 		"p256dh":   p256dh,
 	}
 
-	if ok, _ := account_deliver_unifiedpush(user, "42", data, "T", "B", "", "tag", "", ""); !ok {
+	if ok, _, _ := account_deliver_unifiedpush(user, "42", data, "T", "B", "", "tag", "", ""); !ok {
 		t.Fatal("delivery failed")
 	}
 	if expected_host == "" {

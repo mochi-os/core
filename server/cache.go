@@ -10,9 +10,11 @@
 // re-obtains. Originals never belong here.
 //
 // Entries live under cache_dir/apps/<user>/<app>/<name>, or for a request with
-// no storage account cache_dir/apps/anonymous/<app>/<name>. A file's modification
-// time is its last access, and eviction removes least-recently-used entries
-// beyond the budget, users over their fair share first. Writes are atomic.
+// no storage account cache_dir/apps/anonymous/<app>/<name>. A file's access
+// time is its last use (cache_used) and its modification time when it was
+// written; the age sweep and eviction both go by last use, eviction removing
+// least-recently-used entries beyond the budget, users over their fair share
+// first. Writes are atomic.
 
 package main
 
@@ -381,12 +383,14 @@ var cache_holds = struct {
 
 // cache_hold is one running transfer. done closes when it ends; waiting counts
 // the requests waiting on it; size and ok are what a copy wrote and whether it
-// succeeded, for the requests that shared it, read once done has closed.
+// succeeded, and refused whether the quota or the disk turned it down, for the
+// requests that shared it, read once done has closed.
 type cache_hold struct {
 	done    chan struct{}
 	waiting int
 	size    int64
 	ok      bool
+	refused bool
 }
 
 // cache_hold_take takes path for a transfer, answering the new hold and true,
@@ -864,9 +868,10 @@ func api_cache_age(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	return sl.MakeInt64(int64(time.Since(information.ModTime()).Seconds())), nil
 }
 
-// mochi.cache.copy(name, destination) -> integer or None: Copy a cache entry
-// into the app's file storage, returning the bytes copied, or None on a miss so
-// the caller can fill and retry. The bytes stream and are never held in memory.
+// mochi.cache.copy(name, destination) -> integer, None or False: Copy a cache entry
+// into the app's file storage, returning the bytes copied, None on a miss so
+// the caller can fill and retry, or False where the storage quota or the disk
+// refused the copy, the entry left where it is. The bytes stream and are never held in memory.
 // They are written beside the destination under a name of their own and moved
 // into place, so the destination is never seen part-written; and a copy into a
 // destination another copy is still writing waits for that copy and answers
@@ -909,12 +914,24 @@ func api_cache_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 		case <-starlark_context(t).Done():
 			return sl.None, nil
 		}
+		if running.refused {
+			return sl.False, nil
+		}
 		if !running.ok {
 			return sl.None, nil
 		}
 		return sl.MakeInt64(running.size), nil
 	}
 	defer cache_hold_release(target, running)
+	// A copy the quota or the disk turns down answers False, as mochi.cache.write
+	// answers by value: Starlark cannot catch a raised error, so raising aborted
+	// the caller - an event handler mid-way through its work - over bytes it
+	// could leave in the cache. The entry is still there.
+	decline := func(format string, values ...any) (sl.Value, error) {
+		info("mochi.cache.copy of %q to %q for %q refused: %s", name, destination, user.UID, fmt.Sprintf(format, values...))
+		running.refused = true
+		return sl.False, nil
+	}
 
 	source, err := os.Open(path)
 	if err != nil {
@@ -931,19 +948,19 @@ func api_cache_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	// charged even though the bytes already exist on this disk.
 	remaining, err := storage_remaining(storage_request_of(t), user)
 	if err != nil {
-		return sl_error(fn, "unable to measure storage: %v", err)
+		return decline("unable to measure storage: %v", err)
 	}
 	if information.Size() > remaining {
-		return sl_error(fn, "storage limit exceeded")
+		return decline("storage limit exceeded")
 	}
 
 	if err := storage_make(base, 0755); err != nil {
-		return sl_error(fn, "unable to create files directory: %v", err)
+		return decline("unable to create files directory: %v", err)
 	}
 
 	root, err := os.OpenRoot(base)
 	if err != nil {
-		return sl_error(fn, "unable to access files directory")
+		return decline("unable to access files directory: %v", err)
 	}
 	defer root.Close()
 
@@ -954,11 +971,11 @@ func api_cache_copy(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	written, err := root_write_file(root, temporary, source)
 	if err != nil {
 		storage_remove(root, owner, temporary)
-		return sl_error(fn, "unable to write file")
+		return decline("unable to write file: %v", err)
 	}
 	if err := storage_rename(root, owner, temporary, destination); err != nil {
 		storage_remove(root, owner, temporary)
-		return sl_error(fn, "unable to write file")
+		return decline("unable to write file: %v", err)
 	}
 	running.size, running.ok = written, true
 	return sl.MakeInt64(written), nil

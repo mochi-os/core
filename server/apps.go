@@ -97,6 +97,9 @@ type AppEvent struct {
 	Apps              []any        `json:"apps,omitempty"`
 	Services          []string     `json:"services,omitempty"`
 	internal_function func(*Event) `json:"-"`
+	// stream marks an internal stream protocol, which Event.route refuses
+	// anywhere but an opened stream (event_stream).
+	stream bool
 }
 
 // AppError is one entry in an app's `errors` block: the handler the
@@ -144,7 +147,12 @@ type AppVersion struct {
 	// Classes, honoured only by entity_class_shared's handler check, so it can
 	// never open somebody else's class.
 	Shared []string `json:"shared"`
-	Paths  []string `json:"paths"`
+	// Domains names the classes, of Classes, whose entities this app serves a
+	// page for on a hosted domain's route: one whose pages need class-level
+	// actions, which a domain route cannot reach, declares none
+	// (mochi.domain.classes).
+	Domains []string `json:"domains"`
+	Paths   []string `json:"paths"`
 	// declared keeps the paths the manifest asked for when app_resolve_paths
 	// demotes the app to its fingerprint, so the icon list can still pair it
 	// with the app now serving them.
@@ -743,7 +751,6 @@ var (
 			{"accounts/write", ""},
 			{"entity/read", ""},
 			{"tokens/create", ""},
-			{"webpush/send", ""},
 		}},
 		{"1gGcjxdhV2VjuEMLs7UZiQwMaY2jvx1ARbu8g9uqM5QeS2vFJV", "People", []struct{ Permission, Object string }{
 			// Chat's reachable and directory functions, which list the
@@ -903,6 +910,7 @@ var (
 		"get":      sl.NewBuiltin("mochi.app.get", api_app_get),
 		"icons":    sl.NewBuiltin("mochi.app.icons", api_app_icons),
 		"label":    sl.NewBuiltin("mochi.app.label", api_app_label),
+		"language": sl.NewBuiltin("mochi.app.language", api_app_language),
 		"list":     sl.NewBuiltin("mochi.app.list", api_app_list),
 		"package":  api_app_package,
 		"path":     api_app_path,
@@ -2848,6 +2856,14 @@ func (a *App) event_anonymous(event string, f func(*Event)) {
 	a.internal.Events[event] = AppEvent{internal_function: f, Anonymous: true}
 }
 
+// event_stream registers an anonymous handler for an internal stream
+// protocol: served only on a stream opened for it (Event.opened), never from
+// pubsub or the message queue, where e.peer is a relay and e.stream is absent
+// or a message's data.
+func (a *App) event_stream(event string, f func(*Event)) {
+	a.internal.Events[event] = AppEvent{internal_function: f, Anonymous: true, stream: true}
+}
+
 // Resolve an app label using the BCP 47 fallback chain and ICU MessageFormat.
 // Optional args map contains named placeholders (e.g. {"count": 3, "name": "Alice"}).
 // Existing call sites that pass no args resolve the raw label format unchanged.
@@ -3066,12 +3082,33 @@ func (av *AppVersion) actions_index(actions map[string]AppAction) *action_table 
 	return table
 }
 
+// A request's path is routed on its escaped segments (web_segments): each is
+// unescaped and given back these two escapes alone, so a "/" a client encoded
+// inside one segment - an id that holds one, such as a fediverse author's
+// address - stays in it, and every "/" of the action string is a separator.
+// A value a route binds, and the file path a files route serves, have them
+// taken off again, so what an app reads is what the client meant.
+var (
+	action_escaper   = strings.NewReplacer("%", "%25", "/", "%2F")
+	action_unescaper = strings.NewReplacer("%2F", "/", "%25", "%")
+)
+
+// action_escape keeps a segment's "/" from reading as a separator.
+func action_escape(segment string) string {
+	return action_escaper.Replace(segment)
+}
+
+// action_unescape is a bound value or path as the client meant it.
+func action_unescape(value string) string {
+	return action_unescaper.Replace(value)
+}
+
 // action_parameters fills the parameters a route's pattern names from the
 // segments of a path it matches at those positions.
 func action_parameters(parameters map[string]string, pattern []string, values []string) {
 	for i, segment := range pattern {
 		if action_segment(segment) == 1 {
-			parameters[segment[1:]] = values[i]
+			parameters[segment[1:]] = action_unescape(values[i])
 		}
 	}
 }
@@ -3113,10 +3150,11 @@ func (route *action_route) match(name string, name_segments []string) (*AppActio
 		values := name_segments[:len(route.segments)]
 		match := strings.Join(values, "/")
 
-		// The file path suffix is what comes after the matched pattern
+		// The file path suffix is what comes after the matched pattern,
+		// decoded whole: a file is named as the decoded path names it.
 		suffix := ""
 		if len(match) < len(name) {
-			suffix = name[len(match)+1:] // +1 to skip the /
+			suffix = action_unescape(name[len(match)+1:]) // +1 to skip the /
 		}
 
 		if route.action.name == match {
@@ -3167,7 +3205,7 @@ func (route *action_route) match(name string, name_segments []string) (*AppActio
 	action_parameters(aa.parameters, route.segments[len(route.segments)-suffix:], tail)
 	// Capture greedy parameter (everything between prefix and suffix)
 	if route.greedy >= 0 {
-		aa.parameters[route.segments[route.greedy][1:]] = strings.Join(name_segments[route.greedy:len(name_segments)-suffix], "/")
+		aa.parameters[route.segments[route.greedy][1:]] = action_unescape(strings.Join(name_segments[route.greedy:len(name_segments)-suffix], "/"))
 	}
 	return aa, true
 }
@@ -3384,6 +3422,7 @@ func (av *AppVersion) reload() {
 	av.Services = fresh.Services
 	av.Classes = fresh.Classes
 	av.Shared = fresh.Shared
+	av.Domains = fresh.Domains
 	av.Architecture = fresh.Architecture
 	av.Require = fresh.Require
 	av.Execute = fresh.Execute
@@ -3478,22 +3517,37 @@ func api_app_label(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 		return sl.String(""), nil
 	}
 
-	// Language priority: user preference (including the last_language fallback for
-	// "auto") > the request handler's thread-local (anonymous Accept-Language) >
-	// "en". Deferred sends have a user but no request.
-	language := "en"
-	if user != nil {
-		language = user_language(user)
-	} else if l, ok := t.Local("language").(string); ok && l != "" {
-		language = l
-	}
-
 	margs, err := starlark_kwargs_to_map(kwargs)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
 
-	return sl.String(resolve_label(av, language, key, margs)), nil
+	return sl.String(resolve_label(av, app_language(t), key, margs)), nil
+}
+
+// app_language is the language a call on t is answered in. Priority: the
+// caller's preference, "auto" and an unset one falling to the last language
+// their requests resolved (user_language) > the request handler's thread-local
+// (an anonymous caller's cookie or Accept-Language) > "en". Deferred sends
+// have a user but no request.
+func app_language(t *sl.Thread) string {
+	if user := principal_caller(t); user != nil {
+		return user_language(user)
+	}
+	if l, ok := t.Local("language").(string); ok && l != "" {
+		return l
+	}
+	return "en"
+}
+
+// mochi.app.language() -> string: The language the caller is answered in, as a
+// lowercase BCP 47 tag: the one mochi.app.label resolves labels in. A preference
+// of "auto", or none, resolves to the language the caller's browser asks for.
+func api_app_language(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 0 || len(kwargs) != 0 {
+		return sl_error(fn, "syntax: no arguments")
+	}
+	return sl.String(app_language(t)), nil
 }
 
 // starlark_kwargs_to_map converts a Starlark kwargs tuple into a Go map[string]any

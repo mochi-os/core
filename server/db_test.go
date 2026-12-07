@@ -972,9 +972,9 @@ func TestDBUserCreatesAccountsWithDefault(t *testing.T) {
 func TestAppSchemaGetDefault(t *testing.T) {
 	db := create_test_db(t)
 
-	version := db_app_schema_get(db)
-	if version != 0 {
-		t.Errorf("db_app_schema_get() = %d, want 0 for new database", version)
+	version, err := db_app_schema_get(db)
+	if err != nil || version != 0 {
+		t.Errorf("db_app_schema_get() = %d, %v, want 0 for new database", version, err)
 	}
 }
 
@@ -1011,15 +1011,15 @@ func TestAppSchemaSetGet(t *testing.T) {
 	db := create_test_db(t)
 
 	db_app_schema_set(db, 5)
-	version := db_app_schema_get(db)
-	if version != 5 {
-		t.Errorf("db_app_schema_get() = %d, want 5", version)
+	version, err := db_app_schema_get(db)
+	if err != nil || version != 5 {
+		t.Errorf("db_app_schema_get() = %d, %v, want 5", version, err)
 	}
 
 	db_app_schema_set(db, 12)
-	version = db_app_schema_get(db)
-	if version != 12 {
-		t.Errorf("db_app_schema_get() = %d, want 12", version)
+	version, err = db_app_schema_get(db)
+	if err != nil || version != 12 {
+		t.Errorf("db_app_schema_get() = %d, %v, want 12", version, err)
 	}
 }
 
@@ -1543,7 +1543,7 @@ func TestDbCreateIdempotentOverPreservedDB(t *testing.T) {
 	// Simulate the restore having preserved directory.db with its (full) entries
 	// table — schema matches db_create so its indexes resolve.
 	d := db_open("db/directory.db")
-	d.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	d.exec(entries_schema)
 
 	// Used to panic on the preserved entries table; must complete now.
 	db_create()

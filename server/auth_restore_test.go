@@ -429,7 +429,7 @@ func restore_panic_bundle(t *testing.T, uid string) (string, export_account, map
 	for file, statements := range map[string][]string{
 		"user.db": {
 			"create table preferences (name text primary key, value text not null)",
-			"create table accounts (id text not null primary key, type text not null, label text not null default '', identifier text not null default '', data text not null default '', created integer not null, verified integer not null default 0, enabled integer not null default 1, \"default\" text not null default '', last_delivered integer not null default 0, device text not null default '')",
+			"create table accounts (id text not null primary key, type text not null, label text not null default '', identifier text not null default '', data text not null default '', created integer not null, verified integer not null default 0, enabled integer not null default 1, \"default\" text not null default '', last_delivered integer not null default 0, device text not null default '', failures integer not null default 0, login text not null default '')",
 			"create table keys (account text not null, kind text not null, algorithm text not null, public text not null, private text not null default '', created integer not null, primary key (account, kind))",
 			fmt.Sprintf("pragma user_version=%d", len(db_user_steps["user"])),
 		},
@@ -1521,7 +1521,7 @@ func TestRestoreSuspendedUser(t *testing.T) {
 		// suspended: the block passes her over, for her activation to apply.
 		blocked := "https://remote.example/u/blocked"
 		db_user_brief(alice, "user").exec("insert into followers (account, actor, inbox, created) values ('b1', ?, 'https://remote.example/inbox', 1)", blocked)
-		if err := server_blocked_add(blocked); err != nil {
+		if err := server_blocked_add(blocked, "", ""); err != nil {
 			t.Fatal(err)
 		}
 		following := func() bool {
@@ -1792,7 +1792,7 @@ func TestServerBlockWaitsForSettling(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := server_blocked_add(bob.id); err != nil {
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	if rows := delivery_rows(t); len(rows) != 0 {

@@ -37,8 +37,10 @@ func api_commit_hook(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return sl_error(fn, "function name must be non-empty")
 	}
 
+	// The version the storage account runs, which is the one
+	// api_commit_fire resolves for the same request.
 	app, _ := t.Local("app").(*App)
-	user := principal_caller(t)
+	user, _ := principal_storage(t)
 	if app == nil || user == nil {
 		return sl_error(fn, "no app/user context")
 	}
@@ -52,13 +54,6 @@ func api_commit_hook(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	return sl.None, nil
 }
 
-// commit_hook_depth_maximum bounds commit-hook nesting. Each level holds one of
-// the global Starlark slots for the whole descent, and the drain multiplies
-// that by up to 100 pending rows per level, so an unguarded descent pins the
-// engine for every user on the host. The pool is 32 by default, configurable
-// down to 4.
-const commit_hook_depth_maximum = 8
-
 // api_commit_fire is the trigger apps call after a committed write so the
 // registered hook fires.
 func api_commit_fire(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -67,20 +62,25 @@ func api_commit_fire(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		return nil, err
 	}
 
+	// The account whose database the write went to, not the caller: for an
+	// anonymous request to a public action that is the entity's owner, and
+	// for a signed-in visitor on a domain route the route's owner. The hook is
+	// logged in that account's app.db and its handler runs against that
+	// database, where the row it is told about exists.
 	app, _ := t.Local("app").(*App)
-	user := principal_caller(t)
+	user, _ := principal_storage(t)
 	if app == nil || user == nil {
 		return sl_error(fn, "no app/user context")
 	}
 
-	// Shared with mochi.service.call's counter on purpose: a chain that
-	// alternates between the two nests just as deep and holds just as many
-	// slots, so one depth answers for both.
+	// Each level holds one of the Starlark concurrency slots for the whole
+	// descent, and the drain spends up to 100 pending rows' calls per level;
+	// the counter is mochi.service.call's on purpose (starlark_depth_maximum).
 	depth := 1
 	if v, ok := t.Local("depth").(int); ok && v > 0 {
 		depth = v
 	}
-	if depth > commit_hook_depth_maximum {
+	if depth > starlark_depth_maximum {
 		return sl_error(fn, "reached maximum commit hook depth")
 	}
 

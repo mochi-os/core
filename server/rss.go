@@ -23,9 +23,11 @@ import (
 
 // rss_maximum bounds one feed document. Separate from url_response_size_maximum
 // so changing what a general outbound fetch may return does not silently change
-// this. Real feeds are small - tens of kilobytes - so this bounds only the
-// pathological case.
-const rss_maximum = 100 * 1024 * 1024
+// this. Real feeds are small - tens of kilobytes, the longest podcast feeds a
+// few megabytes. The document is held, parsed into a second structure and copied
+// into Starlark values, so whoever serves a subscribed URL makes the server
+// hold several times this per poll. A body that reaches it is a failed fetch.
+const rss_maximum = 10 * 1024 * 1024
 
 // mochi.rss.fetch(url, headers?) -> dict: Fetch and parse an RSS or Atom feed
 func api_rss_fetch(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
@@ -89,10 +91,23 @@ func api_rss_fetch(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 		return sl_encode(empty), nil
 	}
 
-	// Read body
-	body, err := io.ReadAll(io.LimitReader(r.Body, rss_maximum))
-	if err != nil {
+	// A 2xx whose feed is not read is a failed fetch: status 0 and no
+	// headers, so the caller backs off and records no validators. Answered
+	// with its status and validators, the caller kept the ETag of a feed it
+	// never read, and the next conditional fetch answered 304 for content
+	// never stored.
+	failed := func() (sl.Value, error) {
+		empty["status"] = 0
+		empty["headers"] = map[string]string{}
 		return sl_encode(empty), nil
+	}
+
+	// Read body. One byte past the bound tells a feed that ends at it from one
+	// that goes on; a longer one is a failed fetch, never a truncated document
+	// parsed as if it were whole.
+	body, err := io.ReadAll(io.LimitReader(r.Body, rss_maximum+1))
+	if err != nil || len(body) > rss_maximum {
+		return failed()
 	}
 
 	// Parse with gofeed. From a reader over the bytes already held, not
@@ -102,7 +117,7 @@ func api_rss_fetch(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	parser := gofeed.NewParser()
 	feed, err := parser.Parse(bytes.NewReader(body))
 	if err != nil {
-		return sl_encode(empty), nil
+		return failed()
 	}
 
 	// Extract TTL from RSS feeds (gofeed's unified Feed struct doesn't expose it)

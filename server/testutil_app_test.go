@@ -327,8 +327,11 @@ func setup_directory_test_schema() *DB {
 		fingerprint text not null default '', version integer not null default 0,
 		created integer not null default 0, seen integer not null default 0,
 		message text not null default '', expires text not null default '',
-		signature text not null default '', primary key (entity, peer))`)
+		signature text not null default '', first integer not null default 0,
+		received integer not null default 0, primary key (entity, peer))`)
 	directory.exec(withdrawals_schema)
+	directory.exec(tombstones_schema)
+	directory.exec(cursors_schema)
 	return directory
 }
 

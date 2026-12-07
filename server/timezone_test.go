@@ -78,6 +78,36 @@ func TestTimeLocalTakesAnExplicitZone(t *testing.T) {
 	}
 }
 
+// TestTimeParseReadsAsTimeLocalWrites: the two halves of one API resolved the
+// zone differently, parse treating "auto" (the default) as UTC where local
+// follows the device's reported zone, so parse(local(ts)) was off by the
+// user's offset.
+func TestTimeParseReadsAsTimeLocalWrites(t *testing.T) {
+	local := sl.NewBuiltin("mochi.time.local", api_time_local)
+	parse := sl.NewBuiltin("mochi.time.parse", api_time_parse)
+	stamp := int64(1_700_000_000)
+	for _, preferences := range []map[string]string{
+		{"timezone": "auto", "last_timezone": "Asia/Tokyo"},
+		{"last_timezone": "America/New_York"},
+		{"timezone": "Europe/London", "last_timezone": "Asia/Tokyo"},
+		{},
+	} {
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("user", timezone_test_user(preferences))
+		written, err := api_time_local(thread, local, sl.Tuple{sl.MakeInt64(stamp), sl.String("datetime")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		read, err := api_time_parse(thread, parse, sl.Tuple{written, sl.String("datetime")}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := read.(sl.Int).Int64(); got != stamp {
+			t.Errorf("%v: parse(local(%d)) = %d, %d seconds off", preferences, stamp, got, got-stamp)
+		}
+	}
+}
+
 func TestShellTimezoneReadsAValidZoneFromTheBody(t *testing.T) {
 	cases := []struct{ body, want string }{
 		{`{"timezone":"Europe/London"}`, "Europe/London"},

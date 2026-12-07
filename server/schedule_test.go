@@ -26,7 +26,7 @@ func TestScheduleDatabase(t *testing.T) {
 
 	// Create schedule database
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 	db.exec("create index schedule_app_event on schedule(app, event)")
 
@@ -87,7 +87,10 @@ func TestScheduleDatabase(t *testing.T) {
 		schedule_create("u1", "app-b", now()+400, "event4", string(data), 0)
 
 		// List for user 1, app-a
-		events := schedule_list("app-a", "u1")
+		events, err := schedule_list("app-a", "u1")
+		if err != nil {
+			t.Fatalf("schedule_list: %v", err)
+		}
 		count := 0
 		for _, e := range events {
 			if e.App == "app-a" && e.User == "u1" {
@@ -391,7 +394,7 @@ func TestScheduleClaimBeforeExecute(t *testing.T) {
 	os.MkdirAll(data_dir+"/db", 0755)
 
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 
 	t.Run("one-shot event held on claim", func(t *testing.T) {
@@ -447,7 +450,7 @@ func TestScheduleEdgeCases(t *testing.T) {
 	os.MkdirAll(data_dir+"/db", 0755)
 
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 
 	t.Run("empty data", func(t *testing.T) {
 		id, _ := schedule_create("u1", "test-app", now()+100, "event", "", 0)
@@ -520,7 +523,7 @@ func TestScheduleManagerTiming(t *testing.T) {
 		os.MkdirAll(data_dir+"/db", 0755)
 
 		db := db_open("db/schedule.db")
-		db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+		db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 		db.exec("create index schedule_due on schedule(due)")
 
 		// Create event 30 seconds from now
@@ -546,7 +549,7 @@ func TestScheduleConcurrency(t *testing.T) {
 	os.MkdirAll(data_dir+"/db", 0755)
 
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+	db.exec("create table schedule (id integer primary key, user int not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 
 	t.Run("concurrent creates", func(t *testing.T) {
@@ -572,7 +575,10 @@ func TestScheduleConcurrency(t *testing.T) {
 	})
 
 	t.Run("list after multiple creates", func(t *testing.T) {
-		events := schedule_list("test-app", "u1")
+		events, err := schedule_list("test-app", "u1")
+		if err != nil {
+			t.Fatalf("schedule_list: %v", err)
+		}
 		if len(events) < 10 {
 			t.Errorf("expected at least 10 events, got %d", len(events))
 		}

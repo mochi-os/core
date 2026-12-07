@@ -24,7 +24,7 @@ func absent_setup(t *testing.T) {
 
 	db_open("db/schedule.db").exec(`create table schedule (id integer primary key,
 		user text not null, app text not null, due int not null, event text not null,
-		data text not null, interval int not null, created int not null)`)
+		data text not null, interval int not null, created int not null, started int not null default 0)`)
 	db_open("db/users.db").exec(`create table users (uid text not null primary key,
 		username text not null default '', status text not null default '')`)
 }

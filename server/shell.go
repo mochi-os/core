@@ -324,6 +324,9 @@ func web_shell_token(c *gin.Context) {
 	var input struct {
 		App     string `json:"app"`
 		Service string `json:"service"`
+		// Path is the frame's own address, for the domain route that serves
+		// it (shell_domain).
+		Path string `json:"path"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "app_required", "errors.app_required", nil)
@@ -382,7 +385,38 @@ func web_shell_token(c *gin.Context) {
 	if identity := user.Identity; identity != nil {
 		result["identity"] = gin.H{"id": identity.ID, "name": identity.Name}
 	}
+	// The domain route serving the frame's own address, null where none does,
+	// for a shell that names it: per frame, so a shell loaded on a routed
+	// subpath stops telling the frames it later shows elsewhere on the host
+	// that they are routed. A shell that names no path gets no key, and keeps
+	// the one /_/shell resolved.
+	if strings.HasPrefix(input.Path, "/") && len(input.Path) <= shell_path_maximum {
+		result["domain"] = shell_domain(c.Request.Host, input.Path)
+	}
 	c.JSON(http.StatusOK, result)
+}
+
+// shell_path_maximum bounds the frame address /_/token resolves a domain
+// route for.
+const shell_path_maximum = 4096
+
+// shell_domain is the domain route a page at path on host is served by, as a
+// frame's init carries it - its method, and for an entity route the entity's
+// id, fingerprint and class - or nil where none serves it.
+func shell_domain(host string, path string) gin.H {
+	match := domain_serving(host, path)
+	if match == nil {
+		return nil
+	}
+	domain := gin.H{"method": match.route.Method}
+	if match.route.Method == "entity" {
+		if e := entity_by_any(match.route.Target); e != nil {
+			domain["entity"] = e.ID
+			domain["fingerprint"] = e.Fingerprint
+			domain["class"] = e.Class
+		}
+	}
+	return domain
 }
 
 // shell_route_app is the app whose page a hosted domain's route serves at path
@@ -452,19 +486,12 @@ func web_shell_init(c *gin.Context) {
 	}
 
 	// Domain routing context — resolve from Referer since /_/ paths
-	// skip the domain routing middleware.
+	// skip the domain routing middleware. The page the shell loaded on only:
+	// each frame's own comes with its token (web_shell_token).
 	result := gin.H{"menuToken": menu_token}
 	if referer := c.GetHeader("Referer"); referer != "" {
 		if u, err := url.Parse(referer); err == nil {
-			if match := domain_match(u.Hostname(), u.Path); match != nil {
-				domain := gin.H{"method": match.route.Method}
-				if match.route.Method == "entity" {
-					if e := entity_by_any(match.route.Target); e != nil {
-						domain["entity"] = e.ID
-						domain["fingerprint"] = e.Fingerprint
-						domain["class"] = e.Class
-					}
-				}
+			if domain := shell_domain(u.Hostname(), u.Path); domain != nil {
 				result["domain"] = domain
 			}
 		}
@@ -488,6 +515,9 @@ func web_shell_init(c *gin.Context) {
 	// anonymous-public window before login completes.
 	language := request_language(c, user)
 	result["language"] = language
+	// The direction it is written in, "rtl" or "ltr", so the shell and the
+	// apps keep no list of right-to-left languages of their own.
+	result["direction"] = language_direction(language)
 	language_cookie(c, language)
 
 	// The user's resolved theme, as the same CSS declarations injected into the

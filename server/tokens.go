@@ -486,14 +486,18 @@ func api_token_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		} else {
 			// A device credential (the dav scope) is shared by the apps that
 			// serve DAV, so either may revoke it from its own list; reaching
-			// beyond the app takes the permission minting takes.
+			// beyond the app takes the permission minting takes. Any other
+			// app's token the Sessions page revokes, as it lists it
+			// (mochi.token.list(all=True)), under the permission that revokes
+			// sessions.
 			var scopes []string
 			json.Unmarshal([]byte(row_string(row, "scopes")), &scopes)
-			if !slices.Contains(scopes, "dav") {
+			if slices.Contains(scopes, "dav") {
+				if err := require_permission(t, fn, "tokens/create"); err != nil && require_permission(t, fn, "user/sessions/write") != nil {
+					return sl_error(fn, "%v", err)
+				}
+			} else if require_permission(t, fn, "user/sessions/write") != nil {
 				return sl_error(fn, "token does not belong to app")
-			}
-			if err := require_permission(t, fn, "tokens/create"); err != nil {
-				return sl_error(fn, "%v", err)
 			}
 		}
 	}
@@ -535,7 +539,41 @@ func token_list_kind(user *User, kind string) []map[string]any {
 	return results
 }
 
-// mochi.token.list(scope="", kind="") -> list: List all tokens for the current user and app; with a scope, the user's tokens naming that scope from every app, which takes the tokens/create permission; with a kind ("signin" or "password"), the user's tokens of that kind from every app, which takes user/sessions/read
+// token_list_apps lists the tokens apps minted for a user (mochi.token.create),
+// from every app, for the Sessions page: each with the app that minted it and
+// that app's name, and none of another kind, which token_list_kind lists.
+func token_list_apps(user *User) []map[string]any {
+	results := []map[string]any{}
+	for _, row := range token_list(user.UID, "", "") {
+		if row_string(row, "kind") != "" {
+			continue
+		}
+		results = append(results, row)
+	}
+	rows, _ := db_open("db/users.db").rows("select hash, app from tokens where user=? and kind=''", user.UID)
+	apps := map[string]string{}
+	for _, row := range rows {
+		apps[row_string(row, "hash")] = row_string(row, "app")
+	}
+	for _, row := range results {
+		id := apps[row_string(row, "hash")]
+		name := id
+		if a := app_by_id(id); a != nil {
+			if av := a.active(user); av != nil && av.Label != "" {
+				name = a.label(user, av, av.Label)
+			}
+		}
+		row["app"] = map[string]any{"id": id, "name": name}
+		delete(row, "kind")
+		delete(row, "client")
+		delete(row, "account")
+		delete(row, "network")
+		delete(row, "device")
+	}
+	return results
+}
+
+// mochi.token.list(scope="", kind="", all=False) -> list: List all tokens for the current user and app; with a scope, the user's tokens naming that scope from every app, which takes the tokens/create permission; with a kind ("signin" or "password"), the user's tokens of that kind from every app, which takes user/sessions/read; with all=True, the tokens every app minted for the user, each with its app as a dict of id and name, which takes user/sessions/read and which mochi.token.delete revokes under user/sessions/write
 func api_token_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	user := principal_caller(t)
 	if user == nil {
@@ -548,8 +586,21 @@ func api_token_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 
 	var scope, kind string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "scope?", &scope, "kind?", &kind); err != nil {
+	every := false
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "scope?", &scope, "kind?", &kind, "all?", &every); err != nil {
 		return sl_error(fn, "%v", err)
+	}
+	if every {
+		if scope != "" || kind != "" {
+			return sl_error(fn, "all takes no scope or kind")
+		}
+		// What can still act as the user, from every app, as the Sessions
+		// page lists it beside the sessions, under the permission that lists
+		// those.
+		if err := require_permission(t, fn, "user/sessions/read"); err != nil {
+			return sl_error(fn, "%v", err)
+		}
+		return sl_encode(token_list_apps(user)), nil
 	}
 	if kind != "" {
 		if kind != token_signin && kind != token_password {

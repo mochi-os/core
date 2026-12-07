@@ -15,9 +15,13 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/zlib"
 	"crypto/rand"
 	"crypto/sha1"
+	"errors"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -408,9 +412,9 @@ func TestRefusedPushStoresNothing(t *testing.T) {
 		t.Fatalf("git_init: %v", err)
 	}
 	path := git_repo_path(user, test_app, "refused")
-	before, err := git_size(user, test_app, "refused")
+	before, err := dir_size(path)
 	if err != nil {
-		t.Fatalf("git_size: %v", err)
+		t.Fatalf("dir_size: %v", err)
 	}
 
 	// A budget that fits two objects but not three, driven through the wrapper
@@ -444,9 +448,9 @@ func TestRefusedPushStoresNothing(t *testing.T) {
 	// The push failed, so the staging directory is discarded rather than promoted.
 	os.RemoveAll(staging)
 
-	after, err := git_size(user, test_app, "refused")
+	after, err := dir_size(path)
 	if err != nil {
-		t.Fatalf("git_size: %v", err)
+		t.Fatalf("dir_size: %v", err)
 	}
 	if after != before {
 		t.Errorf("a refused push left %d bytes in the repository (%d -> %d); it must store nothing",
@@ -546,19 +550,138 @@ func TestQuarantineSweepsAbandonedStaging(t *testing.T) {
 // quota. Serialising them per owner makes the second measure what the first
 // stored; two owners must still push at the same time.
 func TestPushLockIsPerOwner(t *testing.T) {
-	if git_push_lock("alice") != git_push_lock("alice") {
+	alice := git_push_lock("alice")
+	alice.Lock()
+	if git_push_lock("alice").TryLock() {
 		t.Error("one owner's pushes take different locks, so they do not serialise")
 	}
-	// Distinct owners share a stripe only by collision. Over a spread of names
-	// the lock must not be a single global one.
-	shared := 0
-	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
-		if git_push_lock(name) == git_push_lock("alice") {
-			shared++
+	// With 64 stripes one owner in 64 waited on another's push.
+	for i := 0; i < 1000; i++ {
+		other := git_push_lock(fmt.Sprintf("owner %d", i))
+		if !other.TryLock() {
+			t.Errorf("THE POINT: owner %d waits on alice's push", i)
+			continue
 		}
+		other.Unlock()
 	}
-	if shared == 8 {
-		t.Error("every owner takes the same lock; a push would block every other account's")
+	alice.Unlock()
+	if again := git_push_lock("alice"); !again.TryLock() {
+		t.Error("alice's lock is still held once let go")
+	} else {
+		again.Unlock()
+	}
+	git_push_locks.lock.Lock()
+	left := len(git_push_locks.entries)
+	git_push_locks.lock.Unlock()
+	if left != 0 {
+		t.Errorf("%d owners' locks are kept with nobody holding them", left)
+	}
+}
+
+// TestPushSpoolsShareTheOwnersRoom. Taken off the network before the owner's
+// lock, pushes arriving together could each spool the whole of the owner's
+// remaining storage. Their bytes in flight count together, as uploads' do.
+func TestPushSpoolsShareTheOwnersRoom(t *testing.T) {
+	account := "spooling-owner"
+	reader, writer := io.Pipe()
+	first := make(chan error, 1)
+	go func() {
+		file, err := git_spool(reader, t.TempDir(), account, 1000)
+		if file != nil {
+			file.Close()
+		}
+		first <- err
+	}()
+	go writer.Write(make([]byte, 600))
+	for deadline := time.Now().Add(5 * time.Second); multipart_inflight_total(account) < 600; {
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the first spool's bytes never counted")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	file, err := git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
+	var refusal *git_refusal
+	if !errors.As(err, &refusal) {
+		t.Errorf("THE POINT: a second spool of 600 bytes beside one of 600 against room for 1000 gave %v, want a refusal", err)
+	}
+	if file != nil {
+		file.Close()
+	}
+
+	writer.Close()
+	if err := <-first; err != nil {
+		t.Fatalf("CONTROL: the first spool: %v", err)
+	}
+	if total := multipart_inflight_total(account); total != 0 {
+		t.Errorf("%d bytes are still counted in flight once both spools ended", total)
+	}
+	file, err = git_spool(bytes.NewReader(make([]byte, 600)), t.TempDir(), account, 1000)
+	if err != nil {
+		t.Errorf("CONTROL: a spool alone within the room was refused: %v", err)
+	}
+	if file != nil {
+		file.Close()
+	}
+}
+
+// TestPushTakesItsPackBeforeTheLock. The owner's push lock was taken before
+// the request was read and held while the pack came in, which only an idle
+// rule of two minutes bounded: a client sending a byte a minute held every
+// push and repository deletion of its owner for as long as it liked. The pack
+// is taken first.
+func TestPushTakesItsPackBeforeTheLock(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "slow"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	hash, pack := push_blob(t, push_noise(t, 4096))
+	main := plumbing.NewBranchReferenceName("main")
+	request := packp.NewReferenceUpdateRequest()
+	request.Capabilities.Set(capability.ReportStatus)
+	request.Commands = []*packp.Command{{Name: main, Old: plumbing.ZeroHash, New: hash}}
+	request.Packfile = io.NopCloser(bytes.NewReader(pack))
+	var body bytes.Buffer
+	if err := request.Encode(&body); err != nil {
+		t.Fatalf("encode push: %v", err)
+	}
+	whole := body.Bytes()
+	reader, writer := io.Pipe()
+	proceed := make(chan struct{})
+	go func() {
+		writer.Write(whole[:len(whole)-100])
+		<-proceed
+		writer.Write(whole[len(whole)-100:])
+		writer.Close()
+	}()
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest("POST", "/", nil)
+	done := make(chan struct{})
+	go func() {
+		git_receive_pack(context, git_repo_path(user, test_app, "slow"), reader, user, user, 1<<20)
+		close(done)
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	lock := git_push_lock(user.UID)
+	if lock.TryLock() {
+		lock.Unlock()
+	} else {
+		t.Error("THE POINT: a push still arriving holds its owner's push lock")
+	}
+	close(proceed)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the push did not finish once its pack arrived")
+	}
+	report := packp.NewReportStatus()
+	if err := report.Decode(recorder.Body); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if len(report.CommandStatuses) != 1 || report.CommandStatuses[0].Status != "ok" {
+		t.Errorf("CONTROL: the slow push was answered %+v", report.CommandStatuses)
 	}
 }
 
@@ -904,7 +1027,7 @@ func TestPushStoredCountsInTheFigure(t *testing.T) {
 	// A kept pack, over the index a push of the same pack left when it stopped.
 	staging := t.TempDir()
 	_, pack := push_blob(t, push_noise(t, 20000))
-	index, err := git_receive(bytes.NewReader(pack), staging, path, 0)
+	index, err := git_receive(store_spool(t, staging, pack), staging, path, 0)
 	if err != nil || index == nil {
 		t.Fatalf("setup: git_receive kept nothing: %v", err)
 	}
@@ -1447,5 +1570,247 @@ func TestPushRefusesACreateTakingAnotherReferencesPlace(t *testing.T) {
 		if status[name] != "ok" {
 			t.Errorf("THE POINT: %s in a push freeing refs/tags/v1.0 was answered %q, want ok", name, status[name])
 		}
+	}
+}
+
+// TestPushRefusesATreeGitRefuses. A pushed tree was checked for what it
+// reaches and never for what it says: an entry named "..", ".git" or "a/b",
+// twice, or of a mode git does not know went in, to be served in archives and
+// to clients as it was. Such a tree, anywhere under the new tip, refuses the
+// command, as git's fsck refuses it.
+func TestPushRefusesATreeGitRefuses(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "entries"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	store := memory.NewStorage()
+	encoded := store.NewEncodedObject()
+	encoded.SetType(plumbing.BlobObject)
+	writer, _ := encoded.Writer()
+	writer.Write([]byte("content"))
+	writer.Close()
+	content, err := store.SetEncodedObject(encoded)
+	if err != nil {
+		t.Fatalf("store blob: %v", err)
+	}
+	signature := object.Signature{Name: "Pusher", Email: "pusher@example.com", When: time.Unix(1700000000, 0)}
+	file := func(name string) object.TreeEntry {
+		return object.TreeEntry{Name: name, Mode: filemode.Regular, Hash: content}
+	}
+	push := func(branch string, nested bool, entries ...object.TreeEntry) string {
+		t.Helper()
+		tree := push_encode(t, store, &object.Tree{Entries: entries})
+		hashes := []plumbing.Hash{content, tree}
+		if nested {
+			tree = push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{{Name: "inner", Mode: filemode.Dir, Hash: tree}}})
+			hashes = append(hashes, tree)
+		}
+		commit := push_encode(t, store, &object.Commit{Author: signature, Committer: signature, Message: branch, TreeHash: tree})
+		var out bytes.Buffer
+		if _, err := packfile.NewEncoder(&out, store, false).Encode(append(hashes, commit), 0); err != nil {
+			t.Fatalf("encode pack: %v", err)
+		}
+		name := plumbing.NewBranchReferenceName(branch)
+		return push_send_pack(t, user, "entries", out.Bytes(), &packp.Command{Name: name, Old: plumbing.ZeroHash, New: commit})[name.String()]
+	}
+
+	if got := push("main", false, file("a.txt")); got != "ok" {
+		t.Fatalf("CONTROL: a tree of one ordinary file was answered %q", got)
+	}
+	cases := map[string][]object.TreeEntry{
+		"dot dot":      {file("..")},
+		"dot":          {file(".")},
+		"empty":        {file("")},
+		"slash":        {file("a/b")},
+		"dot git":      {file(".git")},
+		"case":         {file(".GIT")},
+		"ntfs":         {file(".git. ")},
+		"short":        {file("GIT~1")},
+		"hfs":          {file(".g‌it")},
+		"twice":        {file("a.txt"), file("a.txt")},
+		"unknown mode": {{Name: "a.txt", Mode: filemode.FileMode(0100600), Hash: content}},
+		// Names go-git's tree walker refuses (pathutil.ValidTreePath), so
+		// that every diff and archive of a commit holding one failed.
+		"control":           {file("a\x01b")},
+		"tab":               {file("a\tb")},
+		"newline":           {file("a\nb")},
+		"delete":            {file("a\x7fb")},
+		"backslash dot dot": {file(`..\x`)},
+		"backslash dot git": {file(`x\.git`)},
+		"backslash only":    {file(`\`)},
+		"ntfs stream":       {file(".git::$INDEX_ALLOCATION")},
+	}
+	for label, entries := range cases {
+		if got := push("bad-"+strings.ReplaceAll(label, " ", "-"), false, entries...); got != "tree has an invalid entry" {
+			t.Errorf("THE POINT: a tree with an entry that is %s was answered %q", label, got)
+		}
+	}
+	if got := push("nested", true, file("..")); got != "tree has an invalid entry" {
+		t.Errorf("THE POINT: a tree holding a directory with a \"..\" entry was answered %q", got)
+	}
+	if got := push("ordinary", true, file("b.txt"), object.TreeEntry{Name: "link", Mode: filemode.Symlink, Hash: content}); got != "ok" {
+		t.Errorf("CONTROL: a nested tree of a file and a symlink was answered %q", got)
+	}
+	if got := push("backslash", false, file(`a\b`), file("é ü")); got != "ok" {
+		t.Errorf("CONTROL: a tree of a name holding a backslash and one of letters and a space was answered %q", got)
+	}
+}
+
+// TestArchiveWritesNoMemberOutsideItsFolder. A tree stored before pushes were
+// checked may hold a ".." entry. The archive's walk refuses such an entry
+// (go-git's tree walker checks each name), so no member lands outside the
+// archive's folder.
+func TestArchiveWritesNoMemberOutsideItsFolder(t *testing.T) {
+	store := memory.NewStorage()
+	encoded := store.NewEncodedObject()
+	encoded.SetType(plumbing.BlobObject)
+	writer, _ := encoded.Writer()
+	writer.Write([]byte("planted"))
+	writer.Close()
+	content, err := store.SetEncodedObject(encoded)
+	if err != nil {
+		t.Fatalf("store blob: %v", err)
+	}
+	inner := push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{{Name: "..", Mode: filemode.Regular, Hash: content}}})
+	root := push_encode(t, store, &object.Tree{Entries: []object.TreeEntry{{Name: "a.txt", Mode: filemode.Regular, Hash: content}, {Name: "dir", Mode: filemode.Dir, Hash: inner}}})
+	tree, err := object.GetTree(store, root)
+	if err != nil {
+		t.Fatalf("tree: %v", err)
+	}
+	var archive bytes.Buffer
+	git_archive_write_tar(&archive, store, tree, "project/", time.Unix(1700000000, 0))
+	reader := tar.NewReader(&archive)
+	for {
+		header, err := reader.Next()
+		if err != nil {
+			break
+		}
+		for _, part := range strings.Split(header.Name, "/") {
+			if part == ".." {
+				t.Errorf("THE POINT: the archive holds the member %q", header.Name)
+			}
+		}
+	}
+}
+
+// TestPushSettlesHeadOnTheDefaultBranch. A first push without main pointed
+// HEAD at the first branch listed, alphabetically: `git push --all` of
+// bugfix-1, develop and master made bugfix-1 the default branch that every
+// clone checks out. master is taken, then the push's own first branch.
+func TestPushSettlesHeadOnTheDefaultBranch(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	head := func(repo string) string {
+		t.Helper()
+		reference, err := push_store(t, user, repo).Reference(plumbing.HEAD)
+		if err != nil {
+			t.Fatalf("HEAD: %v", err)
+		}
+		return reference.Target().String()
+	}
+	create := func(repo string, names ...string) {
+		t.Helper()
+		if err := git_init(user, test_app, repo); err != nil {
+			t.Fatalf("git_init: %v", err)
+		}
+		hash := push_object(t, user, repo, []byte("content of "+repo))
+		var commands []*packp.Command
+		for _, name := range names {
+			commands = append(commands, &packp.Command{Name: plumbing.NewBranchReferenceName(name), Old: plumbing.ZeroHash, New: hash})
+		}
+		push_send(t, user, repo, commands...)
+	}
+
+	create("all", "bugfix-1", "develop", "master")
+	if got := head("all"); got != "refs/heads/master" {
+		t.Errorf("THE POINT: a push of bugfix-1, develop and master settled HEAD on %s, want master", got)
+	}
+	create("topics", "develop", "bugfix-1")
+	if got := head("topics"); got != "refs/heads/develop" {
+		t.Errorf("THE POINT: a push of develop then bugfix-1 settled HEAD on %s, want the push's first branch", got)
+	}
+	create("both", "develop", "main")
+	if got := head("both"); got != "refs/heads/main" {
+		t.Errorf("a push carrying main settled HEAD on %s, want main", got)
+	}
+}
+
+// push_delta_size writes a delta's size as git does: seven bits a byte, the
+// low bits first.
+func push_delta_size(size uint64) []byte {
+	var out []byte
+	for size >= 0x80 {
+		out = append(out, byte(size&0x7f)|0x80)
+		size >>= 7
+	}
+	return append(out, byte(size))
+}
+
+// push_delta_pack builds a pack of a blob holding base and an offset delta
+// against it whose content is delta, sizes and instructions as given.
+func push_delta_pack(t *testing.T, base, delta []byte) []byte {
+	t.Helper()
+	var pack bytes.Buffer
+	pack.Write([]byte{'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 2})
+	compress := func(data []byte) {
+		writer := zlib.NewWriter(&pack)
+		writer.Write(data)
+		writer.Close()
+	}
+	first := pack.Len()
+	git_pack_entry(&pack, plumbing.BlobObject, int64(len(base)))
+	compress(base)
+	second := pack.Len()
+	git_pack_entry(&pack, plumbing.OFSDeltaObject, int64(len(delta)))
+	// The distance back to the base, as git writes it: big-endian, each
+	// continued byte one less than its value.
+	offset := uint64(second - first)
+	encoded := []byte{byte(offset & 0x7f)}
+	for offset >>= 7; offset > 0; offset >>= 7 {
+		offset--
+		encoded = append([]byte{byte(offset&0x7f) | 0x80}, encoded...)
+	}
+	pack.Write(encoded)
+	compress(delta)
+	sum := sha1.Sum(pack.Bytes())
+	return append(pack.Bytes(), sum[:]...)
+}
+
+// TestPushRefusesADeltaDeclaringAnEnormousObject. The first pass over a
+// pushed pack charged whole objects and read nothing of a delta, and go-git's
+// parse then built each delta's result in memory before saying its size: a
+// pack of a few kilobytes of copy instructions made an object of tens of
+// gigabytes and the server was killed. A delta's sizes are read in the first
+// pass and the pack refused when they are over git_delta_maximum.
+func TestPushRefusesADeltaDeclaringAnEnormousObject(t *testing.T) {
+	user, _ := create_git_test_env(t)
+	if err := git_init(user, test_app, "deltas"); err != nil {
+		t.Fatalf("git_init: %v", err)
+	}
+	path := git_repo_path(user, test_app, "deltas")
+	base := []byte("sixteen bytes ok")
+	// Copy the whole base from offset 0, then add one byte.
+	copy_base := []byte{0x90, byte(len(base)), 0x01, '!'}
+	index := func(declared uint64) error {
+		delta := append(push_delta_size(uint64(len(base))), push_delta_size(declared)...)
+		name := filepath.Join(t.TempDir(), git_push_pack)
+		if err := os.WriteFile(name, push_delta_pack(t, base, append(delta, copy_base...)), 0644); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.OpenFile(name, os.O_RDWR, 0644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		_, err = git_index(file, path, git_meter{remaining: 1 << 40, metered: true})
+		return err
+	}
+
+	if err := index(uint64(len(base)) + 1); err != nil {
+		t.Fatalf("CONTROL: a delta copying its base and adding a byte was refused: %v", err)
+	}
+	err := index(uint64(git_delta_maximum) + 1)
+	var refusal *git_refusal
+	if !errors.As(err, &refusal) {
+		t.Errorf("THE POINT: a delta declaring %d bytes gave %v, want the push refused before it is resolved", git_delta_maximum+1, err)
 	}
 }

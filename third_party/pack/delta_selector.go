@@ -5,13 +5,15 @@
 // Changed for Mochi: objects sort by type, path name hash and size, as git
 // sorts them, an object stored whole is searched for a delta base only when
 // Search says so, one whose stored base is not packed only when Related
-// allows, and a cycle of reused deltas is broken.
+// allows, a cycle of reused deltas is broken, and a search worker's panic is
+// returned as the search's error.
 //
 // SPDX-License-Identifier: Apache-2.0
 
 package pack
 
 import (
+	"fmt"
 	"sort"
 	"sync"
 
@@ -39,6 +41,14 @@ type deltaSelector struct {
 	// against each base they do not include.
 	related bool
 	missing map[plumbing.Hash]int
+	// The largest object searched or offered as a base; 0 for no limit.
+	maximum int64
+}
+
+// Changed for Mochi: large reports whether an object is over the search's
+// ceiling.
+func (dw *deltaSelector) large(otp *ObjectToPack) bool {
+	return dw.maximum > 0 && otp.Size() > dw.maximum
 }
 
 func newDeltaSelector(s storer.EncodedObjectStorer) *deltaSelector {
@@ -78,18 +88,29 @@ func (dw *deltaSelector) ObjectsToPack(
 		}
 	}
 
+	// Each worker recovers its own panic into the walk's error: a recover
+	// in the caller sees only the caller's goroutine, and the encoder panics
+	// on states it does not expect in a pack a pusher sent.
 	var wg sync.WaitGroup
 	var once sync.Once
 	for _, objs := range objectGroups {
 		objs := objs
 		wg.Add(1)
 		go func() {
-			if walkErr := dw.walk(objs, packWindow); walkErr != nil {
+			defer wg.Done()
+			walkErr := func() (walkErr error) {
+				defer func() {
+					if fault := recover(); fault != nil {
+						walkErr = fmt.Errorf("delta search failed: %v", fault)
+					}
+				}()
+				return dw.walk(objs, packWindow)
+			}()
+			if walkErr != nil {
 				once.Do(func() {
 					err = walkErr
 				})
 			}
-			wg.Done()
 		}()
 	}
 	wg.Wait()
@@ -317,8 +338,9 @@ func (dw *deltaSelector) walk(
 		}
 
 		// Changed for Mochi: an object stored whole is not searched again
-		// unless asked; it still serves as a base for the others.
-		if !target.search {
+		// unless asked; it still serves as a base for the others. One over
+		// the ceiling is not searched at all.
+		if !target.search || dw.large(target) {
 			continue
 		}
 
@@ -341,6 +363,11 @@ func (dw *deltaSelector) walk(
 }
 
 func (dw *deltaSelector) tryToDeltify(indexMap map[plumbing.Hash]*deltaIndex, base, target *ObjectToPack) error {
+	// Changed for Mochi: a base over the ceiling is not read, nor indexed.
+	if dw.large(base) {
+		return nil
+	}
+
 	// Original object might not be present if we're reusing a delta, so we
 	// ensure it is restored.
 	if err := dw.restoreOriginal(target); err != nil {

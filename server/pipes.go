@@ -20,6 +20,20 @@ type pipe_reader struct {
 	// The self-loop this pipe is one direction of (pipe_loop), or nil.
 	loop      *pipe_loop
 	direction int
+	// A read with a deadline runs in a goroutine of its own, into a buffer of
+	// its own. One that outlives its deadline stays outstanding here, and the
+	// next Read waits on it before reading again; what it took that the
+	// caller's buffer could not hold waits in held. A goroutine reading into
+	// the caller's buffer took the next segment into a buffer the caller had
+	// moved on from, losing it and the framing with it.
+	outstanding chan pipe_result
+	held        []byte
+}
+
+// pipe_result is what one read of the underlying pipe took.
+type pipe_result struct {
+	data []byte
+	err  error
 }
 
 type pipe_writer struct {
@@ -314,43 +328,74 @@ func (w *pipe_writer) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+// Read reads as a net.Conn does under a deadline: a read that times out takes
+// nothing, and the bytes it was waiting for go to the next Read. A pipe has no
+// deadline of its own, so a read with one waits in a goroutine (outstanding),
+// which a timed-out Read leaves for the next to collect. One reader at a time,
+// as for any stream.
 func (r *pipe_reader) Read(p []byte) (int, error) {
 	r.mu.Lock()
 	d := r.deadline
 	r.mu.Unlock()
 
-	if d.IsZero() {
-		n, err := r.PipeReader.Read(p)
-		r.loop.take(r.direction, int64(n))
-		return n, err
+	if len(r.held) > 0 {
+		return r.deliver(p, nil), nil
 	}
 
-	timeout := time.Until(d)
-	if timeout <= 0 {
-		return 0, os.ErrDeadlineExceeded
+	if r.outstanding == nil {
+		if d.IsZero() {
+			n, err := r.PipeReader.Read(p)
+			r.loop.take(r.direction, int64(n))
+			return n, err
+		}
+		if !time.Now().Before(d) {
+			return 0, os.ErrDeadlineExceeded
+		}
+		outstanding := make(chan pipe_result, 1)
+		buffer := make([]byte, len(p))
+		go func() {
+			n, err := r.PipeReader.Read(buffer)
+			outstanding <- pipe_result{buffer[:n], err}
+		}()
+		r.outstanding = outstanding
 	}
 
-	done := make(chan struct {
-		n   int
-		err error
-	}, 1)
-
-	go func() {
-		n, err := r.PipeReader.Read(p)
-		r.loop.take(r.direction, int64(n))
-		done <- struct {
-			n   int
-			err error
-		}{n, err}
-	}()
-
+	var result pipe_result
 	select {
-	case r := <-done:
-		return r.n, r.err
-
-	case <-time.After(timeout):
-		return 0, os.ErrDeadlineExceeded
+	case result = <-r.outstanding:
+	default:
+		var expiry <-chan time.Time
+		if !d.IsZero() {
+			timer := time.NewTimer(time.Until(d))
+			defer timer.Stop()
+			expiry = timer.C
+		}
+		select {
+		case result = <-r.outstanding:
+		case <-expiry:
+			return 0, os.ErrDeadlineExceeded
+		}
 	}
+	r.outstanding = nil
+	if len(result.data) == 0 {
+		return 0, result.err
+	}
+	// The pipe answers its error again on the next read, so data that came
+	// with one is delivered alone.
+	return r.deliver(p, result.data), nil
+}
+
+// deliver copies what a read took into p, after anything held from before,
+// keeping the rest for the next Read, and tells the loop what the caller took.
+func (r *pipe_reader) deliver(p []byte, data []byte) int {
+	r.held = append(r.held, data...)
+	n := copy(p, r.held)
+	r.held = r.held[n:]
+	if len(r.held) == 0 {
+		r.held = nil
+	}
+	r.loop.take(r.direction, int64(n))
+	return n
 }
 
 // window reports whether w writes a self-loop's answer, which goes through the

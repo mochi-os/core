@@ -159,8 +159,12 @@ func api_device_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	if device_get(db, id) == nil {
 		return sl.False, nil
 	}
+	accounts, _ := db.rows("select id from accounts where device=?", id)
 	db.exec("delete from accounts where device=?", id)
 	db.exec("delete from devices where id=?", id)
+	for _, row := range accounts {
+		account_removed(user, row_string(row, "id"))
+	}
 	return sl.True, nil
 }
 

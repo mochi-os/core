@@ -553,6 +553,62 @@ func TestRepackOnTooManyPacks(t *testing.T) {
 	}
 }
 
+// TestDeleteWaitsForARepack. A repack took no lock git_delete took, so a
+// repository deleted while its repack ran was removed under it, and the pack
+// it then closed laid the folders again: an index of every object of a
+// repository its owner had deleted, in a directory nothing removes. A repack
+// holds the repository's lock for its run, and git_delete takes it.
+func TestDeleteWaitsForARepack(t *testing.T) {
+	id, owner, repo, _ := read_env(t, "deletewaits")
+	path := git_repo_path(owner, test_app, id)
+	read_branch(t, repo, "main", read_commit(t, repo, nil, read_snapshot(t, repo, map[string]read_file{"a": read_text("a")}), "first"))
+	minimum, dispatch, tags := git_repack_minimum, git_repack_dispatch, git_tags_dispatch
+	defer func() { git_repack_minimum, git_repack_dispatch, git_tags_dispatch = minimum, dispatch, tags }()
+	git_repack_minimum = 1
+	git_tags_dispatch = func(string, string) error { return nil }
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	git_repack_dispatch = func(string) error {
+		close(started)
+		<-release
+		// What a pack closing writes: its index, folders and all.
+		os.MkdirAll(filepath.Join(path, "objects", "pack"), 0755)
+		os.WriteFile(filepath.Join(path, "objects", "pack", "pack-closing.idx"), []byte("index"), 0644)
+		close(finished)
+		return nil
+	}
+	git_repack_attempted.Delete(path)
+	git_repack_consider(path)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the repack did not start")
+	}
+
+	deleted := make(chan error, 1)
+	go func() { deleted <- git_delete(owner, test_app, id) }()
+	var err error
+	early := false
+	select {
+	case err = <-deleted:
+		early = true
+		t.Errorf("THE POINT: the repository was deleted under a running repack (%v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	<-finished
+	if !early {
+		err = <-deleted
+	}
+	if err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("THE POINT: the deleted repository's directory is there after its repack closed (%v)", err)
+	}
+}
+
 // TestGitName. git's pack_name_hash: the last sixteen characters other than
 // spaces, the last counting most.
 func TestGitName(t *testing.T) {
@@ -722,10 +778,22 @@ func store_stage(t *testing.T, path string) string {
 // directory, as git_receive_pack does, and answers the directory and the index
 // git_receive made, failing the test if the push was refused. A budget of 0 is
 // an account with no quota.
+// store_spool takes data into staging as a push's pack is taken, for
+// git_receive to ready.
+func store_spool(t *testing.T, staging string, data []byte) *os.File {
+	t.Helper()
+	file, err := git_spool(bytes.NewReader(data), staging, "", 0)
+	if err != nil {
+		t.Fatalf("git_spool: %v", err)
+	}
+	t.Cleanup(func() { file.Close() })
+	return file
+}
+
 func store_receive(t *testing.T, path string, data []byte, budget int64) (string, *idxfile.MemoryIndex) {
 	t.Helper()
 	staging := store_stage(t, path)
-	index, err := git_receive(bytes.NewReader(data), staging, path, budget)
+	index, err := git_receive(store_spool(t, staging, data), staging, path, budget)
 	if err != nil {
 		t.Fatalf("git_receive: %v", err)
 	}
@@ -1111,7 +1179,7 @@ func TestPushRefusedOnAWholeObjectsDeclaredSize(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			path, _ := repack_test_empty(t)
 			staging := store_stage(t, path)
-			_, err := git_receive(bytes.NewReader(store_entry(tt.size)), staging, path, tt.budget)
+			_, err := git_receive(store_spool(t, staging, store_entry(tt.size)), staging, path, tt.budget)
 			var refusal *git_refusal
 			if !errors.As(err, &refusal) || !strings.Contains(err.Error(), tt.reason) {
 				t.Errorf("THE POINT: an entry declaring %d bytes against a budget of %d gave %v, want a refusal (%s)", tt.size, tt.budget, err, tt.reason)
@@ -1144,7 +1212,7 @@ func TestPushDeltaChargedWhenResolved(t *testing.T) {
 	data := store_pair(t)
 	path, _ := repack_test_empty(t)
 	staging := store_stage(t, path)
-	_, err := git_receive(bytes.NewReader(data), staging, path, 1999)
+	_, err := git_receive(store_spool(t, staging, data), staging, path, 1999)
 	var refusal *git_refusal
 	if !errors.As(err, &refusal) {
 		t.Errorf("THE POINT: a push of 2000 bytes against a budget of 1999 gave %v, want a refusal", err)
@@ -1265,7 +1333,7 @@ func TestPushOfAnUnknownTypeIsRefused(t *testing.T) {
 						err = fmt.Errorf("panicked: %v", problem)
 					}
 				}()
-				_, err = git_receive(bytes.NewReader(store_parts(tt.parts...)), staging, path, 0)
+				_, err = git_receive(store_spool(t, staging, store_parts(tt.parts...)), staging, path, 0)
 			}()
 			var refusal *git_refusal
 			if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "unknown type") {
@@ -1306,14 +1374,14 @@ func TestPushOfAShortEntryIsNotKept(t *testing.T) {
 			// Control: declaring its size, the pack is kept.
 			path, _ := repack_test_empty(t)
 			staging := store_stage(t, path)
-			index, err := git_receive(bytes.NewReader(store_parts(tt.parts(tt.size)...)), staging, path, 0)
+			index, err := git_receive(store_spool(t, staging, store_parts(tt.parts(tt.size)...)), staging, path, 0)
 			if index == nil || err != nil {
 				t.Fatalf("setup: the pack as it should be was not to be kept: %v", err)
 			}
 
 			path, _ = repack_test_empty(t)
 			staging = store_stage(t, path)
-			index, err = git_receive(bytes.NewReader(store_parts(tt.parts(tt.size+10)...)), staging, path, 0)
+			index, err = git_receive(store_spool(t, staging, store_parts(tt.parts(tt.size+10)...)), staging, path, 0)
 			if index != nil {
 				t.Error("THE POINT: a pack with an entry short of its declared size is to be kept")
 			}
@@ -1693,4 +1761,56 @@ func TestGitSerialSharesAKeptStore(t *testing.T) {
 		t.Errorf("THE POINT: %s: %v", hash, reason)
 		return true
 	})
+}
+
+// TestPushCostlyToIndexIsStoredObjectByObject. go-git's parser keeps the
+// objects deltas are based on in a cache of 96 MiB and resolves a delta whose
+// base it no longer holds, or never could, from the base again: a pack of one
+// base larger than the cache and deltas on it read the whole base once per
+// delta, and interleaved chains whose bases fall out of the cache cost the
+// square of what they hold, with no limit on a push's time. The parse stops
+// past git_resolve_factor times what the pack resolves to (packs git writes
+// cost from 1.2 to 2.1 times), and the push is stored object by object, which
+// resolves each object once. A pack whose base the cache holds is kept.
+func TestPushCostlyToIndexIsStoredObjectByObject(t *testing.T) {
+	pack := func(size int) ([]byte, []plumbing.Hash) {
+		base := bytes.Repeat([]byte("0123456789abcdef"), size/16)
+		hash := plumbing.ComputeHash(plumbing.BlobObject, base)
+		parts := []store_part{{kind: plumbing.BlobObject, size: int64(len(base)), content: base}}
+		objects := []plumbing.Hash{hash}
+		for i := range 40 {
+			// Copy the base's first 16 bytes and add one of the delta's own.
+			delta := append(append(push_delta_size(uint64(len(base))), push_delta_size(17)...), 0x90, 16, 1, byte(i))
+			parts = append(parts, store_part{kind: plumbing.REFDeltaObject, size: int64(len(delta)), reference: hash, content: delta})
+			objects = append(objects, plumbing.ComputeHash(plumbing.BlobObject, append(append([]byte{}, base[:16]...), byte(i))))
+		}
+		return store_parts(parts...), objects
+	}
+	receive := func(size int) (*idxfile.MemoryIndex, []plumbing.Hash) {
+		t.Helper()
+		path, _ := repack_test_empty(t)
+		data, objects := pack(size)
+		staging := store_stage(t, path)
+		index, err := git_receive(store_spool(t, staging, data), staging, path, 0)
+		if err != nil {
+			t.Fatalf("a pack with a %d byte base was refused: %v", size, err)
+		}
+		if err := git_store(staging, path, index); err != nil {
+			t.Fatalf("store: %v", err)
+		}
+		stored := filesystem.NewStorage(osfs.New(path), cache.NewObjectLRUDefault())
+		for _, hash := range objects {
+			if _, err := stored.EncodedObject(plumbing.AnyObject, hash); err != nil {
+				t.Errorf("object %s of a pack with a %d byte base cannot be read: %v", hash, size, err)
+			}
+		}
+		return index, objects
+	}
+
+	if index, _ := receive(1 << 20); index == nil {
+		t.Error("CONTROL: a pack whose base the cache holds was not kept")
+	}
+	if index, _ := receive(97 << 20); index != nil {
+		t.Error("THE POINT: a pack reading its base whole once per delta was indexed to the end and kept")
+	}
 }

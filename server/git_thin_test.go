@@ -180,7 +180,7 @@ func TestGitPackMemoryIsBounded(t *testing.T) {
 	// pack that did not fit is by definition larger than a thin one that did.
 	// This is exactly the case thin-pack exists for, so falling back to
 	// streaming the whole pack here would give up the entire saving.
-	chosen := git_upload_pack_candidate(storage, selection)
+	chosen := git_upload_pack_candidate(context.Background(), storage, selection)
 	if chosen == nil {
 		t.Fatal("no candidate was chosen, so the fetch would stream the 4 MiB pack instead of the 1 KiB one")
 	}
@@ -191,7 +191,7 @@ func TestGitPackMemoryIsBounded(t *testing.T) {
 	// And with the limit below both, the fetch gives up on comparing and
 	// streams rather than allocating either.
 	git_pack_memory_maximum = 512
-	if chosen := git_upload_pack_candidate(storage, selection); chosen != nil {
+	if chosen := git_upload_pack_candidate(context.Background(), storage, selection); chosen != nil {
 		t.Errorf("a %d byte candidate was built against a 512 byte limit", len(chosen))
 	}
 }
@@ -288,7 +288,7 @@ func TestGitPackThinEntries(t *testing.T) {
 		t.Fatalf("select: %v", err)
 	}
 
-	bases, err := git_thin_bases(storage, objects.objects, []plumbing.Hash{first})
+	bases, err := git_thin_bases(context.Background(), storage, objects.objects, []plumbing.Hash{first})
 	if err != nil {
 		t.Fatalf("bases: %v", err)
 	}
@@ -406,7 +406,7 @@ func TestGitThinBasesComeFromWhereHistoriesMeet(t *testing.T) {
 	}
 
 	counter := &thin_counter{Storer: storage, reads: map[plumbing.Hash]int{}}
-	if pack, _ := git_thin_candidate(counter, selection); pack == nil {
+	if pack, _ := git_thin_candidate(context.Background(), counter, selection); pack == nil {
 		t.Fatal("no thin pack was built for a commit adding a file next to those the client holds")
 	}
 	for _, hash := range haves[:len(haves)-1] {
@@ -455,7 +455,7 @@ func TestGitThinPackSkipsTheWholePack(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	counter := &thin_counter{Storer: storage, reads: map[plumbing.Hash]int{}}
-	chosen := git_upload_pack_candidate(counter, thin_select(t, storage, second, []plumbing.Hash{first}))
+	chosen := git_upload_pack_candidate(context.Background(), counter, thin_select(t, storage, second, []plumbing.Hash{first}))
 	if chosen == nil {
 		t.Fatal("no candidate was chosen")
 	}
@@ -488,7 +488,7 @@ func TestGitThinPackSkipsTheWholePack(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	counter = &thin_counter{Storer: storage, reads: map[plumbing.Hash]int{}}
-	if chosen := git_upload_pack_candidate(counter, thin_select(t, storage, after, []plumbing.Hash{before})); chosen == nil {
+	if chosen := git_upload_pack_candidate(context.Background(), counter, thin_select(t, storage, after, []plumbing.Hash{before})); chosen == nil {
 		t.Fatal("no candidate was chosen")
 	}
 	if counter.stored == 0 {
@@ -535,12 +535,12 @@ func TestGitThinPackComparesVersionsOfOnePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("whole pack: %v", err)
 	}
-	thin, _ := git_thin_candidate(storage, selection)
+	thin, _ := git_thin_candidate(context.Background(), storage, selection)
 	if len(thin) <= len(plain) {
 		t.Fatalf("setup: the thin pack is %d bytes and the whole %d; the whole must be the smaller", len(thin), len(plain))
 	}
 	counter := &thin_counter{Storer: storage, reads: map[plumbing.Hash]int{}}
-	chosen := git_upload_pack_candidate(counter, selection)
+	chosen := git_upload_pack_candidate(context.Background(), counter, selection)
 	if chosen == nil {
 		t.Fatal("no candidate was chosen")
 	}

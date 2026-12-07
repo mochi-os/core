@@ -530,8 +530,11 @@ func (s *Sender) write_loop() {
 		}
 		if err != nil {
 			debug("Sender: closing peer=%q: %v", s.peer, err)
-			s.release(w)
+			// Closed before what it holds goes back, as on the done path:
+			// pull_loop then takes a returned row back as it was (pull_once),
+			// rather than putting it on this Sender for a second return.
 			s.shutdown()
+			s.release(w)
 			return
 		}
 	}
@@ -700,10 +703,10 @@ func (s *Sender) settle(w *waiting, p proof) error {
 		write := s.send(ob)
 		s.parked.Add(-1)
 		if write != nil {
-			// Never written: handed back as they were.
-			for _, rest := range held[i+1:] {
-				s.parked.Add(-1)
-				s.unsend(rest)
+			// Never written: held still, for write_loop to hand back once
+			// the Sender has closed (release).
+			if rest := held[i+1:]; len(rest) > 0 {
+				w.parked[entity] = rest
 			}
 			return write
 		}
@@ -1170,6 +1173,11 @@ func (s *Sender) pull_loop() {
 // Nothing is claimed once the server is shutting down (draining): the far side
 // stops reading at the bye that follows, and what was written after it would
 // be lost on the wire.
+//
+// A row claimed by a Sender that has closed goes back as it was, never as sent
+// unanswered: it had no part in the stream, and it may be one the Sender has
+// just handed back unanswered itself, as it closed, so that a second return
+// would count an attempt for one stream dropped.
 func (s *Sender) pull_once() {
 	if s.draining.Load() {
 		return
@@ -1181,7 +1189,7 @@ func (s *Sender) pull_once() {
 	rows := queue_claim_for_peer(s.peer, capacity)
 	for _, q := range rows {
 		if s.closed.Load() {
-			s.handback(q.ID)
+			queue_unsending(q.ID)
 			continue
 		}
 		if delivered_drop(&q) {

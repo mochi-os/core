@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -114,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 48
+	schema_version = 53
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -426,16 +427,24 @@ func db_create(names ...string) {
 		// asserted by that host alone, and self-verifying - `signature` is the
 		// entity's ed25519 signature over the whole row, peer included.
 		directory := db_open("db/directory.db")
-		directory.exec("create table if not exists entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+		directory.exec(entries_schema)
 		directory.exec("create index if not exists entries_name on entries( name )")
 		directory.exec("create index if not exists entries_class on entries( class )")
 		directory.exec("create index if not exists entries_fingerprint on entries( fingerprint )")
 		directory.exec("create index if not exists entries_peer on entries( peer )")
 		directory.exec("create index if not exists entries_seen on entries( seen )")
 		directory.exec("create index if not exists entries_created on entries( created )")
+		// A sync answer's order (directory_sync_answer).
+		directory.exec("create index if not exists entries_received on entries( received, entity, peer )")
 		// This host's withdrawals of its own rows, each kept until it goes out
 		// (entry_delete_self).
 		directory.exec(withdrawals_schema)
+		// The withdrawals received from other hosts (entry_withdrawn).
+		directory.exec(tombstones_schema)
+		directory.exec("create index if not exists tombstones_time on tombstones( time )")
+		directory.exec("create index if not exists tombstones_received on tombstones( received, entity, peer )")
+		// How far this node has read each peer's sync answers.
+		directory.exec(cursors_schema)
 	}
 
 	if lay("peers") {
@@ -497,8 +506,7 @@ func db_create(names ...string) {
 		// dispatch; only a stamped row is residue the cleanup sweep may delete.
 		queue.exec(health_schema)
 		queue.exec(`create table if not exists pushes ( id text primary key, user text not null,
-			account text not null, type text not null, identifier text not null default '',
-			data text not null default '', app text not null default '', category text not null default '',
+			account text not null, app text not null default '', category text not null default '',
 			object text not null default '', title text not null default '', body text not null default '',
 			link text not null default '', event text not null default '', attempts integer not null default 0,
 			next_retry integer not null, created integer not null )`)
@@ -515,9 +523,6 @@ func db_create(names ...string) {
 		domains := db_open("db/domains.db")
 		domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
 		domains.exec("create table if not exists routes (domain text not null, path text not null default '', method text not null default 'app', target text not null, context text not null default '', owner text not null default '', priority integer not null default 0, enabled integer not null default 1, created integer not null, updated integer not null, primary key (domain, path), foreign key (domain) references domains(domain) on delete cascade)")
-		if exists, _ := domains.exists("select 1 from pragma_table_info('routes') where name='owner'"); !exists {
-			domains.exec("alter table routes add column owner text not null default ''")
-		}
 		domains.exec("create index if not exists routes_domain on routes(domain)")
 		domains.exec("create table if not exists delegations (id integer primary key, domain text not null, path text not null, owner text not null, created integer not null, updated integer not null, unique(domain, path, owner), foreign key (domain) references domains(domain) on delete cascade)")
 		domains.exec("create index if not exists delegations_domain on delegations(domain)")
@@ -532,7 +537,7 @@ func db_create(names ...string) {
 	if lay("schedule") {
 		// Scheduled events
 		schedule := db_open("db/schedule.db")
-		schedule.exec("create table if not exists schedule (id integer primary key autoincrement, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+		schedule.exec("create table if not exists schedule (id integer primary key autoincrement, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 		schedule.exec("create index if not exists schedule_due on schedule(due)")
 		schedule.exec("create index if not exists schedule_app_event on schedule(app, event)")
 	}
@@ -618,8 +623,8 @@ func db_count(db *DB) {
 // db_user_steps are the versioned steps of each per-user database, by name. A
 // name with none is a file core keeps no tables in.
 var db_user_steps = map[string][]func(*DB) error{
-	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5, user_upgrade_6, user_upgrade_7},
-	"notifications": {notifications_upgrade_1},
+	"user":          {user_upgrade_1, user_upgrade_2, user_upgrade_3, user_upgrade_4, user_upgrade_5, user_upgrade_6, user_upgrade_7, user_upgrade_8, user_upgrade_9, user_upgrade_10},
+	"notifications": {notifications_upgrade_1, notifications_upgrade_2},
 	"networks":      networks_steps,
 }
 
@@ -962,6 +967,43 @@ func user_upgrade_7(db *DB) error {
 	})
 }
 
+// user_upgrade_8 adds accounts.failures, the pushes a destination has lost in
+// a row, each after every attempt; any delivery clears it, and at
+// push_failures_maximum the account is switched off and its owner told.
+func user_upgrade_8(db *DB) error {
+	exists, err := db.exists("select 1 from pragma_table_info('accounts') where name='failures'")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return db.exec_e("alter table accounts add column failures integer not null default 0")
+	}
+	return nil
+}
+
+// user_upgrade_9 forgets the grants of webpush/send, a permission that went
+// with mochi.webpush.send, which no app called: browser pushes go through
+// mochi.account.notify.
+func user_upgrade_9(db *DB) error {
+	return db.exec_e("delete from permissions where permission='webpush/send'")
+}
+
+// user_upgrade_10 adds accounts.login, the session (its stored hash) a browser
+// push account was registered from. The account goes when the session ends -
+// signed out, revoked, expired - so a browser stops showing the user's
+// notifications to whoever is at it next. Empty for every other account and
+// for a browser account registered before.
+func user_upgrade_10(db *DB) error {
+	exists, err := db.exists("select 1 from pragma_table_info('accounts') where name='login'")
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return db.exec_e("alter table accounts add column login text not null default ''")
+	}
+	return nil
+}
+
 // register_table is what registers_drop takes out of one table: the columns
 // that versioned it, and the payload a deletion left in the row it marked,
 // by column. A row marked that holds another value in any of them has been
@@ -1167,6 +1209,16 @@ func notifications_upgrade_1(db *DB) error {
 	return nil
 }
 
+// notifications_upgrade_2 drops webpush_delivered, the dedup of
+// mochi.webpush.send, which is gone: a browser's pushes are sent by
+// mochi.account.notify, whose queue keeps its own state.
+func notifications_upgrade_2(db *DB) error {
+	if err := db.exec_e("drop index if exists webpush_delivered_ts"); err != nil {
+		return err
+	}
+	return db.exec_e("drop table if exists webpush_delivered")
+}
+
 // db_upgrade_file brings a database file that keeps its own version to the
 // last of its steps, once per handle: step i takes the file from version i to
 // i+1, the version held in the file's pragma user_version. A new file runs
@@ -1334,13 +1386,26 @@ func db_app(u *User, app *App) *DB {
 	// they take as "no rows" - so that file is brought to its version first.
 	system := db_app_system_current(u.UID, app.id)
 
-	// Get schema version from user_version pragma
-	schema := db_app_schema_get(db)
+	// Get schema version from user_version pragma. Either read failing - no
+	// connection to be had, a lock outlasting the busy timeout, an I/O error -
+	// leaves the state unknown: read as version 0 it re-ran every upgrade step
+	// over a current database, and read as no tables it ran the create over
+	// one and stamped past migrations still pending. The handle is not marked
+	// ready, so the next request reads again, as after a failed create.
+	schema, err := db_app_schema_get(db)
+	if err != nil {
+		warn("App %q database %q schema version unreadable: %v", app.id, path, err)
+		return nil
+	}
 
 	// Check if app tables exist - if not, call database_create()
 	// We always check actual database state rather than relying on file creation status,
 	// because multiple goroutines may race to create the same database file.
-	has_tables, _ := db.exists("select name from sqlite_master where type='table'")
+	has_tables, err := db.exists("select name from sqlite_master where type='table'")
+	if err != nil {
+		warn("App %q database %q tables unreadable: %v", app.id, path, err)
+		return nil
+	}
 
 	// A development app's files are read as they are written, and a checkout
 	// writes app.json before the Starlark beside it: a step run from code that
@@ -1641,9 +1706,15 @@ func attachment_export_write(files string, rows []map[string]any) error {
 	return nil
 }
 
-// db_app_schema_get reads the app database schema version from user_version pragma
-func db_app_schema_get(db *DB) int {
-	return db.integer("pragma user_version")
+// db_app_schema_get reads the app database schema version from user_version
+// pragma, with the error of a read that failed: an unreadable version is not
+// version 0, which would run every upgrade step again over a current database.
+func db_app_schema_get(db *DB) (int, error) {
+	var version int
+	if err := db.internal.QueryRow("pragma user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	return version, nil
 }
 
 // db_app_schema_set writes the app database schema version to user_version pragma
@@ -1849,8 +1920,8 @@ var db_integrity_state sync.Map
 
 // db_quarantined reports whether a DB has been flagged corrupt, by the watchdog
 // or by a background write. exec_bg skips such a DB so it cannot crash-loop.
-// The flag is in-memory: it clears on restart and when a reseed swaps a fresh
-// copy in.
+// The flag is in-memory: it clears on restart and when the file's directory is
+// purged to be replaced or removed (db_purge_prefix), as a restore does.
 func db_quarantined(path string) bool {
 	v, ok := db_integrity_state.Load(path)
 	return ok && v == "corrupt"
@@ -1867,12 +1938,25 @@ func db_quarantine(path, context string, err error) {
 	}
 }
 
-// db_quarantine_clear lifts a corruption flag — called when a bootstrap reseed
-// has replaced the file with a fresh, verified copy, so background ops resume.
-func db_quarantine_clear(path string) {
-	if db_quarantined(path) {
-		db_integrity_state.Delete(path)
-		info("Database %q quarantine cleared (replaced by a fresh copy).", path)
+// db_forget drops what this process recorded of the database files under a
+// directory, which are about to be replaced or removed: a corruption
+// quarantine, which exec_bg and the watchdog honour, the last clean check, the
+// WAL strikes and a reported upgrade failure. The records are keyed by the full
+// path (prefix) or, for some upgrade failures, by the path under data_dir
+// (relative). Without this a user whose quarantined user.db was restored from
+// a backup kept the mark until a restart: their background writes were skipped
+// and a new corruption of the file went unreported.
+func db_forget(prefix, relative string) {
+	for _, record := range []*sync.Map{&db_integrity_state, &db_wal_strikes, &db_upgrade_warned} {
+		record.Range(func(key, _ any) bool {
+			if path, ok := key.(string); ok && (strings.HasPrefix(path, prefix) || strings.HasPrefix(path, relative)) {
+				if record == &db_integrity_state && db_quarantined(path) {
+					info("Database %q quarantine cleared: its directory was purged to be replaced or removed", path)
+				}
+				record.Delete(key)
+			}
+			return true
+		})
 	}
 }
 
@@ -2413,6 +2497,16 @@ func db_upgrade() {
 			db_upgrade_47()
 		case 48:
 			db_upgrade_48()
+		case 49:
+			db_upgrade_49()
+		case 50:
+			db_upgrade_50()
+		case 51:
+			db_upgrade_51()
+		case 52:
+			db_upgrade_52()
+		case 53:
+			db_upgrade_53()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -2517,6 +2611,25 @@ func db_ready_set(db *DB, schema int) {
 	databases_lock.Unlock()
 }
 
+// db_app_unready takes the ready mark off every handle open on a user's
+// databases for an app, of any version, so the next db_app of each reads the
+// file's version afresh and brings a file wound back since up to the app's
+// schema (mochi.development.reread). A handle in use stays open; only the fast
+// path is withdrawn. Answers how many handles it marked.
+func db_app_unready(u *User, app string) int {
+	prefix := filepath.Join(data_dir, "users", u.UID, app, "db") + string(filepath.Separator)
+	marked := 0
+	databases_lock.Lock()
+	for key, db := range databases {
+		if db.ready && strings.HasPrefix(key, prefix) {
+			db.ready = false
+			marked++
+		}
+	}
+	databases_lock.Unlock()
+	return marked
+}
+
 // db_bind associates a pooled handle with its user/app identity once. The pool
 // key embeds both, so the values never change for a handle; binding under
 // databases_lock keeps concurrent holders from racing (#227). Also heals an
@@ -2530,9 +2643,9 @@ func db_bind(db *DB, u *User, app *App) {
 	databases_lock.Unlock()
 }
 
-// db_purge_prefix closes and evicts every cached DB under the given directory.
-// Call it before removing a directory so stale handles cannot be reused for
-// I/O.
+// db_purge_prefix closes and evicts every cached DB under the given directory,
+// and forgets what was recorded of its files (db_forget). Call it before
+// removing or replacing a directory so stale handles cannot be reused for I/O.
 func db_purge_prefix(dir string) {
 	prefix := filepath.Join(data_dir, dir)
 	if !strings.HasSuffix(prefix, string(os.PathSeparator)) {
@@ -2550,6 +2663,7 @@ func db_purge_prefix(dir string) {
 	for _, h := range closers {
 		h.Close()
 	}
+	db_forget(prefix, filepath.Clean(dir)+string(os.PathSeparator))
 }
 
 // db_statement_cache_maximum bounds the per-DB prepared-statement cache. On
@@ -5034,6 +5148,145 @@ func db_upgrade_48() {
 		return
 	}
 	queue.exec("create index if not exists queue_unrouted on queue (to_entity, status, next_retry) where target=''")
+}
+
+// db_upgrade_49 adds schedule.started, when a row's handler began running (0
+// while it waits): a one-shot row is kept through its run and deleted when the
+// handler returns, so a running job can be seen, and a started row is neither
+// due nor claimed again. db_create lays the same column for new installs. A
+// schedule.db with no schedule table has nothing to change.
+func db_upgrade_49() {
+	schedule := db_open("db/schedule.db")
+	found, err := schedule.exists("select 1 from sqlite_master where type='table' and name='schedule'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 49: schedule table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if exists, err := schedule.exists("select 1 from pragma_table_info('schedule') where name='started'"); err != nil {
+		panic(fmt.Sprintf("Schema upgrade 49: schedule column lookup: %v", err))
+	} else if !exists {
+		schedule.exec("alter table schedule add column started int not null default 0")
+	}
+}
+
+// db_upgrade_50 takes the destination out of queue.db's pushes: a queued push
+// names its account and carries the notification, and the account's type,
+// address and credentials are read from the user's own database when it is
+// sent (push_queue_process). The copies kept every user's push credentials in
+// one database the whole server shares, and a retry sent to a registration
+// replaced since. db_create lays the table without them. A queue.db with no
+// pushes table has nothing to change.
+func db_upgrade_50() {
+	queue := db_open("db/queue.db")
+	found, err := queue.exists("select 1 from sqlite_master where type='table' and name='pushes'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 50: pushes table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	for _, column := range []string{"type", "identifier", "data"} {
+		exists, err := queue.exists("select 1 from pragma_table_info('pushes') where name=?", column)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 50: pushes column lookup: %v", err))
+		}
+		if exists {
+			queue.exec("alter table pushes drop column " + column)
+		}
+	}
+}
+
+// db_upgrade_51 brings directory.db's entries and received withdrawals in:
+// entries.first, when this node first stored a row for the entity, which
+// orders equal names in place of the publisher's own created (existing rows
+// take the earliest created of their entity, no later than now, which is the
+// best known); the tombstones table, each withdrawal received kept for the
+// retention; and the removal of rows whose peer, message, expires or
+// signature entry_store now refuses, or whose data is past its bound. Its
+// shape is its own, not db_create's: a released step never changes.
+func db_upgrade_51() {
+	directory := db_open("db/directory.db")
+	found, err := directory.exists("select 1 from sqlite_master where type='table' and name='entries'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 51: entries table lookup: %v", err))
+	}
+	directory.exec("create table if not exists tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, primary key ( entity, peer ) )")
+	directory.exec("create index if not exists tombstones_time on tombstones( time )")
+	if !found {
+		return
+	}
+	if have, _ := directory.exists("select 1 from pragma_table_info('entries') where name='first'"); !have {
+		directory.exec("alter table entries add column first integer not null default 0")
+	}
+	directory.exec("update entries set first=(select min(min(e.created, ?)) from entries e where e.entity=entries.entity) where first=0", now())
+
+	peer := regexp.MustCompile("^[1-9A-HJ-NP-Za-km-z]{44,64}$")
+	expires := regexp.MustCompile("^(-)?\\d{1,12}$")
+	rows, err := directory.rows("select entity, peer, length(data) as size, message, expires, signature from entries")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 51: entries read: %v", err))
+	}
+	for _, row := range rows {
+		message, signature := row_string(row, "message"), row_string(row, "signature")
+		if peer.MatchString(row_string(row, "peer")) && row_int(row, "size") <= 16384 &&
+			message != "" && len(message) <= 64 && expires.MatchString(row_string(row, "expires")) && atoi(row_string(row, "expires"), 0) > 0 &&
+			signature != "" && len(signature) <= 128 {
+			continue
+		}
+		directory.exec("delete from entries where entity=? and peer=?", row["entity"], row["peer"])
+	}
+}
+
+// db_upgrade_52 gives networks.db's people the owner blocks the name and the
+// address each was known by when blocked (server_blocked_add), so the
+// administrator's list shows whom rather than an id. report_tables lays the
+// same for new installs. A networks.db with no blocked table has none to
+// change.
+func db_upgrade_52() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='blocked'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 52: blocked table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	for _, column := range []string{"name", "address"} {
+		if have, _ := networks.exists("select 1 from pragma_table_info('blocked') where name=?", column); !have {
+			networks.exec("alter table blocked add column " + column + " text not null default ''")
+		}
+	}
+}
+
+// db_upgrade_53 gives directory.db's rows and received withdrawals received,
+// when this node wrote each by its own clock, indexed in the order a sync
+// answer serves them (directory_sync_answer), and lays cursors, how far this
+// node has read each peer's answers. Rows and withdrawals held before take 0:
+// a requester's first sync from cursors asks from 0 and is served them first.
+// A table missing (a directory.db laid before it) has nothing to change. Its
+// shape is its own, not db_create's: a released step never changes.
+func db_upgrade_53() {
+	directory := db_open("db/directory.db")
+	for _, table := range []string{"entries", "tombstones"} {
+		found, err := directory.exists("select 1 from sqlite_master where type='table' and name=?", table)
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 53: %s table lookup: %v", table, err))
+		}
+		if !found {
+			continue
+		}
+		have, err := directory.exists("select 1 from pragma_table_info('" + table + "') where name='received'")
+		if err != nil {
+			panic(fmt.Sprintf("Schema upgrade 53: %s column lookup: %v", table, err))
+		}
+		if !have {
+			directory.exec("alter table " + table + " add column received integer not null default 0")
+		}
+		directory.exec("create index if not exists " + table + "_received on " + table + "( received, entity, peer )")
+	}
+	directory.exec("create table if not exists cursors ( peer text not null primary key, entries integer not null default 0, tombstones integer not null default 0 )")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

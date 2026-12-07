@@ -596,8 +596,8 @@ func TestPushQueueStopsAtTheFirstRefusal(t *testing.T) {
 	db := db_open("db/queue.db")
 	// Rows of a user that has gone: the pass only deletes them.
 	for i := 1; i <= 3; i++ {
-		db.exec(`insert into pushes (id, user, account, type, identifier, data, app, category, object, title, body, link, event, attempts, next_retry, created)
-			values (?, 'gone', 'acct', 'url', '', '{}', '', '', '', '', '', '', '', 1, ?, ?)`, "push-"+strconv.Itoa(i), i, now())
+		db.exec(`insert into pushes (id, user, account, app, category, object, title, body, link, event, attempts, next_retry, created)
+			values (?, 'gone', 'acct', '', '', '', '', '', '', '', 1, ?, ?)`, "push-"+strconv.Itoa(i), i, now())
 	}
 	queue_test_refuse(t, db, "before delete on pushes when old.id = 'push-2'")
 
@@ -622,12 +622,13 @@ func TestPushQueueStopsAtTheFirstRefusal(t *testing.T) {
 // A provider that panics costs its push one attempt, retried as a transient
 // failure; the pass and the process carry on.
 func TestPushDeliveryPanicContained(t *testing.T) {
-	push_test_setup(t, "http://127.0.0.1:1")
+	user := push_test_setup(t, "http://127.0.0.1:1")
 	push_deliverers["probe"] = func(*Push) (bool, bool) { panic("probe fault in a push provider") }
 	t.Cleanup(func() { delete(push_deliverers, "probe") })
+	db_user(user, "user").exec("insert into accounts (id, type, identifier, created, verified) values ('probe', 'probe', '', ?, 1)", now())
 	db := db_open("db/queue.db")
-	db.exec(`insert into pushes (id, user, account, type, identifier, data, app, category, object, title, body, link, event, attempts, next_retry, created)
-		values ('probe-push', 'push-user', 'acct', 'probe', '', '{}', '', '', '', '', '', '', '', 1, 0, ?)`, now())
+	db.exec(`insert into pushes (id, user, account, app, category, object, title, body, link, event, attempts, next_retry, created)
+		values ('probe-push', 'push-user', 'probe', '', '', '', '', '', '', '', 1, 0, ?)`, now())
 
 	push_test_pass()
 

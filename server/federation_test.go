@@ -4181,7 +4181,7 @@ func TestMatrixKeyReplace(t *testing.T) {
 func TestMatrixNotices(t *testing.T) {
 	alice, _ := create_matrix_test_env(t)
 	// A delivery that fails is queued for another attempt.
-	db_open("db/queue.db").exec("create table if not exists pushes (id text primary key, user text not null, account text not null, type text not null, identifier text not null default '', data text not null default '', app text not null default '', category text not null default '', object text not null default '', title text not null default '', body text not null default '', link text not null default '', event text not null default '', attempts integer not null default 0, next_retry integer not null, created integer not null)")
+	db_open("db/queue.db").exec("create table if not exists pushes (id text primary key, user text not null, account text not null, app text not null default '', category text not null default '', object text not null default '', title text not null default '', body text not null default '', link text not null default '', event text not null default '', attempts integer not null default 0, next_retry integer not null, created integer not null)")
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
 	bob := r.user("bob")
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', '', ?, '{}', 1, 1, 1)", bob)

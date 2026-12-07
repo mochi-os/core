@@ -213,3 +213,91 @@ func TestEverySettingSitsInATier(t *testing.T) {
 		}
 	}
 }
+
+// TestDevelopmentValueOnlyOnADevelopmentServer is #1887: on a development
+// server an app reads the value a harness set for it, as the type of its
+// default, so a flow changes a throttle without rewriting the app's source;
+// another app's value is not its own; and on any other server, or where a
+// value does not read as that type, the default.
+func TestDevelopmentValueOnlyOnADevelopmentServer(t *testing.T) {
+	setup_replication_test(t)
+	db_create()
+	saved := development_values
+	t.Cleanup(func() { development_values = saved })
+	setting_set(development_setting("feeds", "throttle"), "20")
+	setting_set(development_setting("feeds", "parts"), "many")
+	setting_set(development_setting("feeds", "pull"), "false")
+	setting_set(development_setting("forums", "throttle"), "5")
+	thread := &sl.Thread{Name: "test"}
+	thread.SetLocal("app", create_external_app("feeds"))
+	value := func(name string, fallback sl.Value) sl.Value {
+		got, err := api_development_value(thread, sl.NewBuiltin("mochi.development.value", api_development_value), sl.Tuple{sl.String(name), fallback}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	development_values = false
+	if got := value("throttle", sl.MakeInt(60)); got != sl.MakeInt(60) {
+		t.Errorf("THE POINT: a server not in development answered %v, want the default 60", got)
+	}
+	development_values = true
+	if got := value("throttle", sl.MakeInt(60)); got != sl.MakeInt(20) {
+		t.Errorf("THE POINT: a development server answered %v, want the 20 set", got)
+	}
+	if got := value("pull", sl.True); got != sl.False {
+		t.Errorf("a boolean set false answered %v", got)
+	}
+	if got := value("parts", sl.MakeInt(64)); got != sl.MakeInt(64) {
+		t.Errorf("a value not reading as an integer answered %v, want the default", got)
+	}
+	if got := value("budget", sl.String("x")); got != sl.String("x") {
+		t.Errorf("a value never set answered %v, want the default", got)
+	}
+}
+
+// TestDevelopmentValueForTheAccount: a value set for one account
+// (development/<app>/<name>@<uid>) is read by calls that run as that account,
+// before the server's, and by nobody else, so two tests on one server, each
+// with its own users, neither read nor put back each other's values. A call
+// with no account reads the server's.
+func TestDevelopmentValueForTheAccount(t *testing.T) {
+	setup_replication_test(t)
+	db_create()
+	saved := development_values
+	development_values = true
+	t.Cleanup(func() { development_values = saved })
+	setting_set(development_setting("feeds", "throttle"), "20")
+	setting_set(development_account("feeds", "throttle", "accountone"), "5")
+	setting_set(development_account("feeds", "fault", "accountone"), "true")
+	app := create_external_app("feeds")
+	value := func(user *User, name string, fallback sl.Value) sl.Value {
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("app", app)
+		if user != nil {
+			thread.SetLocal("user", user)
+		}
+		got, err := api_development_value(thread, sl.NewBuiltin("mochi.development.value", api_development_value), sl.Tuple{sl.String(name), fallback}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	one := &User{UID: "accountone"}
+	two := &User{UID: "accounttwo"}
+	if got := value(one, "throttle", sl.MakeInt(60)); got != sl.MakeInt(5) {
+		t.Errorf("THE POINT: the account's own value answered %v, want 5 before the server's 20", got)
+	}
+	if got := value(two, "throttle", sl.MakeInt(60)); got != sl.MakeInt(20) {
+		t.Errorf("another account answered %v, want the server's 20", got)
+	}
+	if got := value(two, "fault", sl.False); got != sl.False {
+		t.Errorf("THE POINT: a fault point set for one account reached another: %v", got)
+	}
+	if got := value(one, "fault", sl.False); got != sl.True {
+		t.Errorf("the account's fault point answered %v, want True", got)
+	}
+	if got := value(nil, "throttle", sl.MakeInt(60)); got != sl.MakeInt(20) {
+		t.Errorf("a call with no account answered %v, want the server's 20", got)
+	}
+}

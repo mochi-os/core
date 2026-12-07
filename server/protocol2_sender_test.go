@@ -690,6 +690,34 @@ func TestSenderResetAfterTheHandshakeBacksTheRowOff(t *testing.T) {
 	}
 }
 
+// TestSenderClosedReturnsARowOnce: a stream reset after the handshake had its
+// Sender hand the row back as sent unanswered, and the Sender's pull_loop,
+// still running, claimed it again and handed it back unanswered a second
+// time, so one dropped stream counted an attempt (the control of
+// TestSenderResetAfterTheHandshakeBacksTheRowOff failed about one run in
+// forty). A row a closed Sender claims goes back as it was.
+func TestSenderClosedReturnsARowOnce(t *testing.T) {
+	setup_replication_test(t)
+	db := queue_test_table()
+	const peer = "12D3KooWReturnsOnce"
+	id := "once-" + uid()
+	queue_test_insert_target(db, id, peer, priority_interactive)
+	// The Sender's stream went unanswered and it handed the row back: the
+	// first return, free.
+	queue_return(id)
+	t.Cleanup(func() { queue_answered(id) })
+	s := new_test_sender(t, peer)
+	s.closed.Store(true)
+	s.pull_once()
+	row, _ := db.row("select status, attempts, claimed from queue where id=?", id)
+	if row_int(row, "claimed") == 0 {
+		t.Fatalf("CONTROL: the closed Sender's pull did not claim the row: %v", row)
+	}
+	if row_string(row, "status") != "pending" || row_int(row, "attempts") != 0 {
+		t.Errorf("THE POINT: a closed Sender took back the row it had returned as %v: one dropped stream counted an attempt", row)
+	}
+}
+
 // TestSenderCountsAWithheldHelloAsNoProgress is #150: a peer that opened the
 // stream and never sent its hello cost the queue a full stream_open_timeout per
 // open with nothing recorded, so it was never stalled and every row it was owed
@@ -1175,7 +1203,8 @@ func (b *broken_stream) Write([]byte) (int, error) {
 
 // When a held target's messages are being written and one write fails, the
 // one that failed is charged and those behind it, never written, go back as
-// they were (#142).
+// they were (#142): held until write_loop, closing the Sender on the error,
+// releases them.
 func TestSenderHandsBackTheRestAfterAFailedWrite(t *testing.T) {
 	setup_replication_test(t)
 	s := new_test_sender(t, "12D3KooWWriteFails")
@@ -1190,6 +1219,10 @@ func TestSenderHandsBackTheRestAfterAFailedWrite(t *testing.T) {
 	s.parked.Store(2)
 	if err := s.settle(w, proof{entity: "someone"}); err == nil {
 		t.Fatal("control: a failed write was not reported")
+	}
+	s.release(w)
+	if parked := s.parked.Load(); parked != 0 {
+		t.Errorf("%d messages still counted held after the release", parked)
 	}
 	if row := sender_test_status("tried"); row == nil || row["attempts"].(int64) != 1 {
 		t.Errorf("the message whose write failed is %v, want one attempt charged", row)

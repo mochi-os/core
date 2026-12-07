@@ -88,6 +88,40 @@ func TestDocumentLanguageFallback(t *testing.T) {
 	}
 }
 
+// TestDocumentRegionalFallback verifies that a regional variant with no
+// bundled file of its own reads its parent's document, as labels do, and that
+// an operator override for the parent beats the bundled parent.
+func TestDocumentRegionalFallback(t *testing.T) {
+	setup_documents_test(t)
+
+	parents := map[string]string{
+		"de-ch": "rules.de.md",
+		"fr-ca": "rules.fr.md",
+		"es-ar": "rules.es-419.md",
+		"zh-hk": "rules.zh-hant.md",
+		"yue":   "rules.zh-hant.md",
+		"nn":    "rules.nb.md",
+	}
+	for language, file := range parents {
+		data, err := documents_fs.ReadFile("documents/" + file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		heading := strings.SplitN(string(data), "\n", 2)[0]
+		body := document_get("rules", language)
+		if first_line(body) != heading {
+			t.Errorf("%s: got %q, want the parent's %q", language, first_line(body), heading)
+		}
+	}
+
+	if err := document_set("rules", "de", "# Deutsche Betreiberregeln"); err != nil {
+		t.Fatalf("document_set: %v", err)
+	}
+	if body := document_get("rules", "de-ch"); !strings.Contains(body, "Deutsche Betreiberregeln") {
+		t.Fatalf("de-ch: expected the operator's de override, got %q", first_line(body))
+	}
+}
+
 // TestDocumentOverrideEnFallback verifies that an operator override in en is
 // only used when neither operator nor bundled default exist for the requested
 // language. (For our shipped locales, bundled defaults always exist, so en

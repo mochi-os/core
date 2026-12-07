@@ -105,6 +105,27 @@ func TestWebsubHubBounds(t *testing.T) {
 	}
 }
 
+// TestWebsubIntentWriteFails: a subscription the subscriber confirms while
+// networks.db cannot be written is not kept, and the failed write does not
+// end the process: websub_intent runs on a goroutine of its own, where a
+// panic is not recovered by any request.
+func TestWebsubIntentWriteFails(t *testing.T) {
+	_, topic := create_websub_hub_topic(t)
+	reader := create_websub_reader(t)
+	// The handle stays where networks_database finds it, and cannot write.
+	networks_database().internal.Close()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("THE POINT: a confirmed subscription whose write failed panicked: %v", r)
+		}
+	}()
+	websub_intent(nil, "subscribe", topic, reader.server.URL+"/1", "s", 3600)
+	websub_intent(nil, "unsubscribe", topic, reader.server.URL+"/1", "", 0)
+	if len(reader.checks) != 2 {
+		t.Errorf("CONTROL: the subscriber was asked %d times, want 2", len(reader.checks))
+	}
+}
+
 // TestWebsubHubQueue: a publish keeps its document once and queues a
 // delivery to each subscriber, sending nothing itself; a publish while one
 // waits replaces it and lets the old document go; a failed delivery stays

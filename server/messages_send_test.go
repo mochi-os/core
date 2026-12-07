@@ -7,6 +7,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -139,6 +140,38 @@ func TestMessageSendQueuesLaterOutsideAnAction(t *testing.T) {
 	release()
 	if !refuse_wait(10*time.Second, func() bool { return message_send_test_rows(recipient) == 1 }) {
 		t.Errorf("%d rows queued after the lock went, want the message's one", message_send_test_rows(recipient))
+	}
+}
+
+// mochi.message.send.peer goes mochi.message.send's one way (#231): a
+// queue.db that will not take the message raises in neither an action nor an
+// event handler, and the message is queued to its pinned peer once the lock
+// goes. It raised, aborting the caller part-way through its sends.
+func TestMessageSendPeerQueuesLaterOnABusyQueue(t *testing.T) {
+	for _, action := range []bool{true, false} {
+		t.Run(fmt.Sprintf("action=%t", action), func(t *testing.T) {
+			thread, from := message_send_test_thread(t, action)
+			defer stub_message_attempt_send()()
+			recipient := test_entity_id('k')
+			peer, _ := test_host(t)
+			release := message_send_test_lock(t)
+
+			headers := sl.NewDict(4)
+			headers.SetKey(sl.String("from"), sl.String(from))
+			headers.SetKey(sl.String("to"), sl.String(recipient))
+			headers.SetKey(sl.String("service"), sl.String("probe"))
+			headers.SetKey(sl.String("event"), sl.String("arrive"))
+			fn := sl.NewBuiltin("mochi.message.send.peer", api_message_send_peer)
+			if _, err := api_message_send_peer(thread, fn, sl.Tuple{sl.String(peer), headers}, nil); err != nil {
+				t.Fatalf("THE POINT: mochi.message.send.peer raised while queue.db was locked: %v", err)
+			}
+			release()
+			if !refuse_wait(15*time.Second, func() bool {
+				return db_open("db/queue.db").integer("select count(*) from queue where to_entity=? and target=?", recipient, peer) == 1
+			}) {
+				t.Errorf("THE POINT: %d rows queued to the pinned peer after the lock went, want 1", message_send_test_rows(recipient))
+			}
+		})
 	}
 }
 

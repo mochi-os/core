@@ -388,6 +388,56 @@ func TestAccountAddRefusesLinkedOnly(t *testing.T) {
 	}
 }
 
+// TestAccountAddRefusesAnAddressNoRequestCanBeMadeFrom: a url, mcp or ntfy
+// address was stored as typed, and one http.NewRequest cannot parse - a space
+// in the host, a stray "%", an unclosed "[" - gave every sender a nil request
+// and a panic, caught, mailed and retried for every notification. It is
+// refused where the user typed it, and a sender meeting one retires it.
+func TestAccountAddRefusesAnAddressNoRequestCanBeMadeFrom(t *testing.T) {
+	oauth_binding_setup(t)
+	user := user_by_uid("u-link")
+	thread := &sl.Thread{}
+	thread.SetLocal("app", &App{id: "internal", internal: &AppVersion{}})
+	thread.SetLocal("user", user)
+	fn := sl.NewBuiltin("mochi.account.add", api_account_add)
+	add := func(ptype string, fields ...string) error {
+		var kwargs []sl.Tuple
+		for i := 0; i+1 < len(fields); i += 2 {
+			kwargs = append(kwargs, sl.Tuple{sl.String(fields[i]), sl.String(fields[i+1])})
+		}
+		_, err := api_account_add(thread, fn, sl.Tuple{sl.String(ptype)}, kwargs)
+		return err
+	}
+	for _, bad := range []string{"https://hooks.example/%zz", "https://[::1/hook", "ftp://hooks.example/", "hooks.example/hook", ""} {
+		for _, ptype := range []string{"url", "mcp"} {
+			if add(ptype, "url", bad) == nil {
+				t.Errorf("THE POINT: a %s account with the address %q was added", ptype, bad)
+			}
+		}
+		if bad != "" && add("ntfy", "server", bad, "topic", "alerts") == nil {
+			t.Errorf("THE POINT: an ntfy account on the server %q was added", bad)
+		}
+	}
+	if add("ntfy", "server", "https://ntfy.example", "topic", "%zz") == nil {
+		t.Error("an ntfy topic no request can be made from was accepted")
+	}
+	if n := db_user(user, "user").integer("select count(*) from accounts where type in ('url', 'mcp', 'ntfy')"); n != 0 {
+		t.Errorf("%d refused accounts were stored", n)
+	}
+	for _, good := range [][]string{{"url", "url", "https://hooks.example/notify?key=1"}, {"mcp", "url", "http://localhost:8080/mcp"}, {"ntfy", "server", "https://ntfy.example", "topic", "alerts"}} {
+		if err := add(good[0], good[1:]...); err != nil {
+			t.Errorf("an ordinary %s account was refused: %v", good[0], err)
+		}
+	}
+
+	if success, retire := account_deliver_url("https://hooks.example/%zz", "", "app", "c", "o", "T", "B", ""); success || !retire {
+		t.Errorf("a stored url address no request can be made from: success %v, retire %v; want it retired", success, retire)
+	}
+	if success, retire := account_deliver_ntfy("https://ntfy.example", "%zz", "", "T", "B", ""); success || !retire {
+		t.Errorf("a stored ntfy address no request can be made from: success %v, retire %v; want it retired", success, retire)
+	}
+}
+
 // TestAccountAddCalendarProviders: the two password-backed calendar
 // providers keep their credentials in the data column, iCloud at Apple's
 // fixed address, and an OAuth type is not added by form.

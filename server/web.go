@@ -19,6 +19,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	rd "runtime/debug"
@@ -816,7 +817,7 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 
 	// Handle git Smart HTTP protocol for domain-routed repository entities.
 	if git_route {
-		return git_http_handler(c, a, owner, user, e, name)
+		return git_http_handler(c, a, owner, e, name)
 	}
 
 	// Mid-restore an account's files are renamed underneath anything holding
@@ -936,7 +937,7 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 				owner = o
 			}
 		}
-		return git_http_handler(c, a, owner, user, e, aa.parameters["path"])
+		return git_http_handler(c, a, owner, e, aa.parameters["path"])
 	}
 
 	// CardDAV and CalDAV: the class-level route resolved no entity, so the
@@ -1029,7 +1030,7 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 	if _, routed := c.Get("domain_route"); routed {
 		domain.route = &DomainRouteInfo{
 			context:   c.GetString("domain_context"),
-			remainder: name,
+			remainder: action_unescape(name),
 		}
 		if uid, ok := c.Get("domain_owner"); ok {
 			if id, ok := uid.(string); ok && id != "" {
@@ -1186,6 +1187,11 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		// it was signed under, and its holder is as entitled to a step-up as a
 		// browser is.
 		s.set("session", web_session_held(c, user))
+		// The same session under the name only mochi.account.add reads, to
+		// bind a browser's push subscription to the sign-in that made it. A
+		// service call carries this one across, never "session", which a
+		// step-up is bound to.
+		s.set("login", web_session_held(c, user))
 		s.set("language", request_language(c, user))
 		if e != nil {
 			s.set("route_entity", e.ID)
@@ -2088,7 +2094,7 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 	}
 
 	// Inject routing meta tags
-	content = web_inject_meta_tags(c, e, content)
+	content = web_inject_meta_tags(c, a, e, content)
 	content = web_mark_anonymous(content, user)
 	content = web_apply_user_document_theme(content, user)
 
@@ -2200,7 +2206,7 @@ func is_entity_segment(s string) bool {
 }
 
 // Build routing meta tags and base href, inject them after <head>
-func web_inject_meta_tags(c *gin.Context, e *Entity, content string) string {
+func web_inject_meta_tags(c *gin.Context, a *App, e *Entity, content string) string {
 	var tags []string
 
 	app := c.GetString("mochi_app_path")
@@ -2236,6 +2242,12 @@ func web_inject_meta_tags(c *gin.Context, e *Entity, content string) string {
 
 	if app != "" {
 		tags = append(tags, `<meta name="mochi:app" content="`+escape_attribute(app)+`">`)
+	}
+	// The app's id, as /_/token names it to the shell: a page outside the
+	// shell keys its browser storage on it, as the shell does, so the two
+	// share an app's values whatever address the app was reached by.
+	if a != nil && a.id != "" {
+		tags = append(tags, `<meta name="mochi:app:identifier" content="`+escape_attribute(a.id)+`">`)
 	}
 	if e != nil {
 		tags = append(tags, `<meta name="mochi:class" content="`+escape_attribute(e.Class)+`">`)
@@ -2373,7 +2385,7 @@ func web_serve_html(c *gin.Context, a *App, av *AppVersion, aa *AppAction, e *En
 		return
 	}
 	user := web_auth(c)
-	content := web_inject_meta_tags(c, e, string(html))
+	content := web_inject_meta_tags(c, a, e, string(html))
 	content = web_mark_anonymous(content, user)
 	content = web_apply_user_document_theme(content, user)
 
@@ -2757,6 +2769,8 @@ func web_logout(c *gin.Context) {
 		// Get user before deleting session for audit log
 		user := web_auth(c)
 		login_delete(session)
+		// The browser push subscriptions this sign-in registered go with it.
+		account_login_end(user, session_hash(session))
 		if user != nil {
 			audit_logout(user.Username, rate_limit_client_ip(c))
 		}
@@ -2816,6 +2830,48 @@ func web_action_answer(c *gin.Context, a *App, name string, e *Entity, routing s
 	}
 }
 
+// web_segments splits a request's path as the client escaped it, so a "/" it
+// percent-encoded inside one segment stays in that segment: routing on the
+// decoded path made x%2Fdelete as a forum post's id the path to its delete
+// action, so no id holding a "/" could be routed. Each segment is unescaped
+// and given back only the escapes the action router keeps (action_escape).
+func web_segments(address *url.URL) []string {
+	raw := strings.Trim(address.EscapedPath(), "/")
+	if raw == "" {
+		return nil
+	}
+	segments := strings.Split(raw, "/")
+	for i, segment := range segments {
+		if value, err := url.PathUnescape(segment); err == nil {
+			segment = value
+		}
+		segments[i] = action_escape(segment)
+	}
+	return segments
+}
+
+// web_route_action is the action a request on a domain route names: its
+// segments after those of the route's own path. A request whose escaped
+// segments do not begin with the route's path - one that encoded a "/" inside
+// the route's prefix - is routed on the decoded remainder, as it always was.
+func web_route_action(c *gin.Context, segments []string, remaining string) string {
+	value, _ := c.Get("domain_route")
+	if r, ok := value.(*route); ok && r != nil {
+		var prefix []string
+		if path := strings.Trim(r.Path, "/"); path != "" {
+			prefix = strings.Split(path, "/")
+		}
+		if len(prefix) <= len(segments) && slices.Equal(prefix, segments[:len(prefix)]) {
+			return strings.Join(segments[len(prefix):], "/")
+		}
+	}
+	parts := strings.Split(strings.TrimPrefix(remaining, "/"), "/")
+	for i, part := range parts {
+		parts[i] = action_escape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
 func web_path(c *gin.Context) {
 	//debug("Web path %q", c.Request.URL.Path)
 
@@ -2863,11 +2919,15 @@ func web_path(c *gin.Context) {
 		return
 	}
 
+	// The path's segments as the client escaped them (web_segments), which
+	// actions are routed on.
+	segments := web_segments(c.Request.URL)
+
 	// Check for domain-based routing first (skip /_/ paths which are core endpoints)
 	if method, exists := c.Get("domain_method"); exists && method.(string) != "" && !strings.HasPrefix(c.Request.URL.Path, "/_/") {
 		target := c.GetString("domain_target")
 		remaining := c.GetString("domain_remaining")
-		action := strings.TrimPrefix(remaining, "/")
+		action := web_route_action(c, segments, remaining)
 
 		switch method.(string) {
 		case "app":
@@ -2924,7 +2984,7 @@ func web_path(c *gin.Context) {
 		}
 	}
 
-	raw := strings.Trim(c.Request.URL.Path, "/")
+	raw := strings.Join(segments, "/")
 
 	// Check for app that handles root path
 	if raw == "" {
@@ -2943,7 +3003,6 @@ func web_path(c *gin.Context) {
 		return
 	}
 
-	segments := strings.Split(raw, "/")
 	first := segments[0]
 
 	// Check for app matching first segment (user preferences, then system

@@ -25,6 +25,10 @@ type ScheduledEvent struct {
 	Data     string `db:"data"`
 	Interval int64  `db:"interval"`
 	Created  int64  `db:"created"`
+	// Started is when the row's handler began running, 0 while it waits. A
+	// started row is neither due nor claimed; a one-shot is deleted and a
+	// recurring row's stamp cleared when its handler returns.
+	Started int64 `db:"started"`
 }
 
 var api_schedule = sls.FromStringDict(sl.String("mochi.schedule"), sl.StringDict{
@@ -52,6 +56,13 @@ const schedule_data_maximum = 4 * 1024
 // watchdog.
 const schedule_interval_floor = 60
 
+// schedule_ceiling is the longest delay or interval a caller may ask for, a
+// century. now() + delay wraps for a larger one, so an event asked for the far
+// future came due at once; and the claim of a recurring row computes the next
+// due time in SQLite, which turned an overflowing one into a REAL that no
+// longer scanned, so the app's whole mochi.schedule.list() answered empty.
+const schedule_ceiling = 100 * 365 * 86400
+
 // schedule_retry_seconds is how far a one-shot's due time is moved when it is
 // claimed. Holding the row instead of deleting it is what lets a due event that
 // cannot run yet be seen again: when the check that follows passes, the row is
@@ -68,8 +79,8 @@ const schedule_due_maximum = 100
 
 // schedule_concurrency bounds how many scheduled handlers run at once. Each
 // enters Starlark, so an unbounded batch made due at one instant would take the
-// 32-slot pool and starve interactive requests. Well under the pool
-// deliberately.
+// pool's slots (starlark_concurrency_default unless [starlark] concurrency sets
+// another) and starve interactive requests. Well under the pool deliberately.
 const schedule_concurrency = 8
 
 // schedule_slots is acquired before a handler is dispatched, released when it
@@ -101,7 +112,7 @@ func schedule_db() *DB {
 // in the tree asks for less than a day, so refusing would only ever surprise a
 // future caller.
 func schedule_interval(interval int64) (int64, error) {
-	if interval < 0 {
+	if interval < 0 || interval > schedule_ceiling {
 		return 0, fmt.Errorf("invalid interval %d", interval)
 	}
 	if interval > 0 && interval < schedule_interval_floor {
@@ -137,11 +148,28 @@ func schedule_create(user string, app string, due int64, event string, data stri
 	return id, nil
 }
 
-// schedule_get retrieves a scheduled event by ID
+// schedule_waiting selects the rows an app sees through mochi.schedule: a
+// one-shot whose run has started is kept until its handler returns, but to the
+// app it has already fired and is gone, so a handler that schedules its own
+// next run when none is waiting does not find itself. A recurring row stays
+// visible while it runs, as it waits for its next due time.
+const schedule_waiting = "(started=0 or interval!=0)"
+
+// schedule_get retrieves a scheduled event by ID, running or not.
 func schedule_get(id int64) *ScheduledEvent {
 	db := schedule_db()
 	var se ScheduledEvent
 	if !db.scan(&se, "select * from schedule where id=?", id) {
+		return nil
+	}
+	return &se
+}
+
+// schedule_visible retrieves a scheduled event an app may see by ID.
+func schedule_visible(id int64) *ScheduledEvent {
+	db := schedule_db()
+	var se ScheduledEvent
+	if !db.scan(&se, "select * from schedule where id=? and "+schedule_waiting, id) {
 		return nil
 	}
 	return &se
@@ -152,27 +180,50 @@ func schedule_delete(id int64) {
 	schedule_db().exec("delete from schedule where id=?", id)
 }
 
-// schedule_list returns all scheduled events for an app and user
-func schedule_list(app string, user string) []ScheduledEvent {
-	db := schedule_db()
-	var events []ScheduledEvent
-	db.scans(&events, "select * from schedule where app=? and user=? order by due", app, user)
-	return events
+// schedule_cancel removes a scheduled event an app cancels, answering whether
+// there was one to remove. A one-shot whose run has started is left for the run
+// to settle: it has already fired.
+func schedule_cancel(id int64) (bool, error) {
+	result, err := schedule_db().internal.Exec("delete from schedule where id=? and "+schedule_waiting, id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
 }
 
-// schedule_due returns all events that are due (due <= now)
+// schedule_list returns the scheduled events an app may see for an app and
+// user, or the error that stopped the read: an empty answer would tell the app
+// it has none.
+func schedule_list(app string, user string) ([]ScheduledEvent, error) {
+	db := schedule_db()
+	var events []ScheduledEvent
+	if err := db.scans(&events, "select * from schedule where app=? and user=? and "+schedule_waiting+" order by due", app, user); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// schedule_due returns all events that are due (due <= now). A read that fails
+// is the scheduler stopping for every event on the server, so it is warned of
+// rather than answered as nothing due.
 func schedule_due(t int64) []ScheduledEvent {
 	db := schedule_db()
 	var events []ScheduledEvent
-	db.scans(&events, "select * from schedule where due<=? order by due limit ?", t, schedule_due_maximum)
+	if err := db.scans(&events, "select * from schedule where due<=? and started=0 order by due limit ?", t, schedule_due_maximum); err != nil {
+		warn("Schedule unable to read the due events: %v", err)
+		return nil
+	}
 	return events
 }
 
-// schedule_next returns the next scheduled event, or nil if none
+// schedule_next returns the next scheduled event, or nil if none. A running
+// row is not next: its due time may have passed while it runs, and the
+// manager would sleep for nothing until it returned.
 func schedule_next() *ScheduledEvent {
 	db := schedule_db()
 	var se ScheduledEvent
-	if !db.scan(&se, "select * from schedule order by due limit 1") {
+	if !db.scan(&se, "select * from schedule where started=0 order by due limit 1") {
 		return nil
 	}
 	return &se
@@ -314,6 +365,9 @@ func schedule_start() {
 	// Wait for server to stabilize
 	time.Sleep(5 * time.Second)
 
+	// Nothing runs yet, so every started row is one the last stop interrupted.
+	schedule_interrupted()
+
 	// Catch up on overdue events
 	schedule_run_due(time.Now())
 
@@ -402,15 +456,16 @@ func schedule_claim(id int64, interval int64) bool {
 		// by one interval keeps the phase but leaves an overdue row still due,
 		// and every missed firing of a long outage would then replay
 		// back-to-back, one full Starlark run per pass.
-		res, e := db.internal.Exec("update schedule set due=due+((?-due)/?+1)*? where id=? and due<=?", moment, interval, interval, id, moment)
+		res, e := db.internal.Exec("update schedule set due=due+((?-due)/?+1)*? where id=? and due<=? and started=0", moment, interval, interval, id, moment)
 		if e == nil {
 			result, err = res.RowsAffected()
 		}
 	} else {
 		// One-shot: hold the row past now rather than delete it. schedule_run
-		// deletes it once schedule_check passes or gives a final reason; a
+		// keeps it through the handler's run once schedule_check passes and
+		// deletes it after, or deletes it at once for a final reason; a
 		// passing reason leaves it to come due again after the retry delay.
-		res, e := db.internal.Exec("update schedule set due=? where id=? and due<=?", moment+schedule_retry_seconds, id, moment)
+		res, e := db.internal.Exec("update schedule set due=? where id=? and due<=? and started=0", moment+schedule_retry_seconds, id, moment)
 		if e == nil {
 			result, err = res.RowsAffected()
 		}
@@ -435,12 +490,13 @@ func schedule_run(se ScheduledEvent) {
 		schedule_handle_unrunnable(&se, reason)
 		return
 	}
-	if se.Interval == 0 {
-		// A one-shot fires once: the claim only held the row, so it is
-		// removed here, before the handler runs, and a handler that crashes
-		// does not fire again.
-		schedule_delete(se.ID)
-	}
+	// The row is kept through the run, stamped started, so a running job can
+	// be seen (a row gone means its handler has returned), and a started row
+	// is not due or claimed again however long the handler takes. It is
+	// settled when the handler returns, a panic included: a one-shot fires
+	// once and is deleted, a recurring row waits for its next due time.
+	schedule_db().exec("update schedule set started=? where id=?", now(), se.ID)
+	defer schedule_settle(&se)
 
 	// Run the handler. Normal runs are not logged - the watchdog covers the one
 	// case the other log lines miss, a handler that never returns: a stuck line
@@ -458,6 +514,34 @@ func schedule_run(se ScheduledEvent) {
 	close(done)
 	if now()-started >= schedule_stuck_seconds {
 		info("schedule finished: %s/%s id=%d after %ds", se.App, se.Event, se.ID, now()-started)
+	}
+}
+
+// schedule_settle ends a row's run: a one-shot is deleted, a recurring row's
+// started stamp cleared so it is due again at its next time.
+func schedule_settle(se *ScheduledEvent) {
+	if se.Interval == 0 {
+		schedule_delete(se.ID)
+		return
+	}
+	schedule_db().exec("update schedule set started=0 where id=?", se.ID)
+}
+
+// schedule_interrupted settles the rows whose handler was running when the
+// server last stopped, before the first pass. A one-shot is deleted, not run
+// again: it fires at most once, and a handler that takes the server down would
+// otherwise do so again at every start. A recurring row waits for its next due
+// time, as after any other run.
+func schedule_interrupted() {
+	var running []ScheduledEvent
+	if err := schedule_db().scans(&running, "select * from schedule where started!=0"); err != nil {
+		warn("Schedule unable to read the events interrupted by the last stop: %v", err)
+		return
+	}
+	for i := range running {
+		se := &running[i]
+		info("schedule: %s/%s id=%d for user %q was running when the server stopped; settled without running again", se.App, se.Event, se.ID, se.User)
+		schedule_settle(se)
 	}
 }
 
@@ -697,7 +781,9 @@ func (se *SlScheduledEvent) sl_cancel(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 	if user == nil || se.user != user.UID {
 		return sl.None, nil
 	}
-	schedule_delete(se.id)
+	if _, err := schedule_cancel(se.id); err != nil {
+		return sl_error(fn, "cancel failed: %v", err)
+	}
 	return sl.None, nil
 }
 
@@ -734,14 +820,23 @@ func schedule_integer(value sl.Value) (int64, error) {
 	return n, nil
 }
 
+// schedule_event reads the event name argument. It is looked up as a Starlark
+// global when the row fires, so it is held to what a function name can be; the
+// row sits in db/schedule.db, one global table outside the per-user storage
+// quota, where an unbounded name was the disk the data cap was added to stop.
+func schedule_event(value sl.Value) (string, bool) {
+	event, ok := sl.AsString(value)
+	return event, ok && valid(event, "function")
+}
+
 // mochi.schedule.at(event, data, time) -> ScheduledEvent: Schedule an event at a specific time
 func api_schedule_at(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 3 {
 		return sl_error(fn, "syntax: <event: string>, <data: dict>, <time: int>")
 	}
 
-	event, ok := sl.AsString(args[0])
-	if !ok || event == "" {
+	event, ok := schedule_event(args[0])
+	if !ok {
 		return sl_error(fn, "invalid event name")
 	}
 
@@ -796,8 +891,8 @@ func api_schedule_after(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		return sl_error(fn, "syntax: <event: string>, <data: dict>, <delay: int>")
 	}
 
-	event, ok := sl.AsString(args[0])
-	if !ok || event == "" {
+	event, ok := schedule_event(args[0])
+	if !ok {
 		return sl_error(fn, "invalid event name")
 	}
 
@@ -808,7 +903,7 @@ func api_schedule_after(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 
 	delay, err := schedule_integer(args[2])
-	if err != nil {
+	if err != nil || delay > schedule_ceiling {
 		return sl_error(fn, "invalid delay")
 	}
 
@@ -853,8 +948,8 @@ func api_schedule_every(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		return sl_error(fn, "syntax: <event: string>, <data: dict>, <interval: int>")
 	}
 
-	event, ok := sl.AsString(args[0])
-	if !ok || event == "" {
+	event, ok := schedule_event(args[0])
+	if !ok {
 		return sl_error(fn, "invalid event name")
 	}
 
@@ -865,7 +960,7 @@ func api_schedule_every(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 
 	interval, err := schedule_integer(args[2])
-	if err != nil {
+	if err != nil || interval > schedule_ceiling {
 		return sl_error(fn, "invalid interval")
 	}
 
@@ -930,7 +1025,7 @@ func api_schedule_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "no app context")
 	}
 
-	se := schedule_get(id)
+	se := schedule_visible(id)
 	if se == nil {
 		return sl.None, nil
 	}
@@ -966,7 +1061,7 @@ func api_schedule_cancel(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "no app context")
 	}
 
-	se := schedule_get(id)
+	se := schedule_visible(id)
 	if se == nil {
 		return sl.False, nil
 	}
@@ -977,8 +1072,11 @@ func api_schedule_cancel(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl.False, nil
 	}
 
-	schedule_delete(id)
-	return sl.True, nil
+	removed, err := schedule_cancel(id)
+	if err != nil {
+		return sl_error(fn, "cancel failed: %v", err)
+	}
+	return sl.Bool(removed), nil
 }
 
 // mochi.schedule.list() -> list: List scheduled events for current app and user
@@ -997,7 +1095,10 @@ func api_schedule_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl.NewList(nil), nil
 	}
 
-	events := schedule_list(app.id, user.UID)
+	events, err := schedule_list(app.id, user.UID)
+	if err != nil {
+		return sl_error(fn, "unable to read scheduled events: %v", err)
+	}
 	result := make([]sl.Value, len(events))
 	for i, se := range events {
 		result[i] = new_starlark_scheduled_event(&se)

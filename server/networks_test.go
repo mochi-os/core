@@ -337,6 +337,54 @@ func TestAccountProfileChat(t *testing.T) {
 	expect("removing a shown account", true)
 }
 
+// TestAccountRemovalTellsTheNotificationsApp is #983: core tells the
+// notifications app an account is gone, from the removal itself, so its
+// destinations and queued pushes go whichever page removed the account; an
+// app that declares no such function is not called.
+func TestAccountRemovalTellsTheNotificationsApp(t *testing.T) {
+	alice := create_linked_test_env(t)
+	db := db_user(alice, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('l1', 'lemmy', 'Alice', 'alice@lemmy.example', '{}', 1, 1), ('l2', 'lemmy', 'Alice', 'alice@other.example', '{}', 1, 1)")
+	db.close()
+	version := &AppVersion{Version: "1.0", Services: []string{"notifications"}, Functions: map[string]AppFunction{account_removal_function: {Function: "function_accounts_removed"}}}
+	notifications := &App{id: "notifications-told", internal: version}
+	version.app = notifications
+	apps_lock.Lock()
+	apps[notifications.id] = notifications
+	apps_lock.Unlock()
+	resolution_invalidate()
+	var told []string
+	saved := account_removed_call
+	account_removed_call = func(user *User, a *App, function string, args Map) (any, error) {
+		told = append(told, fmt.Sprintf("%s %s %v", a.id, function, args["id"]))
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		account_removed_call = saved
+		apps_lock.Lock()
+		delete(apps, notifications.id)
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+
+	remove := sl.NewBuiltin("mochi.account.remove", api_account_remove)
+	if value, err := api_account_remove(linked_thread(alice), remove, sl.Tuple{sl.String("l1")}, nil); err != nil || value != sl.True {
+		t.Fatalf("CONTROL: removing the account: %v %v", value, err)
+	}
+	if len(told) != 1 || told[0] != "notifications-told accounts/removed l1" {
+		t.Errorf("THE POINT: the notifications app was told %v, want accounts/removed for l1", told)
+	}
+	apps_lock.Lock()
+	delete(version.Functions, account_removal_function)
+	apps_lock.Unlock()
+	if _, err := api_account_remove(linked_thread(alice), remove, sl.Tuple{sl.String("l2")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 1 {
+		t.Errorf("an app declaring no such function was called: %v", told)
+	}
+}
+
 // TestAccountAddressMigration: a hosted fediverse account made with the
 // earlier name@domain identifier gets the @name@domain address on the next
 // open of the user's database; linked accounts and migrated rows are left.

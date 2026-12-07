@@ -923,24 +923,35 @@ func resolve_document(actor string, body []byte) (*resolved, error) {
 	return r, nil
 }
 
+// resolve_secure keeps an https address.
+func resolve_secure(address string) bool {
+	return strings.HasPrefix(address, "https://")
+}
+
 // resolve_first_url reads an ActivityPub url or attributedTo property, a
 // string or a list of strings, Link objects or objects named by id, and
 // returns the first https URL in it.
 func resolve_first_url(v any) string {
+	return resolve_link(v, resolve_secure)
+}
+
+// resolve_link is resolve_first_url with the addresses it keeps chosen by
+// keep.
+func resolve_link(v any, keep func(string) bool) string {
 	switch value := v.(type) {
 	case string:
-		if strings.HasPrefix(value, "https://") {
+		if keep(value) {
 			return value
 		}
 	case []any:
 		for _, item := range value {
-			if found := resolve_first_url(item); found != "" {
+			if found := resolve_link(item, keep); found != "" {
 				return found
 			}
 		}
 	case map[string]any:
 		for _, key := range []string{"href", "id"} {
-			if found, _ := value[key].(string); strings.HasPrefix(found, "https://") {
+			if found, _ := value[key].(string); keep(found) {
 				return found
 			}
 		}
@@ -950,14 +961,19 @@ func resolve_first_url(v any) string {
 
 // resolve_icon reads an actor's icon, an Image object or a list of them.
 func resolve_icon(v any) string {
+	return resolve_picture(v, resolve_secure)
+}
+
+// resolve_picture is resolve_icon with the addresses it keeps chosen by keep.
+func resolve_picture(v any, keep func(string) bool) string {
 	switch value := v.(type) {
 	case map[string]any:
-		if address, _ := value["url"].(string); strings.HasPrefix(address, "https://") {
+		if address, _ := value["url"].(string); keep(address) {
 			return address
 		}
 	case []any:
 		for _, item := range value {
-			if found := resolve_icon(item); found != "" {
+			if found := resolve_picture(item, keep); found != "" {
 				return found
 			}
 		}

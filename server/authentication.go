@@ -749,6 +749,20 @@ func user_factor_removal_blocked(user *User, method string) string {
 	return ""
 }
 
+// user_factor_removal_refusal is user_factor_removal_blocked as the refusal a
+// builtin answers with, in the user's language and with a 409 rather than a
+// server error, or nil where the removal may go ahead: a page offers the
+// removal whatever the state, so this is an expected answer.
+func user_factor_removal_refusal(user *User, method string) *Refusal {
+	switch user_factor_removal_blocked(user, method) {
+	case "required":
+		return refuse(http.StatusConflict, "errors.method_required", nil)
+	case "last":
+		return refuse(http.StatusConflict, "errors.method_last", nil)
+	}
+	return nil
+}
+
 // user_methods_configure sets one login method to "disabled", "allowed" or
 // "required", enforcing operator policy, credential availability and the
 // at-least-one-factor rule. Returns "", "invalid", "blocked", "credential" or
@@ -1441,11 +1455,8 @@ func api_user_totp_disable(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 	}
 
 	// Refuse if disabling the authenticator would leave no way to sign in.
-	switch user_factor_removal_blocked(user, "totp") {
-	case "required":
-		return sl_error(fn, "cannot disable the authenticator while it is a required method")
-	case "last":
-		return sl_error(fn, "cannot disable your only remaining sign-in method")
+	if refusal := user_factor_removal_refusal(user, "totp"); refusal != nil {
+		return sl_error(fn, "%v", refusal)
 	}
 
 	db := db_open("db/users.db")

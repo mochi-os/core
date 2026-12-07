@@ -26,11 +26,18 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # Sandboxing. The server writes only its data and cache directories, plus a
 # log file when mochi.conf names one under /var/log/mochi. AF_NETLINK is what
 # interface enumeration uses: without it the server starts but libp2p and
-# mDNS never find an address, so it discovers no peers. Two directives from
+# mDNS never find an address, so it discovers no peers. Three directives from
 # mochi-world.service are deliberately absent. MemoryDenyWriteExecute stops
 # the wazero runtime from compiling.
 # ProtectProc would hide the /proc/<pid>/status the admin socket reads to
 # check a connecting user's supplementary groups.
+# ProcSubset=pid hides /proc/sys/net/core/somaxconn, from which Go takes its
+# listen backlog, which then falls to 128 from the kernel's 4096.
+# The system-call filter is kept: the server execs nothing and calls nothing
+# outside @system-service (sockets with peer credentials, flock, statfs, the
+# setuid of directories.ensure, wazero's executable mappings), and a build
+# started under it in kill mode served HTTP, SQLite and libp2p over TCP and
+# QUIC with no call refused.
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/mochi /var/cache/mochi
@@ -49,6 +56,9 @@ RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

@@ -518,8 +518,14 @@ func resolve_label(av *AppVersion, language, key string, args map[string]any) st
 var language_right = map[string]bool{"ar": true, "ckb": true, "fa": true, "he": true, "ps": true, "sd": true, "ur": true, "yi": true}
 
 // language_direction is the dir attribute a page in language takes: "rtl" or
-// "ltr", judged on the bare language, so a regional tag reads as its parent.
+// "ltr", judged on the bare language, so a regional tag reads as its parent:
+// ckb (Sorani) is right to left and ku (Kurmanji, written in Latin) is not.
+// The shell's init carries it, so no client keeps a list of its own. The
+// developer pseudo-locale en-x-pseudo-rtl is English laid out right to left.
 func language_direction(language string) string {
+	if strings.ToLower(language) == "en-x-pseudo-rtl" {
+		return "rtl"
+	}
 	bare, _, _ := strings.Cut(strings.ToLower(language), "-")
 	if language_right[bare] {
 		return "rtl"

@@ -802,13 +802,17 @@ func activitypub_browser_url(user *User, row map[string]any) string {
 // the subscribe landing under /~/, and an actor's document, inbox, outbox,
 // collections and objects under /~<id>/, on the account's own domain only,
 // its tombstone too; another domain this server serves answers not found.
+// The shared inbox answers on a domain this server serves only: on any other
+// host nobody here is addressed, and no account could sign the checks the
+// inbox would fetch, so a server that gives its documents to signed requests
+// only would refuse them and the sender's share would be spent for nothing.
 func activitypub_actor_route(c *gin.Context) {
 	rest := strings.TrimPrefix(c.Request.URL.Path, "/~")
 	id, tail, _ := strings.Cut(rest, "/")
 	method := c.Request.Method
 	if id == "" {
 		switch {
-		case tail == "inbox" && method == "POST":
+		case tail == "inbox" && method == "POST" && domain_ours(activitypub_host(c)):
 			activitypub_inbox(c, nil, nil)
 		case tail == "authorize" && method == "GET":
 			activitypub_authorize(c)

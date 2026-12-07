@@ -7,18 +7,22 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fxamacker/cbor/v2"
 	p2p_crypto "github.com/libp2p/go-libp2p/core/crypto"
 	p2p_peer "github.com/libp2p/go-libp2p/core/peer"
+	sl "go.starlark.net/starlark"
 )
 
 // The directory is one row per (entity, peer), self-verifying: entry_store
@@ -27,13 +31,18 @@ import (
 
 func setup_directory_test(t *testing.T) {
 	setup_replication_test(t) // sets data_dir + net_id="self"
-	protocol2_init()          // canonical_encoder for the signables
+	// This host as a peer id, as entry_store checks a row's peer is: a row
+	// naming it is an echo, for the ghost branch.
+	net_id = "12D3KooWDirectoryTestHostAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	protocol2_init() // canonical_encoder for the signables
 	// entry_store refuses a row when the ownership check itself errors, so the
 	// entities table has to exist or every store fails.
 	setup_users_test_schema()
 	db := db_open("db/directory.db")
-	db.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	db.exec(entries_schema)
 	db.exec(withdrawals_schema)
+	db.exec(tombstones_schema)
+	db.exec(cursors_schema)
 }
 
 // test_identity mints an entity keypair. The entity id IS the public key.
@@ -97,7 +106,8 @@ func TestEntryStoreHostHijack(t *testing.T) {
 	real_peer, real_host := test_host(t)
 	rogue_peer, rogue_host := test_host(t)
 
-	real_row := test_entry(t, entity, key, real_peer, real_host, "Real", 100, 100, 100)
+	base := now() - 100
+	real_row := test_entry(t, entity, key, real_peer, real_host, "Real", 100, 100, base)
 	if !entry_store(real_row, "test") {
 		t.Fatal("the entity's own row must be stored")
 	}
@@ -115,7 +125,7 @@ func TestEntryStoreHostHijack(t *testing.T) {
 	// Signing the claim with a key the rogue does control proves nothing:
 	// verification is against the entity id, not the signer's choice.
 	_, other := test_identity(t)
-	forged := test_entry(t, entity, other, rogue_peer, rogue_host, "Real", 100, 100, 200)
+	forged := test_entry(t, entity, other, rogue_peer, rogue_host, "Real", 100, 100, base+100)
 	if entry_store(forged, "test") {
 		t.Error("a row signed with the wrong key must be refused")
 	}
@@ -862,8 +872,10 @@ func TestEntryStoreChecksNothingWhileStopped(t *testing.T) {
 		return fmt.Sprint(row["status"])
 	}
 
+	first, _ := test_host(t)
+	second, _ := test_host(t)
 	queue_checks.stop()
-	stored := entry_store(withdraw_test_row_for(t, entity, key, "peer-first"), "test")
+	stored := entry_store(withdraw_test_row_for(t, entity, key, first), "test")
 	queue_checks.resume()
 	if !stored {
 		t.Fatal("CONTROL: the row was not stored")
@@ -872,7 +884,7 @@ func TestEntryStoreChecksNothingWhileStopped(t *testing.T) {
 		t.Errorf("THE POINT: a row stored while checks were stopped woke its entity's queued rows: %s", got)
 	}
 
-	if !entry_store(withdraw_test_row_for(t, entity, key, "peer-second"), "test") {
+	if !entry_store(withdraw_test_row_for(t, entity, key, second), "test") {
 		t.Fatal("CONTROL: the second row was not stored")
 	}
 	if got := status(); got != "pending" {
@@ -1197,5 +1209,898 @@ func TestDirectoryOriginatesUnderTheMeter(t *testing.T) {
 	originated := directory_republish_rate + rate_limit_directory_answers.limit + rate_limit_directory_burst.limit
 	if originated > meter-4 {
 		t.Errorf("THE POINT: this host originates up to %d a second on a plane neighbours meter at %d, leaving less than 4 for the rest", originated, meter)
+	}
+}
+
+// test_entry_signed signs en again as its entity, after a test changed a field
+// the signature covers, so only the gate's own checks can refuse it.
+func test_entry_signed(t *testing.T, en *Entry, key ed25519.PrivateKey) *Entry {
+	t.Helper()
+	signable, err := pubsub_signable(en.Message, en.Entity, "directory", "publish", en.Expires, entry_content(en))
+	if err != nil {
+		t.Fatalf("pubsub_signable: %v", err)
+	}
+	en.Signature = base58_encode(ed25519.Sign(key, signable))
+	return en
+}
+
+// directory_test_peer is a string shaped as a peer id, for rows a test writes
+// straight into the table.
+func directory_test_peer(i int) string {
+	const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+	return "12D3KooWDirectoryTestPeer" + strings.Repeat(letters[i%len(letters):i%len(letters)+1], 27)
+}
+
+// TestEntryStoreBoundsThePeersOfAnEntity is #190. One entity signing rows for
+// many peers made every message sent to it a queue row per peer: entry_store
+// keeps the entity's freshest entry_peers_maximum, refuses a staler new one,
+// and the routing readers hand out no more even from rows laid before.
+func TestEntryStoreBoundsThePeersOfAnEntity(t *testing.T) {
+	setup_directory_test(t)
+	entity, key := test_identity(t)
+	db := db_open("db/directory.db")
+	base := now() - 1000
+	var peers []string
+	for i := range entry_peers_maximum + 2 {
+		peer, host := test_host(t)
+		peers = append(peers, peer)
+		entry_store(test_entry(t, entity, key, peer, host, "Alice", 100, 50, base+int64(i)), "test")
+	}
+	if n := db.integer("select count(*) from entries where entity=?", entity); n != entry_peers_maximum {
+		t.Errorf("THE POINT: the entity lists %d peers, want %d", n, entry_peers_maximum)
+	}
+	for _, gone := range peers[:2] {
+		if have, _ := db.exists("select 1 from entries where entity=? and peer=?", entity, gone); have {
+			t.Errorf("THE POINT: a stalest row %q was kept over a fresher one", gone)
+		}
+	}
+	stale, host := test_host(t)
+	if entry_store(test_entry(t, entity, key, stale, host, "Alice", 100, 50, base-10), "test") {
+		t.Error("THE POINT: a new row staler than the entity's peers was taken")
+	}
+
+	// Rows laid before the bound, straight into the table.
+	laid := test_entity_id('p')
+	for i := range 10 {
+		add_entry(t, laid, directory_test_peer(i), now()-int64(i))
+	}
+	for name, got := range map[string][]string{"entity_peers": entity_peers(laid), "entity_peers_for": entity_peers_for("", laid), "entity_peers_failover": entity_peers_failover(laid)} {
+		if len(got) != entry_peers_maximum {
+			t.Errorf("THE POINT: %s handed out %d peers, want %d", name, len(got), entry_peers_maximum)
+		} else if got[0] != directory_test_peer(0) {
+			t.Errorf("%s did not keep the freshest first: %v", name, got)
+		}
+	}
+}
+
+// TestEntryStoreRefusesWhatItCannotBound is #209 and #193's data bound: each
+// field a row's signature covers is the signer's choice, so a peer that is no
+// peer id, a message, expires or data past their bounds are refused, though the
+// row verifies.
+func TestEntryStoreRefusesWhatItCannotBound(t *testing.T) {
+	setup_directory_test(t)
+	peer, host := test_host(t)
+	for name, change := range map[string]func(*Entry){
+		"a peer that is no peer id": func(en *Entry) { en.Peer = "not-a-peer" },
+		"a message too long":        func(en *Entry) { en.Message = strings.Repeat("m", id_length_maximum+1) },
+		"an expires not a number":   func(en *Entry) { en.Expires = "tomorrow" },
+		"data past its bound":       func(en *Entry) { en.Data = strings.Repeat("d", directory_data_maximum+1) },
+	} {
+		// An entity each, so no row stored before decides the next.
+		entity, key := test_identity(t)
+		en := test_entry(t, entity, key, peer, host, "Alice", 100, 50, now()-100)
+		change(en)
+		if !entry_verify(test_entry_signed(t, en, key)) {
+			t.Fatalf("CONTROL: the row with %s does not verify", name)
+		}
+		if entry_store(en, "test") {
+			t.Errorf("THE POINT: a row with %s was stored", name)
+		}
+	}
+	entity, key := test_identity(t)
+	at := test_entry(t, entity, key, peer, host, "Alice", 100, 50, now()-100)
+	at.Data = strings.Repeat("d", directory_data_maximum)
+	if !entry_store(test_entry_signed(t, at, key), "test") {
+		t.Error("CONTROL: a row with data at its bound was refused")
+	}
+}
+
+// TestDirectoryDataIsCutOnACharacter: a local entity's data past the bound is
+// listed cut, on a character boundary, rather than refused by every receiver.
+func TestDirectoryDataIsCutOnACharacter(t *testing.T) {
+	long := strings.Repeat("é", directory_data_maximum)
+	cut := directory_data(long)
+	if len(cut) > directory_data_maximum || !utf8.ValidString(cut) || len(cut) < directory_data_maximum-1 {
+		t.Errorf("cut to %d bytes, valid %t", len(cut), utf8.ValidString(cut))
+	}
+	if directory_data("short") != "short" {
+		t.Error("short data was changed")
+	}
+}
+
+// TestEntryStoreBoundsTheRowsOfAPeer is #193: a peer lists at most
+// directory_peer_rows_maximum entities, so neither a publisher nor a pusher can
+// fill directory.db under one peer id. A row of another peer is still taken.
+func TestEntryStoreBoundsTheRowsOfAPeer(t *testing.T) {
+	setup_directory_test(t)
+	full, host := test_host(t)
+	db := db_open("db/directory.db")
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<?) insert into entries (entity, peer, name, class, created, seen) select printf('%050d', i), ?, 'n', 'person', 1, ? from n", directory_peer_rows_maximum, full, now())
+	entity, key := test_identity(t)
+	if entry_store(test_entry(t, entity, key, full, host, "Alice", 100, 50, now()-100), "test") {
+		t.Errorf("THE POINT: a peer listing %d entities was given another", directory_peer_rows_maximum)
+	}
+	other, other_host := test_host(t)
+	if !entry_store(test_entry(t, entity, key, other, other_host, "Alice", 100, 50, now()-100), "test") {
+		t.Error("CONTROL: a row of another peer was refused")
+	}
+}
+
+// TestDirectoryPushTakesThePushersRowsAndAcknowledges is #193 and #199's
+// watermark: a push carries the pusher's own rows, so one naming another peer
+// is not taken; a push read to its end is acknowledged with how many rows were
+// read, and one refused for its rate is not, so the pusher offers it again.
+func TestDirectoryPushTakesThePushersRowsAndAcknowledges(t *testing.T) {
+	setup_directory_test(t)
+	pusher, host := test_host(t)
+	named, named_host := test_host(t)
+	rate_limit_directory_push.reset(pusher)
+	defer rate_limit_directory_push.reset(pusher)
+	entity, key := test_identity(t)
+	theirs, their_key := test_identity(t)
+	rows := []*Entry{test_entry(t, entity, key, pusher, host, "Alice", 100, 50, now()-100), test_entry(t, theirs, their_key, named, named_host, "Bob", 100, 50, now()-100)}
+	push := func() map[string]any {
+		var encoded bytes.Buffer
+		for _, row := range rows {
+			if err := cbor.NewEncoder(&encoded).Encode(row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var answer bytes.Buffer
+		directory_push_event(&Event{peer: pusher, stream: stream_rw(io.NopCloser(bytes.NewReader(encoded.Bytes())), remote_buffer{&answer})})
+		if answer.Len() == 0 {
+			return nil
+		}
+		var acknowledged map[string]any
+		if err := cbor.Unmarshal(answer.Bytes(), &acknowledged); err != nil {
+			t.Fatal(err)
+		}
+		return acknowledged
+	}
+
+	acknowledged := push()
+	db := db_open("db/directory.db")
+	if n := db.integer("select count(*) from entries where entity=?", entity); n != 1 {
+		t.Error("CONTROL: the pusher's own row was not taken")
+	}
+	if n := db.integer("select count(*) from entries where entity=?", theirs); n != 0 {
+		t.Errorf("THE POINT: a pushed row naming peer %q, not the pusher, was taken", named)
+	}
+	if row_int(acknowledged, "read") != 2 {
+		t.Errorf("THE POINT: the push was acknowledged with %v, want 2 rows read", acknowledged)
+	}
+
+	for rate_limit_directory_push.allow(pusher) {
+	}
+	if acknowledged := push(); acknowledged != nil {
+		t.Errorf("THE POINT: a push refused for its rate was acknowledged: %v", acknowledged)
+	}
+}
+
+// TestDirectoryPushReachesWhatWasRead: the pusher's watermark moves past the
+// rows the receiver read and no further, nor past a row sharing its seen with
+// one not read.
+func TestDirectoryPushReachesWhatWasRead(t *testing.T) {
+	rows := []Entry{{Seen: 10}, {Seen: 20}, {Seen: 20}, {Seen: 30}}
+	for _, c := range []struct {
+		read  int
+		want  int64
+		moved bool
+	}{{0, 0, false}, {1, 10, true}, {2, 10, true}, {3, 20, true}, {4, 30, true}, {9, 30, true}} {
+		if got, moved := directory_push_reached(rows, c.read); got != c.want || moved != c.moved {
+			t.Errorf("read %d reaches %d (%t), want %d (%t)", c.read, got, moved, c.want, c.moved)
+		}
+	}
+}
+
+// TestEntryStoreRefusesARowPastTheRetention is #192: a row not refreshed
+// within the retention is one any node kept a copy of since its entity was
+// withdrawn, made private or moved. It is refused on arrival, and a row laid
+// before is listed by neither mochi.directory.get nor search.
+func TestEntryStoreRefusesARowPastTheRetention(t *testing.T) {
+	setup_directory_test(t)
+	entity, key := test_identity(t)
+	peer, host := test_host(t)
+	if entry_store(test_entry(t, entity, key, peer, host, "Alice", 100, 50, now()-directory_retention-10), "test") {
+		t.Error("THE POINT: a row past the retention was stored")
+	}
+	if !entry_store(test_entry(t, entity, key, peer, host, "Alice", 100, 50, now()-100), "test") {
+		t.Error("CONTROL: a fresh row was refused")
+	}
+
+	old := test_entity_id('r')
+	add_entry(t, old, directory_test_peer(1), now()-directory_retention-10)
+	thread := &sl.Thread{Name: "test"}
+	if got, err := api_directory_get(thread, sl.NewBuiltin("mochi.directory.get", api_directory_get), sl.Tuple{sl.String(old)}, nil); err != nil || got != sl.None {
+		t.Errorf("THE POINT: mochi.directory.get listed a row past the retention: %v, %v", got, err)
+	}
+	found, err := api_directory_search(thread, sl.NewBuiltin("mochi.directory.search", api_directory_search), sl.Tuple{sl.String("person"), sl.String("n"), sl.True}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := sl_decode(found).([]any); len(list) != 0 {
+		t.Errorf("THE POINT: mochi.directory.search listed a row past the retention: %v", list)
+	}
+}
+
+// TestDirectoryWithdrawalIsKept is #192's tombstones: a withdrawal received is
+// kept, so a copy of the row it withdrew is refused whoever offers it, while a
+// row the host lays since is taken; a sync serves it, so a node that missed it
+// learns it; and one dated past what a row may be is refused.
+func TestDirectoryWithdrawalIsKept(t *testing.T) {
+	setup_directory_test(t)
+	entity, key := test_identity(t)
+	peer, host := test_host(t)
+	db := db_open("db/directory.db")
+	base := now() - 100
+	row := test_entry(t, entity, key, peer, host, "Alice", 100, 50, base)
+	if !entry_store(row, "test") {
+		t.Fatal("CONTROL: the row was not stored")
+	}
+	directory_delete_event(dir_delete_event(t, entity, peer, host, base+1))
+	if n := db.integer("select count(*) from entries where entity=?", entity); n != 0 {
+		t.Fatal("CONTROL: the withdrawal did not remove the row")
+	}
+	if entry_store(row, "push") {
+		t.Error("THE POINT: a copy of a withdrawn row was stored again")
+	}
+
+	// A sync serves the withdrawal; a node holding the row that missed the
+	// withdrawal learns it there.
+	rate_limit_directory_sync.reset("requester")
+	defer rate_limit_directory_sync.reset("requester")
+	var served bytes.Buffer
+	directory_sync_event(&Event{peer: "requester", content: map[string]any{"start": "0"}, stream: stream_rw(nil, remote_buffer{&served})})
+	db.exec("delete from tombstones")
+	if !entry_store(row, "test") {
+		t.Fatal("CONTROL: the row was not stored again for the sync to withdraw")
+	}
+	directory_sync_read(stream_rw(io.NopCloser(bytes.NewReader(served.Bytes())), nil), directory_test_peer(9), false, now())
+	if n := db.integer("select count(*) from tombstones where entity=? and peer=?", entity, peer); n != 1 {
+		t.Errorf("THE POINT: the sync carried no withdrawal: %d kept", n)
+	}
+	if n := db.integer("select count(*) from entries where entity=?", entity); n != 0 {
+		t.Error("THE POINT: the row the synced withdrawal covers was kept")
+	}
+
+	if !entry_store(test_entry(t, entity, key, peer, host, "Alice", 100, 50, base+2), "test") {
+		t.Error("CONTROL: a row laid since the withdrawal was refused")
+	}
+
+	later, _ := test_identity(t)
+	directory_delete_event(dir_delete_event(t, later, peer, host, now()+entry_seen_ahead+600))
+	if n := db.integer("select count(*) from tombstones where entity=?", later); n != 0 {
+		t.Error("THE POINT: a withdrawal dated past what a row may be was kept")
+	}
+}
+
+// TestDirectoryOrdersOnFirstSeen is #230: equal names sort on when this node
+// first saw each entity, not the created its publisher signs, and a fresh
+// node takes its sync peer's order once.
+func TestDirectoryOrdersOnFirstSeen(t *testing.T) {
+	setup_directory_test(t)
+	original, original_key := test_identity(t)
+	impostor, impostor_key := test_identity(t)
+	peer, host := test_host(t)
+	if !entry_keep(test_entry(t, original, original_key, peer, host, "Alice", 100, 100, now()-100), "test", now()-50) {
+		t.Fatal("CONTROL: the original was not stored")
+	}
+	if !entry_keep(test_entry(t, impostor, impostor_key, peer, host, "alice", 100, 1, now()-100), "test", now()-10) {
+		t.Fatal("CONTROL: the impostor was not stored")
+	}
+	thread := &sl.Thread{Name: "test"}
+	found, err := api_directory_search(thread, sl.NewBuiltin("mochi.directory.search", api_directory_search), sl.Tuple{sl.String("person"), sl.String("alice"), sl.True}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, _ := sl_decode(found).([]any)
+	if len(list) != 2 || list[0].(map[string]any)["id"] != original {
+		t.Errorf("THE POINT: the impostor signing created 1 sorts first: %v", list)
+	}
+
+	// A row's first-seen is this node's: one on the wire counts only for a
+	// fresh node's sync.
+	sent, sent_key := test_identity(t)
+	carried := test_entry(t, sent, sent_key, peer, host, "Carol", 100, 50, now()-100)
+	carried.First = 7
+	entry_store(carried, "push")
+	if first := db_open("db/directory.db").integer64("select first from entries where entity=?", sent); first == 7 {
+		t.Error("THE POINT: a pushed row's first-seen was taken")
+	}
+	var encoded bytes.Buffer
+	fresh, fresh_key := test_identity(t)
+	synced := test_entry(t, fresh, fresh_key, peer, host, "Dave", 100, 50, now()-100)
+	synced.First = 7
+	cbor.NewEncoder(&encoded).Encode(synced)
+	directory_sync_read(stream_rw(io.NopCloser(bytes.NewReader(encoded.Bytes())), nil), directory_test_peer(9), true, now())
+	if first := db_open("db/directory.db").integer64("select first from entries where entity=?", fresh); first != 7 {
+		t.Errorf("THE POINT: a fresh node's sync took first-seen %d, want its peer's 7", first)
+	}
+}
+
+// TestDirectorySyncAsksPastItsOwnRows: a sync's watermark was the latest seen
+// of every row, this host's own included, which startup lays at now, so a
+// node with a public entity of its own asked its peer only for the last hour
+// and never learned a row seen before it. The watermark is taken over the rows
+// learned from other hosts, and a row older than this host's own is served.
+func TestDirectorySyncAsksPastItsOwnRows(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	own, _ := test_identity(t)
+	add_entry(t, own, net_id, now())
+	if start := directory_sync_watermark(db); start != 0 {
+		t.Errorf("THE POINT: a node holding only its own row asks from %d, want 0 (the whole directory)", start)
+	}
+	learned, _ := test_identity(t)
+	add_entry(t, learned, directory_test_peer(1), now()-3*3600)
+	start := directory_sync_watermark(db)
+	if want := now() - 4*3600; start < want-5 || start > want+5 {
+		t.Errorf("THE POINT: a node that learned a row three hours ago asks from %d, want about %d", start, want)
+	}
+
+	// The peer holds a row seen ninety minutes ago: after the last row this
+	// node learned, before its own.
+	entity, key := test_identity(t)
+	peer, host := test_host(t)
+	if !entry_store(test_entry(t, entity, key, peer, host, "Older", 100, 50, now()-90*60), "test") {
+		t.Fatal("CONTROL: the peer's row was not stored")
+	}
+	rate_limit_directory_sync.reset("requester")
+	defer rate_limit_directory_sync.reset("requester")
+	var served bytes.Buffer
+	directory_sync_event(&Event{peer: "requester", content: map[string]any{"start": i64toa(start)}, stream: stream_rw(nil, remote_buffer{&served})})
+	reader := stream_rw(io.NopCloser(bytes.NewReader(served.Bytes())), nil)
+	found := false
+	for {
+		var en Entry
+		if err := reader.read(&en); err != nil {
+			break
+		}
+		found = found || en.Entity == entity
+	}
+	if !found {
+		t.Error("THE POINT: the sync did not serve a row seen before this node's own")
+	}
+}
+
+// directory_sync_test_serve answers a sync request as the serving node does,
+// and returns the answer.
+func directory_sync_test_serve(t *testing.T, content map[string]any) []byte {
+	t.Helper()
+	rate_limit_directory_sync.reset("requester")
+	t.Cleanup(func() { rate_limit_directory_sync.reset("requester") })
+	var served bytes.Buffer
+	directory_sync_event(&Event{peer: "requester", content: content, stream: stream_rw(nil, remote_buffer{&served})})
+	return served.Bytes()
+}
+
+// directory_sync_test_items decodes a sync answer.
+func directory_sync_test_items(answer []byte) []Entry {
+	reader := stream_rw(io.NopCloser(bytes.NewReader(answer)), nil)
+	var items []Entry
+	for {
+		var en Entry
+		if err := reader.read(&en); err != nil {
+			return items
+		}
+		items = append(items, en)
+	}
+}
+
+// directory_sync_test_find is the row, or where withdrawn the withdrawal, an
+// answer carries for entity, and whether it carries one.
+func directory_sync_test_find(items []Entry, entity string, withdrawn bool) (Entry, bool) {
+	for _, en := range items {
+		if en.Entity == entity && (en.Withdrawn > 0) == withdrawn {
+			return en, true
+		}
+	}
+	return Entry{}, false
+}
+
+// directory_sync_test_cursor is this node's cursors for peer.
+func directory_sync_test_cursor(peer string) (int64, int64) {
+	row, _ := db_open("db/directory.db").row("select entries, tombstones from cursors where peer=?", peer)
+	return row_int(row, "entries"), row_int(row, "tombstones")
+}
+
+// TestDirectorySyncServesWhatItsPeerLearnedLate is #2345: a sync asked its
+// peer for the rows seen and the withdrawals made since the latest seen this
+// node held less an hour, so a row the peer learned after this node's last
+// sync, by gossip or a sync of its own, seen before then, was not served until
+// its host republished it, and such a withdrawal not at all. A sync asks from
+// this node's cursors on the peer's own received stamps and is served both,
+// and takes them; a request carrying no cursors, from an older node, is
+// answered by seen as before, with no received.
+func TestDirectorySyncServesWhatItsPeerLearnedLate(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	server := directory_test_peer(9)
+	peer, host := test_host(t)
+
+	// This node last read the server's answers up to a minute ago, and holds a
+	// row seen then.
+	held, held_key := test_identity(t)
+	if !entry_store(test_entry(t, held, held_key, peer, host, "Held", 100, 50, now()-60), "test") {
+		t.Fatal("CONTROL: the held row was not stored")
+	}
+	last := now() - 60
+	directory_sync_advance(server, last, last)
+	content, err := directory_sync_request(db, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content["entries"] != i64toa(last) || content["tombstones"] != i64toa(last) {
+		t.Fatalf("CONTROL: the request asks from %v and %v, want this node's cursors %d", content["entries"], content["tombstones"], last)
+	}
+
+	// Since then the server learned a row seen three hours ago, and a
+	// withdrawal made two hours ago of a row seen four hours ago: both before
+	// the watermark the request carries for an older server.
+	late, late_key := test_identity(t)
+	if !entry_store(test_entry(t, late, late_key, peer, host, "Late", 100, 50, now()-3*3600), "test") {
+		t.Fatal("CONTROL: the late row was not stored")
+	}
+	gone, gone_key := test_identity(t)
+	row := test_entry(t, gone, gone_key, peer, host, "Gone", 100, 50, now()-4*3600)
+	if !entry_store(row, "test") {
+		t.Fatal("CONTROL: the row to withdraw was not stored")
+	}
+	directory_delete_event(dir_delete_event(t, gone, peer, host, now()-2*3600))
+	if n := db.integer("select count(*) from tombstones where entity=?", gone); n != 1 {
+		t.Fatal("CONTROL: the withdrawal was not kept")
+	}
+	if start := atoi(content["start"].(string), 0); start <= now()-2*3600 {
+		t.Fatalf("CONTROL: the watermark %d is not past the late row and the withdrawal", start)
+	}
+
+	older := directory_sync_test_items(directory_sync_test_serve(t, map[string]any{"start": content["start"], "version": build_version}))
+	if _, found := directory_sync_test_find(older, held, false); !found {
+		t.Error("CONTROL: a request with no cursors was not served the row seen since its watermark")
+	}
+	if _, found := directory_sync_test_find(older, late, false); found {
+		t.Error("THE POINT: a request with no cursors was not answered by seen: it was served a row seen before its watermark")
+	}
+	for _, en := range older {
+		if en.Received != 0 {
+			t.Errorf("THE POINT: an answer by seen carried received %d for %q", en.Received, en.Entity)
+		}
+	}
+
+	answer := directory_sync_test_serve(t, content)
+	items := directory_sync_test_items(answer)
+	served, found := directory_sync_test_find(items, late, false)
+	if !found {
+		t.Error("THE POINT: the sync did not serve a row its peer learned after the last sync, seen before the watermark")
+	}
+	withdrawal, found := directory_sync_test_find(items, gone, true)
+	if !found {
+		t.Error("THE POINT: the sync did not serve a withdrawal its peer received after the last sync, made before the watermark")
+	}
+	if served.Received < last || withdrawal.Received < last {
+		t.Errorf("THE POINT: the answer carried received %d and %d, want at least the cursor %d", served.Received, withdrawal.Received, last)
+	}
+
+	// This node, holding the withdrawn row and neither of the two, takes both
+	// and goes on from the latest received of each.
+	db.exec("delete from entries where entity=?", late)
+	db.exec("delete from tombstones where entity=?", gone)
+	if !entry_store(row, "test") {
+		t.Fatal("CONTROL: the withdrawn row was not stored again for the sync to withdraw")
+	}
+	directory_sync_read(stream_rw(io.NopCloser(bytes.NewReader(answer)), nil), server, false, now())
+	if n := db.integer("select count(*) from entries where entity=?", late); n != 1 {
+		t.Error("THE POINT: the late row did not reach this node")
+	}
+	if n := db.integer("select count(*) from entries where entity=?", gone); n != 0 {
+		t.Error("THE POINT: the late withdrawal did not reach this node: the row it covers was kept")
+	}
+	want_entries, want_tombstones := int64(0), int64(0)
+	for _, en := range items {
+		if en.Withdrawn > 0 {
+			want_tombstones = max(want_tombstones, en.Received)
+		} else {
+			want_entries = max(want_entries, en.Received)
+		}
+	}
+	if entries, tombstones := directory_sync_test_cursor(server); entries != want_entries || tombstones != want_tombstones {
+		t.Errorf("THE POINT: the cursors went to %d and %d, want the latest received read, %d and %d", entries, tombstones, want_entries, want_tombstones)
+	}
+}
+
+// TestDirectorySyncResumesFromItsCursor is #2345: an answer cut short keeps
+// this node's cursor at the last row it took, and the next sync is served
+// from there: the rows it missed, and none it took before that one.
+func TestDirectorySyncResumesFromItsCursor(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	server := directory_test_peer(9)
+	peer, host := test_host(t)
+
+	// Rows the server wrote in turn: the first seen a minute ago, which keeps
+	// the watermark an older server would answer from past the last two, seen
+	// hours before.
+	held, held_key := test_identity(t)
+	if !entry_store(test_entry(t, held, held_key, peer, host, "Held", 100, 50, now()-60), "test") {
+		t.Fatal("CONTROL: the held row was not stored")
+	}
+	db.exec("update entries set received=1 where entity=?", held)
+	base := now()
+	ids := make([]string, 4)
+	for i := range ids {
+		id, key := test_identity(t)
+		seen := now() - 60
+		if i >= 2 {
+			seen = now() - 3*3600
+		}
+		if !entry_store(test_entry(t, id, key, peer, host, fmt.Sprintf("Row %d", i), 100, 50, seen), "test") {
+			t.Fatalf("CONTROL: row %d was not stored", i)
+		}
+		db.exec("update entries set received=? where entity=?", base-40+int64(10*i), id)
+		ids[i] = id
+	}
+
+	content, err := directory_sync_request(db, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := directory_sync_test_items(directory_sync_test_serve(t, content))
+	order := []string{held, ids[0], ids[1], ids[2], ids[3]}
+	if len(items) != len(order) {
+		t.Errorf("CONTROL: the first answer carried %d items, want %d", len(items), len(order))
+	}
+	for i, en := range items {
+		if i < len(order) && en.Entity != order[i] {
+			t.Errorf("CONTROL: item %d of the first answer is %q, want %q: not in the order written", i, en.Entity, order[i])
+		}
+	}
+
+	// The answer is cut part way through its fourth row.
+	var cut bytes.Buffer
+	encoder := cbor.NewEncoder(&cut)
+	for _, en := range items[:min(3, len(items))] {
+		if err := encoder.Encode(en); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(items) > 3 {
+		partial, err := cbor.Marshal(items[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut.Write(partial[:len(partial)/2])
+	}
+	directory_sync_read(stream_rw(io.NopCloser(bytes.NewReader(cut.Bytes())), nil), server, false, now())
+	if entries, _ := directory_sync_test_cursor(server); entries != base-30 {
+		t.Errorf("THE POINT: an answer cut short left the cursor at %d, want the last row taken, %d", entries, base-30)
+	}
+
+	content, err = directory_sync_request(db, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := directory_sync_test_items(directory_sync_test_serve(t, content))
+	for _, id := range ids[2:] {
+		if _, found := directory_sync_test_find(resumed, id, false); !found {
+			t.Errorf("THE POINT: the next sync did not serve %q, which the answer cut short did not deliver", id)
+		}
+	}
+	for _, id := range []string{held, ids[0]} {
+		if _, found := directory_sync_test_find(resumed, id, false); found {
+			t.Errorf("THE POINT: the next sync started over: it served %q again, written before the last row taken", id)
+		}
+	}
+}
+
+// directory_sync_test_writer is the far end of a sync answer, which runs
+// during once the item numbered at is written to it (one write an item).
+type directory_sync_test_writer struct {
+	bytes.Buffer
+	written int
+	at      int
+	during  func()
+}
+
+func (w *directory_sync_test_writer) Write(p []byte) (int, error) {
+	w.written++
+	if w.written == w.at {
+		w.during()
+	}
+	return w.Buffer.Write(p)
+}
+
+func (w *directory_sync_test_writer) Close() error { return nil }
+
+// TestDirectorySyncAnswerMissesNoRowAcrossItsPages is #2345: a row rewritten
+// while an answer from cursors runs moves on to a later received. Paged by
+// count, the rows behind it shifted down a place, and the first of the next
+// page was never served while the requester's cursor went past it; paged on
+// from the last item served, every row is served.
+func TestDirectorySyncAnswerMissesNoRowAcrossItsPages(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	count := directory_sync_page + directory_sync_page/2
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<?) insert into entries (entity, peer, name, class, created, seen, received) select printf('e%05d', i), ?, 'n', 'person', 1, ?, i from n", count, directory_test_peer(1), now())
+	// Once the first page is written, a row it served is written again.
+	writer := &directory_sync_test_writer{at: directory_sync_page, during: func() {
+		db.exec("update entries set received=? where entity='e00005'", count+100)
+	}}
+	directory_sync_answer(stream_rw(nil, writer), db, 0, 0)
+	items := directory_sync_test_items(writer.Bytes())
+	if len(items) != writer.written {
+		t.Fatalf("CONTROL: %d items decoded from %d writes", len(items), writer.written)
+	}
+	served := map[string]bool{}
+	for _, en := range items {
+		served[en.Entity] = true
+	}
+	for i := 1; i <= count; i++ {
+		if entity := fmt.Sprintf("e%05d", i); !served[entity] {
+			t.Errorf("THE POINT: %s was not served: a row rewritten during the answer moved it past a page boundary", entity)
+		}
+	}
+	if last := items[len(items)-1]; last.Entity != "e00005" || last.Received != int64(count+100) {
+		t.Errorf("CONTROL: the row rewritten was not served again at its new received: the last item is %q at %d", last.Entity, last.Received)
+	}
+}
+
+// TestDirectorySyncSeenAnswerMissesNoRowAcrossItsPages is the seen-based
+// answer's twin of the test above: a row rewritten while an answer to a
+// requester keeping no cursors runs moves on to a later seen. Paged by count,
+// the rows behind it shifted down a place and the first of the next page was
+// never served while the requester's watermark went past it.
+func TestDirectorySyncSeenAnswerMissesNoRowAcrossItsPages(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	count := directory_sync_page + directory_sync_page/2
+	base := now() - int64(count) - 100
+	db.exec("with recursive n(i) as (select 1 union all select i+1 from n where i<?) insert into entries (entity, peer, name, class, created, seen) select printf('e%05d', i), ?, 'n', 'person', 1, ?+i from n", count, directory_test_peer(1), base)
+	// Once the first page is written, a row it served is written again.
+	writer := &directory_sync_test_writer{at: directory_sync_page, during: func() {
+		db.exec("update entries set seen=? where entity='e00005'", now()+100)
+	}}
+	directory_sync_event(&Event{peer: "seen-pages", content: map[string]any{"start": i64toa(base)}, stream: stream_rw(nil, writer)})
+	items := directory_sync_test_items(writer.Bytes())
+	if len(items) != writer.written || len(items) == 0 {
+		t.Fatalf("CONTROL: %d items decoded from %d writes", len(items), writer.written)
+	}
+	served := map[string]bool{}
+	for _, en := range items {
+		served[en.Entity] = true
+		if en.Received != 0 {
+			t.Errorf("CONTROL: the seen-based answer carried received %d for %s", en.Received, en.Entity)
+		}
+	}
+	for i := 1; i <= count; i++ {
+		if entity := fmt.Sprintf("e%05d", i); !served[entity] {
+			t.Errorf("THE POINT: %s was not served: a row rewritten during the answer moved it past a page boundary", entity)
+		}
+	}
+	if last := items[len(items)-1]; last.Entity != "e00005" {
+		t.Errorf("CONTROL: the row rewritten was not served again at its new seen: the last item is %q", last.Entity)
+	}
+}
+
+// TestDirectorySyncKeepsItsCursorWithoutReceived is #2345: an answer from a
+// node that keeps no received stamps carries none, and leaves this node's
+// cursors for it where they were, while its rows and withdrawals are taken.
+func TestDirectorySyncKeepsItsCursorWithoutReceived(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	server := directory_test_peer(9)
+	directory_sync_advance(server, 500, 700)
+	peer, host := test_host(t)
+	entity, key := test_identity(t)
+	gone, _ := test_identity(t)
+	signable, err := entry_delete_signable(gone, peer, now()-30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature, err := host.Sign(signable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer bytes.Buffer
+	encoder := cbor.NewEncoder(&answer)
+	if err := encoder.Encode(test_entry(t, entity, key, peer, host, "Old", 100, 50, now()-60)); err != nil {
+		t.Fatal(err)
+	}
+	if err := encoder.Encode(Entry{Entity: gone, Peer: peer, Withdrawn: now() - 30, Attestation: base58_encode(signature)}); err != nil {
+		t.Fatal(err)
+	}
+	directory_sync_read(stream_rw(io.NopCloser(bytes.NewReader(answer.Bytes())), nil), server, false, now())
+	if n := db.integer("select count(*) from entries where entity=?", entity); n != 1 {
+		t.Error("CONTROL: the row was not taken")
+	}
+	if n := db.integer("select count(*) from tombstones where entity=?", gone); n != 1 {
+		t.Error("CONTROL: the withdrawal was not taken")
+	}
+	if entries, tombstones := directory_sync_test_cursor(server); entries != 500 || tombstones != 700 {
+		t.Errorf("THE POINT: an answer with no received moved the cursors to %d and %d, want 500 and 700", entries, tombstones)
+	}
+}
+
+// TestDirectoryStampsEachWriteReceived is #2345: every write of a row, this
+// host's own included, and of a received withdrawal is stamped received by
+// this node's clock, never behind a stamp already given (a clock set back),
+// so it sorts after every item a requester has read; and a later withdrawal
+// replacing one kept is stamped again.
+func TestDirectoryStampsEachWriteReceived(t *testing.T) {
+	setup_directory_test(t)
+	db := db_open("db/directory.db")
+	// Stamps given before the clock was set back.
+	ahead := now() + 1000
+	add_entry(t, test_entity_id('a'), directory_test_peer(1), now())
+	db.exec("update entries set received=?", ahead)
+	db.exec("insert into tombstones (entity, peer, time, attestation, received) values (?, ?, ?, 'a', ?)", test_entity_id('b'), directory_test_peer(1), now(), ahead)
+
+	entity, key := test_identity(t)
+	peer, host := test_host(t)
+	if !entry_store(test_entry(t, entity, key, peer, host, "Alice", 100, 50, now()-60), "test") {
+		t.Fatal("CONTROL: the row was not stored")
+	}
+	if received := db.integer64("select received from entries where entity=?", entity); received < ahead {
+		t.Errorf("THE POINT: a row stored after a clock set back was stamped %d, behind %d", received, ahead)
+	}
+	withdrawn := now() - 30
+	directory_delete_event(dir_delete_event(t, entity, peer, host, withdrawn))
+	if received := db.integer64("select received from tombstones where entity=?", entity); received < ahead {
+		t.Errorf("THE POINT: a withdrawal kept after a clock set back was stamped %d, behind %d", received, ahead)
+	}
+
+	db.exec("update tombstones set received=5 where entity=?", entity)
+	directory_delete_event(dir_delete_event(t, entity, peer, host, withdrawn-10))
+	if received := db.integer64("select received from tombstones where entity=?", entity); received != 5 {
+		t.Errorf("CONTROL: an earlier withdrawal, which replaces nothing, stamped %d", received)
+	}
+	directory_delete_event(dir_delete_event(t, entity, peer, host, withdrawn+10))
+	if received := db.integer64("select received from tombstones where entity=?", entity); received < ahead {
+		t.Errorf("THE POINT: a later withdrawal replaced the time and left received %d", received)
+	}
+
+	own := withdrawals_test_entities(t, 1)[0]
+	if received := db.integer64("select received from entries where entity=? and peer=?", own.ID, net_id); received < ahead {
+		t.Errorf("THE POINT: this host's own row was laid with received %d, behind %d", received, ahead)
+	}
+}
+
+// TestDirectoryWritesThatFailEndNothing is #194: directory.db writes on the
+// manager's paths are logged, not raised, so one that cannot be written
+// leaves the directory not updated rather than the server ended.
+func TestDirectoryWritesThatFailEndNothing(t *testing.T) {
+	setup_directory_test(t)
+	entity, _ := new_entity_keys(t)
+	db := db_open("db/directory.db")
+	db.exec("drop table entries")
+	db.exec("drop table tombstones")
+	for name, write := range map[string]func(){
+		"directory_create":      func() { directory_create(&Entity{ID: entity}) },
+		"directory_sweep":       directory_sweep,
+		"directory_forget_peer": func() { directory_forget_peer(directory_test_peer(1)) },
+	} {
+		func() {
+			defer func() {
+				if fault := recover(); fault != nil {
+					t.Errorf("THE POINT: %s raised on a directory.db it cannot write: %v", name, fault)
+				}
+			}()
+			write()
+		}()
+	}
+}
+
+// TestDirectoryUpgradeOrdersAndDropsWhatTheGateRefuses: db_upgrade_51 gives an
+// existing row the earliest created of its entity as first-seen, no later than
+// now, and drops the rows entry_store now refuses (#209, #230).
+func TestDirectoryUpgradeOrdersAndDropsWhatTheGateRefuses(t *testing.T) {
+	test_bare_directory(t)
+	directory := db_open("db/directory.db")
+	directory.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	signature := strings.Repeat("S", 88)
+	insert := func(entity, peer string, created int64, message string) {
+		directory.exec("insert into entries (entity, peer, name, class, created, seen, message, expires, signature) values (?, ?, 'n', 'person', ?, ?, ?, ?, ?)", entity, peer, created, now(), message, i64toa(now()+60), signature)
+	}
+	insert("kept", directory_test_peer(1), 50, "m1")
+	insert("kept", directory_test_peer(2), 20, "m2")
+	insert("ahead", directory_test_peer(1), now()+9999, "m3")
+	insert("bad", "not-a-peer", 20, "m4")
+	insert("long", directory_test_peer(1), 20, strings.Repeat("m", 65))
+	db_upgrade_51()
+	if n := directory.integer("select count(*) from entries where entity in ('bad', 'long')"); n != 0 {
+		t.Errorf("THE POINT: %d rows the gate refuses were kept", n)
+	}
+	if n := directory.integer("select count(*) from entries where first=20 and entity='kept'"); n != 2 {
+		t.Errorf("THE POINT: %d of the entity's rows took its earliest created as first-seen", n)
+	}
+	if first := directory.integer64("select first from entries where entity='ahead'"); first > now() {
+		t.Errorf("a created ahead of now became first-seen %d", first)
+	}
+}
+
+// TestDirectoryUpgradeAddsReceivedAndCursors is #2345: db_upgrade_53 gives an
+// existing directory.db's rows and withdrawals received, indexed in a sync
+// answer's order, keeping what is held at 0, which a requester asking from no
+// cursor is served; it lays the cursors, and run again it changes nothing.
+func TestDirectoryUpgradeAddsReceivedAndCursors(t *testing.T) {
+	test_bare_directory(t)
+	directory := db_open("db/directory.db")
+	// directory.db as schema 52 left it.
+	directory.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', first integer not null default 0, primary key ( entity, peer ) )")
+	directory.exec("create table tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, primary key ( entity, peer ) )")
+	directory.exec("create index tombstones_time on tombstones( time )")
+	directory.exec(withdrawals_schema)
+	held, gone := test_entity_id('h'), test_entity_id('g')
+	directory.exec("insert into entries (entity, peer, name, class, created, seen) values (?, ?, 'n', 'person', 1, ?)", held, directory_test_peer(1), now())
+	directory.exec("insert into tombstones (entity, peer, time, attestation) values (?, ?, ?, 'a')", gone, directory_test_peer(1), now())
+
+	db_upgrade_53()
+	for _, table := range []string{"entries", "tombstones"} {
+		if !versioning_column(directory, table, "received") {
+			t.Errorf("THE POINT: %s did not gain received", table)
+		}
+		if !versioning_has(directory, table+"_received") {
+			t.Errorf("THE POINT: received on %s is not indexed", table)
+		}
+	}
+	if !versioning_has(directory, "cursors") {
+		t.Error("THE POINT: the cursors were not laid")
+	}
+	if n := directory.integer("select count(*) from entries where entity=? and received=0", held); n != 1 {
+		t.Error("CONTROL: the row held was not kept at received 0")
+	}
+	if n := directory.integer("select count(*) from tombstones where entity=? and received=0", gone); n != 1 {
+		t.Error("CONTROL: the withdrawal held was not kept at received 0")
+	}
+
+	var served bytes.Buffer
+	directory_sync_answer(stream_rw(nil, remote_buffer{&served}), directory, 0, 0)
+	items := directory_sync_test_items(served.Bytes())
+	if _, found := directory_sync_test_find(items, held, false); !found {
+		t.Error("THE POINT: a row held before the step was not served to a requester asking from no cursor")
+	}
+	if _, found := directory_sync_test_find(items, gone, true); !found {
+		t.Error("THE POINT: a withdrawal held before the step was not served to a requester asking from no cursor")
+	}
+
+	before := versioning_schema(directory)
+	func() {
+		defer func() {
+			if failure := recover(); failure != nil {
+				t.Errorf("THE POINT: run again, the step failed: %v", failure)
+			}
+		}()
+		db_upgrade_53()
+	}()
+	if after := versioning_schema(directory); after != before {
+		t.Errorf("THE POINT: run again, the step changed the schema:\n--- before\n%s--- after\n%s", before, after)
+	}
+}
+
+// TestDirectoryStreamProtocolsOnlyOnAStream is #199: sync and push entered
+// from pubsub are refused before their handlers run, so a flood of them
+// charges no relaying neighbour's limits.
+func TestDirectoryStreamProtocolsOnlyOnAStream(t *testing.T) {
+	setup_directory_test(t)
+	for _, event := range []string{"sync", "push"} {
+		limiter := map[string]*rate_limiter{"sync": rate_limit_directory_sync, "push": rate_limit_directory_push}[event]
+		limiter.reset("relay")
+		pubsub_receive(&Announcement{ID: uid(), Service: "directory", Event: event, Expires: i64toa(now() + pubsub_expires_ttl), Content: map[string]any{"start": "0"}}, "relay", "")
+		limiter.lock.Lock()
+		charged := limiter.entries["relay"] != nil
+		limiter.lock.Unlock()
+		if charged {
+			t.Errorf("THE POINT: directory/%s from pubsub charged the relaying neighbour", event)
+		}
+		limiter.reset("relay")
 	}
 }

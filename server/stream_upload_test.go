@@ -438,6 +438,55 @@ func TestPipeLoopGivesWayOnlyAtAStandstill(t *testing.T) {
 	}
 }
 
+// TestPipeReadAfterATimeoutLosesNothing: a read with a deadline waited in a
+// goroutine reading into the caller's buffer, and one that timed out left that
+// goroutine to take the next write into a buffer the caller had moved on from.
+// On a self-loop a polling s.read(timeout=...) then lost the next segment.
+func TestPipeReadAfterATimeoutLosesNothing(t *testing.T) {
+	r, w := io.Pipe()
+	defer w.Close()
+	reader := &pipe_reader{PipeReader: r}
+
+	buffer := make([]byte, 64)
+	reader.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if n, err := reader.Read(buffer); !errors.Is(err, os.ErrDeadlineExceeded) || n != 0 {
+		t.Fatalf("CONTROL: a read with nothing written answered %d, %v; want the deadline", n, err)
+	}
+
+	go w.Write([]byte("segment one"))
+	reader.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := reader.Read(buffer)
+	if err != nil || string(buffer[:n]) != "segment one" {
+		t.Fatalf("THE POINT: the read after a timeout answered %q, %v; the timed-out read took the segment", buffer[:n], err)
+	}
+
+	// A segment longer than the buffer of the read that took it is kept for
+	// the next read, whatever its deadline.
+	reader.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	small := make([]byte, 4)
+	if _, err := reader.Read(small); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("CONTROL: a read with nothing written answered %v", err)
+	}
+	go w.Write([]byte("abcdefgh"))
+	reader.SetReadDeadline(time.Time{})
+	var got []byte
+	for len(got) < 8 {
+		n, err := reader.Read(small)
+		if err != nil {
+			t.Fatalf("reading the long segment: %v after %q", err, got)
+		}
+		got = append(got, small[:n]...)
+	}
+	if string(got) != "abcdefgh" {
+		t.Errorf("read %q, want the whole segment in order", got)
+	}
+
+	w.Close()
+	if _, err := reader.Read(buffer); err != io.EOF {
+		t.Errorf("a read after the writer closed answered %v, want EOF", err)
+	}
+}
+
 // TestWriteUploadStreamsTheWholePart is #62: market read an upload through
 // a.file, which answers None above file_inline_maximum, so a digital good over
 // 32 MB could not be sold though the Comptroller takes 100 MB. write.upload

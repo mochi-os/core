@@ -88,6 +88,24 @@ func TestFileCopy(t *testing.T) {
 		t.Errorf("source gone after copy: %v", err)
 	}
 
+	// A copy onto its own source leaves it whole: the destination was opened
+	// truncating before the source was read, emptying the file.
+	if value, err := copy("source.txt", "source.txt"); err != nil {
+		t.Errorf("a copy onto its own source failed: %v", err)
+	} else if n, _ := sl.AsInt32(value); n != len(content) {
+		t.Errorf("a copy onto its own source copied %v bytes, want %d", value, len(content))
+	}
+	if same, _ := os.ReadFile(base + "/source.txt"); string(same) != string(content) {
+		t.Errorf("THE POINT: a copy onto its own source left %q, want %q", same, content)
+	}
+	if entries, _ := os.ReadDir(base); len(entries) != 2 {
+		var names []string
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Errorf("the copies left %v behind, want only source.txt and nested", names)
+	}
+
 	if _, err := copy("missing.txt", "out.txt"); err == nil {
 		t.Error("copying a missing file returned no error")
 	}
@@ -172,6 +190,51 @@ func TestCacheCopy(t *testing.T) {
 	}
 	if value != sl.None {
 		t.Errorf("miss = %v, want None", value)
+	}
+}
+
+// TestFileRemainingFollowsTheQuota is #2212: mochi.file.remaining answers the
+// room left under the quota, counted as writes are checked, so an import can
+// refuse an archive that will not fit before staging any of it.
+func TestFileRemainingFollowsTheQuota(t *testing.T) {
+	base, thread, _, _ := storage_test_environment(t, 20000)
+	if err := os.WriteFile(filepath.Join(base, "held"), make([]byte, 12000), 0644); err != nil {
+		t.Fatal(err)
+	}
+	value, err := api_file_remaining(thread, sl.NewBuiltin("mochi.file.remaining", api_file_remaining), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if remaining, _ := sl.AsInt32(value); remaining != 8000 {
+		t.Errorf("THE POINT: %v bytes remaining under a quota of 20000 with 12000 held, want 8000", value)
+	}
+}
+
+// TestCacheCopyRefusedByTheQuotaAnswersFalse is #239: a copy the storage
+// quota refuses answers False rather than raising, which Starlark cannot
+// catch: an attachment adopted inside an event handler aborted the handler
+// after its row was written. The cache entry is left where it is.
+func TestCacheCopyRefusedByTheQuotaAnswersFalse(t *testing.T) {
+	base, thread, _, _ := storage_test_environment(t, 8)
+	original := cache_dir
+	cache_dir = t.TempDir()
+	t.Cleanup(func() { cache_dir = original })
+	entry := filepath.Join(cache_dir, "apps", "testuser", "files")
+	if err := os.MkdirAll(entry, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry+"/remote", []byte("PULLED-BYTES"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	value, err := api_cache_copy(thread, sl.NewBuiltin("mochi.cache.copy", nil), sl.Tuple{sl.String("remote"), sl.String("kept.bin")}, nil)
+	if err != nil || value != sl.False {
+		t.Errorf("THE POINT: a copy past the quota answered %v, %v; want False", value, err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "kept.bin")); !os.IsNotExist(err) {
+		t.Errorf("a refused copy landed: %v", err)
+	}
+	if _, err := os.Stat(entry + "/remote"); err != nil {
+		t.Errorf("the cache entry went with the refused copy: %v", err)
 	}
 }
 
@@ -621,6 +684,64 @@ func TestDirSize(t *testing.T) {
 	}
 }
 
+// TestDirSizePassesOverVanishingFiles: a file removed between the walk listing
+// its directory and reading it failed the walk, and with it the write that
+// asked for the figure. Files come and go in a user's tree all the time (a
+// database's -wal and -shm, renamed temporaries), so the walk must pass over
+// one that has gone, while an error that is not a vanished file still fails.
+func TestDirSizePassesOverVanishingFiles(t *testing.T) {
+	directory := t.TempDir()
+	churn := filepath.Join(directory, "churn")
+	if err := os.MkdirAll(churn, 0755); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			path := filepath.Join(churn, fmt.Sprintf("file-%d", i%64))
+			os.WriteFile(path, []byte("wal"), 0644)
+			os.Remove(path)
+		}
+	}()
+	failures := 0
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := dir_size(directory); err != nil {
+			failures++
+		}
+	}
+	close(stop)
+	<-done
+	if failures > 0 {
+		t.Errorf("THE POINT: %d walks failed on a file that vanished while they ran", failures)
+	}
+
+	if size, err := dir_size(filepath.Join(directory, "absent")); err != nil || size != 0 {
+		t.Errorf("a directory that is not there measured %d, %v; it holds nothing", size, err)
+	}
+
+	if os.Geteuid() != 0 {
+		closed := filepath.Join(directory, "closed")
+		if err := os.MkdirAll(filepath.Join(closed, "inner"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(closed, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(closed, 0755)
+		if _, err := dir_size(directory); err == nil {
+			t.Error("a directory that cannot be read was measured as empty; only a vanished file is passed over")
+		}
+	}
+}
+
 // Test file storage limit is 10GB per user
 func TestFileStorageLimitConstant(t *testing.T) {
 	expected_limit := int64(10 * 1024 * 1024 * 1024)
@@ -871,6 +992,50 @@ func TestCacheCleanup(t *testing.T) {
 	}
 	if file_exists(nested) {
 		t.Error("cache_cleanup kept an old file named as the marker below the cache directory's top")
+	}
+}
+
+// TestCacheCleanupAgesEntriesByLastUse: cache_used marks a read in the access
+// time and keeps the modification time as the time of writing, but the sweep
+// compared the modification time, so an entry read daily was thrown away a
+// week after it was written. The upload spool, which nothing marks, still
+// ages from its write.
+func TestCacheCleanupAgesEntriesByLastUse(t *testing.T) {
+	original := cache_dir
+	cache_dir = t.TempDir()
+	defer func() { cache_dir = original }()
+
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	read := filepath.Join(cache_dir, "apps", "u1", "feeds", "thumbnail")
+	unread := filepath.Join(cache_dir, "apps", "u1", "feeds", "unread")
+	spool := filepath.Join(cache_dir, "tmp", "upload")
+	for _, path := range []string{read, unread, spool} {
+		if err := file_write(path, []byte("bytes")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache_used(read)
+	if os.Chtimes(spool, time.Now(), old) != nil {
+		t.Fatal("setting the spool's access time")
+	}
+	information, err := os.Stat(read)
+	if err != nil || !file_accessed(information).After(old.Add(time.Hour)) {
+		t.Skip("this file system does not record access times")
+	}
+
+	cache_cleanup()
+
+	if !file_exists(read) {
+		t.Error("THE POINT: an entry written eight days ago and read today was removed")
+	}
+	if file_exists(unread) {
+		t.Error("an entry unused for eight days was kept")
+	}
+	if file_exists(spool) {
+		t.Error("an upload spool file written eight days ago was kept because something read it")
 	}
 }
 

@@ -17,21 +17,16 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
 )
-
-// Allowed push service base URLs (whitelist)
-var webpush_allowed = []string{
-	"https://fcm.googleapis.com/",
-	"https://updates.push.services.mozilla.com/",
-	"https://web.push.apple.com/",
-}
 
 // webpush_endpoint_redact reduces a push endpoint to a non-secret identifier
 // for logging: the path carries a per-subscription bearer token, so the log
@@ -142,9 +137,31 @@ var webpush_public string
 var webpush_private string
 var webpush_once sync.Once
 
-// webpush_ensure initializes VAPID keys on first use
+// webpush_subject is the contact a push service reaches this server's operator
+// at, the VAPID "sub" claim (RFC 8292 section 2.1): the administrator's address
+// ([email] admin), else the server's own domain. A push service may refuse an
+// unreachable subject, and a 403 retires a subscription, so the placeholder is
+// left only to a server that names neither. webpush-go writes "mailto:" before
+// anything that is not an https address, so an address is given bare: the
+// literal "mailto:webpush@localhost" every send used went out as
+// "mailto:mailto:webpush@localhost".
+var webpush_subject string
+
+// webpush_contact builds webpush_subject from the configuration.
+func webpush_contact() string {
+	if admin := strings.TrimSpace(ini_string("email", "admin", "")); admin != "" && email_valid(admin) {
+		return admin
+	}
+	if domain := server_domain(); domain != "" {
+		return "https://" + domain
+	}
+	return "webpush@localhost"
+}
+
+// webpush_ensure initializes VAPID keys and the contact on first use
 func webpush_ensure() {
 	webpush_once.Do(func() {
+		webpush_subject = webpush_contact()
 		webpush_public = setting_get("webpush_public", "")
 		webpush_private = setting_get("webpush_private", "")
 
@@ -162,10 +179,59 @@ func webpush_ensure() {
 	})
 }
 
+// webpush_send posts one payload to a subscription, sealed to its keys and
+// signed with this server's VAPID key and contact, and answers the push
+// service's status; 0 with the error when the payload could not be sealed or
+// no answer came. Every Web Push this server sends - a browser's, a
+// UnifiedPush distributor's, and the tests of both - goes through here, so
+// they cannot drift apart again.
+func webpush_send(endpoint, auth, p256dh string, payload []byte, ttl int) (int, error) {
+	webpush_ensure()
+	if webpush_public == "" || webpush_private == "" {
+		return 0, errors.New("no VAPID keys")
+	}
+	sub := webpush.Subscription{Endpoint: endpoint, Keys: webpush.Keys{Auth: auth, P256dh: p256dh}}
+	resp, err := webpush.SendNotification(payload, &sub, &webpush.Options{
+		// Without an explicit client, webpush-go falls back to a bare
+		// http.Client with no timeout; a hanging push endpoint then blocks the
+		// notifications commit hook until the Starlark execution cap kills it.
+		HTTPClient:      account_client(15 * time.Second),
+		Subscriber:      webpush_subject,
+		VAPIDPublicKey:  webpush_public,
+		VAPIDPrivateKey: webpush_private,
+		TTL:             ttl,
+	})
+	if err != nil {
+		return 0, err
+	}
+	resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+// webpush_outcome is webpush_send's answer in delivery's terms. success is a
+// 201. retire is a subscription that can never deliver: one the push service
+// says is gone (404, 410), or one it refuses the credentials this server signs
+// with for (403, RFC 8292) - most often made against another key, as when the
+// keys were made again or the account came from another server, which no retry
+// changes; the device subscribes afresh when push is next turned on. refused is
+// this payload never fitting (one record holds no more, or the service answers
+// 413): dropped, not retried, the subscription kept.
+func webpush_outcome(status int, err error) (success, retire, refused bool) {
+	if errors.Is(err, webpush.ErrMaxPadExceeded) {
+		return false, false, true
+	}
+	if err != nil {
+		return false, false, false
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return false, false, true
+	}
+	return status == http.StatusCreated, webpush_gone(status) || status == http.StatusForbidden, false
+}
+
 // Starlark API
 var api_webpush = sls.FromStringDict(sl.String("mochi.webpush"), sl.StringDict{
-	"key":  sl.NewBuiltin("mochi.webpush.key", api_webpush_key),
-	"send": sl.NewBuiltin("mochi.webpush.send", api_webpush_send),
+	"key": sl.NewBuiltin("mochi.webpush.key", api_webpush_key),
 })
 
 // mochi.webpush.key() -> string: Get VAPID public key for browser subscription
@@ -173,118 +239,6 @@ func api_webpush_key(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	webpush_ensure()
 	return sl.String(webpush_public), nil
 }
-
-// mochi.webpush.send(endpoint, auth, p256dh, payload, event_id="...") -> bool: Send push notification.
-//
-// `event_id` dedups against a per-user webpush_delivered(endpoint, event_id)
-// row, so a notification emitted more than once produces one delivery per
-// subscription. A small concurrent-emit race is accepted; the cost is a
-// duplicate push.
-func api_webpush_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	// Check webpush/send permission
-	if err := require_permission(t, fn, "webpush/send"); err != nil {
-		return sl_error(fn, "%v", err)
-	}
-
-	var endpoint, auth, p256dh, payload, event_id string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs,
-		"endpoint", &endpoint,
-		"auth", &auth,
-		"p256dh", &p256dh,
-		"payload", &payload,
-		"event_id?", &event_id,
-	); err != nil {
-		return nil, err
-	}
-
-	webpush_ensure()
-
-	// Check VAPID keys are available
-	if webpush_public == "" || webpush_private == "" {
-		return sl.Bool(false), nil
-	}
-
-	// Validate endpoint is a known push service (whitelist)
-	valid := false
-	for _, base := range webpush_allowed {
-		if strings.HasPrefix(endpoint, base) {
-			valid = true
-			break
-		}
-	}
-	if !valid {
-		return sl.Bool(false), nil
-	}
-
-	// Dedup gate. We only consult the table when event_id is supplied
-	// and a user is on the thread; otherwise behave as before.
-	user := principal_caller(t)
-	if event_id != "" && user != nil {
-		if webpush_already_delivered(user, endpoint, event_id) {
-			debug("webpush dedup: event_id=%q endpoint=%q already delivered", event_id, webpush_endpoint_redact(endpoint))
-			return sl.Bool(true), nil
-		}
-	}
-
-	sub := webpush.Subscription{
-		Endpoint: endpoint,
-		Keys: webpush.Keys{
-			Auth:   auth,
-			P256dh: p256dh,
-		},
-	}
-
-	resp, err := webpush.SendNotification([]byte(payload), &sub, &webpush.Options{
-		Subscriber:      "mailto:webpush@localhost",
-		VAPIDPublicKey:  webpush_public,
-		VAPIDPrivateKey: webpush_private,
-		TTL:             86400,
-	})
-
-	if err != nil {
-		return sl.Bool(false), nil
-	}
-	resp.Body.Close()
-
-	ok := resp.StatusCode == 201
-	if ok && event_id != "" && user != nil {
-		webpush_mark_delivered(user, endpoint, event_id)
-	}
-
-	// 201 = success, 404/410 = subscription expired
-	return sl.Bool(ok), nil
-}
-
-// webpush_already_delivered consults the per-user webpush_delivered
-// table. Returns true when an earlier call already recorded a delivery
-// for this (endpoint, event_id) in the TTL window.
-func webpush_already_delivered(u *User, endpoint, event_id string) bool {
-	db := webpush_dedup_db(u)
-	defer db.close()
-	exists, _ := db.exists("select 1 from webpush_delivered where endpoint=? and event_id=? and ts > ?", endpoint, event_id, now()-webpush_dedup_ttl)
-	return exists
-}
-
-// webpush_mark_delivered records (endpoint, event_id) as delivered now and
-// opportunistically prunes stale rows.
-func webpush_mark_delivered(u *User, endpoint, event_id string) {
-	ts := now()
-	db := webpush_dedup_db(u)
-	defer db.close()
-	db.exec("insert or ignore into webpush_delivered (endpoint, event_id, ts) values (?, ?, ?)", endpoint, event_id, ts)
-	db.exec("delete from webpush_delivered where ts < ?", ts-webpush_dedup_ttl)
-}
-
-// webpush_dedup_db opens the per-user notifications DB, which holds the
-// webpush_delivered table its versioned steps lay (notifications_upgrade_1).
-func webpush_dedup_db(u *User) *DB {
-	return db_user(u, "notifications") // handle-ok: returned to the caller, which closes it
-}
-
-// Dedup TTL — long enough that a retry or a restart still sees the previous
-// delivery, short enough that a stale subscription reusing an event_id a day
-// later is not blocked.
-const webpush_dedup_ttl int64 = 24 * 3600
 
 // webpush_service_worker serves the push notification service worker
 func webpush_service_worker(c *gin.Context) {

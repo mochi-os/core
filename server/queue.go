@@ -1499,18 +1499,27 @@ func queue_error_dispatch_real(q *QueueEntry, code, reason string) {
 	}
 	var detail func() map[string]any
 	if code == error_code_message_unknown || code == error_code_message_timeout {
-		to := q.ToEntity
+		to, from := q.ToEntity, q.FromEntity
 		detail = func() map[string]any {
-			if _, ok := entity_local(to); !ok {
-				// The ownership check itself failed; "unknown" must not
-				// read as "gone" — locations == 0 tells apps the entity
-				// has no host left (feeds deletes the subscriber on it).
-				return map[string]any{"locations": int64(1)}
-			}
-			return map[string]any{"locations": int64(len(entity_peers(to)))}
+			return map[string]any{"locations": queue_locations(from, to)}
 		}
 	}
 	error_dispatch(user, app, code, reason, q.Service, q.ToEntity, original, detail)
+}
+
+// queue_locations is how many hosts are known for to, for a message from
+// sent: the detail apps read on a timeout, where 0 tells them the entity has
+// no host left (feeds deletes the subscriber on it, chat the member). Counted
+// on the routes delivery itself uses - the public directory and the sender's
+// learned rows, which alone place a private entity - so 0 means no host known
+// by any means: on the public directory alone a private member read as gone
+// after a week offline. An ownership check that failed answers 1, since
+// "unknown" must not read as "gone".
+func queue_locations(from, to string) int64 {
+	if _, ok := entity_local(to); !ok {
+		return 1
+	}
+	return int64(len(entity_peers_for(from, to)))
 }
 
 // queue_sending claims a pending row for a send about to be made, marking it

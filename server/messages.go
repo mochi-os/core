@@ -569,9 +569,9 @@ func (w *message_waiting) write(bound time.Duration) error {
 	return nil
 }
 
-// prepare gives m its id and answers its encoded content.
+// prepare gives m its id and answers its encoded content. A target set on m
+// (mochi.message.send.peer) pins it there (message_waiting.write).
 func (m *Message) prepare() []byte {
-	m.target = ""
 	if m.ID == "" {
 		m.ID = uid()
 	}
@@ -905,7 +905,29 @@ func api_message_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if len(args) < 1 || len(args) > 3 {
 		return sl_error(fn, "syntax: <headers: dictionary>, [content: dictionary], [data: bytes]")
 	}
+	return message_send(t, fn, "message.send", "", args, kwargs)
+}
 
+// mochi.message.send.peer(peer, headers, content?, data?, expires=seconds) -> None: Send a Net message to a specific peer
+func api_message_send_peer(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) < 2 || len(args) > 4 {
+		return sl_error(fn, "syntax: <peer: string>, <headers: dictionary>, [content: dictionary], [data: bytes]")
+	}
+
+	peer, ok := sl.AsString(args[0])
+	if !ok || !valid(peer, "peer") {
+		// Unvalidated, this became a queue row that can never deliver and is
+		// retried on the backoff schedule for the life of the row.
+		return sl_error(fn, "peer not specified or invalid")
+	}
+	return message_send(t, fn, "message.send.peer", peer, args[1:], kwargs)
+}
+
+// message_send is mochi.message.send and mochi.message.send.peer, named name
+// in the log: one path, so the two cannot drift. peer pins the message to
+// that peer, "" routes it to the peers hosting its recipient; either way it is
+// queued as below, and a queue that cannot take it is never raised to the app.
+func message_send(t *sl.Thread, fn *sl.Builtin, name string, peer string, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	// Rate limit by app ID
 	app, _ := t.Local("app").(*App)
 	if app != nil && !rate_limit_net_send.allow(app.id) {
@@ -926,7 +948,7 @@ func api_message_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl_error(fn, "no user")
 	}
 
-	from_valid, err := sender_check(t, user, headers["from"], "message.send")
+	from_valid, err := sender_check(t, user, headers["from"], name)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
@@ -947,6 +969,7 @@ func api_message_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 
 	m := message(headers["from"], headers["to"], headers["service"], headers["event"])
+	m.target = peer
 
 	if app != nil {
 		m.FromApp = app.id
@@ -999,89 +1022,5 @@ func api_message_send(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		return sl.None, nil
 	}
 	m.send_later()
-	return sl.None, nil
-}
-
-// mochi.message.send.peer(peer, headers, content?, data?, expires=seconds) -> None: Send a Net message to a specific peer
-func api_message_send_peer(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if len(args) < 2 || len(args) > 4 {
-		return sl_error(fn, "syntax: <peer: string>, <headers: dictionary>, [content: dictionary], [data: bytes]")
-	}
-
-	peer, ok := sl.AsString(args[0])
-	if !ok || !valid(peer, "peer") {
-		// Unvalidated, this became a queue row that can never deliver and is
-		// retried on the backoff schedule for the life of the row.
-		return sl_error(fn, "peer not specified or invalid")
-	}
-
-	// Rate limit by app ID
-	app, _ := t.Local("app").(*App)
-	if app != nil && !rate_limit_net_send.allow(app.id) {
-		return sl_error(fn, rate_limit_refuse(rate_limit_net_send, app.id, "messages per second"))
-	}
-
-	headers := sl_decode_strings(args[1])
-	if headers == nil {
-		return sl_error(fn, "headers not specified or invalid")
-	}
-
-	user := principal_caller(t)
-	if user == nil {
-		user = principal_owner(t)
-	}
-	if user == nil {
-		return sl_error(fn, "no user")
-	}
-
-	from_valid, err := sender_check(t, user, headers["from"], "message.send.peer")
-	if err != nil {
-		return sl_error(fn, "%v", err)
-	}
-	if !from_valid {
-		return sl_error(fn, "invalid from header")
-	}
-
-	if !valid(headers["to"], "entity") {
-		return sl_error(fn, "invalid to header")
-	}
-
-	if !valid(headers["service"], "constant") {
-		return sl_error(fn, "invalid service header")
-	}
-
-	if !valid(headers["event"], "constant") {
-		return sl_error(fn, "invalid event header")
-	}
-
-	m := message(headers["from"], headers["to"], headers["service"], headers["event"])
-
-	if app != nil {
-		m.FromApp = app.id
-		m.Services = app_services(app, user)
-	}
-
-	if len(args) > 2 {
-		if content, ok := sl_decode(args[2]).(map[string]any); ok {
-			m.content = content
-		}
-	}
-
-	if len(args) > 3 {
-		m.add(sl_decode(args[3]))
-	}
-
-	// Parse expires kwarg (seconds from now)
-	for _, kw := range kwargs {
-		if string(kw[0].(sl.String)) == "expires" {
-			if v, ok := kw[1].(sl.Int); ok {
-				m.expires = now() + v.BigInt().Int64()
-			}
-		}
-	}
-
-	if err := m.send_peer(peer); err != nil {
-		return sl_error(fn, "unable to queue message: %v", err)
-	}
 	return sl.None, nil
 }

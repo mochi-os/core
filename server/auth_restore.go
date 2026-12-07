@@ -2455,6 +2455,8 @@ var restore_tables = map[string][]restore_column{
 		{"default", "text", true, "''", 0},
 		{"last_delivered", "integer", true, "0", 0},
 		{"device", "text", true, "''", 0},
+		{"failures", "integer", true, "0", 0},
+		{"login", "text", true, "''", 0},
 	},
 	"keys": {
 		{"account", "text", true, "", 1},

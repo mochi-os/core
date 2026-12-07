@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -1046,6 +1047,7 @@ var api_domain_delegation = sls.FromStringDict(sl.String("mochi.domain.delegatio
 })
 
 var api_domain = sls.FromStringDict(sl.String("mochi.domain"), sl.StringDict{
+	"classes":    sl.NewBuiltin("mochi.domain.classes", api_domain_classes),
 	"register":   sl.NewBuiltin("mochi.domain.register", api_domain_register),
 	"get":        sl.NewBuiltin("mochi.domain.get", api_domain_get),
 	"list":       sl.NewBuiltin("mochi.domain.list", api_domain_list),
@@ -1056,6 +1058,57 @@ var api_domain = sls.FromStringDict(sl.String("mochi.domain"), sl.StringDict{
 	"route":      api_domain_route,
 	"delegation": api_domain_delegation,
 })
+
+// domain_classes is the classes whose entities a page is served for on a
+// domain route, for user: each a class the app handling it for them
+// (class_app_for) declares in its manifest's domains, by name.
+func domain_classes(user *User) []string {
+	declared := map[string]*App{}
+	apps_lock.Lock()
+	for _, a := range apps {
+		av := a.active_locked(user)
+		if av == nil {
+			continue
+		}
+		for _, class := range av.Domains {
+			if slices.Contains(av.Classes, class) {
+				declared[class] = a
+			}
+		}
+	}
+	apps_lock.Unlock()
+	classes := []string{}
+	for class := range declared {
+		handler := class_app_for(user, class)
+		if handler == nil {
+			continue
+		}
+		apps_lock.Lock()
+		av := handler.active_locked(user)
+		served := av != nil && slices.Contains(av.Domains, class) && slices.Contains(av.Classes, class)
+		apps_lock.Unlock()
+		if served {
+			classes = append(classes, class)
+		}
+	}
+	slices.Sort(classes)
+	return classes
+}
+
+// mochi.domain.classes() -> list: The classes whose entities can be routed to on a domain: those the app handling each for the caller declares in its manifest's domains. An entity of another class has its page served by an app that needs class-level actions a domain route cannot reach. Requires domains/read
+func api_domain_classes(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	if len(args) != 0 || len(kwargs) != 0 {
+		return sl_error(fn, "syntax: no arguments")
+	}
+	if err := require_permission(t, fn, "domains/read"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+	return sl_encode(domain_classes(user)), nil
+}
 
 // domain_can_manage checks if a user can manage a domain (admin or has full domain delegation)
 func domain_can_manage(user *User, d *domain) bool {

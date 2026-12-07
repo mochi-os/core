@@ -488,7 +488,7 @@ func TestUserDatabaseIsVersioned(t *testing.T) {
 		t.Error("a new user's user.db was not laid and versioned")
 	}
 	notifications := db_user(&User{UID: "bob"}, "notifications")
-	if !versioning_has(notifications, "email_delivered") || notifications.integer("pragma user_version") != 1 {
+	if !versioning_has(notifications, "email_delivered") || notifications.integer("pragma user_version") != len(db_user_steps["notifications"]) {
 		t.Error("notifications.db was not laid and versioned")
 	}
 }
@@ -683,8 +683,8 @@ func TestRegistersDropKeepsCurrentFiles(t *testing.T) {
 	db.exec("pragma user_version=6")
 	db_purge_prefix(filepath.Join("users", "alice"))
 	db = db_user(alice, "user")
-	if version := db.integer("pragma user_version"); version != 7 {
-		t.Fatalf("CONTROL: user.db is at version %d, want 7", version)
+	if version := db.integer("pragma user_version"); version != len(db_user_steps["user"]) {
+		t.Fatalf("CONTROL: user.db is at version %d, want %d", version, len(db_user_steps["user"]))
 	}
 	if after := versioning_dump(t, db); !slices.Equal(before, after) {
 		t.Errorf("THE POINT: user_upgrade_7 changed a current user.db:\nbefore %q\nafter  %q", before, after)
@@ -999,6 +999,20 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_47.directory", versioning_schema(db_open("db/directory.db")))
 	db_upgrade_48()
 	check("db_upgrade_48.queue", versioning_schema(queue))
+	db_upgrade_49()
+	check("db_upgrade_49.schedule", versioning_schema(jobs))
+	db_upgrade_50()
+	check("db_upgrade_50.queue", versioning_schema(queue))
+	// directory.db's entries as schema 50 left them, for db_upgrade_51 to add
+	// first-seen to.
+	directory := db_open("db/directory.db")
+	directory.exec("create table entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, message text not null default '', expires text not null default '', signature text not null default '', primary key ( entity, peer ) )")
+	db_upgrade_51()
+	check("db_upgrade_51.directory", versioning_schema(directory))
+	db_upgrade_52()
+	check("db_upgrade_52.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_53()
+	check("db_upgrade_53.directory", versioning_schema(directory))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],

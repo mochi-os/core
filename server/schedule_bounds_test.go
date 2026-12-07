@@ -25,7 +25,7 @@ func schedule_bounds_setup(t *testing.T) *sl.Thread {
 	data_dir = t.TempDir()
 	os.MkdirAll(data_dir+"/db", 0755)
 	db := db_open("db/schedule.db")
-	db.exec("create table schedule (id integer primary key, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null)")
+	db.exec("create table schedule (id integer primary key, user text not null, app text not null, due int not null, event text not null, data text not null, interval int not null, created int not null, started int not null default 0)")
 	db.exec("create index schedule_due on schedule(due)")
 
 	thread := &sl.Thread{Name: "test"}
@@ -96,6 +96,73 @@ func TestScheduleAcceptsAnOrdinaryPayload(t *testing.T) {
 	}
 	if n := schedule_db().integer("select count(*) from schedule"); n != 1 {
 		t.Errorf("%d rows stored, want 1", n)
+	}
+}
+
+// schedule_bounds_handlers are the three entry points that store a row.
+var schedule_bounds_handlers = map[string]func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error){
+	"at":    api_schedule_at,
+	"after": api_schedule_after,
+	"every": api_schedule_every,
+}
+
+// TestScheduleRefusesAnInvalidEventName: the name is stored beside the capped
+// payload and looked up as a Starlark global when the row fires, so it is held
+// to what a function name can be. Before, only "" was refused, and the name
+// carried any length into a table outside every storage quota.
+func TestScheduleRefusesAnInvalidEventName(t *testing.T) {
+	thread := schedule_bounds_setup(t)
+	third := map[string]sl.Value{"at": sl.MakeInt64(now() + 3600), "after": sl.MakeInt64(60), "every": sl.MakeInt64(3600)}
+	for name, handler := range schedule_bounds_handlers {
+		fn := sl.NewBuiltin("mochi.schedule."+name, handler)
+		for _, event := range []string{"", strings.Repeat("a", 101), strings.Repeat("a", 1<<20), "event name", "event\n", "event.module"} {
+			if _, err := handler(thread, fn, sl.Tuple{sl.String(event), sl.NewDict(0), third[name]}, nil); err == nil || !strings.Contains(err.Error(), "invalid event name") {
+				t.Errorf("%s accepted the event name %.40q (%v)", name, event, err)
+			}
+		}
+		if _, err := handler(thread, fn, sl.Tuple{sl.String("schedule_" + name), sl.NewDict(0), third[name]}, nil); err != nil {
+			t.Errorf("%s refused an ordinary event name: %v", name, err)
+		}
+	}
+	if n := schedule_db().integer("select count(*) from schedule"); n != len(schedule_bounds_handlers) {
+		t.Errorf("%d rows stored, want only the %d ordinary ones", n, len(schedule_bounds_handlers))
+	}
+}
+
+// TestScheduleRefusesAnOverflowingSpan: now() + delay wrapped for a large
+// delay, so an event asked for the far future came due at once, and an
+// interval that overflowed the claim's arithmetic left a row that no longer
+// scanned. Both are refused past a century; a century itself is accepted.
+func TestScheduleRefusesAnOverflowingSpan(t *testing.T) {
+	thread := schedule_bounds_setup(t)
+	for _, name := range []string{"after", "every"} {
+		handler := schedule_bounds_handlers[name]
+		fn := sl.NewBuiltin("mochi.schedule."+name, handler)
+		for _, span := range []int64{schedule_ceiling + 1, 1 << 62, 1<<63 - 1} {
+			if _, err := handler(thread, fn, sl.Tuple{sl.String("schedule_far"), sl.NewDict(0), sl.MakeInt64(span)}, nil); err == nil {
+				t.Errorf("%s accepted a span of %d seconds", name, span)
+			}
+		}
+		if _, err := handler(thread, fn, sl.Tuple{sl.String("schedule_far"), sl.NewDict(0), sl.MakeInt64(schedule_ceiling)}, nil); err != nil {
+			t.Errorf("%s refused a century: %v", name, err)
+		}
+	}
+	if n := schedule_db().integer("select count(*) from schedule where due<=?", now()+schedule_ceiling-60); n != 0 {
+		t.Errorf("%d rows fall due within a century of now; a far-future span wrapped", n)
+	}
+	if _, err := schedule_create("u-schedule", "scheduler", now(), "schedule_far", "{}", 1<<63-1); err == nil {
+		t.Error("schedule_create stored an interval past the ceiling")
+	}
+}
+
+// TestScheduleListReportsAFailedRead: the read's error was dropped, so one row
+// that did not scan made the app's whole mochi.schedule.list() answer empty.
+func TestScheduleListReportsAFailedRead(t *testing.T) {
+	thread := schedule_bounds_setup(t)
+	schedule_db().exec("insert into schedule (user, app, due, event, data, interval, created) values ('u-schedule', 'scheduler', 'not a time', 'schedule_broken', '{}', 0, 0)")
+	fn := sl.NewBuiltin("mochi.schedule.list", api_schedule_list)
+	if value, err := api_schedule_list(thread, fn, nil, nil); err == nil {
+		t.Errorf("mochi.schedule.list answered %v over a row that does not scan; the app is told it has no events", value)
 	}
 }
 

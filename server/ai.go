@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -167,6 +168,38 @@ func api_ai_prompt(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tupl
 	return sl_encode(map[string]any{"status": result.status, "text": result.text}), nil
 }
 
+// ai_public is each provider's API, which every server asks.
+var ai_public = map[string]string{
+	"claude": "https://api.anthropic.com/v1/messages",
+	"openai": "https://api.openai.com/v1/chat/completions",
+}
+
+// ai_endpoints is where each provider's calls go: its API, or the stand-in
+// ai_configure names.
+var ai_endpoints = ai_public
+
+// ai_configure reads the stand-in a development server asks in the AI
+// providers' place, [development] ai: a base address under which a test run
+// answers each provider's own path in that provider's shape, so a run spends
+// no key and asks no provider. A server that sets nothing asks the providers.
+// Called once at startup, after the configuration file is loaded.
+func ai_configure() {
+	base := strings.TrimRight(ini_string("development", "ai", ""), "/")
+	if base == "" {
+		ai_endpoints = ai_public
+		return
+	}
+	endpoints := map[string]string{}
+	for provider, address := range ai_public {
+		parsed, err := url.Parse(address)
+		if err != nil {
+			continue
+		}
+		endpoints[provider] = base + parsed.Path
+	}
+	ai_endpoints = endpoints
+}
+
 // ai_call sends the prompt to the account's provider. An unknown provider
 // answers status 0, the same as a missing account. A variable so a test can
 // stand in for the provider without reaching the network.
@@ -184,7 +217,7 @@ var ai_call = func(provider, api_key, model, prompt string, tokens int) ai_resul
 func ai_call_claude(api_key, model, prompt string, tokens int) ai_result {
 	payload, _ := json.Marshal(ai_claude_request(model, prompt, tokens))
 
-	req, err := http.NewRequest("POST", "https://api.anthropic.com/v1/messages", bytes.NewReader(payload))
+	req, err := http.NewRequest("POST", ai_endpoints["claude"], bytes.NewReader(payload))
 	if err != nil {
 		return ai_result{status: 500, text: ""}
 	}
@@ -277,7 +310,7 @@ func ai_call_openai(api_key, model, prompt string, tokens int) ai_result {
 		},
 	})
 
-	req, err := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewReader(payload))
+	req, err := http.NewRequest("POST", ai_endpoints["openai"], bytes.NewReader(payload))
 	if err != nil {
 		return ai_result{status: 500, text: ""}
 	}

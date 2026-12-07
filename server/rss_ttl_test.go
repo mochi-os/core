@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,8 +122,118 @@ func TestRssFetchDoesNotCopyTheBody(t *testing.T) {
 	if !strings.Contains(source, "parser.Parse(bytes.NewReader(body))") {
 		t.Error("gofeed is not fed from a reader over the bytes already held")
 	}
-	if !strings.Contains(source, "io.LimitReader(r.Body, rss_maximum)") {
+	if !strings.Contains(source, "io.LimitReader(r.Body, rss_maximum+1)") {
 		t.Error("the feed read is not bounded by rss_maximum")
+	}
+}
+
+// TestRssFetchRefusesAnOversizedFeed: a document past rss_maximum is a failed
+// fetch, not a truncated one parsed as if whole, and one at the bound is read.
+func TestRssFetchRefusesAnOversizedFeed(t *testing.T) {
+	if rss_maximum > 16*1024*1024 {
+		t.Errorf("rss_maximum is %d bytes; one poll holds several times that, so it must stay at a few megabytes", rss_maximum)
+	}
+	head := `<?xml version="1.0"?><rss version="2.0"><channel><title>Big</title><item><title>First</title><guid>one</guid></item>`
+	tail := `</channel></rss>`
+	size := rss_maximum
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		w.Header().Set("ETag", `"big"`)
+		padding := size - len(head) - len(tail)
+		w.Write([]byte(head + "<!--" + strings.Repeat("x", padding-7) + "-->" + tail))
+	}))
+	defer server.Close()
+
+	previous := url_allow_private
+	url_allow_private = true
+	defer func() { url_allow_private = previous }()
+
+	fetch := func() map[string]any {
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("user", &User{UID: "u1", Username: "user@example.com"})
+		thread.SetLocal("app", &App{id: "feeds", internal: &AppVersion{}})
+		value, err := api_rss_fetch(thread, sl.NewBuiltin("mochi.rss.fetch", nil), sl.Tuple{sl.String(server.URL)}, nil)
+		if err != nil {
+			t.Fatalf("api_rss_fetch: %v", err)
+		}
+		result, _ := sl_decode(value).(map[string]any)
+		return result
+	}
+
+	whole := fetch()
+	if items, _ := whole["items"].([]any); len(items) != 1 {
+		t.Fatalf("a feed of exactly rss_maximum bytes gave %d items, want 1", len(items))
+	}
+
+	size = rss_maximum + 1
+	over := fetch()
+	if status, _ := over["status"].(int64); status != 0 {
+		t.Errorf("status = %v for a feed past the bound, want 0 (a failed fetch)", over["status"])
+	}
+	if items, _ := over["items"].([]any); len(items) != 0 {
+		t.Errorf("a feed past the bound gave %d items, want none", len(items))
+	}
+	if headers, _ := over["headers"].(map[string]any); len(headers) != 0 {
+		t.Errorf("a feed past the bound returned headers %v; a caller would record its validators", headers)
+	}
+}
+
+// TestRssFetchFailsAFeedItCannotRead: a 200 whose body is not a feed, or is
+// cut off, answered its status and validators with no items, so feeds kept
+// the ETag of a feed it never read, and the next conditional fetch answered
+// 304 for content never stored. Each is a failed fetch: status 0, no headers.
+func TestRssFetchFailsAFeedItCannotRead(t *testing.T) {
+	feed := `<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title><item><title>First</title><guid>one</guid></item></channel></rss>`
+	body := feed
+	cut := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		w.Header().Set("ETag", `"seen"`)
+		w.Header().Set("Last-Modified", "Mon, 01 Dec 2026 00:00:00 GMT")
+		if cut {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)+100))
+		}
+		w.Write([]byte(body))
+	}))
+	defer server.Close()
+
+	previous := url_allow_private
+	url_allow_private = true
+	defer func() { url_allow_private = previous }()
+
+	fetch := func() map[string]any {
+		t.Helper()
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("user", &User{UID: "u1", Username: "user@example.com"})
+		thread.SetLocal("app", &App{id: "feeds", internal: &AppVersion{}})
+		value, err := api_rss_fetch(thread, sl.NewBuiltin("mochi.rss.fetch", nil), sl.Tuple{sl.String(server.URL)}, nil)
+		if err != nil {
+			t.Fatalf("api_rss_fetch: %v", err)
+		}
+		result, _ := sl_decode(value).(map[string]any)
+		return result
+	}
+
+	read := fetch()
+	if headers, _ := read["headers"].(map[string]any); read["status"] != int64(200) || headers["Etag"] == nil {
+		t.Fatalf("CONTROL: a feed read whole answered status %v, headers %v", read["status"], read["headers"])
+	}
+	for _, c := range []struct {
+		name string
+		body string
+		cut  bool
+	}{
+		{"a body that is not a feed", "this is not a feed", false},
+		{"a feed cut off", feed, true},
+	} {
+		body, cut = c.body, c.cut
+		result := fetch()
+		if status, _ := result["status"].(int64); status != 0 {
+			t.Errorf("THE POINT: %s answered status %v, want 0 (a failed fetch)", c.name, result["status"])
+		}
+		if headers, _ := result["headers"].(map[string]any); len(headers) != 0 {
+			t.Errorf("THE POINT: %s answered headers %v; feeds would record its validators", c.name, headers)
+		}
 	}
 }
 

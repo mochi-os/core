@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -46,19 +47,28 @@ var api_user_passkey = sls.FromStringDict(sl.String("mochi.user.passkey"), sl.St
 // for the site of the server it is talking to; clients up to 1.19 sign for any
 // site a server hands them, so another server can relay this one's ceremonies
 // through them until they update.
-func webauthn_for_origin(origin string) *webauthn.WebAuthn {
+//
+// Every ceremony gets its instance here, so this is where a host the server
+// does not serve is refused (passkey_host_served): the error is then a
+// Refusal, which the caller answers as the user's refusal and not as a fault.
+func webauthn_for_origin(origin string) (*webauthn.WebAuthn, error) {
 	if origin == "" {
-		return nil
+		return nil, errors.New("webauthn not configured: the request has no origin")
+	}
+
+	host := origin
+	if i := strings.Index(host, "://"); i != -1 {
+		host = host[i+3:]
+	}
+	if !passkey_host_served(host) {
+		return nil, refuse(http.StatusForbidden, "errors.passkey_disabled", nil)
 	}
 
 	// RPID is the registrable domain — the host portion stripped of
 	// scheme and port. The browser will only return credentials whose
 	// stored RPID matches this exact string, so it needs to be stable
 	// across the http/https/port permutations of the same site.
-	domain := origin
-	if i := strings.Index(domain, "://"); i != -1 {
-		domain = domain[i+3:]
-	}
+	domain := host
 	if i := strings.IndexByte(domain, ':'); i != -1 {
 		domain = domain[:i]
 	}
@@ -70,9 +80,55 @@ func webauthn_for_origin(origin string) *webauthn.WebAuthn {
 	})
 	if err != nil {
 		warn("Failed to initialize WebAuthn for %s: %v", origin, err)
-		return nil
+		return nil, fmt.Errorf("webauthn not configured: %w", err)
 	}
-	return instance
+	return instance, nil
+}
+
+// passkey_host_served says whether a passkey ceremony may run for a request
+// to host, as the Host header gives it, port and all. The host is the
+// ceremony's site, and an authenticator signs for whichever site the page
+// asking names: were every host accepted, the next owner of a custom domain
+// that lapsed could point it back at this server, ask the user for that site's
+// passkey on their own page, and hand the assertion on here to sign in as the
+// user. So the server's own domain and the domains it routes are accepted, and
+// loopback, where a development instance is reached and which only the user's
+// own machine serves. A domain is routed as domain_match routes it: verified,
+// or merely registered where the operator has switched verification off. A
+// server with no domain of its own is reached by whatever name its operator
+// gives it, so it refuses no host.
+func passkey_host_served(host string) bool {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if address := net.ParseIP(host); address != nil && address.IsLoopback() {
+		return true
+	}
+	host = domain_normalise(host)
+	if host == "localhost" {
+		return true
+	}
+	own := server_domain()
+	if own == "" {
+		return true
+	}
+	if host == domain_normalise(own) {
+		return true
+	}
+	d := domain_lookup(host)
+	return d != nil && (d.Verified == 1 || setting_effective("domains_verification") != "true")
+}
+
+// passkey_unavailable answers a sign-in that has no WebAuthn instance: a
+// refusal with its own status and label, anything else as the server's fault.
+func passkey_unavailable(c *gin.Context, err error) {
+	var refusal *Refusal
+	if errors.As(err, &refusal) {
+		respond_error(c, refusal.Status, strings.TrimPrefix(refusal.Key, "errors."), refusal.Key, refusal.Args)
+		return
+	}
+	respond_error(c, http.StatusInternalServerError, "webauthn_not_configured", "errors.webauthn_not_configured", nil)
 }
 
 // passkey_android is the Mochi Android client as Credential Manager knows it:
@@ -248,9 +304,9 @@ func passkey_lasts(user_id string) map[string]int64 {
 
 // POST /_/auth/passkey/begin - Start discoverable login
 func web_passkey_login_begin(c *gin.Context) {
-	wa := webauthn_for_origin(request_origin(c))
-	if wa == nil {
-		respond_error(c, http.StatusInternalServerError, "webauthn_not_configured", "errors.webauthn_not_configured", nil)
+	wa, err := webauthn_for_origin(request_origin(c))
+	if err != nil {
+		passkey_unavailable(c, err)
 		return
 	}
 
@@ -280,9 +336,9 @@ func web_passkey_login_begin(c *gin.Context) {
 
 // POST /_/auth/passkey/finish - Complete discoverable login
 func web_passkey_login_finish(c *gin.Context) {
-	wa := webauthn_for_origin(request_origin(c))
-	if wa == nil {
-		respond_error(c, http.StatusInternalServerError, "webauthn_not_configured", "errors.webauthn_not_configured", nil)
+	wa, err := webauthn_for_origin(request_origin(c))
+	if err != nil {
+		passkey_unavailable(c, err)
 		return
 	}
 
@@ -445,9 +501,9 @@ func api_user_passkey_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 	}
 
 	origin, _ := t.Local("origin").(string)
-	wa := webauthn_for_origin(origin)
-	if wa == nil {
-		return sl_error(fn, "webauthn not configured")
+	wa, err := webauthn_for_origin(origin)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 
 	if !auth_method_allowed("passkey") {
@@ -488,9 +544,9 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 	}
 
 	origin, _ := t.Local("origin").(string)
-	wa := webauthn_for_origin(origin)
-	if wa == nil {
-		return sl_error(fn, "webauthn not configured")
+	wa, err := webauthn_for_origin(origin)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 
 	user := principal_caller(t)
@@ -626,9 +682,9 @@ func api_user_passkey_register_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	}
 
 	origin, _ := t.Local("origin").(string)
-	wa := webauthn_for_origin(origin)
-	if wa == nil {
-		return sl_error(fn, "webauthn not configured")
+	wa, err := webauthn_for_origin(origin)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 
 	if !auth_method_allowed("passkey") {
@@ -668,9 +724,9 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 	}
 
 	origin, _ := t.Local("origin").(string)
-	wa := webauthn_for_origin(origin)
-	if wa == nil {
-		return sl_error(fn, "webauthn not configured")
+	wa, err := webauthn_for_origin(origin)
+	if err != nil {
+		return sl_error(fn, "%v", err)
 	}
 
 	if !auth_method_allowed("passkey") {

@@ -34,7 +34,7 @@ func TestOriginsAreNotRetained(t *testing.T) {
 
 	const origins = 50000
 	for i := 0; i < origins; i++ {
-		if webauthn_for_origin(fmt.Sprintf("http://attacker-chosen-%07d.example", i)) == nil {
+		if instance, _ := webauthn_for_origin(fmt.Sprintf("http://attacker-chosen-%07d.example", i)); instance == nil {
 			t.Fatalf("origin %d produced no instance", i)
 		}
 	}
@@ -58,8 +58,8 @@ func TestOriginsAreNotRetained(t *testing.T) {
 // out a single shared instance, which would validate assertions against
 // whichever origin happened to be seen first.
 func TestEachOriginGetsItsOwnInstance(t *testing.T) {
-	first := webauthn_for_origin("https://mochi-os.org")
-	second := webauthn_for_origin("http://localhost:8081")
+	first, _ := webauthn_for_origin("https://mochi-os.org")
+	second, _ := webauthn_for_origin("http://localhost:8081")
 	if first == nil || second == nil {
 		t.Fatal("webauthn_for_origin returned nil for a well-formed origin")
 	}
@@ -83,7 +83,7 @@ func TestRelyingPartyIdentifierStripsSchemeAndPort(t *testing.T) {
 		"https://mochi-os.org:8443",
 		"http://mochi-os.org:8081",
 	} {
-		instance := webauthn_for_origin(origin)
+		instance, _ := webauthn_for_origin(origin)
 		if instance == nil {
 			t.Fatalf("no instance for %q", origin)
 		}
@@ -96,7 +96,7 @@ func TestRelyingPartyIdentifierStripsSchemeAndPort(t *testing.T) {
 // TestEmptyOriginIsRefused: a request with no Host must not produce an
 // instance configured for nothing.
 func TestEmptyOriginIsRefused(t *testing.T) {
-	if webauthn_for_origin("") != nil {
+	if instance, _ := webauthn_for_origin(""); instance != nil {
 		t.Error("an empty origin produced a WebAuthn instance")
 	}
 }

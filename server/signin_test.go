@@ -52,6 +52,9 @@ func create_signin_test_env(t *testing.T) *User {
 	rate_limit_registration.lock.Lock()
 	rate_limit_registration.entries = make(map[string]*rate_limit_entry)
 	rate_limit_registration.lock.Unlock()
+	rate_limit_authorize.lock.Lock()
+	rate_limit_authorize.entries = make(map[string]*rate_limit_entry)
+	rate_limit_authorize.lock.Unlock()
 	return alice
 }
 
@@ -1058,6 +1061,131 @@ func TestSigninMastodonScopeRegistered(t *testing.T) {
 	}
 }
 
+// TestSigninClientsHeld: every client asks only for what it may: an AT
+// Protocol client for the scopes its document declares, a Matrix client for
+// the Matrix client scopes, a device of its own naming among them; a
+// document client's redirects are its own, a web one on its host and an
+// app's on its host reversed; and a document client's id is bounded before
+// it is fetched.
+func TestSigninClientsHeld(t *testing.T) {
+	create_signin_test_env(t)
+	refused := func(w *httptest.ResponseRecorder) bool {
+		location, _ := url.Parse(w.Header().Get("Location"))
+		return w.Code == 302 && location != nil && location.Query().Get("error") == "invalid_scope"
+	}
+	consent := func(w *httptest.ResponseRecorder) bool {
+		return w.Code == 302 && strings.Contains(w.Header().Get("Location"), "oauth/consent?request=")
+	}
+
+	// A Matrix client that registered no scope.
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"Element X","redirect_uris":["https://element.example/cb"]}`, nil)
+	client := registered["client_id"].(string)
+	challenge := "&code_challenge=" + oauth_challenge(strings.Repeat("m", 43)) + "&code_challenge_method=S256"
+	matrix := func(scope string) *httptest.ResponseRecorder {
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+client+"&redirect_uri=https%3A%2F%2Felement.example%2Fcb&response_type=code&state=m"+challenge+"&scope="+url.QueryEscape(scope), "", nil)
+		return w
+	}
+	for _, scope := range []string{"openid urn:matrix:client:api:* urn:matrix:client:device:PHONE", "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:LAPTOP"} {
+		if w := matrix(scope); !consent(w) {
+			t.Errorf("CONTROL: a Matrix client asking %q: %d %q", scope, w.Code, w.Header().Get("Location"))
+		}
+	}
+	for _, scope := range []string{"read write", "atproto transition:generic"} {
+		if w := matrix(scope); !refused(w) {
+			t.Errorf("THE POINT: a Matrix client asking %q: %d %q", scope, w.Code, w.Header().Get("Location"))
+		}
+	}
+
+	// An AT Protocol client whose document declares atproto and
+	// transition:generic.
+	f := create_bluesky_client_fake(t)
+	bluesky := func(scope string) *httptest.ResponseRecorder {
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+url.QueryEscape(f.id)+"&redirect_uri="+url.QueryEscape(f.server.URL+"/cb")+"&response_type=code&state=b"+challenge+"&scope="+url.QueryEscape(scope), "", nil)
+		return w
+	}
+	if w := bluesky(bluesky_scope); !consent(w) {
+		t.Errorf("CONTROL: an AT Protocol client asking what it declares: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := bluesky("atproto transition:generic transition:chat.bsky"); !refused(w) {
+		t.Errorf("THE POINT: an AT Protocol client asking past its document: %d %q", w.Code, w.Header().Get("Location"))
+	}
+
+	for _, c := range []struct {
+		redirect string
+		own      bool
+	}{
+		{"https://app.example.com/cb", true},
+		{"com.example.app:/cb", true},
+		{"https://evil.example/cb", false},
+		{"com.evil.app:/cb", false},
+		{"app.example.com:/cb", false},
+	} {
+		if err := client_redirects_own("app.example.com", []string{c.redirect}); (err == nil) != c.own {
+			t.Errorf("THE POINT: %q own = %v, want %v", c.redirect, err == nil, c.own)
+		}
+	}
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "http://example.com/oauth/authorize", nil)
+	if _, err := client_resolve(c, network_scheme+"client.example/"+strings.Repeat("a", client_id_maximum)); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Errorf("THE POINT: a client id past its most was taken up: %v", err)
+	}
+}
+
+// TestSigninRequestsLimited: one address leaves only so many sign-in
+// requests waiting through a domain, pushed or authorised alike, each kept
+// until it is answered or expires.
+func TestSigninRequestsLimited(t *testing.T) {
+	create_signin_test_env(t)
+	saved := rate_limit_authorize
+	rate_limit_authorize = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 600}
+	t.Cleanup(func() { rate_limit_authorize = saved })
+	_, registered := signin_call("POST", "/api/v1/apps", "client_name=Tusky&redirect_uris=https%3A%2F%2Ftusky.example%2Fcb&scopes=read", nil)
+	client, secret := registered["client_id"].(string), registered["client_secret"].(string)
+	asked := "client_id=" + client + "&redirect_uri=https%3A%2F%2Ftusky.example%2Fcb&response_type=code&scope=read"
+	authorize := func() *httptest.ResponseRecorder {
+		w, _ := signin_call("GET", "/oauth/authorize?"+asked, "", nil)
+		return w
+	}
+	push := func() *httptest.ResponseRecorder {
+		w, _ := signin_call("POST", "/oauth/par", asked+"&client_secret="+secret, nil)
+		return w
+	}
+	if w := authorize(); w.Code != 302 {
+		t.Fatalf("CONTROL: a first request: %d", w.Code)
+	}
+	if w := push(); w.Code != 201 {
+		t.Fatalf("CONTROL: a second request, pushed: %d %s", w.Code, w.Body.String())
+	}
+	if w := authorize(); w.Code != 429 || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: an authorised request past the limit: %d %q", w.Code, w.Header().Get("Retry-After"))
+	}
+	if w := push(); w.Code != 429 {
+		t.Errorf("THE POINT: a pushed request past the limit: %d", w.Code)
+	}
+}
+
+// TestSigninAppToken: a Mastodon app checks its own token (client
+// credentials) as it checks a user's, on the domain it registered through,
+// and on another the token is answered as one never given.
+func TestSigninAppToken(t *testing.T) {
+	create_signin_test_env(t)
+	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	_, registered := signin_call("POST", "/api/v1/apps", "client_name=Ivory&redirect_uris=https%3A%2F%2Fivory.example%2Fcb&scopes=read", nil)
+	client, secret := registered["client_id"].(string), registered["client_secret"].(string)
+	_, minted := signin_call("POST", "/oauth/token", "grant_type=client_credentials&client_id="+client+"&client_secret="+secret+"&scope=read", nil)
+	token := minted["access_token"].(string)
+	bearer := map[string]string{"Authorization": "Bearer " + token}
+	if w, app := signin_call("GET", "/api/v1/apps/verify_credentials", "", bearer); w.Code != 200 || app["name"] != "Ivory" || app["id"] != client {
+		t.Errorf("THE POINT: the app's own token checked: %d %v", w.Code, app)
+	}
+	there, _ := signin_call_at("other.example", "GET", "/api/v1/apps/verify_credentials", "", bearer)
+	unknown, _ := signin_call_at("other.example", "GET", "/api/v1/apps/verify_credentials", "", map[string]string{"Authorization": "Bearer " + token_generate()})
+	if there.Code != 401 || there.Body.String() != unknown.Body.String() {
+		t.Errorf("THE POINT: the app's own token on another domain: %d %s, as one never given: %s", there.Code, there.Body.String(), unknown.Body.String())
+	}
+}
+
 // TestNumbers: an item gets one number per user, kept, and a number names
 // its item of the kind asked and no other.
 func TestNumbers(t *testing.T) {
@@ -1206,6 +1334,10 @@ func TestSigninRedirectSchemes(t *testing.T) {
 	}{
 		{"https://tusky.example/cb", true},
 		{"http://127.0.0.1:8080/cb", true},
+		{"http://localhost:8080/cb", true},
+		{"http://[::1]:8080/cb", true},
+		{"http://client.example/cb", false},
+		{"http://127.0.0.1.evil.example/cb", false},
 		{"tusky://oauth", true},
 		{"org.example.app:/cb", true},
 		{signin_out_of_band, true},

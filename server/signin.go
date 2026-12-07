@@ -437,6 +437,24 @@ func client_registration_allowed(c *gin.Context) bool {
 	return false
 }
 
+// rate_limit_authorize bounds the sign-in requests one address leaves
+// waiting through one domain (rate_limit_domain), each kept until it is
+// answered or expires: sixty in ten minutes, many people signing in from one
+// office between them.
+var rate_limit_authorize = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 60, window: 600}
+
+// signin_request_allowed answers whether an address may leave another sign-in
+// request waiting through the domain it came by, writing the refusal when not.
+func signin_request_allowed(c *gin.Context) bool {
+	key := rate_limit_client_key(c) + " " + rate_limit_domain(c.Request.Host)
+	if rate_limit_authorize.allow(key) {
+		return true
+	}
+	c.Header("Retry-After", strconv.Itoa(rate_limit_authorize.retry(key)))
+	signin_fail(c, http.StatusTooManyRequests, "too_many_requests", "too many sign-in requests from this address")
+	return false
+}
+
 // client_unused is how long a registration may hold no token before it goes.
 var client_unused int64 = 30 * 86400
 
@@ -483,9 +501,11 @@ func signin_redirects_valid(redirects []string) bool {
 // signin_redirect_valid checks a redirect URI: absolute, with a scheme, and
 // not one a browser runs or reads locally rather than leaves for, since the
 // login app sends the browser there with the user's session open. A native
-// app's own scheme is allowed, as is the out-of-band marker. Checked when a
-// client registers and again when a request names the redirect, as a
-// registration kept from before holds what it held.
+// app's own scheme is allowed, as is the out-of-band marker. Plain http
+// carries the code in the clear, so only to the device itself, as a native
+// app listening on loopback does, as Mastodon and the AT Protocol allow it.
+// Checked when a client registers and again when a request names the
+// redirect, as a registration kept from before holds what it held.
 func signin_redirect_valid(r string) bool {
 	if r == signin_out_of_band {
 		return true
@@ -497,10 +517,22 @@ func signin_redirect_valid(r string) bool {
 	switch u.Scheme {
 	case "javascript", "data", "vbscript", "file", "blob", "about", "filesystem":
 		return false
-	case "http", "https":
+	case "https":
 		return u.Host != ""
+	case "http":
+		return signin_loopback(u.Hostname())
 	}
 	return true
+}
+
+// signin_loopback says whether a host is the device itself: localhost, or a
+// loopback address.
+func signin_loopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // signin_register_mastodon registers a Mastodon app: POST /api/v1/apps with
@@ -562,19 +594,39 @@ func signin_register_mastodon(c *gin.Context) {
 }
 
 // signin_app_credentials answers the app a Mastodon token was issued to, as
-// an app checks its token.
+// an app checks its token: a user's sign-in, or the app's own token (client
+// credentials), which Mastodon apps check the same way and which reaches no
+// user's data.
 func signin_app_credentials(c *gin.Context) {
-	t := signin_validate(c)
-	if t == nil {
-		return
-	}
-	cl := client_registered(t.Client, signin_issuer(c))
+	cl := signin_app_token(c)
 	if cl == nil {
-		signin_fail(c, http.StatusUnauthorized, "invalid_token", "the token's app is gone")
-		return
+		t := signin_validate(c)
+		if t == nil {
+			return
+		}
+		if cl = client_registered(t.Client, signin_issuer(c)); cl == nil {
+			signin_fail(c, http.StatusUnauthorized, "invalid_token", "the token's app is gone")
+			return
+		}
 	}
 	webpush_ensure()
 	c.JSON(http.StatusOK, map[string]any{"id": cl.ID, "name": cl.Name, "website": cl.Website, "scopes": strings.Fields(cl.Scopes), "redirect_uri": strings.Join(cl.Redirects, "\n"), "redirect_uris": cl.Redirects, "vapid_key": webpush_public})
+}
+
+// signin_app_token answers the app whose own token (client credentials) a
+// request carries as its bearer, registered through the domain the request
+// arrived on (client_registered), or nil.
+func signin_app_token(c *gin.Context) *signin_client {
+	scheme, raw, _ := strings.Cut(c.GetHeader("Authorization"), " ")
+	raw = strings.TrimSpace(raw)
+	if !strings.EqualFold(scheme, "Bearer") || raw == "" {
+		return nil
+	}
+	row, _ := db_open("db/networks.db").row("select client from tokens where hash=?", token_hash(raw))
+	if row == nil {
+		return nil
+	}
+	return client_registered(row_string(row, "client"), signin_issuer(c))
 }
 
 // signin_register registers a client dynamically (RFC 7591), as Matrix
@@ -746,15 +798,41 @@ func client_fetch(c *gin.Context, id string) (*signin_client, error) {
 	default:
 		return nil, fmt.Errorf("the client document names an unsupported authentication method")
 	}
-	// The redirects of a web client must be on the client's own host.
-	for _, redirect := range cl.Redirects {
-		if r, err := url.Parse(redirect); err == nil && (r.Scheme == "https" || r.Scheme == "http") && r.Hostname() != u.Hostname() {
-			return nil, fmt.Errorf("the client's redirects are not on its host")
-		}
+	if err := client_redirects_own(u.Hostname(), cl.Redirects); err != nil {
+		return nil, err
 	}
 	client_document_keep(cl)
 	return cl, nil
 }
+
+// client_redirects_own checks a document client's redirects are its own, as
+// the AT Protocol requires: a web one on the client's host, and an app's on
+// the scheme its host makes reversed (com.example.app: for app.example.com),
+// so a document cannot send a code to another's app.
+func client_redirects_own(host string, redirects []string) error {
+	for _, redirect := range redirects {
+		r, err := url.Parse(redirect)
+		if err != nil {
+			return fmt.Errorf("the client's redirect %q is not an address", redirect)
+		}
+		switch r.Scheme {
+		case "https", "http":
+			if !strings.EqualFold(r.Hostname(), host) {
+				return fmt.Errorf("the client's redirects are not on its host")
+			}
+		default:
+			labels := strings.Split(strings.ToLower(host), ".")
+			slices.Reverse(labels)
+			if r.Scheme != strings.Join(labels, ".") {
+				return fmt.Errorf("the client's app redirect is not on the scheme its host makes reversed")
+			}
+		}
+	}
+	return nil
+}
+
+// client_id_maximum bounds a document client's id, which is fetched and kept.
+const client_id_maximum = 2048
 
 // client_resolve finds a client by id: a registration, or a document.
 func client_resolve(c *gin.Context, id string) (*signin_client, error) {
@@ -762,6 +840,9 @@ func client_resolve(c *gin.Context, id string) (*signin_client, error) {
 		return nil, fmt.Errorf("client_id is required")
 	}
 	if strings.HasPrefix(id, network_scheme) {
+		if len(id) > client_id_maximum {
+			return nil, fmt.Errorf("the client id is too long")
+		}
 		return client_fetch(c, id)
 	}
 	if cl := client_registered(id, signin_issuer(c)); cl != nil {
@@ -1102,9 +1183,8 @@ func request_read(kind string, id string) *signin_request {
 // redirect must be one the client registered and still a valid one
 // (signin_redirect_valid), every stored parameter is bounded, dpop_jkt is a
 // key's thumbprint, PKCE S256 is required of a
-// public client and accepted from any, the response type is code, and a
-// Mastodon app asks only for scopes it registered, each one of them or under
-// one (signin_scopes_check), as Mastodon holds an app to them. A request that
+// public client and accepted from any, the response type is code, and the
+// client asks only for scopes it may (signin_scope_allowed). A request that
 // fails answers the OAuth error code and what is wrong.
 func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signin_request, string, string) {
 	redirect := values.Get("redirect_uri")
@@ -1141,13 +1221,8 @@ func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signi
 		return nil, "invalid_request", "response_mode must be query or fragment"
 	}
 	scope := strings.Join(strings.Fields(values.Get("scope")), " ")
-	if cl.Network == "fediverse" {
-		registered := &Token{Scopes: strings.Fields(cl.Scopes)}
-		for _, wanted := range strings.Fields(scope) {
-			if !signin_scopes_check(registered, wanted) {
-				return nil, "invalid_scope", "the scope " + wanted + " is not one the app registered"
-			}
-		}
+	if fault := signin_scope_allowed(cl, scope); fault != "" {
+		return nil, "invalid_scope", fault
 	}
 	return &signin_request{
 		ID:        signin_bound(signin_issuer(c)),
@@ -1163,6 +1238,32 @@ func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signi
 		Nonce:     values.Get("nonce"),
 		Mode:      mode,
 	}, "", ""
+}
+
+// signin_matrix_scopes are the scopes a Matrix client may ask for: OpenID and
+// the Matrix client scopes, in their stable and unstable forms, any device
+// among them (signin_scopes_check takes each as covering those under it).
+var signin_matrix_scopes = []string{"openid", "urn:matrix:client", "urn:matrix:org.matrix.msc2967.client"}
+
+// signin_scope_allowed checks the scopes a request asks for against those its
+// client may ask for, each one of them or under one (signin_scopes_check): a
+// Mastodon app's, those it registered, as Mastodon holds an app to them; an
+// AT Protocol client's, those its document declares, as the protocol holds
+// one to them; a Matrix client's, the Matrix client scopes, as its device
+// scope names a new device at each sign-in, which no registration can list.
+// Answers what is wrong, or "".
+func signin_scope_allowed(cl *signin_client, scope string) string {
+	may := strings.Fields(cl.Scopes)
+	if cl.Network == "matrix" {
+		may = signin_matrix_scopes
+	}
+	held := &Token{Scopes: may}
+	for _, wanted := range strings.Fields(scope) {
+		if !signin_scopes_check(held, wanted) {
+			return "the scope " + wanted + " is not one the client registered"
+		}
+	}
+	return ""
 }
 
 // signin_mode reads where a request asks to be answered: "fragment", or ""
@@ -1205,6 +1306,9 @@ func signin_push(c *gin.Context) {
 		r.Key = key
 	}
 	r.Pushed = true
+	if !signin_request_allowed(c) {
+		return
+	}
 	request_store("signin_pushed", r, signin_push_lifetime)
 	c.JSON(http.StatusCreated, map[string]any{"request_uri": "urn:ietf:params:oauth:request_uri:" + r.ID, "expires_in": signin_push_lifetime})
 }
@@ -1262,6 +1366,9 @@ func signin_authorize(c *gin.Context) {
 			c.Redirect(http.StatusFound, signin_redirect(values.Get("redirect_uri"), mode, map[string]string{"error": code, "error_description": fault, "state": values.Get("state"), "iss": signin_issuer(c)}))
 			return
 		}
+	}
+	if !signin_request_allowed(c) {
+		return
 	}
 	request_store("signin_consent", r, signin_consent_lifetime)
 	c.Redirect(http.StatusFound, app_login_route("oauth/consent")+"?request="+r.ID)

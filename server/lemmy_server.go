@@ -116,11 +116,12 @@ func lemmy_token(raw string) *Token {
 	return &t
 }
 
-// lemmy_session_of is the session a token names, or nil. Only an account live
-// here acts (account_live): one a restore did not carry over names the
-// address it had on another server. The error is an account whose actor
-// could not be read, which may be live.
-func lemmy_session_of(raw string) (*lemmy_session, error) {
+// lemmy_session_of is the session a request's token names, or nil: one for an
+// account on the domain the request arrived on (signin_arrived). Only an
+// account live here acts (account_live): one a restore did not carry over
+// names the address it had on another server. The error is an account whose
+// actor could not be read, which may be live.
+func lemmy_session_of(c *gin.Context, raw string) (*lemmy_session, error) {
 	t := lemmy_token(raw)
 	if t == nil {
 		return nil, nil
@@ -130,7 +131,7 @@ func lemmy_session_of(raw string) (*lemmy_session, error) {
 		return nil, nil
 	}
 	row := account_hosted_get(user, t.Account)
-	if row == nil || row["type"] != "fediverse" || account_group(row) {
+	if row == nil || row["type"] != "fediverse" || account_group(row) || !signin_arrived(c, row) {
 		return nil, nil
 	}
 	data := account_data(row)
@@ -157,7 +158,7 @@ func lemmy_session_of(raw string) (*lemmy_session, error) {
 // signed in, or, for an account whose actor could not be read, which may be
 // live, a failure that does not end the sign-in.
 func lemmy_authenticate(c *gin.Context) *lemmy_session {
-	s, err := lemmy_session_of(lemmy_raw(c))
+	s, err := lemmy_session_of(c, lemmy_raw(c))
 	if err != nil {
 		info("Lemmy session refused, its account's actor not read: %v", err)
 		lemmy_error(c, http.StatusServiceUnavailable, "unknown")
@@ -198,8 +199,10 @@ func lemmy_login(c *gin.Context) {
 		lemmy_error(c, http.StatusTooManyRequests, "rate_limit_error")
 		return
 	}
+	// An account on another domain is not one to sign in to here
+	// (signin_arrived).
 	user, row, password := password_check("fediverse", name, in.text("password"))
-	if user == nil || row == nil || account_group(row) {
+	if user == nil || row == nil || account_group(row) || !signin_arrived(c, row) {
 		lemmy_error(c, http.StatusBadRequest, "incorrect_login")
 		return
 	}
@@ -411,7 +414,7 @@ func lemmy_public(c *gin.Context, route string) bool {
 	case "POST user/password_reset", "POST user/password_change", "POST user/verify_email", "POST user/resend_verification_email":
 		lemmy_error(c, http.StatusBadRequest, "registration_closed")
 	case "GET site":
-		s, err := lemmy_session_of(lemmy_raw(c))
+		s, err := lemmy_session_of(c, lemmy_raw(c))
 		if err != nil {
 			info("Lemmy site of a session refused, its account's actor not read: %v", err)
 			lemmy_error(c, http.StatusServiceUnavailable, "unknown")
@@ -421,8 +424,9 @@ func lemmy_public(c *gin.Context, route string) bool {
 	case "GET federated_instances":
 		c.JSON(http.StatusOK, map[string]any{"federated_instances": map[string]any{"linked": []any{}, "allowed": []any{}, "blocked": []any{}}})
 	case "POST user/logout":
-		if raw := lemmy_raw(c); raw != "" {
-			db_open("db/users.db").exec("delete from tokens where hash=? and client='lemmy'", token_hash(raw))
+		// A sign-in to an account on another domain is not this one's to end.
+		if t := lemmy_token(lemmy_raw(c)); t != nil && signin_token_arrived(c, t.User, t.Account) {
+			db_open("db/users.db").exec("delete from tokens where hash=? and client='lemmy'", t.Hash)
 		}
 		c.JSON(http.StatusOK, map[string]any{"success": true})
 	default:

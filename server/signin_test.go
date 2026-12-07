@@ -41,6 +41,10 @@ func create_signin_test_env(t *testing.T) *User {
 	db := db_user(alice, "user")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m1', 'matrix', '', '@alice:example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'xmpp', '', 'alice@example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
+	// Each recorded where its apps reach it (signin_token_arrived).
+	actor_register(alice, "b1", "bluesky", "example.com", "alice")
+	actor_register(alice, "m1", "matrix", "example.com", "alice")
+	actor_register(alice, "x1", "xmpp", "example.com", "alice")
 	saved := oauth_consent_login
 	oauth_consent_login = func(a *App) bool { return a != nil && a.id == "login1" }
 	t.Cleanup(func() { oauth_consent_login = saved })
@@ -60,19 +64,24 @@ func login_thread(alice *User) *sl.Thread {
 
 // signin_call drives one request to the sign-in server at example.com.
 func signin_call(method string, path string, body string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
+	return signin_call_at("example.com", method, path, body, headers)
+}
+
+// signin_call_at drives one request to the sign-in server at a host.
+func signin_call_at(host string, method string, path string, body string, headers map[string]string) (*httptest.ResponseRecorder, map[string]any) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	var reader *strings.Reader
 	if body != "" {
 		reader = strings.NewReader(body)
-		c.Request = httptest.NewRequest(method, "http://example.com"+path, reader)
+		c.Request = httptest.NewRequest(method, "http://"+host+path, reader)
 		if strings.HasPrefix(body, "{") {
 			c.Request.Header.Set("Content-Type", "application/json")
 		} else {
 			c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		}
 	} else {
-		c.Request = httptest.NewRequest(method, "http://example.com"+path, nil)
+		c.Request = httptest.NewRequest(method, "http://"+host+path, nil)
 	}
 	for name, value := range headers {
 		c.Request.Header.Set(name, value)
@@ -113,9 +122,14 @@ func approve(t *testing.T, alice *User, id string, account string, feed string) 
 
 // validate drives signin_validate for a request carrying a token.
 func validate(token string, scheme string, proof string) (*Token, *httptest.ResponseRecorder) {
+	return validate_at("example.com", token, scheme, proof)
+}
+
+// validate_at drives signin_validate for a request to a host.
+func validate_at(host string, token string, scheme string, proof string) (*Token, *httptest.ResponseRecorder) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "http://example.com/api/v1/accounts/verify_credentials", nil)
+	c.Request = httptest.NewRequest("GET", "http://"+host+"/api/v1/accounts/verify_credentials", nil)
 	c.Request.Header.Set("Authorization", scheme+" "+token)
 	if proof != "" {
 		c.Request.Header.Set("DPoP", proof)
@@ -132,7 +146,7 @@ func TestSigninMatrixHeld(t *testing.T) {
 	db := db_user_brief(alice, "user")
 	db.exec("update accounts set identifier='@bob:example.com' where id='m1'")
 	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('m8', 'matrix', '', '@bobby:example.com', '{\"hosted\":true,\"handle\":\"bobby\",\"domain\":\"example.com\"}', 2, 1)")
-	request_store("signin_consent", &signin_request{ID: "consent-held", Client: "client-held", Redirect: "https://client.example/cb", Network: "matrix"}, signin_consent_lifetime)
+	request_store("signin_consent", &signin_request{ID: "consent-held", Client: "client-held", Redirect: "https://client.example/cb", Network: "matrix", Issuer: "http://example.com"}, signin_consent_lifetime)
 	fn := sl.NewBuiltin("test", nil)
 	request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String("consent-held")}, nil))
 	offered := map[string]any{}
@@ -440,7 +454,14 @@ func create_bluesky_client_fake(t *testing.T) *bluesky_client_fake {
 // it last gave.
 func (f *bluesky_client_fake) proof(t *testing.T, method string, path string, token string) string {
 	t.Helper()
-	proof, err := bluesky_proof(f.key, method, "http://example.com"+path, token)
+	return f.proof_at(t, "example.com", method, path, token)
+}
+
+// proof_at makes a DPoP proof for a request to the sign-in server at a host,
+// with the nonce that host last gave.
+func (f *bluesky_client_fake) proof_at(t *testing.T, host string, method string, path string, token string) string {
+	t.Helper()
+	proof, err := bluesky_proof(f.key, method, "http://"+host+path, token)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1033,7 +1054,7 @@ func TestSigninConsentGone(t *testing.T) {
 	if value, err := refuse("gone"); err != nil || value != sl.None {
 		t.Errorf("THE POINT: refusing a request that is gone: %v %v", value, err)
 	}
-	request_store("signin_consent", &signin_request{ID: "once", Client: "c", Redirect: "https://client.example/cb", Network: "matrix"}, signin_consent_lifetime)
+	request_store("signin_consent", &signin_request{ID: "once", Client: "c", Redirect: "https://client.example/cb", Network: "matrix", Issuer: "http://example.com"}, signin_consent_lifetime)
 	decoded(t)(approve("once"))
 	if value, err := approve("once"); err != nil || value != sl.None {
 		t.Errorf("THE POINT: a second approval: %v %v", value, err)
@@ -1047,7 +1068,7 @@ func TestSigninConsentGone(t *testing.T) {
 	// Of approvals racing for one request, one alone issues a code.
 	for round := range 10 {
 		id := fmt.Sprintf("raced-%d", round)
-		request_store("signin_consent", &signin_request{ID: id, Client: "c", Redirect: "https://client.example/cb", Network: "matrix"}, signin_consent_lifetime)
+		request_store("signin_consent", &signin_request{ID: id, Client: "c", Redirect: "https://client.example/cb", Network: "matrix", Issuer: "http://example.com"}, signin_consent_lifetime)
 		threads := make([]*sl.Thread, 8)
 		for i := range threads {
 			threads[i] = login_thread(alice)
@@ -1136,8 +1157,9 @@ func TestSigninRedirectSchemes(t *testing.T) {
 	if w, _ := signin_call("POST", "/api/v1/apps", "client_name=Evil&redirect_uris=javascript%3Aalert(1)", nil); w.Code != 422 {
 		t.Errorf("THE POINT: a javascript: redirect registered: %d", w.Code)
 	}
-	db_open("db/networks.db").exec("insert into applications (id, secret, name, website, redirects, scopes, network, created) values ('kept', 's', 'Kept', '', ?, 'read', 'fediverse', ?)", json_encode([]string{"javascript:alert(1)"}), now())
-	w, answer := signin_call("GET", "/oauth/authorize?client_id=kept&redirect_uri=javascript%3Aalert(1)&response_type=code&scope=read", "", nil)
+	kept := signin_bound("http://example.com")
+	db_open("db/networks.db").exec("insert into applications (id, secret, name, website, redirects, scopes, network, created) values (?, 's', 'Kept', '', ?, 'read', 'fediverse', ?)", kept, json_encode([]string{"javascript:alert(1)"}), now())
+	w, answer := signin_call("GET", "/oauth/authorize?client_id="+kept+"&redirect_uri=javascript%3Aalert(1)&response_type=code&scope=read", "", nil)
 	if w.Code != 400 || answer["error"] != "invalid_request" || w.Header().Get("Location") != "" {
 		t.Errorf("THE POINT: a kept javascript: redirect: %d %v %q", w.Code, answer, w.Header().Get("Location"))
 	}
@@ -1163,7 +1185,7 @@ func TestSigninDestination(t *testing.T) {
 		{document, "example.app:/cb", "app.example"},
 	} {
 		id := fmt.Sprintf("destination-%d", i)
-		request_store("signin_consent", &signin_request{ID: id, Client: c.client, Redirect: c.redirect, Network: "matrix"}, signin_consent_lifetime)
+		request_store("signin_consent", &signin_request{ID: id, Client: c.client, Redirect: c.redirect, Network: "matrix", Issuer: "http://example.com"}, signin_consent_lifetime)
 		request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String(id)}, nil))
 		if request["destination"] != c.destination {
 			t.Errorf("THE POINT: %s to %s shows %v, want %q", c.client, c.redirect, request["destination"], c.destination)
@@ -1300,7 +1322,7 @@ func TestSigninRegistrationBounded(t *testing.T) {
 	networks.exec("insert into tokens (hash, client, scopes, created) values ('sweep-own', 'own', '', ?)", now())
 	client_sweep()
 	for id, kept := range map[string]bool{"idle": false, "signed": true, "own": true, client: true} {
-		if held := client_registered(id) != nil; held != kept {
+		if held := client_read(id) != nil; held != kept {
 			t.Errorf("THE POINT: after the sweep %s held = %v, want %v", id, held, kept)
 		}
 	}
@@ -1325,5 +1347,165 @@ func TestSigninRequestBounded(t *testing.T) {
 		if location, _ := url.Parse(w.Header().Get("Location")); w.Code != 302 || location == nil || location.Query().Get("error") != "invalid_request" {
 			t.Errorf("THE POINT: %s: %d %q", name, w.Code, w.Header().Get("Location"))
 		}
+	}
+}
+
+// TestSigninDomainsApart: two domains one server signs in for do not show
+// they are served together. Each gives its own DPoP nonce and counts its own
+// registrations; a client, a pushed request or a code given through one is
+// unknown on the other, and not ended there; the consent page offers only
+// the accounts on the domain asked through; and a token is taken, refreshed
+// or revoked only on its account's domain, the other answering as it does
+// for one never given.
+func TestSigninDomainsApart(t *testing.T) {
+	alice := create_signin_test_env(t)
+	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('other.example', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(alice, "user").exec(`insert into accounts (id, type, label, identifier, data, created, verified) values ('m2', 'matrix', '', '@alice:other.example', '{"hosted":true,"handle":"alice","domain":"other.example"}', 2, 1)`)
+	actor_register(alice, "m2", "matrix", "other.example", "alice")
+
+	// A client registered through one domain is unknown on the other, which
+	// answers as it does for one never registered.
+	application := "client_name=App&redirect_uris=https%3A%2F%2Fa.example%2Fcb&scopes=read"
+	register := func(host string) (string, string) {
+		t.Helper()
+		w, registered := signin_call_at(host, "POST", "/api/v1/apps", application, nil)
+		if w.Code != 200 {
+			t.Fatalf("registration at %s: %d %v", host, w.Code, registered)
+		}
+		return registered["client_id"].(string), registered["client_secret"].(string)
+	}
+	credentials := func(id string, secret string) string {
+		return "grant_type=client_credentials&client_id=" + id + "&client_secret=" + secret + "&scope=read"
+	}
+	client, secret := register("example.com")
+	here, answer := signin_call("POST", "/oauth/token", credentials(client, secret), nil)
+	if here.Code != 200 {
+		t.Fatalf("the client's own token: %d %v", here.Code, answer)
+	}
+	there, _ := signin_call_at("other.example", "POST", "/oauth/token", credentials(client, secret), nil)
+	never, _ := signin_call_at("other.example", "POST", "/oauth/token", credentials("never", secret), nil)
+	if there.Code != 401 || there.Body.String() != never.Body.String() {
+		t.Errorf("THE POINT: a client registered through another domain: %d %s, as one never registered: %s", there.Code, there.Body.String(), never.Body.String())
+	}
+
+	// Each domain gives its own nonce.
+	local, local_secret := register("other.example")
+	there, answer = signin_call_at("other.example", "POST", "/oauth/token", credentials(local, local_secret), nil)
+	if there.Code != 200 {
+		t.Fatalf("the other domain's client's own token: %d %v", there.Code, answer)
+	}
+	if a, b := here.Header().Get("DPoP-Nonce"), there.Header().Get("DPoP-Nonce"); a == "" || b == "" || a == b {
+		t.Errorf("THE POINT: the two domains' nonces: %q and %q", a, b)
+	}
+
+	// A pushed request and a code given through one domain are unknown on
+	// the other, and still good where they were given.
+	f := create_bluesky_client_fake(t)
+	verifier := strings.Repeat("d", 43)
+	form := "client_id=" + url.QueryEscape(f.id) + "&redirect_uri=" + url.QueryEscape(f.server.URL+"/cb") + "&response_type=code&scope=" + url.QueryEscape(bluesky_scope) + "&state=d&code_challenge=" + oauth_challenge(verifier) + "&code_challenge_method=S256"
+	nonce := func(host string) {
+		t.Helper()
+		bluesky_nonce_set(host, "")
+		w, _ := signin_call_at(host, "POST", "/oauth/par", form, map[string]string{"DPoP": f.proof_at(t, host, "POST", "/oauth/par", "")})
+		if w.Code != 400 || w.Header().Get("DPoP-Nonce") == "" {
+			t.Fatalf("asking %s for a nonce: %d", host, w.Code)
+		}
+		bluesky_nonce_set(host, w.Header().Get("DPoP-Nonce"))
+	}
+	nonce("example.com")
+	bluesky_nonce_set("other.example", bluesky_nonce("example.com"))
+	if w, answer := signin_call_at("other.example", "POST", "/oauth/par", form, map[string]string{"DPoP": f.proof_at(t, "other.example", "POST", "/oauth/par", "")}); w.Code != 400 || answer["error"] != "use_dpop_nonce" {
+		t.Errorf("THE POINT: one domain's nonce on the other: %d %v", w.Code, answer)
+	}
+	nonce("other.example")
+	w, pushed := signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+	if w.Code != 201 {
+		t.Fatalf("push: %d %v", w.Code, pushed)
+	}
+	authorize := "/oauth/authorize?client_id=" + url.QueryEscape(f.id) + "&request_uri=" + url.QueryEscape(pushed["request_uri"].(string))
+	if w, answer := signin_call_at("other.example", "GET", authorize, "", nil); w.Code != 400 || answer["error"] != "invalid_request" {
+		t.Errorf("THE POINT: a request pushed through another domain taken up: %d %v", w.Code, answer)
+	}
+	w, _ = signin_call("GET", authorize, "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "b1", "")
+	exchange := "grant_type=authorization_code&code=" + code + "&redirect_uri=" + url.QueryEscape(f.server.URL+"/cb") + "&client_id=" + url.QueryEscape(f.id) + "&code_verifier=" + verifier
+	if w, answer := signin_call_at("other.example", "POST", "/oauth/token", exchange, map[string]string{"DPoP": f.proof_at(t, "other.example", "POST", "/oauth/token", "")}); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("THE POINT: a code given through another domain exchanged: %d %v", w.Code, answer)
+	}
+	w, token := signin_call("POST", "/oauth/token", exchange, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+	if w.Code != 200 {
+		t.Fatalf("THE POINT: the code where it was given, after the other domain refused it: %d %v", w.Code, token)
+	}
+
+	// A token is taken only on its account's domain; on the other it is
+	// answered as one never given, and not refreshed or revoked there.
+	access, refresh := token["access_token"].(string), token["refresh_token"].(string)
+	taken := func(host string, access string) (*Token, *httptest.ResponseRecorder) {
+		return validate_at(host, access, "DPoP", f.proof_at(t, host, "GET", "/api/v1/accounts/verify_credentials", access))
+	}
+	if held, _ := taken("example.com", access); held == nil {
+		t.Fatal("the token on its account's domain was refused")
+	}
+	held, refused := taken("other.example", access)
+	_, unknown := taken("other.example", token_generate())
+	if held != nil || refused.Code != 401 || refused.Body.String() != unknown.Body.String() {
+		t.Errorf("THE POINT: a token on another domain: %v %d %s, as one never given: %s", held, refused.Code, refused.Body.String(), unknown.Body.String())
+	}
+	refreshing := "grant_type=refresh_token&refresh_token=" + refresh + "&client_id=" + url.QueryEscape(f.id)
+	if w, answer := signin_call_at("other.example", "POST", "/oauth/token", refreshing, map[string]string{"DPoP": f.proof_at(t, "other.example", "POST", "/oauth/token", "")}); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("THE POINT: a refresh on another domain: %d %v", w.Code, answer)
+	}
+	w, token = signin_call("POST", "/oauth/token", refreshing, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+	if w.Code != 200 {
+		t.Fatalf("THE POINT: the refresh on its account's domain, after the other refused it: %d %v", w.Code, token)
+	}
+	access = token["access_token"].(string)
+	revoke := "token=" + access + "&client_id=" + url.QueryEscape(f.id)
+	if w, _ := signin_call_at("other.example", "POST", "/oauth/revoke", revoke, nil); w.Code != 200 {
+		t.Errorf("a revocation on another domain answered %d", w.Code)
+	}
+	if held, _ := taken("example.com", access); held == nil {
+		t.Error("THE POINT: a revocation on another domain ended the token")
+	}
+	signin_call("POST", "/oauth/revoke", revoke, nil)
+	if held, _ := taken("example.com", access); held != nil {
+		t.Error("the revocation on the token's own domain did not end it")
+	}
+
+	// The consent page offers only the accounts on the domain asked
+	// through, and approves no other.
+	fn := sl.NewBuiltin("test", nil)
+	offered := func(issuer string) string {
+		t.Helper()
+		id := signin_bound(issuer)
+		request_store("signin_consent", &signin_request{ID: id, Client: "c", Redirect: "https://client.example/cb", Network: "matrix", Issuer: issuer}, signin_consent_lifetime)
+		request := decoded(t)(api_oauth_request(login_thread(alice), fn, sl.Tuple{sl.String(id)}, nil))
+		var ids []string
+		for _, account := range request["accounts"].([]any) {
+			ids = append(ids, account.(map[string]any)["id"].(string))
+		}
+		return strings.Join(ids, " ")
+	}
+	if got := offered("http://example.com"); got != "m1" {
+		t.Errorf("THE POINT: through example.com the sign-in offers %q", got)
+	}
+	if got := offered("http://other.example"); got != "m2" {
+		t.Errorf("THE POINT: through other.example the sign-in offers %q", got)
+	}
+	request_store("signin_consent", &signin_request{ID: "across", Client: "c", Redirect: "https://client.example/cb", Network: "matrix", Issuer: "http://example.com"}, signin_consent_lifetime)
+	if _, err := api_oauth_approve(login_thread(alice), fn, sl.Tuple{sl.String("across"), sl.String("m2")}, nil); err == nil {
+		t.Error("THE POINT: a sign-in through example.com approved for an account on other.example")
+	}
+
+	// Each domain counts its own registrations.
+	for range 29 {
+		register("example.com")
+	}
+	if w, _ := signin_call("POST", "/api/v1/apps", application, nil); w.Code != 429 {
+		t.Fatalf("a thirty-first registration through one domain: %d", w.Code)
+	}
+	if w, answer := signin_call_at("other.example", "POST", "/api/v1/apps", application, nil); w.Code != 200 {
+		t.Errorf("THE POINT: a registration through the other domain after the first's limit: %d %v", w.Code, answer)
 	}
 }

@@ -241,6 +241,12 @@ func create_lemmy_test_env(t *testing.T) (*User, *lemmy_forums, *mastodon_feeds,
 // token where one is given, answering the recorder and the decoded body.
 func lemmy_client_request(t *testing.T, token string, method string, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
 	t.Helper()
+	return lemmy_client_request_at(t, "example.com", token, method, path, body)
+}
+
+// lemmy_client_request_at is lemmy_client_request to a host.
+func lemmy_client_request_at(t *testing.T, host string, token string, method string, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
+	t.Helper()
 	var reader io.Reader = http.NoBody
 	kind := ""
 	switch b := body.(type) {
@@ -251,7 +257,7 @@ func lemmy_client_request(t *testing.T, token string, method string, path string
 		data, _ := json.Marshal(b)
 		reader, kind = bytes.NewReader(data), "application/json"
 	}
-	request := httptest.NewRequest(method, "http://example.com"+path, reader)
+	request := httptest.NewRequest(method, "http://"+host+path, reader)
 	if kind != "" {
 		request.Header.Set("Content-Type", kind)
 	}
@@ -309,6 +315,30 @@ func TestLemmyNodeinfo(t *testing.T) {
 	}
 	if e := engine_for("/nodeinfo/2.1"); e == nil || e.name != "activitypub" {
 		t.Errorf("/nodeinfo/2.1 is answered by %v, not the ActivityPub engine", e)
+	}
+}
+
+// TestLemmyDomainsApart: a Lemmy app signs in, and its token is taken, only
+// on its account's domain: through another domain the server answers for,
+// the address and password are wrong, the token signs no one in, and
+// logging out there does not end it.
+func TestLemmyDomainsApart(t *testing.T) {
+	_, _, _, password := create_lemmy_test_env(t)
+	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	if w, answer := lemmy_client_request_at(t, "other.example", "", "POST", "/api/v3/user/login", map[string]any{"username_or_email": "alice@example.com", "password": password}); w.Code != http.StatusBadRequest || answer["error"] != "incorrect_login" {
+		t.Errorf("THE POINT: signing in through another domain = %d %v", w.Code, answer)
+	}
+	jwt := lemmy_client_login(t, password)
+	if _, site := lemmy_client_request_at(t, "other.example", jwt, "GET", "/api/v3/site", nil); site["my_user"] != nil {
+		t.Errorf("THE POINT: the token through another domain signed in %v", site["my_user"])
+	}
+	lemmy_client_request_at(t, "other.example", jwt, "POST", "/api/v3/user/logout", nil)
+	if _, site := lemmy_client_request(t, jwt, "GET", "/api/v3/site", nil); site["my_user"] == nil {
+		t.Error("THE POINT: logging out through another domain ended the token")
+	}
+	lemmy_client_request(t, jwt, "POST", "/api/v3/user/logout", nil)
+	if _, site := lemmy_client_request(t, jwt, "GET", "/api/v3/site", nil); site["my_user"] != nil {
+		t.Error("logging out on the token's own domain did not end it")
 	}
 }
 

@@ -1943,6 +1943,81 @@ func notifications_unread(t *testing.T, user string, room id.RoomID) int64 {
 	return count
 }
 
+// TestClientsDomainsApart: a Matrix client signs in, and its token is taken,
+// only on its account's domain: through another domain the server answers
+// for, the address and password are wrong, the token is unknown, as one
+// never given, expired or not, and the refresh token is neither taken nor
+// ended there.
+func TestClientsDomainsApart(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	users := db_open("db/users.db")
+	users.exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
+	// other.example is a Matrix domain of the server's too.
+	users.exec("insert or ignore into handles (domain, name, user, kind, created) values ('other.example', 'root', 'u-root', 'handle', 1)")
+	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', 'Root', '@root:other.example', ?, 1, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "root", "domain": "other.example"}))
+	actor_register(root, "m3", "matrix", "other.example", "root")
+	at := func(host string, token string, method string, path string, body any) (int, string, map[string]any) {
+		t.Helper()
+		var reader io.Reader = http.NoBody
+		if body != nil {
+			data, _ := json.Marshal(body)
+			reader = strings.NewReader(string(data))
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(method, "http://"+host+path, reader)
+		if token != "" {
+			c.Request.Header.Set("Authorization", "Bearer "+token)
+		}
+		if !clients_route(c) {
+			t.Fatalf("%s %s was not answered", method, path)
+		}
+		c.Writer.WriteHeaderNow()
+		var answer map[string]any
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		return w.Code, w.Body.String(), answer
+	}
+	password := password_mint(alice, "m1", "matrix", "Laptop")
+	login := map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "@alice:example.com"}, "password": password, "refresh_token": true}
+	if status, _, answer := at("other.example", "", "POST", "/_matrix/client/v3/login", login); status != 403 || answer["errcode"] != "M_FORBIDDEN" {
+		t.Errorf("THE POINT: signing in through another domain = %d %v", status, answer)
+	}
+	status, _, signed := at("example.com", "", "POST", "/_matrix/client/v3/login", login)
+	if status != 200 {
+		t.Fatalf("signing in on the account's domain = %d %v", status, signed)
+	}
+	access, refresh := signed["access_token"].(string), signed["refresh_token"].(string)
+	if status, _, answer := at("example.com", access, "GET", "/_matrix/client/v3/account/whoami", nil); status != 200 {
+		t.Fatalf("the token on its account's domain = %d %v", status, answer)
+	}
+	_, unknown, _ := at("other.example", token_generate(), "GET", "/_matrix/client/v3/account/whoami", nil)
+	if status, body, _ := at("other.example", access, "GET", "/_matrix/client/v3/account/whoami", nil); status != 401 || body != unknown {
+		t.Errorf("THE POINT: the token through another domain = %d %s, as one never given: %s", status, body, unknown)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "http://other.example/_matrix/client/v3/profile/@bob:remote.example", nil)
+	c.Request.Header.Set("Authorization", "Bearer "+access)
+	if clients_identified(c) {
+		t.Error("THE POINT: the token through another domain identified its device")
+	}
+	if status, _, answer := at("other.example", "", "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": refresh}); status != 401 || answer["errcode"] != "M_UNKNOWN_TOKEN" {
+		t.Errorf("THE POINT: renewing through another domain = %d %v", status, answer)
+	}
+	status, _, renewed := at("example.com", "", "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": refresh})
+	if status != 200 {
+		t.Fatalf("THE POINT: renewing on the account's domain, after the other refused it = %d %v", status, renewed)
+	}
+	access = renewed["access_token"].(string)
+	users.exec("update tokens set expires=? where hash=?", now()-1, token_hash(access))
+	if _, _, answer := at("example.com", access, "GET", "/_matrix/client/v3/account/whoami", nil); answer["soft_logout"] != true {
+		t.Fatalf("an expired token on its account's domain = %v", answer)
+	}
+	if status, body, _ := at("other.example", access, "GET", "/_matrix/client/v3/account/whoami", nil); status != 401 || body != unknown {
+		t.Errorf("THE POINT: an expired token through another domain = %d %s", status, body)
+	}
+}
+
 // TestClientsAccount: a device signs in the old way with a password Mochi
 // minted for it, asking for a token that expires, and renews it; a device
 // is removed only with that password, and its token ends with it; the

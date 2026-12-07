@@ -34,11 +34,13 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -238,6 +240,103 @@ func signin_issuer(c *gin.Context) string {
 	return strings.TrimSuffix(network_scheme, "://") + "://" + host
 }
 
+// === Domains ===
+//
+// One server signs in for every domain it serves accounts on, and shows no
+// one which domains it serves together: a client, a request or a code given
+// through one domain is unknown on any other, a token is taken only where its
+// account's apps reach it, and each domain has its own DPoP nonce and its own
+// count of registrations.
+
+// signin_seal_length is how long the seal on a bound identifier is.
+const signin_seal_length = 20
+
+// signin_bound makes an identifier given through an issuer: random, and
+// sealed with a keyed hash of the issuer and the random part, so another
+// issuer refuses it before looking for it, as it refuses one never given.
+func signin_bound(issuer string) string {
+	random := random_alphanumeric(24)
+	return random + signin_seal(issuer, random)
+}
+
+// signin_bound_by says whether an identifier was given through an issuer.
+func signin_bound_by(id string, issuer string) bool {
+	if issuer == "" || len(id) <= signin_seal_length {
+		return false
+	}
+	cut := len(id) - signin_seal_length
+	return hmac.Equal([]byte(id[cut:]), []byte(signin_seal(issuer, id[:cut])))
+}
+
+// signin_seal is the seal on an identifier's random part for an issuer.
+func signin_seal(issuer string, random string) string {
+	mac := hmac.New(sha256.New, []byte(networks_key("signin-issuer", key_p256)))
+	mac.Write([]byte(issuer + "\n" + random))
+	return hex.EncodeToString(mac.Sum(nil))[:signin_seal_length]
+}
+
+// account_reached is the host an app reaches a hosted account at
+// (signin_reached).
+func account_reached(row map[string]any) string {
+	domain, _ := account_data(row)["domain"].(string)
+	return signin_reached(fmt.Sprint(row["type"]), domain)
+}
+
+// signin_reached is the host an app reaches an account on a network and a
+// domain at, without a port and as the transport writes it (url_host): the
+// domain, or for a Bluesky account the host of its data server
+// (atproto_endpoint), which development may move. "" for no domain.
+func signin_reached(network string, domain string) string {
+	if domain == "" {
+		return ""
+	}
+	if network == "bluesky" {
+		u, err := url.Parse(atproto_endpoint(domain))
+		if err != nil {
+			return ""
+		}
+		domain = u.Host
+	}
+	if host, _, err := net.SplitHostPort(domain); err == nil {
+		domain = host
+	}
+	return url_host(domain)
+}
+
+// signin_arrived says whether a request arrived where an app reaches a hosted
+// account (account_reached). The client interfaces take an account's
+// password or token only there, as its apps reach it nowhere else, and
+// refuse it elsewhere as they refuse one never given.
+func signin_arrived(c *gin.Context, row map[string]any) bool {
+	return signin_here(c, account_reached(row))
+}
+
+// signin_here says whether a request arrived at a host signin_reached gave.
+func signin_here(c *gin.Context, reached string) bool {
+	return reached != "" && reached == url_host(activitypub_host(c))
+}
+
+// signin_issued says whether a hosted account is reached at an issuer's host
+// (account_reached), so that a sign-in through the issuer may be to it.
+func signin_issued(issuer string, row map[string]any) bool {
+	u, err := url.Parse(issuer)
+	reached := account_reached(row)
+	return err == nil && reached != "" && reached == url_host(u.Hostname())
+}
+
+// signin_token_arrived says whether a request may use a sign-in, by the user
+// and the account it was made for, where it arrived (signin_arrived). The
+// account is read from the actors every hosted account is recorded in
+// (actor_register), not from the user's files, which a restore may be
+// replacing.
+func signin_token_arrived(c *gin.Context, uid string, account string) bool {
+	row, _ := networks_database().row("select network, domain from actors where id=? and user=? and deleted=0", account, uid)
+	if row == nil {
+		return false
+	}
+	return signin_here(c, signin_reached(row_string(row, "network"), row_string(row, "domain")))
+}
+
 // signin_metadata answers the authorization server's document.
 func signin_metadata(c *gin.Context) {
 	c.JSON(http.StatusOK, signin_document(c))
@@ -277,8 +376,19 @@ func signin_fail(c *gin.Context, status int, code string, description string) {
 
 // === Clients ===
 
-// client_registered reads a registered client by id.
-func client_registered(id string) *signin_client {
+// client_registered reads a client registered through an issuer by id: one
+// registered through another is refused before it is looked for
+// (signin_bound_by), as one never registered.
+func client_registered(id string, issuer string) *signin_client {
+	if !signin_bound_by(id, issuer) {
+		return nil
+	}
+	return client_read(id)
+}
+
+// client_read reads a registered client by id, through whichever issuer it
+// was registered: for naming one to its user, never for a request.
+func client_read(id string) *signin_client {
 	row, _ := db_open("db/networks.db").row("select id, secret, name, website, redirects, scopes, network from applications where id=?", id)
 	if row == nil {
 		return nil
@@ -291,9 +401,10 @@ func client_registered(id string) *signin_client {
 	return cl
 }
 
-// client_store keeps a registration and returns it.
-func client_store(name string, website string, redirects []string, scopes string, network string, secret bool) *signin_client {
-	cl := &signin_client{ID: random_alphanumeric(32), Name: name, Website: website, Redirects: redirects, Scopes: scopes, Network: network, Method: "none"}
+// client_store keeps a registration made through an issuer and returns it,
+// its id bound to the issuer (signin_bound).
+func client_store(name string, website string, redirects []string, scopes string, network string, secret bool, issuer string) *signin_client {
+	cl := &signin_client{ID: signin_bound(issuer), Name: name, Website: website, Redirects: redirects, Scopes: scopes, Network: network, Method: "none"}
 	if secret {
 		cl.Secret = random_alphanumeric(48)
 		cl.Method = "secret"
@@ -309,17 +420,19 @@ const client_name_maximum = 100
 // asked of a token, as registration is open to anyone.
 const client_field_maximum = 1024
 
-// rate_limit_registration bounds the clients one address registers: thirty an
-// hour, many apps signing in from one office between them.
+// rate_limit_registration bounds the clients one address registers through
+// one domain: thirty an hour, many apps signing in from one office between
+// them. Each domain counts its own, so one refusing says nothing of another.
 var rate_limit_registration = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 30, window: 3600}
 
 // client_registration_allowed answers whether an address may register a
 // client now, writing the refusal when not.
 func client_registration_allowed(c *gin.Context) bool {
-	if rate_limit_registration.allow(rate_limit_client_key(c)) {
+	key := rate_limit_client_key(c) + " " + signin_issuer(c)
+	if rate_limit_registration.allow(key) {
 		return true
 	}
-	c.Header("Retry-After", strconv.Itoa(rate_limit_registration.retry(rate_limit_client_key(c))))
+	c.Header("Retry-After", strconv.Itoa(rate_limit_registration.retry(key)))
 	signin_fail(c, http.StatusTooManyRequests, "too_many_requests", "too many registrations from this address")
 	return false
 }
@@ -428,7 +541,7 @@ func signin_register_mastodon(c *gin.Context) {
 	if !client_registration_allowed(c) {
 		return
 	}
-	cl := client_store(name, website, redirects, scopes, "fediverse", true)
+	cl := client_store(name, website, redirects, scopes, "fediverse", true, signin_issuer(c))
 	webpush_ensure()
 	c.JSON(http.StatusOK, map[string]any{
 		"id":            cl.ID,
@@ -450,7 +563,7 @@ func signin_app_credentials(c *gin.Context) {
 	if t == nil {
 		return
 	}
-	cl := client_registered(t.Client)
+	cl := client_registered(t.Client, signin_issuer(c))
 	if cl == nil {
 		signin_fail(c, http.StatusUnauthorized, "invalid_token", "the token's app is gone")
 		return
@@ -509,7 +622,7 @@ func signin_register(c *gin.Context) {
 	} else if body.Scope != "" && !strings.Contains(body.Scope, "matrix") {
 		network = "fediverse"
 	}
-	cl := client_store(name, body.URI, body.Redirects, body.Scope, network, secret)
+	cl := client_store(name, body.URI, body.Redirects, body.Scope, network, secret, signin_issuer(c))
 	answer := map[string]any{
 		"client_id":                  cl.ID,
 		"client_id_issued_at":        now(),
@@ -646,7 +759,7 @@ func client_resolve(c *gin.Context, id string) (*signin_client, error) {
 	if strings.HasPrefix(id, network_scheme) {
 		return client_fetch(c, id)
 	}
-	if cl := client_registered(id); cl != nil {
+	if cl := client_registered(id, signin_issuer(c)); cl != nil {
 		return cl, nil
 	}
 	return nil, fmt.Errorf("unknown client")
@@ -831,15 +944,16 @@ func signin_proof_remember(jti string) (fresh bool, room bool) {
 	return true, true
 }
 
-// signin_nonce is the current DPoP nonce, or the previous window's when
-// previous is set.
-func signin_nonce(previous bool) string {
+// signin_nonce is the current DPoP nonce of the host a request came by, or
+// the previous window's when previous is set: each host has its own, so two
+// domains' nonces do not show them served together.
+func signin_nonce(c *gin.Context, previous bool) string {
 	window := now() / signin_proof_window
 	if previous {
 		window--
 	}
 	mac := hmac.New(sha256.New, []byte(networks_key("signin-nonce", key_p256)))
-	mac.Write([]byte(strconv.FormatInt(window, 10)))
+	mac.Write([]byte(strings.ToLower(c.Request.Host) + "\n" + strconv.FormatInt(window, 10)))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))[:24]
 }
 
@@ -849,7 +963,7 @@ func signin_nonce(previous bool) string {
 // where required, is answered with the nonce to use. Writes the refusal.
 func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 	proof := c.GetHeader("DPoP")
-	c.Header("DPoP-Nonce", signin_nonce(false))
+	c.Header("DPoP-Nonce", signin_nonce(c, false))
 	if proof == "" {
 		if !required {
 			return "", true
@@ -878,7 +992,7 @@ func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 		return "", false
 	}
 	nonce, _ := claims["nonce"].(string)
-	if nonce != signin_nonce(false) && nonce != signin_nonce(true) {
+	if nonce != signin_nonce(c, false) && nonce != signin_nonce(c, true) {
 		c.Header("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
 		signin_fail(c, http.StatusBadRequest, "use_dpop_nonce", "a fresh nonce is needed")
 		return "", false
@@ -995,7 +1109,7 @@ func request_build(c *gin.Context, cl *signin_client, values url.Values) (*signi
 		}
 	}
 	return &signin_request{
-		ID:        random_alphanumeric(32),
+		ID:        signin_bound(signin_issuer(c)),
 		Client:    cl.ID,
 		Redirect:  redirect,
 		Scope:     scope,
@@ -1073,7 +1187,11 @@ func signin_authorize(c *gin.Context) {
 			signin_fail(c, http.StatusBadRequest, "invalid_request", "unknown request_uri")
 			return
 		}
-		r = request_take("signin_pushed", id)
+		// One pushed through another domain is not taken, as it is not
+		// this one's to end.
+		if signin_bound_by(id, signin_issuer(c)) {
+			r = request_take("signin_pushed", id)
+		}
 		if r == nil {
 			signin_fail(c, http.StatusBadRequest, "invalid_request", "the pushed request is unknown or has expired")
 			return
@@ -1168,7 +1286,7 @@ func signin_writes(r *signin_request) bool {
 	return true
 }
 
-// mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), destination (where the code goes: the redirect's host, a native app's scheme, or "" for a code the user copies), network, scope, the scopes as a list, writes (whether the client asks to post), hint (the account the client suggested), and accounts, the user's hosted accounts on the network the client may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission
+// mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), destination (where the code goes: the redirect's host, a native app's scheme, or "" for a code the user copies), network, scope, the scopes as a list, writes (whether the client asks to post), hint (the account the client suggested), and accounts, the user's hosted accounts on the network, on the domain the client asked through, that it may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission
 func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id); err != nil {
@@ -1185,7 +1303,9 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	name, website := signin_client_describe(r.Client)
 	var accounts []map[string]any
 	for _, row := range accounts_hosted(user, r.Network) {
-		if signin_down(row) {
+		// Only an account reached where the client asked is one to sign in
+		// to, as its token is taken nowhere else (signin_arrived).
+		if signin_down(row) || !signin_issued(r.Issuer, row) {
 			continue
 		}
 		// A Matrix account on no handle its user holds is none to sign in.
@@ -1253,7 +1373,7 @@ func signin_destination(r *signin_request) string {
 // application's name and website, a known AT Protocol client's from its
 // document, else the id alone.
 func signin_client_describe(id string) (string, string) {
-	if cl := client_registered(id); cl != nil {
+	if cl := client_read(id); cl != nil {
 		return cl.Name, cl.Website
 	}
 	if strings.HasPrefix(id, network_scheme) {
@@ -1264,7 +1384,7 @@ func signin_client_describe(id string) (string, string) {
 	return id, ""
 }
 
-// mochi.oauth.approve(id, account, feed="") -> dict | None: Approve a sign-in for one of the user's hosted accounts on the request's network, naming the feed posts made from the client land in where the client asks to write and the account has no home feed yet (decision 42). Returns {url}, where the browser is sent: the client's redirect carrying the code; or {code}, for a client that takes the code out of band, for the user to copy into it. None for a request that is gone: expired, or already answered. Only the login app holds the permission
+// mochi.oauth.approve(id, account, feed="") -> dict | None: Approve a sign-in for one of the user's hosted accounts on the request's network, on the domain the client asked through, naming the feed posts made from the client land in where the client asks to write and the account has no home feed yet (decision 42). Returns {url}, where the browser is sent: the client's redirect carrying the code; or {code}, for a client that takes the code out of band, for the user to copy into it. None for a request that is gone: expired, or already answered. Only the login app holds the permission
 func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id, account, feed string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id, "account", &account, "feed?", &feed); err != nil {
@@ -1282,6 +1402,9 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	if row == nil || row["type"] != r.Network || ((r.Network == "matrix" || r.Network == "xmpp") && hosted_identifier(user, row) == "") {
 		return sl_error(fn, "the account is not the user's on %s", r.Network)
 	}
+	if !signin_issued(r.Issuer, row) {
+		return sl_error(fn, "the account is not reached where the client asked")
+	}
 	if signin_down(row) {
 		return sl_error(fn, "the account has been taken down")
 	}
@@ -1298,7 +1421,7 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 			return sl_error(fn, "%v", err)
 		}
 	}
-	code := &signin_request{ID: random_alphanumeric(40), Client: r.Client, Redirect: r.Redirect, Scope: r.Scope, State: r.State, Challenge: r.Challenge, Network: r.Network, Issuer: r.Issuer, Key: r.Key, Nonce: r.Nonce, Hint: user.UID + "/" + account}
+	code := &signin_request{ID: signin_bound(r.Issuer), Client: r.Client, Redirect: r.Redirect, Scope: r.Scope, State: r.State, Challenge: r.Challenge, Network: r.Network, Issuer: r.Issuer, Key: r.Key, Nonce: r.Nonce, Hint: user.UID + "/" + account}
 	request_store("signin_code", code, signin_code_lifetime)
 	if r.Redirect == signin_out_of_band {
 		return sl_encode(map[string]any{"code": code.ID}), nil
@@ -1356,7 +1479,12 @@ func signin_token(c *gin.Context) {
 // and the verifier must match what the request named, and the key the request
 // bound must be the one proving now.
 func signin_token_code(c *gin.Context, cl *signin_client, key string) {
-	code := request_take("signin_code", c.PostForm("code"))
+	// A code given through another domain is not taken, as it is not this
+	// one's to end.
+	var code *signin_request
+	if signin_bound_by(c.PostForm("code"), signin_issuer(c)) {
+		code = request_take("signin_code", c.PostForm("code"))
+	}
 	if code == nil || code.Client != cl.ID {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the code is unknown, used or another client's")
 		return
@@ -1507,7 +1635,9 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 	}
 	db := db_open("db/users.db")
 	var t Token
-	if !db.scan(&t, "select hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device from tokens where refresh=? and kind=?", token_hash(c.PostForm("refresh_token")), token_signin) || t.Client != cl.ID {
+	// One for an account reached elsewhere is refused before anything else
+	// of it is told or ended (signin_arrived).
+	if !db.scan(&t, "select hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device from tokens where refresh=? and kind=?", token_hash(c.PostForm("refresh_token")), token_signin) || t.Client != cl.ID || !signin_token_arrived(c, t.User, t.Account) {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token is unknown or another client's")
 		return
 	}
@@ -1570,7 +1700,8 @@ func signin_token_client(c *gin.Context, cl *signin_client) {
 	c.JSON(http.StatusOK, map[string]any{"access_token": token, "token_type": "Bearer", "scope": scope, "created_at": now()})
 }
 
-// signin_revoke ends a token: an access or a refresh token of the client.
+// signin_revoke ends a token: an access or a refresh token of the client,
+// for an account reached where the request arrived (signin_arrived).
 // Answers 200 whatever happened, as the protocol asks.
 func signin_revoke(c *gin.Context) {
 	cl := client_authenticate(c)
@@ -1579,7 +1710,7 @@ func signin_revoke(c *gin.Context) {
 	}
 	hash := token_hash(c.PostForm("token"))
 	db := db_open("db/users.db")
-	if row, _ := db.row("select hash from tokens where (hash=? or refresh=?) and kind=? and client=?", hash, hash, token_signin, cl.ID); row != nil {
+	if row, _ := db.row("select hash, user, account from tokens where (hash=? or refresh=?) and kind=? and client=?", hash, hash, token_signin, cl.ID); row != nil && signin_token_arrived(c, row_string(row, "user"), row_string(row, "account")) {
 		token_delete(row_string(row, "hash"))
 	}
 	db_open("db/networks.db").exec("delete from tokens where hash=? and client=?", hash, cl.ID)
@@ -1587,8 +1718,9 @@ func signin_revoke(c *gin.Context) {
 }
 
 // signin_validate checks a token another client signed in with, for the
-// engines: it must be a sign-in token within its life, and bound to the key
-// proving possession when it is bound at all. The proof is checked against
+// engines: it must be a sign-in token within its life, for an account reached
+// where the request arrived (signin_arrived), and bound to the key proving
+// possession when it is bound at all. The proof is checked against
 // the request. Answers the token, with its use recorded, or nil with the
 // refusal written.
 func signin_validate(c *gin.Context) *Token {
@@ -1601,7 +1733,7 @@ func signin_validate(c *gin.Context) *Token {
 		return nil
 	}
 	t := token_lookup(raw)
-	if t == nil || t.Kind != token_signin {
+	if t == nil || t.Kind != token_signin || !signin_token_arrived(c, t.User, t.Account) {
 		c.Header("WWW-Authenticate", scheme+` error="invalid_token"`)
 		signin_fail(c, http.StatusUnauthorized, "invalid_token", "the token is not valid")
 		return nil

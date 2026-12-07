@@ -318,6 +318,57 @@ func TestXrpcResolveHandleElsewhere(t *testing.T) {
 	}
 }
 
+// TestXrpcDomainsApart: a session is taken only at its account's data
+// server: through another host the server answers for, its token is refused
+// as one never given, expired or not, and it is neither renewed nor ended
+// there.
+func TestXrpcDomainsApart(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, refresh := xrpc_signin(t, alice)
+	elsewhere := map[string]string{"Host": "other.example"}
+	if w, answer := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("the session at its data server = %d %v", w.Code, answer)
+	}
+	unknown, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", "made.up.token", nil, elsewhere)
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, elsewhere); w.Code != http.StatusUnauthorized || w.Body.String() != unknown.Body.String() {
+		t.Errorf("THE POINT: the session through another host = %d %s, as one never given: %s", w.Code, w.Body.String(), unknown.Body.String())
+	}
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, elsewhere); w.Code != http.StatusBadRequest || answer["error"] != "ExpiredToken" {
+		t.Errorf("THE POINT: renewing through another host = %d %v", w.Code, answer)
+	}
+	w, renewed := xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("THE POINT: renewing at the data server, after another host refused it = %d %v", w.Code, renewed)
+	}
+	access = renewed["accessJwt"].(string)
+	xrpc_call(t, "POST", "com.atproto.server.deleteSession", access, nil, elsewhere)
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: ending the session through another host ended it: %d", w.Code)
+	}
+	db_open("db/users.db").exec("update tokens set expires=? where hash=?", now()-1, token_hash(access))
+	if _, answer := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil); answer["error"] != "ExpiredToken" {
+		t.Fatalf("an expired session at its data server = %v", answer)
+	}
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, elsewhere); w.Code != http.StatusUnauthorized || w.Body.String() != unknown.Body.String() {
+		t.Errorf("THE POINT: an expired session through another host = %d %s", w.Code, w.Body.String())
+	}
+
+	// With the data server set elsewhere for development, the account is
+	// reached there, and not on its own domain.
+	saved := atproto_endpoint_override
+	atproto_endpoint_override = "http://localhost:8081/"
+	t.Cleanup(func() { atproto_endpoint_override = saved })
+	development := map[string]string{"Host": "localhost:8081"}
+	password := password_mint(alice, "b1", "bluesky", "Development")
+	w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": password}, development)
+	if w.Code != http.StatusOK {
+		t.Fatalf("THE POINT: signing in at the development data server = %d %v", w.Code, answer)
+	}
+	if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", answer["accessJwt"].(string), nil, nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: the session on the account's own domain, its data server set elsewhere = %d", w.Code)
+	}
+}
+
 // TestXrpcSession: an app signs in with the account's handle and a minted
 // password, and is given tokens a client reads as JWTs naming the account
 // and when they expire; the access token reads the session, a wrong password
@@ -341,13 +392,12 @@ func TestXrpcSession(t *testing.T) {
 	if xrpc_claims(t, refresh)["scope"] != "com.atproto.refresh" {
 		t.Error("the refresh token is not one")
 	}
-	// Signed in through another of the server's hosts, the tokens are still
-	// for the account's own data server.
+	// Through another of the server's hosts the account is not one to sign
+	// in to, as with a wrong password, so the two hosts do not show they are
+	// served together.
 	other := password_mint(alice, "b1", "bluesky", "Other")
-	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": other}, map[string]string{"Host": "other.example"}); w.Code != http.StatusOK {
-		t.Errorf("createSession through another host = %d %v", w.Code, answer)
-	} else if aud := xrpc_claims(t, answer["accessJwt"].(string))["aud"]; aud != "did:web:example.com" {
-		t.Errorf("THE POINT: a session made through another host is for %v, want the account's own data server", aud)
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": other}, map[string]string{"Host": "other.example"}); w.Code != http.StatusUnauthorized || answer["error"] != "AuthenticationRequired" {
+		t.Errorf("THE POINT: createSession through another host = %d %v", w.Code, answer)
 	}
 
 	w, answer := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil)
@@ -403,7 +453,7 @@ func TestXrpcSession(t *testing.T) {
 	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('own.example', 'sky', ?, 'handle', 1)", alice.UID)
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b9', 'bluesky', '', 'sky.own.example', ?, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "sky", "domain": "own.example", "did": "did:plc:skyskyskyskyskyskyskysky"}))
 	password := password_mint(alice, "b9", "bluesky", "Tablet")
-	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "sky.own.example", "password": password}, nil); w.Code != http.StatusOK || answer["did"] != "did:plc:skyskyskyskyskyskyskysky" {
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "sky.own.example", "password": password}, map[string]string{"Host": "own.example"}); w.Code != http.StatusOK || answer["did"] != "did:plc:skyskyskyskyskyskyskysky" {
 		t.Errorf("signing in on the user's own domain = %d %v", w.Code, answer)
 	}
 	if w, _ := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": password}, nil); w.Code != http.StatusUnauthorized {
@@ -1229,9 +1279,13 @@ func TestXrpcMoveIn(t *testing.T) {
 		t.Errorf("createAccount with a wrong password = %d", w.Code)
 	}
 	// The service a token is for is this server as the account's data
-	// server, whatever host the request names.
-	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createAccount", elsewhere, body, map[string]string{"Host": "other.example"}); w.Code != http.StatusUnauthorized {
-		t.Errorf("THE POINT: createAccount with a token for another service, sent under its host = %d %v", w.Code, answer)
+	// server; under another host the account is not one to arrive at, as
+	// one unknown there.
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createAccount", elsewhere, body, nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: createAccount with a token for another service = %d %v", w.Code, answer)
+	}
+	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createAccount", elsewhere, body, map[string]string{"Host": "other.example"}); w.Code != http.StatusBadRequest || answer["error"] != "InvalidInviteCode" {
+		t.Errorf("THE POINT: createAccount sent under another host = %d %v", w.Code, answer)
 	}
 	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createAccount", unbound, body, nil); w.Code != http.StatusUnauthorized {
 		t.Errorf("THE POINT: createAccount with a token for no method = %d %v", w.Code, answer)

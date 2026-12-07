@@ -94,26 +94,25 @@ func mastodon_bearer(c *gin.Context) string {
 }
 
 // mastodon_authenticate checks a request's token is a Mastodon app's,
-// signed in to a hosted fediverse account and holding the scope asked, and
-// writes the refusal.
+// signed in to a hosted fediverse account on the domain the request arrived
+// on (signin_arrived) and holding the scope asked, and writes the refusal.
 func mastodon_authenticate(c *gin.Context, scope string) *mastodon_session {
 	t := token_lookup(mastodon_bearer(c))
 	if t == nil || t.Kind != token_signin || t.Network != "fediverse" || t.JKT != "" {
 		mastodon_error(c, http.StatusUnauthorized, "The access token is invalid")
 		return nil
 	}
+	user := user_by_uid(t.User)
+	var row map[string]any
+	if user != nil {
+		row = account_hosted_get(user, t.Account)
+	}
+	if row == nil || row["type"] != "fediverse" || !signin_arrived(c, row) {
+		mastodon_error(c, http.StatusUnauthorized, "The access token is invalid")
+		return nil
+	}
 	if scope != "" && !mastodon_scoped(t, scope) {
 		mastodon_error(c, http.StatusForbidden, "This action is outside the authorized scopes")
-		return nil
-	}
-	user := user_by_uid(t.User)
-	if user == nil {
-		mastodon_error(c, http.StatusUnauthorized, "The access token is invalid")
-		return nil
-	}
-	row := account_hosted_get(user, t.Account)
-	if row == nil || row["type"] != "fediverse" {
-		mastodon_error(c, http.StatusUnauthorized, "The access token is invalid")
 		return nil
 	}
 	data := account_data(row)

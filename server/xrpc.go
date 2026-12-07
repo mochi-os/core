@@ -211,9 +211,10 @@ func xrpc_writes(t *Token) bool {
 }
 
 // xrpc_authorize checks a request's token is a Bluesky app's, signed in to a
-// hosted account the owner has not taken down, and reaches the level the
-// request needs (xrpc_allowed), and writes the refusal. A token bound to a
-// key needs its proof.
+// hosted account the owner has not taken down whose data server the request
+// arrived at (signin_arrived), and reaches the level the request needs
+// (xrpc_allowed), and writes the refusal. A token bound to a key needs its
+// proof.
 func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_session {
 	scheme, raw := xrpc_bearer(c)
 	if raw == "" || (!strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, "DPoP")) {
@@ -223,7 +224,7 @@ func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_sessio
 	t := xrpc_token(raw)
 	if t == nil {
 		var held Token
-		if db_open("db/users.db").scan(&held, "select hash, kind from tokens where hash=?", token_hash(raw)) && held.Kind == token_signin {
+		if db_open("db/users.db").scan(&held, "select hash, user, account, kind from tokens where hash=?", token_hash(raw)) && held.Kind == token_signin && signin_token_arrived(c, held.User, held.Account) {
 			xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 			return nil
 		}
@@ -231,6 +232,15 @@ func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_sessio
 		return nil
 	}
 	if t.Kind != token_signin || t.Network != "bluesky" {
+		xrpc_fail(c, http.StatusUnauthorized, "InvalidToken", "Token could not be verified")
+		return nil
+	}
+	user := user_by_uid(t.User)
+	var row map[string]any
+	if user != nil {
+		row = account_hosted_get(user, t.Account)
+	}
+	if row == nil || row["type"] != "bluesky" || atproto_did(row) == "" || !signin_arrived(c, row) {
 		xrpc_fail(c, http.StatusUnauthorized, "InvalidToken", "Token could not be verified")
 		return nil
 	}
@@ -246,16 +256,6 @@ func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_sessio
 	}
 	if !xrpc_allowed(t, level, scope) {
 		xrpc_fail(c, http.StatusForbidden, "InsufficientScope", "The token does not allow this")
-		return nil
-	}
-	user := user_by_uid(t.User)
-	if user == nil {
-		xrpc_fail(c, http.StatusUnauthorized, "InvalidToken", "Token could not be verified")
-		return nil
-	}
-	row := account_hosted_get(user, t.Account)
-	if row == nil || row["type"] != "bluesky" || atproto_did(row) == "" {
-		xrpc_fail(c, http.StatusUnauthorized, "InvalidToken", "Token could not be verified")
 		return nil
 	}
 	if atproto_down(row) {
@@ -340,10 +340,14 @@ func xrpc_dispatch(c *gin.Context, name string) bool {
 		}
 	case "POST com.atproto.server.deleteSession":
 		_, raw := xrpc_bearer(c)
+		// A session of an account reached elsewhere is not this one's to
+		// end (signin_arrived).
 		if raw != "" {
-			rows, _ := db_open("db/users.db").rows("select hash from tokens where (hash=? or refresh=?) and network='bluesky' and kind=?", token_hash(raw), token_hash(raw), token_signin)
+			rows, _ := db_open("db/users.db").rows("select hash, user, account from tokens where (hash=? or refresh=?) and network='bluesky' and kind=?", token_hash(raw), token_hash(raw), token_signin)
 			for _, row := range rows {
-				token_delete(row_string(row, "hash"))
+				if signin_token_arrived(c, row_string(row, "user"), row_string(row, "account")) {
+					token_delete(row_string(row, "hash"))
+				}
 			}
 		}
 		c.JSON(http.StatusOK, map[string]any{})
@@ -434,8 +438,10 @@ func xrpc_create_session(c *gin.Context) {
 	if !xrpc_password_allowed(c) {
 		return
 	}
+	// An account whose data server is elsewhere is not one to sign in to
+	// here (signin_arrived).
 	user, row, password := password_check("bluesky", strings.TrimPrefix(body.Identifier, "@"), body.Password)
-	if user == nil || row == nil || atproto_did(row) == "" {
+	if user == nil || row == nil || atproto_did(row) == "" || !signin_arrived(c, row) {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 		return
 	}
@@ -468,6 +474,12 @@ func xrpc_refresh_session(c *gin.Context) {
 	var row map[string]any
 	if user != nil {
 		row = account_hosted_get(user, t.Account)
+	}
+	// A session of an account reached elsewhere is refused as one never
+	// given, and not ended (signin_arrived).
+	if row != nil && !signin_arrived(c, row) {
+		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
+		return
 	}
 	if row != nil && atproto_down(row) {
 		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
@@ -1531,8 +1543,10 @@ func xrpc_create_account(c *gin.Context) {
 	if !xrpc_password_allowed(c) {
 		return
 	}
+	// An account whose data server is elsewhere is not one to arrive at
+	// here (signin_arrived).
 	user, row, minted := password_check("bluesky", strings.ToLower(body.Handle), password)
-	if user == nil || row == nil {
+	if user == nil || row == nil || !signin_arrived(c, row) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidInviteCode", "Make the account ready in Mochi first, and give the password it mints")
 		return
 	}

@@ -359,16 +359,18 @@ func clients_authenticate(c *gin.Context) *clients_session {
 		c.JSON(http.StatusUnauthorized, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown or expired access token", "soft_logout": soft}) // i18n-ok: Matrix error codes and their text are protocol, read by clients
 		return nil
 	}
+	// A token of an account on another domain is refused as one never given
+	// (signin_arrived).
 	t := token_lookup(raw)
 	if t == nil {
 		// One that expired is still in the store: the client refreshes it.
 		var expired Token
-		if db_open("db/users.db").scan(&expired, "select hash, kind from tokens where hash=?", token_hash(raw)) && expired.Kind == token_signin {
+		if db_open("db/users.db").scan(&expired, "select hash, user, account, kind from tokens where hash=?", token_hash(raw)) && expired.Kind == token_signin && signin_token_arrived(c, expired.User, expired.Account) {
 			return refuse(true)
 		}
 		return refuse(false)
 	}
-	if t.Kind != token_signin || t.Network != "matrix" || t.Device == "" {
+	if t.Kind != token_signin || t.Network != "matrix" || t.Device == "" || !signin_token_arrived(c, t.User, t.Account) {
 		return refuse(false)
 	}
 	if !clients_scoped(t) {
@@ -832,8 +834,10 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_limited(c, ip)
 		return
 	}
+	// An address on another domain is not one to sign in to here
+	// (signin_arrived).
 	user, row, password := password_check("matrix", address, clients_password(address, body.Password))
-	if user == nil {
+	if user == nil || !signin_arrived(c, row) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
 		return
 	}
@@ -1061,8 +1065,10 @@ func clients_refresh(c *gin.Context) {
 	if !clients_body(c, &body) {
 		return
 	}
+	// One of an account on another domain is refused as one never given,
+	// and not ended (signin_arrived).
 	var t Token
-	if body.Refresh == "" || !db_open("db/users.db").scan(&t, "select hash, user, name, scopes, created, kind, client, account, network, device, password from tokens where refresh=? and kind=? and network='matrix' and client=''", token_hash(body.Refresh), token_signin) {
+	if body.Refresh == "" || !db_open("db/users.db").scan(&t, "select hash, user, name, scopes, created, kind, client, account, network, device, password from tokens where refresh=? and kind=? and network='matrix' and client=''", token_hash(body.Refresh), token_signin) || !signin_token_arrived(c, t.User, t.Account) {
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
 		return
 	}
@@ -1256,14 +1262,15 @@ func clients_credential(c *gin.Context) string {
 }
 
 // clients_identified says whether a request carries the access token of a
-// device signed in here, answering it nothing either way.
+// device signed in here, to an account on the domain the request arrived on
+// (signin_arrived), answering it nothing either way.
 func clients_identified(c *gin.Context) bool {
 	raw := clients_credential(c)
 	if raw == "" {
 		return false
 	}
 	t := token_lookup(raw)
-	return t != nil && t.Kind == token_signin && t.Network == "matrix" && t.Device != ""
+	return t != nil && t.Kind == token_signin && t.Network == "matrix" && t.Device != "" && signin_token_arrived(c, t.User, t.Account)
 }
 
 // === Profiles ===

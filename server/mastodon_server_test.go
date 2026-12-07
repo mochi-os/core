@@ -478,6 +478,10 @@ func mastodon_request(t *testing.T, token string, method string, path string, bo
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	for i := 0; i+1 < len(headers); i += 2 {
+		if headers[i] == "Host" {
+			request.Host = headers[i+1]
+			continue
+		}
 		request.Header.Set(headers[i], headers[i+1])
 	}
 	w := httptest.NewRecorder()
@@ -501,6 +505,28 @@ func mastodon_items(v any) []map[string]any {
 		}
 	}
 	return out
+}
+
+// TestMastodonDomainsApart: a Mastodon app's token is taken only on its
+// account's domain: through another domain the server answers for it is
+// refused as one never given, even where it lacks the scope asked.
+func TestMastodonDomainsApart(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	token := mastodon_token(t, alice, "read")
+	if w, body := mastodon_request(t, token, "GET", "/api/v1/accounts/verify_credentials", nil); w.Code != 200 {
+		t.Fatalf("the token on its account's domain: %d %v", w.Code, body)
+	}
+	unknown, _ := mastodon_request(t, token_generate(), "GET", "/api/v1/accounts/verify_credentials", nil, "Host", "other.example")
+	for _, path := range []string{"/api/v1/accounts/verify_credentials", "/api/v1/statuses"} {
+		method := "GET"
+		if path == "/api/v1/statuses" {
+			method = "POST"
+		}
+		if w, _ := mastodon_request(t, token, method, path, nil, "Host", "other.example"); w.Code != 401 || w.Body.String() != unknown.Body.String() {
+			t.Errorf("THE POINT: %s %s through another domain: %d %s, as a token never given: %s", method, path, w.Code, w.Body.String(), unknown.Body.String())
+		}
+	}
 }
 
 // TestMastodonAuthentication: a request without a token, with another

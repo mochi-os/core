@@ -219,12 +219,20 @@ var signin_scopes = []string{
 // signin_issuer is the sign-in server's identity for a request: HTTPS on the
 // host the request came by, when that host is the server's own domain or a
 // domain it serves accounts on; empty for any other host, which the server
-// does not sign in for. Tests may use a plain scheme.
+// does not sign in for. Tests may use a plain scheme. The host is read as
+// where a token is taken (signin_here) reads it, its port apart and written
+// as the transport writes it (url_host), so that a host with a trailing dot
+// is the same issuer as the one without, and a proof made for either names
+// it in full.
 func signin_issuer(c *gin.Context) string {
-	host := strings.ToLower(c.Request.Host)
-	bare := host
-	if h, _, found := strings.Cut(host, ":"); found && !strings.Contains(h, "]") {
-		bare = h
+	bare, port := c.Request.Host, ""
+	if h, p, err := net.SplitHostPort(bare); err == nil {
+		bare, port = h, p
+	}
+	bare = url_host(bare)
+	host := bare
+	if port != "" {
+		host = net.JoinHostPort(bare, port)
 	}
 	known := bare == server_domain()
 	if !known {
@@ -2028,10 +2036,39 @@ func password_store(user *User, account string, network string, name string, pas
 	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, 0)", token_hash(password), user.UID)
 }
 
+// account_sought runs as an address is looked up (account_by_address). It
+// does nothing; a test counts the lookups there.
+var account_sought = func(network string, address string) {}
+
+// account_domains are the domains an address on a network may be hosted
+// on, read from the address alone, and whether it names any: the domain of
+// user@domain or @user@domain on the fediverse and XMPP and of @user:domain
+// on Matrix; for a Bluesky handle the handle itself, as a domain of its own,
+// and the domain it is a name on. A DID names none.
+func account_domains(network string, address string) ([]string, bool) {
+	address = strings.ToLower(strings.TrimSpace(address))
+	switch network {
+	case "fediverse", "xmpp":
+		_, domain, _ := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(address, "xmpp:"), "@"), "@")
+		return []string{domain}, true
+	case "matrix":
+		_, domain, _ := strings.Cut(strings.TrimPrefix(address, "@"), ":")
+		return []string{domain}, true
+	case "bluesky":
+		if strings.HasPrefix(address, "did:") {
+			return nil, false
+		}
+		_, parent, _ := strings.Cut(address, ".")
+		return []string{address, parent}, true
+	}
+	return nil, false
+}
+
 // account_by_address finds the hosted account an address names on a network:
 // user@domain or @user@domain on the fediverse and XMPP, @user:domain on
 // Matrix, handle.domain or a DID on Bluesky, through the handle registry.
 func account_by_address(network string, address string) (*User, map[string]any) {
+	account_sought(network, address)
 	address = strings.ToLower(strings.TrimSpace(address))
 	name, domain := "", ""
 	switch network {
@@ -2112,9 +2149,15 @@ func password_check(network string, address string, password string) (*User, map
 // password_check_here is password_check for a password typed where a request
 // arrived: an account its apps reach elsewhere (signin_arrived) is refused
 // before its passwords are tried, so none is read or marked used, as for an
-// address that names no one.
+// address that names no one. An address on no domain reached here
+// (account_domains) is refused before it is looked up, so that the time an
+// answer takes does not show whether another domain the server answers
+// hosts it.
 func password_check_here(c *gin.Context, network string, address string, password string) (*User, map[string]any, *Token) {
 	if !strings.HasPrefix(password, "mochi-") {
+		return nil, nil, nil
+	}
+	if domains, named := account_domains(network, address); named && !slices.ContainsFunc(domains, func(domain string) bool { return signin_here(c, signin_reached(network, domain)) }) {
 		return nil, nil, nil
 	}
 	if user, row := account_by_address(network, address); user == nil || row == nil || !signin_arrived(c, row) {

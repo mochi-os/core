@@ -65,6 +65,43 @@ func (w *websub_calls) last(function string) Map {
 	return nil
 }
 
+// websub_settle waits for the subscriptions asked at the hub to be checked
+// with their subscribers (websub_pending), failing the test where one is not
+// within a few seconds.
+func websub_settle(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		websub_pending.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Error("a subscription asked at the hub was still being checked")
+	}
+}
+
+// TestWebsubIntakeSettles: a subscription asked at the hub is checked with
+// its subscriber on a goroutine of its own, which is counted, so a test waits
+// for it and its write lands in that test's databases.
+func TestWebsubIntakeSettles(t *testing.T) {
+	_, topic := create_websub_hub_topic(t)
+	release := make(chan struct{})
+	reader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		io.WriteString(w, r.URL.Query().Get("hub.challenge"))
+	}))
+	t.Cleanup(reader.Close)
+	if code := websub_request("POST", "/websub", url.Values{"hub.mode": {"subscribe"}, "hub.topic": {topic}, "hub.callback": {reader.URL + "/1"}, "hub.secret": {"s"}}, nil, "").Code; code != http.StatusAccepted {
+		t.Fatalf("subscribe = %d", code)
+	}
+	time.AfterFunc(200*time.Millisecond, func() { close(release) })
+	websub_settle(t)
+	if held, _ := networks_database().exists("select 1 from subscribers where topic=? and callback=?", topic, reader.URL+"/1"); !held {
+		t.Error("THE POINT: waiting for the hub's checks returned before the subscription it checked was kept")
+	}
+}
+
 // create_websub_test_env is alice with an app declaring the engines'
 // functions, the calls they make recorded.
 func create_websub_test_env(t *testing.T) (*User, *App, *websub_calls) {
@@ -88,6 +125,9 @@ func create_websub_test_env(t *testing.T) (*User, *App, *websub_calls) {
 	rate_limit_websub = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
 	rate_limit_webmention = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
 	t.Cleanup(func() {
+		// The subscriptions asked at the hub are checked on goroutines of
+		// their own, whose writes must land before the databases go.
+		websub_settle(t)
 		websub_caller, webmention_caller = saved_websub, saved_webmention
 		websub_quiet, websub_gather, websub_retries, webmention_delay = saved_quiet, saved_gather, saved_retries, saved_delay
 		apps_lock.Lock()

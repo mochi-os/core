@@ -436,6 +436,11 @@ func websub_host(callback string) string {
 	return host
 }
 
+// websub_pending counts the subscriptions asked at the hub still being
+// checked with their subscribers (websub_intent), which a test waits for
+// before its databases go.
+var websub_pending sync.WaitGroup
+
 // websub_intake takes a request to subscribe to, or unsubscribe from, a topic
 // published here: refused at once where the topic is none the app still
 // publishes, or a new subscription would pass the topic's or the host's
@@ -481,7 +486,11 @@ func websub_intake(c *gin.Context) {
 		}
 	}
 	c.AbortWithStatus(http.StatusAccepted)
-	go websub_intent(user, mode, topic, callback, secret, lease)
+	websub_pending.Add(1)
+	go func() {
+		defer websub_pending.Done()
+		websub_intent(user, mode, topic, callback, secret, lease)
+	}()
 }
 
 // websub_intent checks with a subscriber that it asked for what the hub was

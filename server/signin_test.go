@@ -1061,6 +1061,42 @@ func TestSigninMastodonScopeRegistered(t *testing.T) {
 	}
 }
 
+// sought counts the addresses looked up (account_by_address) while f runs.
+func sought(f func()) int {
+	saved := account_sought
+	var lock sync.Mutex
+	count := 0
+	account_sought = func(string, string) {
+		lock.Lock()
+		count++
+		lock.Unlock()
+	}
+	defer func() { account_sought = saved }()
+	f()
+	return count
+}
+
+// TestSigninIssuerHost: the issuer is read from the host as a token's
+// arrival is (signin_here): in any case and with a trailing dot it is the
+// domain's, its port kept; a host the server does not serve has none.
+func TestSigninIssuerHost(t *testing.T) {
+	create_signin_test_env(t)
+	for host, want := range map[string]string{
+		"example.com":       "http://example.com",
+		"Example.COM.":      "http://example.com",
+		"example.com.:8080": "http://example.com:8080",
+		"example.com..":     "",
+		"elsewhere.example": "",
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "http://example.com/oauth/token", nil)
+		c.Request.Host = host
+		if got := signin_issuer(c); got != want {
+			t.Errorf("THE POINT: the issuer at %q = %q, want %q", host, got, want)
+		}
+	}
+}
+
 // TestSigninClientsHeld: every client asks only for what it may: an AT
 // Protocol client for the scopes its document declares, a Matrix client for
 // the Matrix client scopes, a device of its own naming among them; a

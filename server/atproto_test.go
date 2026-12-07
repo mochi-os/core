@@ -434,6 +434,13 @@ func TestAtprotoAccount(t *testing.T) {
 	if _, answer := atproto_json(t, "/xrpc/com.atproto.identity.resolveHandle?handle=alice.example.com"); answer["did"] != did {
 		t.Errorf("resolveHandle = %v", answer)
 	}
+	// Asked through another domain the server answers, the handle is
+	// answered as one elsewhere is.
+	there := atproto_request(t, "other.example", "/xrpc/com.atproto.identity.resolveHandle?handle=alice.example.com")
+	elsewhere := atproto_request(t, "other.example", "/xrpc/com.atproto.identity.resolveHandle?handle=nobody.example.org")
+	if there.Code != 400 || there.Body.String() != elsewhere.Body.String() {
+		t.Errorf("THE POINT: a handle here asked through another domain = %d %s, one elsewhere = %s", there.Code, there.Body.String(), elsewhere.Body.String())
+	}
 	if _, answer := atproto_json(t, "/xrpc/com.atproto.server.describeServer"); answer["did"] != "did:web:example.com" {
 		t.Errorf("describeServer = %v", answer)
 	}

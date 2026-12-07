@@ -1405,6 +1405,11 @@ func rooms_take(ctx context.Context, local spec.ServerName, origin spec.ServerNa
 			return result
 		}
 		again[retry.EventID()] = true
+		// What the room has taken is told now, not after the fetches for
+		// the event gathered for again.
+		if out != nil {
+			out.flush()
+		}
 		// An event sent, where it was gathered for, follows only from what
 		// its server divulged (rooms_gather): its prev events are not filled
 		// from state its server would choose, and only its auth chain is
@@ -1760,15 +1765,26 @@ func rooms_before(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 	return before, rooms_snapshot_of(room, before, append(candidates, rooms_current_id(room))...), nil
 }
 
+// rooms_fill_limit is the most events rooms_fill asks a server for, and
+// takes from its answer.
+const rooms_fill_limit = 20
+
 // rooms_fill asks the server an event came from for the events between the
 // room's edge and it, and answers those with good signatures, oldest first.
+// An answer holding more than were asked for is read only for its last
+// rooms_fill_limit, the nearest the event as a server keeping to the limit
+// answers them, so that a server cannot have each of thousands checked and
+// its gaps filled.
 func rooms_fill(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU) []gomatrixserverlib.PDU {
 	room := event.RoomID().String()
 	edge, _ := rooms_edge(version, room)
-	answer, err := federation_client().LookupMissingEvents(ctx, local, origin, room, fclient.MissingEvents{Limit: 20, EarliestEvents: edge, LatestEvents: []string{event.EventID()}}, version.Version())
+	answer, err := federation_client().LookupMissingEvents(ctx, local, origin, room, fclient.MissingEvents{Limit: rooms_fill_limit, EarliestEvents: edge, LatestEvents: []string{event.EventID()}}, version.Version())
 	if err != nil {
 		debug("Matrix room %s: missing events from %s: %v", room, origin, err)
 		return nil
+	}
+	if len(answer.Events) > rooms_fill_limit {
+		answer.Events = answer.Events[len(answer.Events)-rooms_fill_limit:]
 	}
 	events := answer.Events.UntrustedEvents(version.Version())
 	failures := gomatrixserverlib.VerifyAllEventSignatures(ctx, events, federation_keyring(), federation_sender)
@@ -1855,9 +1871,13 @@ func rooms_gap(ctx context.Context, local spec.ServerName, origin spec.ServerNam
 		return err
 	}
 	rejected := rooms_authorised(event, auth) != nil || rooms_allowed(event, state) != nil
-	snapshot := rooms_snapshot_save(room, state)
-	rooms_keep(event, snapshot, rejected, true)
-	networks_database().exec("update events set before=?, replaces=? where id=? and before=0", snapshot, rooms_replaces(event, snapshot), previous)
+	// Kept with the room held, as every event the room takes is, so that it
+	// is not stored as a point while the room takes it into its timeline.
+	rooms_hold(room, func() {
+		snapshot := rooms_snapshot_save(room, state)
+		rooms_keep(event, snapshot, rejected, true)
+		networks_database().exec("update events set before=?, replaces=? where id=? and before=0", snapshot, rooms_replaces(event, snapshot), previous)
+	})
 	return nil
 }
 
@@ -3914,7 +3934,8 @@ func rooms_viewable(room string, server spec.ServerName) bool {
 // vouches for the event with no signature to check, and it is the one part of
 // the state shown that the invited can check: one shown in part, or of
 // another room, is refused, and so is an invitation showing it beside the
-// room's own.
+// room's own, or showing any create event twice, which is refused before the
+// second is read, so that copies cannot each be paid for.
 func rooms_invite_created(version gomatrixserverlib.IRoomVersion, room string, content []byte) gomatrixserverlib.PDU {
 	var request struct {
 		State []json.RawMessage `json:"invite_room_state"`
@@ -3930,6 +3951,9 @@ func rooms_invite_created(version gomatrixserverlib.IRoomVersion, room string, c
 		}
 		if json.Unmarshal(raw, &shown) != nil || shown.Type != spec.MRoomCreate || shown.Key == nil || *shown.Key != "" {
 			continue
+		}
+		if found != nil {
+			return nil
 		}
 		// Unredacted, so the inviter added nothing the hash does not
 		// cover: a key repeated in another case would be read one way by

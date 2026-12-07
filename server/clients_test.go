@@ -1979,13 +1979,21 @@ func TestClientsDomainsApart(t *testing.T) {
 	}
 	password := password_mint(alice, "m1", "matrix", "Laptop")
 	login := map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "@alice:example.com"}, "password": password, "refresh_token": true}
-	if status, _, answer := at("other.example", "", "POST", "/_matrix/client/v3/login", login); status != 403 || answer["errcode"] != "M_FORBIDDEN" {
-		t.Errorf("THE POINT: signing in through another domain = %d %v", status, answer)
+	if looked := sought(func() {
+		if status, _, answer := at("other.example", "", "POST", "/_matrix/client/v3/login", login); status != 403 || answer["errcode"] != "M_FORBIDDEN" {
+			t.Errorf("THE POINT: signing in through another domain = %d %v", status, answer)
+		}
+	}); looked != 0 {
+		t.Errorf("THE POINT: an address on another domain was looked up %d times before it was refused", looked)
 	}
 	if used := db_open("db/sessions.db").integer("select used from accesses where hash=?", token_hash(password)); used != 0 {
 		t.Errorf("THE POINT: the right password tried through another domain was marked used at %d", used)
 	}
-	status, _, signed := at("example.com", "", "POST", "/_matrix/client/v3/login", login)
+	var status int
+	var signed map[string]any
+	if looked := sought(func() { status, _, signed = at("example.com", "", "POST", "/_matrix/client/v3/login", login) }); looked == 0 {
+		t.Error("CONTROL: an address on the account's domain was not looked up")
+	}
 	if status != 200 {
 		t.Fatalf("signing in on the account's domain = %d %v", status, signed)
 	}

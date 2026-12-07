@@ -325,10 +325,17 @@ func TestLemmyNodeinfo(t *testing.T) {
 func TestLemmyDomainsApart(t *testing.T) {
 	_, _, _, password := create_lemmy_test_env(t)
 	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
-	if w, answer := lemmy_client_request_at(t, "other.example", "", "POST", "/api/v3/user/login", map[string]any{"username_or_email": "alice@example.com", "password": password}); w.Code != http.StatusBadRequest || answer["error"] != "incorrect_login" {
-		t.Errorf("THE POINT: signing in through another domain = %d %v", w.Code, answer)
+	if looked := sought(func() {
+		if w, answer := lemmy_client_request_at(t, "other.example", "", "POST", "/api/v3/user/login", map[string]any{"username_or_email": "alice@example.com", "password": password}); w.Code != http.StatusBadRequest || answer["error"] != "incorrect_login" {
+			t.Errorf("THE POINT: signing in through another domain = %d %v", w.Code, answer)
+		}
+	}); looked != 0 {
+		t.Errorf("THE POINT: an address on another domain was looked up %d times before it was refused", looked)
 	}
-	jwt := lemmy_client_login(t, password)
+	var jwt string
+	if looked := sought(func() { jwt = lemmy_client_login(t, password) }); looked == 0 {
+		t.Error("CONTROL: an address on the account's domain was not looked up")
+	}
 	if _, site := lemmy_client_request_at(t, "other.example", jwt, "GET", "/api/v3/site", nil); site["my_user"] != nil {
 		t.Errorf("THE POINT: the token through another domain signed in %v", site["my_user"])
 	}

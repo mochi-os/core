@@ -79,6 +79,12 @@ type matrix_remote struct {
 	// The most events it answers /get_missing_events with, where set: the
 	// newest of those asked for, short of the gap.
 	most int
+	// Whether it answers /get_missing_events with every event short of the
+	// gap, however few were asked for.
+	flood bool
+	// Where set, called with each request as it arrives, its method and
+	// path.
+	heard func(string)
 	// Whether the auth chains it answers leave out the room's create event.
 	bare bool
 	// What the remote answers a key query and a key claim with, as its
@@ -448,6 +454,9 @@ func (r *matrix_remote) serve(w http.ResponseWriter, req *http.Request) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 	r.asked = append(r.asked, req.Method+" "+req.URL.Path)
+	if r.heard != nil {
+		r.heard(req.Method + " " + req.URL.Path)
+	}
 	parts := strings.Split(strings.TrimPrefix(req.URL.EscapedPath(), "/_matrix/federation/"), "/")
 	for i := range parts {
 		parts[i], _ = url.PathUnescape(parts[i])
@@ -607,7 +616,11 @@ func (r *matrix_remote) serve(w http.ResponseWriter, req *http.Request) {
 				from = append(from, r.events[id].PrevEventIDs()...)
 			}
 		}
-		found := r.walk(from, stop, missing.Limit)
+		limit := missing.Limit
+		if r.flood {
+			limit = len(r.events)
+		}
+		found := r.walk(from, stop, limit)
 		if r.most > 0 && len(found) > r.most {
 			found = found[len(found)-r.most:]
 		}
@@ -1438,6 +1451,27 @@ func TestMatrixTransactions(t *testing.T) {
 		t.Errorf("THE POINT: the state at a gap, all held, was not asked for by its ids alone: %v", asked(since, "GET"))
 	}
 
+	// An answer holding more missing events than were asked for is read
+	// only for as many, those nearest the event, and the state at the gap
+	// before them asked for.
+	r.flood = true
+	var flooded []string
+	for i := range rooms_fill_limit + 5 {
+		flooded = append(flooded, fmt.Sprintf("flood %d", i))
+		r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": flooded[i]})
+	}
+	r.push(t, "flood", r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after the flood"}))
+	r.flood = false
+	taken := 0
+	for _, body := range flooded {
+		if shown(body) {
+			taken++
+		}
+	}
+	if !shown("after the flood") || taken != rooms_fill_limit || shown(flooded[0]) {
+		t.Errorf("THE POINT: of %d missing events answered for %d asked, %d were taken; the event after them shown %v", len(flooded), rooms_fill_limit, taken, shown("after the flood"))
+	}
+
 	// The state's events not held are fetched one by one where few, and the
 	// whole state is asked for where most are missing.
 	key := func(n int) *string {
@@ -1575,6 +1609,44 @@ func TestMatrixTransactions(t *testing.T) {
 	}
 }
 
+// TestMatrixGapHeld: a prev event no one sent, fetched to fill a gap, is
+// stored with its room held, as every event the room takes is, so it cannot
+// be stored as a point while the room takes the same event into its
+// timeline.
+func TestMatrixGapHeld(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Gaps", "invite")
+	matrix_join(t, r, alice, room)
+	unsent := r.event(room, r.user("bob"), "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "unsent"})
+	stored := func() bool {
+		found, _ := networks_database().exists("select 1 from events where id=?", unsent.EventID())
+		return found
+	}
+	fetched := func() bool {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return slices.Contains(r.asked, "GET /_matrix/federation/v1/event/"+unsent.EventID())
+	}
+	release := rooms_lock(room)
+	done := make(chan error, 1)
+	go func() {
+		done <- rooms_gap(t.Context(), "example.com", r.name, r.version, room, unsent.EventID())
+	}()
+	wait(t, "the gap's event fetched", fetched)
+	time.Sleep(300 * time.Millisecond)
+	if stored() {
+		t.Error("THE POINT: the gap's event was stored while its room was held")
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !rooms_point(unsent.EventID()) || rooms_known(unsent.EventID()) {
+		t.Error("CONTROL: the gap's event was not stored as a point once the room was let go")
+	}
+}
+
 // TestMatrixGatheredNotTaken: an event fetched to be taken before others
 // that then fails to be taken leaves those after it that relied on it to
 // fetch what it would have given, as though it had not been fetched: one
@@ -1640,6 +1712,66 @@ func TestMatrixGatheredNotTaken(t *testing.T) {
 		return strings.HasPrefix(request, "GET /_matrix/federation/v1/event_auth/") && strings.HasSuffix(request, "/"+branch.EventID())
 	}) {
 		t.Errorf("THE POINT: a message naming that rename among its auth events was not taken by its auth chain: taken %v rejected %v, asked %v", taken, rejected, asked)
+	}
+}
+
+// TestMatrixGatheredToldFirst: where an event fetched to be taken before
+// others is gathered for again, what the room took before it is told to the
+// apps before the fetches for it, not after them.
+func TestMatrixGatheredToldFirst(t *testing.T) {
+	alice, log := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Told", "invite")
+	bob := r.user("bob")
+	matrix_join(t, r, alice, room)
+	shown := func(body string) bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == "message" && e["body"] == body })) > 0
+	}
+	text := func(body string) map[string]any {
+		return map[string]any{"msgtype": "m.text", "body": body}
+	}
+
+	// As in TestMatrixGatheredNotTaken, the rename fails to be taken and the
+	// message on the branch that names it among its auth events is gathered
+	// for again. The branch is a message longer, so the newest three given
+	// are the rename, the message on the branch and the one before it, which
+	// is taken first.
+	r.lock.Lock()
+	edge, state := slices.Clone(r.edge[room]), maps.Clone(r.state[room])
+	unseen := r.build(room, bob, "m.room.message", nil, text("unseen"), edge, state)
+	r.take(unseen)
+	rename := r.build(room, bob, spec.MRoomMember, &bob, map[string]any{"membership": "join", "displayname": "Robert"}, []string{unseen.EventID()}, r.state[room])
+	r.take(rename)
+	renamed := maps.Clone(r.state[room])
+	first := r.build(room, bob, "m.room.message", nil, text("first"), edge, state)
+	r.events[first.EventID()], r.before[first.EventID()] = first, state
+	beside := r.build(room, bob, "m.room.message", nil, text("beside"), []string{first.EventID()}, state)
+	r.events[beside.EventID()], r.before[beside.EventID()] = beside, state
+	for time.Now().UnixMilli() <= int64(rename.OriginServerTS()) {
+		time.Sleep(time.Millisecond)
+	}
+	branch := r.build(room, bob, "m.room.message", nil, text("on the branch"), []string{beside.EventID()}, renamed)
+	r.events[branch.EventID()], r.before[branch.EventID()] = branch, state
+	sent := r.build(room, bob, "m.room.message", nil, text("after both"), []string{rename.EventID(), branch.EventID()}, renamed)
+	r.take(sent)
+	r.most = 3
+	told, asked := false, false
+	r.heard = func(request string) {
+		if strings.HasPrefix(request, "GET /_matrix/federation/v1/event_auth/") && strings.HasSuffix(request, "/"+branch.EventID()) {
+			told, asked = shown("beside"), true
+		}
+	}
+	r.lock.Unlock()
+	networks_database().exec("create trigger unseen_lost before insert on events when new.id='" + unseen.EventID() + "' begin select raise(ignore); end")
+	r.push(t, "told", sent)
+	r.lock.Lock()
+	r.heard, r.most = nil, 0
+	r.lock.Unlock()
+	if !asked || !shown("beside") || !shown("on the branch") {
+		t.Fatalf("CONTROL: the branch was not gathered for again and taken: asked %v, beside shown %v, branch shown %v", asked, shown("beside"), shown("on the branch"))
+	}
+	if !told {
+		t.Error("THE POINT: the message taken before the one gathered for again was told only after the fetches for it")
 	}
 }
 
@@ -2434,7 +2566,8 @@ func TestMatrixGroup(t *testing.T) {
 // TestMatrixInvitationShowsItsRoom: from version 12 an invitation whose room
 // state leaves out the room's create event is refused (MSC4311), and so is
 // one showing a create event that is not the room's own, whose id the room's
-// is made from: one made up, one shown in part, one of another room. Earlier
+// is made from: one made up, one shown in part, one of another room; and one
+// showing the room's own twice. Earlier
 // versions take one without it (TestMatrixDecline).
 func TestMatrixInvitationShowsItsRoom(t *testing.T) {
 	create_matrix_test_env(t)
@@ -2479,6 +2612,9 @@ func TestMatrixInvitationShowsItsRoom(t *testing.T) {
 	}
 	if status, body := invite(create, made, name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
 		t.Errorf("THE POINT: one showing a made-up create event beside the room's own = %d %v", status, body)
+	}
+	if status, body := invite(create, create, name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+		t.Errorf("THE POINT: one showing the room's own create event twice = %d %v", status, body)
 	}
 	// The room's own create event with a key added in another case: its hash
 	// fails, and redacted it may still name the room (a sender added does),

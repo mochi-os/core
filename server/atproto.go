@@ -1619,11 +1619,14 @@ func atproto_describe_server(c *gin.Context) {
 }
 
 // atproto_resolve_handle answers the identifier of a handle this server
-// hosts.
+// hosts, asked of the data server its account is reached at
+// (signin_arrived): asked through another domain the server answers, it is
+// answered as a handle elsewhere is, so that no one can tell from the answer
+// which domains share the server.
 func atproto_resolve_handle(c *gin.Context) {
 	handle := strings.ToLower(strings.TrimSpace(c.Query("handle")))
 	_, row := atproto_host_account(handle)
-	if row != nil && atproto_did(row) != "" {
+	if row != nil && atproto_did(row) != "" && signin_arrived(c, row) {
 		c.JSON(http.StatusOK, map[string]any{"did": atproto_did(row)})
 		return
 	}

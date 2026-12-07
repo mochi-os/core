@@ -396,8 +396,17 @@ func TestXrpcSession(t *testing.T) {
 	// in to, as with a wrong password, so the two hosts do not show they are
 	// served together.
 	other := password_mint(alice, "b1", "bluesky", "Other")
-	if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": other}, map[string]string{"Host": "other.example"}); w.Code != http.StatusUnauthorized || answer["error"] != "AuthenticationRequired" {
-		t.Errorf("THE POINT: createSession through another host = %d %v", w.Code, answer)
+	if looked := sought(func() {
+		if w, answer := xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": other}, map[string]string{"Host": "other.example"}); w.Code != http.StatusUnauthorized || answer["error"] != "AuthenticationRequired" {
+			t.Errorf("THE POINT: createSession through another host = %d %v", w.Code, answer)
+		}
+	}); looked != 0 {
+		t.Errorf("THE POINT: a handle on another domain was looked up %d times before it was refused", looked)
+	}
+	if looked := sought(func() {
+		xrpc_call(t, "POST", "com.atproto.server.createSession", "", map[string]any{"identifier": "alice.example.com", "password": other + "x"}, nil)
+	}); looked == 0 {
+		t.Error("CONTROL: a handle on the account's domain was not looked up")
 	}
 
 	w, answer := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil)

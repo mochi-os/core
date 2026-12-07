@@ -1982,6 +1982,9 @@ func TestClientsDomainsApart(t *testing.T) {
 	if status, _, answer := at("other.example", "", "POST", "/_matrix/client/v3/login", login); status != 403 || answer["errcode"] != "M_FORBIDDEN" {
 		t.Errorf("THE POINT: signing in through another domain = %d %v", status, answer)
 	}
+	if used := db_open("db/sessions.db").integer("select used from accesses where hash=?", token_hash(password)); used != 0 {
+		t.Errorf("THE POINT: the right password tried through another domain was marked used at %d", used)
+	}
 	status, _, signed := at("example.com", "", "POST", "/_matrix/client/v3/login", login)
 	if status != 200 {
 		t.Fatalf("signing in on the account's domain = %d %v", status, signed)
@@ -3812,6 +3815,16 @@ func TestClientsClosingOwnerKeepsAccountData(t *testing.T) {
 			t.Errorf("THE POINT: a closing owner's client sent %s: %d %v", request.name, status, answer)
 		}
 	}
+	if status, answer := clients_request(t, a, "POST", "/_matrix/media/v3/upload", map[string]any{"while": "closing"}); status != http.StatusForbidden || answer["errcode"] != "M_FORBIDDEN" {
+		t.Errorf("THE POINT: a closing owner's client uploaded: %d %v", status, answer)
+	}
+	// A sync reads on, but shows the owner as present to no one.
+	if status, answer := clients_request(t, a, "GET", "/_matrix/client/v3/sync?timeout=0", nil); status != 200 {
+		t.Fatalf("a closing owner's sync = %d %v", status, answer)
+	}
+	if _, _, connections := presence_user(alice.UID); slices.ContainsFunc(connections, func(c presence_connection) bool { return strings.HasPrefix(c.ID, "matrix:") }) {
+		t.Errorf("THE POINT: a closing owner's sync made them present: %v", connections)
+	}
 	status, answer := clients_request(t, a, "GET", "/_matrix/client/v3/rooms/"+room+"/messages?dir=b&limit=50", nil)
 	if status != 200 {
 		t.Fatalf("a closing owner's read = %d %v", status, answer)
@@ -3861,7 +3874,8 @@ func TestClientsClosingAllowed(t *testing.T) {
 		{"POST", "rooms/!r:example.com/receipt/m.read.private/$e", true},
 		{"POST", "rooms/!r:example.com/report/$e", true},
 		{"POST", "users/@b:example.com/report", true},
-		{"PUT", "devices/DEVICE", true},
+		{"DELETE", "devices/DEVICE", true},
+		{"PUT", "devices/DEVICE", false},
 		{"POST", "logout", true},
 		{"POST", "delete_devices", true},
 		{"PUT", "rooms/!r:example.com/send/m.room.message/t", false},

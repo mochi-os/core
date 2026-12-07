@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -246,5 +247,39 @@ func TestLoginChargeCountsSuccesses(t *testing.T) {
 	}
 	if code := send(); code != http.StatusTooManyRequests {
 		t.Errorf("THE POINT: successes past the limit were not refused: %d", code)
+	}
+}
+
+// TestRateLimitDomain: a count kept per domain names the domain as the
+// server keeps it, without the port and in lower case, a host under a
+// wildcard domain counting as the wildcard; every host the server does not
+// serve shares one count, so a request cannot open a new count with each
+// name or port it sends.
+func TestRateLimitDomain(t *testing.T) {
+	test_data_directory(t)
+	saved := server_domain_name
+	t.Cleanup(func() { server_domain_name = saved })
+	server_domain_name = "home.example"
+	domains := db_open("db/domains.db")
+	domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
+	domains.exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1), ('*.wild.example', 1, 1, 1)")
+	for host, want := range map[string]string{
+		"example.com":                     "example.com",
+		"example.com:1":                   "example.com",
+		"EXAMPLE.com:01":                  "example.com",
+		"a.wild.example":                  "*.wild.example",
+		"b.wild.example:8443":             "*.wild.example",
+		"home.example":                    "home.example",
+		"home.example:443":                "home.example",
+		"unknown.example":                 "",
+		"example.com:x:" + "unknown-tail": "",
+		strings.Repeat("x", 4096):         "",
+	} {
+		if got := rate_limit_domain(host); got != want {
+			t.Errorf("THE POINT: %.40q counts as %q, want %q", host, got, want)
+		}
+	}
+	if rate_limit_password_key("192.0.2.1", "one.invalid") != rate_limit_password_key("192.0.2.1", "two.invalid") {
+		t.Error("THE POINT: two hosts the server does not serve were given counts of their own")
 	}
 }

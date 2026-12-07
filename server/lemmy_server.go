@@ -200,9 +200,9 @@ func lemmy_login(c *gin.Context) {
 		return
 	}
 	// An account on another domain is not one to sign in to here
-	// (signin_arrived).
-	user, row, password := password_check("fediverse", name, in.text("password"))
-	if user == nil || row == nil || account_group(row) || !signin_arrived(c, row) {
+	// (password_check_here).
+	user, row, password := password_check_here(c, "fediverse", name, in.text("password"))
+	if user == nil || row == nil || account_group(row) {
 		lemmy_error(c, http.StatusBadRequest, "incorrect_login")
 		return
 	}

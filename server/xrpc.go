@@ -440,9 +440,9 @@ func xrpc_create_session(c *gin.Context) {
 		return
 	}
 	// An account whose data server is elsewhere is not one to sign in to
-	// here (signin_arrived).
-	user, row, password := password_check("bluesky", strings.TrimPrefix(body.Identifier, "@"), body.Password)
-	if user == nil || row == nil || atproto_did(row) == "" || !signin_arrived(c, row) {
+	// here (password_check_here).
+	user, row, password := password_check_here(c, "bluesky", strings.TrimPrefix(body.Identifier, "@"), body.Password)
+	if user == nil || row == nil || atproto_did(row) == "" {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 		return
 	}
@@ -466,8 +466,10 @@ func xrpc_create_session(c *gin.Context) {
 // wait for it to be restored.
 func xrpc_refresh_session(c *gin.Context) {
 	_, raw := xrpc_bearer(c)
+	// A session of an account reached elsewhere is refused as one never
+	// given, and not ended (signin_token_arrived).
 	var t Token
-	if raw == "" || !db_open("db/users.db").scan(&t, "select hash, user, name, account, created, password from tokens where refresh=? and kind=? and network='bluesky' and client=''", token_hash(raw), token_signin) {
+	if raw == "" || !db_open("db/users.db").scan(&t, "select hash, user, name, account, created, password from tokens where refresh=? and kind=? and network='bluesky' and client=''", token_hash(raw), token_signin) || !signin_token_arrived(c, t.User, t.Account) {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
@@ -475,12 +477,6 @@ func xrpc_refresh_session(c *gin.Context) {
 	var row map[string]any
 	if user != nil {
 		row = account_hosted_get(user, t.Account)
-	}
-	// A session of an account reached elsewhere is refused as one never
-	// given, and not ended (signin_arrived).
-	if row != nil && !signin_arrived(c, row) {
-		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
-		return
 	}
 	if row != nil && atproto_down(row) {
 		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
@@ -1545,9 +1541,9 @@ func xrpc_create_account(c *gin.Context) {
 		return
 	}
 	// An account whose data server is elsewhere is not one to arrive at
-	// here (signin_arrived).
-	user, row, minted := password_check("bluesky", strings.ToLower(body.Handle), password)
-	if user == nil || row == nil || !signin_arrived(c, row) {
+	// here (password_check_here).
+	user, row, minted := password_check_here(c, "bluesky", strings.ToLower(body.Handle), password)
+	if user == nil || row == nil {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidInviteCode", "Make the account ready in Mochi first, and give the password it mints")
 		return
 	}

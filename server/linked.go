@@ -852,11 +852,10 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 		oauth_login_complete(c, user, st.Target)
 		return
 	}
-	if !setting_signup_enabled() {
-		audit_login_failed(profile.Address, rate_limit_client_ip(c), "oauth_signup_disabled")
-		oauth_error_redirect(c, "signup_disabled", nil)
-		return
-	}
+	// The identity waits for the user to prove a login, which joins it to
+	// them (network_login_apply), even where signup is closed: an existing
+	// user adds the account as a way to sign in, and only making a new user
+	// is refused, where signup itself refuses it.
 	pending := map[string]any{"kind": kind, "subject": subject, "profile": profile, "data": data, "target": st.Target}
 	id := random_alphanumeric(32)
 	db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'network_login', '', ?, ?, ?)",

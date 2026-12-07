@@ -150,12 +150,15 @@ func TestNetworkLoginMastodon(t *testing.T) {
 		t.Error("an account was linked before any login")
 	}
 
-	// With sign-up closed the identity is refused instead.
+	// With sign-up closed the identity still waits, for an existing user's
+	// login to join it; only making a new user is refused, by sign-up.
 	setting_set("signup_enabled", "false")
 	state, binding = begin()
-	if r := network_login_callback("mastodon", "state="+state+"&code=code-1", binding); !strings.Contains(r.Header().Get("Location"), "oauth_error=signup_disabled") {
-		t.Errorf("callback with sign-up closed: %q", r.Header().Get("Location"))
+	r = network_login_callback("mastodon", "state="+state+"&code=code-1", binding)
+	if r.Code != http.StatusFound || r.Header().Get("Location") != "/login/?network=mastodon" || cookie_named(r, network_login_cookie) == nil {
+		t.Fatalf("THE POINT: callback with sign-up closed: %d %q", r.Code, r.Header().Get("Location"))
 	}
+	pending = cookie_named(r, network_login_cookie)
 	setting_set("signup_enabled", "true")
 
 	// The login that follows joins the identity to the user it proves.
@@ -175,7 +178,7 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	if cleared := cookie_named(w, network_login_cookie); cleared == nil || cleared.Value != "" {
 		t.Error("the pending cookie was not cleared")
 	}
-	if left, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login'"); left {
+	if left, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and id=?", pending.Value); left {
 		t.Error("the pending identity was not spent")
 	}
 	// Presenting the spent cookie again changes nothing.

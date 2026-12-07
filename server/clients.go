@@ -511,12 +511,14 @@ var clients_methods = map[string][]string{
 // clients_closing_allowed reports whether a closing user's client may make a
 // request: every read, POSTs that only read included, and the writes that stay
 // with the user - account data, tags, filters, pushers and their rules, the
-// key backup, private receipts, forgetting a room, devices and signing out,
-// and reports to this server. Whatever would reach other people (an event, a
-// membership, a public receipt, typing, presence, a profile, keys other
-// devices fetch or claim, a message to devices, the room directory) is
-// refused, and so is any route not named here, so one added later is refused
-// until it is.
+// key backup, private receipts, forgetting a room, removing devices and
+// signing out, and reports to this server. Whatever would reach other people
+// (an event, a membership, a public receipt, typing, presence, a profile, a
+// device's name or the keys other devices fetch or claim, a message to
+// devices, the room directory) is refused, and so is any route not named
+// here, so one added later is refused until it is. A sync keeps reading but
+// sets no presence (clients_present), and an upload is refused
+// (clients_media).
 func clients_closing_allowed(method string, parts []string) bool {
 	if method == "GET" || method == "HEAD" {
 		return true
@@ -533,7 +535,9 @@ func clients_closing_allowed(method string, parts []string) bool {
 	case "room_keys", "pushrules":
 		return true
 	case "devices":
-		return len(parts) == 2
+		// Removing a device signs it out; renaming one is told to every
+		// server sharing a room (keyring_changed), so is not.
+		return len(parts) == 2 && method == "DELETE"
 	case "users":
 		return len(parts) == 3 && parts[2] == "report"
 	case "user":
@@ -835,9 +839,9 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		return
 	}
 	// An address on another domain is not one to sign in to here
-	// (signin_arrived).
-	user, row, password := password_check("matrix", address, clients_password(address, body.Password))
-	if user == nil || !signin_arrived(c, row) {
+	// (password_check_here).
+	user, row, password := password_check_here(c, "matrix", address, clients_password(address, body.Password))
+	if user == nil {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
 		return
 	}
@@ -1453,6 +1457,11 @@ const clients_presence_lapsed = 5 * 60
 // rooms then show: online, unavailable as away, offline as gone. A sync
 // keeps it, its status text as it was, telling no one where it is as it was.
 func clients_present(s *clients_session, presence string, message string, syncing bool) {
+	// A closing user's client shows them as nothing, as nothing of a
+	// closing user is published (user_quiet), though it syncs.
+	if user_quiet(s.user) {
+		return
+	}
 	connection := "matrix:" + s.h.id + ":" + s.device
 	if presence == "offline" {
 		presence_disconnect(s.user.UID, connection)
@@ -1737,6 +1746,12 @@ func clients_media(c *gin.Context, parts []string) {
 	if len(parts) == 1 && parts[0] == "upload" && c.Request.Method == "POST" {
 		s := clients_authenticate(c)
 		if s == nil {
+			return
+		}
+		// A closing user uploads nothing, as their client sends nothing
+		// (clients_closing_allowed).
+		if user_quiet(s.user) {
+			clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The account is closing")
 			return
 		}
 		data, err := io.ReadAll(io.LimitReader(c.Request.Body, clients_upload_maximum()+1))

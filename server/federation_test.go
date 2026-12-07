@@ -863,12 +863,10 @@ func matrix_invite(t *testing.T, r *matrix_remote, room string) {
 	t.Helper()
 	invitee := "@alice:example.com"
 	invite := r.build(room, r.user("bob"), spec.MRoomMember, &invitee, map[string]any{"membership": "invite"}, r.edge[room], r.state[room])
-	// The room's create event and name, as Synapse shows a room.
-	stripped := []gomatrixserverlib.InviteStrippedState{gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key(spec.MRoomCreate, "")]]), gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key("m.room.name", "")]])}
-	request, err := fclient.NewInviteV2Request(invite, stripped)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The room's create event and name, whole, as Synapse shows a room
+	// (MSC4311).
+	shown := raw_events([]gomatrixserverlib.PDU{r.events[r.state[room][rooms_key(spec.MRoomCreate, "")]], r.events[r.state[room][rooms_key("m.room.name", "")]]})
+	request := map[string]any{"event": json.RawMessage(invite.JSON()), "room_version": string(r.version.Version()), "invite_room_state": shown}
 	status, body := r.call(t, "PUT", "/_matrix/federation/v2/invite/"+url.PathEscape(room)+"/"+url.PathEscape(invite.EventID()), request)
 	if status != 200 {
 		t.Fatalf("invitation answered %d %v", status, body)
@@ -1574,6 +1572,74 @@ func TestMatrixTransactions(t *testing.T) {
 	}
 	if rooms_event(late.EventID()) == nil {
 		t.Error("a soft-failed event is not kept")
+	}
+}
+
+// TestMatrixGatheredNotTaken: an event fetched to be taken before others
+// that then fails to be taken leaves those after it that relied on it to
+// fetch what it would have given, as though it had not been fetched: one
+// naming it among its auth events has its auth chain asked for, and is
+// taken. The event sent, which follows it, is refused rather than made to
+// follow state its server would choose, as one whose prev events its server
+// did not give is.
+func TestMatrixGatheredNotTaken(t *testing.T) {
+	alice, log := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Gathered", "invite")
+	bob := r.user("bob")
+	matrix_join(t, r, alice, room)
+	shown := func(body string) bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == "message" && e["body"] == body })) > 0
+	}
+	text := func(body string) map[string]any {
+		return map[string]any{"msgtype": "m.text", "body": body}
+	}
+
+	// Bob sends a message and renames himself after it; on a branch beside
+	// them he sends two messages, the second built on the rename, which it
+	// names among its auth events. The event sent follows the rename and the
+	// second message, the newest two, which alone are given of those missed:
+	// each is fetched to be taken before it, the rename first, and the state
+	// at each message they follow is asked for.
+	r.lock.Lock()
+	edge, state := slices.Clone(r.edge[room]), maps.Clone(r.state[room])
+	unseen := r.build(room, bob, "m.room.message", nil, text("unseen"), edge, state)
+	r.take(unseen)
+	rename := r.build(room, bob, spec.MRoomMember, &bob, map[string]any{"membership": "join", "displayname": "Robert"}, []string{unseen.EventID()}, r.state[room])
+	r.take(rename)
+	renamed := maps.Clone(r.state[room])
+	beside := r.build(room, bob, "m.room.message", nil, text("beside"), edge, state)
+	r.events[beside.EventID()], r.before[beside.EventID()] = beside, state
+	for time.Now().UnixMilli() <= int64(rename.OriginServerTS()) {
+		time.Sleep(time.Millisecond)
+	}
+	branch := r.build(room, bob, "m.room.message", nil, text("on the branch"), []string{beside.EventID()}, renamed)
+	r.events[branch.EventID()], r.before[branch.EventID()] = branch, state
+	sent := r.build(room, bob, "m.room.message", nil, text("after both"), []string{rename.EventID(), branch.EventID()}, renamed)
+	r.take(sent)
+	r.most = 2
+	since := len(r.asked)
+	r.lock.Unlock()
+	// The message the rename follows is lost as it is kept, so the rename
+	// fails to be taken: the state at its prev event is not held.
+	networks_database().exec("create trigger unseen_lost before insert on events when new.id='" + unseen.EventID() + "' begin select raise(ignore); end")
+	results := r.push(t, "gathered", sent)
+	r.lock.Lock()
+	r.most = 0
+	asked := slices.Clone(r.asked[since:])
+	r.lock.Unlock()
+	if rooms_event(unseen.EventID()) != nil || rooms_known(rename.EventID()) {
+		t.Fatalf("CONTROL: the rename was taken: asked %v", asked)
+	}
+	// The event sent follows the rename, which was not taken: it is refused
+	// rather than made to follow state its server would choose.
+	if result, _ := results[sent.EventID()].(map[string]any); result == nil || result["error"] == nil || shown("after both") {
+		t.Errorf("THE POINT: the event sent, following a rename fetched with it that was not taken = %v, asked %v", results, asked)
+	}
+	if taken, rejected := rooms_standing(branch.EventID()); !taken || rejected || !shown("on the branch") || !slices.ContainsFunc(asked, func(request string) bool {
+		return strings.HasPrefix(request, "GET /_matrix/federation/v1/event_auth/") && strings.HasSuffix(request, "/"+branch.EventID())
+	}) {
+		t.Errorf("THE POINT: a message naming that rename among its auth events was not taken by its auth chain: taken %v rejected %v, asked %v", taken, rejected, asked)
 	}
 }
 
@@ -2366,24 +2432,27 @@ func TestMatrixGroup(t *testing.T) {
 }
 
 // TestMatrixInvitationShowsItsRoom: from version 12 an invitation whose room
-// state leaves out the room's create event is refused (MSC4311). Earlier
+// state leaves out the room's create event is refused (MSC4311), and so is
+// one showing a create event that is not the room's own, whose id the room's
+// is made from: one made up, one shown in part, one of another room. Earlier
 // versions take one without it (TestMatrixDecline).
 func TestMatrixInvitationShowsItsRoom(t *testing.T) {
 	create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV12)
 	room := r.room("Shown", "invite")
+	other := r.room("Other", "invite")
 	invitee := "@alice:example.com"
 	r.lock.Lock()
-	name := gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key("m.room.name", "")]])
-	create := gomatrixserverlib.NewInviteStrippedState(r.events[r.state[room][rooms_key(spec.MRoomCreate, "")]])
+	name := json.RawMessage(r.events[r.state[room][rooms_key("m.room.name", "")]].JSON())
+	own := r.events[r.state[room][rooms_key(spec.MRoomCreate, "")]]
+	create := json.RawMessage(own.JSON())
+	elsewhere := json.RawMessage(r.events[r.state[other][rooms_key(spec.MRoomCreate, "")]].JSON())
 	r.lock.Unlock()
-	invite := func(stripped ...gomatrixserverlib.InviteStrippedState) (int, map[string]any) {
+	invite := func(shown ...any) (int, map[string]any) {
 		t.Helper()
+		networks_database().exec("delete from invites where room=?", room)
 		event := r.event(room, r.user("bob"), spec.MRoomMember, &invitee, map[string]any{"membership": "invite"})
-		request, err := fclient.NewInviteV2Request(event, stripped)
-		if err != nil {
-			t.Fatal(err)
-		}
+		request := map[string]any{"event": json.RawMessage(event.JSON()), "room_version": string(r.version.Version()), "invite_room_state": shown}
 		return r.call(t, "PUT", "/_matrix/federation/v2/invite/"+url.PathEscape(room)+"/"+url.PathEscape(event.EventID()), request)
 	}
 	kept := func() bool {
@@ -2393,15 +2462,35 @@ func TestMatrixInvitationShowsItsRoom(t *testing.T) {
 	if status, body := invite(name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
 		t.Errorf("THE POINT: a version 12 invitation showing no create event = %d %v", status, body)
 	}
-	var keyed gomatrixserverlib.InviteStrippedState
-	if err := json.Unmarshal([]byte(`{"type": "m.room.create", "state_key": "other", "sender": "`+r.user("bob")+`", "content": {}}`), &keyed); err != nil {
-		t.Fatal(err)
-	}
+	keyed := map[string]any{"type": spec.MRoomCreate, "state_key": "other", "sender": r.user("bob"), "content": map[string]any{}}
 	if status, body := invite(keyed, name); status != 400 || kept() {
 		t.Errorf("THE POINT: one showing a create event under another state key = %d %v", status, body)
 	}
+	// Made up to show the room as a space.
+	made := map[string]any{"type": spec.MRoomCreate, "state_key": "", "sender": r.user("bob"), "content": map[string]any{"room_version": "12", "type": "m.space"}}
+	if status, body := invite(made, name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+		t.Errorf("THE POINT: one showing a made-up create event = %d %v", status, body)
+	}
+	if status, body := invite(gomatrixserverlib.NewInviteStrippedState(own), name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+		t.Errorf("THE POINT: one showing the room's create event in part = %d %v", status, body)
+	}
+	if status, body := invite(elsewhere, name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+		t.Errorf("THE POINT: one showing another room's create event = %d %v", status, body)
+	}
+	if status, body := invite(create, made, name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+		t.Errorf("THE POINT: one showing a made-up create event beside the room's own = %d %v", status, body)
+	}
+	// The room's own create event with a key added in another case: its hash
+	// fails, and redacted it may still name the room (a sender added does),
+	// while what would be shown is what was added.
+	for _, added := range []string{`"Sender":"@mallory:evil.example"`, `"Content":{"room_version":"12","type":"m.space"}`} {
+		forged := json.RawMessage(strings.TrimSuffix(string(create), "}") + "," + added + "}")
+		if status, body := invite(forged, name); status != 400 || body["errcode"] != "M_MISSING_PARAM" || kept() {
+			t.Errorf("THE POINT: one showing the room's own create event with %s added = %d %v", added, status, body)
+		}
+	}
 	if status, body := invite(create, name); status != 200 || !kept() {
-		t.Errorf("control: one showing it = %d %v", status, body)
+		t.Errorf("control: one showing the room's own = %d %v", status, body)
 	}
 }
 

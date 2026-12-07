@@ -1356,22 +1356,72 @@ func rooms_invited(room string, event gomatrixserverlib.PDU) spec.ServerName {
 // and then, with it held, the events fetched taken in order and the event
 // after them, and then what the caller does with the outcome. A server
 // answering slowly holds up only its own event, never the room's others.
+//
+// The events gathered after one fetched may rely on it, as an event they
+// follow or one of their auth events, which nothing fetched for them where it
+// was to be taken first. Where one fails to be taken, each after it that
+// then lacks what it would have given is gathered for again on its own, with
+// the room not held, and taken again.
 func rooms_take(ctx context.Context, local spec.ServerName, origin spec.ServerName, version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, out *rooms_outbox, fill bool, then func(error) error) error {
 	earlier, err := rooms_gather(ctx, local, origin, version, event, fill)
-	rooms_hold(event.RoomID().String(), func() {
-		for _, e := range earlier {
-			if failure := rooms_accept(version, e, out); failure != nil {
-				debug("Matrix room %s: missing event %s: %v", e.RoomID().String(), e.EventID(), failure)
+	room := event.RoomID().String()
+	failed := false
+	again := map[string]bool{}
+	lacks := func(e gomatrixserverlib.PDU, failure error) bool {
+		lacking := rooms_lacking{}
+		return failed && !again[e.EventID()] && errors.As(failure, &lacking)
+	}
+	for {
+		var retry gomatrixserverlib.PDU
+		var result error
+		rooms_hold(room, func() {
+			for len(earlier) > 0 {
+				e := earlier[0]
+				failure := rooms_accept(version, e, out)
+				if lacks(e, failure) {
+					retry = e
+					return
+				}
+				earlier = earlier[1:]
+				if failure != nil {
+					debug("Matrix room %s: missing event %s: %v", room, e.EventID(), failure)
+					rejection := rooms_rejection{}
+					failed = failed || !errors.As(failure, &rejection)
+				}
+			}
+			result = err
+			if result == nil {
+				result = rooms_accept(version, event, out)
+				if lacks(event, result) {
+					retry = event
+					return
+				}
+			}
+			if then != nil {
+				result = then(result)
+			}
+		})
+		if retry == nil {
+			return result
+		}
+		again[retry.EventID()] = true
+		// An event sent, where it was gathered for, follows only from what
+		// its server divulged (rooms_gather): its prev events are not filled
+		// from state its server would choose, and only its auth chain is
+		// asked for.
+		var failure error
+		if retry == event && fill {
+			_, failure = rooms_auth(ctx, local, origin, version, event)
+		} else {
+			_, failure = rooms_gather(ctx, local, origin, version, retry, false)
+		}
+		if failure != nil {
+			debug("Matrix room %s: missing event %s: %v", room, retry.EventID(), failure)
+			if retry == event {
+				err = failure
 			}
 		}
-		if err == nil {
-			err = rooms_accept(version, event, out)
-		}
-		if then != nil {
-			err = then(err)
-		}
-	})
-	return err
+	}
 }
 
 // rooms_withdrawn takes a leave or ban another server sent for one of this
@@ -1517,6 +1567,12 @@ type rooms_rejection struct {
 	error
 }
 
+// A rooms_lacking is why an event could not be taken from what the store
+// holds: an event it follows, or one of its auth events, is not held.
+type rooms_lacking struct {
+	error
+}
+
 // rooms_gather fetches from the server an event came from what its room needs
 // to take it, as Synapse takes one, with the room not held: the events it
 // follows, those missing asked for where fill is set, and where they cannot
@@ -1616,12 +1672,12 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 	}
 	for _, prev := range event.PrevEventIDs() {
 		if !rooms_point(prev) {
-			return fmt.Errorf("prev event %s missing", prev)
+			return rooms_lacking{fmt.Errorf("prev event %s missing", prev)}
 		}
 	}
 	auth, err := rooms_auth_held(version, event)
 	if err != nil {
-		return err
+		return rooms_lacking{err}
 	}
 	if err := rooms_authorised(event, auth); err != nil {
 		// Kept with the state before it where it follows events, which are
@@ -3851,6 +3907,56 @@ func rooms_viewable(room string, server spec.ServerName) bool {
 	return false
 }
 
+// rooms_invite_created answers the room's create event the state an
+// invitation to a room of a version without domains shows, or nil where it
+// shows none: the whole event, as other servers are sent it, whose id the
+// room's id is made from (MSC4311). That id is a hash of the event, so it
+// vouches for the event with no signature to check, and it is the one part of
+// the state shown that the invited can check: one shown in part, or of
+// another room, is refused, and so is an invitation showing it beside the
+// room's own.
+func rooms_invite_created(version gomatrixserverlib.IRoomVersion, room string, content []byte) gomatrixserverlib.PDU {
+	var request struct {
+		State []json.RawMessage `json:"invite_room_state"`
+	}
+	if json.Unmarshal(content, &request) != nil {
+		return nil
+	}
+	var found gomatrixserverlib.PDU
+	for _, raw := range request.State {
+		var shown struct {
+			Type string  `json:"type"`
+			Key  *string `json:"state_key"`
+		}
+		if json.Unmarshal(raw, &shown) != nil || shown.Type != spec.MRoomCreate || shown.Key == nil || *shown.Key != "" {
+			continue
+		}
+		// Unredacted, so the inviter added nothing the hash does not
+		// cover: a key repeated in another case would be read one way by
+		// the hash and another by what is shown.
+		create, err := version.NewEventFromUntrustedJSON(raw)
+		if err != nil || create.Redacted() || create.EventID() != "$"+strings.TrimPrefix(room, "!") {
+			return nil
+		}
+		found = create
+	}
+	return found
+}
+
+// rooms_invite_shown is the state an invitation shows with its create
+// entries replaced by the one checked (rooms_invite_created), so what is kept
+// and shown of the create event is that event, never the request's own copy
+// of it, which another reading may take otherwise.
+func rooms_invite_shown(shown []gomatrixserverlib.InviteStrippedState, create gomatrixserverlib.PDU) []gomatrixserverlib.InviteStrippedState {
+	kept := []gomatrixserverlib.InviteStrippedState{gomatrixserverlib.NewInviteStrippedState(create)}
+	for _, s := range shown {
+		if s.Type() != spec.MRoomCreate {
+			kept = append(kept, s)
+		}
+	}
+	return kept
+}
+
 // rooms_invite_received takes another server's invitation of one of this
 // server's users: checked and countersigned, and the user's apps told. Where
 // someone here is in the room, the room takes it as its own event, and its
@@ -3885,13 +3991,15 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 		return
 	}
 	// From version 12, where a room's id is its create event's, the state an
-	// invitation shows names its room by that event (MSC4311): without it,
-	// what the invited are shown of the room is the inviter's to make up.
-	if version, _ := gomatrixserverlib.GetRoomVersion(header.Version); version != nil && version.DomainlessRoomIDs() && !slices.ContainsFunc(request.InviteRoomState(), func(shown gomatrixserverlib.InviteStrippedState) bool {
-		return shown.Type() == spec.MRoomCreate && shown.StateKey() != nil && *shown.StateKey() == ""
-	}) {
-		federation_error(c, http.StatusBadRequest, "M_MISSING_PARAM", "the invitation shows no create event for its room")
-		return
+	// invitation shows names its room by that event (MSC4311).
+	stripped := request.InviteRoomState()
+	if version, _ := gomatrixserverlib.GetRoomVersion(header.Version); version != nil && version.DomainlessRoomIDs() {
+		create := rooms_invite_created(version, room, r.Content())
+		if create == nil {
+			federation_error(c, http.StatusBadRequest, "M_MISSING_PARAM", "the invitation shows no create event for its room")
+			return
+		}
+		stripped = rooms_invite_shown(stripped, create)
 	}
 	membership, _ := event.Membership()
 	invited := *event.StateKey()
@@ -3924,7 +4032,7 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 		InvitedUser:       *invitee,
 		InvitedSenderID:   spec.SenderID(invited),
 		InviteEvent:       event,
-		StrippedState:     request.InviteRoomState(),
+		StrippedState:     stripped,
 		KeyID:             identity.key,
 		PrivateKey:        identity.private,
 		Verifier:          federation_keyring(),
@@ -3967,7 +4075,6 @@ func rooms_invite_received(c *gin.Context, r *fclient.FederationRequest, room st
 		c.JSON(http.StatusOK, map[string]any{"event": json.RawMessage(signed.JSON())})
 		return
 	}
-	stripped := request.InviteRoomState()
 	name := ""
 	for i := range stripped {
 		if stripped[i].Type() == "m.room.name" {

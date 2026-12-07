@@ -428,7 +428,7 @@ var rate_limit_registration = &rate_limiter{entries: make(map[string]*rate_limit
 // client_registration_allowed answers whether an address may register a
 // client now, writing the refusal when not.
 func client_registration_allowed(c *gin.Context) bool {
-	key := rate_limit_client_key(c) + " " + signin_issuer(c)
+	key := rate_limit_client_key(c) + " " + rate_limit_domain(c.Request.Host)
 	if rate_limit_registration.allow(key) {
 		return true
 	}
@@ -445,8 +445,10 @@ var client_unused int64 = 30 * 86400
 const client_tokens_maximum = 10
 
 // client_sweep removes the registrations older than client_unused that hold
-// no token, a user's sign-in or the app's own, as Mastodon removes apps that
-// hold none: such an app registers again when it next signs someone in.
+// no user's sign-in, with the app's own tokens, as Mastodon removes apps that
+// hold none: such an app registers again when it next signs someone in. The
+// app's own tokens do not keep it, as anyone may mint one for a registration
+// they made.
 func client_sweep() {
 	held := map[string]bool{}
 	rows, _ := db_open("db/users.db").rows("select distinct client from tokens where client!=''")
@@ -454,10 +456,13 @@ func client_sweep() {
 		held[row_string(row, "client")] = true
 	}
 	networks := db_open("db/networks.db")
-	rows, _ = networks.rows("select id from applications where created<? and id not in (select client from tokens)", now()-client_unused)
+	rows, _ = networks.rows("select id from applications where created<?", now()-client_unused)
 	for _, row := range rows {
+		// The registration goes first, so no token of its own can be minted
+		// after its tokens go.
 		if id := row_string(row, "id"); !held[id] {
 			networks.exec("delete from applications where id=?", id)
+			networks.exec("delete from tokens where client=?", id)
 		}
 	}
 }
@@ -906,41 +911,60 @@ func jwk_thumbprint(jwk map[string]any) string {
 // storage and is good for its own and the previous window; the proof's id is
 // remembered as long against replay.
 
-// signin_proofs holds the hashed ids of the proofs taken in this window and
-// the one before: a proof names a nonce good for its own window and the next,
-// so its id is kept that long and no longer, the older map dropped whole as a
-// window turns. A window that has taken signin_proofs_maximum refuses more
-// rather than forget any.
+// signin_proofs holds the hashed ids of the proofs sent with a token in this
+// window and the one before, each with the domain it was sent to: a proof
+// names a nonce good for its own window and the next, so its id is kept that
+// long and no longer, the older map dropped whole as a window turns. A domain
+// whose window has taken signin_proofs_maximum refuses more rather than
+// forget any; the others' go on, so one domain's flood neither stops another's
+// clients nor shows that the two are served together. signin_proofs_total
+// bounds what every domain's together hold, whatever the number of domains.
 var signin_proofs = struct {
 	sync.Mutex
 	window   int64
-	current  map[[sha256.Size]byte]bool
-	previous map[[sha256.Size]byte]bool
-}{current: map[[sha256.Size]byte]bool{}, previous: map[[sha256.Size]byte]bool{}}
+	current  map[signin_proof_key]bool
+	previous map[signin_proof_key]bool
+	counts   map[string]int // the proofs each domain took this window
+}{current: map[signin_proof_key]bool{}, previous: map[signin_proof_key]bool{}, counts: map[string]int{}}
 
-var signin_proofs_maximum = 500000
+// A signin_proof_key is a remembered proof id: the first half of a SHA-256
+// of the domain and the id, which no two proofs share by chance.
+type signin_proof_key [16]byte
 
-// signin_proof_remember takes a proof's id: fresh says it was not taken
-// before, room that the window could keep it.
-func signin_proof_remember(jti string) (fresh bool, room bool) {
-	key := sha256.Sum256([]byte(jti))
+var signin_proofs_maximum = 200000
+var signin_proofs_total = 1000000
+
+// rate_limit_proofs bounds the proofs one token's key has kept on one domain
+// in a proof window: ten a second, more than a busy client makes.
+var rate_limit_proofs = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3000, window: 300}
+
+// signin_proof_remember takes a proof's id sent to a domain (rate_limit_domain):
+// fresh says it was not taken before, room that the domain's window, and every
+// domain's together, could keep it.
+func signin_proof_remember(domain string, jti string) (fresh bool, room bool) {
+	sum := sha256.Sum256([]byte(domain + "\n" + jti))
+	var key signin_proof_key
+	copy(key[:], sum[:])
 	signin_proofs.Lock()
 	defer signin_proofs.Unlock()
 	switch window := now() / signin_proof_window; {
 	case window == signin_proofs.window+1:
-		signin_proofs.previous, signin_proofs.current = signin_proofs.current, map[[sha256.Size]byte]bool{}
+		signin_proofs.previous, signin_proofs.current = signin_proofs.current, map[signin_proof_key]bool{}
+		signin_proofs.counts = map[string]int{}
 		signin_proofs.window = window
 	case window != signin_proofs.window:
-		signin_proofs.previous, signin_proofs.current = map[[sha256.Size]byte]bool{}, map[[sha256.Size]byte]bool{}
+		signin_proofs.previous, signin_proofs.current = map[signin_proof_key]bool{}, map[signin_proof_key]bool{}
+		signin_proofs.counts = map[string]int{}
 		signin_proofs.window = window
 	}
 	if signin_proofs.current[key] || signin_proofs.previous[key] {
 		return false, true
 	}
-	if len(signin_proofs.current) >= signin_proofs_maximum {
+	if signin_proofs.counts[domain] >= signin_proofs_maximum || len(signin_proofs.current) >= signin_proofs_total {
 		return true, false
 	}
 	signin_proofs.current[key] = true
+	signin_proofs.counts[domain]++
 	return true, true
 }
 
@@ -1004,7 +1028,24 @@ func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 			return "", false
 		}
 	}
-	fresh, room := signin_proof_remember(jti)
+	// A proof sent with a token is remembered against replay, as a replay
+	// would repeat what the token does. One sent without a token (a pushed
+	// request, a call to the token endpoint) asks for what is used once (a
+	// code, a refresh token that rotates) or is harmless asked again, and is
+	// not kept: no one without a token can fill the store. Each key a token
+	// is bound to keeps at most rate_limit_proofs, as no one mints those keys
+	// without a user's sign-in.
+	thumbprint := jwk_thumbprint(jwk)
+	if token == "" {
+		return thumbprint, true
+	}
+	domain := rate_limit_domain(c.Request.Host)
+	if quota := thumbprint + " " + domain; !rate_limit_proofs.allow(quota) {
+		c.Header("Retry-After", strconv.Itoa(rate_limit_proofs.retry(quota)))
+		signin_fail(c, http.StatusTooManyRequests, "too_many_requests", "too many proofs by this key")
+		return "", false
+	}
+	fresh, room := signin_proof_remember(domain, jti)
 	if !fresh {
 		signin_fail(c, http.StatusBadRequest, "invalid_dpop_proof", "the proof was already used")
 		return "", false
@@ -1014,7 +1055,7 @@ func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 		signin_fail(c, http.StatusServiceUnavailable, "temporarily_unavailable", "too many proofs in this window")
 		return "", false
 	}
-	return jwk_thumbprint(jwk), true
+	return thumbprint, true
 }
 
 // === Requests ===
@@ -1269,6 +1310,14 @@ func oauth_consent_app(t *sl.Thread, fn *sl.Builtin) (*User, error) {
 	return user, nil
 }
 
+// oauth_consent_given says whether a pending request was given through the
+// domain the login app is answering on (signin_bound_by): one given through
+// another is not this one's to show or answer, and is treated as gone.
+func oauth_consent_given(t *sl.Thread, id string) bool {
+	action, _ := t.Local("action").(*Action)
+	return action != nil && action.web != nil && signin_bound_by(id, signin_issuer(action.web))
+}
+
 // signin_writes reports whether a request asks for permission to write: to
 // post, follow, block, upload or send anything as the account. The network's
 // engine decides, as it would for a token holding the scopes asked, so the
@@ -1286,7 +1335,22 @@ func signin_writes(r *signin_request) bool {
 	return true
 }
 
-// mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), destination (where the code goes: the redirect's host, a native app's scheme, or "" for a code the user copies), network, scope, the scopes as a list, writes (whether the client asks to post), hint (the account the client suggested), and accounts, the user's hosted accounts on the network, on the domain the client asked through, that it may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission
+// signin_posts reports whether a request asks to post as the account, which
+// is what lands in the account's home feed: a Mastodon app's statuses, or
+// anything a Bluesky app writes, as its engine reads it (signin_writes). A
+// Mastodon app that only follows, blocks or mutes posts nothing.
+func signin_posts(r *signin_request) bool {
+	t := &Token{Scopes: strings.Fields(r.Scope)}
+	switch r.Network {
+	case "fediverse":
+		return mastodon_scoped(t, "write:statuses")
+	case "bluesky":
+		return xrpc_writes(t)
+	}
+	return false
+}
+
+// mochi.oauth.request(id) -> dict | None: A sign-in another client is asking for, by the id the consent page was opened with: client (name, website, id), destination (where the code goes: the redirect's host, a native app's scheme, or "" for a code the user copies), network, scope, the scopes as a list, writes (whether the client asks to change anything as the account), posts (whether it asks to post, which lands in the account's home feed), hint (the account the client suggested), and accounts, the user's hosted accounts on the network, on the domain the client asked through, that it may sign in to, each with id, identifier, name, home (the home feed chosen for it, or "") and hinted. Only the login app holds the permission
 func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id); err != nil {
@@ -1295,6 +1359,9 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	user, err := oauth_consent_app(t, fn)
 	if err != nil {
 		return sl_error(fn, "%v", err)
+	}
+	if !oauth_consent_given(t, id) {
+		return sl.None, nil
 	}
 	r := request_read("signin_consent", id)
 	if r == nil {
@@ -1340,6 +1407,7 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		"scope":       r.Scope,
 		"scopes":      strings.Fields(r.Scope),
 		"writes":      signin_writes(r),
+		"posts":       signin_posts(r),
 		"hint":        r.Hint,
 		"accounts":    accounts,
 	}), nil
@@ -1353,7 +1421,7 @@ func api_oauth_request(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 func signin_destination(r *signin_request) string {
 	if strings.HasPrefix(r.Client, network_scheme) {
 		if u, err := url.Parse(r.Client); err == nil {
-			return u.Host
+			return signin_host_shown(u)
 		}
 	}
 	if r.Redirect == signin_out_of_band {
@@ -1364,9 +1432,24 @@ func signin_destination(r *signin_request) string {
 		return ""
 	}
 	if u.Scheme == "http" || u.Scheme == "https" {
-		return u.Host
+		return signin_host_shown(u)
 	}
 	return u.Scheme + ":"
+}
+
+// signin_host_shown is an address's host as the browser reaches it, with its
+// port: in the ASCII form a name in another script is looked up by (url_host),
+// so one drawn to look like a known name shows as the name it is
+// (xn--...). A name that has no such form is shown escaped.
+func signin_host_shown(u *url.URL) string {
+	host := url_host(u.Hostname())
+	if host == "" {
+		host = url.PathEscape(u.Hostname())
+	}
+	if port := u.Port(); port != "" {
+		host = net.JoinHostPort(host, port)
+	}
+	return host
 }
 
 // signin_client_describe names a client for the user: a registered
@@ -1393,6 +1476,9 @@ func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	user, err := oauth_consent_app(t, fn)
 	if err != nil {
 		return sl_error(fn, "%v", err)
+	}
+	if !oauth_consent_given(t, id) {
+		return sl.None, nil
 	}
 	r := request_read("signin_consent", id)
 	if r == nil {
@@ -1437,6 +1523,9 @@ func api_oauth_refuse(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	}
 	if _, err := oauth_consent_app(t, fn); err != nil {
 		return sl_error(fn, "%v", err)
+	}
+	if !oauth_consent_given(t, id) {
+		return sl.None, nil
 	}
 	r := request_take("signin_consent", id)
 	if r == nil {
@@ -1910,6 +1999,25 @@ func password_check(network string, address string, password string) (*User, map
 	}
 	password_used(t.Hash, t.User)
 	password_read(t.Hash)
+	return user, row, t
+}
+
+// password_check_here is password_check for a password typed where a request
+// arrived: an account its apps reach elsewhere (signin_arrived) is refused
+// before its passwords are tried, so none is read or marked used, as for an
+// address that names no one.
+func password_check_here(c *gin.Context, network string, address string, password string) (*User, map[string]any, *Token) {
+	if !strings.HasPrefix(password, "mochi-") {
+		return nil, nil, nil
+	}
+	if user, row := account_by_address(network, address); user == nil || row == nil || !signin_arrived(c, row) {
+		return nil, nil, nil
+	}
+	// The account answered is looked up again: it is the one checked.
+	user, row, t := password_check(network, address, password)
+	if row == nil || !signin_arrived(c, row) {
+		return nil, nil, nil
+	}
 	return user, row, t
 }
 

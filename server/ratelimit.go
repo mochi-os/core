@@ -7,6 +7,7 @@
 package main
 
 import (
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -1227,9 +1228,27 @@ func rate_limit_password(ip string, domain string, network string) bool {
 }
 
 // rate_limit_password_key is the count a password tried from an address on a
-// domain is charged to.
+// domain is charged to (rate_limit_domain).
 func rate_limit_password_key(ip string, domain string) string {
-	return rate_limit_prefix(ip) + " " + url_host(domain)
+	return rate_limit_prefix(ip) + " " + rate_limit_domain(domain)
+}
+
+// rate_limit_domain is a host as a count kept per domain names it: the domain
+// as the server keeps it, without a port, a host under a wildcard domain
+// counting as the wildcard. A host the server does not serve is "", one
+// count with every other such host, so a request cannot open, and make the
+// server hold, a new count with each name or port it sends.
+func rate_limit_domain(host string) string {
+	if d := domain_lookup(host); d != nil {
+		return d.Domain
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if url_host(host) == server_domain() {
+		return server_domain()
+	}
+	return ""
 }
 
 // rate_limit_password_refund gives back the try a right password was charged.
@@ -1308,6 +1327,7 @@ func ratelimit_sweep() {
 	rate_limit_webmention.cleanup()
 	rate_limit_websub.cleanup()
 	rate_limit_registration.cleanup()
+	rate_limit_proofs.cleanup()
 	rate_limit_world_publish.cleanup()
 	rate_limit_world_gossip.cleanup()
 	rate_limit_world_inbound.cleanup()

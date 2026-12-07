@@ -188,12 +188,11 @@ func TestLinkedSessionsFollowSuspension(t *testing.T) {
 	wait(t, "the stream again", func() bool { connected, _ := linked_connected(alice.UID, "d1"); return connected })
 }
 
-// TestLinkedSessionsAfterClosureCancelled: cancelling a closure starts the
-// user's linked accounts' sessions, which a restart while they were closing
-// left unstarted, each holding the user as active so that what it hears
-// reaches the apps; a session still running from before the closing runs on,
-// with no second started beside it; and a cancel that finds the account no
-// longer closing starts none.
+// TestLinkedSessionsAfterClosureCancelled: closing ends the user's linked
+// accounts' sessions, and cancelling the closure starts them again, each
+// holding the user as active so that what it hears reaches the apps; resuming
+// an account with a session running starts no second beside it; and a cancel
+// that finds the account no longer closing starts none.
 func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	saved := networks_development
 	t.Cleanup(func() { networks_development = saved })
@@ -267,18 +266,28 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	}
 	lock.Unlock()
 
-	// Closed and cancelled with no restart between, the session runs on.
+	// Closing ends the session running, as nothing of a closing user is
+	// taken in; cancelling starts one again, and resuming once more keeps
+	// that one.
 	if _, err := user_close(alice, ""); err != nil {
 		t.Fatal(err)
 	}
-	cancel(user_by_uid(alice.UID))
-	if session() != running {
-		t.Error("THE POINT: cancelling started a second session for an account with one running")
-	}
 	select {
 	case <-running.ended:
-		t.Error("THE POINT: cancelling ended the session running")
-	default:
+	case <-time.After(10 * time.Second):
+		t.Error("THE POINT: closing left the linked account's session running")
+	}
+	if session() != nil {
+		t.Error("THE POINT: closing left the linked account's session in place")
+	}
+	cancel(user_by_uid(alice.UID))
+	again := session()
+	if again == nil {
+		t.Fatal("THE POINT: cancelling a closure after the session ended started none")
+	}
+	linked_resume_user(user_by_uid(alice.UID))
+	if session() != again {
+		t.Error("THE POINT: resuming started a second session for an account with one running")
 	}
 }
 

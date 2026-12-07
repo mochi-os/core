@@ -86,10 +86,12 @@ import (
 )
 
 // linked_inbound hands what an account's session heard to the chat service's
-// app, through its linked/receive, in one call per batch. A variable so tests
-// can watch it.
+// app, through its linked/receive, in one call per batch. Nothing is taken in
+// for a user closing their account or being restored (user_quiet), read
+// afresh, as a long-running session holds the user as it was when it began.
+// A variable so tests can watch it.
 var linked_inbound = func(user *User, account string, network string, events []map[string]any) {
-	if user == nil || len(events) == 0 || user_quiet(user) {
+	if user == nil || len(events) == 0 || user_quiet_now(user.UID) {
 		return
 	}
 	list := make([]any, 0, len(events))

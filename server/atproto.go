@@ -1193,11 +1193,12 @@ func atproto_create(ctx context.Context, user *User, row map[string]any, object 
 	if _, set := object["createdAt"]; !set {
 		object["createdAt"] = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	// A generator record names this server as the service unless the app
-	// names another.
+	// A generator record names this server as the service, at the host the
+	// account is reached at, unless the app names another.
 	if collection == "app.bsky.feed.generator" {
 		if did, _ := object["did"].(string); did == "" {
-			object["did"] = atproto_generator_did()
+			domain, _ := account_data(row)["domain"].(string)
+			object["did"] = atproto_generator_did(domain)
 		}
 	}
 	rkey := repository_clock.Next().String()
@@ -2321,13 +2322,16 @@ func api_server_account_takedown(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 // A feed an app ranks is published as a Bluesky feed generator: a record in
 // the account's repository naming this server as the generator service, which
 // the index asks for the feed's skeleton - the URIs of the posts, which the
-// index fills in. The service's identity is did:web on the server's domain.
+// index fills in. The service's identity is did:web on the host the account
+// is reached at, so that no feed names one server for the accounts of every
+// domain it serves.
 
 // atproto_generator_did is this server's identity as a feed generator
-// service: did:web on the host the relay reaches it at.
-func atproto_generator_did() string {
-	host := server_domain()
-	if endpoint, err := url.Parse(atproto_endpoint(host)); err == nil && endpoint.Host != "" {
+// service for an account on a domain: did:web on the host the account's data
+// server is reached at.
+func atproto_generator_did(domain string) string {
+	host := domain
+	if endpoint, err := url.Parse(atproto_endpoint(domain)); err == nil && endpoint.Host != "" {
 		host = endpoint.Host
 	}
 	return "did:web:" + strings.ReplaceAll(host, ":", "%3A")
@@ -2348,14 +2352,15 @@ func atproto_generator_document(c *gin.Context) {
 	})
 }
 
-// atproto_generators lists the generator records of every account on this
-// server, as describeFeedGenerator wants them.
-func atproto_generators() []map[string]any {
+// atproto_generators lists the generator records of the accounts reached
+// where the request arrived (signin_arrived), as describeFeedGenerator wants
+// them: those of another domain the server answers are not listed.
+func atproto_generators(c *gin.Context) []map[string]any {
 	feeds := []map[string]any{}
 	rows, _ := networks_database().rows("select did from identities order by did")
 	for _, row := range rows {
 		user, account, r := atproto_identity(row_string(row, "did"))
-		if r == nil || atproto_status(account) != "" {
+		if r == nil || atproto_status(account) != "" || !signin_arrived(c, account) {
 			continue
 		}
 		items, _ := repository_records(user, r.account, "app.bsky.feed.generator", 100, "", false)
@@ -2368,13 +2373,15 @@ func atproto_generators() []map[string]any {
 
 // atproto_describe_generator answers what feeds this server generates.
 func atproto_describe_generator(c *gin.Context) {
-	c.JSON(http.StatusOK, map[string]any{"did": "did:web:" + activitypub_host(c), "feeds": atproto_generators()})
+	c.JSON(http.StatusOK, map[string]any{"did": "did:web:" + activitypub_host(c), "feeds": atproto_generators(c)})
 }
 
 // atproto_skeleton answers a feed's skeleton: the feeds service's app, which
 // publishes the generator records, names the posts through the manifest
 // function atproto/skeleton, given the account, the feed's URI, the cursor and
-// the limit, and answers {posts: [uri, ...], cursor}.
+// the limit, and answers {posts: [uri, ...], cursor}. Asked through a host the
+// account is not reached at, the feed is unknown, as the index asks the host
+// the record names.
 func atproto_skeleton(c *gin.Context) {
 	feed := strings.TrimSpace(c.Query("feed"))
 	did, collection, rkey, err := bluesky_uri(feed)
@@ -2383,7 +2390,7 @@ func atproto_skeleton(c *gin.Context) {
 		return
 	}
 	user, row, r := atproto_identity(did)
-	if r == nil || atproto_status(row) != "" {
+	if r == nil || atproto_status(row) != "" || !signin_arrived(c, row) {
 		atproto_error(c, http.StatusBadRequest, "UnknownFeed")
 		return
 	}

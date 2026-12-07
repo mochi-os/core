@@ -1106,6 +1106,13 @@ func TestLinkedInbound(t *testing.T) {
 	if len(calls) != 1 || calls[0]["account"] != "x1" || calls[0]["network"] != "xmpp" || len(calls[0]["events"].([]any)) != 2 {
 		t.Errorf("calls = %v", calls)
 	}
+	// A user closing their account is handed nothing, though the session
+	// hearing it holds the user as active, as it was when it began.
+	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
+	linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "after"}})
+	if len(calls) != 1 {
+		t.Errorf("THE POINT: a closing user held as active by a session was handed what it heard: %v", calls)
+	}
 }
 
 // TestLinkedSessionBudget: a session's syncs draw on a share of the account's

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -493,8 +494,12 @@ func TestAtprotoGenerator(t *testing.T) {
 	if !strings.HasPrefix(uri, "at://"+f.did+"/app.bsky.feed.generator/") {
 		t.Fatalf("generator id = %q", uri)
 	}
-	// A record naming no service is given this server.
+	// A record naming no service is given this server, at the host the
+	// account is reached at, whatever the server's own domain.
+	saved_domain := server_domain_name
+	server_domain_name = "hub.example"
 	value, err = api_account_object_create(thread, fn, sl.Tuple{sl.String("b1"), sl_encode(map[string]any{"$type": "app.bsky.feed.generator", "displayName": "Unnamed service"})}, nil)
+	server_domain_name = saved_domain
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -508,7 +513,7 @@ func TestAtprotoGenerator(t *testing.T) {
 		}
 	}
 	if !filled {
-		t.Errorf("a generator record naming no service was not given this server: %v", items)
+		t.Errorf("THE POINT: a generator record naming no service was not given this server at the account's host: %v", items)
 	}
 	if _, err := api_account_object_delete(thread, fn, sl.Tuple{sl.String("b1"), sl.String(unnamed)}, nil); err != nil {
 		t.Fatal(err)
@@ -555,6 +560,19 @@ func TestAtprotoGenerator(t *testing.T) {
 	}
 	if w, answer := atproto_json(t, "/xrpc/app.bsky.feed.getFeedSkeleton?feed=at://"+f.did+"/app.bsky.feed.generator/nothing"); w.Code != 400 || answer["error"] != "UnknownFeed" {
 		t.Errorf("unknown feed: %d %v", w.Code, answer)
+	}
+
+	// Through another domain the server answers, the account's feeds are
+	// neither described nor served: its feed is as unknown as one never made.
+	var elsewhere map[string]any
+	json.Unmarshal(atproto_request(t, "other.example", "/xrpc/app.bsky.feed.describeFeedGenerator").Body.Bytes(), &elsewhere)
+	if feeds, ok := elsewhere["feeds"].([]any); !ok || len(feeds) != 0 {
+		t.Errorf("THE POINT: describeFeedGenerator through another domain = %v", elsewhere)
+	}
+	there := atproto_request(t, "other.example", "/xrpc/app.bsky.feed.getFeedSkeleton?feed="+url.QueryEscape(uri))
+	never := atproto_request(t, "other.example", "/xrpc/app.bsky.feed.getFeedSkeleton?feed="+url.QueryEscape("at://"+f.did+"/app.bsky.feed.generator/nothing"))
+	if there.Code != 400 || there.Body.String() != never.Body.String() {
+		t.Errorf("THE POINT: a feed's skeleton through another domain = %d %s, one never made = %s", there.Code, there.Body.String(), never.Body.String())
 	}
 }
 

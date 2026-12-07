@@ -95,6 +95,10 @@ func user_close(user *User, language string) (int64, error) {
 	// them.
 	presence_notify(user.UID)
 	xmpp_quiet(user.UID)
+	// Their linked accounts' sessions end, as for a suspended user, since
+	// nothing of a closing user is taken in; cancelling the closure starts
+	// them again (web_auth_close_cancel).
+	linked_stop_user(user.UID)
 
 	email_account_closing(user, user.Username, purge, language)
 	return purge, nil

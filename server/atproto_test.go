@@ -452,7 +452,14 @@ func TestAtprotoAccount(t *testing.T) {
 	}
 	_, repos := atproto_json(t, "/xrpc/com.atproto.sync.listRepos")
 	if list, _ := repos["repos"].([]any); len(list) != 1 || list[0].(map[string]any)["did"] != did {
-		t.Errorf("listRepos = %v", repos)
+		t.Errorf("CONTROL: listRepos through the account's own host = %v", repos)
+	}
+	// Asked through another domain the server answers, the account is not
+	// listed.
+	var listed map[string]any
+	json.Unmarshal(atproto_request(t, "other.example", "/xrpc/com.atproto.sync.listRepos").Body.Bytes(), &listed)
+	if list, ok := listed["repos"].([]any); !ok || len(list) != 0 {
+		t.Errorf("THE POINT: listRepos through another domain = %v", listed)
 	}
 	_, record := atproto_json(t, "/xrpc/com.atproto.repo.getRecord?repo=alice.example.com&collection=app.bsky.actor.profile&rkey=self")
 	if value, _ := record["value"].(map[string]any); value["displayName"] != "Alice" || record["uri"] != "at://"+did+"/app.bsky.actor.profile/self" {
@@ -464,6 +471,36 @@ func TestAtprotoAccount(t *testing.T) {
 	}
 	if w, _ := atproto_json(t, "/xrpc/com.atproto.sync.getRepo?did=did:plc:nobody"); w.Code != 404 {
 		t.Errorf("getRepo of an unknown identity: %d", w.Code)
+	}
+	// Every read of the repository, by its identifier or its handle, asked
+	// through another domain the server answers, is answered as for a
+	// repository this server does not hold; through the account's own host
+	// it is answered.
+	blob, err := repository_blob_store(alice, "b1", []byte("\x89PNG\r\n\x1a\nimage"), "image/png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []struct{ path, name, unknown string }{
+		{"/xrpc/com.atproto.repo.describeRepo?repo=%s", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.repo.describeRepo?repo=%s", "alice.example.com", "nobody.example.org"},
+		{"/xrpc/com.atproto.repo.getRecord?repo=%s&collection=app.bsky.actor.profile&rkey=self", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.repo.getRecord?repo=%s&collection=app.bsky.actor.profile&rkey=self", "alice.example.com", "nobody.example.org"},
+		{"/xrpc/com.atproto.repo.listRecords?repo=%s&collection=app.bsky.actor.profile", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.sync.getRepo?did=%s", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.sync.getLatestCommit?did=%s", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.sync.getRepoStatus?did=%s", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.sync.getRecord?did=%s&collection=app.bsky.actor.profile&rkey=self", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.sync.getBlob?did=%s&cid=" + blob, did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.sync.listBlobs?did=%s", did, "did:plc:nobodynobodynobodynobody"},
+	} {
+		if w := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.name)); w.Code != http.StatusOK {
+			t.Errorf("CONTROL: %s through the account's own host = %d %.200q", fmt.Sprintf(read.path, read.name), w.Code, w.Body.String())
+		}
+		there := atproto_request(t, "other.example", fmt.Sprintf(read.path, read.name))
+		absent := atproto_request(t, "other.example", fmt.Sprintf(read.path, read.unknown))
+		if there.Code == http.StatusOK || there.Code != absent.Code || there.Body.String() != absent.Body.String() {
+			t.Errorf("THE POINT: %s through another domain = %d %.200q, a repository not here = %d %.200q", fmt.Sprintf(read.path, read.name), there.Code, there.Body.String(), absent.Code, absent.Body.String())
+		}
 	}
 	if w, _ := atproto_json(t, "/xrpc/com.atproto.nothing.here"); w.Code != 501 {
 		t.Errorf("an unknown method: %d", w.Code)
@@ -2785,6 +2822,19 @@ func TestAtprotoSyncReposPassedBy(t *testing.T) {
 	if repos, _ := next["repos"].([]any); len(repos) != 1 || repos[0].(map[string]any)["did"] != did {
 		t.Errorf("the page after = %v", next)
 	}
+	// A page whose every row is an account reached at another host lists
+	// none of them, and still moves on past them; one after it follows, the
+	// greatest identifier there can be, so the page is not the last.
+	atproto_register("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", "ghost", alice)
+	var passed map[string]any
+	json.Unmarshal(atproto_request(t, "other.example", "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost).Body.Bytes(), &passed)
+	if repos, ok := passed["repos"].([]any); !ok || len(repos) != 0 || passed["cursor"] != did {
+		t.Errorf("THE POINT: a page of an account reached elsewhere, through another domain = %v", passed)
+	}
+	_, own := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost)
+	if repos, _ := own["repos"].([]any); len(repos) != 1 || repos[0].(map[string]any)["did"] != did || own["cursor"] != did {
+		t.Errorf("CONTROL: the same page through the account's own host = %v", own)
+	}
 }
 
 // TestAtprotoSyncRepoIdle: an archive to a client that stops reading gives up
@@ -2816,7 +2866,7 @@ func TestAtprotoSyncRepoIdle(t *testing.T) {
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.(*net.TCPConn).SetReadBuffer(32 << 10)
-	if _, err := conn.Write([]byte("GET /pack?did=" + did + " HTTP/1.1\r\nHost: test\r\n\r\n")); err != nil {
+	if _, err := conn.Write([]byte("GET /pack?did=" + did + " HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
 		t.Fatal(err)
 	}
 	// The archive begins, and the client reads nothing more.
@@ -2875,8 +2925,12 @@ func TestAtprotoSyncRepoPaced(t *testing.T) {
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.(*net.TCPConn).SetReadBuffer(32 << 10)
-	if _, err := conn.Write([]byte("GET /pack?did=" + did + " HTTP/1.1\r\nHost: test\r\n\r\n")); err != nil {
+	if _, err := conn.Write([]byte("GET /pack?did=" + did + " HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
 		t.Fatal(err)
+	}
+	status := make([]byte, 12)
+	if _, err := io.ReadFull(conn, status); err != nil || string(status) != "HTTP/1.1 200" {
+		t.Fatalf("CONTROL: getRepo began %q %v", status, err)
 	}
 	// Some 40 KB a second, a read every 50 ms: no write waits git_idle, and
 	// some 8 MB would take minutes.

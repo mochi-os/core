@@ -1872,8 +1872,14 @@ func rooms_gap(ctx context.Context, local spec.ServerName, origin spec.ServerNam
 	}
 	rejected := rooms_authorised(event, auth) != nil || rooms_allowed(event, state) != nil
 	// Kept with the room held, as every event the room takes is, so that it
-	// is not stored as a point while the room takes it into its timeline.
+	// is not stored as a point while the room takes it into its timeline;
+	// one the room made a point of while its state was asked for keeps the
+	// state it has, and none is kept for nothing. One the room took with no
+	// state, rejected for want of it, takes this state, as at any gap.
 	rooms_hold(room, func() {
+		if rooms_point(previous) {
+			return
+		}
 		snapshot := rooms_snapshot_save(room, state)
 		rooms_keep(event, snapshot, rejected, true)
 		networks_database().exec("update events set before=?, replaces=? where id=? and before=0", snapshot, rooms_replaces(event, snapshot), previous)

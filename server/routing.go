@@ -277,6 +277,11 @@ func (b *xmpp_fanout) deliver(s *xmpp_stanza, from jid.JID, to jid.JID) {
 // presence, its messages, and its requests, answered by the server where
 // they are the account's own.
 func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
+	// Each stanza is taken under the resource's hold, so that a user's
+	// closing tells the contacts the client is gone after any presence it
+	// sent before (xmpp_quiet).
+	r.taking.Lock()
+	defer r.taking.Unlock()
 	s = s.copy()
 	s.set("from", r.full.String())
 	a := &xmpp_account{user: r.user, id: r.account, address: r.address}
@@ -293,6 +298,15 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 		}
 		to = parsed
 	}
+	// A user closing their account or being restored, of whom nothing is
+	// published (user_quiet), keeps what their clients read and sends no one
+	// anything, as with their Matrix clients (clients_closing_allowed). The
+	// user is read afresh for each stanza: the stream's copy is as it was
+	// when the client bound.
+	if user_quiet_now(r.user.UID) {
+		xmpp_client_quiet(a, r, s, to)
+		return
+	}
 	switch s.name {
 	case "message":
 		xmpp_client_message(a, r, s, to)
@@ -301,6 +315,79 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 	case "iq":
 		xmpp_client_iq(a, r, s, to)
 	}
+}
+
+// xmpp_client_quiet takes what the client of a quiet user sends. A request of
+// its own account that reads, or changes only what the account keeps for
+// itself (xmpp_quiet_own), is answered, as is one to the server: answered
+// here, as an answer routed to a quiet user's account finds no one
+// (xmpp_account_of), which also refuses them an upload slot. Its presence
+// goes to no one, unremarked, as presence is never answered, and so do its
+// answers to anyone but the server. A message, and any other request, is
+// refused.
+func xmpp_client_quiet(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to jid.JID) {
+	if s.name == "presence" {
+		return
+	}
+	if s.name == "iq" {
+		kind := s.get("type")
+		own := to.Bare().Equal(a.address) && to.Resourcepart() == ""
+		server := to.Localpart() == "" && xmpp_served(to.Domainpart())
+		switch {
+		case kind != "get" && kind != "set":
+			if own || server {
+				xmpp_client_iq(a, r, s, to)
+			}
+			return
+		case own && xmpp_quiet_own(s):
+			xmpp_client_iq(a, r, s, to)
+			return
+		case server:
+			if reply := xmpp_iq_server(s); reply != nil {
+				reply.set("from", to.String())
+				reply.set("to", r.full.String())
+				r.send(reply.text(xmpp_ns_client))
+			}
+			return
+		}
+	}
+	s.set("to", to.String())
+	if reply := xmpp_failure(s, "forbidden", "auth", ""); reply != nil {
+		r.send(reply.text(xmpp_ns_client))
+	}
+}
+
+// xmpp_quiet_own reports whether a quiet user's client may make a request of
+// its own account: any that reads; and of those that change something, a
+// session's start, copies of its messages, a query of its archive, push,
+// its block list and its contacts' names, which stay with the account.
+// Publishing (PEP) tells the contacts, and bookmarks join and leave rooms
+// by it; and removing a contact tells them the subscriptions have ended.
+func xmpp_quiet_own(s *xmpp_stanza) bool {
+	if s.get("type") != "set" {
+		return true
+	}
+	space, name := s.child()
+	switch space {
+	case xmpp_ns_session, xmpp_ns_carbons, xmpp_ns_archive, xmpp_ns_push, xmpp_ns_blocking:
+		return true
+	case xmpp_ns_roster:
+		var request struct {
+			Items []struct {
+				Subscription string `xml:"subscription,attr"`
+			} `xml:"query>item"`
+		}
+		if name != "query" || s.decode(&request) != nil {
+			return false
+		}
+		for _, item := range request.Items {
+			if item.Subscription == "remove" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // === Messages ===
@@ -1146,36 +1233,38 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 		}
 		presence_set(a.user.UID, "", r.connection, xmpp_status(p.Show), strings.TrimSpace(p.Status))
 	case "unavailable":
-		r.lock.Lock()
-		available := r.available
-		r.available = false
-		directed := make([]string, 0, len(r.directed))
-		for address := range r.directed {
-			directed = append(directed, address)
-		}
-		r.directed, r.joining, r.rooms = map[string]bool{}, map[string]bool{}, map[string]bool{}
-		r.lock.Unlock()
-		if available {
-			xmpp_broadcast(a, r.full, s.inner, "unavailable")
-			presence_disconnect(a.user.UID, r.connection)
-		}
-		for _, address := range directed {
-			if target, err := jid.Parse(address); err == nil {
-				xmpp_route(xmpp_make("presence", "", "type", "unavailable"), r.full, target)
-			}
-		}
+		r.unavailable(s.inner)
 	}
 }
 
 // The most addresses one client's presence of its own is kept for.
 const xmpp_directed_maximum = 1000
 
-// xmpp_presence_gone tells an account's contacts that a client whose stream
-// ended is unavailable.
-func xmpp_presence_gone(r *xmpp_resource) {
+// unavailable takes a client's presence away, as it goes offline, its stream
+// ends, or its user goes quiet (xmpp_quiet): the account's contacts and its
+// other clients are told it is unavailable, where it was available, and so
+// is wherever it sent presence of its own, which it is no longer in; and
+// Mochi no longer counts it online. Each is told once, however often asked.
+func (r *xmpp_resource) unavailable(inner string) {
 	a := &xmpp_account{user: r.user, id: r.account, address: r.address}
-	xmpp_broadcast(a, r.full, "", "unavailable")
-	presence_disconnect(a.user.UID, r.connection)
+	r.lock.Lock()
+	available := r.available
+	r.available = false
+	directed := make([]string, 0, len(r.directed))
+	for address := range r.directed {
+		directed = append(directed, address)
+	}
+	r.directed, r.joining, r.rooms = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	r.lock.Unlock()
+	if available {
+		xmpp_broadcast(a, r.full, inner, "unavailable")
+		presence_disconnect(a.user.UID, r.connection)
+	}
+	for _, address := range directed {
+		if target, err := jid.Parse(address); err == nil {
+			xmpp_route(xmpp_make("presence", "", "type", "unavailable"), r.full, target)
+		}
+	}
 }
 
 // xmpp_broadcast sends presence from one of an account's resources to each

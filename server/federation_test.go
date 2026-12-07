@@ -1612,7 +1612,8 @@ func TestMatrixTransactions(t *testing.T) {
 // TestMatrixGapHeld: a prev event no one sent, fetched to fill a gap, is
 // stored with its room held, as every event the room takes is, so it cannot
 // be stored as a point while the room takes the same event into its
-// timeline.
+// timeline; one the room made a point of while the gap waited keeps its
+// state, and the gap keeps none for it.
 func TestMatrixGapHeld(t *testing.T) {
 	alice, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
@@ -1655,6 +1656,35 @@ func TestMatrixGapHeld(t *testing.T) {
 	}
 	if !rooms_point(unsent.EventID()) || rooms_known(unsent.EventID()) {
 		t.Error("CONTROL: the gap's event was not stored as a point once the room was let go")
+	}
+
+	// One the room makes a point of while the gap waits keeps the state it
+	// has, and the gap keeps none for it.
+	later := r.event(room, r.user("bob"), "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "later"})
+	snapshots := func() int {
+		return networks_database().integer("select count(*) from snapshots where room=?", room)
+	}
+	release = rooms_lock(room)
+	go func() {
+		done <- rooms_gap(t.Context(), "example.com", r.name, r.version, room, later.EventID())
+	}()
+	wait(t, "the second gap's event fetched", func() bool {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		return slices.Contains(r.asked, "GET /_matrix/federation/v1/event/"+later.EventID())
+	})
+	point := rooms_current_id(room)
+	rooms_keep(later, point, false, true)
+	before := snapshots()
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if kept := snapshots(); kept != before {
+		t.Errorf("THE POINT: the gap kept %d states for an event the room had made a point of meanwhile", kept-before)
+	}
+	if row, _ := networks_database().row("select before from events where id=?", later.EventID()); row_int(row, "before") != point {
+		t.Errorf("CONTROL: the event made a point meanwhile has state %d, want %d", row_int(row, "before"), point)
 	}
 }
 

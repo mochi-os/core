@@ -66,7 +66,8 @@ const (
 // and, where it manages its stream, the counts both ways, what it has not
 // acknowledged and the token it resumes with; and the hash of the minted
 // password its stream signed in with, which ends it when revoked. Its stream
-// is nil while it waits to be resumed.
+// is nil while it waits to be resumed. Each stanza the client sends is taken
+// under its hold (taking), apart from its lock.
 type xmpp_resource struct {
 	user       *User
 	account    string
@@ -75,6 +76,7 @@ type xmpp_resource struct {
 	address    jid.JID
 	full       jid.JID
 	lock       sync.Mutex
+	taking     sync.Mutex
 	stream     xmpp_stream
 	queue      []xmpp_queued
 	writing    int
@@ -156,6 +158,31 @@ func xmpp_password_ended(password string) {
 	// holds up the revocation nor keeps the others live meanwhile.
 	for _, r := range ended {
 		go r.end("reset")
+	}
+}
+
+// xmpp_quiet takes away the presence of each of a user's clients still
+// connected, as each going offline would, as the user goes quiet closing
+// their account (user_quiet): nothing of them is published from then. Each
+// stays connected; what it sends is refused or goes nowhere
+// (xmpp_client_quiet), and once the closing is cancelled its next presence
+// goes out as any does. Each is taken under its hold, so presence the
+// client sent as the user closed has gone out before it is told gone.
+func xmpp_quiet(uid string) {
+	xmpp_resources_lock.Lock()
+	var quieted []*xmpp_resource
+	for _, resources := range xmpp_resources {
+		for _, r := range resources {
+			if r.user != nil && r.user.UID == uid {
+				quieted = append(quieted, r)
+			}
+		}
+	}
+	xmpp_resources_lock.Unlock()
+	for _, r := range quieted {
+		r.taking.Lock()
+		r.unavailable("")
+		r.taking.Unlock()
 	}
 }
 
@@ -505,22 +532,7 @@ func xmpp_resource_end(r *xmpp_resource, pending []xmpp_queued) {
 		}
 	}
 	xmpp_resources_lock.Unlock()
-	r.lock.Lock()
-	available := r.available
-	r.available = false
-	directed := make([]string, 0, len(r.directed))
-	for to := range r.directed {
-		directed = append(directed, to)
-	}
-	r.lock.Unlock()
-	if available {
-		xmpp_presence_gone(r)
-	}
-	for _, to := range directed {
-		if address, err := jid.Parse(to); err == nil {
-			xmpp_route(xmpp_make("presence", "", "type", "unavailable"), r.full, address)
-		}
-	}
+	r.unavailable("")
 	xmpp_offline_release(&xmpp_account{user: r.user, id: r.account, address: r.address}, r)
 	xmpp_resource_keep(r, pending)
 }

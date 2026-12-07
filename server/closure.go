@@ -91,8 +91,10 @@ func user_close(user *User, language string) (int64, error) {
 	// re-authenticates to reach the reactivation interstitial.
 	sessions_revoke_all(user.UID)
 	// Other networks see them offline from now, as nothing of a closing user
-	// is published (user_quiet).
+	// is published (user_quiet), their XMPP clients still connected among
+	// them.
 	presence_notify(user.UID)
+	xmpp_quiet(user.UID)
 
 	email_account_closing(user, user.Username, purge, language)
 	return purge, nil
@@ -116,6 +118,14 @@ func web_auth_close_cancel(c *gin.Context) {
 	db.exec("update users set status='active', purge=0 where uid=? and status='closing'", u.UID)
 	// Other networks see their presence again.
 	presence_notify(u.UID)
+	// Their linked accounts' sessions start as they do for an active user at
+	// startup, which passed over them while closing (linked_resume); one still
+	// running from before the closing runs on (linked_start). Each holds the
+	// user as read now, active, since what it hears is dropped for a quiet
+	// one (linked_inbound).
+	if user := user_by_uid(u.UID); user != nil && user.Status == "active" {
+		linked_resume_user(user)
+	}
 
 	audit_account_reactivated(u.Username, rate_limit_client_ip(c))
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})

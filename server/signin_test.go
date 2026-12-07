@@ -624,6 +624,25 @@ func TestSigninBlueskyClient(t *testing.T) {
 	if held, _ := validate(renewed["access_token"].(string), "DPoP", f.proof(t, "GET", "/api/v1/accounts/verify_credentials", renewed["access_token"].(string))); held == nil || held.JKT != thumbprint {
 		t.Error("the renewed token is not bound to the key")
 	}
+	if renewed["scope"] != bluesky_scope {
+		t.Errorf("CONTROL: the renewed sign-in's scopes = %v", renewed["scope"])
+	}
+
+	// A sign-in holding a scope its client's document does not declare, as
+	// one made before clients were held to theirs may, keeps only those it
+	// declares; one holding none of them is refused.
+	users := db_open("db/users.db")
+	users.exec("update tokens set scopes=? where refresh=?", `["atproto","transition:generic","transition:chat.bsky"]`, token_hash(renewed["refresh_token"].(string)))
+	w, narrowed := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+renewed["refresh_token"].(string)+"&client_id="+url.QueryEscape(f.id), map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+	if w.Code != 200 || narrowed["scope"] != bluesky_scope {
+		t.Errorf("THE POINT: a sign-in holding a scope past its client's document renewed as %d %v", w.Code, narrowed["scope"])
+	}
+	if refreshed, _ := narrowed["refresh_token"].(string); refreshed != "" {
+		users.exec("update tokens set scopes=? where refresh=?", `["transition:chat.bsky"]`, token_hash(refreshed))
+		if w, answer := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+refreshed+"&client_id="+url.QueryEscape(f.id), map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")}); w.Code != 400 || answer["error"] != "invalid_grant" {
+			t.Errorf("THE POINT: a sign-in holding no scope its client may ask for renewed: %d %v", w.Code, answer)
+		}
+	}
 }
 
 // TestSigninDocuments: the server's documents name its endpoints on the host

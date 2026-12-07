@@ -441,6 +441,34 @@ func TestNetworkLoginRace(t *testing.T) {
 	}
 }
 
+// TestLinkedStoreOnce: two links of one account for one user at once, as two
+// logins applying the same identity are, make one row.
+func TestLinkedStoreOnce(t *testing.T) {
+	alice := network_login_env(t)
+	for round := range 20 {
+		subject := fmt.Sprintf("did:plc:twice%d", round)
+		var group sync.WaitGroup
+		start := make(chan struct{})
+		for range 2 {
+			group.Go(func() {
+				<-start
+				linked_store(alice, "bluesky", &linked_profile{ID: subject, Address: "twice.example", Name: "Twice", Server: "pds.example"}, map[string]any{"token": "t"})
+			})
+		}
+		close(start)
+		group.Wait()
+		rows := 0
+		for _, row := range accounts_network(alice, "bluesky") {
+			if data, _ := row["data"].(map[string]any); data["id"] == subject {
+				rows++
+			}
+		}
+		if rows != 1 {
+			t.Fatalf("THE POINT: round %d: two links of one account at once made %d rows", round, rows)
+		}
+	}
+}
+
 // TestSchema24SignsInLinkedAccounts: an install at schema 23 has its linked
 // Mastodon and Bluesky accounts made ways to sign in, once, by db_upgrade_24. A
 // hosted account, an account on another network and an identity another user

@@ -213,18 +213,25 @@ func atproto_handle_base(host string) string {
 }
 
 // atproto_repository resolves what a request names a repository by, an
-// identifier or a handle, to its user, account and repository.
-func atproto_repository(name string) (*User, map[string]any, *repository) {
+// identifier or a handle, to its user, account and repository, asked of the
+// data server its account is reached at (signin_arrived): asked through
+// another domain the server answers, it is nil, as for a repository this
+// server does not hold, so that no one can tell from the answer which
+// domains share the server.
+func atproto_repository(c *gin.Context, name string) (*User, map[string]any, *repository) {
 	name = strings.TrimSpace(name)
+	var user *User
+	var row map[string]any
+	var r *repository
 	if strings.HasPrefix(name, "did:") {
-		return atproto_identity(name)
+		user, row, r = atproto_identity(name)
+	} else if user, row = atproto_host_account(name); user != nil {
+		r = repository_get(user, row_string(row, "id"))
 	}
-	user, row := atproto_host_account(name)
-	if user == nil {
+	if r == nil || !signin_arrived(c, row) {
 		return nil, nil, nil
 	}
-	id, _ := row["id"].(string)
-	return user, row, repository_get(user, id)
+	return user, row, r
 }
 
 // atproto_did is a hosted account's identifier, from its data.
@@ -1697,7 +1704,7 @@ func atproto_own(reader *xrpc_session, row map[string]any) bool {
 // atproto_describe_repo describes a repository: its handle, identifier and
 // collections.
 func atproto_describe_repo(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("repo"))
+	user, row, r := atproto_repository(c, c.Query("repo"))
 	if r == nil {
 		atproto_error(c, http.StatusBadRequest, "RepoNotFound")
 		return
@@ -1721,7 +1728,7 @@ func atproto_describe_repo(c *gin.Context) {
 
 // atproto_get_record answers one record.
 func atproto_get_record(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("repo"))
+	user, row, r := atproto_repository(c, c.Query("repo"))
 	if r == nil {
 		atproto_error(c, http.StatusBadRequest, "RepoNotFound")
 		return
@@ -1740,7 +1747,7 @@ func atproto_get_record(c *gin.Context) {
 
 // atproto_list_records answers a page of a collection.
 func atproto_list_records(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("repo"))
+	user, row, r := atproto_repository(c, c.Query("repo"))
 	if r == nil {
 		atproto_error(c, http.StatusBadRequest, "RepoNotFound")
 		return
@@ -1787,7 +1794,7 @@ func atproto_limit(c *gin.Context, fallback int, maximum int) int {
 // is paced (atproto_paced_writer), so a client that stops reading, or reads
 // a few bytes at a time, gives back its place and the read it holds open.
 func atproto_sync_repo(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("did"))
+	user, row, r := atproto_repository(c, c.Query("did"))
 	if r == nil || r.head == "" {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -1889,7 +1896,7 @@ func (w *atproto_paced_writer) Write(p []byte) (int, error) {
 
 // atproto_sync_commit answers the latest commit's id and revision.
 func atproto_sync_commit(c *gin.Context) {
-	_, row, r := atproto_repository(c.Query("did"))
+	_, row, r := atproto_repository(c, c.Query("did"))
 	if r == nil || r.head == "" {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -1903,7 +1910,7 @@ func atproto_sync_commit(c *gin.Context) {
 // atproto_sync_status answers whether a repository is active and its
 // revision, or that the owner has taken it down.
 func atproto_sync_status(c *gin.Context) {
-	_, row, r := atproto_repository(c.Query("did"))
+	_, row, r := atproto_repository(c, c.Query("did"))
 	if r == nil {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -1923,7 +1930,7 @@ func atproto_sync_status(c *gin.Context) {
 // tree that prove it, as an archive. A record that only waits for the budget
 // is in no commit yet, and is not found.
 func atproto_sync_record(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("did"))
+	user, row, r := atproto_repository(c, c.Query("did"))
 	if r == nil || r.head == "" {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -1952,7 +1959,7 @@ func atproto_sync_record(c *gin.Context) {
 
 // atproto_sync_blob answers a blob's bytes.
 func atproto_sync_blob(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("did"))
+	user, row, r := atproto_repository(c, c.Query("did"))
 	if r == nil {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -1972,7 +1979,7 @@ func atproto_sync_blob(c *gin.Context) {
 
 // atproto_sync_blobs lists a repository's blobs.
 func atproto_sync_blobs(c *gin.Context) {
-	user, row, r := atproto_repository(c.Query("did"))
+	user, row, r := atproto_repository(c, c.Query("did"))
 	if r == nil {
 		atproto_error(c, http.StatusNotFound, "RepoNotFound")
 		return
@@ -2002,7 +2009,10 @@ func atproto_sync_blobs(c *gin.Context) {
 	c.JSON(http.StatusOK, answer)
 }
 
-// atproto_sync_repos lists the repositories this server holds.
+// atproto_sync_repos lists the repositories this server holds of the accounts
+// reached where the request arrived (signin_arrived): those of another domain
+// the server answers are passed by, so that no one can tell from the list
+// which domains share the server.
 func atproto_sync_repos(c *gin.Context) {
 	limit := atproto_limit(c, 500, 1000)
 	query, args := "select did from identities", []any{}
@@ -2025,7 +2035,7 @@ func atproto_sync_repos(c *gin.Context) {
 		}
 		last = row_string(row, "did")
 		_, account, r := atproto_identity(last)
-		if r == nil {
+		if r == nil || !signin_arrived(c, account) {
 			continue
 		}
 		repo := map[string]any{"did": r.did, "head": r.head, "rev": r.rev, "active": true}

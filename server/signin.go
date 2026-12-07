@@ -1833,7 +1833,10 @@ func signin_issue(c *gin.Context, cl *signin_client, user *User, account string,
 
 // signin_token_refresh rotates a sign-in's tokens: the refresh token must be
 // the client's, unused and within its life, and the proof by the bound key.
-// The old tokens end.
+// The old tokens end. The new ones hold only the scopes the client may still
+// ask for (signin_scope_allowed), so a sign-in made before a client was held
+// to its scopes, or by a client whose document has narrowed since, keeps no
+// more than it may now ask for.
 func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 	// A token with no refresh token keeps none, but rows kept before kept
 	// the empty one's hash: an empty refresh token refreshes nothing.
@@ -1877,9 +1880,19 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account has been taken down")
 		return
 	}
-	token_delete(t.Hash)
 	json.Unmarshal([]byte(t.ScopesDB), &t.Scopes)
-	signin_issue(c, cl, user, t.Account, strings.Join(t.Scopes, " "), t.JKT, t.Device)
+	var kept []string
+	for _, scope := range t.Scopes {
+		if signin_scope_allowed(cl, scope) == "" {
+			kept = append(kept, scope)
+		}
+	}
+	token_delete(t.Hash)
+	if len(t.Scopes) > 0 && len(kept) == 0 {
+		signin_fail(c, http.StatusBadRequest, "invalid_grant", "none of the sign-in's scopes is one the client may ask for")
+		return
+	}
+	signin_issue(c, cl, user, t.Account, strings.Join(kept, " "), t.JKT, t.Device)
 }
 
 // signin_token_client answers a client's own token, for the calls a Mastodon

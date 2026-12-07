@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	"mellium.im/xmpp/jid"
 	"nhooyr.io/websocket"
@@ -105,8 +106,8 @@ func TestLinkedBlueskyNamesItsIdentifier(t *testing.T) {
 }
 
 // mastodon_stream_stub is a Mastodon server whose stream stays open until the
-// test ends, counting the reads of its limits.
-func mastodon_stream_stub(t *testing.T, characters int) (*httptest.Server, *atomic.Int64) {
+// test ends, counting the reads of its limits, with the conversations given.
+func mastodon_stream_stub(t *testing.T, characters int, conversations ...any) (*httptest.Server, *atomic.Int64) {
 	t.Helper()
 	release := make(chan struct{})
 	reads := &atomic.Int64{}
@@ -120,7 +121,7 @@ func mastodon_stream_stub(t *testing.T, characters int) (*httptest.Server, *atom
 		answer(w, 200, map[string]any{"configuration": map[string]any{"statuses": map[string]any{"max_characters": characters}}})
 	})
 	mux.HandleFunc("GET /api/v1/conversations", func(w http.ResponseWriter, r *http.Request) {
-		answer(w, 200, []any{})
+		answer(w, 200, append([]any{}, conversations...))
 	})
 	mux.HandleFunc("GET /api/v1/streaming", func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"tok"}})
@@ -185,6 +186,100 @@ func TestLinkedSessionsFollowSuspension(t *testing.T) {
 		t.Fatal("THE POINT: a user made active again has no session for their linked account until a restart")
 	}
 	wait(t, "the stream again", func() bool { connected, _ := linked_connected(alice.UID, "d1"); return connected })
+}
+
+// TestLinkedSessionsAfterClosureCancelled: cancelling a closure starts the
+// user's linked accounts' sessions, which a restart while they were closing
+// left unstarted, each holding the user as active so that what it hears
+// reaches the apps; a session still running from before the closing runs on,
+// with no second started beside it; and a cancel that finds the account no
+// longer closing starts none.
+func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
+	saved := networks_development
+	t.Cleanup(func() { networks_development = saved })
+	networks_development = true
+	alice := create_linked_test_env(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	last := map[string]any{"id": "s1", "visibility": "direct", "content": "<p>hello</p>", "created_at": "2026-01-02T03:04:00Z", "account": map[string]any{"id": "b1", "acct": "bob@other.example", "display_name": "Bob"}, "mentions": []any{}, "media_attachments": []any{}}
+	server, _ := mastodon_stream_stub(t, 500, map[string]any{"id": "c1", "accounts": []any{map[string]any{"id": "b1", "acct": "bob@other.example"}}, "last_status": last})
+	mastodon_stream_link(alice, "d1", server, now())
+	t.Cleanup(func() { linked_stop_user(alice.UID) })
+	// Whether the user each batch the session heard was handed as was quiet,
+	// which the apps are not handed (linked_inbound).
+	var lock sync.Mutex
+	var quiet []bool
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+		lock.Lock()
+		defer lock.Unlock()
+		quiet = append(quiet, user_quiet(user))
+	}
+	session := func() *linked_session {
+		linked_lock.Lock()
+		defer linked_lock.Unlock()
+		return linked_sessions[linked_session_key(alice.UID, "d1")]
+	}
+	cancel := func(user *User) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+		c.Set("mochi_login", user)
+		web_auth_close_cancel(c)
+		if w.Code != 200 {
+			t.Fatalf("cancel = %d %s", w.Code, w.Body.String())
+		}
+	}
+
+	// Closed, and the server restarted, which starts no session for a closing
+	// user (linked_resume).
+	if _, err := user_close(alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	if session() != nil {
+		t.Fatal("CONTROL: a closing user's linked account had a session before the cancel")
+	}
+	// A cancel whose request read the account as closing, which is now being
+	// restored, changes nothing.
+	users := db_open("db/users.db")
+	users.exec("update users set status='pending-restore' where uid=?", alice.UID)
+	stale := user_by_uid(alice.UID)
+	stale.Status = "closing"
+	cancel(stale)
+	if session() != nil {
+		t.Error("THE POINT: a cancel that found the account no longer closing started its linked sessions")
+	}
+	users.exec("update users set status='closing' where uid=?", alice.UID)
+
+	cancel(user_by_uid(alice.UID))
+	running := session()
+	if running == nil {
+		t.Fatal("THE POINT: cancelling the closure started no session for the linked account until a restart")
+	}
+	wait(t, "the session's first batch", func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return len(quiet) > 0
+	})
+	lock.Lock()
+	if quiet[0] {
+		t.Error("THE POINT: the session holds the user as closing, so the apps are handed nothing it hears")
+	}
+	lock.Unlock()
+
+	// Closed and cancelled with no restart between, the session runs on.
+	if _, err := user_close(alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	cancel(user_by_uid(alice.UID))
+	if session() != running {
+		t.Error("THE POINT: cancelling started a second session for an account with one running")
+	}
+	select {
+	case <-running.ended:
+		t.Error("THE POINT: cancelling ended the session running")
+	default:
+	}
 }
 
 // TestMastodonLimitsKeptBySession: a linked Mastodon account's own session

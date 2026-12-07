@@ -283,6 +283,10 @@ func (l *linked) store(key string, value any) error {
 	return l.save()
 }
 
+// linked_stores holds a lock for each user while linked_store finds or makes
+// the row of an account linked.
+var linked_stores sync.Map
+
 // linked_store keeps a newly linked account: the row of the same kind and
 // identifier is updated when the account was linked before, so a second link
 // renews the credential and keeps the id apps hold, else a row is made. The
@@ -297,18 +301,27 @@ func linked_store(user *User, kind string, profile *linked_profile, data map[str
 	data["server"] = profile.Server
 	delete(data, "hosted")
 	delete(data, "error")
-	id := ""
-	for _, row := range accounts_network(user, kind) {
-		if !account_hosted_flag(row) && account_data(row)["id"] == profile.ID {
-			id, _ = row["id"].(string)
+	// Found or made with the user's other links held off, so that two links
+	// of one account at once make one row.
+	id := func() string {
+		value, _ := linked_stores.LoadOrStore(user.UID, &sync.Mutex{})
+		lock := value.(*sync.Mutex)
+		lock.Lock()
+		defer lock.Unlock()
+		id := ""
+		for _, row := range accounts_network(user, kind) {
+			if !account_hosted_flag(row) && account_data(row)["id"] == profile.ID {
+				id, _ = row["id"].(string)
+			}
 		}
-	}
-	if id == "" {
-		id = uid()
-		db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, ?, ?, ?, ?, ?, ?)", id, kind, profile.Name, profile.Address, json_encode(data), now(), now())
-	} else {
-		db.account_set(id, map[string]any{"identifier": profile.Address, "data": json_encode(data), "verified": now(), "enabled": 1})
-	}
+		if id == "" {
+			id = uid()
+			db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values (?, ?, ?, ?, ?, ?, ?)", id, kind, profile.Name, profile.Address, json_encode(data), now(), now())
+		} else {
+			db.account_set(id, map[string]any{"identifier": profile.Address, "data": json_encode(data), "verified": now(), "enabled": 1})
+		}
+		return id
+	}()
 	row, _ := db.row("select id, type, label, identifier, data, created, verified, enabled, \"default\", device from accounts where id=?", id)
 	if l := linked_from(user, row); l != nil && linked_held(kind) {
 		linked_stop(user.UID, id)

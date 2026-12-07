@@ -1208,32 +1208,41 @@ func account_failures_sweep() {
 	db_open("db/sessions.db").exec_bg("failures sweep", "delete from failures where updated<?", now()-account_failures_expiry)
 }
 
-// rate_limit_password charges one password tried from a client address to the
-// sign-in limit, which every way of signing in shares, the other networks'
-// protocols with Mochi's own, and audits the address once it has had its
-// tries: false where it has. The caller answers the refusal in its protocol's
-// terms (rate_limit_password_retry), and gives the try back once the password
-// is right (rate_limit_password_refund), so that only wrong ones count, as on
+// rate_limit_password charges one password tried at another network's sign-in
+// from a client address on a domain to the sign-in limit, and audits the
+// address once it has had its tries: false where it has. The tries are counted
+// per address and domain, apart from Mochi's own sign-in routes, so failures
+// through one domain show nothing at another the server answers for; an
+// account signs in only on its own domain (signin_arrived), so no account's
+// tries grow. The caller answers the refusal in its protocol's terms
+// (rate_limit_password_retry), and gives the try back once the password is
+// right (rate_limit_password_refund), so that only wrong ones count, as on
 // Mochi's own sign-in routes.
-func rate_limit_password(ip string, network string) bool {
-	if rate_limit_login.allow(rate_limit_prefix(ip)) {
+func rate_limit_password(ip string, domain string, network string) bool {
+	if rate_limit_login.allow(rate_limit_password_key(ip, domain)) {
 		return true
 	}
 	audit_repeated_failures(ip, rate_limit_login.limit, network)
 	return false
 }
 
+// rate_limit_password_key is the count a password tried from an address on a
+// domain is charged to.
+func rate_limit_password_key(ip string, domain string) string {
+	return rate_limit_prefix(ip) + " " + url_host(domain)
+}
+
 // rate_limit_password_refund gives back the try a right password was charged.
 // Only that one: a sign-in to an account of the caller's own forgives nothing
 // of what the address spent on someone else's.
-func rate_limit_password_refund(ip string) {
-	rate_limit_login.refund(rate_limit_prefix(ip))
+func rate_limit_password_refund(ip string, domain string) {
+	rate_limit_login.refund(rate_limit_password_key(ip, domain))
 }
 
 // rate_limit_password_retry is how many seconds an address refused a password
-// waits before it may try again, at least one.
-func rate_limit_password_retry(ip string) int {
-	return max(rate_limit_login.retry(rate_limit_prefix(ip)), 1)
+// on a domain waits before it may try again, at least one.
+func rate_limit_password_retry(ip string, domain string) int {
+	return max(rate_limit_login.retry(rate_limit_password_key(ip, domain)), 1)
 }
 
 // rate_limit_login_middleware bounds the failed requests an address may make

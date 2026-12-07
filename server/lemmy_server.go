@@ -194,8 +194,8 @@ func lemmy_login(c *gin.Context) {
 		name += "@" + strings.ToLower(activitypub_host(c))
 	}
 	ip := rate_limit_client_ip(c)
-	if !rate_limit_password(ip, "fediverse") {
-		c.Header("Retry-After", strconv.Itoa(rate_limit_password_retry(ip)))
+	if !rate_limit_password(ip, activitypub_host(c), "fediverse") {
+		c.Header("Retry-After", strconv.Itoa(rate_limit_password_retry(ip, activitypub_host(c))))
 		lemmy_error(c, http.StatusTooManyRequests, "rate_limit_error")
 		return
 	}
@@ -206,7 +206,7 @@ func lemmy_login(c *gin.Context) {
 		lemmy_error(c, http.StatusBadRequest, "incorrect_login")
 		return
 	}
-	rate_limit_password_refund(ip)
+	rate_limit_password_refund(ip, activitypub_host(c))
 	id, _ := row["id"].(string)
 	data := account_data(row)
 	domain, _ := data["domain"].(string)

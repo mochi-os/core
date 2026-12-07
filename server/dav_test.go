@@ -768,6 +768,55 @@ func TestDavHandlerChallengesAndServes(t *testing.T) {
 	}
 }
 
+// TestDavDiscoveryUnderRoute: discovery sends a client to the app's own tree;
+// on a domain whose routes take that tree's path, as a site at the domain's
+// root does, it sends it to the same tree under the discovery path, which the
+// engine answers before any route, so no other domain is named. The app's
+// route here has two segments before its wildcard, which the tree's prefix
+// does not depend on.
+func TestDavDiscoveryUnderRoute(t *testing.T) {
+	dav_auth_env(t)
+	av, _ := dav_table_app(t)
+	actions := map[string]AppAction{"dav/carddav/*path": {Feature: "carddav", Public: true}}
+	apps_lock.Lock()
+	av.Actions = actions
+	av.table.Store(av.actions_index(actions))
+	apps_lock.Unlock()
+	engines_test_reset(t)
+	engine_register(dav_engine())
+	domains := db_open("db/domains.db")
+	domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
+	domains.exec("create table if not exists routes (domain text not null, path text not null default '', method text not null default 'app', target text not null, context text not null default '', owner text not null default '', priority integer not null default 0, enabled integer not null default 1, created integer not null, updated integer not null, primary key (domain, path))")
+	domains.exec("insert into domains (domain, verified, created, updated) values ('site.example', 1, 1, 1)")
+	domains.exec("insert into routes (domain, path, method, target, created, updated) values ('site.example', '/', 'app', 'website', 1, 1)")
+	token := token_create("u-dav", "people", "iPad", []string{"dav"}, 0, "dav/carddav/*path", "")
+	request := func(method string, target string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		ctx, recorder := dav_test_context(method, target, headers)
+		if e := engine_for(ctx.Request.URL.Path); e == nil || e.name != "dav" {
+			t.Fatalf("THE POINT: %s is not the DAV engine's", ctx.Request.URL.Path)
+		}
+		web_well_known_dav(ctx)
+		// A status set and not yet sent is sent as gin sends it after the
+		// handler.
+		ctx.Writer.WriteHeaderNow()
+		return recorder
+	}
+	if w := request("PROPFIND", "http://example.com/.well-known/carddav", nil); w.Code != http.StatusPermanentRedirect || w.Header().Get("Location") != "/people/dav/carddav/" {
+		t.Fatalf("CONTROL: discovery on a domain with no routes: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w := request("PROPFIND", "http://site.example/.well-known/carddav", nil); w.Code != http.StatusPermanentRedirect || w.Header().Get("Location") != "/.well-known/carddav/" {
+		t.Errorf("THE POINT: discovery on a domain whose route takes the app's path: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	w := request("PROPFIND", "http://site.example/.well-known/carddav/", map[string]string{"Authorization": "Basic " + basic_auth_encode("x", token), "Depth": "0"})
+	if w.Code != http.StatusMultiStatus || !strings.Contains(w.Body.String(), "/.well-known/carddav/fp-dav/") {
+		t.Errorf("THE POINT: the tree under the discovery path: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("PROPFIND", "http://site.example/.well-known/carddav/fp-dav/", nil); w.Code != http.StatusUnauthorized {
+		t.Errorf("THE POINT: the tree under the discovery path without a credential: %d", w.Code)
+	}
+}
+
 // === Middleware ===
 
 func TestWebOptionsProbeReachesTheRoute(t *testing.T) {
@@ -837,7 +886,7 @@ func TestWebBodyLimitRaisesTheCeilingForCards(t *testing.T) {
 	if recorder.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("a card past the DAV ceiling was accepted")
 	}
-	if !strings.Contains(function_body(t, "dav.go", "func dav_http_handler("), "dav_body_allow(c)") {
+	if !strings.Contains(function_body(t, "dav.go", "func dav_serve("), "dav_body_allow(c)") {
 		t.Error("the DAV route no longer raises its own ceiling")
 	}
 }

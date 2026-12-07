@@ -1173,7 +1173,8 @@ func xmpp_bind(x xmpp_stream, user *User, account map[string]any, password strin
 
 // xmpp_sasl signs a client in by one of the mechanisms offered, against the
 // passwords minted for the account the name names on the stream's domain,
-// allowing three tries within the sign-in limit per address. It answers the
+// allowing three tries within the sign-in limit per address on that domain
+// (rate_limit_password). It answers the
 // user, the account and the hash of the password signed in with, or nil once
 // the client has had its tries.
 func xmpp_sasl(x xmpp_stream, domain string, ip string) (*User, map[string]any, string) {
@@ -1193,7 +1194,7 @@ func xmpp_sasl(x xmpp_stream, domain string, ip string) (*User, map[string]any, 
 		if s.name != "auth" {
 			return nil, nil, ""
 		}
-		if !rate_limit_password(ip, "xmpp") {
+		if !rate_limit_password(ip, domain, "xmpp") {
 			x.write(`<failure xmlns="` + xmpp_ns_sasl + `"><temporary-auth-failure/></failure>`)
 			return nil, nil, ""
 		}
@@ -1222,7 +1223,7 @@ func xmpp_sasl(x xmpp_stream, domain string, ip string) (*User, map[string]any, 
 			x.write(`<failure xmlns="` + xmpp_ns_sasl + `"><not-authorized/></failure>`)
 			continue
 		}
-		rate_limit_password_refund(ip)
+		rate_limit_password_refund(ip, domain)
 		if additional != "" {
 			x.write(`<success xmlns="` + xmpp_ns_sasl + `">` + base64.StdEncoding.EncodeToString([]byte(additional)) + `</success>`)
 		} else {

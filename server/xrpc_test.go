@@ -1500,9 +1500,9 @@ func TestXrpcHome(t *testing.T) {
 }
 
 // TestXRPCPasswordLimited: a password an app tries, to sign in or to take an
-// account arriving, counts against the sign-in limit per address when it is
-// wrong, as on every way of signing in, and a right one gives back its own
-// try without forgiving the wrong ones.
+// account arriving, counts against the sign-in limit per address and domain
+// when it is wrong, and a right one gives back its own try without forgiving
+// the wrong ones.
 func TestXRPCPasswordLimited(t *testing.T) {
 	alice, _, _, _ := create_xrpc_test_env(t)
 	saved := rate_limit_login
@@ -1524,7 +1524,7 @@ func TestXRPCPasswordLimited(t *testing.T) {
 			return map[string]any{"handle": "alice.example.com", "did": "did:plc:arriving", "password": given}
 		}, http.StatusBadRequest, http.StatusBadRequest},
 	} {
-		rate_limit_login.reset("192.0.2.1")
+		rate_limit_login.reset(rate_limit_password_key("192.0.2.1", "example.com"))
 		try := func(given string) (int, map[string]any) {
 			t.Helper()
 			w, answer := xrpc_call(t, "POST", c.name, "", c.body(given), nil)
@@ -1538,7 +1538,7 @@ func TestXRPCPasswordLimited(t *testing.T) {
 		if status, answer := try(password); status != http.StatusTooManyRequests || answer["error"] != "RateLimitExceeded" {
 			t.Errorf("THE POINT: %s past the limit = %d %v", c.name, status, answer)
 		}
-		rate_limit_login.reset("192.0.2.1")
+		rate_limit_login.reset(rate_limit_password_key("192.0.2.1", "example.com"))
 		try("mochi-wrong")
 		if status, answer := try(password); status != c.passed || answer["error"] == "RateLimitExceeded" || answer["error"] == "InvalidInviteCode" {
 			t.Fatalf("CONTROL: %s with the right password = %d %v", c.name, status, answer)

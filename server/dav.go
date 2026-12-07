@@ -214,6 +214,13 @@ var dav_not_found = webdav.NewHTTPError(http.StatusNotFound, errors.New("not fou
 // a public route, so the user it resolved - from a cookie, a query token or
 // any app's JWT - is never trusted.
 func dav_http_handler(c *gin.Context, a *App, aa *AppAction) bool {
+	return dav_serve(c, a, aa, dav_prefix(c.Request.URL.Path, aa.name))
+}
+
+// dav_serve answers a DAV request for an app's feature route with the tree
+// under a prefix: the route's own, or the discovery path's on a domain whose
+// routes take the app's (web_well_known_dav). An empty prefix is not found.
+func dav_serve(c *gin.Context, a *App, aa *AppAction, prefix string) bool {
 	user := dav_authenticate(c, a, aa)
 	if user == nil {
 		// A client may probe the capabilities before it has a credential to
@@ -243,7 +250,6 @@ func dav_http_handler(c *gin.Context, a *App, aa *AppAction) bool {
 		c.String(http.StatusForbidden, "Forbidden") // i18n-ok: DAV protocol, read by the client not a person
 		return true
 	}
-	prefix := dav_prefix(c.Request.URL.Path, aa.name)
 	if prefix == "" {
 		c.String(http.StatusNotFound, "Not found") // i18n-ok: DAV protocol, read by the client not a person
 		return true
@@ -580,12 +586,20 @@ func dav_prefix(request string, name string) string {
 	return ""
 }
 
-// dav_root returns the plain root of the installed app serving a feature,
-// derived from manifests: "/people/carddav/". Empty when no app declares it.
-// Only an app that is the server's own choice for the path it is mounted at
-// counts, so an app merely installed cannot capture discovery; among those,
-// development apps win, then the lowest id, so the answer is stable.
+// dav_root returns the plain root of the installed app serving a feature
+// (dav_app): "/people/carddav/". Empty when no app declares it.
 func dav_root(feature string) string {
+	_, _, root := dav_app(feature)
+	return root
+}
+
+// dav_app returns the installed app serving a feature, derived from
+// manifests, with its feature route and the route's plain root:
+// "/people/carddav/". Nil and empty when no app declares it. Only an app
+// that is the server's own choice for the path it is mounted at counts, so an
+// app merely installed cannot capture discovery; among those, development
+// apps win, then the lowest id, so the answer is stable.
+func dav_app(feature string) (*App, *AppAction, string) {
 	apps_lock.Lock()
 	list := make([]*App, 0, len(apps))
 	for _, a := range apps {
@@ -608,29 +622,42 @@ func dav_root(feature string) string {
 				continue
 			}
 			if literal := dav_route_literal(route.action.name); literal != "" {
-				return "/" + a.url_path(nil) + "/" + literal + "/"
+				aa := route.action
+				return a, &aa, "/" + a.url_path(nil) + "/" + literal + "/"
 			}
 		}
 	}
-	return ""
+	return nil, nil, ""
 }
 
 // web_well_known_dav answers /.well-known/carddav and /.well-known/caldav with
 // a redirect to the root of whichever installed app serves the feature. 308
-// keeps the client's method, which is PROPFIND as often as GET.
+// keeps the client's method, which is PROPFIND as often as GET. On a domain
+// whose routes take that root, as a site at the domain's own root does, the
+// app's tree is out of the client's reach there: it is sent instead to the
+// same tree served under the discovery path itself, which engines answer
+// before any route, so no other domain need be named.
 func web_well_known_dav(c *gin.Context) {
-	feature := strings.TrimPrefix(c.Request.URL.Path, "/.well-known/")
-	root := dav_root(feature)
+	feature, _, tree := strings.Cut(strings.TrimPrefix(c.Request.URL.Path, "/.well-known/"), "/")
+	a, aa, root := dav_app(feature)
 	if root == "" {
 		c.String(http.StatusNotFound, "Not found") // i18n-ok: DAV protocol, read by the client not a person
 		return
 	}
+	if tree {
+		dav_serve(c, a, aa, "/.well-known/"+feature)
+		return
+	}
+	if domain_match(c.Request.Host, root) != nil {
+		root = "/.well-known/" + feature + "/"
+	}
 	c.Redirect(http.StatusPermanentRedirect, root)
 }
 
-// dav_engine is the DAV engine's registration: the two discovery paths. The
-// protocol routes themselves (carddav/*path, caldav/*path) are app routes with
-// a feature, dispatched by web_action, and need no prefix here.
+// dav_engine is the DAV engine's registration: the two discovery paths, each
+// taking the tree served under it too (web_well_known_dav). The protocol
+// routes themselves (carddav/*path, caldav/*path) are app routes with a
+// feature, dispatched by web_action, and need no prefix here.
 func dav_engine() *engine {
 	return &engine{
 		name:     "dav",

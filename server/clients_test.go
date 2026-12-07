@@ -2016,6 +2016,27 @@ func TestClientsDomainsApart(t *testing.T) {
 	if status, body, _ := at("other.example", access, "GET", "/_matrix/client/v3/account/whoami", nil); status != 401 || body != unknown {
 		t.Errorf("THE POINT: an expired token through another domain = %d %s", status, body)
 	}
+
+	// Wrong passwords through one domain leave the other's tries as they
+	// were, and Mochi's own sign-in's.
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	wrong := func(address string) map[string]any {
+		return map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": address}, "password": "mochi-wrong"}
+	}
+	for range 2 {
+		at("example.com", "", "POST", "/_matrix/client/v3/login", wrong("@alice:example.com"))
+	}
+	if status, _, answer := at("example.com", "", "POST", "/_matrix/client/v3/login", wrong("@alice:example.com")); status != http.StatusTooManyRequests {
+		t.Fatalf("CONTROL: a password past the limit = %d %v", status, answer)
+	}
+	if status, _, answer := at("other.example", "", "POST", "/_matrix/client/v3/login", wrong("@root:other.example")); status != http.StatusForbidden {
+		t.Errorf("THE POINT: a password through another domain after the first's limit = %d %v", status, answer)
+	}
+	if !rate_limit_login.allow(rate_limit_prefix("192.0.2.1")) || !rate_limit_login.allow(rate_limit_prefix("192.0.2.1")) {
+		t.Error("THE POINT: the Matrix passwords were charged to Mochi's own sign-in")
+	}
 }
 
 // TestClientsAccount: a device signs in the old way with a password Mochi
@@ -5227,15 +5248,16 @@ func TestClientsUploadQuota(t *testing.T) {
 
 // TestClientsPasswordLimited: a password tried on the Matrix client
 // interface, to sign in or for an action that asks for it, counts against the
-// sign-in limit per address when it is wrong. A right one gives back its own
-// try and forgives none of the wrong ones: a password of the caller's own
-// account must not buy more guesses at someone else's.
+// sign-in limit per address and domain when it is wrong. A right one gives
+// back its own try and forgives none of the wrong ones: a password of the
+// caller's own account must not buy more guesses at someone else's.
 func TestClientsPasswordLimited(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'alice', 'u-alice', 'handle', 1)")
 	saved := rate_limit_login
 	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
 	t.Cleanup(func() { rate_limit_login = saved })
+	key := rate_limit_password_key("192.0.2.1", "example.com")
 	password := password_mint(alice, "m1", "matrix", "Laptop")
 	login := func(given string) (int, map[string]any) {
 		return clients_request(t, nil, "POST", "/_matrix/client/v3/login", map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "alice"}, "password": given})
@@ -5248,7 +5270,7 @@ func TestClientsPasswordLimited(t *testing.T) {
 	if status, body := login(password); status != http.StatusTooManyRequests || body["errcode"] != "M_LIMIT_EXCEEDED" || body["retry_after_ms"] == nil {
 		t.Errorf("THE POINT: a password past the limit = %d %v", status, body)
 	}
-	rate_limit_login.reset("192.0.2.1")
+	rate_limit_login.reset(key)
 	if status, body := login("mochi-wrong"); status != http.StatusForbidden {
 		t.Fatalf("CONTROL: a wrong password after the wait = %d %v", status, body)
 	}
@@ -5263,7 +5285,7 @@ func TestClientsPasswordLimited(t *testing.T) {
 	}
 
 	// An action asking for the password counts against the same limit.
-	rate_limit_login.reset("192.0.2.1")
+	rate_limit_login.reset(key)
 	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
 	clients_client(t, alice, "m1", "@alice:example.com", "PHONE")
 	remove := func(given string) (int, map[string]any) {
@@ -5277,15 +5299,15 @@ func TestClientsPasswordLimited(t *testing.T) {
 	if status, body := remove(password); status != http.StatusTooManyRequests || body["errcode"] != "M_LIMIT_EXCEEDED" {
 		t.Errorf("THE POINT: a password for an action past the limit = %d %v", status, body)
 	}
-	rate_limit_login.reset("192.0.2.1")
+	rate_limit_login.reset(key)
 	remove("mochi-wrong")
 	if status, body := remove(password); status != 200 {
 		t.Fatalf("CONTROL: the right password for an action = %d %v", status, body)
 	}
-	if !rate_limit_login.allow("192.0.2.1") {
+	if !rate_limit_login.allow(key) {
 		t.Error("THE POINT: a right password for an action was charged as a wrong one")
 	}
-	if rate_limit_login.allow("192.0.2.1") {
+	if rate_limit_login.allow(key) {
 		t.Error("THE POINT: a right password for an action forgave the wrong one before it")
 	}
 }

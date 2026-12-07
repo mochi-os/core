@@ -65,13 +65,14 @@ func xrpc_fail(c *gin.Context, status int, name string, message string) {
 }
 
 // xrpc_password_allowed says whether the client's address may try a
-// password (rate_limit_password), and refuses it where it has had its tries.
+// password on the host asked (rate_limit_password), and refuses it where it
+// has had its tries.
 func xrpc_password_allowed(c *gin.Context) bool {
 	ip := rate_limit_client_ip(c)
-	if rate_limit_password(ip, "bluesky") {
+	if rate_limit_password(ip, activitypub_host(c), "bluesky") {
 		return true
 	}
-	c.Header("Retry-After", strconv.Itoa(rate_limit_password_retry(ip)))
+	c.Header("Retry-After", strconv.Itoa(rate_limit_password_retry(ip, activitypub_host(c))))
 	xrpc_fail(c, http.StatusTooManyRequests, "RateLimitExceeded", "Too many sign-in attempts")
 	return false
 }
@@ -445,7 +446,7 @@ func xrpc_create_session(c *gin.Context) {
 		xrpc_fail(c, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 		return
 	}
-	rate_limit_password_refund(rate_limit_client_ip(c))
+	rate_limit_password_refund(rate_limit_client_ip(c), activitypub_host(c))
 	if atproto_down(row) {
 		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
 		return
@@ -1550,7 +1551,7 @@ func xrpc_create_account(c *gin.Context) {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidInviteCode", "Make the account ready in Mochi first, and give the password it mints")
 		return
 	}
-	rate_limit_password_refund(rate_limit_client_ip(c))
+	rate_limit_password_refund(rate_limit_client_ip(c), activitypub_host(c))
 	data := account_data(row)
 	if arriving, _ := data["arriving"].(bool); !arriving || atproto_did(row) != "" {
 		xrpc_fail(c, http.StatusBadRequest, "InvalidRequest", "The account is not waiting for one to arrive")

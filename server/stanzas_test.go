@@ -251,7 +251,7 @@ func create_xmpp_server_env(t *testing.T) *xmpp_env {
 		xmpp_markable_lock.Lock()
 		xmpp_markable = map[string]string{}
 		xmpp_markable_lock.Unlock()
-		rate_limit_login.reset("127.0.0.1")
+		rate_limit_login.reset(rate_limit_password_key("127.0.0.1", "example.com"))
 		env.lock.Lock()
 		restores := env.restores
 		env.lock.Unlock()
@@ -501,7 +501,7 @@ func TestXMPPSignIn(t *testing.T) {
 				t.Errorf("%s by %s: %v", c.name, mechanism.Name, err)
 			}
 		}
-		rate_limit_login.reset("127.0.0.1")
+		rate_limit_login.reset(rate_limit_password_key("127.0.0.1", "example.com"))
 	}
 	if _, err := env.connect(t, "alice@elsewhere.test", phone, ""); err == nil || !strings.Contains(err.Error(), "host-unknown") {
 		t.Errorf("a stream to another domain: %v", err)
@@ -520,6 +520,47 @@ func TestXMPPSignIn(t *testing.T) {
 	}
 	if strings.HasPrefix(env.raw(t, "alice@example.com", phone, "mochi").full, "alice@example.com/mochi-") == false {
 		t.Error("a client took the resource Mochi's own sessions show under")
+	}
+}
+
+// TestXMPPPasswordLimited: a password tried at the XMPP sign-in counts
+// against the sign-in limit per address and domain when it is wrong, and a
+// right one gives back its own try without forgiving the wrong ones.
+func TestXMPPPasswordLimited(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	phone := env.mint(t, env.alice, "x1", "Phone")
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 2, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	try := func(password string) error {
+		t.Helper()
+		client, err := env.connect(t, "alice@example.com", password, "", sasl.Plain)
+		if client != nil {
+			client.session.Close()
+		}
+		return err
+	}
+	refused := func(err error, reason string) bool {
+		return err != nil && strings.Contains(err.Error(), reason)
+	}
+	for range 2 {
+		if err := try("mochi-wrong"); !refused(err, "not-authorized") {
+			t.Fatalf("CONTROL: a wrong password: %v", err)
+		}
+	}
+	if err := try(phone); !refused(err, "temporary-auth-failure") {
+		t.Errorf("THE POINT: a password past the limit: %v", err)
+	}
+	rate_limit_login.reset(rate_limit_password_key("127.0.0.1", "example.com"))
+	try("mochi-wrong")
+	if err := try(phone); err != nil {
+		t.Fatalf("CONTROL: the right password: %v", err)
+	}
+	if err := try("mochi-wrong"); !refused(err, "not-authorized") {
+		t.Errorf("THE POINT: a right password was charged as a wrong one: %v", err)
+	}
+	if err := try("mochi-wrong"); !refused(err, "temporary-auth-failure") {
+		t.Errorf("THE POINT: a right password forgave the wrong one before it: %v", err)
 	}
 }
 
@@ -616,7 +657,7 @@ func TestXMPPPasswordRevoked(t *testing.T) {
 	if _, err := env.connect(t, "alice@example.com", phone, "", sasl.ScramSha256); err == nil || !strings.Contains(err.Error(), "not-authorized") {
 		t.Errorf("the revoked password signed in: %v", err)
 	}
-	rate_limit_login.reset("127.0.0.1")
+	rate_limit_login.reset(rate_limit_password_key("127.0.0.1", "example.com"))
 
 	token_delete(token_hash(laptop))
 	resumed.expect(t, "THE POINT: the resumed stream ends with the password it resumed with", "<reset")
@@ -744,7 +785,7 @@ func TestXMPPPasswordRevokedWhileSigningIn(t *testing.T) {
 		t.Errorf("THE POINT: the proof of a password revoked after the challenge: %v", err)
 	}
 	password_read = saved
-	rate_limit_login.reset("127.0.0.1")
+	rate_limit_login.reset(rate_limit_password_key("127.0.0.1", "example.com"))
 }
 
 // An xmpp_stalled is a client's stream that has stopped reading: nothing

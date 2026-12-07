@@ -872,8 +872,8 @@ func TestSchema39MovesPictrs(t *testing.T) {
 }
 
 // TestLemmyPasswordLimited: a password a Lemmy app tries counts against the
-// sign-in limit per address when it is wrong, as on every way of signing in,
-// and a right one gives back its own try without forgiving the wrong ones.
+// sign-in limit per address and domain when it is wrong, and a right one
+// gives back its own try without forgiving the wrong ones.
 func TestLemmyPasswordLimited(t *testing.T) {
 	_, _, _, password := create_lemmy_test_env(t)
 	saved := rate_limit_login
@@ -892,7 +892,7 @@ func TestLemmyPasswordLimited(t *testing.T) {
 	if status, answer := login(password); status != http.StatusTooManyRequests || answer["error"] != "rate_limit_error" {
 		t.Errorf("THE POINT: a password past the limit = %d %v", status, answer)
 	}
-	rate_limit_login.reset("192.0.2.1")
+	rate_limit_login.reset(rate_limit_password_key("192.0.2.1", "example.com"))
 	login("mochi-wrong")
 	if status, answer := login(password); status != http.StatusOK {
 		t.Fatalf("CONTROL: the right password = %d %v", status, answer)

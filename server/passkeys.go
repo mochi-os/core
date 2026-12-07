@@ -51,14 +51,27 @@ var api_user_passkey = sls.FromStringDict(sl.String("mochi.user.passkey"), sl.St
 // Every ceremony gets its instance here, so this is where a host the server
 // does not serve is refused (passkey_host_served): the error is then a
 // Refusal, which the caller answers as the user's refusal and not as a fault.
-func webauthn_for_origin(origin string) (*webauthn.WebAuthn, error) {
+// loopback says whether the client is on the server's own machine
+// (request_loopback). The site the check judges is the relying party the
+// instance is built for, so a ceremony can only run for the site that passed.
+func webauthn_for_origin(origin string, loopback bool) (*webauthn.WebAuthn, error) {
 	if origin == "" {
 		return nil, errors.New("webauthn not configured: the request has no origin")
 	}
-	if !passkey_host_served(webauthn_host(origin)) {
-		return nil, refuse(http.StatusForbidden, "errors.passkey_disabled", nil)
+	site := webauthn_site(origin)
+	if !passkey_host_served(site, loopback) {
+		return nil, refuse(http.StatusForbidden, "errors.passkey_host", nil)
 	}
-	return webauthn_build(origin)
+	return webauthn_build(origin, site)
+}
+
+// webauthn_for_thread is webauthn_for_origin for the request a Starlark
+// thread runs for: its origin, and whether its client is on the server's own
+// machine, as web_action set them. A thread no request set them on has neither.
+func webauthn_for_thread(t *sl.Thread) (*webauthn.WebAuthn, error) {
+	origin, _ := t.Local("origin").(string)
+	loopback, _ := t.Local("loopback").(bool)
+	return webauthn_for_origin(origin, loopback)
 }
 
 // webauthn_host is an origin's host, port and all.
@@ -69,22 +82,35 @@ func webauthn_host(origin string) string {
 	return origin
 }
 
-// webauthn_build makes the WebAuthn instance for an origin, served or not.
-func webauthn_build(origin string) (*webauthn.WebAuthn, error) {
+// webauthn_site is the site a ceremony at origin runs for, and so its relying
+// party identifier: the origin's host without its port, in lower case, the
+// one name a browser gives the site whatever the scheme and port. A host
+// written any other way (space around it, a trailing dot, letters IDNA maps
+// to others) is no site, "", rather than a second name for one that the check
+// would read one way and the ceremony another. Nor is anything that is not a
+// host name (an IPv6 address, a %, a wildcard a "*." domain would match): the
+// WebAuthn library reads the identifier as a URL, and its failure there is the
+// server's fault, not the client's.
+func webauthn_site(origin string) string {
 	host := webauthn_host(origin)
-
-	// RPID is the registrable domain — the host portion stripped of
-	// scheme and port. The browser will only return credentials whose
-	// stored RPID matches this exact string, so it needs to be stable
-	// across the http/https/port permutations of the same site.
-	domain := host
-	if i := strings.IndexByte(domain, ':'); i != -1 {
-		domain = domain[:i]
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
 	}
+	site := strings.ToLower(host)
+	if strings.HasPrefix(site, "*.") || !domain_name_valid(site) || domain_normalise(host) != site {
+		return ""
+	}
+	return site
+}
 
+// webauthn_build makes the WebAuthn instance for an origin and the site
+// (webauthn_site) it is for, served or not. The browser returns only the
+// credentials stored under the site, and the origin stays as the client sent
+// it, as its ceremony's client data names it.
+func webauthn_build(origin string, site string) (*webauthn.WebAuthn, error) {
 	instance, err := webauthn.New(&webauthn.Config{
 		RPDisplayName: "Mochi",
-		RPID:          domain,
+		RPID:          site,
 		RPOrigins:     append([]string{origin}, passkey_android_origins()...),
 	})
 	if err != nil {
@@ -94,31 +120,28 @@ func webauthn_build(origin string) (*webauthn.WebAuthn, error) {
 	return instance, nil
 }
 
-// passkey_host_served says whether a passkey ceremony may run for a request
-// to host, as the Host header gives it, port and all. The host is the
-// ceremony's site, and an authenticator signs for whichever site the page
-// asking names: were every host accepted, the next owner of a custom domain
-// that lapsed could point it back at this server, ask the user for that site's
-// passkey on their own page, and hand the assertion on here to sign in as the
-// user. So only the domains the server routes are accepted, and loopback,
-// where a development instance is reached and which only the user's own
-// machine serves. A domain is routed as domain_match routes it: verified, or
-// merely registered where the operator has switched verification off. Every
-// domain is a row in the domains table and none is special, so a server
-// reached by a name it has not registered runs no ceremony there.
-func passkey_host_served(host string) bool {
-	if name, _, err := net.SplitHostPort(host); err == nil {
-		host = name
+// passkey_host_served says whether a passkey ceremony may run for site, as
+// webauthn_site gives it, for a client on the server's own machine (loopback)
+// or elsewhere. The site is the ceremony's, and an authenticator signs for
+// whichever site the page asking names: were every host accepted, the next
+// owner of a custom domain that lapsed could point it back at this server, ask
+// the user for that site's passkey on their own page, and hand the assertion
+// on here to sign in as the user. So only the domains the server routes are
+// accepted, and loopback, where a development instance is reached from the
+// machine it runs on. A loopback host is served only to a client on that
+// machine: from anywhere else it is a Host header naming no machine of the
+// client's. A domain is routed as domain_match routes it: verified, or merely
+// registered where the operator has switched verification off. Every domain is
+// a row in the domains table and none is special, so a server reached by a
+// name it has not registered runs no ceremony there.
+func passkey_host_served(site string, loopback bool) bool {
+	if site == "" {
+		return false
 	}
-	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	if address := net.ParseIP(host); address != nil && address.IsLoopback() {
-		return true
+	if address := net.ParseIP(site); site == "localhost" || (address != nil && address.IsLoopback()) {
+		return loopback
 	}
-	host = domain_normalise(host)
-	if host == "localhost" {
-		return true
-	}
-	d := domain_lookup(host)
+	d := domain_lookup(site)
 	return d != nil && (d.Verified == 1 || setting_effective("domains_verification") != "true")
 }
 
@@ -207,6 +230,16 @@ func request_origin(c *gin.Context) string {
 		scheme = "https"
 	}
 	return scheme + "://" + c.Request.Host
+}
+
+// request_loopback says whether the client is on the server's own machine: its
+// direct connection comes from a loopback address. No header moves it, as none
+// moves rate_limit_client_ip. A hop on the same machine that does not keep the
+// source address (a reverse proxy, a TCP multiplexer, a tunnel) makes every
+// client look like this one.
+func request_loopback(c *gin.Context) bool {
+	address := net.ParseIP(c.RemoteIP())
+	return address != nil && address.IsLoopback()
 }
 
 // WebAuthnUser adapts User for the go-webauthn library
@@ -306,7 +339,7 @@ func passkey_lasts(user_id string) map[string]int64 {
 
 // POST /_/auth/passkey/begin - Start discoverable login
 func web_passkey_login_begin(c *gin.Context) {
-	wa, err := webauthn_for_origin(request_origin(c))
+	wa, err := webauthn_for_origin(request_origin(c), request_loopback(c))
 	if err != nil {
 		passkey_unavailable(c, err)
 		return
@@ -338,7 +371,7 @@ func web_passkey_login_begin(c *gin.Context) {
 
 // POST /_/auth/passkey/finish - Complete discoverable login
 func web_passkey_login_finish(c *gin.Context) {
-	wa, err := webauthn_for_origin(request_origin(c))
+	wa, err := webauthn_for_origin(request_origin(c), request_loopback(c))
 	if err != nil {
 		passkey_unavailable(c, err)
 		return
@@ -502,8 +535,7 @@ func api_user_passkey_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, 
 		return sl_error(fn, "%v", err)
 	}
 
-	origin, _ := t.Local("origin").(string)
-	wa, err := webauthn_for_origin(origin)
+	wa, err := webauthn_for_thread(t)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
@@ -545,8 +577,7 @@ func api_user_passkey_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple,
 		return sl_error(fn, "%v", err)
 	}
 
-	origin, _ := t.Local("origin").(string)
-	wa, err := webauthn_for_origin(origin)
+	wa, err := webauthn_for_thread(t)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
@@ -683,8 +714,7 @@ func api_user_passkey_register_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 		return sl_error(fn, "%v", err)
 	}
 
-	origin, _ := t.Local("origin").(string)
-	wa, err := webauthn_for_origin(origin)
+	wa, err := webauthn_for_thread(t)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
@@ -725,8 +755,7 @@ func api_user_passkey_register_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tupl
 		return sl_error(fn, "%v", err)
 	}
 
-	origin, _ := t.Local("origin").(string)
-	wa, err := webauthn_for_origin(origin)
+	wa, err := webauthn_for_thread(t)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}

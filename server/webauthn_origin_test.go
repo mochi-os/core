@@ -25,7 +25,8 @@ func TestOriginsAreNotRetained(t *testing.T) {
 	// Warm up first: the first calls pull in lazily-initialised library and
 	// runtime state, which would otherwise be charged to the measurement.
 	for i := 0; i < 1000; i++ {
-		webauthn_build(fmt.Sprintf("http://warmup-%d.example", i))
+		site := fmt.Sprintf("warmup-%d.example", i)
+		webauthn_build("http://"+site, site)
 	}
 
 	runtime.GC()
@@ -34,7 +35,8 @@ func TestOriginsAreNotRetained(t *testing.T) {
 
 	const origins = 50000
 	for i := 0; i < origins; i++ {
-		if instance, _ := webauthn_build(fmt.Sprintf("http://attacker-chosen-%07d.example", i)); instance == nil {
+		site := fmt.Sprintf("attacker-chosen-%07d.example", i)
+		if instance, _ := webauthn_build("http://"+site, site); instance == nil {
 			t.Fatalf("origin %d produced no instance", i)
 		}
 	}
@@ -58,8 +60,8 @@ func TestOriginsAreNotRetained(t *testing.T) {
 // out a single shared instance, which would validate assertions against
 // whichever origin happened to be seen first.
 func TestEachOriginGetsItsOwnInstance(t *testing.T) {
-	first, _ := webauthn_build("https://mochi-os.org")
-	second, _ := webauthn_build("http://localhost:8081")
+	first, _ := webauthn_build("https://mochi-os.org", "mochi-os.org")
+	second, _ := webauthn_build("http://localhost:8081", "localhost")
 	if first == nil || second == nil {
 		t.Fatal("webauthn_build returned nil for a well-formed origin")
 	}
@@ -83,7 +85,7 @@ func TestRelyingPartyIdentifierStripsSchemeAndPort(t *testing.T) {
 		"https://mochi-os.org:8443",
 		"http://mochi-os.org:8081",
 	} {
-		instance, _ := webauthn_build(origin)
+		instance, _ := webauthn_build(origin, webauthn_site(origin))
 		if instance == nil {
 			t.Fatalf("no instance for %q", origin)
 		}
@@ -96,7 +98,7 @@ func TestRelyingPartyIdentifierStripsSchemeAndPort(t *testing.T) {
 // TestEmptyOriginIsRefused: a request with no Host must not produce an
 // instance configured for nothing.
 func TestEmptyOriginIsRefused(t *testing.T) {
-	if instance, _ := webauthn_for_origin(""); instance != nil {
+	if instance, _ := webauthn_for_origin("", true); instance != nil {
 		t.Error("an empty origin produced a WebAuthn instance")
 	}
 }

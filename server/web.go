@@ -1163,6 +1163,9 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		s.set("app", a)
 		s.set("host", c.Request.Host)
 		s.set("origin", request_origin(c))
+		// Whether the client is on this machine, which a passkey ceremony at a
+		// loopback host needs (passkey_host_served).
+		s.set("loopback", request_loopback(c))
 		// A `public: true` action invoked anonymously has no Mochi-authenticated
 		// caller, and is bound as exactly that: nothing. principal_storage answers
 		// which account's data is read, so binding the owner adds only a false claim.

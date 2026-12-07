@@ -3,8 +3,9 @@
 // the page asking names, so the next owner of a custom domain that lapsed
 // could point it back at the server, ask the user for that site's passkey on
 // a page of their own, and sign in here as the user. Every ceremony, begun or
-// finished, is refused on any host but a domain the server routes and
-// loopback; the configured [web] domain is no exception.
+// finished, is refused on any host but a domain the server routes, and
+// loopback for a client on the server's own machine; the configured [web]
+// domain is no exception.
 //
 // Copyright © 2026 Mochisoft OU
 // SPDX-License-Identifier: AGPL-3.0-only
@@ -16,6 +17,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -46,20 +48,28 @@ func passkey_host_registered(t *testing.T, name string, verified bool) {
 	}
 }
 
+// passkey_host_remote and passkey_host_local are a client's address on
+// another machine, httptest's own, and on the server's.
+const (
+	passkey_host_remote = "192.0.2.1:1234"
+	passkey_host_local  = "127.0.0.1:1234"
+)
+
 // passkey_host_post posts body to a sign-in endpoint at origin, as a browser
-// on that site does.
-func passkey_host_post(origin string, path string, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+// on that site does from the client address given.
+func passkey_host_post(origin string, client string, path string, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest("POST", origin+path, strings.NewReader(body))
+	c.Request.RemoteAddr = client
 	handler(c)
 	return recorder
 }
 
-// passkey_host_signin begins a sign-in at origin, answering its ceremony, or
-// none, and the response.
-func passkey_host_signin(origin string) (string, *httptest.ResponseRecorder) {
-	answer := passkey_host_post(origin, "/_/auth/passkey/begin", "", web_passkey_login_begin)
+// passkey_host_signin begins a sign-in at origin from the client address
+// given, answering its ceremony, or none, and the response.
+func passkey_host_signin(origin string, client string) (string, *httptest.ResponseRecorder) {
+	answer := passkey_host_post(origin, client, "/_/auth/passkey/begin", "", web_passkey_login_begin)
 	var begun struct {
 		Ceremony string `json:"ceremony"`
 	}
@@ -74,11 +84,12 @@ func passkey_host_signed(t *testing.T, passkey *passkey_test_passkey, ceremony s
 	assertion := passkey_test_assertion(t, passkey, passkey_test_challenge(t, ceremony), origin, site, "u-passkey")
 	assertion["ceremony"] = ceremony
 	body, _ := json.Marshal(assertion)
-	return passkey_host_post(origin, "/_/auth/passkey/finish", string(body), web_passkey_login_finish)
+	return passkey_host_post(origin, passkey_host_remote, "/_/auth/passkey/finish", string(body), web_passkey_login_finish)
 }
 
 // passkey_host_answered checks that a sign-in step answered the refusal: 403,
-// passkeys disabled, in the reader's language and not as the server's fault.
+// passkeys not available at this address, in the reader's language and not as
+// the server's fault, nor as the operator's switch for passkeys.
 func passkey_host_answered(t *testing.T, what string, answer *httptest.ResponseRecorder) {
 	t.Helper()
 	var body struct {
@@ -86,9 +97,9 @@ func passkey_host_answered(t *testing.T, what string, answer *httptest.ResponseR
 		Message string `json:"message"`
 	}
 	json.Unmarshal(answer.Body.Bytes(), &body)
-	if answer.Code != http.StatusForbidden || body.Error != "passkey_disabled" {
-		t.Errorf("THE POINT: %s answered %d %s, want 403 passkey_disabled", what, answer.Code, answer.Body.String())
-	} else if body.Message == "" || body.Message == "errors.passkey_disabled" {
+	if answer.Code != http.StatusForbidden || body.Error != "passkey_host" {
+		t.Errorf("THE POINT: %s answered %d %s, want 403 passkey_host", what, answer.Code, answer.Body.String())
+	} else if body.Message == "" || body.Message == "errors.passkey_host" {
 		t.Errorf("%s answered no label: %q", what, body.Message)
 	}
 }
@@ -103,8 +114,8 @@ func passkey_host_refused(t *testing.T, what string, err error) {
 		t.Errorf("THE POINT: %s was not refused: %v", what, err)
 		return
 	}
-	if refusal.Status != http.StatusForbidden || refusal.Key != "errors.passkey_disabled" {
-		t.Errorf("%s was refused %d %s, want 403 errors.passkey_disabled", what, refusal.Status, refusal.Key)
+	if refusal.Status != http.StatusForbidden || refusal.Key != "errors.passkey_host" {
+		t.Errorf("%s was refused %d %s, want 403 errors.passkey_host", what, refusal.Status, refusal.Key)
 	}
 }
 
@@ -130,7 +141,7 @@ func TestPasskeyCeremoniesOnALapsedDomainAreRefused(t *testing.T) {
 	if result, err := passkey_test_finish(thread, ceremony, credential); err != nil || result == sl.None {
 		t.Fatalf("CONTROL: registering a passkey on a verified domain failed: %v %v", result, err)
 	}
-	signin, answer := passkey_host_signin(lapsed)
+	signin, answer := passkey_host_signin(lapsed, passkey_host_remote)
 	if signin == "" {
 		t.Fatalf("CONTROL: a sign-in on a verified domain did not begin: %d %s", answer.Code, answer.Body.String())
 	}
@@ -139,14 +150,14 @@ func TestPasskeyCeremoniesOnALapsedDomainAreRefused(t *testing.T) {
 	}
 
 	// Begun while the domain is the server's, finished after it has gone.
-	signin, _ = passkey_host_signin(lapsed)
+	signin, _ = passkey_host_signin(lapsed, passkey_host_remote)
 	step := passkey_test_begin(t, thread)
 	registration, made, _ := passkey_test_made(t, thread, lapsed, "lapsed.example")
 	if err := domain_delete("lapsed.example"); err != nil {
 		t.Fatal(err)
 	}
 
-	_, answer = passkey_host_signin(lapsed)
+	_, answer = passkey_host_signin(lapsed, passkey_host_remote)
 	passkey_host_answered(t, "a sign-in begun on a lapsed domain", answer)
 	passkey_host_answered(t, "a sign-in finished on a lapsed domain", passkey_host_signed(t, passkey, signin, lapsed, "lapsed.example"))
 
@@ -165,9 +176,13 @@ func TestPasskeyCeremoniesOnALapsedDomainAreRefused(t *testing.T) {
 }
 
 // Which hosts a server runs ceremonies on: a verified domain (mochi.example,
-// which passkey_test_thread registers) at any port and in any case, and
-// loopback; not another host, a domain it has not verified, or an address it
-// is reached at.
+// which passkey_test_thread registers) at any port and in any case, for any
+// client, and loopback for a client on the server's own machine alone; not
+// another host, a domain it has not verified, an address it is reached at, or
+// loopback named by a client elsewhere, whose Host header names no machine of
+// the client's. Each is asked over HTTP, beginning a sign-in and finishing
+// one, and in a builtin, beginning a registration, as web_action sets the
+// thread's loopback from the client's address.
 func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 	load_core_labels()
 	thread := passkey_test_thread(t)
@@ -175,31 +190,117 @@ func TestPasskeyCeremoniesRunOnlyOnServedHosts(t *testing.T) {
 
 	for _, test := range []struct {
 		origin string
-		served bool
+		local  bool // served to a client on the server's own machine
+		remote bool // served to a client elsewhere
 	}{
-		{"https://mochi.example", true},
-		{"https://Mochi.example:8443", true},
-		{"http://localhost:8081", true},
-		{"http://127.0.0.1:8081", true},
-		{"http://[::1]:8081", true},
-		{"https://elsewhere.example", false},
-		{"https://pending.example", false},
-		{"http://192.0.2.1:8081", false},
+		{"https://mochi.example", true, true},
+		{"https://Mochi.example:8443", true, true},
+		{"http://localhost:8081", true, false},
+		{"http://127.0.0.1:8081", true, false},
+		{"https://elsewhere.example", false, false},
+		{"https://pending.example", false, false},
+		{"http://192.0.2.1:8081", false, false},
 	} {
 		thread.SetLocal("origin", test.origin)
-		ceremony, answer := passkey_host_signin(test.origin)
-		err := passkey_host_registration(thread)
-		if test.served {
-			if ceremony == "" {
-				t.Errorf("THE POINT: a sign-in at %s did not begin: %d %s", test.origin, answer.Code, answer.Body.String())
+		for _, client := range []struct {
+			address  string
+			loopback bool
+			served   bool
+		}{
+			{passkey_host_local, true, test.local},
+			{"[::1]:1234", true, test.local},
+			{passkey_host_remote, false, test.remote},
+		} {
+			what := " at " + test.origin + " from " + client.address
+			thread.SetLocal("loopback", client.loopback)
+			ceremony, begun := passkey_host_signin(test.origin, client.address)
+			finished := passkey_host_post(test.origin, client.address, "/_/auth/passkey/finish", "{}", web_passkey_login_finish)
+			err := passkey_host_registration(thread)
+			if client.served {
+				if ceremony == "" {
+					t.Errorf("THE POINT: a sign-in%s did not begin: %d %s", what, begun.Code, begun.Body.String())
+				}
+				if finished.Code != http.StatusBadRequest {
+					t.Errorf("THE POINT: a sign-in%s finished with no ceremony answered %d %s, want 400 from past the host check", what, finished.Code, finished.Body.String())
+				}
+				if err != nil {
+					t.Errorf("THE POINT: a registration%s did not begin: %v", what, err)
+				}
+				continue
 			}
-			if err != nil {
-				t.Errorf("THE POINT: a registration at %s did not begin: %v", test.origin, err)
-			}
+			passkey_host_answered(t, "a sign-in begun"+what, begun)
+			passkey_host_answered(t, "a sign-in finished"+what, finished)
+			passkey_host_refused(t, "a registration"+what, err)
+		}
+	}
+}
+
+// The relying party a ceremony runs for is the site the check judged: the
+// host without its port, in lower case. A host the check would have to
+// rewrite first (space around it, a trailing dot) names the site a second
+// way, and an IPv6 address cannot be a relying party, so each is refused:
+// never begun for a relying party no browser would match, nor answered as the
+// server's fault. Asked from the server's own machine, so that loopback hosts
+// are served; the builtins take their instance from webauthn_for_origin.
+func TestPasskeyRelyingPartyIsTheSiteJudged(t *testing.T) {
+	load_core_labels()
+	passkey_test_thread(t)
+	// A wildcard row serves any name below it, a host name or not.
+	passkey_host_registered(t, "*.wild.example", true)
+
+	for _, test := range []struct {
+		host string
+		site string // "" where the host is refused
+	}{
+		{"mochi.example", "mochi.example"},
+		// Lower-cased by Go, MOCHİ is mochi; IDNA reads it as another name.
+		{"MOCHİ.example", ""},
+		{"sub.wild.example", "sub.wild.example"},
+		{"a%zz.wild.example", ""},
+		{"*.wild.example", ""},
+		{"MOCHI.Example:8443", "mochi.example"},
+		{"localhost:8081", "localhost"},
+		{"LOCALHOST", "localhost"},
+		{"127.0.0.1:8081", "127.0.0.1"},
+		{"mochi.example.", ""},
+		{"mochi.example.:8443", ""},
+		{"localhost.:8081", ""},
+		{" mochi.example", ""},
+		{"mochi.example\t", ""},
+		{"mochi.example :8443", ""},
+		{"S\t", ""},
+		{"[::1]:8081", ""},
+		{"[::1]", ""},
+		{"::1", ""},
+		{"", ""},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", "/_/auth/passkey/begin", nil)
+		c.Request.Host = test.host
+		c.Request.RemoteAddr = passkey_host_local
+		web_passkey_login_begin(c)
+		var begun struct {
+			Options struct {
+				Party string `json:"rpId"`
+			} `json:"options"`
+		}
+		json.Unmarshal(recorder.Body.Bytes(), &begun)
+		instance, err := webauthn_for_origin("https://"+test.host, true)
+
+		if test.site == "" {
+			passkey_host_answered(t, fmt.Sprintf("a sign-in at %q", test.host), recorder)
+			passkey_host_refused(t, fmt.Sprintf("a ceremony at %q", test.host), err)
 			continue
 		}
-		passkey_host_answered(t, "a sign-in at "+test.origin, answer)
-		passkey_host_refused(t, "a registration at "+test.origin, err)
+		if recorder.Code != http.StatusOK || begun.Options.Party != test.site {
+			t.Errorf("THE POINT: a sign-in at %q answered %d for relying party %q, want 200 for %q: %s", test.host, recorder.Code, begun.Options.Party, test.site, recorder.Body.String())
+		}
+		if err != nil {
+			t.Errorf("THE POINT: a ceremony at %q was refused: %v", test.host, err)
+		} else if instance.Config.RPID != test.site {
+			t.Errorf("THE POINT: a ceremony at %q runs for relying party %q, want %q", test.host, instance.Config.RPID, test.site)
+		}
 	}
 }
 
@@ -216,17 +317,17 @@ func TestPasskeyCeremoniesFollowTheDomainVerificationSetting(t *testing.T) {
 	thread.SetLocal("origin", pending)
 
 	setting_set("domains_verification", "false")
-	if ceremony, answer := passkey_host_signin(pending); ceremony == "" {
+	if ceremony, answer := passkey_host_signin(pending, passkey_host_remote); ceremony == "" {
 		t.Errorf("THE POINT: with verification off, a sign-in at a registered domain did not begin: %d %s", answer.Code, answer.Body.String())
 	}
 	if err := passkey_host_registration(thread); err != nil {
 		t.Errorf("THE POINT: with verification off, a registration at a registered domain did not begin: %v", err)
 	}
-	_, answer := passkey_host_signin("https://elsewhere.example")
+	_, answer := passkey_host_signin("https://elsewhere.example", passkey_host_remote)
 	passkey_host_answered(t, "with verification off, a sign-in at a domain not registered", answer)
 
 	setting_set("domains_verification", "true")
-	_, answer = passkey_host_signin(pending)
+	_, answer = passkey_host_signin(pending, passkey_host_remote)
 	passkey_host_answered(t, "with verification on, a sign-in at an unverified domain", answer)
 	passkey_host_refused(t, "with verification on, a registration at an unverified domain", passkey_host_registration(thread))
 }
@@ -242,7 +343,7 @@ func TestPasskeyCeremoniesGiveTheConfiguredDomainNoPass(t *testing.T) {
 		passkey_host_domain(t, configured)
 		for _, origin := range []string{"https://configured.example", "https://anything.example"} {
 			thread.SetLocal("origin", origin)
-			_, answer := passkey_host_signin(origin)
+			_, answer := passkey_host_signin(origin, passkey_host_remote)
 			passkey_host_answered(t, "with [web] domain "+configured+", a sign-in at "+origin, answer)
 			passkey_host_refused(t, "with [web] domain "+configured+", a registration at "+origin, passkey_host_registration(thread))
 		}

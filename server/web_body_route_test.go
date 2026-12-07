@@ -54,6 +54,8 @@ func TestSignInBodyIsCappedWhateverItSays(t *testing.T) {
 	body := &body_endless{size: 8 << 20}
 	w := httptest.NewRecorder()
 	request := httptest.NewRequest("POST", "http://localhost:8081/_/auth/passkey/finish", body)
+	// From the server's own machine, which alone may run a ceremony at localhost.
+	request.RemoteAddr = "127.0.0.1:1234"
 	request.Header.Set("Content-Type", "multipart/form-data; boundary=x")
 	r.ServeHTTP(w, request)
 	if w.Code != http.StatusBadRequest {

@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -348,4 +350,97 @@ func TestPasskeyCeremoniesGiveTheConfiguredDomainNoPass(t *testing.T) {
 			passkey_host_refused(t, "with [web] domain "+configured+", a registration at "+origin, passkey_host_registration(thread))
 		}
 	}
+}
+
+// A ceremony builtin called from a thread no request started (an event, a
+// service call, a schedule) has no origin to run a ceremony at, and is
+// refused as a host the server does not serve is: the action answers 403 in
+// the reader's language, not a fault that mails the administrator.
+func TestPasskeyCeremonyWithNoOriginIsRefused(t *testing.T) {
+	load_core_labels()
+	user := guessing_env(t, "u-passkey", "passkey@example.com")
+	// No origin and no loopback, as on a thread no request set them on.
+	thread := create_test_thread(user, create_internal_app("settings"))
+
+	_, err := webauthn_for_thread(thread)
+	passkey_host_refused(t, "an instance for a thread with no origin", err)
+	for _, builtin := range []struct {
+		name     string
+		function func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error)
+	}{
+		{"mochi.user.passkey.register.begin", api_user_passkey_register_begin},
+		{"mochi.user.passkey.register.finish", api_user_passkey_register_finish},
+		{"mochi.user.passkey.verify.begin", api_user_passkey_verify_begin},
+		{"mochi.user.passkey.verify.finish", api_user_passkey_verify_finish},
+	} {
+		_, err := builtin.function(thread, sl.NewBuiltin(builtin.name, builtin.function), nil, nil)
+		passkey_host_refused(t, builtin.name+" on a thread with no origin", err)
+	}
+
+	// The action's answer to the builtin's error.
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("POST", "/settings/-/passkey", nil)
+	web_action_error(c, "settings", "en", passkey_host_registration(thread))
+	passkey_host_answered(t, "an action whose ceremony had no origin", recorder)
+}
+
+// web_action sets the thread's loopback from the client's own address, which
+// alone lets a ceremony run at a loopback host. Driven through an action of
+// the settings app, holding the grants its first request gives it,
+// mochi.user.passkey.register.begin at localhost begins for a client on the
+// server's own machine, and is refused for a client elsewhere whose Host
+// header names localhost.
+func TestPasskeyActionTakesLoopbackFromTheClient(t *testing.T) {
+	load_core_labels()
+	user := guessing_env(t, "u-loopback", "loopback@example.com")
+	request_starlark()
+	star := filepath.Join(t.TempDir(), "settings.star")
+	source := "def action_passkey(a):\n    begun = mochi.user.passkey.register.begin()\n    return {\"ceremony\": begun[\"ceremony\"]}\n"
+	if err := os.WriteFile(star, []byte(source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	version := &AppVersion{
+		Execute: []string{star},
+		Actions: map[string]AppAction{"-/passkey": {Function: "action_passkey"}},
+	}
+	version.Architecture.Engine = "starlark"
+	// Installed, not internal, so the builtin's permission check reads the
+	// grants web_action's app_user_setup gives the settings app.
+	app := &App{id: "settings", latest: version, versions: map[string]*AppVersion{"1.0": version}}
+	version.app = app
+	resolution_invalidate()
+	session := login_create(user.UID, "127.0.0.1", "test")
+	token := auth_create_app_token(user.UID, session_hash(session), app.id)
+	if token == "" {
+		t.Fatal("could not mint the app token")
+	}
+
+	post := func(client string) *httptest.ResponseRecorder {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", "http://localhost:8081/settings/-/passkey", nil)
+		c.Request.RemoteAddr = client
+		c.Request.Header.Set("Accept", "application/json")
+		c.Request.Header.Set("Authorization", "Bearer "+token)
+		c.Request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		if !web_action(c, app, "-/passkey", nil, routing_class) {
+			t.Fatal("web_action did not handle the action")
+		}
+		return recorder
+	}
+
+	local := post(passkey_host_local)
+	var begun struct {
+		Ceremony string `json:"ceremony"`
+	}
+	json.Unmarshal(local.Body.Bytes(), &begun)
+	if local.Code != http.StatusOK || begun.Ceremony == "" {
+		t.Errorf("THE POINT: a registration at localhost from the server's own machine answered %d %s, want 200 and a ceremony", local.Code, local.Body.String())
+	} else if row, _ := db_open("db/sessions.db").row("select user from ceremonies where id=?", begun.Ceremony); row == nil || row["user"] != user.UID {
+		t.Errorf("the registration begun at localhost stored no ceremony for the user: %v", row)
+	}
+
+	passkey_host_answered(t, "a registration at localhost from "+passkey_host_remote, post(passkey_host_remote))
 }

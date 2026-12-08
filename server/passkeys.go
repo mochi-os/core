@@ -51,12 +51,14 @@ var api_user_passkey = sls.FromStringDict(sl.String("mochi.user.passkey"), sl.St
 // Every ceremony gets its instance here, so this is where a host the server
 // does not serve is refused (passkey_host_served): the error is then a
 // Refusal, which the caller answers as the user's refusal and not as a fault.
-// loopback says whether the client is on the server's own machine
+// No origin is refused the same way: a builtin called from a thread no request
+// started (an event, a service call, a schedule) has no address to run a
+// ceremony at. loopback says whether the client is on the server's own machine
 // (request_loopback). The site the check judges is the relying party the
 // instance is built for, so a ceremony can only run for the site that passed.
 func webauthn_for_origin(origin string, loopback bool) (*webauthn.WebAuthn, error) {
 	if origin == "" {
-		return nil, errors.New("webauthn not configured: the request has no origin")
+		return nil, refuse(http.StatusForbidden, "errors.passkey_host", nil)
 	}
 	site := webauthn_site(origin)
 	if !passkey_host_served(site, loopback) {
@@ -67,7 +69,8 @@ func webauthn_for_origin(origin string, loopback bool) (*webauthn.WebAuthn, erro
 
 // webauthn_for_thread is webauthn_for_origin for the request a Starlark
 // thread runs for: its origin, and whether its client is on the server's own
-// machine, as web_action set them. A thread no request set them on has neither.
+// machine, as web_action set them. A thread no request set them on has
+// neither, and is refused.
 func webauthn_for_thread(t *sl.Thread) (*webauthn.WebAuthn, error) {
 	origin, _ := t.Local("origin").(string)
 	loopback, _ := t.Local("loopback").(bool)

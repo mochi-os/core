@@ -220,9 +220,10 @@ func TestServiceCallCarriesTheSignInToABrowserAccount(t *testing.T) {
 	}
 }
 
-// service_test_released registers the released notifications, chat and forums
-// manifests' shape: the contracts other apps called while undeclared, a gated
-// function, and functions only core's engines call.
+// service_test_released registers notifications, chat and forums in the shape
+// their manifests had before a call needed a mark: the functions other apps
+// called while undeclared, a gated function, and functions only core's engines
+// call.
 func service_test_released(t *testing.T) {
 	t.Helper()
 	provider, _ := service_test_apps(t)
@@ -246,51 +247,38 @@ func service_test_released(t *testing.T) {
 		apps[service] = app
 	}
 	resolution_invalidate()
-	service_released_logged.Clear()
-	t.Cleanup(service_released_logged.Clear)
 }
 
-// TestServiceCallReleasedContracts: the functions the released providers
-// offered other apps before a call needed a mark answer other apps for one
-// release, each logged once per calling app; an undeclared function off that
-// list, core's engine functions among them, stays closed, and a gated one
-// still needs its permission.
-func TestServiceCallReleasedContracts(t *testing.T) {
+// TestServiceCallUndeclaredFunctionsAreClosed: a function declaring neither
+// permission nor open answers no other app. That holds for the contracts
+// notifications, chat and forums offered undeclared before their releases
+// marked them, which a one-release allowance kept open, as for core's engine
+// functions; a gated function still needs its permission.
+func TestServiceCallUndeclaredFunctionsAreClosed(t *testing.T) {
 	service_test_released(t)
 	caller := create_external_app("caller")
-	other := create_external_app("other")
 	user := create_permission_test_user(t, "u1")
-	buffer := capture_log(t)
 
 	call := func(app *App, service string, function string) (sl.Value, error) {
 		return api_service_call(create_test_thread(user, app), sl.NewBuiltin("mochi.service.call", nil), sl.Tuple{sl.String(service), sl.String(function)}, nil)
 	}
 
-	for contract := range service_released {
-		got, err := call(caller, contract.service, contract.function)
-		if err != nil || got != sl.String("caller") {
-			t.Errorf("THE POINT: released contract %s/%s refused another app: %v, %v", contract.service, contract.function, got, err)
+	for _, contract := range [][2]string{
+		{"notifications", "send"}, {"notifications", "clear/app"}, {"notifications", "clear/object"},
+		{"notifications", "delete/object"}, {"notifications", "topics"}, {"notifications", "topic/remove"},
+		{"chat", "directory"}, {"chat", "reachable"}, {"forums", "history"},
+	} {
+		if _, err := call(caller, contract[0], contract[1]); err == nil || !strings.Contains(err.Error(), "not open to other apps") {
+			t.Errorf("THE POINT: undeclared %s/%s, a contract released before marks were needed, answered another app: %v", contract[0], contract[1], err)
 		}
 	}
-	if _, err := call(caller, "notifications", "send"); err != nil {
-		t.Errorf("a second call to notifications/send failed: %v", err)
-	}
-	if _, err := call(other, "notifications", "send"); err != nil {
-		t.Errorf("another app's call to notifications/send failed: %v", err)
-	}
-	if count := strings.Count(buffer.String(), `Service notifications/send declares neither permission nor open; app "caller"`); count != 1 {
-		t.Errorf("the caller's reliance on notifications/send was logged %d times; want once:\n%s", count, buffer.String())
-	}
-	if !strings.Contains(buffer.String(), `Service notifications/send declares neither permission nor open; app "other"`) {
-		t.Errorf("a second calling app's reliance was not logged:\n%s", buffer.String())
-	}
 
-	for _, closed := range []service_contract{
+	for _, closed := range [][2]string{
 		{"chat", "activitypub/receive"}, {"chat", "linked/receive"}, {"chat", "bridge/receive"}, {"chat", "direct/send"},
 		{"forums", "activitypub/receive"}, {"forums", "lemmy/posts"}, {"provider", "closed"},
 	} {
-		if _, err := call(caller, closed.service, closed.function); err == nil || !strings.Contains(err.Error(), "not open to other apps") {
-			t.Errorf("THE POINT: core-only function %s/%s answered another app: %v", closed.service, closed.function, err)
+		if _, err := call(caller, closed[0], closed[1]); err == nil || !strings.Contains(err.Error(), "not open to other apps") {
+			t.Errorf("THE POINT: core-only function %s/%s answered another app: %v", closed[0], closed[1], err)
 		}
 	}
 

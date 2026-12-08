@@ -85,10 +85,6 @@ type AppAction struct {
 	name       string            `json:"-"`
 	parameters map[string]string `json:"-"`
 	filepath   string            `json:"-"` // For files routes: the file path suffix after the matched pattern
-	// unmarked is set on every action of a version that marks none read: the
-	// app predates the field, and a GET runs its functions as it did before
-	// cores refused unmarked reads (web_read_refused).
-	unmarked bool
 }
 
 type AppEvent struct {
@@ -3032,16 +3028,8 @@ func action_alike(a *action_route, b *action_route) bool {
 // order.
 func action_table_build(actions map[string]AppAction) (*action_table, [][2]string) {
 	table := &action_table{routes: make([]action_route, 0, len(actions))}
-	unmarked := true
-	for _, aa := range actions {
-		if aa.Read {
-			unmarked = false
-			break
-		}
-	}
 	for name, aa := range actions {
 		aa.name = name
-		aa.unmarked = unmarked
 		route := action_route{action: aa, segments: strings.Split(name, "/"), greedy: -1, special: aa.Files != "" || aa.Feature != ""}
 		for i, segment := range route.segments {
 			switch action_segment(segment) {

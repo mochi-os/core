@@ -1876,16 +1876,18 @@ func rooms_gap(ctx context.Context, local spec.ServerName, origin spec.ServerNam
 	// one the room made a point of while its state was asked for keeps the
 	// state it has, and none is kept for nothing. One the room took with no
 	// state, rejected for want of it, takes this state, as at any gap; so
-	// does one held already as an outlier, checked then by its auth events
-	// alone, which is rejected too where this state does not allow it, so
-	// that the state after it is not made with it.
+	// does one held already as an outlier, which keeps the verdict its auth
+	// events gave it, as other servers keep it: this state is the origin's
+	// word alone, and a rejection drawn from it would let any server reject
+	// the room's own state, held as outliers since the join, and with it
+	// every event that cites it.
 	rooms_hold(room, func() {
 		if rooms_point(previous) {
 			return
 		}
 		snapshot := rooms_snapshot_save(room, state)
 		rooms_keep(event, snapshot, rejected, true)
-		networks_database().exec("update events set before=?, replaces=?, rejected=max(rejected, ?) where id=? and before=0", snapshot, rooms_replaces(event, snapshot), rejected, previous)
+		networks_database().exec("update events set before=?, replaces=? where id=? and before=0", snapshot, rooms_replaces(event, snapshot), previous)
 	})
 	return nil
 }

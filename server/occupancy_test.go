@@ -243,6 +243,109 @@ func TestXMPPHostedRoomsLeftWhileQuiet(t *testing.T) {
 	wait(t, "THE POINT: a telling once the restore is done joins the room again, as a join does", func() bool { return in() && joins() == 6 })
 }
 
+// TestXMPPHostedJoinAnsweredWhileQuiet: a join the room took in as the user
+// closed their account, ending only once their sessions have left the rooms
+// they were in - the history waited for, which nothing of the room's reaches
+// a quiet user's account - leaves the room again; it stays kept, and is
+// joined again once the closing is cancelled, asking for the history the apps
+// were not told.
+func TestXMPPHostedJoinAnsweredWhileQuiet(t *testing.T) {
+	saved := xmpp_history_wait
+	xmpp_history_wait = 30 * time.Second
+	t.Cleanup(func() { xmpp_history_wait = saved })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	room := "late@remote.test"
+	remote, link, a := occupancy_test_remote(t, env)
+	asked := func() []string {
+		return remote.heard(`to="`+room+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)
+	}
+	left := func() int { return len(remote.heard(`to="`+room+`/bob"`, `type="unavailable"`)) }
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+	entered := `<presence xmlns="jabber:server" from="` + room + `/bob" ` + to + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`
+	subject := `<message xmlns="jabber:server" from="` + room + `" ` + to + ` type="groupchat" id="s1"><subject/></message>`
+	done := make(chan error, 1)
+	go func() {
+		_, err := xmpp_room_enter(a, mustjid(room), "bob", "Late", 0, false)
+		done <- err
+	}()
+	wait(t, "the join sent", func() bool { return len(asked()) == 1 })
+	link.write(entered)
+	link.write(`<message xmlns="jabber:server" from="` + room + `/carol" ` + to + ` type="groupchat" id="h1"><body>Earlier</body><delay xmlns="urn:xmpp:delay" stamp="2026-01-01T00:00:00Z"/></message>`)
+	j := xmpp_joining_of(a, room)
+	wait(t, "CONTROL: the room took the join in and replayed its history", func() bool {
+		j.lock.Lock()
+		defer j.lock.Unlock()
+		return j.entered && len(j.events) == 1
+	})
+	if _, err := user_close(env.bob, ""); err != nil {
+		t.Fatal(err)
+	}
+	presence_settle()
+	if n := left(); n != 0 {
+		t.Fatalf("CONTROL: closing left a room not yet joined %d times", n)
+	}
+
+	// The history ends, as the room's subject or the wait for it would end it.
+	j.finish(nil)
+	if err := <-done; err != nil {
+		t.Fatalf("CONTROL: the join ended: %v", err)
+	}
+	wait(t, "THE POINT: the join ended once bob is closing leaves the room again", func() bool { return left() == 1 })
+	if xmpp_joined_of(a, room) == nil {
+		t.Fatal("THE POINT: the room left as bob closes is no longer kept")
+	}
+
+	if code := closure_cancelled(env.bob.UID); code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	wait(t, "THE POINT: cancelling joins the room again", func() bool { return len(asked()) == 2 })
+	if again := asked()[1]; !strings.Contains(again, `<history maxstanzas="20"/>`) {
+		t.Errorf("THE POINT: the room joined again asks for history after what the apps were not told: %s", again)
+	}
+	link.write(entered)
+	link.write(subject)
+	wait(t, "the room joined again", func() bool { return xmpp_joining_of(a, room) == nil })
+}
+
+// TestXMPPHostedRoomsEnteredAfresh: the rooms kept for an account, joined
+// again, are each read as its turn comes, the rooms before it having taken
+// their time to answer: one left meanwhile is not joined again, and one whose
+// latest message has moved on asks for what came since then.
+func TestXMPPHostedRoomsEnteredAfresh(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	first, gone, moved := "first@remote.test", "gone@remote.test", "moved@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, first, gone, moved)
+	asked := func(room string) []string {
+		return remote.heard(`to="`+room+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)
+	}
+	refuse := func(room string) {
+		link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" to="bob@example.com/` + xmpp_mochi_resource + `" type="error"><error type="wait"><remote-server-timeout xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+	}
+	done := make(chan []*xmpp_joined, 1)
+	go func() { done <- xmpp_rooms_enter(a) }()
+	wait(t, "the first room asked", func() bool { return len(asked(first)) == 1 })
+	xmpp_room_leave(a, gone)
+	since := now() - 3600
+	db_user_brief(env.bob, "networks").exec("update joined set seen=? where account='x2' and room=?", since, moved)
+	refuse(first)
+	wait(t, "the next room asked", func() bool { return len(asked(gone))+len(asked(moved)) > 0 })
+	if len(asked(gone)) > 0 {
+		t.Error("THE POINT: a room left while the rooms before it were answering was joined again")
+		refuse(gone)
+	}
+	wait(t, "the last room asked", func() bool { return len(asked(moved)) == 1 })
+	history := `<history since="` + time.Unix(since, 0).UTC().Format(time.RFC3339) + `"/>`
+	if again := asked(moved)[0]; !strings.Contains(again, history) {
+		t.Errorf("THE POINT: a room whose latest message moved on meanwhile asked for history from before it: %s", again)
+	}
+	refuse(moved)
+	<-done
+}
+
 // TestXMPPHostedRoomNickTaken: a room where someone already goes by the
 // account's name lets it in under its name with a number after it; a room
 // that will not have the account answers chat {refused}; and an address

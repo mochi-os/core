@@ -83,12 +83,21 @@ func user_quiet_now(uid string) bool {
 	return err != nil || row == nil || row_int(row, "suspended") != 0 || slices.Contains(user_quiet_statuses, row_string(row, "status"))
 }
 
+// user_quiet_status is user_quiet_now by where the account is in its life
+// alone: closing or being restored, suspended or not, and where the user
+// cannot be read. A suspension leaves what was taken in for the user before
+// it theirs (linked_inbound).
+func user_quiet_status(uid string) bool {
+	row, err := db_open("db/users.db").row("select status from users where uid=?", uid)
+	return err != nil || row == nil || slices.Contains(user_quiet_statuses, row_string(row, "status"))
+}
+
 // user_unquiet shows a user again as what kept them quiet is lifted - a
 // closing cancelled, a suspension ended - unless something else still does
 // (user_quiet): other networks are told their presence, and their XMPP
-// clients still connected are shown again and put back in the rooms they were
-// in (xmpp_reappear). It is called with the user's closure held
-// (closure_holding).
+// clients still connected, which a suspension leaves none of (user_suspend),
+// are shown again and put back in the rooms they were in (xmpp_reappear). It
+// is called with the user's closure held (closure_holding).
 func user_unquiet(uid string) {
 	presence_notify(uid)
 	xmpp_reappear(uid)
@@ -1682,6 +1691,12 @@ func user_delete(id string) (string, error) {
 	if err := db.exec_e("delete from users where uid=?", id); err != nil {
 		return "", err
 	}
+	// The mark of a user activated while still closing, for Mochi's own
+	// sessions to return to their rooms once they are not quiet
+	// (xmpp_mochi_return), which they never are now.
+	xmpp_shown_lock.Lock()
+	delete(xmpp_returning, id)
+	xmpp_shown_lock.Unlock()
 
 	// Forgotten as an account under the user's storage lock, so work still
 	// holding the user - an event a worker resolved before this, a handler or a
@@ -1918,12 +1933,14 @@ func api_user_suspend(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 }
 
 // user_suspend suspends a user, who is quiet from then (user_quiet): other
-// networks see them offline, their XMPP clients still connected among them,
-// whose presence is withheld for the activation to show (xmpp_quiet); and
-// their linked accounts' sessions end with them, as they would leave the
-// user's accounts streaming to the apps meanwhile. Where the account is in
-// its life is left as it was, so a closure still falls due and a restore
-// still finishes. It is held apart from a closing, its cancelling and an
+// networks see them offline, their XMPP clients still connected among them
+// (xmpp_quiet), each of which is then ended, the one waiting to be resumed
+// included, as one held would go on reading what the account keeps, and
+// signing in again is refused while suspended (user_by_uid); and their
+// linked accounts' sessions end with them, as they would leave the user's
+// accounts streaming to the apps meanwhile. Where the account is in its life
+// is left as it was, so a closure still falls due and a restore still
+// finishes. It is held apart from a closing, its cancelling and an
 // activation (closure_holding), so that one landing meanwhile takes effect
 // once the suspension is done with.
 func user_suspend(id string) {
@@ -1932,6 +1949,11 @@ func user_suspend(id string) {
 	db_open("db/users.db").exec("update users set suspended=1 where uid=?", id)
 	presence_notify(id)
 	xmpp_quiet(id)
+	// Each ends on its own, so a client that has stopped reading holds up
+	// neither the suspension nor the others' ending.
+	for _, r := range xmpp_resources_user(id) {
+		go r.end("not-authorized")
+	}
 	linked_stop_user(id)
 }
 
@@ -1981,14 +2003,20 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // (restore_complete). A closing user's settling waits for the closure's
 // cancelling and the next start (restore_resume), as their accounts are not
 // this server's until it is done. A user the suspension alone kept quiet is
-// shown again (user_unquiet); one still closing or restoring stays quiet.
+// shown again (user_unquiet); one still closing or restoring stays quiet. An
+// account the purge has claimed (closure_claim) is being deleted: its
+// suspension is lifted, and nothing of it shown or resumed.
 func user_activate(id string) {
-	func() {
+	claimed := func() bool {
 		unlock := closure_holding(id)
 		defer unlock()
 		db := db_open("db/users.db")
+		if claimed, _ := db.exists("select 1 from users where uid=? and purge<0", id); claimed {
+			db.exec("update users set suspended=0 where uid=?", id)
+			return true
+		}
 		if suspended, _ := db.exists("select 1 from users where uid=? and suspended=1", id); !suspended {
-			return
+			return false
 		}
 		// Mochi's own sessions return to their rooms once the user is shown,
 		// marked before the suspension is lifted, so a telling in between
@@ -1996,7 +2024,11 @@ func user_activate(id string) {
 		xmpp_mochi_return(id)
 		db.exec("update users set suspended=0 where uid=?", id)
 		user_unquiet(id)
+		return false
 	}()
+	if claimed {
+		return
+	}
 	user := user_by_uid(id)
 	if user == nil || user_pending(user) {
 		return

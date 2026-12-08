@@ -1164,6 +1164,13 @@ func xmpp_bind(x xmpp_stream, user *User, account map[string]any, password strin
 			x.fail("reset")
 			return nil
 		}
+		// So is a suspension since, which ends the user's clients
+		// (user_suspend).
+		if user_suspended(user.UID) {
+			r.end("")
+			x.fail("not-authorized")
+			return nil
+		}
 		x.write(xmpp_make("iq", `<bind xmlns="`+xmpp_ns_bind+`"><jid>`+xmpp_escape(full.String())+`</jid></bind>`, "type", "result", "id", s.get("id")).text(xmpp_ns_client))
 		return r
 	}

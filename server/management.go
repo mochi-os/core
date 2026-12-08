@@ -182,12 +182,13 @@ func xmpp_password_ended(password string) {
 
 // xmpp_quiet takes away the presence of each of a user's clients still
 // connected, as each going offline would, as the user goes quiet closing
-// their account or suspended (user_quiet): nothing of them is published from
-// then. Each stays connected; what it sends is refused or goes nowhere
+// their account or being restored (user_quiet): nothing of them is published
+// from then. Each stays connected; what it sends is refused or goes nowhere
 // (xmpp_client_quiet), its presence kept, withheld, and where it was kept
-// (keep), for the quiet's lifting to show (xmpp_reappear). Each is taken
-// under its hold, so presence the client sent as the user went quiet has gone
-// out before it is told gone.
+// (keep), for the quiet's lifting to show (xmpp_reappear). A suspended user's
+// clients are told gone here too, and then ended (user_suspend). Each is
+// taken under its hold, so presence the client sent as the user went quiet
+// has gone out before it is told gone.
 func xmpp_quiet(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
 		r.taking.Lock()
@@ -205,22 +206,67 @@ func xmpp_quiet(uid string) {
 // (xmpp_quiet), beside what an earlier quiet kept, for the quiet's lifting to
 // put it back (rejoin). Taken under the resource's lock.
 func (r *xmpp_resource) keep() {
-	if r.kept == nil {
-		r.kept = &xmpp_kept{rooms: map[string]xmpp_seat{}, directed: map[string]bool{}, since: now()}
-	}
+	kept := r.keeping()
 	for room, seat := range r.joining {
-		r.kept.rooms[room] = seat
+		kept.rooms[room] = seat
 	}
 	for room, seat := range r.rooms {
-		r.kept.rooms[room] = seat
+		kept.rooms[room] = seat
 	}
 	for address := range r.directed {
 		if target, err := jid.Parse(address); err == nil {
-			if _, room := r.kept.rooms[target.Bare().String()]; room {
+			if _, room := kept.rooms[target.Bare().String()]; room {
 				continue
 			}
 		}
-		r.kept.directed[address] = true
+		kept.directed[address] = true
+	}
+}
+
+// keeping is where the client is kept for its user's quiet to be lifted
+// (keep), made the first time, from when a room's history is asked for.
+// Taken under the resource's lock.
+func (r *xmpp_resource) keeping() *xmpp_kept {
+	if r.kept == nil {
+		r.kept = &xmpp_kept{rooms: map[string]xmpp_seat{}, directed: map[string]bool{}, since: now()}
+	}
+	return r.kept
+}
+
+// hold keeps a join of a room, or presence of its own to one address, that
+// the client sends while its user is quiet (xmpp_withhold), for the quiet's
+// lifting to send (rejoin), as where it was when they went quiet is kept
+// (keep): a client signed in again while its user is closing joins its rooms
+// only now. A room kept already keeps its seat, and presence to a room kept
+// goes with its join. Taken under the resource's lock.
+func (r *xmpp_resource) hold(to jid.JID, joining bool, seat xmpp_seat) {
+	kept := r.keeping()
+	room := to.Bare().String()
+	if _, in := kept.rooms[room]; in {
+		return
+	}
+	if !joining {
+		if len(kept.directed) < xmpp_directed_maximum {
+			kept.directed[to.String()] = true
+		}
+		return
+	}
+	if len(kept.rooms) < xmpp_directed_maximum {
+		kept.rooms[room] = seat
+		for address := range kept.directed {
+			if address == room || strings.HasPrefix(address, room+"/") {
+				delete(kept.directed, address)
+			}
+		}
+	}
+}
+
+// unkeep forgets a room, and an address, the client says it is unavailable
+// to: it is not put back there (rejoin). Taken under the resource's lock.
+func (r *xmpp_resource) unkeep(to jid.JID) {
+	if r.kept != nil {
+		delete(r.kept.rooms, to.Bare().String())
+		delete(r.kept.directed, to.String())
 	}
 }
 
@@ -272,7 +318,11 @@ func (r *xmpp_resource) rejoin(a *xmpp_account, kept *xmpp_kept, inner string) {
 		if !r.returning(full.String(), room, seat) {
 			return
 		}
+		xmpp_returned(r)
 		xmpp_route(xmpp_make("presence", `<x xmlns="`+xmpp_ns_muc+`">`+password+history+`</x>`+inner), r.full, full)
+		if r.gone(full) {
+			return
+		}
 	}
 	for address := range kept.directed {
 		target, err := jid.Parse(address)
@@ -282,8 +332,31 @@ func (r *xmpp_resource) rejoin(a *xmpp_account, kept *xmpp_kept, inner string) {
 		if !r.returning(address, "", xmpp_seat{}) {
 			return
 		}
+		xmpp_returned(r)
 		xmpp_route(xmpp_make("presence", inner), r.full, target)
+		if r.gone(target) {
+			return
+		}
 	}
+}
+
+// xmpp_returned runs once a client's return to an address is recorded
+// (returning), before it is sent. It does nothing; a test ends the client
+// there, as its end racing the return would.
+var xmpp_returned = func(r *xmpp_resource) {}
+
+// gone reports whether the client has ended, and where it has, tells an
+// address it returned to that it is gone after all: its end tells each
+// address recorded (unavailable), and may have done so before the return was
+// sent.
+func (r *xmpp_resource) gone(address jid.JID) bool {
+	r.lock.Lock()
+	ended := r.ended
+	r.lock.Unlock()
+	if ended {
+		xmpp_route(xmpp_make("presence", "", "type", "unavailable"), r.full, address)
+	}
+	return ended
 }
 
 // returning records a client's presence going back to an address, and the

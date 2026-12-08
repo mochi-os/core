@@ -374,7 +374,8 @@ func xmpp_room_enter(a *xmpp_account, room jid.JID, nick string, name string, si
 }
 
 // xmpp_room_await sends a join and waits for the room, as xmpp_room_enter
-// describes; a join the room does not answer is withdrawn.
+// describes; a join the room does not answer is withdrawn, as is one it
+// answers once the user has gone quiet, which stays kept.
 func xmpp_room_await(a *xmpp_account, j *xmpp_joining, room jid.JID, full jid.JID, name string, since int64, wait bool) error {
 	var err error
 	history := `<history maxstanzas="20"/>`
@@ -398,15 +399,30 @@ func xmpp_room_await(a *xmpp_account, j *xmpp_joining, room jid.JID, full jid.JI
 		}
 		return err
 	}
+	db := db_user_brief(a.user, "networks")
+	db.exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(account, room) do update set nick=excluded.nick, name=excluded.name, seen=min(max(seen, excluded.seen), excluded.created)", a.id, a.address.String(), room.String(), j.nick, name, since, now())
+	// A user gone quiet (user_quiet) as the room answered is told nothing of
+	// it, and their sessions leave it again, as going quiet had them leave
+	// the rooms kept before it (xmpp_rooms_withdraw); it stays kept, as of
+	// the moment asked for, to be joined again once they are not
+	// (xmpp_rooms_return). Read once the room is kept, so a quiet begun
+	// since finds it there.
+	if user_quiet_now(a.user.UID) {
+		j.lock.Unlock()
+		xmpp_room_withdraw(a, room, j.nick)
+		return nil
+	}
 	// The room's latest message is as late as the history it replays says,
-	// but never later than now.
+	// but never later than now, kept once the apps are to be told it.
 	seen := since
 	for _, event := range events {
 		if event["kind"] == "message" {
 			seen = max(seen, min(as_int64(event["created"]), now()))
 		}
 	}
-	db_user_brief(a.user, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, ?, ?, ?, ?) on conflict(account, room) do update set nick=excluded.nick, name=excluded.name, seen=min(max(seen, excluded.seen), excluded.created)", a.id, a.address.String(), room.String(), j.nick, name, seen, now())
+	if seen > since {
+		db.exec("update joined set seen=min(max(seen, ?), ?) where account=? and room=?", seen, now(), a.id, room.String())
+	}
 	batch := append([]map[string]any{{"kind": "room", "conversation": "xmpp:" + room.String(), "room": true, "name": name}}, events...)
 	told := make(chan struct{})
 	user, account := a.user, a.id
@@ -894,10 +910,17 @@ func xmpp_rooms_kept(a *xmpp_account) []*xmpp_joined {
 }
 
 // xmpp_rooms_enter joins again each room kept for an account (xmpp_room_rejoin)
-// and answers those not joined for a passing reason, to be tried again.
+// and answers those not joined for a passing reason, to be tried again. Each
+// is read again as its turn comes, the rooms before it having taken as long
+// as they took to answer: one left meanwhile is not joined, and one joined
+// meanwhile asks for what came since it was.
 func xmpp_rooms_enter(a *xmpp_account) []*xmpp_joined {
 	var pending []*xmpp_joined
-	for _, j := range xmpp_rooms_kept(a) {
+	for _, kept := range xmpp_rooms_kept(a) {
+		j := xmpp_joined_of(a, kept.room)
+		if j == nil {
+			continue
+		}
 		if err := xmpp_room_rejoin(a, j); err != nil && xmpp_passing(err) {
 			pending = append(pending, j)
 		}

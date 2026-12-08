@@ -85,6 +85,7 @@ func atproto_tables(db *DB) {
 	db.exec("create table if not exists firehose (sequence integer not null primary key autoincrement, did text not null, kind text not null, body blob not null, created integer not null, host text not null default '')")
 	db.exec("create index if not exists firehose_created on firehose(created)")
 	db.exec("create index if not exists firehose_host on firehose(host, sequence)")
+	db.exec("create index if not exists firehose_host_created on firehose(host, created)")
 }
 
 // atproto_firehose_rebuild moves an update stream table made before its
@@ -167,11 +168,24 @@ func domain_owner(name string) *User {
 // name its bundle gave it; nor is a quiet user's (user_quiet), whose
 // addresses answer as no one's, as by its identifier (atproto_identity).
 func atproto_host_account(host string) (*User, map[string]any) {
+	user, row := atproto_host_holder(host)
+	if user == nil || user_quiet(user) {
+		return nil, nil
+	}
+	return user, row
+}
+
+// atproto_host_holder finds the hosted Bluesky account whose handle is a host
+// as atproto_host_account does, whether or not its user is quiet: the host's
+// certificate is kept while they are (atproto_handle_base,
+// handle_host_answers), so that it is good when they return, though nothing
+// is answered at the host meanwhile.
+func atproto_host_holder(host string) (*User, map[string]any) {
 	host = strings.ToLower(host)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if owner := domain_owner(host); owner != nil && !user_quiet(owner) {
+	if owner := domain_owner(host); owner != nil {
 		for _, row := range accounts_hosted(owner, "bluesky") {
 			data, _ := row["data"].(map[string]any)
 			if apex, _ := data["apex"].(bool); apex && data["domain"] == host && !atproto_restoring(row) {
@@ -188,7 +202,7 @@ func atproto_host_account(host string) (*User, map[string]any) {
 		return nil, nil
 	}
 	holder := user_by_uid(h.User)
-	if holder == nil || user_quiet(holder) {
+	if holder == nil {
 		return nil, nil
 	}
 	for _, row := range accounts_hosted(holder, "bluesky") {
@@ -207,7 +221,7 @@ func atproto_handle_base(host string) string {
 	if !network_enabled("bluesky") {
 		return ""
 	}
-	_, row := atproto_host_account(host)
+	_, row := atproto_host_holder(host)
 	if row == nil {
 		return ""
 	}

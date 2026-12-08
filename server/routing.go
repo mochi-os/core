@@ -298,11 +298,12 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 		}
 		to = parsed
 	}
-	// A user closing their account, being restored or suspended, of whom
-	// nothing is published (user_quiet), keeps what their clients read and
-	// sends no one anything, as with their Matrix clients
-	// (clients_closing_allowed). The user is read afresh for each stanza: the
-	// stream's copy is as it was when the client bound.
+	// A user closing their account or being restored, of whom nothing is
+	// published (user_quiet), keeps what their clients read and sends no one
+	// anything, as with their Matrix clients (clients_closing_allowed); a
+	// suspended user's clients are ended (user_suspend). The user is read
+	// afresh for each stanza: the stream's copy is as it was when the client
+	// bound.
 	if user_quiet_now(r.user.UID) {
 		xmpp_client_quiet(a, r, s, to, given)
 		return
@@ -1208,6 +1209,8 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 				if joining {
 					seat = xmpp_seat_of(s, to)
 				}
+				// One it leaves is not put back there either, where a quiet
+				// lifted before it went is yet to reach it (xmpp_reappear).
 				r.lock.Lock()
 				if kind == "" && len(r.directed) < xmpp_directed_maximum {
 					r.directed[to.String()] = true
@@ -1215,6 +1218,7 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 					delete(r.directed, to.String())
 					delete(r.joining, to.Bare().String())
 					delete(r.rooms, to.Bare().String())
+					r.unkeep(to)
 				}
 				if _, in := r.rooms[to.Bare().String()]; joining && !in && len(r.joining) < xmpp_directed_maximum {
 					r.joining[to.Bare().String()] = seat
@@ -1283,17 +1287,25 @@ func xmpp_available(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) {
 
 // xmpp_withhold keeps the presence a client of a quiet user sends for its
 // own, unshown, for the quiet's lifting to show (xmpp_reappear); one saying
-// it is unavailable leaves it nothing to show, nor anywhere to go back to. One
-// saying it is unavailable to one address - leaving a room, above all - is
+// it is unavailable leaves it nothing to show, nor anywhere to go back to.
+// Presence to one address - joining a room, above all - is kept to be sent
+// then (hold), and one saying it is unavailable there - leaving a room - is
 // not put back there (rejoin).
 func xmpp_withhold(r *xmpp_resource, s *xmpp_stanza, to jid.JID, given bool) {
 	if given {
-		if s.get("type") == "unavailable" {
-			r.lock.Lock()
-			if r.kept != nil {
-				delete(r.kept.rooms, to.Bare().String())
-				delete(r.kept.directed, to.String())
+		switch s.get("type") {
+		case "":
+			joining := to.Resourcepart() != "" && conference_joining(s)
+			var seat xmpp_seat
+			if joining {
+				seat = xmpp_seat_of(s, to)
 			}
+			r.lock.Lock()
+			r.hold(to, joining, seat)
+			r.lock.Unlock()
+		case "unavailable":
+			r.lock.Lock()
+			r.unkeep(to)
 			r.lock.Unlock()
 		}
 		return

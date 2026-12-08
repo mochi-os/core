@@ -17,7 +17,6 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2085,50 +2084,57 @@ func TestClosurePurgeFailureMovesOn(t *testing.T) {
 func TestClosureCancelBeforeTheClaim(t *testing.T) {
 	suspension_env(t)
 	suspension_account(t, 'p', "u-closing", "user", "closing", now()+60)
-	unlock := closure_holding("u-closing")
-	var released sync.Once
-	release := func() { released.Do(unlock) }
-	t.Cleanup(release)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		closure_run_due(now() + 120)
-	}()
-	// The pass lists the account, due by the time it was given, and waits
-	// for the hold to claim it.
-	time.Sleep(300 * time.Millisecond)
-	cancelled := closure_cancel("u-closing")
-	release()
-	<-done
+	saved := closure_listed
+	t.Cleanup(func() { closure_listed = saved })
+	// The cancel lands once the pass has listed the account, due by the time
+	// it was given, before the pass claims it.
+	reached := false
+	var refusal *Refusal
+	closure_listed = func(uid string) {
+		if uid == "u-closing" {
+			reached = true
+			refusal = closure_cancel(uid)
+		}
+	}
+	closure_run_due(now() + 120)
+	if !reached {
+		t.Fatal("CONTROL: the pass never came to claim the account it listed due")
+	}
+	if refusal != nil {
+		t.Errorf("THE POINT: the cancel landing before the purge's claim was refused: %v", refusal.Key)
+	}
 	if status, _ := suspension_row("u-closing"); status != "active" {
 		t.Errorf("THE POINT: the account a cancel reactivated after the purge listed it is %q after the purge, want active", status)
 	}
-	if !cancelled {
-		t.Error("THE POINT: the cancel landing before the purge's claim was refused")
-	}
 }
 
-// A cancel once the purge time has come is refused, as one of an account the
-// purge has claimed is, and each is left closing; a claimed account still
-// shows its due date, and the next pass deletes it, as a pass cut short
-// leaves it.
+// A cancel once the purge time has come is refused as one of an account
+// being deleted, as one of an account the purge has claimed is, and each is
+// left closing; a claimed account still shows its due date, and the next
+// pass deletes it, as a pass cut short leaves it. One of an account no longer
+// closing is refused as that.
 func TestClosureCancelRefusedOnceDue(t *testing.T) {
 	suspension_env(t)
+	load_core_labels()
 	due := now() - 1
 	suspension_account(t, 'p', "u-due", "user", "closing", due)
 	suspension_account(t, 'q', "u-claimed", "user", "closing", -due)
+	suspension_account(t, 'r', "u-active", "user", "active", 0)
 	for _, uid := range []string{"u-due", "u-claimed"} {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
 		c.Set("mochi_login", user_by_uid(uid))
 		web_auth_close_cancel(c)
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "account_not_closing") {
-			t.Errorf("THE POINT: the cancel of %s answered %d %s, want account_not_closing", uid, w.Code, w.Body.String())
+		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"error":"account_deleting"`) || !strings.Contains(w.Body.String(), "can no longer be reactivated") {
+			t.Errorf("THE POINT: the cancel of %s answered %d %s, want account_deleting", uid, w.Code, w.Body.String())
 		}
 		if status, _ := suspension_row(uid); status != "closing" {
 			t.Errorf("THE POINT: the refused cancel left %s %q, want closing", uid, status)
 		}
+	}
+	if refusal := closure_cancel("u-active"); refusal == nil || refusal.Key != "errors.account_not_closing" || refusal.Status != http.StatusBadRequest {
+		t.Errorf("THE POINT: the cancel of an account no longer closing answered %+v, want account_not_closing", refusal)
 	}
 	if purge := user_purge("u-claimed"); purge != due {
 		t.Errorf("THE POINT: a claimed account shows its deletion date as %d, want %d", purge, due)
@@ -2138,6 +2144,144 @@ func TestClosureCancelRefusedOnceDue(t *testing.T) {
 		if found, _ := db_open("db/users.db").exists("select 1 from users where uid=?", uid); found {
 			t.Errorf("THE POINT: the purge did not delete %s", uid)
 		}
+	}
+}
+
+// A cancel that panics leaves the account's closure free, for the purge's
+// claim, a suspension or another cancel to take.
+func TestClosureCancelPanicFreesTheHold(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-cancelling", "user", "closing", now()+3600)
+	// The reactivation's write is refused, which panics (DB.exec).
+	db_open("db/users.db").exec("create trigger refuse before update of status on users when old.uid='u-cancelling' begin select raise(abort, 'refused'); end")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+	c.Set("mochi_login", user_by_uid("u-cancelling"))
+	fault := func() (fault any) {
+		defer func() { fault = recover() }()
+		web_auth_close_cancel(c)
+		return nil
+	}()
+	if fault == nil {
+		t.Fatal("CONTROL: the cancel whose write is refused did not panic")
+	}
+	free := make(chan struct{})
+	go func() {
+		unlock := closure_holding("u-cancelling")
+		unlock()
+		close(free)
+	}()
+	select {
+	case <-free:
+	case <-time.After(2 * time.Second):
+		t.Fatal("THE POINT: a cancel that panicked left the account's closure held")
+	}
+}
+
+// A purge that panics costs that account alone: the pass goes on to the next
+// account due, which is purged, and the one that panicked stays claimed, for
+// the next pass to take again, its panic logged.
+func TestClosurePurgePanicMovesOn(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-panics", "user", "closing", now()-2)
+	suspension_account(t, 'q', "u-due", "user", "closing", now()-1)
+	// Deleting u-panics' entity is refused, and the purge does not take that
+	// write's error, so it panics (DB.exec).
+	db_open("db/users.db").exec("create trigger refuse before delete on entities when old.user='u-panics' begin select raise(abort, 'refused'); end")
+	captured := log_captured(t)
+	func() {
+		defer func() {
+			if fault := recover(); fault != nil {
+				t.Fatalf("THE POINT: a purge that panicked ended the pass: %v", fault)
+			}
+		}()
+		closure_run_due(now())
+	}()
+	users := db_open("db/users.db")
+	if claimed, _ := users.exists("select 1 from users where uid='u-panics' and purge<0"); !claimed {
+		t.Fatal("CONTROL: the account whose purge panicked is not left claimed")
+	}
+	if !strings.Contains(strings.Join(captured.lines, "\n"), "Panic in account closure of u-panics") {
+		t.Errorf("CONTROL: the purge's panic was not logged: %v", captured.lines)
+	}
+	if found, _ := users.exists("select 1 from users where uid='u-due'"); found {
+		t.Error("THE POINT: the account after the one whose purge panicked was not purged")
+	}
+}
+
+// Activating an account the purge has claimed, which is being deleted, lifts
+// its suspension and resumes nothing: a block made while it was suspended is
+// not applied to it as it is deleted, and its Mochi sessions are not marked
+// to return to their rooms. A closing account not yet claimed is resumed.
+func TestActivatingAClaimedAccountResumesNothing(t *testing.T) {
+	alice, bob := create_activitypub_test_env(t)
+	users := db_open("db/users.db")
+	// The test's users table predates the purge timestamp a closing sets.
+	users.exec("alter table users add column purge integer not null default 0")
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, alice.UID)
+		xmpp_shown_lock.Unlock()
+	})
+	followers := db_user(alice, "user")
+	followers.exec("insert into followers (account, actor, inbox, created) values ('f1', ?, ?, 1)", bob.id, bob.inbox)
+	users.exec("update users set status='closing', purge=?, suspended=1 where uid=?", 1-now(), alice.UID)
+	if err := server_blocked_add(bob.id, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); !found {
+		t.Fatal("CONTROL: the block reached a suspended user")
+	}
+
+	user_activate(alice.UID)
+	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); !found {
+		t.Error("THE POINT: activating an account the purge has claimed applied a block to it")
+	}
+	if user_suspended(alice.UID) {
+		t.Error("activating an account the purge has claimed left it suspended")
+	}
+	xmpp_shown_lock.Lock()
+	returning := xmpp_returning[alice.UID]
+	xmpp_shown_lock.Unlock()
+	if returning {
+		t.Error("THE POINT: activating an account the purge has claimed marked its Mochi sessions to return to their rooms")
+	}
+
+	users.exec("update users set purge=?, suspended=1 where uid=?", now()+3600, alice.UID)
+	user_activate(alice.UID)
+	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); found {
+		t.Error("CONTROL: activating a closing account not yet claimed did not apply the block")
+	}
+}
+
+// Deleting a user drops the mark an activation left while they were still
+// closing, for their Mochi sessions to return to their rooms once they are
+// not quiet, which they never are now.
+func TestUserDeleteDropsTheReturningMark(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-marked", "user", "closing", now()+3600)
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, "u-marked")
+		xmpp_shown_lock.Unlock()
+	})
+	user_suspend("u-marked")
+	user_activate("u-marked")
+	xmpp_shown_lock.Lock()
+	marked := xmpp_returning["u-marked"]
+	xmpp_shown_lock.Unlock()
+	if !marked {
+		t.Fatal("CONTROL: activating a closing user did not mark their return")
+	}
+	if _, err := user_delete("u-marked"); err != nil {
+		t.Fatal(err)
+	}
+	xmpp_shown_lock.Lock()
+	_, left := xmpp_returning["u-marked"]
+	xmpp_shown_lock.Unlock()
+	if left {
+		t.Error("THE POINT: a deleted user's mark to return to their rooms was kept")
 	}
 }
 

@@ -1704,52 +1704,45 @@ func TestMatrixGapHeld(t *testing.T) {
 	}
 }
 
-// TestMatrixGapRejectsOutlier: a prev event held already as an outlier, kept
-// through an auth chain where its own auth events allow it, filled in by a
-// gap at which the state does not allow it, is rejected there: the state
-// after it, which the events following it are taken on, is the state at it.
-func TestMatrixGapRejectsOutlier(t *testing.T) {
+// TestMatrixGapKeepsHeldVerdict: a prev event held already as an outlier
+// keeps the verdict its auth events gave it when a gap fills it in, whatever
+// the state its origin answers there: the room's power levels, held as an
+// outlier since the join, filled in with a state of the create event alone,
+// which would not allow them, are not rejected, so the events citing them
+// are still taken.
+func TestMatrixGapKeepsHeldVerdict(t *testing.T) {
 	alice, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
-	room := r.room("Outliers", "invite")
-	bob, carol := r.user("bob"), r.user("carol")
+	room := r.room("Held", "invite")
 	matrix_join(t, r, alice, room)
-	invite := r.event(room, bob, spec.MRoomMember, &carol, map[string]any{"membership": "invite"})
-	join := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
-	r.push(t, "carol", invite, join)
 	r.lock.Lock()
-	joined := maps.Clone(r.state[room])
+	power := r.state[room][rooms_key(spec.MRoomPowerLevels, "")]
+	create := r.state[room][rooms_key(spec.MRoomCreate, "")]
+	// The origin answers the state at the power levels with the create
+	// event alone.
+	r.before[power] = map[string]string{rooms_key(spec.MRoomCreate, ""): create}
 	r.lock.Unlock()
-	ban := r.event(room, bob, spec.MRoomMember, &carol, map[string]any{"membership": "ban"})
-	r.push(t, "ban", ban)
-
-	// Carol renames herself after her ban, naming her join among its auth
-	// events; an event naming the rename among its own brings the rename in
-	// with its auth chain.
-	r.lock.Lock()
-	rename := r.build(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join", "displayname": "Caroline"}, []string{ban.EventID()}, joined)
-	r.events[rename.EventID()], r.before[rename.EventID()] = rename, maps.Clone(r.state[room])
-	after := r.forge(room, carol, "after the rename", []string{rename.EventID()}, []string{joined[rooms_key(spec.MRoomCreate, "")], joined[rooms_key(spec.MRoomPowerLevels, "")], rename.EventID()})
-	r.events[after.EventID()] = after
-	r.lock.Unlock()
-	if _, err := rooms_auth(t.Context(), "example.com", r.name, r.version, after); err != nil {
-		t.Fatal(err)
-	}
-	if rooms_event(rename.EventID()) == nil || rooms_rejected(rename.EventID()) || rooms_point(rename.EventID()) {
-		t.Fatal("CONTROL: the rename is not held as an outlier its auth events allow")
+	if rooms_event(power) == nil || rooms_rejected(power) || rooms_point(power) {
+		t.Fatal("CONTROL: the power levels are not held as an outlier their auth events allow")
 	}
 
-	if err := rooms_gap(t.Context(), "example.com", r.name, r.version, room, rename.EventID()); err != nil {
+	if err := rooms_gap(t.Context(), "example.com", r.name, r.version, room, power); err != nil {
 		t.Fatal(err)
 	}
-	if !rooms_point(rename.EventID()) {
-		t.Fatal("CONTROL: the gap did not give the rename the state at it")
+	if !rooms_point(power) {
+		t.Fatal("CONTROL: the gap did not give the power levels a state")
 	}
-	if !rooms_rejected(rename.EventID()) {
-		t.Error("THE POINT: a gap's event the state at it does not allow, held before as an outlier, is not rejected")
+	if rooms_rejected(power) {
+		t.Error("THE POINT: the room's power levels, held since the join, were rejected on the state their origin answered at them")
 	}
-	if state, _ := rooms_after(rename.EventID()); state[rooms_key(spec.MRoomMember, carol)] != ban.EventID() {
-		t.Errorf("THE POINT: carol's membership after the rename is %s, want her ban %s", state[rooms_key(spec.MRoomMember, carol)], ban.EventID())
+	bob := r.user("bob")
+	later := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after"})
+	auth, err := rooms_auth(t.Context(), "example.com", r.name, r.version, later)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rooms_authorised(later, auth); err != nil {
+		t.Errorf("THE POINT: an event citing the power levels is refused: %v", err)
 	}
 }
 

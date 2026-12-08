@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -138,11 +139,8 @@ func web_auth_close_cancel(c *gin.Context) {
 		return
 	}
 
-	unlock := closure_holding(u.UID)
-	cancelled := closure_cancel(u.UID)
-	unlock()
-	if !cancelled {
-		respond_error(c, http.StatusBadRequest, "account_not_closing", "errors.account_not_closing", nil)
+	if refusal := closure_cancel(u.UID); refusal != nil {
+		respond_error(c, refusal.Status, strings.TrimPrefix(refusal.Key, "errors."), refusal.Key, nil)
 		return
 	}
 
@@ -151,14 +149,19 @@ func web_auth_close_cancel(c *gin.Context) {
 }
 
 // closure_cancel reactivates a closing account, with its closure held
-// (closure_holding), and reports whether it did: not for one whose purge has
-// come, or that the purge has claimed (closure_claim), which is being
-// deleted.
-func closure_cancel(uid string) bool {
+// (closure_holding), and answers why it did not where it did not: the
+// account is no longer closing, or its purge has come or has claimed it
+// (closure_claim), and it is being deleted.
+func closure_cancel(uid string) *Refusal {
+	unlock := closure_holding(uid)
+	defer unlock()
 	db := db_open("db/users.db")
 	t := now()
-	if due, _ := db.exists("select 1 from users where uid=? and status='closing' and purge>?", uid, t); !due {
-		return false
+	if closing, _ := db.exists("select 1 from users where uid=? and status='closing'", uid); !closing {
+		return refuse(http.StatusBadRequest, "errors.account_not_closing", nil)
+	}
+	if due, _ := db.exists("select 1 from users where uid=? and purge>?", uid, t); !due {
+		return refuse(http.StatusConflict, "errors.account_deleting", nil)
 	}
 	// Mochi's own sessions return to their rooms once the user is shown,
 	// marked before the account is active, so a telling in between does not
@@ -175,7 +178,7 @@ func closure_cancel(uid string) bool {
 	if user := user_by_uid(uid); user != nil && user.Status == "active" {
 		linked_resume_user(user)
 	}
-	return true
+	return nil
 }
 
 // user_purge returns the purge timestamp for a user (0 if not closing), its
@@ -212,8 +215,11 @@ const closure_due = "status='closing' and (purge<0 or (purge>0 and purge<=?))"
 
 // closure_run_due purges every account whose purge timestamp has passed,
 // whether or not an administrator has it suspended. An account whose purge
-// fails is logged and passed over until the next pass. The one cross-host
-// effect is each entity's directory tombstone, idempotent on receivers.
+// fails, or panics, is logged and passed over until the next pass: each is
+// guarded on its own, as one that panics stays claimed, listed again by every
+// pass, and would otherwise keep those after it from being purged. The one
+// cross-host effect is each entity's directory tombstone, idempotent on
+// receivers.
 func closure_run_due(t int64) {
 	db := db_open("db/users.db")
 	rows, err := db.rows("select uid from users where "+closure_due, t)
@@ -223,20 +229,31 @@ func closure_run_due(t int64) {
 	}
 	for _, row := range rows {
 		uid, _ := row["uid"].(string)
-		if uid == "" || !closure_claim(uid, t) {
+		if uid == "" {
 			continue
 		}
-		// user_delete broadcasts each entity's directory tombstone before
-		// removing the account: the tombstone is signed by the entity, whose
-		// key the delete is about to destroy, so the order matters.
-		target, err := user_delete(uid)
-		if err != nil {
-			warn("Account closure purge failed for %q: %v", uid, err)
-			continue
-		}
-		audit_user_deleted("closure", target)
+		guard("account closure of "+uid, nil, func() {
+			closure_listed(uid)
+			if !closure_claim(uid, t) {
+				return
+			}
+			// user_delete broadcasts each entity's directory tombstone before
+			// removing the account: the tombstone is signed by the entity,
+			// whose key the delete is about to destroy, so the order matters.
+			target, err := user_delete(uid)
+			if err != nil {
+				warn("Account closure purge failed for %q: %v", uid, err)
+				return
+			}
+			audit_user_deleted("closure", target)
+		})
 	}
 }
+
+// closure_listed runs for each account a purge pass has listed due, before
+// the pass claims it. It does nothing; a test cancels the closure there, as a
+// cancel landing between the listing and the claim would.
+var closure_listed = func(uid string) {}
 
 // closure_claim takes a listed account for the purge with its closure held
 // (closure_holding), and reports whether it is still due, so a cancel landing

@@ -359,7 +359,7 @@ func handles_demoted(uid string) {
 // handle whose holder has a Bluesky account on it: the one case in which a
 // certificate for a name under a wildcard domain is requested on demand.
 func handle_host_answers(host string) bool {
-	_, row := atproto_host_account(host)
+	_, row := atproto_host_holder(host)
 	return row != nil
 }
 

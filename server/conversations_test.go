@@ -1074,7 +1074,8 @@ func TestLinkedSaveKeepsOthers(t *testing.T) {
 
 // TestLinkedInbound: what a session hears goes to the app the user's chat
 // service resolves to, as one call with the account, the network and the
-// events; another app declaring linked/receive hears nothing of it.
+// events; another app declaring linked/receive hears nothing of it. What
+// comes for a suspended user goes to it too; for a closing one, nothing.
 func TestLinkedInbound(t *testing.T) {
 	alice := create_linked_test_env(t)
 	var calls []Map
@@ -1106,12 +1107,24 @@ func TestLinkedInbound(t *testing.T) {
 	if len(calls) != 1 || calls[0]["account"] != "x1" || calls[0]["network"] != "xmpp" || len(calls[0]["events"].([]any)) != 2 {
 		t.Errorf("calls = %v", calls)
 	}
+	// A suspended user is handed what was heard for them before the
+	// suspension ended their sessions, queued or waiting for its key.
+	users := db_open("db/users.db")
+	users.exec("update users set suspended=1 where uid=?", alice.UID)
+	if !user_quiet_now(alice.UID) {
+		t.Fatal("CONTROL: a suspended user is not quiet")
+	}
+	linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "queued"}})
+	if len(calls) != 2 {
+		t.Errorf("THE POINT: what was heard for a user before their suspension was dropped: %v", calls)
+	}
 	// A user closing their account is handed nothing, though the session
 	// hearing it holds the user as active, as it was when it began.
-	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
+	users.exec("update users set suspended=0, status='closing' where uid=?", alice.UID)
+	handed := len(calls)
 	linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "after"}})
-	if len(calls) != 1 {
-		t.Errorf("THE POINT: a closing user held as active by a session was handed what it heard: %v", calls)
+	if len(calls) != handed {
+		t.Errorf("THE POINT: a closing user held as active by a session was handed what it heard: %v", calls[handed:])
 	}
 }
 

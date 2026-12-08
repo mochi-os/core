@@ -1015,6 +1015,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_53.directory", versioning_schema(directory))
 	db_upgrade_54()
 	check("db_upgrade_54.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_55()
+	check("db_upgrade_55.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1226,6 +1228,41 @@ func TestSchema54GivesTheStreamItsHosts(t *testing.T) {
 	check()
 	db_upgrade_54()
 	check()
+}
+
+// TestSchema55IndexesTheStreamByHostAndTime: schema 55 indexes the update
+// stream by host and time, as a new install's stream is, and the budget's
+// count of a host's recent events reads that index alone; run again it
+// changes nothing.
+func TestSchema55IndexesTheStreamByHostAndTime(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table firehose (sequence integer not null primary key autoincrement, did text not null, kind text not null, body blob not null, created integer not null, host text not null default '')")
+	networks.exec("create index firehose_host on firehose(host, sequence)")
+	networks.exec("create index firehose_created on firehose(created)")
+	for range 2 {
+		db_upgrade_55()
+		if !versioning_has(networks, "firehose_host_created") {
+			t.Fatal("THE POINT: the stream is not indexed by host and time")
+		}
+	}
+	// A new install lays the same.
+	fresh := db_open("db/fresh.db")
+	atproto_tables(fresh)
+	if !versioning_has(fresh, "firehose_host_created") {
+		t.Error("THE POINT: a new install's stream is not indexed by host and time")
+	}
+	rows, err := networks.rows("explain query plan select count(*) as n from firehose where host=? and created>?", "example.com", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := ""
+	for _, row := range rows {
+		plan += row_string(row, "detail") + "\n"
+	}
+	if !strings.Contains(plan, "COVERING INDEX firehose_host_created") {
+		t.Errorf("THE POINT: a host's recent events are counted by %q, not the host and time index alone", plan)
+	}
 }
 
 // TestUpgradeFileSurvivesAPanickingStep: a step that panics is a failed step:

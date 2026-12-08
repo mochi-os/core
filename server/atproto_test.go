@@ -519,7 +519,8 @@ func TestAtprotoAccount(t *testing.T) {
 // answers by its handle as by its identifier, as one this server does not
 // hold, and its handle resolves neither at its host nor through
 // resolveHandle; nor does a domain the user runs whose account took the
-// domain itself as its handle. While the user is active each answers.
+// domain itself as its handle. While the user is active each answers. The
+// handle host keeps its certificate either way.
 func TestAtprotoQuietByHandle(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
@@ -554,8 +555,19 @@ func TestAtprotoQuietByHandle(t *testing.T) {
 			t.Errorf("CONTROL: %s at %s while active = %d %.200q", r.path, r.host, w.Code, w.Body.String())
 		}
 	}
+	certified := func() bool {
+		return handle_host_answers("alice.example.com") && atproto_handle_base("alice.example.com") == "example.com"
+	}
+	if !certified() {
+		t.Error("CONTROL: the handle host's certificate is not asked for while active")
+	}
 
 	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
+	// The handle host keeps its certificate, good when the user returns,
+	// though nothing is answered at it meanwhile.
+	if !certified() {
+		t.Error("THE POINT: the handle host's certificate is not asked for while the user is closing")
+	}
 	for _, read := range reads {
 		here := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.name))
 		absent := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.unknown))

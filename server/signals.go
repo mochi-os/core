@@ -342,7 +342,22 @@ func signals_share(h *matrix_hosted, shared bool) {
 		hidden = 1
 	}
 	networks_database().exec("insert into presence (account, hidden) values (?, ?) on conflict(account) do update set hidden=excluded.hidden", h.id, hidden)
-	signals_presence(h, signals_changed)
+	signals_presence_told(h, signals_changed)
+}
+
+// signals_presence_told tells a hosted account's rooms its presence
+// (signals_presence) in turn with the user's other tellings to Matrix
+// (presence_tell).
+func signals_presence_told(h *matrix_hosted, when int) {
+	presence_tell(h.user.UID, "signals", func() {
+		// The account as it stands when its turn comes: one removed
+		// meanwhile is not told of, as its presence was forgotten with it
+		// (clients_forget) for the next account at the address.
+		if current := matrix_hosted_of(h.user, account_hosted_get(h.user, h.id)); current == nil || current.address != h.address {
+			return
+		}
+		signals_presence(h, when)
+	})
 }
 
 // When signals_presence tells: when what is shown changes, with the account's

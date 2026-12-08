@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -48,15 +49,17 @@ import (
 // built with the same library, its key, and the federation endpoints the
 // engine calls, recording what it is sent.
 type matrix_remote struct {
-	t        *testing.T
-	server   *httptest.Server
-	name     spec.ServerName
-	key      gomatrixserverlib.KeyID
-	private  ed25519.PrivateKey
-	public   ed25519.PublicKey
-	version  gomatrixserverlib.IRoomVersion
-	lock     sync.Mutex
-	events   map[string]gomatrixserverlib.PDU
+	t       *testing.T
+	server  *httptest.Server
+	name    spec.ServerName
+	key     gomatrixserverlib.KeyID
+	private ed25519.PrivateKey
+	public  ed25519.PublicKey
+	version gomatrixserverlib.IRoomVersion
+	lock    sync.Mutex
+	events  map[string]gomatrixserverlib.PDU
+	// The time, in milliseconds, of the last event it built.
+	built    atomic.Int64
 	before   map[string]map[string]string
 	state    map[string]map[string]string
 	edge     map[string][]string
@@ -163,7 +166,20 @@ func (r *matrix_remote) build(room string, sender string, kind string, key *stri
 	if err := builder.AddAuthEvents(provider); err != nil {
 		r.t.Fatal(err)
 	}
-	event, err := builder.Build(time.Now(), r.name, r.key, r.private)
+	// Each event a millisecond past the last at least, so two rooms made
+	// alike in one millisecond, whose create events would be one event and
+	// one room in a version naming a room by its create event, are two.
+	when := time.Now().UnixMilli()
+	for {
+		last := r.built.Load()
+		if when <= last {
+			when = last + 1
+		}
+		if r.built.CompareAndSwap(last, when) {
+			break
+		}
+	}
+	event, err := builder.Build(time.UnixMilli(when), r.name, r.key, r.private)
 	if err != nil {
 		r.t.Fatal(err)
 	}

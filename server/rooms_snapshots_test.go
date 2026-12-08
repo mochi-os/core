@@ -709,6 +709,9 @@ func TestRoomsWakeAfterSettle(t *testing.T) {
 		_, done := clients_waiter(me)
 		defer done()
 		step()
+		// The presence a join tells goes on after it (presence_tell), and
+		// wakes the sync as it is told: within the step that made it.
+		presence_settle()
 		federation_workers_drain()
 		lock.Lock()
 		defer lock.Unlock()

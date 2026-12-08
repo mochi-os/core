@@ -563,8 +563,10 @@ func TestXMPPRosterAPI(t *testing.T) {
 // any stanza of its being taken is done with; its messages, and its requests
 // of others, are refused; its presence goes nowhere; publishing and removing
 // a contact are refused; and the requests its own account and the server
-// answer are answered. Once the closing is cancelled, its presence is not
-// sent for it, and its next presence goes out as any does.
+// answer are answered, but for an upload slot. Once the closing is
+// cancelled, the last presence the client sent, while closing too, is shown
+// again, a message to the account finds it, and its next presence goes out
+// as any does.
 func TestXMPPClientQuietWhileClosing(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	fake := env.apps(t)
@@ -578,6 +580,8 @@ func TestXMPPClientQuietWhileClosing(t *testing.T) {
 	b.expect(t, "CONTROL: alice's client available to bob", "<presence", from)
 	a.send(t, `<message xmlns="jabber:client" to="bob@example.com" type="chat" id="q1"><body>Before closing</body></message>`)
 	b.expect(t, "CONTROL: before closing, alice's message reaches bob", "Before closing")
+	a.send(t, `<iq xmlns="jabber:client" type="get" id="q0" to="example.com"><request xmlns="urn:xmpp:http:upload:0" filename="a.png" size="10" content-type="image/png"/></iq>`)
+	a.expect(t, "CONTROL: before closing, an upload slot given", `id="q0"`, `type="result"`, "<slot")
 
 	// The test holds the client's hold, as the closing does while it tells
 	// the contacts: a stanza the client sends meanwhile waits for it.
@@ -625,7 +629,7 @@ func TestXMPPClientQuietWhileClosing(t *testing.T) {
 	a.send(t, `<iq xmlns="jabber:client" type="get" id="q5" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
 	a.expect(t, "CONTROL: the server's ping answered", `id="q5"`, `type="result"`)
 	a.send(t, `<iq xmlns="jabber:client" type="get" id="q6" to="example.com"><request xmlns="urn:xmpp:http:upload:0" filename="a.png" size="10" content-type="image/png"/></iq>`)
-	a.expect(t, "THE POINT: an upload slot refused", `id="q6"`, `type="error"`)
+	a.expect(t, "THE POINT: an upload slot refused", `id="q6"`, `type="error"`, "<not-allowed")
 	a.send(t, `<iq xmlns="jabber:client" type="get" id="q7" to="bob@example.com"><vCard xmlns="vcard-temp"/></iq>`)
 	a.expect(t, "THE POINT: a request of someone else refused", `id="q7"`, `type="error"`, "<forbidden")
 	a.send(t, `<iq xmlns="jabber:client" type="result" id="q11" to="`+b.full.String()+`"/>`)
@@ -643,17 +647,11 @@ func TestXMPPClientQuietWhileClosing(t *testing.T) {
 	a.send(t, `<iq xmlns="jabber:client" type="set" id="q10"><query xmlns="jabber:iq:roster"><item jid="bob@example.com" name="Robert"/></query></iq>`)
 	a.expect(t, "CONTROL: renaming a contact answered", `id="q10"`, `type="result"`)
 
-	// Cancelled, the client's presence is its own to send again.
-	shown := func() int {
-		count := 0
-		for _, text := range b.heard("<presence", from) {
-			if !strings.Contains(text, `type="unavailable"`) {
-				count++
-			}
-		}
-		return count
-	}
-	before := shown()
+	// Cancelled, the client is shown again with the last presence it sent,
+	// as one that stays connected, or is resumed, need send none; a message
+	// to the account finds it; and its presence is its own to send again.
+	b.send(t, `<message xmlns="jabber:client" to="alice@example.com" type="chat" id="q12"><body>While closing</body></message>`)
+	a.silent(t, "CONTROL: while closing, a message to the account reached the client", "While closing")
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
@@ -662,12 +660,259 @@ func TestXMPPClientQuietWhileClosing(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("cancel = %d %s", w.Code, w.Body.String())
 	}
-	time.Sleep(300 * time.Millisecond)
-	if shown() != before {
-		t.Error("cancelling the closure sent the client's presence for it")
-	}
+	b.expect(t, "THE POINT: after cancelling, the client's last presence, sent while closing, reaches bob", "<presence", from, "Still here")
+	b.silent(t, "THE POINT: after cancelling, presence sent only to bob while closing was shown to him", "Directed")
+	b.send(t, `<message xmlns="jabber:client" to="alice@example.com" type="chat" id="q13"><body>After cancelling</body></message>`)
+	a.expect(t, "THE POINT: after cancelling, a message to the account reaches the client", "After cancelling")
 	a.send(t, `<presence xmlns="jabber:client"><status>Back</status></presence>`)
 	b.expect(t, "CONTROL: after cancelling, the client's next presence reaches bob", "<presence", from, "Back")
+}
+
+// TestXMPPClosureCancelledAsItCloses: a cancel landing while the account is
+// being closed waits for the closing to be done with, so the user ends
+// active with their client shown, not active with the closing's quieting
+// carried on after the cancel.
+func TestXMPPClosureCancelledAsItCloses(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.alice, "bob@example.com")
+	fake.allow(env.bob, "alice@example.com")
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	env.both()
+	a, b := env.pair(t)
+	from := `from="` + a.full.String() + `"`
+	b.expect(t, "CONTROL: alice's client available to bob", "<presence", from)
+	a.send(t, `<presence xmlns="jabber:client"><status>Before</status></presence>`)
+	b.expect(t, "CONTROL: alice's presence reaches bob", "<presence", from, "Before")
+
+	// The test holds the client's hold, so the closing waits as it quiets
+	// the client, its status written.
+	r := xmpp_resource_get("alice@example.com", a.full.Resourcepart())
+	if r == nil {
+		t.Fatal("alice's client is not bound")
+	}
+	var held sync.Once
+	release := func() { held.Do(r.taking.Unlock) }
+	r.taking.Lock()
+	t.Cleanup(release)
+	closed := make(chan error, 1)
+	go func() {
+		_, err := user_close(env.alice, "")
+		closed <- err
+	}()
+	wait(t, "the account closing", func() bool { return user_quiet_now(env.alice.UID) })
+	cancelled := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+		c.Set("mochi_login", user_by_uid(env.alice.UID))
+		web_auth_close_cancel(c)
+		cancelled <- w.Code
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if !user_quiet_now(env.alice.UID) {
+		t.Error("THE POINT: the cancel took effect while the account was part way through closing")
+	}
+	release()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if code := <-cancelled; code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	if user_quiet_now(env.alice.UID) {
+		t.Fatal("CONTROL: the cancel left the account closing")
+	}
+	r.lock.Lock()
+	available := r.available
+	r.lock.Unlock()
+	if !available {
+		t.Error("THE POINT: the cancelled closing left the client unavailable")
+	}
+	wait(t, "THE POINT: the client's presence shown to bob again", func() bool { return len(b.heard("<presence", from, "Before")) > 1 })
+}
+
+// TestXMPPClientUnavailableWhileClosing: a client of a closing user that says
+// it is unavailable before the closing is cancelled is not shown again by the
+// cancel, whatever it sent before: the last it said was that it was gone.
+func TestXMPPClientUnavailableWhileClosing(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.alice, "bob@example.com")
+	fake.allow(env.bob, "alice@example.com")
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	env.both()
+	a, b := env.pair(t)
+	from := `from="` + a.full.String() + `"`
+	b.expect(t, "CONTROL: alice's client available to bob", "<presence", from)
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	b.expect(t, "CONTROL: closing tells bob alice's client is unavailable", "<presence", from, `type="unavailable"`)
+	a.send(t, `<presence xmlns="jabber:client"><status>Away now</status></presence>`)
+	a.send(t, `<presence xmlns="jabber:client" type="unavailable"/>`)
+	// Its stanzas are taken in turn: the answer to the ping is sent once the
+	// presence before it is taken.
+	a.send(t, `<iq xmlns="jabber:client" type="get" id="u1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	a.expect(t, "CONTROL: the ping after the presence answered", `id="u1"`, `type="result"`)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+	c.Set("mochi_login", user_by_uid(env.alice.UID))
+	web_auth_close_cancel(c)
+	if w.Code != 200 {
+		t.Fatalf("cancel = %d %s", w.Code, w.Body.String())
+	}
+	b.silent(t, "THE POINT: after cancelling, a client that said while closing it was unavailable was shown to bob", "<presence", from, "Away now")
+	r := xmpp_resource_get("alice@example.com", a.full.Resourcepart())
+	if r == nil {
+		t.Fatal("CONTROL: alice's client is no longer bound")
+	}
+	r.lock.Lock()
+	available := r.available
+	r.lock.Unlock()
+	if available {
+		t.Error("THE POINT: after cancelling, a client that said while closing it was unavailable is available")
+	}
+}
+
+// TestXMPPReappearEnded: a client that ends while the closing's cancel waits
+// for its hold is not shown again by the cancel: nothing would take the
+// presence away again.
+func TestXMPPReappearEnded(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.alice, "bob@example.com")
+	fake.allow(env.bob, "alice@example.com")
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	env.both()
+	a, b := env.pair(t)
+	from := `from="` + a.full.String() + `"`
+	b.expect(t, "CONTROL: alice's client available to bob", "<presence", from)
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	b.expect(t, "CONTROL: closing tells bob alice's client is unavailable", "<presence", from, `type="unavailable"`)
+	r := xmpp_resource_get("alice@example.com", a.full.Resourcepart())
+	if r == nil {
+		t.Fatal("alice's client is not bound")
+	}
+	told := len(b.heard("<presence", from))
+
+	// The cancel waits for the client's hold, which the test holds while the
+	// client ends.
+	var held sync.Once
+	release := func() { held.Do(r.taking.Unlock) }
+	r.taking.Lock()
+	t.Cleanup(release)
+	cancelled := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+		c.Set("mochi_login", user_by_uid(env.alice.UID))
+		web_auth_close_cancel(c)
+		cancelled <- w.Code
+	}()
+	wait(t, "CONTROL: the closing cancelled", func() bool { return !user_quiet_now(env.alice.UID) })
+	time.Sleep(200 * time.Millisecond)
+	r.end("")
+	release()
+	if code := <-cancelled; code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if heard := b.heard("<presence", from); len(heard) != told {
+		t.Errorf("THE POINT: the cancel told bob of a client that had ended: %v", heard[told:])
+	}
+	r.lock.Lock()
+	available := r.available
+	r.lock.Unlock()
+	if available {
+		t.Error("THE POINT: the cancel made a client that had ended available")
+	}
+}
+
+// TestXMPPUnavailableBeforeQuiet: a client that says it is unavailable once
+// its user is closing, before the closing has quieted it, is told gone as it
+// said, and not withheld to be shown again.
+func TestXMPPUnavailableBeforeQuiet(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.alice, "bob@example.com")
+	fake.allow(env.bob, "alice@example.com")
+	env.both()
+	a, b := env.pair(t)
+	from := `from="` + a.full.String() + `"`
+	b.expect(t, "CONTROL: alice's client available to bob", "<presence", from)
+	db_open("db/users.db").exec("update users set status='closing' where uid=?", env.alice.UID)
+	a.send(t, `<presence xmlns="jabber:client" type="unavailable"/>`)
+	a.send(t, `<iq xmlns="jabber:client" type="get" id="u1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	a.expect(t, "CONTROL: the ping after the presence answered", `id="u1"`, `type="result"`)
+	b.expect(t, "THE POINT: bob told alice's client is gone, as it said", "<presence", from, `type="unavailable"`)
+	xmpp_quiet(env.alice.UID)
+	r := xmpp_resource_get("alice@example.com", a.full.Resourcepart())
+	if r == nil {
+		t.Fatal("alice's client is not bound")
+	}
+	r.lock.Lock()
+	withheld := r.withheld
+	r.lock.Unlock()
+	if withheld {
+		t.Error("THE POINT: a client that said it was gone is withheld, to be shown again")
+	}
+}
+
+// TestXMPPProbesQuiet: a hosted account's asking its contacts for their
+// presence stops once its user is quiet, read as it asks, as an arriving
+// client's asking, set going by presence taken before the closing, would
+// otherwise go on after it.
+func TestXMPPProbesQuiet(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	xmpp_roster_save(a, &xmpp_item{address: "carol@remote.test", subscription: "to", listed: true})
+	probes := func() int { return len(remote.heard(`type="probe"`, `to="carol@remote.test"`)) }
+
+	xmpp_probes(a, nil)
+	wait(t, "CONTROL: carol's server asked for her presence", func() bool { return probes() == 1 })
+	db_open("db/users.db").exec("update users set status='closing' where uid=?", env.alice.UID)
+	xmpp_probes(a, nil)
+	time.Sleep(300 * time.Millisecond)
+	if probes() != 1 {
+		t.Errorf("THE POINT: a closing user asked carol's server for her presence: %d probes", probes())
+	}
+}
+
+// TestXMPPShareInTurn: a hosted XMPP account's showing of the user's
+// presence, changed by an app, is told in turn with the other tellings of
+// the user's presence to XMPP, so the last to run reads what the state came
+// to.
+func TestXMPPShareInTurn(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	b := env.bob_online(t)
+	xmpp_roster_save(&xmpp_account{user: env.alice, id: "x1"}, &xmpp_item{address: "bob@example.com", subscription: "from", listed: true})
+	xmpp_roster_save(&xmpp_account{user: env.bob, id: "x2"}, &xmpp_item{address: "alice@example.com", subscription: "to", listed: true})
+	presence_connect(env.alice.UID, "web1", "", "web", "")
+	t.Cleanup(func() { presence_disconnect(env.alice.UID, "web1") })
+	b.expect(t, "CONTROL: Mochi's own sessions shown to bob", "<presence", `from="alice@example.com/mochi"`)
+
+	// A telling of alice's presence to XMPP is under way.
+	value, _ := presence_order.LoadOrStore(env.alice.UID+" chat", &sync.Mutex{})
+	telling := value.(*sync.Mutex)
+	var held sync.Once
+	release := func() { held.Do(telling.Unlock) }
+	telling.Lock()
+	t.Cleanup(release)
+	xmpp_hosted_share(&xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}, false)
+	b.silent(t, "THE POINT: the sharing changed was told while another telling was under way", `from="alice@example.com/mochi"`, `type="unavailable"`)
+	release()
+	b.expect(t, "CONTROL: the sharing changed told once the other is done", "<presence", `from="alice@example.com/mochi"`, `type="unavailable"`)
 }
 
 // mustjid parses an address known to be good.

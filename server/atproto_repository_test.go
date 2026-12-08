@@ -83,7 +83,7 @@ func repository_test_events(t *testing.T, after int64) []*events.XRPCStreamEvent
 	t.Helper()
 	var out []*events.XRPCStreamEvent
 	for {
-		rows := stream_after(after, 100)
+		rows := stream_kept(after)
 		if len(rows) == 0 {
 			return out
 		}
@@ -564,7 +564,7 @@ func TestAtprotoDrainRecovers(t *testing.T) {
 	closed := make(chan struct{})
 	close(closed)
 	stream_lock.Lock()
-	stream_subscribers[closed] = true
+	stream_subscribers[closed] = "example.com"
 	stream_lock.Unlock()
 	atproto_drain(ctx)
 	stream_lock.Lock()

@@ -1683,7 +1683,7 @@ func TestXrpcActivationPastServerBudget(t *testing.T) {
 	other := "did:plc:" + strings.Repeat("o", 24)
 	spent, _ := atproto_budget_spent(did)
 	for range spent + 20 {
-		stream_append(other, "#account", map[string]any{"did": other, "active": true})
+		stream_append(other, "example.com", "#account", map[string]any{"did": other, "active": true})
 	}
 	used, _ := atproto_budget_used()
 	atproto_budget_hour = used
@@ -1740,7 +1740,7 @@ func TestAtprotoAccountEventsBudgeted(t *testing.T) {
 	ctx := context.Background()
 	other := "did:plc:" + strings.Repeat("o", 24)
 	for range 40 {
-		stream_append(other, "#account", map[string]any{"did": other, "active": true})
+		stream_append(other, "example.com", "#account", map[string]any{"did": other, "active": true})
 	}
 	used, _ := atproto_budget_used()
 	atproto_budget_hour = used

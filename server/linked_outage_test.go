@@ -189,10 +189,13 @@ func TestLinkedSessionsFollowSuspension(t *testing.T) {
 }
 
 // TestLinkedSessionsAfterClosureCancelled: closing ends the user's linked
-// accounts' sessions, and cancelling the closure starts them again, each
-// holding the user as active so that what it hears reaches the apps; resuming
-// an account with a session running starts no second beside it; and a cancel
-// that finds the account no longer closing starts none.
+// accounts' sessions, and nothing starts one while the user is closing - a
+// restart, a restore's settling, or signing in with the account - as what
+// it heard would be dropped while its position moved past it; cancelling the
+// closure starts them again, each holding the user as active so that what it
+// hears reaches the apps; resuming an account with a session running starts
+// no second beside it; and a cancel that finds the account no longer closing
+// starts none.
 func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	saved := networks_development
 	t.Cleanup(func() { networks_development = saved })
@@ -235,8 +238,20 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	if _, err := user_close(alice, ""); err != nil {
 		t.Fatal(err)
 	}
+	linked_resume()
 	if session() != nil {
-		t.Fatal("CONTROL: a closing user's linked account had a session before the cancel")
+		t.Fatal("CONTROL: a restart started a session for a closing user's linked account")
+	}
+	// Made active by a restore's settling, as read before the closing, or
+	// signing in with the account, which renews its link.
+	linked_resume_user(alice)
+	if session() != nil {
+		t.Error("THE POINT: resuming a closing user's linked accounts started a session")
+	}
+	host := fake_host(server)
+	linked_store(user_by_uid(alice.UID), "mastodon", &linked_profile{ID: "https://" + host + "/@alice", Address: "@alice@" + host, Name: "Alice", Server: host}, map[string]any{"token": "tok", "account": "a1", "refreshed": now()})
+	if session() != nil {
+		t.Error("THE POINT: signing in with a closing user's linked account started its session")
 	}
 	// A cancel whose request read the account as closing, which is now being
 	// restored, changes nothing.
@@ -288,6 +303,95 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	linked_resume_user(user_by_uid(alice.UID))
 	if session() != again {
 		t.Error("THE POINT: resuming started a second session for an account with one running")
+	}
+}
+
+// TestLinkedMatrixOfflineAsSessionEnds: a linked Matrix account's session
+// ended as its user closes their account, or is suspended, tells the
+// account's server they are offline, though the ending cancels the session's
+// own requests, the telling of the closing's among them.
+func TestLinkedMatrixOfflineAsSessionEnds(t *testing.T) {
+	saved := networks_development
+	t.Cleanup(func() { networks_development = saved })
+	networks_development = true
+	alice := create_linked_test_env(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	db_open("db/sessions.db").exec("create table if not exists seen (user text not null primary key, time integer not null)")
+	connections := presence_connections
+	presence_connections = map[string]map[string]*presence_connection{}
+	t.Cleanup(func() {
+		presence_settle()
+		presence_connections = connections
+	})
+	linked_test_set(t, &matrix_sync_timeout, 200*time.Millisecond)
+	// The presence the server keeps, by status: each is answered a moment
+	// after it comes, and kept only where its client still waits for the
+	// answer, as one cancelled tells the server nothing it acts on.
+	var lock sync.Mutex
+	kept := map[string]int{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /_matrix/client/v3/sync", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		answer(w, 200, map[string]any{"next_batch": "s1"})
+	})
+	mux.HandleFunc("PUT /_matrix/client/v3/presence/{user}/status", func(w http.ResponseWriter, r *http.Request) {
+		body := json_body(r)
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		lock.Lock()
+		kept[as_string(body["presence"])]++
+		lock.Unlock()
+		answer(w, 200, map[string]any{})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	host := fake_host(server)
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m1', 'matrix', 'Alice', ?, ?, 1, 1, 1)", "@alice:"+host, json_encode(map[string]any{"id": "@alice:" + host, "server": host, "base": server.URL, "token": "mt1"}))
+	count := func(status string) int {
+		lock.Lock()
+		defer lock.Unlock()
+		return kept[status]
+	}
+	cancel := func() {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+		c.Set("mochi_login", user_by_uid(alice.UID))
+		web_auth_close_cancel(c)
+		if w.Code != 200 {
+			t.Fatalf("cancel = %d %s", w.Code, w.Body.String())
+		}
+	}
+
+	presence_connect(alice.UID, "w1", "", "web", "")
+	linked_start(linked_get(alice, "m1"))
+	wait(t, "CONTROL: the user shown online", func() bool { return count("online") > 0 })
+	// An ending told for a user active again by then shows them nothing.
+	matrix_offline(linked_get(alice, "m1"))
+	if count("offline") != 0 {
+		t.Errorf("THE POINT: the account's server kept %d offline presence for an active user", count("offline"))
+	}
+	if _, err := user_close(alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	if count("offline") != 1 {
+		t.Errorf("THE POINT: the account's server kept %d offline presence as the user closed, want 1", count("offline"))
+	}
+
+	cancel()
+	wait(t, "CONTROL: the user shown online again", func() bool { return count("online") > 1 })
+	user_suspend(alice.UID)
+	if count("offline") != 2 {
+		t.Errorf("THE POINT: the account's server kept %d offline presence in all as the user was suspended, want 2", count("offline"))
 	}
 }
 

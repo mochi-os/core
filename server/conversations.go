@@ -163,36 +163,40 @@ func presence_ordered(key string, f func()) {
 	f()
 }
 
+// presence_tell runs a telling of a user's presence to a network, Matrix
+// ("signals") or XMPP ("chat"), on a goroutine of its own, ordered with the
+// others for the same user and network (presence_ordered). The caller does
+// not wait for it: a telling hands the apps what it told, and an app may
+// answer with something that tells again, which would wait on the telling
+// it is part of. Each reads rooms' snapshots, so each is guarded: nothing
+// above them would recover a panic, and one would end the server.
+func presence_tell(uid string, network string, f func()) {
+	presence_pending.Add(1)
+	go func() {
+		defer presence_pending.Done()
+		presence_ordered(uid+" "+network, func() {
+			guard("presence "+network, nil, f)
+		})
+	}()
+}
+
 // linked_presence_notify tells a user's sessions that their presence, or what
-// they share of it, may have changed. Each telling runs on a goroutine of its
-// own and reads rooms' snapshots, so each is guarded: nothing above them would
-// recover a panic, and one would end the server.
+// they share of it, may have changed.
 func linked_presence_notify(uid string) {
-	presence_pending.Add(2)
-	go func() {
-		defer presence_pending.Done()
-		presence_ordered(uid+" signals", func() {
-			guard("presence signals", nil, func() {
-				if presence_signals != nil {
-					presence_signals(uid)
-					return
-				}
-				signals_presence_notify(uid)
-			})
-		})
-	}()
-	go func() {
-		defer presence_pending.Done()
-		presence_ordered(uid+" chat", func() {
-			guard("presence chat", nil, func() {
-				if presence_chat != nil {
-					presence_chat(uid)
-					return
-				}
-				xmpp_mochi_update(uid)
-			})
-		})
-	}()
+	presence_tell(uid, "signals", func() {
+		if presence_signals != nil {
+			presence_signals(uid)
+			return
+		}
+		signals_presence_notify(uid)
+	})
+	presence_tell(uid, "chat", func() {
+		if presence_chat != nil {
+			presence_chat(uid)
+			return
+		}
+		xmpp_mochi_update(uid)
+	})
 	linked_lock.Lock()
 	defer linked_lock.Unlock()
 	prefix := uid + "/"
@@ -559,7 +563,7 @@ func api_account_room_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		if err != nil {
 			return hosted_failed(h, fn, err)
 		}
-		signals_presence(h, signals_always)
+		signals_presence_told(h, signals_always)
 		return sl_encode(map[string]any{"conversation": room, "room": len(people) > 1, "people": people}), nil
 	}
 	switch l.kind {
@@ -644,7 +648,7 @@ func api_account_room_join(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 			}
 			return hosted_failed(h, fn, err)
 		}
-		signals_presence(h, signals_always)
+		signals_presence_told(h, signals_always)
 		return sl_encode(map[string]any{"conversation": room, "name": ""}), nil
 	}
 	switch l.kind {

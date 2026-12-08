@@ -80,9 +80,11 @@ func atproto_tables(db *DB) {
 	db.exec("create table if not exists identities (did text not null primary key, account text not null, user text not null, created integer not null)")
 	// A relay resumes from the last sequence it read, so a number is never
 	// given twice: AUTOINCREMENT keeps the last one even when the replay
-	// window has emptied the table.
-	db.exec("create table if not exists firehose (sequence integer not null primary key autoincrement, did text not null, kind text not null, body blob not null, created integer not null)")
+	// window has emptied the table. Each event keeps the host its account is
+	// reached at, the one host it is sent through (atproto_subscribe).
+	db.exec("create table if not exists firehose (sequence integer not null primary key autoincrement, did text not null, kind text not null, body blob not null, created integer not null, host text not null default '')")
 	db.exec("create index if not exists firehose_created on firehose(created)")
+	db.exec("create index if not exists firehose_host on firehose(host, sequence)")
 }
 
 // atproto_firehose_rebuild moves an update stream table made before its
@@ -334,8 +336,8 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	// account is made all the same, and the hourly repair announces it once
 	// the relay is found not to hold it (atproto_repair).
 	if held, refused := atproto_budget_reserve(did, 2, false, true); refused == nil {
-		stream_append(did, "#identity", map[string]any{"did": did, "handle": address})
-		stream_append(did, "#account", map[string]any{"did": did, "active": true})
+		stream_append(did, domain, "#identity", map[string]any{"did": did, "handle": address})
+		stream_append(did, domain, "#account", map[string]any{"did": did, "active": true})
 		held()
 	} else {
 		info("Bluesky account %s made; the relays are told later, the budget spent for now", did)
@@ -437,7 +439,7 @@ func atproto_account_remove(user *User, id string) error {
 		if err := plc_tombstone(ctx, user, id, did, atproto_endpoint(domain), confirmed); err != nil {
 			return err
 		}
-		stream_append(did, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
+		stream_append(did, domain, "#account", map[string]any{"did": did, "active": false, "status": "deleted"})
 		networks_database().exec("delete from identities where did=? and user=? and account=?", did, user.UID, id)
 	}
 	repository_delete(user, id)
@@ -653,7 +655,8 @@ func atproto_key_announce(ctx context.Context, user *User, row map[string]any, k
 		return
 	}
 	keypair_pending_forget(user, id)
-	stream_append(did, "#identity", map[string]any{"did": did, "handle": row_string(row, "identifier")})
+	domain, _ := account_data(row)["domain"].(string)
+	stream_append(did, domain, "#identity", map[string]any{"did": did, "handle": row_string(row, "identifier")})
 }
 
 // atproto_key_later has plc_resend settle the account's pending key as it
@@ -972,11 +975,20 @@ func atproto_active() []atproto_held {
 // and within the relay's budget (atproto_announce); the next pass announces
 // the rest.
 func atproto_repair(ctx context.Context) {
+	atproto_repair_for(ctx, nil)
+}
+
+// atproto_repair_for repairs the accounts reached at the hosts given
+// (signin_reached), or every account for none.
+func atproto_repair_for(ctx context.Context, only map[string]bool) {
 	if !network_enabled("bluesky") {
 		return
 	}
 	hosts := map[string][]atproto_held{}
 	for _, a := range atproto_active() {
+		if only != nil && !only[signin_reached("bluesky", a.domain)] {
+			continue
+		}
 		host := atproto_host(a.domain)
 		hosts[host] = append(hosts[host], a)
 	}
@@ -985,7 +997,8 @@ func atproto_repair(ctx context.Context) {
 			continue
 		}
 		atproto_crawl(accounts[0].domain)
-		if !stream_listened() {
+		// Announced only to a relay listening where they are sent.
+		if !stream_listened(signin_reached("bluesky", accounts[0].domain)) {
 			continue
 		}
 		for _, a := range accounts {
@@ -1005,21 +1018,34 @@ var atproto_repair_delay = time.Minute
 var atproto_repair_timer *time.Timer
 var atproto_repair_lock sync.Mutex
 
-// atproto_repair_soon looks for missed accounts shortly, once however many
-// relays subscribe meanwhile.
-func atproto_repair_soon() {
+// atproto_repair_hosts are the hosts relays subscribed through from the
+// present since the last repair the timer ran.
+var atproto_repair_hosts = map[string]bool{}
+
+// atproto_repair_soon looks for the missed accounts reached at a host a relay
+// subscribed through shortly, once however many relays subscribe meanwhile.
+// Those of the other hosts are left for the hourly repair: announced because
+// a relay subscribed through another host, they would show a subscriber of
+// their own host that the two share the server.
+func atproto_repair_soon(host string) {
 	atproto_repair_lock.Lock()
 	defer atproto_repair_lock.Unlock()
+	if host == "" {
+		return
+	}
+	atproto_repair_hosts[host] = true
 	if atproto_repair_timer != nil {
 		return
 	}
 	atproto_repair_timer = time.AfterFunc(atproto_repair_delay, func() {
 		atproto_repair_lock.Lock()
 		atproto_repair_timer = nil
+		only := atproto_repair_hosts
+		atproto_repair_hosts = map[string]bool{}
 		atproto_repair_lock.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		atproto_repair(ctx)
+		atproto_repair_for(ctx, only)
 	})
 }
 
@@ -1052,9 +1078,9 @@ func atproto_announce(a atproto_held) bool {
 		debug("Bluesky account %s not announced: %v", a.did, err)
 		return false
 	}
-	stream_append(a.did, "#identity", map[string]any{"did": a.did, "handle": a.identifier})
-	stream_append(a.did, "#account", map[string]any{"did": a.did, "active": true})
-	stream_append(a.did, "#sync", map[string]any{"did": a.did, "blocks": atdata.Bytes(blocks), "rev": rev})
+	stream_append(a.did, a.domain, "#identity", map[string]any{"did": a.did, "handle": a.identifier})
+	stream_append(a.did, a.domain, "#account", map[string]any{"did": a.did, "active": true})
+	stream_append(a.did, a.domain, "#sync", map[string]any{"did": a.did, "blocks": atdata.Bytes(blocks), "rev": rev})
 	info("Bluesky account %s announced again: the relay did not hold it", a.did)
 	return false
 }
@@ -1306,11 +1332,15 @@ func atproto_upload(user *User, row map[string]any, data []byte, kind string) (m
 //
 // Every event this server sends - a commit, an identity or account change -
 // is a row of the stream in networks.db with the server-wide sequence number
-// relays resume from, kept for stream_age. A frame is the event's header and
-// body as DAG-CBOR, one after the other, sent as one binary message.
+// relays resume from, kept for stream_age, and the host its account is
+// reached at, the one host it is sent through. A frame is the event's header
+// and body as DAG-CBOR, one after the other, sent as one binary message.
 
 var stream_lock sync.Mutex
-var stream_subscribers = map[chan struct{}]bool{}
+
+// stream_subscribers holds each subscription's wakeups and the host it
+// subscribed through.
+var stream_subscribers = map[chan struct{}]string{}
 
 // stream_frame encodes an event for the wire.
 func stream_frame(kind string, body map[string]any) ([]byte, error) {
@@ -1332,11 +1362,15 @@ func stream_error(name string, message string) []byte {
 	return append(header, body...)
 }
 
-// stream_append gives an event the next sequence number, keeps its frame and
-// wakes the subscribers. Answers the sequence, or zero for an event that could
-// not be kept, which is reported: a relay finds the gap and reads the
-// repository afresh.
-func stream_append(did string, kind string, body map[string]any) int64 {
+// stream_append gives an event of an account on a domain the next sequence
+// number, keeps its frame with the host the account is reached at
+// (signin_reached), and wakes the subscribers. The host is the account's as
+// the event is made, so an account that leaves this server, whose
+// registration goes with it, is still told of through the host it was
+// reached at. Answers the sequence, or zero for an event that could not be
+// kept, which is reported: a relay finds the gap and reads the repository
+// afresh.
+func stream_append(did string, domain string, kind string, body map[string]any) int64 {
 	stream_lock.Lock()
 	defer stream_lock.Unlock()
 	db := networks_database()
@@ -1346,18 +1380,28 @@ func stream_append(did string, kind string, body map[string]any) int64 {
 	// backup goes on past every number it gave before instead of giving them
 	// again, which a relay holding a cursor past them would never read; the
 	// relay then finds each repository's commits no longer follow on from
-	// the one it holds, and reads the repository afresh.
-	sequence := max(stream_last()+1, stream_clock())
-	body["seq"] = sequence
-	if _, set := body["time"]; !set {
-		body["time"] = time.Now().UTC().Format(time.RFC3339Nano)
+	// the one it holds, and reads the repository afresh. An event in the
+	// millisecond the last was numbered waits for the next, so a number is
+	// the time it was kept and says nothing of the events of other hosts
+	// before it: numbered one past the last, an account's event told in the
+	// moment after a burst of another host's events showed that burst to a
+	// relay subscribed through each host (atproto_subscribe). A clock behind
+	// the last number, set back or restored past, is not waited for.
+	last := stream_last()
+	if last == stream_clock() {
+		stream_sleep(time.Millisecond)
 	}
+	sequence := max(last+1, stream_clock())
+	body["seq"] = sequence
+	// The time it is kept, as its number is: one the caller read before the
+	// wait would show the wait, and the other hosts' events it was for.
+	body["time"] = time.Now().UTC().Format(time.RFC3339Nano)
 	frame, err := stream_frame(kind, body)
 	if err != nil {
 		warn("Stream event %s not encoded: %v", kind, err)
 		return 0
 	}
-	if err := db.exec_e("insert into firehose (sequence, did, kind, body, created) values (?, ?, ?, ?, ?)", sequence, did, kind, frame, now()); err != nil {
+	if err := db.exec_e("insert into firehose (sequence, did, kind, body, created, host) values (?, ?, ?, ?, ?, ?)", sequence, did, kind, frame, now(), signin_reached("bluesky", domain)); err != nil {
 		warn("Stream event %s not kept: %v", kind, err)
 		return 0
 	}
@@ -1374,27 +1418,44 @@ func stream_append(did string, kind string, body map[string]any) int64 {
 // milliseconds. A variable so tests set the time.
 var stream_clock = func() int64 { return time.Now().UnixMilli() }
 
-// stream_last is the sequence of the last event given, zero before any. The
-// table keeps it once every event has aged out of the stream, as on a server
-// quiet for longer than stream_age: read from the events left, it fell to zero
-// there, and a relay resuming from the last event it was sent was told its
-// cursor was ahead of the stream, and gave the server up as idle.
+// stream_sleep waits for stream_append's next millisecond. A variable so tests
+// move their clock on.
+var stream_sleep = time.Sleep
+
+// stream_last is the sequence of the last event given, of any host, zero
+// before any. The table keeps it once every event has aged out of the stream,
+// as on a server quiet for longer than stream_age, so the next event is still
+// numbered past it. Never told to a subscriber, which would learn from it of
+// other hosts' events (atproto_subscribe).
 func stream_last() int64 {
 	row, _ := networks_database().row("select max(coalesce((select max(sequence) from firehose), 0), coalesce((select seq from sqlite_sequence where name='firehose'), 0)) as last")
 	return row_int(row, "last")
 }
 
-// stream_after reads up to limit frames after a sequence, in order.
-func stream_after(sequence int64, limit int) []map[string]any {
-	rows, _ := networks_database().rows("select sequence, body from firehose where sequence>? order by sequence limit ?", sequence, limit)
+// stream_host_last is the sequence of the last event kept of the accounts
+// reached at a host, zero before any or once they have aged out.
+func stream_host_last(host string) int64 {
+	row, _ := networks_database().row("select coalesce(max(sequence), 0) as last from firehose where host=?", host)
+	return row_int(row, "last")
+}
+
+// stream_after reads up to limit frames after a sequence of the accounts
+// reached at a host, in order; none for no host, which no account is reached
+// at.
+func stream_after(host string, sequence int64, limit int) []map[string]any {
+	if host == "" {
+		return nil
+	}
+	rows, _ := networks_database().rows("select sequence, body from firehose where host=? and sequence>? order by sequence limit ?", host, sequence, limit)
 	return rows
 }
 
-// stream_subscribe registers for wakeups on new events.
-func stream_subscribe() chan struct{} {
+// stream_subscribe registers a subscription through a host for wakeups on
+// new events.
+func stream_subscribe(host string) chan struct{} {
 	ch := make(chan struct{}, 1)
 	stream_lock.Lock()
-	stream_subscribers[ch] = true
+	stream_subscribers[ch] = host
 	stream_lock.Unlock()
 	return ch
 }
@@ -1406,16 +1467,24 @@ func stream_unsubscribe(ch chan struct{}) {
 	stream_lock.Unlock()
 }
 
-// stream_listened says whether a relay is subscribed now.
-func stream_listened() bool {
+// stream_listened says whether a relay is subscribed now through a host,
+// which alone is sent the events of the accounts reached there.
+func stream_listened(host string) bool {
 	stream_lock.Lock()
 	defer stream_lock.Unlock()
-	return len(stream_subscribers) > 0
+	for _, through := range stream_subscribers {
+		if host != "" && through == host {
+			return true
+		}
+	}
+	return false
 }
 
-// stream_cleanup drops events past the replay window.
+// stream_cleanup drops events past the replay window, but for the last of
+// each host, which stream_host_last reads: a relay resuming from it through a
+// host quiet for longer is not told its cursor is ahead of the stream.
 func stream_cleanup() {
-	networks_database().exec("delete from firehose where created<?", now()-stream_age)
+	networks_database().exec("delete from firehose where created<? and sequence not in (select max(sequence) from firehose group by host)", now()-stream_age)
 }
 
 // atproto_subscribed, where set, runs once a subscription's handshake is
@@ -1426,7 +1495,12 @@ var atproto_subscribed func()
 // atproto_subscribe serves com.atproto.sync.subscribeRepos: the frames after
 // the cursor given, else from now, then each new one as it happens. A cursor
 // ahead of the stream is answered with an error frame, as the protocol says.
+// A subscriber is sent only the events of the accounts reached at the host it
+// subscribed through (signin_here), as a relay crawling a data server's host
+// expects, so that no one learns from the stream which domains share the
+// server; the numbers are the server's, and run on past those sent.
 func atproto_subscribe(c *gin.Context) {
+	host := url_host(activitypub_host(c))
 	cursor := int64(-1)
 	if text := c.Query("cursor"); text != "" {
 		value, err := strconv.ParseInt(text, 10, 64)
@@ -1440,6 +1514,12 @@ func atproto_subscribe(c *gin.Context) {
 	// subscriber can act, and a commit made then would fall before a present
 	// read after it and never be sent.
 	last := stream_last()
+	// A cursor is ahead of the stream past the last event told through this
+	// host and past the time, which the numbers follow (stream_append). The
+	// last of every host would tell a subscriber, sending the number of an
+	// event of another host as its cursor, whether that host shares the
+	// server.
+	ahead := max(stream_host_last(host), stream_clock())
 	ws, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
 		return
@@ -1450,7 +1530,7 @@ func atproto_subscribe(c *gin.Context) {
 	if atproto_subscribed != nil {
 		atproto_subscribed()
 	}
-	if cursor > last {
+	if cursor > ahead {
 		ws.Write(ctx, websocket.MessageBinary, stream_error("FutureCursor", "the cursor is ahead of the stream"))
 		return
 	}
@@ -1458,12 +1538,12 @@ func atproto_subscribe(c *gin.Context) {
 	if cursor >= 0 {
 		position = cursor
 	}
-	wake := stream_subscribe()
+	wake := stream_subscribe(host)
 	defer stream_unsubscribe(wake)
 	// A relay starting from the present has missed whatever went before: an
 	// account made before it was listening is looked for once it settles.
 	if cursor < 0 {
-		atproto_repair_soon()
+		atproto_repair_soon(host)
 	}
 	// A relay sends nothing; reading tells when it has gone.
 	go func() {
@@ -1482,7 +1562,7 @@ func atproto_subscribe(c *gin.Context) {
 		if !network_enabled("bluesky") {
 			return
 		}
-		rows := stream_after(position, 100)
+		rows := stream_after(host, position, 100)
 		for _, row := range rows {
 			if err := ws.Write(ctx, websocket.MessageBinary, repository_bytes(row["body"])); err != nil {
 				return
@@ -2013,41 +2093,56 @@ func atproto_sync_blobs(c *gin.Context) {
 // atproto_sync_repos lists the repositories this server holds of the accounts
 // reached where the request arrived (signin_arrived): those of another domain
 // the server answers are passed by, so that no one can tell from the list
-// which domains share the server.
+// which domains share the server. Only the identities of the accounts on the
+// domains reached there are read, so the work, and the time it takes, are
+// that host's alone; they are read past those passed by until a page is
+// listed, and the cursor is the last listed: one passed by would name an
+// account reached elsewhere.
 func atproto_sync_repos(c *gin.Context) {
 	limit := atproto_limit(c, 500, 1000)
-	query, args := "select did from identities", []any{}
-	if cursor := c.Query("cursor"); cursor != "" {
-		query += " where did>?"
-		args = append(args, cursor)
-	}
-	query += " order by did limit ?"
-	args = append(args, limit+1)
-	rows, _ := networks_database().rows(query, args...)
+	after := c.Query("cursor")
 	repos := []map[string]any{}
 	answer := map[string]any{}
-	// The cursor is the last identifier read, listed or not, so a page whose
-	// every row is passed by still moves on.
-	last := ""
-	for i, row := range rows {
-		if i == limit {
-			answer["cursor"] = last
+	domains := atproto_domains_here(c)
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(domains)), ",")
+	for len(repos) < limit && len(domains) > 0 {
+		rows, _ := networks_database().rows("select identities.did as did from identities join actors on actors.id=identities.account and actors.user=identities.user and actors.network='bluesky' where actors.domain in ("+marks+") and identities.did>? order by identities.did limit 500", append(append([]any{}, domains...), after)...)
+		for _, row := range rows {
+			after = row_string(row, "did")
+			_, account, r := atproto_identity(after)
+			if r == nil || !signin_arrived(c, account) {
+				continue
+			}
+			repo := map[string]any{"did": r.did, "head": r.head, "rev": r.rev, "active": true}
+			if status := atproto_status(account); status != "" {
+				repo["active"] = false
+				repo["status"] = status
+			}
+			repos = append(repos, repo)
+			if len(repos) == limit {
+				answer["cursor"] = r.did
+				break
+			}
+		}
+		if len(rows) < 500 {
 			break
 		}
-		last = row_string(row, "did")
-		_, account, r := atproto_identity(last)
-		if r == nil || !signin_arrived(c, account) {
-			continue
-		}
-		repo := map[string]any{"did": r.did, "head": r.head, "rev": r.rev, "active": true}
-		if status := atproto_status(account); status != "" {
-			repo["active"] = false
-			repo["status"] = status
-		}
-		repos = append(repos, repo)
 	}
 	answer["repos"] = repos
 	c.JSON(http.StatusOK, answer)
+}
+
+// atproto_domains_here lists the domains whose Bluesky accounts are reached
+// where the request arrived (signin_here), as the actors record them.
+func atproto_domains_here(c *gin.Context) []any {
+	rows, _ := networks_database().rows("select distinct domain from actors where network='bluesky'")
+	domains := []any{}
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); signin_here(c, signin_reached("bluesky", domain)) {
+			domains = append(domains, domain)
+		}
+	}
+	return domains
 }
 
 // === Following and the graph (phase 19) ===
@@ -2288,7 +2383,8 @@ func atproto_takedown(user *User, row map[string]any, down bool) {
 		event["active"] = false
 		event["status"] = standing
 	}
-	stream_append(did, "#account", event)
+	domain, _ := account_data(current)["domain"].(string)
+	stream_append(did, domain, "#account", event)
 }
 
 var api_server_account = sls.FromStringDict(sl.String("mochi.server.account"), sl.StringDict{
@@ -2369,6 +2465,63 @@ func atproto_generators(c *gin.Context) []map[string]any {
 		}
 	}
 	return feeds
+}
+
+// atproto_generators_repair names this server's service at the host each
+// account is reached at in the generator records made while every record
+// named it at the server's own domain: the index asks that host for the
+// feed, which answers no account reached at another (atproto_skeleton), and
+// the record showed every domain's accounts as the one server's. Rewritten
+// under its own key, a feed keeps its address. A record naming another
+// service is left as it is.
+func atproto_generators_repair(ctx context.Context) {
+	own := server_domain()
+	if own == "" || !network_enabled("bluesky") {
+		return
+	}
+	former := atproto_generator_did(own)
+	for _, a := range atproto_active() {
+		if named := atproto_generator_did(a.domain); named != former {
+			atproto_generators_rename(ctx, a.r.user, a.r.account, former, named)
+		}
+	}
+}
+
+// atproto_generators_rename gives an account's generator records naming one
+// service another, under the repository's writer.
+func atproto_generators_rename(ctx context.Context, user *User, account string, former string, named string) {
+	release := repository_lock(user, account)
+	defer release()
+	r := repository_get(user, account)
+	if r == nil {
+		return
+	}
+	// As the account stands under the writer: one deactivated or taken down
+	// since it was listed is left as it is.
+	if _, row, held := atproto_identity(r.did); row == nil || held == nil || atproto_status(row) != "" {
+		return
+	}
+	cursor := ""
+	for {
+		items, next := repository_records(user, account, "app.bsky.feed.generator", 100, cursor, true)
+		for _, item := range items {
+			value, _ := item["value"].(map[string]any)
+			if did, _ := value["did"].(string); did != former {
+				continue
+			}
+			value["did"] = named
+			// Sourced, as an announcement is: it waits for the budget behind
+			// what people write themselves.
+			if _, _, err := repository_write(ctx, r, "app.bsky.feed.generator", row_string(item, "rkey"), value, true); err != nil {
+				info("Bluesky feed %s of %s not renamed: %v", row_string(item, "rkey"), r.did, err)
+				return
+			}
+		}
+		if next == "" {
+			return
+		}
+		cursor = next
+	}
 }
 
 // atproto_describe_generator answers what feeds this server generates.

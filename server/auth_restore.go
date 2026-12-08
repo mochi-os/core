@@ -1870,8 +1870,8 @@ func restore_arrived(user *User, id string, did string, domain string, name stri
 	}
 	db.account_set(id, map[string]any{"identifier": address})
 	atproto_register(did, id, user)
-	stream_append(did, "#identity", map[string]any{"did": did, "handle": address})
-	stream_append(did, "#account", map[string]any{"did": did, "active": true})
+	stream_append(did, domain, "#identity", map[string]any{"did": did, "handle": address})
+	stream_append(did, domain, "#account", map[string]any{"did": did, "active": true})
 	atproto_crawl_later(domain)
 	return nil
 }

@@ -409,8 +409,20 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 	linked_inbound(l.user, l.id, "matrix", []map[string]any{{"kind": "session"}})
 	shown := matrix_announce(ctx, l, "")
 	done := make(chan struct{})
-	defer close(done)
+	announced := make(chan struct{})
+	// A session ended as its user goes quiet (user_quiet) or is suspended
+	// shows them offline as it ends, after any telling still going: the
+	// ending cancels the session's requests, and what told of the change
+	// may not have gone out before it (user_close, user_suspend).
+	defer func() {
+		close(done)
+		if user_quiet_now(l.user.UID) || user_suspended(l.user.UID) {
+			<-announced
+			matrix_offline(l)
+		}
+	}()
 	go func() {
+		defer close(announced)
 		for {
 			select {
 			case <-s.presence:
@@ -805,6 +817,20 @@ func matrix_announce(ctx context.Context, l *linked, before string) string {
 	defer cancel()
 	l.json(bounded, "PUT", matrix_api(l, "client/v3/presence/"+url.PathEscape(user)+"/status", nil), body, nil)
 	return shown
+}
+
+// matrix_offline shows the account's user offline, on a context of its own,
+// for a session that has ended, while the user is still quiet or suspended,
+// read as it is sent: a closing cancelled or a suspension lifted since has a
+// new session telling their presence, which this would undo.
+func matrix_offline(l *linked) {
+	user := l.get("id")
+	if user == "" || (!user_quiet_now(l.user.UID) && !user_suspended(l.user.UID)) {
+		return
+	}
+	bounded, cancel := context.WithTimeout(linked_session_context(context.Background()), linked_timeout)
+	defer cancel()
+	l.json(bounded, "PUT", matrix_api(l, "client/v3/presence/"+url.PathEscape(user)+"/status", nil), map[string]any{"presence": "offline"}, nil)
 }
 
 // === Sending ===

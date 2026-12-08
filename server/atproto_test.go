@@ -257,7 +257,8 @@ func create_atproto_test_env(t *testing.T) (*User, *plc_fake) {
 	return alice, plc
 }
 
-// atproto_repair_cancel stops a scheduled repair.
+// atproto_repair_cancel stops a scheduled repair, and forgets the hosts it was
+// for.
 func atproto_repair_cancel() {
 	atproto_repair_lock.Lock()
 	defer atproto_repair_lock.Unlock()
@@ -265,6 +266,7 @@ func atproto_repair_cancel() {
 		atproto_repair_timer.Stop()
 		atproto_repair_timer = nil
 	}
+	atproto_repair_hosts = map[string]bool{}
 }
 
 // atproto_request drives the engine with one request and returns the
@@ -290,11 +292,17 @@ func atproto_json(t *testing.T, path string) (*httptest.ResponseRecorder, map[st
 	return w, document
 }
 
+// stream_kept reads up to a hundred frames after a sequence, of every host.
+func stream_kept(after int64) []map[string]any {
+	rows, _ := networks_database().rows("select sequence, body from firehose where sequence>? order by sequence limit 100", after)
+	return rows
+}
+
 // stream_events decodes every frame on the stream after a sequence.
 func stream_events(t *testing.T, after int64) []*events.XRPCStreamEvent {
 	t.Helper()
 	var out []*events.XRPCStreamEvent
-	for _, row := range stream_after(after, 100) {
+	for _, row := range stream_kept(after) {
 		var event events.XRPCStreamEvent
 		if err := event.Deserialize(bytes.NewReader(repository_bytes(row["body"]))); err != nil {
 			t.Fatalf("frame %d: %v", row_int(row, "sequence"), err)
@@ -729,8 +737,9 @@ func TestAtprotoBudget(t *testing.T) {
 
 // TestAtprotoSubscribeAfterQuiet: a relay resuming from the last event it was
 // sent, after every event has aged out of the stream, is not told its cursor
-// is ahead of it, and is sent the next event; a cursor past the last event
-// given still is.
+// is ahead of it, though the clock is behind it, and is sent the next event;
+// a cursor past the last event given still is. The clean-up keeps the last
+// event of each host, which the cursor is judged by.
 func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -739,14 +748,20 @@ func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
 		t.Fatal(err)
 	}
 	given := stream_last()
-	// Quiet past stream_age: the clean-up takes every event.
+	// Quiet past stream_age: the clean-up takes every event but the host's
+	// last.
 	age := stream_age
 	stream_age = -60
 	stream_cleanup()
 	stream_age = age
-	if row, _ := networks_database().row("select count(*) as n from firehose"); row_int(row, "n") != 0 {
-		t.Fatalf("the stream still holds %d events", row_int(row, "n"))
+	if row, _ := networks_database().row("select count(*) as n, max(sequence) as last from firehose"); row_int(row, "n") != 1 || row_int(row, "last") != given {
+		t.Fatalf("THE POINT: the stream holds %d events, the last %d, want the host's last, %d", row_int(row, "n"), row_int(row, "last"), given)
 	}
+	// A clock behind the numbers given, as one set back: the time is no
+	// guide to what the host told.
+	saved_clock := stream_clock
+	stream_clock = func() int64 { return 0 }
+	t.Cleanup(func() { stream_clock = saved_clock })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, _ := gin.CreateTestContext(w)
 		c.Request = r
@@ -767,7 +782,8 @@ func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
 		return &event
 	}
 
-	resumed, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(given, 10), nil)
+	// Subscribed through the host the account is reached at.
+	resumed, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(given, 10), &websocket.DialOptions{Host: "example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +797,7 @@ func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
 		t.Fatalf("resumed frame = %+v", event)
 	}
 
-	ahead, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(stream_last()+1000, 10), nil)
+	ahead, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(max(stream_last(), stream_clock())+86400000, 10), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -793,7 +809,8 @@ func TestAtprotoSubscribeAfterQuiet(t *testing.T) {
 
 // TestAtprotoSubscribe: a subscription from a cursor replays the frames after
 // it and then each new one as it happens; a cursor ahead of the stream is
-// answered with an error frame.
+// answered with an error frame. A subscriber is sent only the frames of the
+// accounts reached at the host it subscribed through, replayed and live.
 func TestAtprotoSubscribe(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -801,6 +818,11 @@ func TestAtprotoSubscribe(t *testing.T) {
 	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
 		t.Fatal(err)
 	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	// An account reached at another host the server answers, told of after
+	// alice's.
+	stranger := "did:plc:" + strings.Repeat("s", 24)
+	stream_append(stranger, "other.example", "#identity", map[string]any{"did": stranger, "handle": "stranger.other.example"})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, _ := gin.CreateTestContext(w)
 		c.Request = r
@@ -825,14 +847,20 @@ func TestAtprotoSubscribe(t *testing.T) {
 		return &event
 	}
 
-	conn, _, err := websocket.Dial(ctx, address+"?cursor=0", nil)
+	// Subscribed through the host alice's account is reached at.
+	here := &websocket.DialOptions{Host: "example.com"}
+	conn, _, err := websocket.Dial(ctx, address+"?cursor=0", here)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 	first := read(conn)
-	if first.RepoIdentity == nil {
-		t.Fatalf("first frame = %+v", first)
+	if first.RepoIdentity == nil || first.RepoIdentity.Did != did {
+		t.Fatalf("CONTROL: first frame = %+v, want alice's identity", first)
+	}
+	// The subscription listens through its host, and no other.
+	if !stream_listened("example.com") || stream_listened("other.example") {
+		t.Errorf("THE POINT: listened through alice's host %v, through another %v", stream_listened("example.com"), stream_listened("other.example"))
 	}
 	// Each event numbered past the one before, though not always the next
 	// number: the numbers follow the time.
@@ -852,27 +880,53 @@ func TestAtprotoSubscribe(t *testing.T) {
 	if _, _, err := repository_write(ctx, r, "app.bsky.feed.post", "live", map[string]any{"$type": "app.bsky.feed.post", "text": "Live", "createdAt": "2026-10-15T00:00:00Z"}, false); err != nil {
 		t.Fatal(err)
 	}
+	// The stranger's identity, kept between alice's frames and this commit,
+	// is not replayed.
 	if event := read(conn); event.RepoCommit == nil || event.RepoCommit.Seq <= seen || len(event.RepoCommit.Ops) != 1 || event.RepoCommit.Ops[0].Path != "app.bsky.feed.post/live" {
-		t.Fatalf("live frame = %+v", event)
+		t.Fatalf("THE POINT: the frame after alice's own through her host = %+v, want the live commit and not the stranger's identity", event)
 	} else {
 		seen = event.RepoCommit.Seq
 	}
 
-	// From the present: nothing replayed, the next commit comes.
-	fresh, _, err := websocket.Dial(ctx, address, nil)
+	// From the present: nothing replayed, the next commit comes, and not the
+	// stranger's event told before it.
+	fresh, _, err := websocket.Dial(ctx, address, here)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fresh.Close(websocket.StatusNormalClosure, "")
+	stream_append(stranger, "other.example", "#account", map[string]any{"did": stranger, "active": true})
 	if _, _, err := repository_write(ctx, r, "app.bsky.feed.post", "next", map[string]any{"$type": "app.bsky.feed.post", "text": "Next", "createdAt": "2026-10-15T00:00:00Z"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if event := read(fresh); event.RepoCommit == nil || event.RepoCommit.Seq <= seen || event.RepoCommit.Ops[0].Path != "app.bsky.feed.post/next" {
-		t.Fatalf("fresh frame = %+v", event)
+		t.Fatalf("THE POINT: the first live frame through alice's host = %+v, want her commit and not the stranger's account", event)
+	}
+
+	// Through the stranger's host, from the start: the stranger's frames
+	// alone, none of alice's before, between or after them.
+	elsewhere, _, err := websocket.Dial(ctx, address+"?cursor=0", &websocket.DialOptions{Host: "other.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer elsewhere.Close(websocket.StatusNormalClosure, "")
+	if event := read(elsewhere); event.RepoIdentity == nil || event.RepoIdentity.Did != stranger {
+		t.Fatalf("THE POINT: the first frame through another host = %+v, want the stranger's identity and not alice's", event)
+	}
+	if event := read(elsewhere); event.RepoAccount == nil || event.RepoAccount.Did != stranger {
+		t.Fatalf("THE POINT: the second frame through another host = %+v, want the stranger's account and none of alice's commits", event)
+	}
+	// An event of no host is read through none.
+	stream_append(stranger, "", "#identity", map[string]any{"did": stranger, "handle": "stranger.other.example"})
+	if rows := stream_after("", 0, 100); len(rows) != 0 {
+		t.Errorf("THE POINT: %d frames read through no host", len(rows))
+	}
+	if rows := stream_after("other.example", 0, 100); len(rows) != 2 {
+		t.Errorf("CONTROL: %d frames read through the stranger's host, want 2", len(rows))
 	}
 
 	// Ahead of the stream.
-	ahead, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(stream_last()+1000, 10), nil)
+	ahead, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(max(stream_last(), stream_clock())+86400000, 10), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -892,6 +946,118 @@ func TestAtprotoSubscribe(t *testing.T) {
 	}
 }
 
+// TestAtprotoCommitTimeKept: a commit is stamped with the time it is kept on
+// the stream, as its number is, not the time it was made before waiting for
+// the stream: the difference would show a relay how long it waited, and so
+// the other hosts' events it waited behind.
+func TestAtprotoCommitTimeKept(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	r := repository_get(alice, "b1")
+	after := stream_last()
+	stream_lock.Lock()
+	written := make(chan error, 1)
+	go func() {
+		release := repository_lock(alice, "b1")
+		defer release()
+		_, _, err := repository_write(ctx, r, "app.bsky.feed.post", "kept", map[string]any{"$type": "app.bsky.feed.post", "text": "Kept", "createdAt": "2026-10-15T00:00:00Z"}, false)
+		written <- err
+	}()
+	time.Sleep(300 * time.Millisecond)
+	released := time.Now()
+	stream_lock.Unlock()
+	if err := <-written; err != nil {
+		t.Fatal(err)
+	}
+	var commit *comatproto.SyncSubscribeRepos_Commit
+	for _, event := range stream_events(t, after) {
+		if event.RepoCommit != nil {
+			commit = event.RepoCommit
+		}
+	}
+	if commit == nil {
+		t.Fatal("CONTROL: no commit on the stream")
+	}
+	kept, err := time.Parse(time.RFC3339Nano, commit.Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Before(released) {
+		t.Errorf("THE POINT: the commit kept after %s is stamped %s, before it", released.UTC().Format(time.RFC3339Nano), commit.Time)
+	}
+}
+
+// TestAtprotoSubscribeCursorOfAnotherHost: a cursor is ahead of the stream
+// through a host past the last event told through it and past the time, not
+// past the last of every host: a subscriber sending through one host the
+// number of an event it was sent through another is answered as by a server
+// holding the first host's accounts alone. The numbers run past the time
+// here as on a clock set back; on a sound clock the time is past them all.
+func TestAtprotoSubscribeCursorOfAnotherHost(t *testing.T) {
+	create_atproto_test_env(t)
+	saved_clock, saved_sleep := stream_clock, stream_sleep
+	t.Cleanup(func() { stream_clock, stream_sleep = saved_clock, saved_sleep })
+	stream_clock = func() int64 { return 1000 }
+	stream_sleep = func(time.Duration) {}
+	did := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	stranger := "did:plc:" + strings.Repeat("s", 24)
+	here := stream_append(did, "example.com", "#identity", map[string]any{"did": did})
+	elsewhere := stream_append(stranger, "other.example", "#identity", map[string]any{"did": stranger})
+	if here != 1000 || elsewhere != 1001 {
+		t.Fatalf("CONTROL: the events are numbered %d and %d, want 1000 and 1001", here, elsewhere)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		atproto_route(c)
+	}))
+	defer server.Close()
+	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/xrpc/com.atproto.sync.subscribeRepos"
+	read := func(host string, cursor int64) *events.XRPCStreamEvent {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		conn, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(cursor, 10), &websocket.DialOptions{Host: host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatalf("through %s from %d: %v", host, cursor, err)
+		}
+		var event events.XRPCStreamEvent
+		if err := event.Deserialize(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		return &event
+	}
+
+	// Through the stranger's host, the cursor before its event is taken and
+	// the event sent.
+	if event := read("other.example", here); event.RepoIdentity == nil || event.RepoIdentity.Did != stranger {
+		t.Fatalf("CONTROL: through the stranger's host from %d = %+v, want its identity", here, event)
+	}
+	// Through alice's host, the stranger's number is ahead of the stream.
+	if event := read("example.com", elsewhere); event.Error == nil || event.Error.Error != "FutureCursor" {
+		t.Errorf("THE POINT: through alice's host from the stranger's number %d = %+v, want FutureCursor", elsewhere, event)
+	}
+	// Through a host whose accounts have told nothing kept, a cursor no later
+	// than the time, as a relay's from before the stream was told host by
+	// host, is taken, and the host's next event sent.
+	third := "did:plc:" + strings.Repeat("t", 24)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		stream_append(third, "third.example", "#identity", map[string]any{"did": third})
+	}()
+	if event := read("third.example", 999); event.RepoIdentity == nil || event.RepoIdentity.Did != third {
+		t.Errorf("THE POINT: through a host that has told nothing from %d, before the time = %+v, want its next event", 999, event)
+	}
+}
+
 // TestAtprotoStreamRestored: a server restored from an older backup, its
 // stream holding fewer events than it gave, numbers the next past every one
 // it gave before, which a relay's cursor holds; the numbers never go below
@@ -903,23 +1069,51 @@ func TestAtprotoStreamRestored(t *testing.T) {
 	clock := int64(1000)
 	stream_clock = func() int64 { return clock }
 	did := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
-	if given := stream_append(did, "#identity", map[string]any{"did": did}); given != 1000 {
+	if given := stream_append(did, "example.com", "#identity", map[string]any{"did": did}); given != 1000 {
 		t.Errorf("THE POINT: at the time 1000 the stream numbered an event %d", given)
 	}
-	if next := stream_append(did, "#identity", map[string]any{"did": did}); next != 1001 {
+	if next := stream_append(did, "example.com", "#identity", map[string]any{"did": did}); next != 1001 {
 		t.Errorf("the next event in the same moment is %d, want 1001", next)
 	}
 	// Later, restored from a backup that held none of them.
 	clock = 5000
 	networks_database().exec("delete from firehose")
 	networks_database().exec("update sqlite_sequence set seq=0 where name='firehose'")
-	if restored := stream_append(did, "#identity", map[string]any{"did": did}); restored != 5000 {
+	if restored := stream_append(did, "example.com", "#identity", map[string]any{"did": did}); restored != 5000 {
 		t.Errorf("THE POINT: restored, the stream numbers its next event %d, want 5000, past the 1001 it gave before", restored)
 	}
 	// A clock set back does not take the numbers back with it.
 	clock = 10
-	if next := stream_append(did, "#identity", map[string]any{"did": did}); next != 5001 {
+	if next := stream_append(did, "example.com", "#identity", map[string]any{"did": did}); next != 5001 {
 		t.Errorf("with the clock set back, the next event is %d, want 5001", next)
+	}
+}
+
+// TestAtprotoStreamNumbersAreTheTime: an event told in the millisecond the
+// last was numbered waits for the next, so each number is the time it was
+// kept at. Numbered one past the last, another host's event told just after
+// a burst showed the burst to a relay subscribed through that host.
+func TestAtprotoStreamNumbersAreTheTime(t *testing.T) {
+	create_atproto_test_env(t)
+	saved_clock, saved_sleep := stream_clock, stream_sleep
+	t.Cleanup(func() { stream_clock, stream_sleep = saved_clock, saved_sleep })
+	clock := int64(1000)
+	stream_clock = func() int64 { return clock }
+	stream_sleep = func(wait time.Duration) { clock += wait.Milliseconds() }
+	did := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	// A burst of one host's events, told in one moment.
+	for range 3 {
+		if given := stream_append(did, "example.com", "#identity", map[string]any{"did": did}); given != clock {
+			t.Errorf("THE POINT: an event kept at the time %d is numbered %d", clock, given)
+		}
+	}
+	if clock != 1002 {
+		t.Errorf("CONTROL: the burst ended at the time %d, want 1002", clock)
+	}
+	// Another host's event in the moment after.
+	stranger := "did:plc:" + strings.Repeat("s", 24)
+	if given := stream_append(stranger, "other.example", "#identity", map[string]any{"did": stranger}); given != clock || given != 1003 {
+		t.Errorf("THE POINT: the other host's event kept at the time %d is numbered %d, want 1003", clock, given)
 	}
 }
 
@@ -1922,10 +2116,10 @@ func TestAtprotoStreamSequence(t *testing.T) {
 	db := networks_database()
 	var last int64
 	for range 3 {
-		last = stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"})
+		last = stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "example.com", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"})
 	}
 	db.exec("delete from firehose")
-	if next := stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}); next != last+1 {
+	if next := stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "example.com", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}); next != last+1 {
 		t.Errorf("after the window emptied the stream, the next event is %d, want %d", next, last+1)
 	}
 
@@ -1944,15 +2138,17 @@ func TestAtprotoStreamSequence(t *testing.T) {
 	if held, _ := db.exists("select 1 from sqlite_master where type='index' and name='firehose_created'"); !held {
 		t.Error("the rebuilt table has no index on created")
 	}
+	// The steps after bring the rebuilt table to the shape events are kept in.
+	db_upgrade_54()
 	db.exec("delete from firehose")
-	if next := stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}); next != 42 {
+	if next := stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "example.com", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}); next != 42 {
 		t.Errorf("after the rebuild and an empty window, the next event is %d, want 42", next)
 	}
 	// Rebuilt again once the window has emptied it, the table would lose the
 	// last number it gave.
 	db.exec("delete from firehose")
 	atproto_firehose_rebuild(db)
-	if next := stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}); next != 43 {
+	if next := stream_append("did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "example.com", "#identity", map[string]any{"did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}); next != 43 {
 		t.Errorf("an AUTOINCREMENT stream table was rebuilt again: the next event is %d, want 43", next)
 	}
 }
@@ -2363,8 +2559,17 @@ func TestAtprotoRelayRepair(t *testing.T) {
 		t.Errorf("THE POINT: the relay is asked to crawl the host it is short of: %v", crawled)
 	}
 
+	// A relay listening through another host only: the account, sent
+	// through its own host alone, is not announced.
+	elsewhere := stream_subscribe("other.example")
+	atproto_repair(ctx)
+	stream_unsubscribe(elsewhere)
+	if n := len(stream_events(t, 0)); n != 0 {
+		t.Errorf("THE POINT: announced with a relay listening through another host only: %d events", n)
+	}
+
 	// A relay listening: the account goes out as it stands.
-	listener := stream_subscribe()
+	listener := stream_subscribe("example.com")
 	defer stream_unsubscribe(listener)
 	atproto_repair(ctx)
 	all := stream_events(t, 0)
@@ -2449,7 +2654,7 @@ func TestAtprotoRepairBudgeted(t *testing.T) {
 	// The relay was not listening when the accounts' events went out.
 	networks_database().exec("delete from firehose")
 	relay.settle()
-	listener := stream_subscribe()
+	listener := stream_subscribe("example.com")
 	defer stream_unsubscribe(listener)
 	announced := func() map[string]int {
 		out := map[string]int{}
@@ -2563,7 +2768,7 @@ func TestAtprotoSubscribeHandshake(t *testing.T) {
 		atproto_route(c)
 	}))
 	defer server.Close()
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/xrpc/com.atproto.sync.subscribeRepos", nil)
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/xrpc/com.atproto.sync.subscribeRepos", &websocket.DialOptions{Host: "example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2591,7 +2796,9 @@ func TestAtprotoSubscribeHandshake(t *testing.T) {
 
 // TestAtprotoSubscribeRepairs: a relay subscribing from the present has missed
 // what went before, so the accounts it lacks are looked for shortly after and
-// reach it on its subscription.
+// reach it on its subscription; one subscribing through another host has the
+// accounts of that host alone looked for, and a subscriber of this host is
+// sent nothing for it.
 func TestAtprotoSubscribeRepairs(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	create_relay_fake(t)
@@ -2612,7 +2819,26 @@ func TestAtprotoSubscribeRepairs(t *testing.T) {
 	defer server.Close()
 	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/xrpc/com.atproto.sync.subscribeRepos"
 
-	conn, _, err := websocket.Dial(ctx, address, nil)
+	// Listening through alice's host from where the stream is, which asks
+	// for no repair; then a relay subscribing through another host from the
+	// present.
+	watching, _, err := websocket.Dial(ctx, address+"?cursor="+strconv.FormatInt(stream_last(), 10), &websocket.DialOptions{Host: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watching.Close(websocket.StatusNormalClosure, "")
+	elsewhere, _, err := websocket.Dial(ctx, address, &websocket.DialOptions{Host: "other.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer elsewhere.Close(websocket.StatusNormalClosure, "")
+	quiet, stop := context.WithTimeout(ctx, 20*atproto_repair_delay)
+	if kind, data, err := watching.Read(quiet); err == nil {
+		t.Errorf("THE POINT: a relay subscribing through another host had alice's account announced through hers: %v %x", kind, data)
+	}
+	stop()
+
+	conn, _, err := websocket.Dial(ctx, address, &websocket.DialOptions{Host: "example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2802,38 +3028,51 @@ func TestAtprotoRecoveryAnswerLost(t *testing.T) {
 	}
 }
 
-// TestAtprotoSyncReposPassedBy: a page of listRepos whose every row is passed
-// by - an identity registered with no repository - still answers, with a
-// cursor past it from which the next page goes on.
+// TestAtprotoSyncReposPassedBy: listRepos reads past the identities it
+// passes by - one registered with no repository, an account reached at
+// another host - until it has listed a page, and its cursor is the last it
+// listed: through another domain the server answers, no page names an account
+// reached elsewhere, in its list or its cursor.
 func TestAtprotoSyncReposPassedBy(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
 		t.Fatal(err)
 	}
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	// The least identifier there can be, so it sorts first.
+	// The least identifier there can be, so it sorts first, and the greatest,
+	// so it sorts last.
 	ghost := "did:plc:222222222222222222222222"
 	atproto_register(ghost, "ghost", alice)
-	w, page := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1")
-	if repos, _ := page["repos"].([]any); w.Code != http.StatusOK || page["cursor"] != ghost || len(repos) != 0 {
-		t.Errorf("THE POINT: a page passed by whole = %d %v", w.Code, page)
-	}
-	_, next := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost)
-	if repos, _ := next["repos"].([]any); len(repos) != 1 || repos[0].(map[string]any)["did"] != did {
-		t.Errorf("the page after = %v", next)
-	}
-	// A page whose every row is an account reached at another host lists
-	// none of them, and still moves on past them; one after it follows, the
-	// greatest identifier there can be, so the page is not the last.
 	atproto_register("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz", "ghost", alice)
-	var passed map[string]any
-	json.Unmarshal(atproto_request(t, "other.example", "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost).Body.Bytes(), &passed)
-	if repos, ok := passed["repos"].([]any); !ok || len(repos) != 0 || passed["cursor"] != did {
-		t.Errorf("THE POINT: a page of an account reached elsewhere, through another domain = %v", passed)
+	w, page := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1")
+	if repos, _ := page["repos"].([]any); w.Code != http.StatusOK || len(repos) != 1 || repos[0].(map[string]any)["did"] != did || page["cursor"] != did {
+		t.Errorf("THE POINT: the first page, read past the identity before the account = %d %v", w.Code, page)
 	}
-	_, own := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost)
-	if repos, _ := own["repos"].([]any); len(repos) != 1 || repos[0].(map[string]any)["did"] != did || own["cursor"] != did {
-		t.Errorf("CONTROL: the same page through the account's own host = %v", own)
+	_, next := atproto_json(t, "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+did)
+	if repos, _ := next["repos"].([]any); len(repos) != 0 || next["cursor"] != nil {
+		t.Errorf("the page after, of the identity passed by alone = %v", next)
+	}
+	// Only this host's domains are read.
+	here, _ := gin.CreateTestContext(httptest.NewRecorder())
+	here.Request = httptest.NewRequest("GET", "http://example.com/xrpc/com.atproto.sync.listRepos", nil)
+	there, _ := gin.CreateTestContext(httptest.NewRecorder())
+	there.Request = httptest.NewRequest("GET", "http://other.example/xrpc/com.atproto.sync.listRepos", nil)
+	if domains := atproto_domains_here(here); len(domains) != 1 || domains[0] != "example.com" {
+		t.Errorf("CONTROL: the domains reached through alice's host = %v", domains)
+	}
+	if domains := atproto_domains_here(there); len(domains) != 0 {
+		t.Errorf("THE POINT: the domains reached through another host = %v", domains)
+	}
+	// Through another domain, the account reached elsewhere is named nowhere.
+	var passed map[string]any
+	json.Unmarshal(atproto_request(t, "other.example", "/xrpc/com.atproto.sync.listRepos?limit=1").Body.Bytes(), &passed)
+	if repos, ok := passed["repos"].([]any); !ok || len(repos) != 0 || passed["cursor"] != nil {
+		t.Errorf("THE POINT: listRepos through another domain = %v, want no repositories and no cursor", passed)
+	}
+	var later map[string]any
+	json.Unmarshal(atproto_request(t, "other.example", "/xrpc/com.atproto.sync.listRepos?limit=1&cursor="+ghost).Body.Bytes(), &later)
+	if repos, ok := later["repos"].([]any); !ok || len(repos) != 0 || later["cursor"] != nil {
+		t.Errorf("THE POINT: listRepos through another domain after the first identity = %v, want no repositories and no cursor", later)
 	}
 }
 

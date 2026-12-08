@@ -304,7 +304,7 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 	// user is read afresh for each stanza: the stream's copy is as it was
 	// when the client bound.
 	if user_quiet_now(r.user.UID) {
-		xmpp_client_quiet(a, r, s, to)
+		xmpp_client_quiet(a, r, s, to, given)
 		return
 	}
 	switch s.name {
@@ -322,11 +322,15 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 // itself (xmpp_quiet_own), is answered, as is one to the server: answered
 // here, as an answer routed to a quiet user's account finds no one
 // (xmpp_account_of), which also refuses them an upload slot. Its presence
-// goes to no one, unremarked, as presence is never answered, and so do its
+// goes to no one, unremarked, as presence is never answered, its own kept
+// for the closing's cancelling to show (xmpp_withhold); and so do its
 // answers to anyone but the server. A message, and any other request, is
 // refused.
-func xmpp_client_quiet(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to jid.JID) {
+func xmpp_client_quiet(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to jid.JID, given bool) {
 	if s.name == "presence" {
+		if !given {
+			xmpp_withhold(r, s)
+		}
 		return
 	}
 	if s.name == "iq" {
@@ -1214,26 +1218,79 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 	}
 	switch kind {
 	case "":
+		xmpp_available(a, r, s)
+	case "unavailable":
+		r.lock.Lock()
+		r.withheld = false
+		r.lock.Unlock()
+		r.unavailable(s.inner)
+	}
+}
+
+// xmpp_available makes a client available with the presence it sent:
+// broadcast to the account's contacts and its other clients, the first time
+// with the contacts' asked for and what waited for it handed over
+// (xmpp_arrived).
+func xmpp_available(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) {
+	var p struct {
+		Priority string `xml:"priority"`
+		Show     string `xml:"show"`
+		Status   string `xml:"status"`
+	}
+	s.decode(&p)
+	r.lock.Lock()
+	if r.ended {
+		r.lock.Unlock()
+		return
+	}
+	first := !r.available
+	r.available = true
+	r.withheld = false
+	r.priority = xmpp_priority(p.Priority)
+	r.presence = s.inner
+	r.lock.Unlock()
+	xmpp_broadcast(a, r.full, s.inner, "")
+	if first {
+		presence_connect(a.user.UID, r.connection, "", "xmpp", "")
+		xmpp_arrived(a, r)
+	}
+	presence_set(a.user.UID, "", r.connection, xmpp_status(p.Show), strings.TrimSpace(p.Status))
+	// A client that ended meanwhile was told gone before it was told here,
+	// which would leave it shown with nothing to take it away: it is told
+	// gone again after.
+	r.lock.Lock()
+	ended := r.ended
+	if ended {
+		r.available = false
+	}
+	r.lock.Unlock()
+	if ended {
+		xmpp_broadcast(a, r.full, "", "unavailable")
+		presence_disconnect(a.user.UID, r.connection)
+	}
+}
+
+// xmpp_withhold keeps the presence a client of a quiet user sends for its
+// own, unshown, for the closing's cancelling to show (xmpp_reappear); one
+// saying it is unavailable leaves it nothing to show.
+func xmpp_withhold(r *xmpp_resource, s *xmpp_stanza) {
+	switch s.get("type") {
+	case "":
 		var p struct {
 			Priority string `xml:"priority"`
-			Show     string `xml:"show"`
-			Status   string `xml:"status"`
 		}
 		s.decode(&p)
 		r.lock.Lock()
-		first := !r.available
-		r.available = true
-		r.priority = xmpp_priority(p.Priority)
-		r.presence = s.inner
+		r.withheld, r.priority, r.presence = true, xmpp_priority(p.Priority), s.inner
 		r.lock.Unlock()
-		xmpp_broadcast(a, r.full, s.inner, "")
-		if first {
-			presence_connect(a.user.UID, r.connection, "", "xmpp", "")
-			xmpp_arrived(a, r)
-		}
-		presence_set(a.user.UID, "", r.connection, xmpp_status(p.Show), strings.TrimSpace(p.Status))
 	case "unavailable":
-		r.unavailable(s.inner)
+		r.lock.Lock()
+		r.withheld = false
+		r.lock.Unlock()
+		// Gone, as the closing would tell: taken before the closing's quieting
+		// reached the client, it leaves it unavailable, so that is not then
+		// withheld to be shown again.
+		r.unavailable("")
 	}
 }
 
@@ -1343,7 +1400,10 @@ func xmpp_arrived(a *xmpp_account, r *xmpp_resource) {
 
 // xmpp_probes asks the account's contacts whose presence it may see for it,
 // where a client has come online no faster than it takes their answers, and
-// reports false where the client ends meanwhile.
+// reports false where the client ends meanwhile. A user gone quiet
+// meanwhile (user_quiet), read afresh for each, asks no one more, as
+// nothing of them is published: the presence that set them asking was taken
+// before the closing.
 func xmpp_probes(a *xmpp_account, r *xmpp_resource) bool {
 	for _, item := range xmpp_roster(a) {
 		if item.subscription != "to" && item.subscription != "both" {
@@ -1352,6 +1412,9 @@ func xmpp_probes(a *xmpp_account, r *xmpp_resource) bool {
 		if to, err := jid.Parse(item.address); err == nil && !xmpp_blocked(a.user, to) {
 			if r != nil && !r.room() {
 				return false
+			}
+			if user_quiet_now(a.user.UID) {
+				return true
 			}
 			xmpp_route(xmpp_make("presence", "", "type", "probe"), a.address, to)
 		}
@@ -2084,7 +2147,8 @@ func xmpp_hosted_read(a *xmpp_account, conversation string, id string) error {
 }
 
 // xmpp_hosted_share keeps whether the account shows the user's presence, and
-// shows its contacts what that now makes it.
+// shows its contacts what that now makes it, in turn with the user's other
+// tellings to XMPP (presence_tell).
 func xmpp_hosted_share(a *xmpp_account, shared bool) {
 	db := db_user(a.user, "user")
 	defer db.close()
@@ -2097,7 +2161,8 @@ func xmpp_hosted_share(a *xmpp_account, shared bool) {
 			warn("XMPP account %s: presence sharing not kept: %v", a.id, err)
 		}
 	}
-	xmpp_mochi_update(a.user.UID)
+	uid := a.user.UID
+	presence_tell(uid, "chat", func() { xmpp_mochi_update(uid) })
 }
 
 // xmpp_priority reads a presence's priority.

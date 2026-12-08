@@ -73,35 +73,53 @@ func api_user_close(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 // user a cancellation notice. Returns the purge timestamp. Errors if the
 // account is not currently active (re-closing is a no-op error).
 func user_close(user *User, language string) (int64, error) {
-	db := db_open("db/users.db")
+	purge, err := func() (int64, error) {
+		unlock := closure_holding(user.UID)
+		defer unlock()
+		db := db_open("db/users.db")
 
-	row, _ := db.row("select status from users where uid=?", user.UID)
-	if row == nil {
-		return 0, fmt.Errorf("user not found")
+		row, _ := db.row("select status from users where uid=?", user.UID)
+		if row == nil {
+			return 0, fmt.Errorf("user not found")
+		}
+		status, _ := row["status"].(string)
+		if status != "active" {
+			return 0, fmt.Errorf("account is not active")
+		}
+
+		purge := now() + int64(account_closing_days())*86400
+		db.exec("update users set status='closing', purge=? where uid=? and status='active'", purge, user.UID)
+
+		// Drop every active session so the account looks gone immediately; the
+		// user re-authenticates to reach the reactivation interstitial.
+		sessions_revoke_all(user.UID)
+		// Other networks see them offline from now, as nothing of a closing
+		// user is published (user_quiet), their XMPP clients still connected
+		// among them.
+		presence_notify(user.UID)
+		xmpp_quiet(user.UID)
+		// Their linked accounts' sessions end, as for a suspended user, since
+		// nothing of a closing user is taken in; cancelling the closure starts
+		// them again (web_auth_close_cancel).
+		linked_stop_user(user.UID)
+		return purge, nil
+	}()
+	if err != nil {
+		return 0, err
 	}
-	status, _ := row["status"].(string)
-	if status != "active" {
-		return 0, fmt.Errorf("account is not active")
-	}
-
-	purge := now() + int64(account_closing_days())*86400
-	db.exec("update users set status='closing', purge=? where uid=? and status='active'", purge, user.UID)
-
-	// Drop every active session so the account looks gone immediately; the user
-	// re-authenticates to reach the reactivation interstitial.
-	sessions_revoke_all(user.UID)
-	// Other networks see them offline from now, as nothing of a closing user
-	// is published (user_quiet), their XMPP clients still connected among
-	// them.
-	presence_notify(user.UID)
-	xmpp_quiet(user.UID)
-	// Their linked accounts' sessions end, as for a suspended user, since
-	// nothing of a closing user is taken in; cancelling the closure starts
-	// them again (web_auth_close_cancel).
-	linked_stop_user(user.UID)
 
 	email_account_closing(user, user.Username, purge, language)
 	return purge, nil
+}
+
+// closure_holding holds a user's closing and its cancelling apart, so that a
+// cancel landing as the account closes takes effect once the closing is done
+// with: part way through, it would leave the user active with their linked
+// sessions ended and their clients quiet. Answers the release.
+func closure_holding(uid string) func() {
+	l := lock("closure " + uid)
+	l.Lock()
+	return l.Unlock
 }
 
 // web_auth_close_cancel handles POST /_/auth/close/cancel: a user who has
@@ -118,18 +136,25 @@ func web_auth_close_cancel(c *gin.Context) {
 		return
 	}
 
-	db := db_open("db/users.db")
-	db.exec("update users set status='active', purge=0 where uid=? and status='closing'", u.UID)
-	// Other networks see their presence again.
-	presence_notify(u.UID)
-	// Their linked accounts' sessions start as they do for an active user at
-	// startup, which passed over them while closing (linked_resume); one still
-	// running from before the closing runs on (linked_start). Each holds the
-	// user as read now, active, since what it hears is dropped for a quiet
-	// one (linked_inbound).
-	if user := user_by_uid(u.UID); user != nil && user.Status == "active" {
-		linked_resume_user(user)
-	}
+	func() {
+		unlock := closure_holding(u.UID)
+		defer unlock()
+		db := db_open("db/users.db")
+		db.exec("update users set status='active', purge=0 where uid=? and status='closing'", u.UID)
+		// Other networks see their presence again.
+		presence_notify(u.UID)
+		// Their linked accounts' sessions start as they do for an active user
+		// at startup, which passed over them while closing (linked_resume);
+		// one still running from before the closing runs on (linked_start).
+		// Each holds the user as read now, active, since what it hears is
+		// dropped for a quiet one (linked_inbound). Their XMPP clients still
+		// connected are shown again with the presence each last sent
+		// (xmpp_reappear).
+		if user := user_by_uid(u.UID); user != nil && user.Status == "active" {
+			linked_resume_user(user)
+			xmpp_reappear(u.UID)
+		}
+	}()
 
 	audit_account_reactivated(u.Username, rate_limit_client_ip(c))
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})

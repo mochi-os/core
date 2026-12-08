@@ -89,6 +89,7 @@ type xmpp_resource struct {
 	available  bool
 	priority   int
 	presence   string
+	withheld   bool
 	connection string
 	directed   map[string]bool
 	rooms      map[string]bool
@@ -165,25 +166,58 @@ func xmpp_password_ended(password string) {
 // connected, as each going offline would, as the user goes quiet closing
 // their account (user_quiet): nothing of them is published from then. Each
 // stays connected; what it sends is refused or goes nowhere
-// (xmpp_client_quiet), and once the closing is cancelled its next presence
-// goes out as any does. Each is taken under its hold, so presence the
-// client sent as the user closed has gone out before it is told gone.
+// (xmpp_client_quiet), its presence kept, withheld, for the closing's
+// cancelling to show (xmpp_reappear). Each is taken under its hold, so
+// presence the client sent as the user closed has gone out before it is
+// told gone.
 func xmpp_quiet(uid string) {
-	xmpp_resources_lock.Lock()
-	var quieted []*xmpp_resource
-	for _, resources := range xmpp_resources {
-		for _, r := range resources {
-			if r.user != nil && r.user.UID == uid {
-				quieted = append(quieted, r)
-			}
-		}
-	}
-	xmpp_resources_lock.Unlock()
-	for _, r := range quieted {
+	for _, r := range xmpp_resources_user(uid) {
 		r.taking.Lock()
+		r.lock.Lock()
+		r.withheld = r.withheld || r.available
+		r.lock.Unlock()
 		r.unavailable("")
 		r.taking.Unlock()
 	}
+}
+
+// xmpp_reappear gives each of a user's clients still connected whose
+// presence is withheld (xmpp_quiet) that presence again, as the closing is
+// cancelled: the last it sent goes out as its own does (xmpp_available,
+// which passes over one ended since the list was read), the account's
+// contacts asked for theirs again.
+// Each is taken under its hold, and only while the user is not quiet, read
+// afresh, so presence the client sends meanwhile is taken after it, and a
+// closing since keeps it withheld.
+func xmpp_reappear(uid string) {
+	for _, r := range xmpp_resources_user(uid) {
+		r.taking.Lock()
+		if !user_quiet_now(uid) {
+			r.lock.Lock()
+			withheld, inner := r.withheld, r.presence
+			r.withheld = false
+			r.lock.Unlock()
+			if withheld {
+				xmpp_available(&xmpp_account{user: r.user, id: r.account, address: r.address}, r, xmpp_make("presence", inner))
+			}
+		}
+		r.taking.Unlock()
+	}
+}
+
+// xmpp_resources_user lists a user's bound resources, of every account.
+func xmpp_resources_user(uid string) []*xmpp_resource {
+	xmpp_resources_lock.Lock()
+	defer xmpp_resources_lock.Unlock()
+	var out []*xmpp_resource
+	for _, resources := range xmpp_resources {
+		for _, r := range resources {
+			if r.user != nil && r.user.UID == uid {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
 }
 
 // xmpp_resources_of lists an account's bound resources.

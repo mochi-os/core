@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 53
+	schema_version = 54
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -2507,6 +2507,8 @@ func db_upgrade() {
 			db_upgrade_52()
 		case 53:
 			db_upgrade_53()
+		case 54:
+			db_upgrade_54()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5287,6 +5289,43 @@ func db_upgrade_53() {
 		directory.exec("create index if not exists " + table + "_received on " + table + "( received, entity, peer )")
 	}
 	directory.exec("create table if not exists cursors ( peer text not null primary key, entries integer not null default 0, tombstones integer not null default 0 )")
+}
+
+// db_upgrade_54 gives each event of networks.db's Bluesky update stream the
+// host its account is reached at, firehose.host, and indexes the stream by
+// it: a subscriber is sent only the events of the accounts reached at the
+// host it subscribed through (atproto_subscribe), so that no one learns from
+// the stream which domains share the server. The events kept from before are
+// given the host their account is reached at now, as stream_append gives it;
+// one whose account has left the server, its identity gone, keeps none and
+// is sent to no one. A networks.db with no stream has nothing to change;
+// db_create lays the same for new installs.
+func db_upgrade_54() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='firehose'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 54: firehose table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if have, _ := networks.exists("select 1 from pragma_table_info('firehose') where name='host'"); !have {
+		networks.exec("alter table firehose add column host text not null default ''")
+	}
+	networks.exec("create index if not exists firehose_host on firehose(host, sequence)")
+	// An actor marked deleted still names the domain its account was reached
+	// at while its identity is held.
+	rows, err := networks.rows("select distinct actors.domain from firehose join identities on identities.did=firehose.did join actors on actors.id=identities.account and actors.user=identities.user and actors.network='bluesky' where firehose.host=''")
+	if err != nil {
+		warn("Schema upgrade 54: the stream's events kept from before not given their hosts, and sent to no one: %v", err)
+		return
+	}
+	// A statement a domain, not an identity: the stream has no index by
+	// identity, and each would read it whole.
+	for _, row := range rows {
+		domain := row_string(row, "domain")
+		networks.exec("update firehose set host=? where host='' and did in (select identities.did from identities join actors on actors.id=identities.account and actors.user=identities.user and actors.network='bluesky' where actors.domain=?)", signin_reached("bluesky", domain), domain)
+	}
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

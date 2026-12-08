@@ -4558,7 +4558,7 @@ func rooms_object_create(ctx context.Context, h *matrix_hosted, object map[strin
 	if err != nil {
 		return nil, err
 	}
-	signals_presence(h, signals_renewed)
+	signals_presence_told(h, signals_renewed)
 	return map[string]any{"id": id, "url": "https://matrix.to/#/" + room + "/" + id, "data": content}, nil
 }
 

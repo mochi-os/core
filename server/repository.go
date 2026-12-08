@@ -981,10 +981,10 @@ func repository_commit(ctx context.Context, r *repository, ops []repository_oper
 	if quiet {
 		return event, nil
 	}
-	for _, made := range change.commits {
-		event.sequence = stream_append(r.did, "#commit", repository_body(r.did, made))
-	}
 	domain, _ := account_data(row)["domain"].(string)
+	for _, made := range change.commits {
+		event.sequence = stream_append(r.did, domain, "#commit", repository_body(r.did, made))
+	}
 	atproto_notify(domain)
 	return event, nil
 }
@@ -1214,7 +1214,6 @@ func repository_body(did string, made repository_made) map[string]any {
 		"blocks": atdata.Bytes(made.archive),
 		"ops":    changes,
 		"blobs":  []any{},
-		"time":   time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if made.since != "" {
 		body["since"] = made.since
@@ -2258,6 +2257,11 @@ func atproto_manager() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		atproto_repair(ctx)
 		cancel()
+		guard("Bluesky feed renaming", nil, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			atproto_generators_repair(ctx)
+		})
 	}
 }
 

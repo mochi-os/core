@@ -576,6 +576,75 @@ func TestAtprotoGenerator(t *testing.T) {
 	}
 }
 
+// TestAtprotoGeneratorsRenamed: a generator record made while every record
+// named this server's service at its own domain is renamed to the host its
+// account is reached at, under its own key, once, waiting for the relay's
+// budget behind what people write themselves; one naming another service, and
+// the records of an account deactivated as it stands under the writer, are
+// left as they are.
+func TestAtprotoGeneratorsRenamed(t *testing.T) {
+	alice, f, _ := create_appview_test_env(t)
+	saved_domain := server_domain_name
+	server_domain_name = "hub.example"
+	t.Cleanup(func() { server_domain_name = saved_domain })
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	made := map[string]string{}
+	for _, service := range []string{"did:web:hub.example", "did:web:feeds.elsewhere"} {
+		value, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("b1"), sl_encode(map[string]any{"$type": "app.bsky.feed.generator", "did": service, "displayName": service, "createdAt": "2026-10-15T00:00:00Z"})}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		made[service] = sl_decode_map(value)["id"].(string)
+	}
+	services := func() map[string]string {
+		out := map[string]string{}
+		items, _ := repository_records(alice, "b1", "app.bsky.feed.generator", 100, "", false)
+		for _, item := range items {
+			record, _ := item["value"].(map[string]any)
+			out["at://"+f.did+"/app.bsky.feed.generator/"+row_string(item, "rkey")], _ = record["did"].(string)
+		}
+		return out
+	}
+	if named := services(); len(named) != 2 || named[made["did:web:hub.example"]] != "did:web:hub.example" {
+		t.Fatalf("CONTROL: the records name %v", named)
+	}
+
+	user := db_user_brief(alice, "user")
+	if err := user.account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
+		t.Fatal(err)
+	}
+	atproto_generators_rename(context.Background(), alice, "b1", "did:web:hub.example", "did:web:example.com")
+	if named := services(); named[made["did:web:hub.example"]] != "did:web:hub.example" {
+		t.Errorf("THE POINT: a deactivated account's record was renamed: %v", named)
+	}
+	if err := user.account_data_set("b1", map[string]any{"deactivated": false}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The relay's budget spent but for a person's own write.
+	used, _ := atproto_budget_used()
+	saved_hour := atproto_budget_hour
+	atproto_budget_hour = used + 1
+	t.Cleanup(func() { atproto_budget_hour = saved_hour })
+	atproto_generators_repair(context.Background())
+	if row, _ := db_user_brief(alice, "networks").row("select count(*) as n, coalesce(sum(sourced), 0) as sourced from waiting where account='b1'"); row_int(row, "n") != 1 || row_int(row, "sourced") != 1 {
+		t.Errorf("THE POINT: with the budget spent but for people's own writes, %d renamings wait, %d of them behind those", row_int(row, "n"), row_int(row, "sourced"))
+	}
+	named := services()
+	if named[made["did:web:hub.example"]] != "did:web:example.com" {
+		t.Errorf("THE POINT: the record naming the server's own domain names %q under its key, want did:web:example.com", named[made["did:web:hub.example"]])
+	}
+	if named[made["did:web:feeds.elsewhere"]] != "did:web:feeds.elsewhere" || len(named) != 2 {
+		t.Errorf("the record naming another service, or the records, changed: %v", named)
+	}
+	// Again, nothing is written.
+	head := repository_get(alice, "b1").head
+	atproto_generators_repair(context.Background())
+	if repository_get(alice, "b1").head != head {
+		t.Error("CONTROL: renamed again, a record was written")
+	}
+}
+
 // TestAtprotoSubject: a client signing in to a hosted Bluesky account is told
 // the account's identifier as the subject of its tokens, which is how an AT
 // Protocol client, and Mochi's own sign-in provider, knows the account.

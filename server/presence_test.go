@@ -270,6 +270,78 @@ func TestPresenceToldInOrder(t *testing.T) {
 	}
 }
 
+// TestPresenceShareInTurn: a hosted Matrix account's showing of the user's
+// presence, changed by an app, is told in turn with the other tellings of
+// the user's presence to Matrix, so the last to run reads what the state came
+// to.
+func TestPresenceShareInTurn(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db_open("db/sessions.db").exec("create table if not exists seen (user text primary key, time integer not null)")
+	saved := presence_connections
+	presence_connections = map[string]map[string]*presence_connection{}
+	t.Cleanup(func() {
+		presence_settle()
+		presence_connections = saved
+	})
+	shown := func() string {
+		row, _ := networks_database().row("select shown from presence where account='m1'")
+		return row_string(row, "shown")
+	}
+	h := matrix_hosted_of(alice, account_hosted_get(alice, "m1"))
+	if h == nil {
+		t.Fatal("alice has no hosted Matrix account")
+	}
+	presence_connect(alice.UID, "w1", "", "web", "")
+	wait(t, "CONTROL: the hosted Matrix account shows the user online", func() bool { return shown() == "online\n" })
+
+	// A telling of alice's presence to Matrix is under way.
+	value, _ := presence_order.LoadOrStore(alice.UID+" signals", &sync.Mutex{})
+	telling := value.(*sync.Mutex)
+	var held sync.Once
+	release := func() { held.Do(telling.Unlock) }
+	telling.Lock()
+	t.Cleanup(release)
+	signals_share(h, false)
+	time.Sleep(300 * time.Millisecond)
+	if shown() != "online\n" {
+		t.Errorf("THE POINT: the sharing changed was told while another telling was under way: %q", shown())
+	}
+	release()
+	wait(t, "CONTROL: the sharing changed told once the other is done", func() bool { return shown() == "offline\n" })
+}
+
+// TestPresenceToldOfRemoved: a hosted Matrix account's telling, waiting for
+// its turn while the account is removed, tells nothing: the account's
+// presence was forgotten with it for the next account at the address.
+func TestPresenceToldOfRemoved(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db_open("db/sessions.db").exec("create table if not exists seen (user text primary key, time integer not null)")
+	saved := presence_connections
+	presence_connections = map[string]map[string]*presence_connection{}
+	t.Cleanup(func() {
+		presence_settle()
+		presence_connections = saved
+	})
+	h := matrix_hosted_of(alice, account_hosted_get(alice, "m1"))
+	if h == nil {
+		t.Fatal("alice has no hosted Matrix account")
+	}
+	value, _ := presence_order.LoadOrStore(alice.UID+" signals", &sync.Mutex{})
+	telling := value.(*sync.Mutex)
+	var held sync.Once
+	release := func() { held.Do(telling.Unlock) }
+	telling.Lock()
+	t.Cleanup(release)
+	signals_presence_told(h, signals_always)
+	db_user(alice, "user").exec("delete from accounts where id='m1'")
+	clients_forget(alice, "m1", h.address)
+	release()
+	presence_settle()
+	if row, _ := networks_database().row("select shown from presence where account='m1'"); row != nil {
+		t.Errorf("THE POINT: the removed account's presence was kept again: %v", row)
+	}
+}
+
 // TestPresenceQuietWhileClosing: of a user closing their account other
 // networks are shown nothing while Mochi is open: their hosted Matrix account
 // tells its rooms and this server's clients that they are offline, their

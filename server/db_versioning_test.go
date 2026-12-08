@@ -1013,6 +1013,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_52.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_53()
 	check("db_upgrade_53.directory", versioning_schema(directory))
+	db_upgrade_54()
+	check("db_upgrade_54.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1192,6 +1194,38 @@ func TestSchema37KeepsPasswordsUnderNoApp(t *testing.T) {
 			t.Errorf("THE POINT: token %s is under app %q, want %q", hash, row_string(row, "app"), want)
 		}
 	}
+}
+
+// TestSchema54GivesTheStreamItsHosts: schema 54 gives each event the update
+// stream kept the host its account is reached at, an account whose actor is
+// marked deleted while its identity is held included, and an event of an
+// account gone none; run again it changes nothing.
+func TestSchema54GivesTheStreamItsHosts(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table firehose (sequence integer not null primary key autoincrement, did text not null, kind text not null, body blob not null, created integer not null)")
+	networks.exec("create table identities (did text not null primary key, account text not null, user text not null, created integer not null)")
+	networks.exec("create table actors (id text not null primary key, user text not null, domain text not null, handle text not null, network text not null, created integer not null, deleted integer not null default 0, key text not null default '')")
+	networks.exec("insert into identities (did, account, user, created) values ('did:plc:here', 'b1', 'u1', 1), ('did:plc:leaving', 'b2', 'u1', 1)")
+	networks.exec("insert into actors (id, user, domain, handle, network, created) values ('b1', 'u1', 'example.com', 'alice', 'bluesky', 1)")
+	networks.exec("insert into actors (id, user, domain, handle, network, created, deleted) values ('b2', 'u1', 'other.example', 'alice', 'bluesky', 1, 5)")
+	networks.exec("insert into firehose (sequence, did, kind, body, created) values (1, 'did:plc:here', '#identity', x'00', 1), (2, 'did:plc:gone', '#account', x'00', 1), (3, 'did:plc:here', '#commit', x'00', 1), (4, 'did:plc:leaving', '#account', x'00', 1)")
+	check := func() {
+		t.Helper()
+		for sequence, want := range map[int]string{1: "example.com", 2: "", 3: "example.com", 4: "other.example"} {
+			row, _ := networks.row("select host from firehose where sequence=?", sequence)
+			if row == nil || row_string(row, "host") != want {
+				t.Errorf("THE POINT: event %d has host %v, want %q", sequence, row, want)
+			}
+		}
+		if !versioning_has(networks, "firehose_host") {
+			t.Error("the stream is not indexed by host")
+		}
+	}
+	db_upgrade_54()
+	check()
+	db_upgrade_54()
+	check()
 }
 
 // TestUpgradeFileSurvivesAPanickingStep: a step that panics is a failed step:

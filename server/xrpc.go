@@ -1350,16 +1350,16 @@ func xrpc_activation(c *gin.Context, active bool) {
 		}
 	}
 	if active {
-		stream_append(s.did, "#identity", map[string]any{"did": s.did, "handle": row_string(row, "identifier")})
-		stream_append(s.did, "#account", map[string]any{"did": s.did, "active": true})
+		stream_append(s.did, domain, "#identity", map[string]any{"did": s.did, "handle": row_string(row, "identifier")})
+		stream_append(s.did, domain, "#account", map[string]any{"did": s.did, "active": true})
 		if blocks, rev, err := repository_head(ctx, s.user, s.id); err == nil {
-			stream_append(s.did, "#sync", map[string]any{"did": s.did, "blocks": atdata.Bytes(blocks), "rev": rev})
+			stream_append(s.did, domain, "#sync", map[string]any{"did": s.did, "blocks": atdata.Bytes(blocks), "rev": rev})
 		} else if !errors.Is(err, repository_uncommitted) {
 			warn("Repository %s not announced on activation: %v", s.id, err)
 		}
 		atproto_crawl_later(domain)
 	} else {
-		stream_append(s.did, "#account", map[string]any{"did": s.did, "active": false, "status": "deactivated"})
+		stream_append(s.did, domain, "#account", map[string]any{"did": s.did, "active": false, "status": "deactivated"})
 	}
 	c.JSON(http.StatusOK, map[string]any{})
 }

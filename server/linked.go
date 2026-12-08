@@ -1961,11 +1961,13 @@ func linked_user_each(user *User, fn func(user *User, l *linked)) {
 }
 
 // linked_start begins an account's session, unless one is running or its
-// user is suspended. The suspension is read under linked_lock, and
-// user_suspend writes it before ending the user's sessions under the same
-// lock, so a start that reads the user as not suspended is ended by the
-// suspension, whoever began it: a settling of a restore (restore_complete),
-// an activation, or a request the suspension overtook.
+// user is suspended or quiet (user_quiet), of whom nothing is taken in. Both
+// are read under linked_lock, and user_suspend and user_close write them
+// before ending the user's sessions under the same lock, so a start that
+// reads the user as neither is ended by the suspension or the closing,
+// whoever began it: a settling of a restore (restore_complete), an
+// activation, a sign-in with the account (linked_store), or a request
+// either overtook.
 func linked_start(l *linked) {
 	if !networks_development || !linked_held(l.kind) {
 		return
@@ -1976,7 +1978,7 @@ func linked_start(l *linked) {
 	if _, running := linked_sessions[key]; running {
 		return
 	}
-	if user_suspended(l.user.UID) {
+	if user_suspended(l.user.UID) || user_quiet_now(l.user.UID) {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())

@@ -676,7 +676,8 @@ func xrpc_apply(ctx context.Context, s *xrpc_session, writes []*xrpc_write, chec
 			deleted = append(deleted, record)
 		}
 		all := append(repository_waiting(r), ops...)
-		held, refused := atproto_budget_reserve(r.did, repository_commits(len(all)), false, true)
+		domain, _ := account_data(s.row)["domain"].(string)
+		held, refused := atproto_budget_reserve(r.did, domain, repository_commits(len(all)), false, true)
 		if refused != nil {
 			return false, nil, nil, refused
 		}
@@ -1246,9 +1247,9 @@ func xrpc_missing_blobs(c *gin.Context) {
 // taken-down account does neither: only the owner restores it. A request for
 // the state the account is in already changes nothing and tells the relays
 // nothing; the events of a change are held to the account's share of the
-// relay's budget and to the server's, as a client's writes are, but for a
+// relay's budget and to its host's, as a client's writes are, but for a
 // deactivation and an arriving account's first activation, which pass the
-// server's (atproto_budget_status). The change is made under the
+// host's (atproto_budget_status). The change is made under the
 // repository's writer, which a takedown takes too, from the account as it
 // stands then: so no commit goes out between the account's status and the
 // events that tell it, and a takedown made while the directory was read is
@@ -1298,17 +1299,17 @@ func xrpc_activation(c *gin.Context, active bool) {
 	if active {
 		events = 3
 	}
-	// A deactivation, one event, goes past the server's budget, held to the
+	// A deactivation, one event, goes past the host's budget, held to the
 	// account's share (atproto_budget_status), so an account can always
 	// leave; so does an arriving account's first activation, dark until
 	// then (atproto_budget_first). Every other activation is held to the
-	// server's budget as well, so toggling an account cannot spend past it.
+	// host's budget as well, so toggling an account cannot spend past it.
 	var held func()
 	var refused *atproto_budget_refusal
 	if arriving, _ := account_data(row)["arriving"].(bool); !active || arriving && atproto_budget_first(s.did) {
-		held, refused = atproto_budget_status(s.did, events)
+		held, refused = atproto_budget_status(s.did, domain, events)
 	} else {
-		held, refused = atproto_budget_reserve(s.did, events, false, true)
+		held, refused = atproto_budget_reserve(s.did, domain, events, false, true)
 	}
 	if refused != nil {
 		xrpc_refused(c, refused)

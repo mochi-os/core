@@ -414,3 +414,53 @@ func TestPresenceQuietWhileClosing(t *testing.T) {
 		t.Errorf("after cancelling, the linked account shows %q, XMPP shows them %v", linked(), chat())
 	}
 }
+
+// TestPresenceQuietWhileSuspended: of a suspended user other networks are
+// shown nothing, as of a closing one: suspending tells their hosted Matrix
+// account's rooms that they are offline, their hosted XMPP account shows
+// nothing, and a linked account shows offline. Lifting the suspension shows
+// the user again.
+func TestPresenceQuietWhileSuspended(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db_open("db/sessions.db").exec("create table if not exists seen (user text primary key, time integer not null)")
+	saved := presence_connections
+	presence_connections = map[string]map[string]*presence_connection{}
+	t.Cleanup(func() {
+		presence_settle()
+		presence_connections = saved
+	})
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', '', '@alice:matrix.example', '{}', 1, 1, 1)")
+	shown := func() string {
+		row, _ := networks_database().row("select shown from presence where account='m1'")
+		return row_string(row, "shown")
+	}
+	linked := func() string {
+		status, _ := linked_presence(&linked{user: alice, id: "l1"})
+		return status
+	}
+	chat := func() bool {
+		_, _, shown := xmpp_mochi_shown(&xmpp_account{user: alice, id: "x1"})
+		return shown
+	}
+
+	presence_connect(alice.UID, "w1", "", "web", "")
+	wait(t, "CONTROL: the hosted Matrix account shows the user online", func() bool { return shown() == "online\n" })
+	if linked() != "online" || !chat() {
+		t.Fatalf("CONTROL: an active user's linked account shows %q, XMPP shows them %v", linked(), chat())
+	}
+
+	user_suspend(alice.UID)
+	wait(t, "THE POINT: suspending shows the user offline to the Matrix account's rooms", func() bool { return shown() == "offline\n" })
+	if linked() != "offline" {
+		t.Errorf("THE POINT: a suspended user's linked account shows %q", linked())
+	}
+	if chat() {
+		t.Error("THE POINT: a suspended user's XMPP account shows them")
+	}
+
+	user_activate(alice.UID)
+	wait(t, "THE POINT: lifting the suspension shows the user again", func() bool { return shown() == "online\n" })
+	if linked() != "online" || !chat() {
+		t.Errorf("THE POINT: once the suspension is lifted, the linked account shows %q, XMPP shows them %v", linked(), chat())
+	}
+}

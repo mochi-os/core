@@ -68,17 +68,30 @@ func user_pending(u *User) bool {
 // mid-restore, or closing within the grace period, when nothing of them is
 // published or taken in and their addresses answer as no one's (the
 // federation plan, "Closing an account"); cancelling the closure brings them
-// back.
+// back. A suspended user is quiet too (user_quiet_now), and is never one
+// given here: user_by_uid answers no one for them.
 func user_quiet(u *User) bool {
 	return u != nil && slices.Contains(user_quiet_statuses, u.Status)
 }
 
 // user_quiet_now is user_quiet for a user by id, read afresh, for what runs
-// apart from any request: suspended or not, and quiet too where the user
-// cannot be read, so that what is published fails closed.
+// apart from any request: quiet while suspended too, until the suspension
+// is lifted, and where the user cannot be read, so that what is published
+// fails closed.
 func user_quiet_now(uid string) bool {
-	row, err := db_open("db/users.db").row("select status from users where uid=?", uid)
-	return err != nil || row == nil || slices.Contains(user_quiet_statuses, row_string(row, "status"))
+	row, err := db_open("db/users.db").row("select status, suspended from users where uid=?", uid)
+	return err != nil || row == nil || row_int(row, "suspended") != 0 || slices.Contains(user_quiet_statuses, row_string(row, "status"))
+}
+
+// user_unquiet shows a user again as what kept them quiet is lifted - a
+// closing cancelled, a suspension ended - unless something else still does
+// (user_quiet): other networks are told their presence, and their XMPP
+// clients still connected are shown again and put back in the rooms they were
+// in (xmpp_reappear). It is called with the user's closure held
+// (closure_holding).
+func user_unquiet(uid string) {
+	presence_notify(uid)
+	xmpp_reappear(uid)
 }
 
 // user_quiet_statuses are the statuses user_quiet answers true for, for a
@@ -1904,12 +1917,21 @@ func api_user_suspend(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	return sl.True, nil
 }
 
-// user_suspend suspends a user: their linked accounts' sessions end with them,
-// as they would leave the user's accounts streaming to the apps meanwhile.
-// Where the account is in its life is left as it was, so a closure still
-// falls due and a restore still finishes.
+// user_suspend suspends a user, who is quiet from then (user_quiet): other
+// networks see them offline, their XMPP clients still connected among them,
+// whose presence is withheld for the activation to show (xmpp_quiet); and
+// their linked accounts' sessions end with them, as they would leave the
+// user's accounts streaming to the apps meanwhile. Where the account is in
+// its life is left as it was, so a closure still falls due and a restore
+// still finishes. It is held apart from a closing, its cancelling and an
+// activation (closure_holding), so that one landing meanwhile takes effect
+// once the suspension is done with.
 func user_suspend(id string) {
+	unlock := closure_holding(id)
+	defer unlock()
 	db_open("db/users.db").exec("update users set suspended=1 where uid=?", id)
+	presence_notify(id)
+	xmpp_quiet(id)
 	linked_stop_user(id)
 }
 
@@ -1958,9 +1980,23 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // blocks and starting the linked accounts' sessions as it ends
 // (restore_complete). A closing user's settling waits for the closure's
 // cancelling and the next start (restore_resume), as their accounts are not
-// this server's until it is done.
+// this server's until it is done. A user the suspension alone kept quiet is
+// shown again (user_unquiet); one still closing or restoring stays quiet.
 func user_activate(id string) {
-	db_open("db/users.db").exec("update users set suspended=0 where uid=?", id)
+	func() {
+		unlock := closure_holding(id)
+		defer unlock()
+		db := db_open("db/users.db")
+		if suspended, _ := db.exists("select 1 from users where uid=? and suspended=1", id); !suspended {
+			return
+		}
+		// Mochi's own sessions return to their rooms once the user is shown,
+		// marked before the suspension is lifted, so a telling in between
+		// does not find them shown and not returning.
+		xmpp_mochi_return(id)
+		db.exec("update users set suspended=0 where uid=?", id)
+		user_unquiet(id)
+	}()
 	user := user_by_uid(id)
 	if user == nil || user_pending(user) {
 		return

@@ -622,7 +622,7 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	}
 
 	// The relay's budget spent but for a person's own write.
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	saved_hour := atproto_budget_hour
 	atproto_budget_hour = used + 1
 	t.Cleanup(func() { atproto_budget_hour = saved_hour })

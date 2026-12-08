@@ -515,6 +515,69 @@ func TestAtprotoAccount(t *testing.T) {
 	}
 }
 
+// TestAtprotoQuietByHandle: the repository of a user closing their account
+// answers by its handle as by its identifier, as one this server does not
+// hold, and its handle resolves neither at its host nor through
+// resolveHandle; nor does a domain the user runs whose account took the
+// domain itself as its handle. While the user is active each answers.
+func TestAtprotoQuietByHandle(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	route_normalise_domain(t, "alice.example")
+	if _, err := route_create("alice.example", "", "app", "feeds", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b2', 'bluesky', '', 'alice.example', ?, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "boss", "domain": "alice.example", "apex": true, "did": "did:plc:b2"}))
+	reads := []struct{ path, name, unknown string }{
+		{"/xrpc/com.atproto.repo.describeRepo?repo=%s", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.repo.describeRepo?repo=%s", "alice.example.com", "nobody.example.com"},
+		{"/xrpc/com.atproto.repo.getRecord?repo=%s&collection=app.bsky.actor.profile&rkey=self", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.repo.getRecord?repo=%s&collection=app.bsky.actor.profile&rkey=self", "alice.example.com", "nobody.example.com"},
+		{"/xrpc/com.atproto.repo.listRecords?repo=%s&collection=app.bsky.actor.profile", did, "did:plc:nobodynobodynobodynobody"},
+		{"/xrpc/com.atproto.repo.listRecords?repo=%s&collection=app.bsky.actor.profile", "alice.example.com", "nobody.example.com"},
+	}
+	resolutions := []struct{ host, path, unknown string }{
+		{"alice.example.com", "/.well-known/atproto-did", "nobody.example.com"},
+		{"alice.example", "/.well-known/atproto-did", "nobody.example"},
+		{"example.com", "/xrpc/com.atproto.identity.resolveHandle?handle=alice.example.com", ""},
+	}
+	for _, read := range reads {
+		if w := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.name)); w.Code != http.StatusOK {
+			t.Errorf("CONTROL: %s while active = %d %.200q", fmt.Sprintf(read.path, read.name), w.Code, w.Body.String())
+		}
+	}
+	for _, r := range resolutions {
+		if w := atproto_request(t, r.host, r.path); w.Code != http.StatusOK {
+			t.Errorf("CONTROL: %s at %s while active = %d %.200q", r.path, r.host, w.Code, w.Body.String())
+		}
+	}
+
+	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
+	for _, read := range reads {
+		here := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.name))
+		absent := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.unknown))
+		if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
+			t.Errorf("THE POINT: %s while closing = %d %.200q, a repository not here = %d %.200q", fmt.Sprintf(read.path, read.name), here.Code, here.Body.String(), absent.Code, absent.Body.String())
+		}
+	}
+	for _, r := range resolutions {
+		host, path := r.host, r.path
+		if r.unknown != "" {
+			host = r.unknown
+		} else {
+			path = "/xrpc/com.atproto.identity.resolveHandle?handle=nobody.example.com"
+		}
+		here := atproto_request(t, r.host, r.path)
+		absent := atproto_request(t, host, path)
+		if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
+			t.Errorf("THE POINT: %s at %s while closing = %d %.200q, a handle not here = %d %.200q", r.path, r.host, here.Code, here.Body.String(), absent.Code, absent.Body.String())
+		}
+	}
+}
+
 // TestAtprotoPublish: an app publishes a record through the account API,
 // once per key; the commit event carries the record and inverts to the
 // previous root; an update and a deletion follow with their previous values;
@@ -729,7 +792,7 @@ func TestAtprotoBudget(t *testing.T) {
 	if len(event.Ops) != 1 || event.Ops[0].Path != "app.bsky.feed.post/cccc" {
 		t.Errorf("drained ops = %+v", event.Ops)
 	}
-	hour, day := atproto_budget_used()
+	hour, day := atproto_budget_used("example.com")
 	if hour != 6 || day != 6 {
 		t.Errorf("budget used = %d %d, want 6 6", hour, day)
 	}

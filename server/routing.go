@@ -298,11 +298,11 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 		}
 		to = parsed
 	}
-	// A user closing their account or being restored, of whom nothing is
-	// published (user_quiet), keeps what their clients read and sends no one
-	// anything, as with their Matrix clients (clients_closing_allowed). The
-	// user is read afresh for each stanza: the stream's copy is as it was
-	// when the client bound.
+	// A user closing their account, being restored or suspended, of whom
+	// nothing is published (user_quiet), keeps what their clients read and
+	// sends no one anything, as with their Matrix clients
+	// (clients_closing_allowed). The user is read afresh for each stanza: the
+	// stream's copy is as it was when the client bound.
 	if user_quiet_now(r.user.UID) {
 		xmpp_client_quiet(a, r, s, to, given)
 		return
@@ -323,14 +323,11 @@ func xmpp_from_client(r *xmpp_resource, s *xmpp_stanza) {
 // here, as an answer routed to a quiet user's account finds no one
 // (xmpp_account_of), which also refuses them an upload slot. Its presence
 // goes to no one, unremarked, as presence is never answered, its own kept
-// for the closing's cancelling to show (xmpp_withhold); and so do its
-// answers to anyone but the server. A message, and any other request, is
-// refused.
+// for the quiet's lifting to show (xmpp_withhold); and so do its answers to
+// anyone but the server. A message, and any other request, is refused.
 func xmpp_client_quiet(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to jid.JID, given bool) {
 	if s.name == "presence" {
-		if !given {
-			xmpp_withhold(r, s)
-		}
+		xmpp_withhold(r, s, to, given)
 		return
 	}
 	if s.name == "iq" {
@@ -458,7 +455,8 @@ func xmpp_in_room(a *xmpp_account, room jid.JID) bool {
 func (r *xmpp_resource) joined(room jid.JID) bool {
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	return r.rooms[room.Bare().String()]
+	_, in := r.rooms[room.Bare().String()]
+	return in
 }
 
 // xmpp_room_codes are the status codes a room's presence carries (XEP-0045):
@@ -481,16 +479,17 @@ func xmpp_room_codes(s *xmpp_stanza) map[string]bool {
 }
 
 // rooms_heard keeps what a room the client asked to join says of it: the
-// client is in the room once the room tells it its own presence, and out of
-// it once the room tells it it is gone - but for a change of nick - or
-// refuses it before it was in.
+// client is in the room once the room tells it its own presence, under the
+// nick that presence is from, and out of it once the room tells it it is gone
+// - but for a change of nick - or refuses it before it was in.
 func (r *xmpp_resource) rooms_heard(s *xmpp_stanza, from jid.JID) {
 	room := from.Bare().String()
 	kind := s.get("type")
 	r.lock.Lock()
-	asked := r.joining[room] || r.rooms[room]
+	_, joining := r.joining[room]
+	_, in := r.rooms[room]
 	r.lock.Unlock()
-	if !asked {
+	if !joining && !in {
 		return
 	}
 	codes := xmpp_room_codes(s)
@@ -500,9 +499,15 @@ func (r *xmpp_resource) rooms_heard(s *xmpp_stanza, from jid.JID) {
 	case kind == "error":
 		delete(r.joining, room)
 	case kind == "" && codes["110"]:
+		seat, joining := r.joining[room]
 		delete(r.joining, room)
-		if len(r.rooms) < xmpp_directed_maximum {
-			r.rooms[room] = true
+		_, in := r.rooms[room]
+		if !joining {
+			seat = r.rooms[room]
+		}
+		seat.nick = from.Resourcepart()
+		if in || len(r.rooms) < xmpp_directed_maximum {
+			r.rooms[room] = seat
 		}
 	case kind == "unavailable" && codes["110"] && !codes["303"]:
 		delete(r.joining, room)
@@ -1199,6 +1204,10 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 				// when it goes: a room it joined, above all. A room it asks to
 				// join is one once the room takes it in; one it leaves is not.
 				joining := kind == "" && to.Resourcepart() != "" && conference_joining(s)
+				var seat xmpp_seat
+				if joining {
+					seat = xmpp_seat_of(s, to)
+				}
 				r.lock.Lock()
 				if kind == "" && len(r.directed) < xmpp_directed_maximum {
 					r.directed[to.String()] = true
@@ -1207,8 +1216,8 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 					delete(r.joining, to.Bare().String())
 					delete(r.rooms, to.Bare().String())
 				}
-				if joining && !r.rooms[to.Bare().String()] && len(r.joining) < xmpp_directed_maximum {
-					r.joining[to.Bare().String()] = true
+				if _, in := r.rooms[to.Bare().String()]; joining && !in && len(r.joining) < xmpp_directed_maximum {
+					r.joining[to.Bare().String()] = seat
 				}
 				r.lock.Unlock()
 				xmpp_route(s, r.full, to)
@@ -1220,8 +1229,10 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 	case "":
 		xmpp_available(a, r, s)
 	case "unavailable":
+		// Gone, it has nothing a quiet lifted as it went would show again
+		// (xmpp_reappear).
 		r.lock.Lock()
-		r.withheld = false
+		r.withheld, r.kept = false, nil
 		r.lock.Unlock()
 		r.unavailable(s.inner)
 	}
@@ -1271,9 +1282,22 @@ func xmpp_available(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) {
 }
 
 // xmpp_withhold keeps the presence a client of a quiet user sends for its
-// own, unshown, for the closing's cancelling to show (xmpp_reappear); one
-// saying it is unavailable leaves it nothing to show.
-func xmpp_withhold(r *xmpp_resource, s *xmpp_stanza) {
+// own, unshown, for the quiet's lifting to show (xmpp_reappear); one saying
+// it is unavailable leaves it nothing to show, nor anywhere to go back to. One
+// saying it is unavailable to one address - leaving a room, above all - is
+// not put back there (rejoin).
+func xmpp_withhold(r *xmpp_resource, s *xmpp_stanza, to jid.JID, given bool) {
+	if given {
+		if s.get("type") == "unavailable" {
+			r.lock.Lock()
+			if r.kept != nil {
+				delete(r.kept.rooms, to.Bare().String())
+				delete(r.kept.directed, to.String())
+			}
+			r.lock.Unlock()
+		}
+		return
+	}
 	switch s.get("type") {
 	case "":
 		var p struct {
@@ -1285,13 +1309,23 @@ func xmpp_withhold(r *xmpp_resource, s *xmpp_stanza) {
 		r.lock.Unlock()
 	case "unavailable":
 		r.lock.Lock()
-		r.withheld = false
+		r.withheld, r.kept = false, nil
 		r.lock.Unlock()
 		// Gone, as the closing would tell: taken before the closing's quieting
 		// reached the client, it leaves it unavailable, so that is not then
 		// withheld to be shown again.
 		r.unavailable("")
 	}
+}
+
+// xmpp_seat_of is the seat a client's join of a room asks for: the nick its
+// address names, and the password it gives.
+func xmpp_seat_of(s *xmpp_stanza, to jid.JID) xmpp_seat {
+	var request struct {
+		Password string `xml:"http://jabber.org/protocol/muc x>password"`
+	}
+	s.decode(&request)
+	return xmpp_seat{nick: to.Resourcepart(), password: request.Password}
 }
 
 // The most addresses one client's presence of its own is kept for.
@@ -1311,7 +1345,7 @@ func (r *xmpp_resource) unavailable(inner string) {
 	for address := range r.directed {
 		directed = append(directed, address)
 	}
-	r.directed, r.joining, r.rooms = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	r.directed, r.joining, r.rooms = map[string]bool{}, map[string]xmpp_seat{}, map[string]xmpp_seat{}
 	r.lock.Unlock()
 	if available {
 		xmpp_broadcast(a, r.full, inner, "unavailable")
@@ -1555,9 +1589,13 @@ func xmpp_contact_presence(a *xmpp_account, from jid.JID, gone bool, show string
 
 // === Mochi's own presence ===
 
-// What each account last showed of Mochi's own sessions.
+// What each account last showed of Mochi's own sessions, "quiet" while its
+// user is (user_quiet); and the users whose quiet is being lifted, whose
+// accounts' rooms Mochi's own sessions join again once they are not quiet
+// (xmpp_mochi_return).
 var (
 	xmpp_shown      = map[string]string{}
+	xmpp_returning  = map[string]bool{}
 	xmpp_shown_lock sync.Mutex
 )
 
@@ -1588,10 +1626,11 @@ func xmpp_mochi_presence(a *xmpp_account) (string, bool) {
 
 // xmpp_mochi_shown is the status Mochi's own sessions show on an account and
 // its text, and whether they show one at all: not while the account is
-// hidden, the user is offline in Mochi, or they are closing their account or
-// being restored, when nothing of them is published (user_quiet). An account
-// that shows none sends no presence, so it advertises no notifications and
-// other servers tell it of no change to what their people publish.
+// hidden, the user is offline in Mochi, or they are closing their account,
+// being restored or suspended, when nothing of them is published
+// (user_quiet). An account that shows none sends no presence, so it
+// advertises no notifications and other servers tell it of no change to what
+// their people publish.
 func xmpp_mochi_shown(a *xmpp_account) (string, string, bool) {
 	hidden := false
 	if row := account_hosted_get(a.user, a.id); row != nil {
@@ -1607,27 +1646,43 @@ func xmpp_mochi_shown(a *xmpp_account) (string, string, bool) {
 
 // xmpp_mochi_update shows each of a user's hosted XMPP accounts' contacts the
 // presence of Mochi's own sessions where it changed, and on first showing it
-// asks for theirs, so the apps hear of them.
+// asks for theirs, so the apps hear of them; and shows the rooms Mochi's own
+// sessions are in. A suspended user is told of too, as offline: what is done
+// is to their accounts, not by them (user_held). As the user goes quiet
+// (user_quiet), Mochi's own sessions leave their rooms, which stay kept; and
+// once they are not, they join them again (xmpp_rooms_return), where the
+// quiet's lifting asked for it (xmpp_mochi_return) or a telling saw them
+// leave.
 func xmpp_mochi_update(uid string) {
 	if !network_enabled("xmpp") {
 		return
 	}
-	user := user_by_uid(uid)
+	user := user_held(uid)
 	if user == nil {
 		return
 	}
+	quiet := user_quiet_now(uid)
+	xmpp_shown_lock.Lock()
+	returning := xmpp_returning[uid] && !quiet
+	if returning {
+		delete(xmpp_returning, uid)
+	}
+	xmpp_shown_lock.Unlock()
 	for _, row := range accounts_hosted(user, "xmpp") {
 		a := xmpp_hosted_of(user, row)
 		if a == nil {
 			continue
 		}
 		inner, shown := xmpp_mochi_presence(a)
-		xmpp_shown_lock.Lock()
-		last, known := xmpp_shown[a.id]
 		state := ""
-		if shown {
+		switch {
+		case quiet:
+			inner, shown, state = "", false, "quiet"
+		case shown:
 			state = "shown\n" + inner
 		}
+		xmpp_shown_lock.Lock()
+		last, known := xmpp_shown[a.id]
 		changed := !known || last != state
 		xmpp_shown[a.id] = state
 		xmpp_shown_lock.Unlock()
@@ -1638,13 +1693,33 @@ func xmpp_mochi_update(uid string) {
 			if !strings.HasPrefix(last, "shown") {
 				xmpp_probes(a, nil)
 			}
-		case known:
+		case strings.HasPrefix(last, "shown"):
 			xmpp_broadcast(a, a.mochi(), "", "unavailable")
 		}
-		if changed {
+		switch {
+		case quiet:
+			if changed {
+				xmpp_rooms_withdraw(a)
+			}
+		case returning || last == "quiet":
+			xmpp_rooms_return(a)
+		case changed:
 			xmpp_rooms_announce(a)
 		}
 	}
+}
+
+// xmpp_mochi_return has Mochi's own sessions on each of a user's hosted XMPP
+// accounts join their rooms again at the next telling of the user's presence
+// that finds them not quiet (xmpp_mochi_update), as the user's quiet is being
+// lifted: the rooms were left by a telling as the user went quiet, or never
+// joined, where the server started while they were (xmpp_hosted), which
+// nothing remembers. Marked with the user's closure held (closure_holding),
+// before what kept them quiet is lifted.
+func xmpp_mochi_return(uid string) {
+	xmpp_shown_lock.Lock()
+	xmpp_returning[uid] = true
+	xmpp_shown_lock.Unlock()
 }
 
 // === Requests ===

@@ -10,15 +10,19 @@ import (
 	"errors"
 	"fmt"
 	sl "go.starlark.net/starlark"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/go-git/go-billy/v5/osfs"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/transport"
@@ -2072,6 +2076,68 @@ func TestClosurePurgeFailureMovesOn(t *testing.T) {
 	body := function_body(t, "closure.go", "func closure_run_due(")
 	if !strings.Contains(body, `audit_user_deleted("closure", target)`) {
 		t.Error(`THE POINT: closure_run_due does not record the purge as the closure's, under the account's name`)
+	}
+}
+
+// A cancel landing after the purge has listed an account due, before it is
+// deleted, takes effect, and the purge deletes nothing: the purge claims each
+// account it listed with its closure held, and finds it no longer closing.
+func TestClosureCancelBeforeTheClaim(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-closing", "user", "closing", now()+60)
+	unlock := closure_holding("u-closing")
+	var released sync.Once
+	release := func() { released.Do(unlock) }
+	t.Cleanup(release)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		closure_run_due(now() + 120)
+	}()
+	// The pass lists the account, due by the time it was given, and waits
+	// for the hold to claim it.
+	time.Sleep(300 * time.Millisecond)
+	cancelled := closure_cancel("u-closing")
+	release()
+	<-done
+	if status, _ := suspension_row("u-closing"); status != "active" {
+		t.Errorf("THE POINT: the account a cancel reactivated after the purge listed it is %q after the purge, want active", status)
+	}
+	if !cancelled {
+		t.Error("THE POINT: the cancel landing before the purge's claim was refused")
+	}
+}
+
+// A cancel once the purge time has come is refused, as one of an account the
+// purge has claimed is, and each is left closing; a claimed account still
+// shows its due date, and the next pass deletes it, as a pass cut short
+// leaves it.
+func TestClosureCancelRefusedOnceDue(t *testing.T) {
+	suspension_env(t)
+	due := now() - 1
+	suspension_account(t, 'p', "u-due", "user", "closing", due)
+	suspension_account(t, 'q', "u-claimed", "user", "closing", -due)
+	for _, uid := range []string{"u-due", "u-claimed"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
+		c.Set("mochi_login", user_by_uid(uid))
+		web_auth_close_cancel(c)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "account_not_closing") {
+			t.Errorf("THE POINT: the cancel of %s answered %d %s, want account_not_closing", uid, w.Code, w.Body.String())
+		}
+		if status, _ := suspension_row(uid); status != "closing" {
+			t.Errorf("THE POINT: the refused cancel left %s %q, want closing", uid, status)
+		}
+	}
+	if purge := user_purge("u-claimed"); purge != due {
+		t.Errorf("THE POINT: a claimed account shows its deletion date as %d, want %d", purge, due)
+	}
+	closure_run_due(now())
+	for _, uid := range []string{"u-due", "u-claimed"} {
+		if found, _ := db_open("db/users.db").exists("select 1 from users where uid=?", uid); found {
+			t.Errorf("THE POINT: the purge did not delete %s", uid)
+		}
 	}
 }
 

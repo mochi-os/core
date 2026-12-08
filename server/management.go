@@ -90,10 +90,11 @@ type xmpp_resource struct {
 	priority   int
 	presence   string
 	withheld   bool
+	kept       *xmpp_kept
 	connection string
 	directed   map[string]bool
-	rooms      map[string]bool
-	joining    map[string]bool
+	rooms      map[string]xmpp_seat
+	joining    map[string]xmpp_seat
 	lookups    map[string]xmpp_lookup
 	carbons    bool
 	counting   bool
@@ -128,6 +129,23 @@ type xmpp_held struct {
 	text string
 }
 
+// An xmpp_seat is a room a client is in, or asks to join: the nick it goes by
+// there, as the room last told it, and the password it gave.
+type xmpp_seat struct {
+	nick     string
+	password string
+}
+
+// An xmpp_kept is where a client was as its user went quiet (xmpp_quiet), kept
+// for the quiet's lifting to put it back (xmpp_reappear): the rooms it was
+// in, or asked to join, by address; the addresses it had sent presence of its
+// own; and the moment, from which a room's history is asked for.
+type xmpp_kept struct {
+	rooms    map[string]xmpp_seat
+	directed map[string]bool
+	since    int64
+}
+
 // The bound resources, by account address and resource.
 var (
 	xmpp_resources      = map[string]map[string]*xmpp_resource{}
@@ -136,7 +154,7 @@ var (
 
 // xmpp_resource_new is a resource of an account, not yet bound.
 func xmpp_resource_new(user *User, account string, address jid.JID, full jid.JID) *xmpp_resource {
-	return &xmpp_resource{user: user, account: account, address: address, full: full, wake: make(chan struct{}, 1), drained: make(chan struct{}, 1), done: make(chan struct{}), connection: "xmpp-" + uid(), directed: map[string]bool{}, rooms: map[string]bool{}, joining: map[string]bool{}, lookups: map[string]xmpp_lookup{}}
+	return &xmpp_resource{user: user, account: account, address: address, full: full, wake: make(chan struct{}, 1), drained: make(chan struct{}, 1), done: make(chan struct{}), connection: "xmpp-" + uid(), directed: map[string]bool{}, rooms: map[string]xmpp_seat{}, joining: map[string]xmpp_seat{}, lookups: map[string]xmpp_lookup{}}
 }
 
 // xmpp_password_ended ends every resource whose stream signed in with a minted
@@ -164,45 +182,126 @@ func xmpp_password_ended(password string) {
 
 // xmpp_quiet takes away the presence of each of a user's clients still
 // connected, as each going offline would, as the user goes quiet closing
-// their account (user_quiet): nothing of them is published from then. Each
-// stays connected; what it sends is refused or goes nowhere
-// (xmpp_client_quiet), its presence kept, withheld, for the closing's
-// cancelling to show (xmpp_reappear). Each is taken under its hold, so
-// presence the client sent as the user closed has gone out before it is
-// told gone.
+// their account or suspended (user_quiet): nothing of them is published from
+// then. Each stays connected; what it sends is refused or goes nowhere
+// (xmpp_client_quiet), its presence kept, withheld, and where it was kept
+// (keep), for the quiet's lifting to show (xmpp_reappear). Each is taken
+// under its hold, so presence the client sent as the user went quiet has gone
+// out before it is told gone.
 func xmpp_quiet(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
 		r.taking.Lock()
 		r.lock.Lock()
 		r.withheld = r.withheld || r.available
+		r.keep()
 		r.lock.Unlock()
 		r.unavailable("")
 		r.taking.Unlock()
 	}
 }
 
-// xmpp_reappear gives each of a user's clients still connected whose
-// presence is withheld (xmpp_quiet) that presence again, as the closing is
-// cancelled: the last it sent goes out as its own does (xmpp_available,
-// which passes over one ended since the list was read), the account's
-// contacts asked for theirs again.
-// Each is taken under its hold, and only while the user is not quiet, read
-// afresh, so presence the client sends meanwhile is taken after it, and a
-// closing since keeps it withheld.
+// keep holds where the client is - the rooms it is in or asks to join, and
+// the addresses it sent presence of its own - as its user goes quiet
+// (xmpp_quiet), beside what an earlier quiet kept, for the quiet's lifting to
+// put it back (rejoin). Taken under the resource's lock.
+func (r *xmpp_resource) keep() {
+	if r.kept == nil {
+		r.kept = &xmpp_kept{rooms: map[string]xmpp_seat{}, directed: map[string]bool{}, since: now()}
+	}
+	for room, seat := range r.joining {
+		r.kept.rooms[room] = seat
+	}
+	for room, seat := range r.rooms {
+		r.kept.rooms[room] = seat
+	}
+	for address := range r.directed {
+		if target, err := jid.Parse(address); err == nil {
+			if _, room := r.kept.rooms[target.Bare().String()]; room {
+				continue
+			}
+		}
+		r.kept.directed[address] = true
+	}
+}
+
+// xmpp_reappear shows again each of a user's clients still connected as the
+// user's quiet is lifted (xmpp_quiet): one whose presence is withheld has the
+// last it sent go out as its own does (xmpp_available, which passes over one
+// ended since the list was read), the account's contacts asked for theirs
+// again; and each is put back in the rooms it was in, and given back to the
+// addresses it sent presence of its own (rejoin). Each is taken under its
+// hold, and only while the user is not quiet, read afresh, so presence the
+// client sends meanwhile is taken after it, and a quiet since keeps it
+// withheld.
 func xmpp_reappear(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
 		r.taking.Lock()
 		if !user_quiet_now(uid) {
 			r.lock.Lock()
-			withheld, inner := r.withheld, r.presence
-			r.withheld = false
+			withheld, inner, kept := r.withheld, r.presence, r.kept
+			r.withheld, r.kept = false, nil
 			r.lock.Unlock()
+			a := &xmpp_account{user: r.user, id: r.account, address: r.address}
 			if withheld {
-				xmpp_available(&xmpp_account{user: r.user, id: r.account, address: r.address}, r, xmpp_make("presence", inner))
+				xmpp_available(a, r, xmpp_make("presence", inner))
+			}
+			if kept != nil {
+				r.rejoin(a, kept, inner)
 			}
 		}
 		r.taking.Unlock()
 	}
+}
+
+// rejoin puts a client back where its user's quiet took it from (keep): each
+// room it was in, or asked to join, is joined again under its nick, with the
+// password it gave and asking for what the room said since; and each address
+// it had sent presence of its own is sent the presence it has now. One it has
+// blocked since is passed over, and all of them once the client has ended.
+func (r *xmpp_resource) rejoin(a *xmpp_account, kept *xmpp_kept, inner string) {
+	history := `<history since="` + time.Unix(kept.since, 0).UTC().Format(time.RFC3339) + `"/>`
+	for room, seat := range kept.rooms {
+		full, err := jid.Parse(room + "/" + seat.nick)
+		if err != nil || xmpp_blocked(a.user, full) {
+			continue
+		}
+		password := ""
+		if seat.password != "" {
+			password = `<password>` + xmpp_escape(seat.password) + `</password>`
+		}
+		if !r.returning(full.String(), room, seat) {
+			return
+		}
+		xmpp_route(xmpp_make("presence", `<x xmlns="`+xmpp_ns_muc+`">`+password+history+`</x>`+inner), r.full, full)
+	}
+	for address := range kept.directed {
+		target, err := jid.Parse(address)
+		if err != nil || xmpp_blocked(a.user, target) {
+			continue
+		}
+		if !r.returning(address, "", xmpp_seat{}) {
+			return
+		}
+		xmpp_route(xmpp_make("presence", inner), r.full, target)
+	}
+}
+
+// returning records a client's presence going back to an address, and the
+// room it joins again there, as its own would be recorded
+// (xmpp_client_presence), and reports false where the client has ended.
+func (r *xmpp_resource) returning(address string, room string, seat xmpp_seat) bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if r.ended {
+		return false
+	}
+	if len(r.directed) < xmpp_directed_maximum {
+		r.directed[address] = true
+	}
+	if _, in := r.rooms[room]; room != "" && !in && len(r.joining) < xmpp_directed_maximum {
+		r.joining[room] = seat
+	}
+	return true
 }
 
 // xmpp_resources_user lists a user's bound resources, of every account.

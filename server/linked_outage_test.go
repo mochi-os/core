@@ -221,15 +221,15 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 		defer linked_lock.Unlock()
 		return linked_sessions[linked_session_key(alice.UID, "d1")]
 	}
-	cancel := func(user *User) {
+	cancel := func(user *User, want int) {
 		t.Helper()
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
 		c.Set("mochi_login", user)
 		web_auth_close_cancel(c)
-		if w.Code != 200 {
-			t.Fatalf("cancel = %d %s", w.Code, w.Body.String())
+		if w.Code != want {
+			t.Fatalf("cancel = %d %s, want %d", w.Code, w.Body.String(), want)
 		}
 	}
 
@@ -254,18 +254,18 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 		t.Error("THE POINT: signing in with a closing user's linked account started its session")
 	}
 	// A cancel whose request read the account as closing, which is now being
-	// restored, changes nothing.
+	// restored, is refused and changes nothing.
 	users := db_open("db/users.db")
 	users.exec("update users set status='pending-restore' where uid=?", alice.UID)
 	stale := user_by_uid(alice.UID)
 	stale.Status = "closing"
-	cancel(stale)
+	cancel(stale, http.StatusBadRequest)
 	if session() != nil {
 		t.Error("THE POINT: a cancel that found the account no longer closing started its linked sessions")
 	}
 	users.exec("update users set status='closing' where uid=?", alice.UID)
 
-	cancel(user_by_uid(alice.UID))
+	cancel(user_by_uid(alice.UID), http.StatusOK)
 	running := session()
 	if running == nil {
 		t.Fatal("THE POINT: cancelling the closure started no session for the linked account until a restart")
@@ -295,7 +295,7 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	if session() != nil {
 		t.Error("THE POINT: closing left the linked account's session in place")
 	}
-	cancel(user_by_uid(alice.UID))
+	cancel(user_by_uid(alice.UID), http.StatusOK)
 	again := session()
 	if again == nil {
 		t.Fatal("THE POINT: cancelling a closure after the session ended started none")

@@ -136,6 +136,113 @@ func TestXMPPHostedRooms(t *testing.T) {
 	alice.expect(t, "THE POINT: a room that forgot the account joined again", `from="`+room+`/bob"`)
 }
 
+// TestXMPPHostedRoomsLeftWhileQuiet: Mochi's own sessions leave the rooms
+// they are in as their user closes their account, or is suspended, so no
+// room lists them meanwhile; each room stays kept, and is joined again, as a
+// join does, once the closing is cancelled or the suspension lifted, also
+// where nothing remembers their leaving, as when the server started while
+// the user was closing.
+func TestXMPPHostedRoomsLeftWhileQuiet(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	room := "club@rooms.example.com"
+	owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	owner.expect(t, "the room made", `code="201"`)
+	xmpp_configure(t, owner, room, "c1", "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+	xmpp_call(t, env.alice, api_account_room_join, sl.Tuple{sl.String("x1"), sl.String(room)})
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	in := func() bool {
+		c := conference_of(room)
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants["alice"]
+		return in
+	}
+	// Each join tells chat of the room.
+	joins := func() int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] != true {
+				n++
+			}
+		}
+		return n
+	}
+	cancel := func() {
+		if code := closure_cancelled(env.alice.UID); code != 200 {
+			t.Fatalf("cancel = %d", code)
+		}
+	}
+	if !in() || joins() != 1 {
+		t.Fatalf("CONTROL: alice's own sessions in the room %v, chat told of it %d times", in(), joins())
+	}
+
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "THE POINT: closing takes Mochi's own sessions out of the room", func() bool { return !in() })
+	j := xmpp_joined_of(a, room)
+	if j == nil {
+		t.Fatal("THE POINT: the room is no longer kept while closing")
+	}
+	// A rejoin that set out as the user closed, as the quarter-hourly check
+	// does finding the room not answering, joins nothing.
+	shown := func() int { return len(owner.heard("<presence", `from="`+room+`/alice"`)) }
+	wait(t, "CONTROL: bob told Mochi's own sessions left the room", func() bool {
+		return len(owner.heard("<presence", `from="`+room+`/alice"`, `type="unavailable"`)) == 1
+	})
+	before := shown()
+	go xmpp_room_rejoin(a, j)
+	time.Sleep(300 * time.Millisecond)
+	if shown() != before {
+		t.Error("THE POINT: a rejoin while the user is closing joined Mochi's own sessions to the room")
+	}
+	cancel()
+	wait(t, "THE POINT: cancelling joins the room again, as a join does", func() bool { return in() && joins() == 2 })
+
+	user_suspend(env.alice.UID)
+	wait(t, "THE POINT: suspending takes Mochi's own sessions out of the room", func() bool { return !in() })
+	user_activate(env.alice.UID)
+	wait(t, "THE POINT: lifting the suspension joins the room again, as a join does", func() bool { return in() && joins() == 3 })
+
+	// A server started while the user was closing, or suspended, knows
+	// nothing of the rooms left: the cancel, or the activation, joins them
+	// all the same.
+	forgotten := func() {
+		presence_settle()
+		xmpp_shown_lock.Lock()
+		delete(xmpp_shown, a.id)
+		xmpp_shown_lock.Unlock()
+	}
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "CONTROL: closing again takes Mochi's own sessions out of the room", func() bool { return !in() })
+	forgotten()
+	cancel()
+	wait(t, "THE POINT: the cancel joins the room again where nothing remembers leaving it", func() bool { return in() && joins() == 4 })
+	user_suspend(env.alice.UID)
+	wait(t, "CONTROL: suspending again takes Mochi's own sessions out of the room", func() bool { return !in() })
+	forgotten()
+	user_activate(env.alice.UID)
+	wait(t, "THE POINT: the activation joins the room again where nothing remembers leaving it", func() bool { return in() && joins() == 5 })
+
+	// Quiet while being restored, they are joined again by the first telling
+	// once the restore has made the account active, which lifts nothing.
+	users := db_open("db/users.db")
+	users.exec("update users set status='pending-restore' where uid=?", env.alice.UID)
+	presence_notify(env.alice.UID)
+	wait(t, "CONTROL: a restoring user's own sessions out of the room", func() bool { return !in() })
+	users.exec("update users set status='active' where uid=?", env.alice.UID)
+	presence_notify(env.alice.UID)
+	wait(t, "THE POINT: a telling once the restore is done joins the room again, as a join does", func() bool { return in() && joins() == 6 })
+}
+
 // TestXMPPHostedRoomNickTaken: a room where someone already goes by the
 // account's name lets it in under its name with a number after it; a room
 // that will not have the account answers chat {refused}; and an address

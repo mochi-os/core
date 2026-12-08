@@ -112,10 +112,12 @@ func user_close(user *User, language string) (int64, error) {
 	return purge, nil
 }
 
-// closure_holding holds a user's closing and its cancelling apart, so that a
-// cancel landing as the account closes takes effect once the closing is done
-// with: part way through, it would leave the user active with their linked
-// sessions ended and their clients quiet. Answers the release.
+// closure_holding holds apart what makes a user quiet and what lifts it - a
+// closing, its cancelling, a suspension, an activation - and the purge's
+// claim of a closing account due (closure_claim), so that one landing as
+// another runs takes effect once that is done with: a cancel part way
+// through a closing would leave the user active with their linked sessions
+// ended and their clients quiet. Answers the release.
 func closure_holding(uid string) func() {
 	l := lock("closure " + uid)
 	l.Lock()
@@ -136,32 +138,50 @@ func web_auth_close_cancel(c *gin.Context) {
 		return
 	}
 
-	func() {
-		unlock := closure_holding(u.UID)
-		defer unlock()
-		db := db_open("db/users.db")
-		db.exec("update users set status='active', purge=0 where uid=? and status='closing'", u.UID)
-		// Other networks see their presence again.
-		presence_notify(u.UID)
-		// Their linked accounts' sessions start as they do for an active user
-		// at startup, which passed over them while closing (linked_resume);
-		// one still running from before the closing runs on (linked_start).
-		// Each holds the user as read now, active, since what it hears is
-		// dropped for a quiet one (linked_inbound). Their XMPP clients still
-		// connected are shown again with the presence each last sent
-		// (xmpp_reappear).
-		if user := user_by_uid(u.UID); user != nil && user.Status == "active" {
-			linked_resume_user(user)
-			xmpp_reappear(u.UID)
-		}
-	}()
+	unlock := closure_holding(u.UID)
+	cancelled := closure_cancel(u.UID)
+	unlock()
+	if !cancelled {
+		respond_error(c, http.StatusBadRequest, "account_not_closing", "errors.account_not_closing", nil)
+		return
+	}
 
 	audit_account_reactivated(u.Username, rate_limit_client_ip(c))
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
-// user_purge returns the purge timestamp for a user (0 if not closing). Used
-// by /_/identity so the reactivation interstitial can show the deletion date.
+// closure_cancel reactivates a closing account, with its closure held
+// (closure_holding), and reports whether it did: not for one whose purge has
+// come, or that the purge has claimed (closure_claim), which is being
+// deleted.
+func closure_cancel(uid string) bool {
+	db := db_open("db/users.db")
+	t := now()
+	if due, _ := db.exists("select 1 from users where uid=? and status='closing' and purge>?", uid, t); !due {
+		return false
+	}
+	// Mochi's own sessions return to their rooms once the user is shown,
+	// marked before the account is active, so a telling in between does not
+	// find it active and not returning.
+	xmpp_mochi_return(uid)
+	db.exec("update users set status='active', purge=0 where uid=? and status='closing' and purge>?", uid, t)
+	// Other networks see them again, unless a suspension keeps them quiet.
+	user_unquiet(uid)
+	// Their linked accounts' sessions start as they do for an active user at
+	// startup, which passed over them while closing (linked_resume); one still
+	// running from before the closing runs on (linked_start). Each holds the
+	// user as read now, active, since what it hears is dropped for a quiet one
+	// (linked_inbound).
+	if user := user_by_uid(uid); user != nil && user.Status == "active" {
+		linked_resume_user(user)
+	}
+	return true
+}
+
+// user_purge returns the purge timestamp for a user (0 if not closing), its
+// due time still where the purge has claimed the account (closure_claim).
+// Used by /_/identity so the reactivation interstitial can show the deletion
+// date.
 func user_purge(uid string) int64 {
 	db := db_open("db/users.db")
 	row, _ := db.row("select purge from users where uid=?", uid)
@@ -169,7 +189,7 @@ func user_purge(uid string) int64 {
 		return 0
 	}
 	purge, _ := row["purge"].(int64)
-	return purge
+	return max(purge, -purge)
 }
 
 // closure_manager hard-deletes accounts whose grace period has elapsed. Runs
@@ -185,20 +205,25 @@ func closure_manager() {
 	}
 }
 
+// closure_due is the condition on users of a closing account the purge is to
+// delete: due by a time, or claimed by an earlier pass whose purge failed or
+// was cut short (closure_claim).
+const closure_due = "status='closing' and (purge<0 or (purge>0 and purge<=?))"
+
 // closure_run_due purges every account whose purge timestamp has passed,
 // whether or not an administrator has it suspended. An account whose purge
 // fails is logged and passed over until the next pass. The one cross-host
 // effect is each entity's directory tombstone, idempotent on receivers.
 func closure_run_due(t int64) {
 	db := db_open("db/users.db")
-	rows, err := db.rows("select uid from users where status='closing' and purge>0 and purge<=?", t)
+	rows, err := db.rows("select uid from users where "+closure_due, t)
 	if err != nil {
 		info("Account closure could not list the accounts due: %v", err)
 		return
 	}
 	for _, row := range rows {
 		uid, _ := row["uid"].(string)
-		if uid == "" {
+		if uid == "" || !closure_claim(uid, t) {
 			continue
 		}
 		// user_delete broadcasts each entity's directory tombstone before
@@ -211,6 +236,25 @@ func closure_run_due(t int64) {
 		}
 		audit_user_deleted("closure", target)
 	}
+}
+
+// closure_claim takes a listed account for the purge with its closure held
+// (closure_holding), and reports whether it is still due, so a cancel landing
+// since the listing has either reactivated it, leaving nothing to delete, or
+// finds it claimed and is refused (closure_cancel). The claim keeps the purge
+// time, negated, which a purge that fails or is cut short leaves for the next
+// pass to take again. The deletion runs after the hold is released, as it is
+// long.
+func closure_claim(uid string, t int64) bool {
+	unlock := closure_holding(uid)
+	defer unlock()
+	result, err := db_open("db/users.db").internal.Exec("update users set purge=-abs(purge) where uid=? and "+closure_due, uid, t)
+	if err != nil {
+		info("Account closure could not claim %q: %v", uid, err)
+		return false
+	}
+	changed, _ := result.RowsAffected()
+	return changed == 1
 }
 
 // email_account_closing tells the user their account is scheduled for deletion,

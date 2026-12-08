@@ -343,7 +343,7 @@ func TestRepositoryWaitingKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := repository_test_second(t)
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	for _, rkey := range []string{"3aaa", "3aab"} {
 		if repository_test_write(t, alice, "b1", rkey, "Waits "+rkey, true) {
@@ -388,6 +388,79 @@ func TestRepositoryWaitingKept(t *testing.T) {
 	}
 }
 
+// TestRepositoryBudgetByHost: the relay's budget is each host's. With the
+// budget of one host spent by a burst of its events, the drain commits what
+// waits for an account of another host, though an account of the spent host
+// waits from before it, and the repair announces the account of the other
+// host; the owner is shown the busiest host's use of the budget, not the
+// server's.
+func TestRepositoryBudgetByHost(t *testing.T) {
+	alice, _ := create_atproto_test_env(t)
+	relay := create_relay_fake(t)
+	ctx := context.Background()
+	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	root := user_by_uid("u-root")
+	db_user_brief(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('c1', 'bluesky', '', 'carol.other.example', '{\"hosted\":true,\"handle\":\"carol\",\"domain\":\"other.example\"}', 1, 1)")
+	if err := keypairs_create(root, "c1", "bluesky"); err != nil {
+		t.Fatal(err)
+	}
+	actor_register(root, "c1", "bluesky", "other.example", "carol")
+	if err := atproto_account_create(ctx, root, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	relay.settle()
+	carol := atproto_did(account_hosted_get(root, "c1"))
+	saved := atproto_budget_share
+	atproto_budget_share = 1
+	t.Cleanup(func() { atproto_budget_share = saved })
+
+	atproto_budget_hour = 0
+	if repository_test_write(t, alice, "b1", "3aaa", "Waits at example.com", false) || repository_test_write(t, root, "c1", "3caa", "Waits at other.example", false) {
+		t.Fatal("CONTROL: a write went with the budget spent")
+	}
+	db_user_brief(alice, "networks").exec("update waiting set created=created-60 where account='b1'")
+	stranger := "did:plc:" + strings.Repeat("s", 24)
+	for range 100 {
+		stream_append(stranger, "example.com", "#account", map[string]any{"did": stranger, "active": true})
+	}
+	atproto_budget_hour = 50
+	// The events of each host, counted here apart from the budget's own
+	// count.
+	used := func(host string) int64 {
+		return networks_database().integer64("select count(*) from firehose where host=?", host)
+	}
+	if used("other.example")+1 > atproto_budget_hour || used("example.com") <= atproto_budget_hour {
+		t.Fatalf("CONTROL: other.example has used %d of %d, example.com %d", used("other.example"), atproto_budget_hour, used("example.com"))
+	}
+
+	if made := atproto_drain(ctx); made != 1 || repository_test_waiting(root, "c1") != 0 || repository_test_waiting(alice, "b1") != 1 {
+		t.Errorf("THE POINT: with example.com's budget spent the drain made %d commits, leaving %d waits at other.example and %d at example.com, want 1, 0 and 1", made, repository_test_waiting(root, "c1"), repository_test_waiting(alice, "b1"))
+	}
+
+	busiest := used("example.com")
+	if hour, day := atproto_budget_busiest(); hour != busiest || day != busiest {
+		t.Errorf("THE POINT: the owner is shown %d this hour and %d today, want the busiest host's %d", hour, day, busiest)
+	}
+
+	// Each repair asks after b1 and c1 in an order of its own; c1 is
+	// announced whichever it asks after first.
+	here, there := stream_subscribe("example.com"), stream_subscribe("other.example")
+	defer stream_unsubscribe(here)
+	defer stream_unsubscribe(there)
+	announced := func() int {
+		return networks_database().integer("select count(*) from firehose where did=? and kind='#identity'", carol)
+	}
+	before := announced()
+	for round := 1; round <= 8; round++ {
+		atproto_repair(ctx)
+		if n := announced() - before; n != round {
+			t.Fatalf("THE POINT: with example.com's budget spent, %d repairs announced c1 at other.example %d times", round, n)
+		}
+	}
+}
+
 // TestRepositoryWaitingUnread: the drain drops what waits only for an account
 // or a repository that is gone, never for one it could not read: with the
 // user's accounts unreadable, or the repository, the waits stay for the next
@@ -398,7 +471,7 @@ func TestRepositoryWaitingUnread(t *testing.T) {
 	if err := atproto_account_create(ctx, alice, "b1"); err != nil {
 		t.Fatal(err)
 	}
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	if repository_test_write(t, alice, "b1", "3aaa", "Waits", true) {
 		t.Fatal("CONTROL: a sourced write went with the budget spent")
@@ -415,7 +488,7 @@ func TestRepositoryWaitingUnread(t *testing.T) {
 	} {
 		db := db_user(alice, c.database)
 		db.exec("alter table " + c.table + " rename to unread")
-		atproto_drain_account(ctx, waits)
+		atproto_drain_account(ctx, waits, map[string]bool{})
 		db.exec("alter table unread rename to " + c.table)
 		db.close()
 		if n := repository_test_waiting(alice, "b1"); n != 1 {
@@ -516,7 +589,7 @@ func TestAtprotoDrainPassesBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := repository_test_second(t)
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	if repository_test_write(t, alice, "b1", "3busy", "Busy", true) || repository_test_write(t, root, "c1", "3free", "Free", true) {
 		t.Fatal("CONTROL: a sourced write went with the budget spent")
@@ -553,7 +626,7 @@ func TestAtprotoDrainRecovers(t *testing.T) {
 	}
 	root := repository_test_second(t)
 	wait := func(rkey string) {
-		used, _ := atproto_budget_used()
+		used, _ := atproto_budget_used("example.com")
 		atproto_budget_hour = used
 		repository_test_write(t, alice, "b1", rkey, "Waits", true)
 		repository_test_write(t, root, "c1", rkey, "Waits", true)
@@ -592,7 +665,7 @@ func TestRepositoryRemoveWaiting(t *testing.T) {
 	ctx := context.Background()
 	did := atproto_did(account_hosted_get(alice, "b1"))
 	access, _ := xrpc_signin(t, alice)
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	release := repository_lock(alice, "b1")
 	r := repository_get(alice, "b1")
@@ -625,7 +698,7 @@ func TestRepositoryRemoveWaiting(t *testing.T) {
 		t.Errorf("THE POINT: deleting a key the tree does not hold committed: %v %v", event, err)
 	}
 
-	used, _ = atproto_budget_used()
+	used, _ = atproto_budget_used("example.com")
 	atproto_budget_hour = used + 1
 	saved := atproto_budget_share
 	atproto_budget_share = 1
@@ -742,7 +815,7 @@ func TestRepositoryCommitNormalised(t *testing.T) {
 	}
 
 	repository_commit_maximum = 3
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	for i := range 5 {
 		repository_test_write(t, alice, "b1", fmt.Sprintf("3w%d", i), "Waits", true)
@@ -855,7 +928,7 @@ func TestRepositoryTreeKept(t *testing.T) {
 		}
 	}
 	release()
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	repository_test_write(t, alice, "b1", "3pend", "First thought", true)
 	repository_test_write(t, alice, "b1", "3pend", "Second thought", true)
@@ -947,7 +1020,7 @@ func TestXrpcBudget(t *testing.T) {
 	saved := atproto_budget_share
 	atproto_budget_share = 1
 	t.Cleanup(func() { atproto_budget_share = saved })
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	if code, answer, _ := create("3c4"); code != http.StatusTooManyRequests {
 		t.Errorf("THE POINT: a write past the server's allowance = %d %v", code, answer)
@@ -956,7 +1029,7 @@ func TestXrpcBudget(t *testing.T) {
 	// Two accounts writing at once, with room for five commits.
 	atproto_budget_hour = 1500
 	root := repository_test_second(t)
-	used, _ = atproto_budget_used()
+	used, _ = atproto_budget_used("example.com")
 	atproto_budget_hour = used + 5
 	after := stream_last()
 	var wg sync.WaitGroup
@@ -1696,7 +1769,7 @@ func TestAtprotoSyncRepoOwnCommitsWaiting(t *testing.T) {
 		return err == nil
 	}
 	path := "/xrpc/com.atproto.sync.getRepo?did=" + did
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	if repository_test_write(t, alice, "b1", "3waits", "Waits", true) {
 		t.Fatal("CONTROL: a sourced write went with the budget spent")
@@ -1741,7 +1814,7 @@ func TestAtprotoSyncRepoOwnCommitsWaiting(t *testing.T) {
 	if err != nil || repository_test_waiting(alice, "b1") != 1 {
 		t.Fatalf("CONTROL: the deactivated account's wait = %v", err)
 	}
-	used, _ = atproto_budget_used()
+	used, _ = atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	var releases []func()
 	for i := range repository_readers_maximum {
@@ -1812,7 +1885,7 @@ func TestAtprotoSyncRecordProof(t *testing.T) {
 		t.Errorf("THE POINT: the proof carries %d records", records)
 	}
 
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	repository_test_write(t, alice, "b1", "3waits", "Waits", true)
 	atproto_budget_hour = 1500
@@ -2090,7 +2163,7 @@ func TestUserUpgradeSixMovesRepositories(t *testing.T) {
 	if _, err := repository_blob_store(alice, "b1", []byte("a blob"), "text/plain"); err != nil {
 		t.Fatal(err)
 	}
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	repository_test_write(t, alice, "b1", "3waits", "Waits", true)
 	atproto_budget_hour = 1500
@@ -2188,7 +2261,7 @@ func TestAtprotoTakedownStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	uri, _ := post["id"].(string)
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	repository_test_write(t, alice, "b1", "3waits", "Waits", true)
 	atproto_budget_hour = 1500

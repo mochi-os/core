@@ -371,8 +371,8 @@ const (
 
 // signals_presence tells every server sharing a room with a hosted account
 // the presence it shows: the user's status in Mochi and its text, or offline
-// where they do not share it, or are closing their account or being restored,
-// when nothing of them is published (user_quiet).
+// where they do not share it, or are closing their account, being restored or
+// suspended, when nothing of them is published (user_quiet).
 func signals_presence(h *matrix_hosted, when int) {
 	db := networks_database()
 	row, _ := db.row("select hidden, shown, told from presence where account=?", h.id)
@@ -422,9 +422,10 @@ func presence_message(message string, status string) string {
 }
 
 // signals_presence_notify tells the rooms of a user's hosted Matrix accounts
-// that their presence may have changed.
+// that their presence may have changed: a suspended user's too, as offline,
+// since what is told is done to their accounts, not by them (user_held).
 func signals_presence_notify(uid string) {
-	user := user_by_uid(uid)
+	user := user_held(uid)
 	if user == nil {
 		return
 	}

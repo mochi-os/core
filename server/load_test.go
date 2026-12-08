@@ -206,7 +206,7 @@ func TestLoadBlueskyBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := account_hosted_get(alice, "b1")
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	writes := int(atproto_budget_hour - used)
 	started := time.Now()
 	for i := range writes {
@@ -215,12 +215,12 @@ func TestLoadBlueskyBudget(t *testing.T) {
 		}
 	}
 	took := time.Since(started)
-	hour, _ := atproto_budget_used()
+	hour, _ := atproto_budget_used("example.com")
 	t.Logf("LOAD: %d writes, each a commit, in %v (%.0f a second)", writes, took, float64(writes)/took.Seconds())
 	if hour != atproto_budget_hour {
 		t.Errorf("THE POINT: %d events in the hour, want the budget's %d", hour, atproto_budget_hour)
 	}
-	if release, refused := atproto_budget_reserve(atproto_did(row), 1, false, false); refused == nil {
+	if release, refused := atproto_budget_reserve(atproto_did(row), "example.com", 1, false, false); refused == nil {
 		release()
 		t.Error("THE POINT: the budget spent, a write may still go out")
 	}

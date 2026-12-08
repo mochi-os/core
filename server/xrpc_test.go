@@ -1685,9 +1685,9 @@ func TestXrpcActivationPastServerBudget(t *testing.T) {
 	for range spent + 20 {
 		stream_append(other, "example.com", "#account", map[string]any{"did": other, "active": true})
 	}
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
-	if _, refused := atproto_budget_reserve(did, 1, false, false); refused == nil {
+	if _, refused := atproto_budget_reserve(did, "example.com", 1, false, false); refused == nil {
 		t.Fatal("CONTROL: the server's budget is not spent")
 	}
 	set := func(changes map[string]any) {
@@ -1708,7 +1708,7 @@ func TestXrpcActivationPastServerBudget(t *testing.T) {
 
 	// An account arriving afresh: its identifier has sent nothing here.
 	networks_database().exec("delete from firehose where did=?", did)
-	used, _ = atproto_budget_used()
+	used, _ = atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	set(map[string]any{"deactivated": true, "arriving": true})
 	before = stream_last()
@@ -1730,6 +1730,63 @@ func TestXrpcActivationPastServerBudget(t *testing.T) {
 	}
 }
 
+// TestXrpcBudgetByHost: the relay's budget is each host's. A burst of events
+// told through another host, the oldest of the hour, and more reserved there,
+// leave a client's write going within what its account's host has left, and
+// the rate-limit headers a change past it is refused with as they were; an
+// event of its own host counts.
+func TestXrpcBudgetByHost(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, _ := xrpc_signin(t, alice)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	saved := atproto_budget_share
+	atproto_budget_share = 1
+	t.Cleanup(func() { atproto_budget_share = saved })
+	other, neighbour := "did:plc:"+strings.Repeat("o", 24), "did:plc:"+strings.Repeat("n", 24)
+	// The events of the account's host in the hour, counted here apart from
+	// the budget's own count.
+	own := func() int64 {
+		return networks_database().integer64("select count(*) from firehose where host='example.com' and created>?", now()-3600)
+	}
+	for range 20 {
+		stream_append(other, "other.example", "#account", map[string]any{"did": other, "active": true})
+	}
+	networks_database().exec("update firehose set created=created-3000 where host='other.example'")
+	// Events reserved at the other host for commits under way.
+	release, refusal := atproto_budget_reserve(other, "other.example", 20, false, false)
+	if refusal != nil {
+		t.Fatalf("CONTROL: the other host's reservation was refused: %v", refusal)
+	}
+
+	// Room for one commit at the account's host.
+	atproto_budget_hour = own() + 1
+	if w, _ := xrpc_call(t, "POST", "com.atproto.repo.createRecord", access, map[string]any{"repo": did, "collection": "com.example.note", "record": map[string]any{"body": "Within its host's budget"}}, nil); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: a write within its host's budget, another host's spent and reserved past it = %d %s", w.Code, w.Body.String())
+	}
+	release()
+
+	// An activation, three events, where the account's host has room for two.
+	atproto_budget_hour = 1500
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.deactivateAccount", access, nil, nil); w.Code != http.StatusOK {
+		t.Fatalf("deactivateAccount = %d %s", w.Code, w.Body.String())
+	}
+	refused := func() (*httptest.ResponseRecorder, int64) {
+		t.Helper()
+		w, _ := xrpc_call(t, "POST", "com.atproto.server.activateAccount", access, nil, nil)
+		oldest := networks_database().integer64("select min(created) from firehose where host='example.com' and created>?", now()-3600)
+		return w, oldest + 3600
+	}
+	atproto_budget_hour = own() + 2
+	w, reset := refused()
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("RateLimit-Remaining") != "2" || w.Header().Get("RateLimit-Reset") != strconv.FormatInt(reset, 10) {
+		t.Errorf("THE POINT: an activation past its host's budget, another host's spent past it = %d, remaining %q reset %q, want 429, 2 and %d", w.Code, w.Header().Get("RateLimit-Remaining"), w.Header().Get("RateLimit-Reset"), reset)
+	}
+	stream_append(neighbour, "example.com", "#account", map[string]any{"did": neighbour, "active": true})
+	if w, _ := refused(); w.Code != http.StatusTooManyRequests || w.Header().Get("RateLimit-Remaining") != "1" {
+		t.Errorf("CONTROL: an event of the account's own host left the activation = %d, remaining %q, want 429 and 1", w.Code, w.Header().Get("RateLimit-Remaining"))
+	}
+}
+
 // TestAtprotoAccountEventsBudgeted: with the server's relay budget spent by
 // others, a new account is made all the same, the relays told of it later
 // rather than past the budget; a removal tells them past it, held to the
@@ -1742,7 +1799,7 @@ func TestAtprotoAccountEventsBudgeted(t *testing.T) {
 	for range 40 {
 		stream_append(other, "example.com", "#account", map[string]any{"did": other, "active": true})
 	}
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	told := func(did string, kind string) bool {
 		n := networks_database().integer("select count(*) from firehose where did=? and kind=?", did, kind)
@@ -1805,7 +1862,7 @@ func TestXrpcDeactivateCommitsWaiting(t *testing.T) {
 	alice, _, _, _ := create_xrpc_test_env(t)
 	access, _ := xrpc_signin(t, alice)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	used, _ := atproto_budget_used()
+	used, _ := atproto_budget_used("example.com")
 	atproto_budget_hour = used
 	if repository_test_write(t, alice, "b1", "3waits", "Waits", true) {
 		t.Fatal("CONTROL: a sourced write went with the budget spent")

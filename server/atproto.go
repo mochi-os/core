@@ -164,13 +164,14 @@ func domain_owner(name string) *User {
 // host: a name under a domain, through the handle registry, or a domain a
 // user runs whose account took the domain itself as its handle. An account
 // restored here and not moved yet (atproto_restoring) is no host's, whatever
-// name its bundle gave it.
+// name its bundle gave it; nor is a quiet user's (user_quiet), whose
+// addresses answer as no one's, as by its identifier (atproto_identity).
 func atproto_host_account(host string) (*User, map[string]any) {
 	host = strings.ToLower(host)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if owner := domain_owner(host); owner != nil {
+	if owner := domain_owner(host); owner != nil && !user_quiet(owner) {
 		for _, row := range accounts_hosted(owner, "bluesky") {
 			data, _ := row["data"].(map[string]any)
 			if apex, _ := data["apex"].(bool); apex && data["domain"] == host && !atproto_restoring(row) {
@@ -187,7 +188,7 @@ func atproto_host_account(host string) (*User, map[string]any) {
 		return nil, nil
 	}
 	holder := user_by_uid(h.User)
-	if holder == nil {
+	if holder == nil || user_quiet(holder) {
 		return nil, nil
 	}
 	for _, row := range accounts_hosted(holder, "bluesky") {
@@ -332,10 +333,10 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 	r := repository_create(user, id, did)
 
 	// The relays are told of the account as of its other changes of
-	// standing, held to its share and the server's budget; past them the
+	// standing, held to its share and its host's budget; past them the
 	// account is made all the same, and the hourly repair announces it once
 	// the relay is found not to hold it (atproto_repair).
-	if held, refused := atproto_budget_reserve(did, 2, false, true); refused == nil {
+	if held, refused := atproto_budget_reserve(did, domain, 2, false, true); refused == nil {
 		stream_append(did, domain, "#identity", map[string]any{"did": did, "handle": address})
 		stream_append(did, domain, "#account", map[string]any{"did": did, "active": true})
 		held()
@@ -1003,9 +1004,10 @@ func atproto_repair_for(ctx context.Context, only map[string]bool) {
 		}
 		for _, a := range accounts {
 			if held, known := atproto_relay_holds(ctx, a.did); known && !held && atproto_announce(a) {
-				// The server's budget spent: the rest wait for the next
-				// repair, the relay asked nothing more meanwhile.
-				return
+				// The host's budget spent: the rest of its accounts wait for
+				// the next repair, the relay asked nothing more of them
+				// meanwhile; the other hosts' go on.
+				break
 			}
 		}
 	}
@@ -1056,18 +1058,18 @@ func atproto_repair_soon(host string) {
 // it was listed is not announced as active after the event that told so. The
 // events are held to four fifths of the relay's budget and to the account's
 // share: past them the account waits for the next repair, hourly or as a
-// relay subscribes, which asks after it again. True is the server's budget
-// spent, when the repair stops for this round.
+// relay subscribes, which asks after it again. True is the budget of the
+// account's host spent, when the repair stops for this round at that host.
 func atproto_announce(a atproto_held) bool {
 	release := repository_lock(a.r.user, a.r.account)
 	defer release()
 	if row := account_hosted_get(a.r.user, a.r.account); row == nil || atproto_status(row) != "" {
 		return false
 	}
-	// Reserved as a sourced write is, four fifths of the server's budget,
-	// so repairing leaves the rest to people's own writes; before the
+	// Reserved as a sourced write is, four fifths of the host's budget, so
+	// repairing leaves the rest to people's own writes; before the
 	// repository is read, which a refusal spares.
-	held, refused := atproto_budget_reserve(a.did, 3, true, true)
+	held, refused := atproto_budget_reserve(a.did, a.domain, 3, true, true)
 	if refused != nil {
 		debug("Bluesky account %s not announced yet: the relay's budget is spent for now", a.did)
 		return refused.server

@@ -771,10 +771,12 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 
 // xmpp_room_rejoin joins a room again, asking for what came since its latest
 // message, and tells the apps what it said meanwhile; a room that will not
-// have the account is left.
+// have the account is left. Nothing is joined for a user gone quiet
+// (user_quiet), read afresh, whose sessions left their rooms
+// (xmpp_rooms_withdraw).
 func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 	room, err := jid.Parse(j.room)
-	if err != nil {
+	if err != nil || user_quiet_now(a.user.UID) {
 		return nil
 	}
 	if _, err := xmpp_room_seat(a, room, j.nick, j.name, j.seen, false); err != nil {
@@ -859,16 +861,14 @@ func xmpp_rooms_check(start bool) {
 	var pending []*xmpp_joined
 	var accounts []*xmpp_account
 	for _, a := range xmpp_hosted() {
-		rows, _ := db_user_brief(a.user, "networks").rows("select room, nick, name, seen from joined where account=? order by created", a.id)
-		for _, row := range rows {
-			j := &xmpp_joined{room: row_string(row, "room"), nick: row_string(row, "nick"), name: row_string(row, "name"), seen: row_int(row, "seen")}
-			if start {
-				if err := xmpp_room_rejoin(a, j); err != nil && xmpp_passing(err) {
-					pending = append(pending, j)
-					accounts = append(accounts, a)
-				}
-				continue
+		if start {
+			for _, j := range xmpp_rooms_enter(a) {
+				pending = append(pending, j)
+				accounts = append(accounts, a)
 			}
+			continue
+		}
+		for _, j := range xmpp_rooms_kept(a) {
 			full, err := jid.Parse(j.room + "/" + j.nick)
 			if err != nil {
 				continue
@@ -883,6 +883,28 @@ func xmpp_rooms_check(start bool) {
 	}
 }
 
+// xmpp_rooms_kept is the rooms kept for an account, in the order joined.
+func xmpp_rooms_kept(a *xmpp_account) []*xmpp_joined {
+	rows, _ := db_user_brief(a.user, "networks").rows("select room, nick, name, seen from joined where account=? order by created", a.id)
+	var out []*xmpp_joined
+	for _, row := range rows {
+		out = append(out, &xmpp_joined{room: row_string(row, "room"), nick: row_string(row, "nick"), name: row_string(row, "name"), seen: row_int(row, "seen")})
+	}
+	return out
+}
+
+// xmpp_rooms_enter joins again each room kept for an account (xmpp_room_rejoin)
+// and answers those not joined for a passing reason, to be tried again.
+func xmpp_rooms_enter(a *xmpp_account) []*xmpp_joined {
+	var pending []*xmpp_joined
+	for _, j := range xmpp_rooms_kept(a) {
+		if err := xmpp_room_rejoin(a, j); err != nil && xmpp_passing(err) {
+			pending = append(pending, j)
+		}
+	}
+	return pending
+}
+
 // xmpp_rooms_announce shows each room Mochi's own sessions on an account are
 // in the presence they now have.
 func xmpp_rooms_announce(a *xmpp_account) {
@@ -893,4 +915,38 @@ func xmpp_rooms_announce(a *xmpp_account) {
 			xmpp_route(xmpp_make("presence", inner), a.mochi(), full)
 		}
 	}
+}
+
+// xmpp_rooms_withdraw has Mochi's own sessions on an account leave each room
+// they are in as its user goes quiet (user_quiet), of whom nothing is
+// published, so none lists them among its occupants meanwhile; each stays
+// kept, to be joined again once the user is not (xmpp_rooms_return). Each
+// leaving is kept as said (xmpp_room_withdraw), so a room's late echo is not
+// taken for the account being put out.
+func xmpp_rooms_withdraw(a *xmpp_account) {
+	for _, j := range xmpp_rooms_kept(a) {
+		if room, err := jid.Parse(j.room); err == nil {
+			xmpp_room_withdraw(a, room, j.nick)
+		}
+	}
+}
+
+// xmpp_rooms_return has Mochi's own sessions on an account join again each
+// room kept, as they do when the server starts (xmpp_rooms_enter), once its
+// user is no longer quiet. It runs apart from the telling that asked for it,
+// which it would hold up for as long as the rooms take to answer; a room not
+// joined for a passing reason is tried again (xmpp_rooms_retry).
+func xmpp_rooms_return(a *xmpp_account) {
+	xmpp_running.Add(1)
+	go func() {
+		defer xmpp_running.Done()
+		pending := xmpp_rooms_enter(a)
+		if len(pending) > 0 {
+			accounts := make([]*xmpp_account, len(pending))
+			for i := range accounts {
+				accounts[i] = a
+			}
+			go xmpp_rooms_retry(pending, accounts)
+		}
+	}()
 }

@@ -618,16 +618,19 @@ func repository_records(user *User, account string, collection string, limit int
 
 // === Writing ===
 
-// repository_writable refuses a write to an account taken down, or gone.
-func repository_writable(r *repository) error {
+// repository_writable refuses a write to an account taken down, or gone, and
+// answers the domain the account is on, whose host its events are told
+// through and counted against (atproto_budget_hold).
+func repository_writable(r *repository) (string, error) {
 	row := account_hosted_get(r.user, r.account)
 	if row == nil {
-		return fmt.Errorf("no such account")
+		return "", fmt.Errorf("no such account")
 	}
 	if atproto_down(row) {
-		return atproto_takendown
+		return "", atproto_takendown
 	}
-	return nil
+	domain, _ := account_data(row)["domain"].(string)
+	return domain, nil
 }
 
 // repository_commits is how many commits n operations make at the most a
@@ -646,12 +649,13 @@ func repository_write(ctx context.Context, r *repository, collection string, rke
 	if err != nil {
 		return "", false, err
 	}
-	if err := repository_writable(r); err != nil {
+	domain, err := repository_writable(r)
+	if err != nil {
 		return "", false, err
 	}
 	op := repository_operation{path: collection + "/" + rkey, cid: &c, data: data}
 	ops := append(repository_waiting(r), op)
-	release, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	release, refused := atproto_budget_reserve(r.did, domain, repository_commits(len(ops)), sourced, false)
 	if refused != nil {
 		return c.String(), false, repository_hold(ctx, r, []repository_operation{op}, sourced, true)
 	}
@@ -667,7 +671,8 @@ func repository_write(ctx context.Context, r *repository, collection string, rke
 // - has its waits dropped and nothing deleted, which relays would refuse as
 // the deletion of nothing. The caller holds the writer.
 func repository_remove(ctx context.Context, r *repository, collection string, rkey string, sourced bool) (bool, error) {
-	if err := repository_writable(r); err != nil {
+	domain, err := repository_writable(r)
+	if err != nil {
 		return false, err
 	}
 	db := repository_database(r.user)
@@ -691,7 +696,7 @@ func repository_remove(ctx context.Context, r *repository, collection string, rk
 		return false, repository_hold(ctx, r, []repository_operation{op}, sourced, false)
 	}
 	ops := append(repository_waiting(r), op)
-	release, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	release, refused := atproto_budget_reserve(r.did, domain, repository_commits(len(ops)), sourced, false)
 	if refused != nil {
 		return false, repository_hold(ctx, r, []repository_operation{op}, sourced, true)
 	}
@@ -1871,14 +1876,18 @@ func repository_blob_reference(id string, kind string, size int) map[string]any 
 
 // === The budget ===
 //
-// The relay admits a new server at 1,500 events an hour and 10,000 a day
-// (decision 30). Every event this server sends counts, so the stream's own
-// rows are the measure, with the commits under way reserved beside them so
-// writes made at once are held to it together. A person's own writes go out
-// while the budget holds; a sourced post waits once four fifths of it is
-// spent, and the manager writes what waits as the budget frees. A Bluesky
-// client's writes are held to the account's share as well, and refused past
-// it, so one client's bulk writes leave the rest of the server room.
+// The relay admits a new data server at 1,500 events an hour and 10,000 a day
+// (decision 30), and limits each host apart: each host the accounts are
+// reached at (signin_reached) is a data server of its own to it, with a
+// stream of its own (atproto_subscribe). Every event told through a host
+// counts against that host's budget alone, so that one domain's activity is
+// neither seen nor felt through another's; the stream's own rows of the host
+// are the measure, with the commits under way reserved beside them so writes
+// made at once are held to it together. A person's own writes go out while
+// the budget holds; a sourced post waits once four fifths of it is spent,
+// and the manager writes what waits as the budget frees. A Bluesky client's
+// writes are held to the account's share as well, and refused past it, so
+// one client's bulk writes leave the rest of the host room.
 
 var atproto_budget_hour int64 = 1500
 var atproto_budget_day int64 = 10000
@@ -1889,16 +1898,27 @@ var atproto_budget_share = 0.5
 
 var atproto_budget_lock sync.Mutex
 
-// atproto_budget_held counts the events reserved for commits under way, and
-// atproto_budget_reserved the same by identifier.
-var atproto_budget_held int64
+// atproto_budget_held counts the events reserved for commits under way by
+// host, and atproto_budget_reserved the same by identifier.
+var atproto_budget_held = map[string]int64{}
 var atproto_budget_reserved = map[string]int64{}
 
-// atproto_budget_used counts the events of the last hour and the last day.
-func atproto_budget_used() (int64, int64) {
+// atproto_budget_used counts the events of the last hour and the last day of
+// the accounts reached at a host.
+func atproto_budget_used(host string) (int64, int64) {
 	db := networks_database()
-	hour, _ := db.row("select count(*) as n from firehose where created>?", now()-3600)
-	day, _ := db.row("select count(*) as n from firehose where created>?", now()-86400)
+	hour, _ := db.row("select count(*) as n from firehose where host=? and created>?", host, now()-3600)
+	day, _ := db.row("select count(*) as n from firehose where host=? and created>?", host, now()-86400)
+	return row_int(hour, "n"), row_int(day, "n")
+}
+
+// atproto_budget_busiest counts the events of the last hour and the last day
+// of the host that sent the most in each, for the owner's Status page: the
+// budget is each host's, and the busiest is the nearest its end.
+func atproto_budget_busiest() (int64, int64) {
+	db := networks_database()
+	hour, _ := db.row("select coalesce(max(n), 0) as n from (select count(*) as n from firehose where created>? group by host)", now()-3600)
+	day, _ := db.row("select coalesce(max(n), 0) as n from (select count(*) as n from firehose where created>? group by host)", now()-86400)
 	return row_int(hour, "n"), row_int(day, "n")
 }
 
@@ -1919,15 +1939,15 @@ type atproto_budget_refusal struct {
 	remaining int64
 	reset     int64
 	window    int64
-	server    bool // the server's budget refused, not the account's share
+	server    bool // the host's budget refused, not the account's share
 }
 
 func (e *atproto_budget_refusal) Error() string { return "the relay's budget is spent for now" }
 
 // atproto_budget_check holds spent events of the last hour and day, and count
 // more, to a fraction of the budget; did names the identifier counted, or ""
-// for the server.
-func atproto_budget_check(hour int64, day int64, count int64, fraction float64, did string) *atproto_budget_refusal {
+// for the host's events.
+func atproto_budget_check(hour int64, day int64, count int64, fraction float64, host string, did string) *atproto_budget_refusal {
 	limits := []struct {
 		spent  int64
 		limit  int64
@@ -1940,10 +1960,9 @@ func atproto_budget_check(hour int64, day int64, count int64, fraction float64, 
 		if l.spent+count <= l.limit {
 			continue
 		}
-		query, args := "select min(created) as oldest from firehose where created>?", []any{now() - l.window}
+		query, args := "select min(created) as oldest from firehose where host=? and created>?", []any{host, now() - l.window}
 		if did != "" {
-			query += " and did=?"
-			args = append(args, did)
+			query, args = "select min(created) as oldest from firehose where did=? and created>?", []any{did, now() - l.window}
 		}
 		reset := now() + 1
 		if row, _ := networks_database().row(query, args...); row_int(row, "oldest") > 0 {
@@ -1954,26 +1973,27 @@ func atproto_budget_check(hour int64, day int64, count int64, fraction float64, 
 	return nil
 }
 
-// atproto_budget_reserve reserves count events for an identifier's commits
-// while the budget holds them: all of it for a person's own write, four
-// fifths for a sourced one, and with share the account's share as well.
-// Answers the release, for once the commits have gone out, or the refusal.
-func atproto_budget_reserve(did string, count int64, sourced bool, share bool) (func(), *atproto_budget_refusal) {
+// atproto_budget_reserve reserves count events for the commits of an
+// identifier whose account is on a domain while the budget of the host it is
+// reached at holds them: all of it for a person's own write, four fifths for
+// a sourced one, and with share the account's share as well. Answers the
+// release, for once the commits have gone out, or the refusal.
+func atproto_budget_reserve(did string, domain string, count int64, sourced bool, share bool) (func(), *atproto_budget_refusal) {
 	fraction := 1.0
 	if sourced {
 		fraction = 0.8
 	}
-	return atproto_budget_hold(did, count, fraction, share)
+	return atproto_budget_hold(did, domain, count, fraction, share)
 }
 
 // atproto_budget_status reserves the events of a change of an account's
 // standing that must not wait on others: its deactivation, and an arriving
 // account's first activation
-// (atproto_budget_first). Held to the account's share, but past the server's
+// (atproto_budget_first). Held to the account's share, but past its host's
 // budget, as a takedown's are, so others having spent it neither keeps the
 // account from leaving nor leaves it dark.
-func atproto_budget_status(did string, count int64) (func(), *atproto_budget_refusal) {
-	return atproto_budget_hold(did, count, 0, true)
+func atproto_budget_status(did string, domain string, count int64) (func(), *atproto_budget_refusal) {
+	return atproto_budget_hold(did, domain, count, 0, true)
 }
 
 // atproto_budget_first says whether an identifier has sent nothing on the
@@ -1985,15 +2005,18 @@ func atproto_budget_first(did string) bool {
 	return day == 0
 }
 
-// atproto_budget_hold reserves count events for an identifier within the
-// fraction of the server's budget given, none asking it, and with share the
-// account's share as well.
-func atproto_budget_hold(did string, count int64, fraction float64, share bool) (func(), *atproto_budget_refusal) {
+// atproto_budget_hold reserves count events for an identifier whose account
+// is on a domain within the fraction given of the budget of the host the
+// account is reached at, as its events are told through it (stream_append),
+// none asking it, and with share the account's share as well.
+func atproto_budget_hold(did string, domain string, count int64, fraction float64, share bool) (func(), *atproto_budget_refusal) {
+	host := signin_reached("bluesky", domain)
 	atproto_budget_lock.Lock()
 	defer atproto_budget_lock.Unlock()
 	if fraction > 0 {
-		hour, day := atproto_budget_used()
-		if refusal := atproto_budget_check(hour+atproto_budget_held, day+atproto_budget_held, count, fraction, ""); refusal != nil {
+		hour, day := atproto_budget_used(host)
+		held := atproto_budget_held[host]
+		if refusal := atproto_budget_check(hour+held, day+held, count, fraction, host, ""); refusal != nil {
 			refusal.server = true
 			return nil, refusal
 		}
@@ -2001,18 +2024,20 @@ func atproto_budget_hold(did string, count int64, fraction float64, share bool) 
 	if share {
 		hour, day := atproto_budget_spent(did)
 		mine := atproto_budget_reserved[did]
-		if refusal := atproto_budget_check(hour+mine, day+mine, count, atproto_budget_share, did); refusal != nil {
+		if refusal := atproto_budget_check(hour+mine, day+mine, count, atproto_budget_share, host, did); refusal != nil {
 			return nil, refusal
 		}
 	}
-	atproto_budget_held += count
+	atproto_budget_held[host] += count
 	atproto_budget_reserved[did] += count
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			atproto_budget_lock.Lock()
 			defer atproto_budget_lock.Unlock()
-			atproto_budget_held -= count
+			if atproto_budget_held[host] -= count; atproto_budget_held[host] <= 0 {
+				delete(atproto_budget_held, host)
+			}
 			if atproto_budget_reserved[did] -= count; atproto_budget_reserved[did] <= 0 {
 				delete(atproto_budget_reserved, did)
 			}
@@ -2029,47 +2054,47 @@ var atproto_drain_lock sync.Mutex
 var atproto_drain_warned sync.Map
 
 // atproto_drain commits what waits, account by account, oldest first, for as
-// long as the budget allows; an account whose oldest wait is a person's own
-// write goes before one whose waits are all sourced. Answers how many
-// commits it made.
+// long as the budget of the host each is reached at allows; an account whose
+// oldest wait is a person's own write goes before one whose waits are all
+// sourced. A host whose budget is spent has the rest of its accounts wait for
+// the next pass, and those of other hosts go on. Answers how many commits it
+// made.
 func atproto_drain(ctx context.Context) int {
 	atproto_drain_lock.Lock()
 	defer atproto_drain_lock.Unlock()
 	made := 0
+	spent := map[string]bool{}
 	for _, row := range atproto_waiting_accounts() {
-		committed, spent := atproto_drain_account(ctx, row)
-		if committed {
+		if atproto_drain_account(ctx, row, spent) {
 			made++
-		}
-		if spent {
-			break
 		}
 	}
 	return made
 }
 
 // atproto_drain_account commits what waits for one account, as far as the
-// budget allows. A failure of one account's - its database, its key, a
-// record - is reported and leaves what waits for the next pass, without
-// ending the pass or the server. An account whose writer another holds - an
-// import, an export, a takedown - is passed by until the next pass, since one
-// drain serves the whole server. Answers whether a commit was made, and
-// whether the budget is spent.
-func atproto_drain_account(ctx context.Context, row map[string]any) (committed bool, spent bool) {
+// budget of the host it is reached at allows, and adds the host to spent
+// once its budget is; an account of a host in spent is passed by. A failure
+// of one account's - its database, its key, a record - is reported and
+// leaves what waits for the next pass, without ending the pass or the
+// server. An account whose writer another holds - an import, an export, a
+// takedown - is passed by until the next pass, since one drain serves the
+// whole server. Answers whether a commit was made.
+func atproto_drain_account(ctx context.Context, row map[string]any, spent map[string]bool) (committed bool) {
 	account := row_string(row, "account")
 	defer func() {
 		if failure := recover(); failure != nil {
 			warn("Repository %s: draining failed: %v", account, failure)
-			committed, spent = false, false
+			committed = false
 		}
 	}()
 	user := user_by_uid(row_string(row, "user"))
 	if user == nil {
-		return false, false
+		return false
 	}
 	release, free := repository_lock_try(user, account)
 	if !free {
-		return false, false
+		return false
 	}
 	defer release()
 	// What waits is dropped only for an account or a repository that is
@@ -2077,60 +2102,67 @@ func atproto_drain_account(ctx context.Context, row map[string]any) (committed b
 	hosted, err := account_hosted_read(user, account)
 	if err != nil {
 		debug("Repository %s: account not read for the drain: %v", account, err)
-		return false, false
+		return false
 	}
 	if hosted != nil && atproto_status(hosted) != "" {
 		// Waits until the account is restored or activated.
-		return false, false
+		return false
+	}
+	host := account_reached(hosted)
+	if hosted != nil && spent[host] {
+		return false
 	}
 	db := repository_database(user)
 	defer db.close()
 	if db == nil {
-		return false, false
+		return false
 	}
 	r, err := repository_read(ctx, db.internal, user, account)
 	if err != nil {
 		debug("Repository %s: not read for the drain: %v", account, err)
-		return false, false
+		return false
 	}
 	if hosted == nil || r == nil {
 		if err := db.exec_e("delete from waiting where account=?", account); err != nil {
 			warn("Repository %s: waiting operations not dropped: %v", account, err)
 		}
-		return false, false
+		return false
 	}
 	key := repository_tree_key(user, account)
-	var refusal *atproto_budget_refusal
-	committed, refusal, err = atproto_waiting_budgeted(ctx, r, row_int(row, "own") == 0)
-	spent = refusal != nil
+	domain, _ := account_data(hosted)["domain"].(string)
+	committed, refusal, err := atproto_waiting_budgeted(ctx, r, domain, row_int(row, "own") == 0)
+	if refusal != nil {
+		spent[host] = true
+	}
 	if err != nil {
 		if _, reported := atproto_drain_warned.LoadOrStore(key, true); reported {
 			debug("Repository %s: %v", account, err)
 		} else {
 			warn("Repository %s: %v", account, err)
 		}
-		return false, false
+		return false
 	}
 	if committed {
 		atproto_drain_warned.Delete(key)
 	}
-	return committed, spent
+	return committed
 }
 
-// atproto_waiting_budgeted commits what waits for a repository as far as the
-// relay's budget allows: all of it, or else what one commit carries; sourced
-// says every wait is a sourced write, held to the smaller part of the budget.
-// Answers whether a commit was made, and the budget's refusal when it holds
-// not even one. The caller holds the writer.
-func atproto_waiting_budgeted(ctx context.Context, r *repository, sourced bool) (bool, *atproto_budget_refusal, error) {
+// atproto_waiting_budgeted commits what waits for a repository, whose account
+// is on a domain, as far as the relay's budget allows: all of it, or else
+// what one commit carries; sourced says every wait is a sourced write, held
+// to the smaller part of the budget. Answers whether a commit was made, and
+// the budget's refusal when it holds not even one. The caller holds the
+// writer.
+func atproto_waiting_budgeted(ctx context.Context, r *repository, domain string, sourced bool) (bool, *atproto_budget_refusal, error) {
 	ops := repository_waiting(r)
 	if len(ops) == 0 {
 		return false, nil, nil
 	}
-	held, refused := atproto_budget_reserve(r.did, repository_commits(len(ops)), sourced, false)
+	held, refused := atproto_budget_reserve(r.did, domain, repository_commits(len(ops)), sourced, false)
 	if refused != nil {
 		// What one commit carries, if the budget holds that.
-		held, refused = atproto_budget_reserve(r.did, 1, sourced, false)
+		held, refused = atproto_budget_reserve(r.did, domain, 1, sourced, false)
 		if refused != nil {
 			return false, refused, nil
 		}
@@ -2163,9 +2195,10 @@ func atproto_waiting_export(ctx context.Context, user *User, account string) err
 	if r == nil {
 		return nil
 	}
+	domain, _ := account_data(row)["domain"].(string)
 	for {
 		own, _ := db_user_brief(user, "networks").exists("select 1 from waiting where account=? and sourced=0", account)
-		committed, refusal, err := atproto_waiting_budgeted(ctx, r, !own)
+		committed, refusal, err := atproto_waiting_budgeted(ctx, r, domain, !own)
 		switch {
 		case err != nil:
 			return err

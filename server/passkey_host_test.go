@@ -416,12 +416,15 @@ func TestPasskeyActionTakesLoopbackFromTheClient(t *testing.T) {
 		t.Fatal("could not mint the app token")
 	}
 
-	post := func(client string) *httptest.ResponseRecorder {
+	post := func(client string, header ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest("POST", "http://localhost:8081/settings/-/passkey", nil)
 		c.Request.RemoteAddr = client
+		for i := 0; i+1 < len(header); i += 2 {
+			c.Request.Header.Set(header[i], header[i+1])
+		}
 		c.Request.Header.Set("Accept", "application/json")
 		c.Request.Header.Set("Authorization", "Bearer "+token)
 		c.Request.AddCookie(&http.Cookie{Name: "session", Value: session})
@@ -443,4 +446,39 @@ func TestPasskeyActionTakesLoopbackFromTheClient(t *testing.T) {
 	}
 
 	passkey_host_answered(t, "a registration at localhost from "+passkey_host_remote, post(passkey_host_remote))
+	// A same-machine reverse proxy connects from loopback for every client; the
+	// header it adds says the request is not the machine's own.
+	passkey_host_answered(t, "a registration at localhost carried by a proxy on the server's own machine", post(passkey_host_local, "X-Forwarded-For", "192.0.2.1"))
+}
+
+// A request from a loopback address is the server's own only when no proxy
+// says it carried it, whichever of the proxy headers it bears.
+func TestRequestLoopbackRefusesProxiedRequests(t *testing.T) {
+	loopback := func(client string, header ...string) bool {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "http://localhost:8081/", nil)
+		c.Request.RemoteAddr = client
+		for i := 0; i+1 < len(header); i += 2 {
+			c.Request.Header.Set(header[i], header[i+1])
+		}
+		return request_loopback(c)
+	}
+	if !loopback(passkey_host_local) {
+		t.Errorf("a request from %s with no proxy header is not loopback", passkey_host_local)
+	}
+	if !loopback("[::1]:1234") {
+		t.Error("a request from [::1] with no proxy header is not loopback")
+	}
+	if loopback(passkey_host_remote) {
+		t.Errorf("a request from %s is loopback", passkey_host_remote)
+	}
+	for _, header := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+		if loopback(passkey_host_local, header, "for=192.0.2.1") {
+			t.Errorf("THE POINT: a request from %s bearing %s is loopback", passkey_host_local, header)
+		}
+		if loopback(passkey_host_remote, header, "for=127.0.0.1") {
+			t.Errorf("a request from %s bearing %s is loopback", passkey_host_remote, header)
+		}
+	}
 }

@@ -236,14 +236,27 @@ func request_origin(c *gin.Context) string {
 }
 
 // request_loopback says whether the client is on the server's own machine: its
-// direct connection comes from a loopback address. No header moves it, as none
-// moves rate_limit_client_ip. A hop on the same machine that does not keep the
-// source address (a reverse proxy, a TCP multiplexer, a tunnel) makes every
-// client look like this one.
+// direct connection comes from a loopback address and no proxy says it carried
+// the request. A reverse proxy on the same machine connects from loopback for
+// every client, so a request bearing one of proxy_headers is never loopback;
+// no header can make a request loopback, as none moves rate_limit_client_ip.
+// A hop that keeps the source address hidden and adds no such header (a TCP
+// multiplexer, a tunnel) still makes every client look like this one.
 func request_loopback(c *gin.Context) bool {
 	address := net.ParseIP(c.RemoteIP())
-	return address != nil && address.IsLoopback()
+	if address == nil || !address.IsLoopback() {
+		return false
+	}
+	for _, header := range proxy_headers {
+		if c.Request.Header.Get(header) != "" {
+			return false
+		}
+	}
+	return true
 }
+
+// proxy_headers are the headers a reverse proxy adds to say it carried a request.
+var proxy_headers = []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"}
 
 // WebAuthnUser adapts User for the go-webauthn library
 type WebAuthnUser struct {

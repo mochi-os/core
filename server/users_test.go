@@ -2126,7 +2126,7 @@ func TestClosureCancelRefusedOnceDue(t *testing.T) {
 		c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/close/cancel", nil)
 		c.Set("mochi_login", user_by_uid(uid))
 		web_auth_close_cancel(c)
-		if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"error":"account_deleting"`) || !strings.Contains(w.Body.String(), "can no longer be reactivated") {
+		if w.Code != http.StatusGone || !strings.Contains(w.Body.String(), `"error":"account_deleting"`) || !strings.Contains(w.Body.String(), "can no longer be reactivated") {
 			t.Errorf("THE POINT: the cancel of %s answered %d %s, want account_deleting", uid, w.Code, w.Body.String())
 		}
 		if status, _ := suspension_row(uid); status != "closing" {
@@ -2210,10 +2210,11 @@ func TestClosurePurgePanicMovesOn(t *testing.T) {
 	}
 }
 
-// Activating an account the purge has claimed, which is being deleted, lifts
+// Activating an account the purge has claimed, or one whose purge has come
+// and that no pass has claimed yet, which is being deleted either way, lifts
 // its suspension and resumes nothing: a block made while it was suspended is
 // not applied to it as it is deleted, and its Mochi sessions are not marked
-// to return to their rooms. A closing account not yet claimed is resumed.
+// to return to their rooms. A closing account not yet due is resumed.
 func TestActivatingAClaimedAccountResumesNothing(t *testing.T) {
 	alice, bob := create_activitypub_test_env(t)
 	users := db_open("db/users.db")
@@ -2234,18 +2235,27 @@ func TestActivatingAClaimedAccountResumesNothing(t *testing.T) {
 		t.Fatal("CONTROL: the block reached a suspended user")
 	}
 
-	user_activate(alice.UID)
-	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); !found {
-		t.Error("THE POINT: activating an account the purge has claimed applied a block to it")
-	}
-	if user_suspended(alice.UID) {
-		t.Error("activating an account the purge has claimed left it suspended")
-	}
-	xmpp_shown_lock.Lock()
-	returning := xmpp_returning[alice.UID]
-	xmpp_shown_lock.Unlock()
-	if returning {
-		t.Error("THE POINT: activating an account the purge has claimed marked its Mochi sessions to return to their rooms")
+	for _, state := range []struct {
+		name  string
+		purge int64
+	}{
+		{"claimed", 1 - now()},
+		{"due and not yet claimed", now() - 1},
+	} {
+		users.exec("update users set purge=?, suspended=1 where uid=?", state.purge, alice.UID)
+		user_activate(alice.UID)
+		if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); !found {
+			t.Errorf("THE POINT: activating an account %s applied a block to it", state.name)
+		}
+		if user_suspended(alice.UID) {
+			t.Errorf("activating an account %s left it suspended", state.name)
+		}
+		xmpp_shown_lock.Lock()
+		returning := xmpp_returning[alice.UID]
+		xmpp_shown_lock.Unlock()
+		if returning {
+			t.Errorf("THE POINT: activating an account %s marked its Mochi sessions to return to their rooms", state.name)
+		}
 	}
 
 	users.exec("update users set purge=?, suspended=1 where uid=?", now()+3600, alice.UID)
@@ -2282,6 +2292,60 @@ func TestUserDeleteDropsTheReturningMark(t *testing.T) {
 	xmpp_shown_lock.Unlock()
 	if left {
 		t.Error("THE POINT: a deleted user's mark to return to their rooms was kept")
+	}
+}
+
+// An activation holding the user's closure as their account is deleted, which
+// read the account before its row went and marks their return after, leaves
+// no mark behind: the delete drops it with the closure held, once the
+// activation is done.
+func TestUserDeleteDropsAMarkMadeAsItRan(t *testing.T) {
+	suspension_env(t)
+	suspension_account(t, 'p', "u-marked", "user", "closing", now()+3600)
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, "u-marked")
+		xmpp_shown_lock.Unlock()
+	})
+	unlock := closure_holding("u-marked")
+	done := make(chan error, 1)
+	go func() {
+		_, err := user_delete("u-marked")
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if found, _ := db_open("db/users.db").exists("select 1 from users where uid='u-marked'"); !found {
+			break
+		}
+		if time.Now().After(deadline) {
+			unlock()
+			t.Fatal("CONTROL: the delete never removed the account's row")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The delete has finished, or is waiting for the closure.
+	finished := false
+	select {
+	case err := <-done:
+		finished = true
+		if err != nil {
+			t.Errorf("CONTROL: the delete failed: %v", err)
+		}
+	case <-time.After(time.Second):
+	}
+	xmpp_mochi_return("u-marked")
+	unlock()
+	if !finished {
+		if err := <-done; err != nil {
+			t.Errorf("CONTROL: the delete failed: %v", err)
+		}
+	}
+	xmpp_shown_lock.Lock()
+	_, left := xmpp_returning["u-marked"]
+	xmpp_shown_lock.Unlock()
+	if left {
+		t.Error("THE POINT: a mark an activation made as the account was deleted outlived the delete")
 	}
 }
 

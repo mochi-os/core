@@ -471,6 +471,78 @@ func TestClientsAuthentication(t *testing.T) {
 	}
 }
 
+// TestClientsSuspended: a suspended user's clients are answered as the
+// specification has a locked account's: 401 M_USER_LOCKED with soft_logout
+// set, which tells a client to keep its device and its keys, and nothing of
+// the account is served. A token past its life and a refresh token are
+// answered the same, and kept, so once the suspension is lifted the same
+// devices carry on. A revoked token, and a token of a user gone, end the
+// device.
+func TestClientsSuspended(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	users := db_open("db/users.db")
+	client := func(token string) *mautrix.Client {
+		cli, _ := mautrix.NewClient("http://example.com", "@alice:example.com", token)
+		return cli
+	}
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	revoked := clients_client(t, alice, "m1", "@alice:example.com", "REVOKED")
+	phone, _ := signin_mint(alice, "", "Phone", "matrix", "m1", clients_api_scopes[0], "", "PHONE", true, "")
+	if phone == nil || phone.refresh == "" {
+		t.Fatal("no expiring token")
+	}
+	for _, cli := range []*mautrix.Client{a, revoked, client(phone.token)} {
+		if status, body := clients_request(t, cli, "GET", "/_matrix/client/v3/account/whoami", nil); status != 200 {
+			t.Fatalf("CONTROL: a signed-in device = %d %v", status, body)
+		}
+	}
+	locked := func(status int, body map[string]any) bool {
+		return status == 401 && body["errcode"] == "M_USER_LOCKED" && body["soft_logout"] == true
+	}
+	ended := func(status int, body map[string]any) bool {
+		return status == 401 && body["errcode"] == "M_UNKNOWN_TOKEN" && body["soft_logout"] == false
+	}
+
+	user_suspend(alice.UID)
+	for _, path := range []string{"/_matrix/client/v3/account/whoami", "/_matrix/client/v3/sync", "/_matrix/client/v3/joined_rooms", "/_matrix/client/v1/media/config"} {
+		if status, body := clients_request(t, a, "GET", path, nil); !locked(status, body) {
+			t.Errorf("THE POINT: %s of a suspended user = %d %v", path, status, body)
+		}
+	}
+	users.exec("update tokens set expires=? where hash=?", now()-1, token_hash(phone.token))
+	if status, body := clients_request(t, client(phone.token), "GET", "/_matrix/client/v3/account/whoami", nil); !locked(status, body) {
+		t.Errorf("THE POINT: a suspended user's token past its life = %d %v", status, body)
+	}
+	if status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": phone.refresh}); !locked(status, body) {
+		t.Errorf("THE POINT: a suspended user's refresh token = %d %v", status, body)
+	}
+	if n := users.integer("select count(*) from tokens where refresh=?", token_hash(phone.refresh)); n != 1 {
+		t.Errorf("THE POINT: a suspended user's refresh token was not kept: %d", n)
+	}
+	token_delete(token_hash(revoked.AccessToken))
+	if status, body := clients_request(t, revoked, "GET", "/_matrix/client/v3/account/whoami", nil); !ended(status, body) {
+		t.Errorf("THE POINT: a suspended user's revoked token = %d %v", status, body)
+	}
+
+	user_activate(alice.UID)
+	if status, body := clients_request(t, a, "GET", "/_matrix/client/v3/account/whoami", nil); status != 200 || body["device_id"] != "ALICE" {
+		t.Errorf("THE POINT: the device once the suspension is lifted = %d %v", status, body)
+	}
+	if _, body := clients_request(t, client(phone.token), "GET", "/_matrix/client/v3/account/whoami", nil); body["errcode"] != "M_UNKNOWN_TOKEN" || body["soft_logout"] != true {
+		t.Errorf("CONTROL: a token past its life once the suspension is lifted = %v", body)
+	}
+	if status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": phone.refresh}); status != 200 {
+		t.Errorf("THE POINT: the refresh token kept through the suspension = %d %v", status, body)
+	}
+
+	// A user gone.
+	b := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	users.exec("delete from users where uid=?", root.UID)
+	if status, body := clients_request(t, b, "GET", "/_matrix/client/v3/account/whoami", nil); !ended(status, body) {
+		t.Errorf("THE POINT: the token of a user gone = %d %v", status, body)
+	}
+}
+
 // clients_state_of is a room's state event content as a client reads it.
 func clients_state_of(t *testing.T, cli *mautrix.Client, room id.RoomID, kind string, key string) map[string]any {
 	t.Helper()

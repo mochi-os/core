@@ -151,7 +151,9 @@ func web_auth_close_cancel(c *gin.Context) {
 // closure_cancel reactivates a closing account, with its closure held
 // (closure_holding), and answers why it did not where it did not: the
 // account is no longer closing, or its purge has come or has claimed it
-// (closure_claim), and it is being deleted.
+// (closure_claim), and it is being deleted. That one is answered as gone,
+// not as a conflict, which the web client toasts on its own beside the
+// page's message.
 func closure_cancel(uid string) *Refusal {
 	unlock := closure_holding(uid)
 	defer unlock()
@@ -161,7 +163,7 @@ func closure_cancel(uid string) *Refusal {
 		return refuse(http.StatusBadRequest, "errors.account_not_closing", nil)
 	}
 	if due, _ := db.exists("select 1 from users where uid=? and purge>?", uid, t); !due {
-		return refuse(http.StatusConflict, "errors.account_deleting", nil)
+		return refuse(http.StatusGone, "errors.account_deleting", nil)
 	}
 	// Mochi's own sessions return to their rooms once the user is shown,
 	// marked before the account is active, so a telling in between does not

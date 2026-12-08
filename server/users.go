@@ -68,8 +68,9 @@ func user_pending(u *User) bool {
 // mid-restore, or closing within the grace period, when nothing of them is
 // published or taken in and their addresses answer as no one's (the
 // federation plan, "Closing an account"); cancelling the closure brings them
-// back. A suspended user is quiet too (user_quiet_now), and is never one
-// given here: user_by_uid answers no one for them.
+// back. A suspended user is quiet too (user_quiet_now), and is not answered
+// for here: user_by_uid answers no one for them, and a caller with one
+// user_held found tests Suspended as well.
 func user_quiet(u *User) bool {
 	return u != nil && slices.Contains(user_quiet_statuses, u.Status)
 }
@@ -1693,10 +1694,14 @@ func user_delete(id string) (string, error) {
 	}
 	// The mark of a user activated while still closing, for Mochi's own
 	// sessions to return to their rooms once they are not quiet
-	// (xmpp_mochi_return), which they never are now.
+	// (xmpp_mochi_return), which they never are now. Dropped with their
+	// closure held, which an activation marks under, so one landing as the
+	// row went either marked first or finds no account to mark.
+	unlock := closure_holding(id)
 	xmpp_shown_lock.Lock()
 	delete(xmpp_returning, id)
 	xmpp_shown_lock.Unlock()
+	unlock()
 
 	// Forgotten as an account under the user's storage lock, so work still
 	// holding the user - an event a worker resolved before this, a handler or a
@@ -2004,14 +2009,15 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // cancelling and the next start (restore_resume), as their accounts are not
 // this server's until it is done. A user the suspension alone kept quiet is
 // shown again (user_unquiet); one still closing or restoring stays quiet. An
-// account the purge has claimed (closure_claim) is being deleted: its
-// suspension is lifted, and nothing of it shown or resumed.
+// account whose purge has come, or that the purge has claimed
+// (closure_claim), is being deleted, as a cancel finds it (closure_cancel):
+// its suspension is lifted, and nothing of it shown or resumed.
 func user_activate(id string) {
 	claimed := func() bool {
 		unlock := closure_holding(id)
 		defer unlock()
 		db := db_open("db/users.db")
-		if claimed, _ := db.exists("select 1 from users where uid=? and purge<0", id); claimed {
+		if claimed, _ := db.exists("select 1 from users where uid=? and "+closure_due, id, now()); claimed {
 			db.exec("update users set suspended=0 where uid=?", id)
 			return true
 		}

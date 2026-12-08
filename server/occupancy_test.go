@@ -6,9 +6,11 @@
 package main
 
 import (
+	"errors"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -246,9 +248,10 @@ func TestXMPPHostedRoomsLeftWhileQuiet(t *testing.T) {
 // TestXMPPHostedJoinAnsweredWhileQuiet: a join the room took in as the user
 // closed their account, ending only once their sessions have left the rooms
 // they were in - the history waited for, which nothing of the room's reaches
-// a quiet user's account - leaves the room again; it stays kept, and is
-// joined again once the closing is cancelled, asking for the history the apps
-// were not told.
+// a quiet user's account - leaves the room again and answers that the user
+// is quiet, as does a join of the room that waited for it, so neither caller
+// goes on as if joined; it stays kept, and is joined again once the closing
+// is cancelled, asking for the history the apps were not told.
 func TestXMPPHostedJoinAnsweredWhileQuiet(t *testing.T) {
 	saved := xmpp_history_wait
 	xmpp_history_wait = 30 * time.Second
@@ -272,6 +275,13 @@ func TestXMPPHostedJoinAnsweredWhileQuiet(t *testing.T) {
 		done <- err
 	}()
 	wait(t, "the join sent", func() bool { return len(asked()) == 1 })
+	// A second join of the room waits for the first, as a client's bookmark
+	// joined as chat joins the room does.
+	waited := make(chan error, 1)
+	go func() {
+		_, err := xmpp_room_enter(a, mustjid(room), "bob", "Late", 0, false)
+		waited <- err
+	}()
 	link.write(entered)
 	link.write(`<message xmlns="jabber:server" from="` + room + `/carol" ` + to + ` type="groupchat" id="h1"><body>Earlier</body><delay xmlns="urn:xmpp:delay" stamp="2026-01-01T00:00:00Z"/></message>`)
 	j := xmpp_joining_of(a, room)
@@ -290,8 +300,14 @@ func TestXMPPHostedJoinAnsweredWhileQuiet(t *testing.T) {
 
 	// The history ends, as the room's subject or the wait for it would end it.
 	j.finish(nil)
-	if err := <-done; err != nil {
-		t.Fatalf("CONTROL: the join ended: %v", err)
+	if err := <-done; !errors.Is(err, xmpp_quieted) {
+		t.Errorf("THE POINT: the join ended once bob is closing answered %v, not that he is quiet", err)
+	}
+	if err := <-waited; !errors.Is(err, xmpp_quieted) {
+		t.Errorf("THE POINT: the join that waited for it answered %v, not that bob is quiet", err)
+	}
+	if n := len(asked()); n != 1 {
+		t.Errorf("CONTROL: the room was asked %d times, the second join not waiting for the first", n)
 	}
 	wait(t, "THE POINT: the join ended once bob is closing leaves the room again", func() bool { return left() == 1 })
 	if xmpp_joined_of(a, room) == nil {
@@ -308,6 +324,86 @@ func TestXMPPHostedJoinAnsweredWhileQuiet(t *testing.T) {
 	link.write(entered)
 	link.write(subject)
 	wait(t, "the room joined again", func() bool { return xmpp_joining_of(a, room) == nil })
+}
+
+// TestXMPPHostedJoinUnansweredWhileQuiet: a join whose room answers once the
+// user is closing their account, which nothing reaches (xmpp_account_of), is
+// withdrawn unanswered and kept, answering that the user is quiet; one asked
+// for while they are closing is not sent at all, and kept the same. Each is
+// joined once the closing is cancelled.
+func TestXMPPHostedJoinUnansweredWhileQuiet(t *testing.T) {
+	saved_timeout, saved_history := xmpp_query_timeout, xmpp_history_wait
+	xmpp_query_timeout, xmpp_history_wait = 500*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { xmpp_query_timeout, xmpp_history_wait = saved_timeout, saved_history })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	late, early := "late@remote.test", "early@remote.test"
+	remote, link, a := occupancy_test_remote(t, env)
+	asked := func(room string) []string {
+		return remote.heard(`to="`+room+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)
+	}
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+	entered := func(room string) {
+		link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" ` + to + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+		link.write(`<message xmlns="jabber:server" from="` + room + `" ` + to + ` type="groupchat" id="s-` + room + `"><subject/></message>`)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := xmpp_room_enter(a, mustjid(late), "bob", "Late", 0, false)
+		done <- err
+	}()
+	wait(t, "the join sent", func() bool { return len(asked(late)) == 1 })
+	if _, err := user_close(env.bob, ""); err != nil {
+		t.Fatal(err)
+	}
+	presence_settle()
+	// The room's answer finds bob closing, and reaches no one.
+	entered(late)
+	if err := <-done; !errors.Is(err, xmpp_quieted) {
+		t.Errorf("THE POINT: the join unanswered once bob is closing answered %v, not that he is quiet", err)
+	}
+	wait(t, "CONTROL: the unanswered join withdrawn", func() bool {
+		return len(remote.heard(`to="`+late+`/bob"`, `type="unavailable"`)) == 1
+	})
+	if xmpp_joined_of(a, late) == nil {
+		t.Error("THE POINT: the join unanswered once bob is closing is not kept")
+	}
+
+	if _, err := xmpp_room_enter(a, mustjid(early), "bob", "Early", 0, false); !errors.Is(err, xmpp_quieted) {
+		t.Errorf("THE POINT: the join asked for while bob is closing answered %v, not that he is quiet", err)
+	}
+	if n := len(asked(early)); n != 0 {
+		t.Errorf("THE POINT: the room was asked to take bob in %d times while he is closing", n)
+	}
+	if xmpp_joined_of(a, early) == nil {
+		t.Error("THE POINT: the join asked for while bob is closing is not kept")
+	}
+
+	if code := closure_cancelled(env.bob.UID); code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	// The rooms are joined one after the other, each once the one before it
+	// has answered.
+	want := map[string]int{late: 2, early: 1}
+	for len(want) > 0 {
+		wait(t, "THE POINT: cancelling joins each room kept while bob was closing", func() bool {
+			for room, n := range want {
+				if len(asked(room)) == n {
+					return true
+				}
+			}
+			return false
+		})
+		for room, n := range want {
+			if len(asked(room)) == n {
+				entered(room)
+				delete(want, room)
+			}
+		}
+	}
+	wait(t, "the rooms joined again", func() bool { return xmpp_joining_of(a, late) == nil && xmpp_joining_of(a, early) == nil })
 }
 
 // TestXMPPHostedRoomsEnteredAfresh: the rooms kept for an account, joined
@@ -494,6 +590,40 @@ func TestXMPPHostedRejoinPassing(t *testing.T) {
 	}
 }
 
+// TestXMPPHostedRejoinRetriedAfresh: a room not joined at start for a reason
+// that passes is read again when it is tried again: one joined meanwhile, by
+// another nick and with a later latest message, is asked for what came since
+// then, under that nick.
+func TestXMPPHostedRejoinRetriedAfresh(t *testing.T) {
+	saved, history := xmpp_retries, xmpp_history_wait
+	xmpp_retries = []time.Duration{300 * time.Millisecond, 300 * time.Millisecond}
+	xmpp_history_wait = 5 * time.Second
+	t.Cleanup(func() { xmpp_retries, xmpp_history_wait = saved, history })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	room := "club@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, room)
+	asked := func(nick string) []string {
+		return remote.heard(`to="`+room+`/`+nick+`"`, `xmlns="http://jabber.org/protocol/muc"`)
+	}
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+	go xmpp_rooms_check(true)
+	wait(t, "the room asked at start", func() bool { return len(asked("bob")) == 1 })
+	since := now() - 3600
+	db_user_brief(env.bob, "networks").exec("update joined set nick='bobby', seen=? where account='x2' and room=?", since, room)
+	link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" ` + to + ` type="error"><error type="wait"><remote-server-timeout xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+	wait(t, "THE POINT: the room tried again under the nick it is now kept under", func() bool { return len(asked("bobby")) == 1 })
+	if again := asked("bobby")[0]; !strings.Contains(again, `<history since="`+time.Unix(since, 0).UTC().Format(time.RFC3339)+`"/>`) {
+		t.Errorf("THE POINT: the room tried again asked for history from before its latest message: %s", again)
+	}
+	if n := len(asked("bob")); n != 1 {
+		t.Errorf("THE POINT: the room was tried again %d times under the nick it was kept under at start", n-1)
+	}
+	link.write(`<presence xmlns="jabber:server" from="` + room + `/bobby" ` + to + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+	link.write(`<message xmlns="jabber:server" from="` + room + `" ` + to + ` type="groupchat" id="s1"><subject/></message>`)
+	wait(t, "the room joined", func() bool { return xmpp_joining_of(a, room) == nil })
+}
+
 // occupancy_test_remote is the remote server remote.test with a link of its
 // own to this one, and bob's hosted account with each room given kept as
 // one Mochi's own sessions are in under the nick bob.
@@ -646,6 +776,7 @@ func TestXMPPRoomSeenAsReceived(t *testing.T) {
 	start := now()
 	link.write(`<message xmlns="jabber:server" from="` + live + `/carol" to="bob@example.com/` + xmpp_mochi_resource + `" type="groupchat" id="m1"><body>From the future</body><delay xmlns="urn:xmpp:delay" from="` + live + `" stamp="2099-01-01T00:00:00Z"/></message>`)
 	env.log.find(t, "message", func(e map[string]any) bool { return e["body"] == "From the future" })
+	occupancy_test_told(t, env.bob)
 	if seen := xmpp_joined_of(a, live).seen; seen < start || seen > now() {
 		t.Errorf("THE POINT: a live message claiming 2099 left the room's latest at %d, want the moment it came", seen)
 	}
@@ -666,6 +797,7 @@ func TestXMPPRoomSeenAsReceived(t *testing.T) {
 	if err := <-joined; err != nil {
 		t.Fatal(err)
 	}
+	occupancy_test_told(t, env.bob)
 	if seen := xmpp_joined_of(a, replayed).seen; seen > now() {
 		t.Errorf("THE POINT: the history a join replayed left the room's latest at %d, later than now", seen)
 	}
@@ -686,9 +818,127 @@ func TestXMPPRoomSeenAsReceived(t *testing.T) {
 	if err := <-entered; err != nil {
 		t.Fatal(err)
 	}
+	occupancy_test_told(t, env.bob)
 	if j := xmpp_joined_of(a, fresh); j == nil || j.seen > now() {
 		t.Errorf("THE POINT: the history the first join replayed left the room's latest later than now: %+v", j)
 	}
+}
+
+// occupancy_test_told waits for what was queued for a user's apps before it
+// to be told (xmpp_queue).
+func occupancy_test_told(t *testing.T, user *User) {
+	t.Helper()
+	told := make(chan struct{})
+	xmpp_queue(user, func() { close(told) })
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("what was queued for the apps was not told")
+	}
+}
+
+// TestXMPPRoomTaken: what a room said is taken by the apps only where its
+// user is not quiet on either side of the telling, which reads it in between
+// (linked_inbound): a quiet begun as it is told, or lifted as it is told,
+// may have left the apps told nothing.
+func TestXMPPRoomTaken(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	users := db_open("db/users.db")
+	status := func(s string) {
+		users.exec("update users set status=? where uid=?", s, env.bob.UID)
+	}
+	if !xmpp_room_taken(env.bob, func() {}) {
+		t.Error("CONTROL: what was told an active user's apps was not taken")
+	}
+	if xmpp_room_taken(env.bob, func() { status("closing") }) {
+		t.Error("THE POINT: what was told as the user went quiet was taken")
+	}
+	if xmpp_room_taken(env.bob, func() { status("active") }) {
+		t.Error("THE POINT: what was told as the user's quiet was lifted was taken")
+	}
+}
+
+// TestXMPPRoomSeenOnceTaken: a room's latest message moves on only once the
+// apps have taken what the room said: a live message, or the history a join
+// replays, told once the user is closing their account, which the apps are
+// not told, leaves it where it was, and the room joined again once the
+// closing is cancelled asks for what came since then.
+func TestXMPPRoomSeenOnceTaken(t *testing.T) {
+	saved := xmpp_history_wait
+	xmpp_history_wait = 5 * time.Second
+	t.Cleanup(func() { xmpp_history_wait = saved })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	live, replayed := "live@remote.test", "replayed@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, live, replayed)
+	before := now() - 7200
+	db_user_brief(env.bob, "networks").exec("update joined set seen=? where account='x2'", before)
+	asked := func(room string) []string {
+		return remote.heard(`to="`+room+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)
+	}
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+	entered := func(room string) {
+		link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" ` + to + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+	}
+	subject := func(room string) {
+		link.write(`<message xmlns="jabber:server" from="` + room + `" ` + to + ` type="groupchat" id="s-` + room + `"><subject/></message>`)
+	}
+
+	// Bob's queue to the apps is held, so what the rooms say waits on it
+	// until he is closing.
+	release := make(chan struct{})
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	xmpp_queue(env.bob, func() { <-release })
+	link.write(`<message xmlns="jabber:server" from="` + live + `/carol" ` + to + ` type="groupchat" id="m1"><body>Live</body></message>`)
+	joined := make(chan error, 1)
+	go func() { joined <- xmpp_room_rejoin(a, xmpp_joined_of(a, replayed)) }()
+	wait(t, "the join sent", func() bool { return len(asked(replayed)) == 1 })
+	entered(replayed)
+	link.write(`<message xmlns="jabber:server" from="` + replayed + `/carol" ` + to + ` type="groupchat" id="h1"><body>Replayed</body><delay xmlns="urn:xmpp:delay" from="` + replayed + `" stamp="` + time.Unix(now()-3600, 0).UTC().Format(time.RFC3339) + `"/></message>`)
+	subject(replayed)
+	// The live message came over the link before the join's answer.
+	if err := <-joined; err != nil {
+		t.Fatalf("CONTROL: the join: %v", err)
+	}
+	if _, err := user_close(env.bob, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The apps take nothing of a closing user (linked_inbound); the test's
+	// stand-in for them records all it is given.
+	if !user_quiet_status(env.bob.UID) {
+		t.Fatal("CONTROL: bob is not closing as what the rooms said is told")
+	}
+	free()
+	occupancy_test_told(t, env.bob)
+	if seen := xmpp_joined_of(a, live).seen; seen != before {
+		t.Errorf("THE POINT: a live message the apps were not told moved the room's latest to %d, from %d", seen, before)
+	}
+	if seen := xmpp_joined_of(a, replayed).seen; seen != before {
+		t.Errorf("THE POINT: history the apps were not told moved the room's latest to %d, from %d", seen, before)
+	}
+
+	presence_settle()
+	if code := closure_cancelled(env.bob.UID); code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	history := `<history since="` + time.Unix(before, 0).UTC().Format(time.RFC3339) + `"/>`
+	wait(t, "the room with the live message joined again", func() bool { return len(asked(live)) == 1 })
+	if again := asked(live)[0]; !strings.Contains(again, history) {
+		t.Errorf("THE POINT: the room joined again asks for history after what the apps were not told: %s", again)
+	}
+	entered(live)
+	subject(live)
+	wait(t, "the room with the replayed history joined again", func() bool { return len(asked(replayed)) == 2 })
+	if again := asked(replayed)[1]; !strings.Contains(again, history) {
+		t.Errorf("THE POINT: the room joined again asks for history after what the apps were not told: %s", again)
+	}
+	entered(replayed)
+	subject(replayed)
+	wait(t, "the rooms joined again", func() bool { return xmpp_joining_of(a, live) == nil && xmpp_joining_of(a, replayed) == nil })
 }
 
 // TestXMPPHostedRoomCreate: chat starting a conversation with several
@@ -719,6 +969,111 @@ func TestXMPPHostedRoomCreate(t *testing.T) {
 	}
 	client.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
 	client.expect(t, "a member joins", `from="`+room+`/Bob"`, `code="110"`)
+}
+
+// TestXMPPHostedRoomCreateQuiet: a room made for several people as its
+// user goes quiet - as the room takes Mochi's own sessions in, or as the
+// first of them is invited - is kept, and goes no further: it is not
+// bookmarked once its join finds the user quiet, and no one is invited
+// once they are.
+func TestXMPPHostedRoomCreateQuiet(t *testing.T) {
+	saved := xmpp_history_wait
+	xmpp_history_wait = 100 * time.Millisecond
+	t.Cleanup(func() { xmpp_history_wait = saved })
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.bob, "alice@example.com")
+	client := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client.send(`<presence xmlns="jabber:client"/>`)
+	xmpp_online(t, "bob@example.com", "phone")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	users := db_open("db/users.db")
+	// Alice goes quiet as the account at an address is looked up for a
+	// delivery: hers while a join of hers is under way, or bob's.
+	joining := func() bool {
+		xmpp_joinings_lock.Lock()
+		defer xmpp_joinings_lock.Unlock()
+		for key := range xmpp_joinings {
+			if strings.HasPrefix(key, "x1 ") {
+				return true
+			}
+		}
+		return false
+	}
+	var lock sync.Mutex
+	at := ""
+	arm := func(address string) {
+		lock.Lock()
+		at = address
+		lock.Unlock()
+	}
+	saved_find := xmpp_account_find
+	t.Cleanup(func() { xmpp_account_find = saved_find })
+	xmpp_account_find = func(address jid.JID) *xmpp_account {
+		found := saved_find(address)
+		lock.Lock()
+		hit := at != "" && address.Bare().String() == at && (at != "alice@example.com" || joining())
+		if hit {
+			at = ""
+		}
+		lock.Unlock()
+		if hit {
+			users.exec("update users set status='closing' where uid=?", env.alice.UID)
+		}
+		return found
+	}
+	people := []jid.JID{mustjid("bob@example.com"), mustjid("carol@remote.test")}
+	kept := func() string {
+		rows, _ := db_user_brief(env.alice, "networks").rows("select room from joined where account='x1' order by created desc, rowid desc limit 1")
+		if len(rows) == 0 {
+			return ""
+		}
+		return row_string(rows[0], "room")
+	}
+	bookmarked := func(room string) bool {
+		found, _ := db_user_brief(env.alice, "networks").exists("select 1 from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, room)
+		return found
+	}
+	member := func(room string, address string) bool {
+		c := conference_of(room)
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		return c.affiliation(address) == "member"
+	}
+
+	// Quiet as the room takes Mochi's own sessions in.
+	arm("alice@example.com")
+	if made, err := xmpp_room_create(a, people, "Planning"); !errors.Is(err, xmpp_quieted) {
+		t.Errorf("THE POINT: the room made as alice went quiet answered %q, %v, not that she is quiet", made, err)
+	}
+	if !user_quiet_now(env.alice.UID) {
+		t.Fatal("CONTROL: alice did not go quiet as the room took her in")
+	}
+	room := kept()
+	if room == "" {
+		t.Fatal("THE POINT: the room made as alice went quiet is not kept")
+	}
+	if bookmarked(room) {
+		t.Error("THE POINT: the room made as alice went quiet was bookmarked")
+	}
+	if member(room, "bob@example.com") || member(room, "carol@remote.test") {
+		t.Error("THE POINT: someone was invited to the room made as alice went quiet")
+	}
+
+	// Quiet as the first person is invited: no one after them is.
+	users.exec("update users set status='active' where uid=?", env.alice.UID)
+	arm("bob@example.com")
+	if made, err := xmpp_room_create(a, people, "Later"); !errors.Is(err, xmpp_quieted) {
+		t.Errorf("THE POINT: the room made as alice went quiet inviting bob answered %q, %v, not that she is quiet", made, err)
+	}
+	room = kept()
+	client.expect(t, "CONTROL: bob invited before alice went quiet", `from="`+room+`"`, `<invite from="alice@example.com"`)
+	if !bookmarked(room) || !member(room, "bob@example.com") {
+		t.Error("CONTROL: the room made before alice went quiet is not bookmarked, or bob not invited")
+	}
+	if member(room, "carol@remote.test") {
+		t.Error("THE POINT: carol was invited once alice went quiet")
+	}
 }
 
 // TestXMPPInvitationKept: an invitation to a room finding none of the

@@ -2079,7 +2079,9 @@ func atproto_drain(ctx context.Context) int {
 // leaves what waits for the next pass, without ending the pass or the
 // server. An account whose writer another holds - an import, an export, a
 // takedown - is passed by until the next pass, since one drain serves the
-// whole server. Answers whether a commit was made.
+// whole server. So is a quiet user's, closing, being restored or suspended,
+// as nothing of them goes out, what waits kept for once they are not.
+// Answers whether a commit was made.
 func atproto_drain_account(ctx context.Context, row map[string]any, spent map[string]bool) (committed bool) {
 	account := row_string(row, "account")
 	defer func() {
@@ -2089,7 +2091,7 @@ func atproto_drain_account(ctx context.Context, row map[string]any, spent map[st
 		}
 	}()
 	user := user_by_uid(row_string(row, "user"))
-	if user == nil {
+	if user == nil || user_quiet(user) {
 		return false
 	}
 	release, free := repository_lock_try(user, account)

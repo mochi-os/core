@@ -515,12 +515,12 @@ func TestAtprotoAccount(t *testing.T) {
 	}
 }
 
-// TestAtprotoQuietByHandle: the repository of a user closing their account
-// answers by its handle as by its identifier, as one this server does not
-// hold, and its handle resolves neither at its host nor through
-// resolveHandle; nor does a domain the user runs whose account took the
-// domain itself as its handle. While the user is active each answers. The
-// handle host keeps its certificate either way.
+// TestAtprotoQuietByHandle: the repository of a user closing their account,
+// or suspended, answers by its handle as by its identifier, as one this
+// server does not hold, and its handle resolves neither at its host nor
+// through resolveHandle; nor does a domain the user runs whose account took
+// the domain itself as its handle. While the user is active each answers.
+// The handle hosts keep their certificates either way.
 func TestAtprotoQuietByHandle(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
@@ -556,36 +556,41 @@ func TestAtprotoQuietByHandle(t *testing.T) {
 		}
 	}
 	certified := func() bool {
-		return handle_host_answers("alice.example.com") && atproto_handle_base("alice.example.com") == "example.com"
+		return handle_host_answers("alice.example.com") && atproto_handle_base("alice.example.com") == "example.com" && handle_host_answers("alice.example")
 	}
 	if !certified() {
 		t.Error("CONTROL: the handle host's certificate is not asked for while active")
 	}
 
-	db_open("db/users.db").exec("update users set status='closing' where uid=?", alice.UID)
-	// The handle host keeps its certificate, good when the user returns,
-	// though nothing is answered at it meanwhile.
-	if !certified() {
-		t.Error("THE POINT: the handle host's certificate is not asked for while the user is closing")
-	}
-	for _, read := range reads {
-		here := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.name))
-		absent := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.unknown))
-		if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
-			t.Errorf("THE POINT: %s while closing = %d %.200q, a repository not here = %d %.200q", fmt.Sprintf(read.path, read.name), here.Code, here.Body.String(), absent.Code, absent.Body.String())
+	for _, state := range []struct{ name, status, suspended string }{
+		{"closing", "closing", "0"},
+		{"suspended", "active", "1"},
+	} {
+		db_open("db/users.db").exec("update users set status=?, suspended=? where uid=?", state.status, state.suspended, alice.UID)
+		// The handle host keeps its certificate, good when the user returns,
+		// though nothing is answered at it meanwhile.
+		if !certified() {
+			t.Errorf("THE POINT: the handle host's certificate is not asked for while the user is %s", state.name)
 		}
-	}
-	for _, r := range resolutions {
-		host, path := r.host, r.path
-		if r.unknown != "" {
-			host = r.unknown
-		} else {
-			path = "/xrpc/com.atproto.identity.resolveHandle?handle=nobody.example.com"
+		for _, read := range reads {
+			here := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.name))
+			absent := atproto_request(t, "example.com", fmt.Sprintf(read.path, read.unknown))
+			if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
+				t.Errorf("THE POINT: %s while %s = %d %.200q, a repository not here = %d %.200q", fmt.Sprintf(read.path, read.name), state.name, here.Code, here.Body.String(), absent.Code, absent.Body.String())
+			}
 		}
-		here := atproto_request(t, r.host, r.path)
-		absent := atproto_request(t, host, path)
-		if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
-			t.Errorf("THE POINT: %s at %s while closing = %d %.200q, a handle not here = %d %.200q", r.path, r.host, here.Code, here.Body.String(), absent.Code, absent.Body.String())
+		for _, r := range resolutions {
+			host, path := r.host, r.path
+			if r.unknown != "" {
+				host = r.unknown
+			} else {
+				path = "/xrpc/com.atproto.identity.resolveHandle?handle=nobody.example.com"
+			}
+			here := atproto_request(t, r.host, r.path)
+			absent := atproto_request(t, host, path)
+			if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
+				t.Errorf("THE POINT: %s at %s while %s = %d %.200q, a handle not here = %d %.200q", r.path, r.host, state.name, here.Code, here.Body.String(), absent.Code, absent.Body.String())
+			}
 		}
 	}
 }

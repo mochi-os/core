@@ -860,21 +860,24 @@ func xmpp_tell(a *xmpp_account, events []map[string]any) {
 	if len(events) == 0 {
 		return
 	}
+	xmpp_queue(a.user, func() { xmpp_inform(a, events) })
+}
+
+// xmpp_inform is xmpp_tell's telling, run on the user's queue.
+func xmpp_inform(a *xmpp_account, events []map[string]any) {
 	user, account := a.user, a.id
-	xmpp_queue(user, func() {
-		rooms := invitations_name(account, events)
-		invitations_mark(events, func() map[string]string { return xmpp_friends(a) })
-		omemo_withdrawals(user, account, events)
-		linked_inbound(user, account, "xmpp", events)
-		// The hosted question gives up with the lookup's context, freeing its
-		// place among the few asked at once.
-		invitations_rename(account, rooms, func(ctx context.Context, room jid.JID) string {
-			if name, found, err := xmpp_room_name(ctx, a, room); err == nil && found {
-				return name
-			}
-			return ""
-		}, func(named []map[string]any) { xmpp_tell(a, named) })
-	})
+	rooms := invitations_name(account, events)
+	invitations_mark(events, func() map[string]string { return xmpp_friends(a) })
+	omemo_withdrawals(user, account, events)
+	linked_inbound(user, account, "xmpp", events)
+	// The hosted question gives up with the lookup's context, freeing its
+	// place among the few asked at once.
+	invitations_rename(account, rooms, func(ctx context.Context, room jid.JID) string {
+		if name, found, err := xmpp_room_name(ctx, a, room); err == nil && found {
+			return name
+		}
+		return ""
+	}, func(named []map[string]any) { xmpp_tell(a, named) })
 }
 
 // How long a user's queue may be empty before its teller ends; a variable so
@@ -1209,16 +1212,24 @@ func xmpp_client_presence(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza, to 
 				if joining {
 					seat = xmpp_seat_of(s, to)
 				}
-				// One it leaves is not put back there either, where a quiet
-				// lifted before it went is yet to reach it (xmpp_reappear).
+				// Where a quiet lifted before this was sent is yet to reach
+				// the client (xmpp_reappear), a room it leaves is not put
+				// back, and a room it joins, or an address it sends
+				// presence, is where it now is: what was kept there is not
+				// sent over it.
 				r.lock.Lock()
 				if kind == "" && len(r.directed) < xmpp_directed_maximum {
 					r.directed[to.String()] = true
 				} else if kind == "unavailable" {
-					delete(r.directed, to.String())
+					xmpp_directed_drop(r.directed, to)
 					delete(r.joining, to.Bare().String())
 					delete(r.rooms, to.Bare().String())
+				}
+				switch {
+				case kind == "unavailable" || joining:
 					r.unkeep(to)
+				case r.kept != nil:
+					delete(r.kept.directed, to.String())
 				}
 				if _, in := r.rooms[to.Bare().String()]; joining && !in && len(r.joining) < xmpp_directed_maximum {
 					r.joining[to.Bare().String()] = seat

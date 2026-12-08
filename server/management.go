@@ -237,27 +237,22 @@ func (r *xmpp_resource) keeping() *xmpp_kept {
 // the client sends while its user is quiet (xmpp_withhold), for the quiet's
 // lifting to send (rejoin), as where it was when they went quiet is kept
 // (keep): a client signed in again while its user is closing joins its rooms
-// only now. A room kept already keeps its seat, and presence to a room kept
-// goes with its join. Taken under the resource's lock.
+// only now. A join of a room kept takes the place of its seat, the nick and
+// password asked for last being those the room is to have, and presence to
+// a room kept goes with its join. Taken under the resource's lock.
 func (r *xmpp_resource) hold(to jid.JID, joining bool, seat xmpp_seat) {
 	kept := r.keeping()
 	room := to.Bare().String()
-	if _, in := kept.rooms[room]; in {
-		return
-	}
+	_, in := kept.rooms[room]
 	if !joining {
-		if len(kept.directed) < xmpp_directed_maximum {
+		if !in && len(kept.directed) < xmpp_directed_maximum {
 			kept.directed[to.String()] = true
 		}
 		return
 	}
-	if len(kept.rooms) < xmpp_directed_maximum {
+	if in || len(kept.rooms) < xmpp_directed_maximum {
 		kept.rooms[room] = seat
-		for address := range kept.directed {
-			if address == room || strings.HasPrefix(address, room+"/") {
-				delete(kept.directed, address)
-			}
-		}
+		xmpp_directed_drop(kept.directed, to.Bare())
 	}
 }
 
@@ -266,7 +261,22 @@ func (r *xmpp_resource) hold(to jid.JID, joining bool, seat xmpp_seat) {
 func (r *xmpp_resource) unkeep(to jid.JID) {
 	if r.kept != nil {
 		delete(r.kept.rooms, to.Bare().String())
-		delete(r.kept.directed, to.String())
+		xmpp_directed_drop(r.kept.directed, to)
+	}
+}
+
+// xmpp_directed_drop forgets an address a client sent presence of its own,
+// and with a bare address each of its resources, as presence to a bare
+// address reaches each of them.
+func xmpp_directed_drop(directed map[string]bool, to jid.JID) {
+	delete(directed, to.String())
+	if to.Resourcepart() != "" {
+		return
+	}
+	for address := range directed {
+		if strings.HasPrefix(address, to.String()+"/") {
+			delete(directed, address)
+		}
 	}
 }
 

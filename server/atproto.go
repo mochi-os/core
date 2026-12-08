@@ -86,6 +86,7 @@ func atproto_tables(db *DB) {
 	db.exec("create index if not exists firehose_created on firehose(created)")
 	db.exec("create index if not exists firehose_host on firehose(host, sequence)")
 	db.exec("create index if not exists firehose_host_created on firehose(host, created)")
+	db.exec("create index if not exists firehose_did_created on firehose(did, created)")
 }
 
 // atproto_firehose_rebuild moves an update stream table made before its
@@ -152,34 +153,40 @@ func atproto_identity(did string) (*User, map[string]any, *repository) {
 }
 
 // domain_owner is the user who runs a domain, through the route over its
-// whole (route_root), or nil.
+// whole (route_root), or nil: suspended or not (user_held), for what is kept
+// for the domain, never for letting someone in.
 func domain_owner(name string) *User {
 	r := route_root(name)
 	if r == nil {
 		return nil
 	}
-	return user_by_uid(r.Owner)
+	return user_held(r.Owner)
 }
 
 // atproto_host_account finds the hosted Bluesky account whose handle is a
 // host: a name under a domain, through the handle registry, or a domain a
 // user runs whose account took the domain itself as its handle. An account
 // restored here and not moved yet (atproto_restoring) is no host's, whatever
-// name its bundle gave it; nor is a quiet user's (user_quiet), whose
-// addresses answer as no one's, as by its identifier (atproto_identity).
+// name its bundle gave it; nor is a quiet user's, closing, being restored or
+// suspended, whose addresses answer as no one's, as by its identifier
+// (atproto_identity).
 func atproto_host_account(host string) (*User, map[string]any) {
 	user, row := atproto_host_holder(host)
-	if user == nil || user_quiet(user) {
+	if user == nil || user_quiet(user) || user.Suspended {
 		return nil, nil
 	}
 	return user, row
 }
 
 // atproto_host_holder finds the hosted Bluesky account whose handle is a host
-// as atproto_host_account does, whether or not its user is quiet: the host's
-// certificate is kept while they are (atproto_handle_base,
-// handle_host_answers), so that it is good when they return, though nothing
-// is answered at the host meanwhile.
+// as atproto_host_account does, whether or not its user is quiet, suspended
+// included (user_held): the host's certificate is kept while they are
+// (atproto_handle_base, handle_host_answers), so that it is good when they
+// return, though nothing is answered at the host meanwhile. A quiet user's
+// handle host so answers a TLS handshake where a handle no one holds does
+// not, which shows the handle held; that is taken for the certificate to go
+// on renewing, and the handle is public in the certificate transparency logs
+// anyway.
 func atproto_host_holder(host string) (*User, map[string]any) {
 	host = strings.ToLower(host)
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -201,7 +208,7 @@ func atproto_host_holder(host string) (*User, map[string]any) {
 	if h == nil {
 		return nil, nil
 	}
-	holder := user_by_uid(h.User)
+	holder := user_held(h.User)
 	if holder == nil {
 		return nil, nil
 	}

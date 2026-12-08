@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 55
+	schema_version = 56
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -2511,6 +2511,8 @@ func db_upgrade() {
 			db_upgrade_54()
 		case 55:
 			db_upgrade_55()
+		case 56:
+			db_upgrade_56()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5346,6 +5348,25 @@ func db_upgrade_55() {
 		return
 	}
 	networks.exec("create index if not exists firehose_host_created on firehose(host, created)")
+}
+
+// db_upgrade_56 indexes networks.db's Bluesky update stream by identifier and
+// time, firehose_did_created: a client's write is held to its account's share
+// of the budget, counting the identifier's events of the last hour and day
+// (atproto_budget_spent) and the oldest of them (atproto_budget_check) under
+// the budget's lock, which no index answered but by reading the stream's
+// events of the window. A networks.db with no stream has nothing to change;
+// db_create lays the same for new installs.
+func db_upgrade_56() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='firehose'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 56: firehose table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	networks.exec("create index if not exists firehose_did_created on firehose(did, created)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

@@ -989,7 +989,11 @@ func TestXMPPClientEndedWhileSuspended(t *testing.T) {
 	user_suspend(env.alice.UID)
 	again.expect(t, "THE POINT: suspending a closing user ends the client the closing kept", "<not-authorized")
 	user_activate(env.alice.UID)
-	time.Sleep(300 * time.Millisecond)
+	// The tellings the activation set going are done, and what they sent bob
+	// has reached him before the answer to a ping sent after.
+	presence_settle()
+	b.send(t, `<iq xmlns="jabber:client" type="get" id="s1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	b.expect(t, "the ping answered", `id="s1"`, `type="result"`)
 	if heard := b.heard("<presence", mochi); len(heard) != shown {
 		t.Errorf("THE POINT: lifting the suspension of a user still closing showed bob Mochi's own sessions: %v", heard[shown:])
 	}
@@ -1298,6 +1302,173 @@ func TestXMPPClientRoomRejoinAsJoined(t *testing.T) {
 		return len(remote.heard(`to="`+room+`/Alicia"`, `<x xmlns="http://jabber.org/protocol/muc">`, "<password>secret</password>", "<history since=")) == 1
 	})
 	wait(t, "THE POINT: carol is sent alice's client's presence again", func() bool { return len(remote.heard(carol)) == 3 })
+}
+
+// TestXMPPClientRoomRejoinAsLastAsked: a client of a closing user that asks
+// again to join a room kept for it, under another nick and with another
+// password, as a client retrying a join does, is put back in it once the
+// closing is cancelled as it asked last.
+func TestXMPPClientRoomRejoinAsLastAsked(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	remote := env.remote(t, "remote.test")
+	if _, valid := remote.link(t, false); valid != "valid" {
+		t.Fatalf("the remote's link: %s", valid)
+	}
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	room := "den@remote.test"
+	muc := `<x xmlns="http://jabber.org/protocol/muc">`
+	client.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"><password>wrong</password></x></presence>`)
+	wait(t, "CONTROL: the join reaches the room", func() bool {
+		return len(remote.heard(`to="`+room+`/Alice"`, muc, "<password>wrong</password>")) == 1
+	})
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "CONTROL: closing tells the room alice's client is gone", func() bool {
+		return len(remote.heard(`to="`+room+`/Alice"`, `type="unavailable"`)) == 1
+	})
+	client.send(`<presence xmlns="jabber:client" to="` + room + `/Alicia"><x xmlns="http://jabber.org/protocol/muc"><password>right</password></x></presence>`)
+	client.send(`<iq xmlns="jabber:client" type="get" id="p1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	client.expect(t, "the stanzas before the ping taken", `id="p1"`, `type="result"`)
+	if code := closure_cancelled(env.alice.UID); code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	wait(t, "THE POINT: the room asked to take alice's client in as it asked last", func() bool {
+		return len(remote.heard(`to="`+room+`/Alicia"`, muc, "<password>right</password>", "<history since=")) == 1
+	})
+	if n := len(remote.heard(`to="`+room+`/Alice"`, muc)); n != 1 {
+		t.Errorf("THE POINT: the room was asked %d times to take alice's client in under the nick it asked for first", n)
+	}
+}
+
+// TestXMPPClientWhereItIsBeforePutBack: a client whose user's closing is
+// cancelled, and which, before it is put back (xmpp_reappear), joins a room
+// it was kept in under another nick, or sends presence of its own to someone
+// it was kept sending it, is left where that says: the room is not asked to
+// rename it to the nick it was kept under, nor is the presence it sent sent
+// over.
+func TestXMPPClientWhereItIsBeforePutBack(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	room := "club@rooms.example.com"
+	owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	owner.expect(t, "the room made", `code="201"`)
+	xmpp_configure(t, owner, room, "c1", "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+	occupant := func(nick string) bool {
+		c := conference_of(room)
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants[nick]
+		return in
+	}
+	// What alice's client sent bob of its own, the latest last.
+	directed := func() []string {
+		return owner.heard("<presence", `from="alice@example.com/phone"`, `to="bob@example.com/phone"`)
+	}
+	client.send(`<presence xmlns="jabber:client"/>`)
+	client.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	wait(t, "CONTROL: alice's client in the room", func() bool { return occupant("Alice") })
+	client.send(`<presence xmlns="jabber:client" to="bob@example.com/phone"><status>Before</status></presence>`)
+	wait(t, "CONTROL: alice's client's presence reaches bob", func() bool { return len(directed()) == 1 })
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "CONTROL: closing takes alice's client out of the room", func() bool { return !occupant("Alice") })
+
+	// The cancel has made the account active; the client is yet to be put
+	// back.
+	db_open("db/users.db").exec("update users set status='active', purge=0 where uid=?", env.alice.UID)
+	client.send(`<presence xmlns="jabber:client" to="` + room + `/Other"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	wait(t, "CONTROL: alice's client in the room under the nick it asked for now", func() bool { return occupant("Other") })
+	client.send(`<presence xmlns="jabber:client" to="bob@example.com/phone"><status>Between</status></presence>`)
+	client.send(`<iq xmlns="jabber:client" type="get" id="p1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	client.expect(t, "the stanzas before the ping taken", `id="p1"`, `type="result"`)
+	xmpp_reappear(env.alice.UID)
+	// What the client being put back sent bob reaches him before the answer
+	// to a ping he sends after.
+	owner.send(`<iq xmlns="jabber:client" type="get" id="p2" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	owner.expect(t, "the ping answered", `id="p2"`, `type="result"`)
+	if occupant("Alice") || !occupant("Other") {
+		t.Error("THE POINT: putting alice's client back renamed it to the nick it was kept under")
+	}
+	if heard := directed(); !strings.Contains(heard[len(heard)-1], "Between") {
+		t.Errorf("THE POINT: putting alice's client back sent bob presence over what it sent him since: %v", heard)
+	}
+}
+
+// TestXMPPClientUnavailableToBareAddress: presence a client sent one of
+// someone's clients, and then said was unavailable to the person's bare
+// address, which reaches each of their clients, is not sent again once the
+// client's user's closing is cancelled, said before the closing or during it.
+func TestXMPPClientUnavailableToBareAddress(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	// The presence alice's client showed bob's.
+	shown := func() int {
+		n := 0
+		for _, s := range owner.heard("<presence", `from="alice@example.com/phone"`) {
+			if !strings.Contains(s, `type="unavailable"`) {
+				n++
+			}
+		}
+		return n
+	}
+	pings := 0
+	// Each side's stanzas so far are taken, and what was sent bob reached him.
+	settled := func() {
+		pings++
+		id := "p" + strconv.Itoa(pings)
+		client.send(`<iq xmlns="jabber:client" type="get" id="` + id + `" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+		client.expect(t, "the client's stanzas before the ping taken", `id="`+id+`"`, `type="result"`)
+		owner.send(`<iq xmlns="jabber:client" type="get" id="` + id + `" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+		owner.expect(t, "the ping answered", `id="`+id+`"`, `type="result"`)
+	}
+	cancel := func() {
+		if code := closure_cancelled(env.alice.UID); code != 200 {
+			t.Fatalf("cancel = %d", code)
+		}
+	}
+	client.send(`<presence xmlns="jabber:client"/>`)
+
+	// Said before the closing.
+	client.send(`<presence xmlns="jabber:client" to="bob@example.com/phone"/>`)
+	client.send(`<presence xmlns="jabber:client" to="bob@example.com" type="unavailable"/>`)
+	settled()
+	if n := shown(); n != 1 {
+		t.Fatalf("CONTROL: alice's client showed bob's %d times", n)
+	}
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	settled()
+	if n := shown(); n != 1 {
+		t.Errorf("THE POINT: the cancel showed bob's client again what alice's said was unavailable to bob before closing: shown %d times", n)
+	}
+
+	// Said during it.
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	client.send(`<presence xmlns="jabber:client" to="bob@example.com/phone"/>`)
+	client.send(`<presence xmlns="jabber:client" to="bob@example.com" type="unavailable"/>`)
+	settled()
+	cancel()
+	settled()
+	if n := shown(); n != 1 {
+		t.Errorf("THE POINT: the cancel showed bob's client again what alice's said was unavailable to bob while closing: shown %d times", n)
+	}
 }
 
 // mustjid parses an address known to be good.

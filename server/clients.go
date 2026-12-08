@@ -345,10 +345,22 @@ type clients_session struct {
 	device string
 }
 
+// clients_locked answers a suspended user's client as the specification has
+// a locked account's answered: refused, with soft_logout set, so the client
+// keeps its device and its keys and asks again until the suspension is
+// lifted, where a refusal of its token would have it discard them. A
+// suspension serves the user nothing, as a lock does; the specification's
+// own suspension (M_USER_SUSPENDED) still serves their rooms, and refuses
+// only what they would send.
+func clients_locked(c *gin.Context) {
+	c.JSON(http.StatusUnauthorized, map[string]any{"errcode": "M_USER_LOCKED", "error": "The account is suspended", "soft_logout": true}) // i18n-ok: Matrix error codes and their text are protocol, read by clients
+}
+
 // clients_authenticate reads a request's token - the Authorization header or
 // the old access_token parameter - and answers its session, or writes the
 // refusal. A token past its life is refused as a soft logout, which tells
-// the client to refresh.
+// the client to refresh, and a suspended user's as their account locked
+// (clients_locked).
 func clients_authenticate(c *gin.Context) *clients_session {
 	raw := clients_credential(c)
 	if raw == "" {
@@ -363,9 +375,14 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	// (signin_arrived).
 	t := token_lookup(raw)
 	if t == nil {
-		// One that expired is still in the store: the client refreshes it.
+		// One that expired is still in the store: the client refreshes it,
+		// once its user is no longer suspended.
 		var expired Token
 		if db_open("db/users.db").scan(&expired, "select hash, user, account, kind from tokens where hash=?", token_hash(raw)) && expired.Kind == token_signin && signin_token_arrived(c, expired.User, expired.Account) {
+			if user_suspended(expired.User) {
+				clients_locked(c)
+				return nil
+			}
 			return refuse(true)
 		}
 		return refuse(false)
@@ -377,8 +394,13 @@ func clients_authenticate(c *gin.Context) *clients_session {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The token does not allow the client interface")
 		return nil
 	}
+	// A user gone ends the device; a suspended one keeps it, refused.
 	user := user_by_uid(t.User)
 	if user == nil {
+		if user_suspended(t.User) {
+			clients_locked(c)
+			return nil
+		}
 		return refuse(false)
 	}
 	// A user whose files a restore is replacing is asked to come back, as
@@ -1080,7 +1102,13 @@ func clients_refresh(c *gin.Context) {
 	if used == 0 {
 		used = t.Created
 	}
+	// A suspended user's sign-in is kept, and renews once the suspension is
+	// lifted (clients_locked).
 	user := user_by_uid(t.User)
+	if user == nil && user_suspended(t.User) {
+		clients_locked(c)
+		return
+	}
 	if now()-used > signin_refresh_lifetime || user == nil || account_hosted_get(user, t.Account) == nil {
 		token_delete(t.Hash)
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "The refresh token has expired")

@@ -215,7 +215,10 @@ func xrpc_writes(t *Token) bool {
 // hosted account the owner has not taken down whose data server the request
 // arrived at (signin_arrived), and reaches the level the request needs
 // (xrpc_allowed), and writes the refusal. A token bound to a key needs its
-// proof.
+// proof. One of a quiet user's, closing, being restored or suspended, is
+// refused as one never given, as nothing of them goes out and their
+// addresses answer as no one's; it is kept, for the app to go on with once
+// they are not quiet.
 func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_session {
 	scheme, raw := xrpc_bearer(c)
 	if raw == "" || (!strings.EqualFold(scheme, "Bearer") && !strings.EqualFold(scheme, "DPoP")) {
@@ -238,7 +241,7 @@ func xrpc_authorize(c *gin.Context, level xrpc_level, scope string) *xrpc_sessio
 	}
 	user := user_by_uid(t.User)
 	var row map[string]any
-	if user != nil {
+	if user != nil && !user_quiet(user) {
 		row = account_hosted_get(user, t.Account)
 	}
 	if row == nil || row["type"] != "bluesky" || atproto_did(row) == "" || !signin_arrived(c, row) {
@@ -463,7 +466,8 @@ func xrpc_create_session(c *gin.Context) {
 
 // xrpc_refresh_session renews an old-style session by its refresh token:
 // the old tokens end. An account taken down renews none, and its sessions
-// wait for it to be restored.
+// wait for it to be restored; so do a quiet user's, closing or being
+// restored, refused as one never given, until they are not quiet.
 func xrpc_refresh_session(c *gin.Context) {
 	_, raw := xrpc_bearer(c)
 	// A session of an account reached elsewhere is refused as one never
@@ -474,6 +478,10 @@ func xrpc_refresh_session(c *gin.Context) {
 		return
 	}
 	user := user_by_uid(t.User)
+	if user_quiet(user) {
+		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
+		return
+	}
 	var row map[string]any
 	if user != nil {
 		row = account_hosted_get(user, t.Account)

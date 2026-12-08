@@ -1891,6 +1891,73 @@ func TestXrpcDeactivateCommitsWaiting(t *testing.T) {
 	}
 }
 
+// TestXrpcQuietUserWritesNothing: a Bluesky app's session of a user closing
+// their account, which the closing leaves in place, is refused as one never
+// given, a write and a renewal alike, and what waits for the budget is not
+// committed by the drain; once the closing is cancelled the session goes on
+// and what waited is committed.
+func TestXrpcQuietUserWritesNothing(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, refresh := xrpc_signin(t, alice)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	ctx := context.Background()
+	users := db_open("db/users.db")
+	// The test's users table predates the purge timestamp a closing sets.
+	if found, _ := users.exists("select 1 from pragma_table_info('users') where name='purge'"); !found {
+		users.exec("alter table users add column purge integer not null default 0")
+	}
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, alice.UID)
+		xmpp_shown_lock.Unlock()
+	})
+	used, _ := atproto_budget_used("example.com")
+	atproto_budget_hour = used
+	if repository_test_write(t, alice, "b1", "3waits", "Waits", true) {
+		t.Fatal("CONTROL: a sourced write went with the budget spent")
+	}
+	atproto_budget_hour = 1500
+	if repository_test_waiting(alice, "b1") != 1 {
+		t.Fatal("CONTROL: the write does not wait")
+	}
+	write := func(token string, body string) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		return xrpc_call(t, "POST", "com.atproto.repo.createRecord", token, map[string]any{"repo": did, "collection": "com.example.note", "record": map[string]any{"body": body}}, nil)
+	}
+
+	users.exec("update users set status='closing', purge=? where uid=?", now()+3600, alice.UID)
+	sequence := stream_last()
+	here, _ := write(access, "While closing")
+	absent, _ := write("mochi-"+uid(), "While closing")
+	if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
+		t.Errorf("THE POINT: a closing user's app wrote = %d %s, a token never given = %d %s", here.Code, here.Body.String(), absent.Code, absent.Body.String())
+	}
+	here, _ = xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, nil)
+	absent, _ = xrpc_call(t, "POST", "com.atproto.server.refreshSession", "mochi-"+uid(), nil, nil)
+	if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() {
+		t.Errorf("THE POINT: a closing user's app renewed its session = %d %s, a token never given = %d %s", here.Code, here.Body.String(), absent.Code, absent.Body.String())
+	}
+	if made := atproto_drain(ctx); made != 0 || repository_test_waiting(alice, "b1") != 1 {
+		t.Errorf("THE POINT: the drain made %d commits for a closing user, %d writes still waiting, want none made and 1", made, repository_test_waiting(alice, "b1"))
+	}
+	if last := stream_last(); last != sequence {
+		t.Errorf("THE POINT: %d events went out for a closing user", last-sequence)
+	}
+
+	if refusal := closure_cancel(alice.UID); refusal != nil {
+		t.Fatalf("CONTROL: the cancel was refused: %v", refusal.Key)
+	}
+	if made := atproto_drain(ctx); made != 1 || repository_test_waiting(alice, "b1") != 0 {
+		t.Errorf("THE POINT: the drain made %d commits once the closing was cancelled, %d writes still waiting, want 1 and none", made, repository_test_waiting(alice, "b1"))
+	}
+	if w, _ := write(access, "Back"); w.Code != http.StatusOK {
+		t.Errorf("CONTROL: the app's write once the closing was cancelled = %d %s", w.Code, w.Body.String())
+	}
+	if w, _ := xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, nil); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: the renewal refused while closing ended the session: %d %s", w.Code, w.Body.String())
+	}
+}
+
 // TestXrpcImportActivated: an import that waited for the repository's writer
 // while the account was activated is refused under it, writing nothing.
 func TestXrpcImportActivated(t *testing.T) {

@@ -1746,6 +1746,147 @@ func TestMatrixGapKeepsHeldVerdict(t *testing.T) {
 	}
 }
 
+// TestMatrixAcceptKeepsHeldVerdict: an event held already as an outlier,
+// fetched to be taken before another, is soft-failed where the state before
+// it does not allow it, not rejected: the room's power levels, held as an
+// outlier since the join and set after a message that is no point here, are
+// answered to get_missing_events for an event following them, with the state
+// at that message answered as the create event alone, and stay good, outside
+// the timeline, so the events citing them are still taken.
+func TestMatrixAcceptKeepsHeldVerdict(t *testing.T) {
+	alice, log := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Accepted", "invite")
+	bob := r.user("bob")
+	empty := ""
+	shown := func(body string) bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == "message" && e["body"] == body })) > 0
+	}
+	unseen := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "before the levels"})
+	power := r.event(room, bob, spec.MRoomPowerLevels, &empty, map[string]any{"users": map[string]any{bob: 100}, "invite": 0, "redact": 50, "ban": 50, "kick": 50, "state_default": 50, "events_default": 0, "users_default": 0, "events": map[string]any{"m.room.topic": 50}})
+	matrix_join(t, r, alice, room)
+	if !rooms_outlier(power.EventID()) || rooms_point(unseen.EventID()) {
+		t.Fatal("CONTROL: the power levels are not held as an outlier their auth events allow, following a message that is no point here")
+	}
+
+	// The origin sends an event following the power levels, answers
+	// get_missing_events with them alone, and the state at the message
+	// they follow with the create event alone.
+	r.lock.Lock()
+	create := r.state[room][rooms_key(spec.MRoomCreate, "")]
+	r.before[unseen.EventID()] = map[string]string{rooms_key(spec.MRoomCreate, ""): create}
+	hostile := r.build(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after the levels"}, []string{power.EventID()}, r.state[room])
+	r.events[hostile.EventID()] = hostile
+	r.most = 1
+	r.lock.Unlock()
+	r.push(t, "hostile", hostile)
+	r.lock.Lock()
+	r.most = 0
+	r.lock.Unlock()
+	row, _ := networks_database().row("select before from events where id=?", unseen.EventID())
+	if row_int(row, "before") <= 0 || len(rooms_snapshot(row_int(row, "before"))) != 1 {
+		t.Fatal("CONTROL: the message the power levels follow was not made a point of the create event alone")
+	}
+	if !rooms_point(power.EventID()) {
+		t.Fatal("CONTROL: the power levels were not taken from the state before them")
+	}
+	if rooms_rejected(power.EventID()) {
+		t.Error("THE POINT: the room's power levels, held since the join, were rejected on a state their origin answered before them")
+	}
+	if rooms_known(power.EventID()) {
+		t.Error("THE POINT: the power levels, not allowed by the state before them, were taken into the timeline")
+	}
+
+	later := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "citing the levels"})
+	r.push(t, "later", later)
+	if taken, rejected := rooms_standing(later.EventID()); !taken || rejected || !shown("citing the levels") {
+		t.Errorf("THE POINT: an event citing the power levels was not taken: taken %v rejected %v", taken, rejected)
+	}
+}
+
+// TestMatrixSoftFailedHeldIsAPoint: an event held already as an outlier that
+// the room's current state does not allow is soft-failed as a point to follow
+// from, as one not held is: carol's join, held since the join as an auth
+// event of her ban, is answered to get_missing_events for a message of bob's
+// following it, and the message is taken.
+func TestMatrixSoftFailedHeldIsAPoint(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Banned", "public")
+	bob, carol := r.user("bob"), r.user("carol")
+	join := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	r.lock.Lock()
+	joined := maps.Clone(r.state[room])
+	r.lock.Unlock()
+	r.event(room, bob, spec.MRoomMember, &carol, map[string]any{"membership": "ban"})
+	matrix_join(t, r, alice, room)
+	if !rooms_outlier(join.EventID()) || rooms_point(join.EventID()) {
+		t.Fatal("CONTROL: carol's join is not held as an outlier that is no point")
+	}
+
+	r.lock.Lock()
+	branch := r.build(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "beside the ban"}, []string{join.EventID()}, joined)
+	r.events[branch.EventID()] = branch
+	r.most = 1
+	r.lock.Unlock()
+	results := r.push(t, "branch", branch)
+	r.lock.Lock()
+	r.most = 0
+	r.lock.Unlock()
+	if rooms_rejected(join.EventID()) || rooms_known(join.EventID()) {
+		t.Fatal("CONTROL: carol's join was not soft-failed by the current state")
+	}
+	if !rooms_point(join.EventID()) {
+		t.Error("THE POINT: carol's join, soft-failed, is no point to follow from")
+	}
+	if taken, rejected := rooms_standing(branch.EventID()); !taken || rejected {
+		t.Errorf("THE POINT: bob's message following carol's soft-failed join = %v: taken %v rejected %v", results, taken, rejected)
+	}
+}
+
+// TestMatrixGapJudgedByAuthEvents: a prev event not held, fetched at a gap,
+// is judged by its auth events alone, whatever the state its origin answers
+// at it: carol's join, which the server here missed, filled in with a state
+// of the create event alone, which would not allow it, is not rejected, so
+// her messages citing it are still allowed.
+func TestMatrixGapJudgedByAuthEvents(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Fresh", "public")
+	matrix_join(t, r, alice, room)
+	carol := r.user("carol")
+	join := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	r.lock.Lock()
+	create := r.state[room][rooms_key(spec.MRoomCreate, "")]
+	r.before[join.EventID()] = map[string]string{rooms_key(spec.MRoomCreate, ""): create}
+	r.lock.Unlock()
+	if rooms_event(join.EventID()) != nil {
+		t.Fatal("CONTROL: carol's join was held before the gap")
+	}
+	before := rooms_state{rooms_key(spec.MRoomCreate, ""): create}
+	if rooms_allowed(join, before) == nil {
+		t.Fatal("CONTROL: the state answered at carol's join allows it")
+	}
+
+	if err := rooms_gap(t.Context(), "example.com", r.name, r.version, room, join.EventID()); err != nil {
+		t.Fatal(err)
+	}
+	if !rooms_point(join.EventID()) || rooms_known(join.EventID()) {
+		t.Fatal("CONTROL: the gap did not keep carol's join outside the timeline with a state")
+	}
+	if rooms_rejected(join.EventID()) {
+		t.Error("THE POINT: carol's join, fetched at a gap, was rejected on the state its origin answered at it")
+	}
+	message := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after joining"})
+	auth, err := rooms_auth(t.Context(), "example.com", r.name, r.version, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rooms_authorised(message, auth); err != nil {
+		t.Errorf("THE POINT: a message citing carol's join is refused: %v", err)
+	}
+}
+
 // TestMatrixGatheredNotTaken: an event fetched to be taken before others
 // that then fails to be taken leaves those after it that relied on it to
 // fetch what it would have given, as though it had not been fetched: one

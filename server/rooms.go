@@ -935,6 +935,15 @@ func rooms_keep(event gomatrixserverlib.PDU, before int64, rejected bool, outlie
 	return redacted
 }
 
+// rooms_shelve keeps an event soft-failed: outside the timeline, neither
+// built on nor shown, and a point to follow from with the state before it.
+// One held already as an outlier keeps its verdict, and takes that state
+// where it had none.
+func rooms_shelve(event gomatrixserverlib.PDU, before int64) {
+	rooms_keep(event, before, false, true)
+	networks_database().exec("update events set before=?, replaces=? where id=? and before=0", before, rooms_replaces(event, before), event.EventID())
+}
+
 // rooms_wake wakes the syncs an event taken into the timeline concerns: the
 // room's members, and its sender and the member it names before the state
 // names them. It runs once the room's state, its members' device changes and
@@ -961,6 +970,13 @@ func rooms_known(id string) bool {
 func rooms_standing(id string) (bool, bool) {
 	row, _ := networks_database().row("select rejected from events where id=? and outlier=0", id)
 	return row != nil, row_int(row, "rejected") != 0
+}
+
+// rooms_outlier says whether an event is held as an outlier its auth events
+// allow, outside the timeline.
+func rooms_outlier(id string) bool {
+	found, _ := networks_database().exists("select 1 from events where id=? and outlier=1 and rejected=0", id)
+	return found
 }
 
 // rooms_current_member says whether an event is a user's membership in a
@@ -1662,11 +1678,12 @@ func rooms_gather(ctx context.Context, local spec.ServerName, origin spec.Server
 
 // rooms_accept takes a checked event into a room's timeline, from what the
 // store holds (rooms_gather fetched what it lacked): the state before it
-// from its prev events; its auth checked against that state; and then,
-// softly, against the room's current state, so an event the room has moved
-// past is kept but not built on or shown. One the room took is answered as it
-// was taken, a rejected one rejected again: a server whose event was refused
-// gains nothing by sending it again. The room is held by the caller.
+// from its prev events; its auth checked against that state, softly for one
+// held already as an outlier; and then, softly, against the room's current
+// state, so an event the room has moved past is kept but not built on or
+// shown. One the room took is answered as it was taken, a rejected one
+// rejected again: a server whose event was refused gains nothing by sending
+// it again. The room is held by the caller.
 func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverlib.PDU, out *rooms_outbox) error {
 	room := event.RoomID().String()
 	if taken, rejected := rooms_standing(event.EventID()); taken {
@@ -1704,11 +1721,22 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 	}
 	current, _ := rooms_current(room)
 	if err := rooms_allowed(event, before); err != nil {
+		// One held already as an outlier its auth events allow is
+		// soft-failed, not rejected, as other servers keep one: the state
+		// before it may be a gap's, the word alone of the server whose event
+		// follows it, and a rejection drawn from it would let any server
+		// reject the room's own state, held as outliers since the join, and
+		// with it every event that cites it.
+		if rooms_outlier(event.EventID()) {
+			rooms_shelve(event, snapshot)
+			debug("Matrix room %s: event %s soft-failed: not allowed by the state before it: %v", room, event.EventID(), err)
+			return nil
+		}
 		rooms_keep(event, snapshot, true, false)
 		return rooms_rejection{fmt.Errorf("not allowed by the state before it: %w", err)}
 	}
 	if err := rooms_allowed(event, current); err != nil {
-		rooms_keep(event, snapshot, false, true)
+		rooms_shelve(event, snapshot)
 		debug("Matrix room %s: event %s soft-failed: %v", room, event.EventID(), err)
 		return nil
 	}
@@ -1716,7 +1744,7 @@ func rooms_accept(version gomatrixserverlib.IRoomVersion, event gomatrixserverli
 	// past is: not built on, and shown to no one here. Their state events
 	// are taken, since the room's state is every server's.
 	if event.StateKey() == nil && server_blocked(string(event.SenderID())) {
-		rooms_keep(event, snapshot, false, true)
+		rooms_shelve(event, snapshot)
 		debug("Matrix room %s: event %s soft-failed: %s is blocked on this server", room, event.EventID(), event.SenderID())
 		return nil
 	}
@@ -1870,17 +1898,20 @@ func rooms_gap(ctx context.Context, local spec.ServerName, origin spec.ServerNam
 	if err != nil {
 		return err
 	}
-	rejected := rooms_authorised(event, auth) != nil || rooms_allowed(event, state) != nil
+	// Judged by its auth events alone, as other servers judge a prev event
+	// they fetch: the state at it is the origin's word alone, and a
+	// rejection drawn from it would let any server reject an event of the
+	// room's, and with it every event that cites it. Kept outside the
+	// timeline, as a soft-failed event is, it is all a state not allowing it
+	// could make of it.
+	rejected := rooms_authorised(event, auth) != nil
 	// Kept with the room held, as every event the room takes is, so that it
 	// is not stored as a point while the room takes it into its timeline;
 	// one the room made a point of while its state was asked for keeps the
 	// state it has, and none is kept for nothing. One the room took with no
 	// state, rejected for want of it, takes this state, as at any gap; so
-	// does one held already as an outlier, which keeps the verdict its auth
-	// events gave it, as other servers keep it: this state is the origin's
-	// word alone, and a rejection drawn from it would let any server reject
-	// the room's own state, held as outliers since the join, and with it
-	// every event that cites it.
+	// does one held already as an outlier, which keeps the verdict it has,
+	// the room's own state among them, held as outliers since the join.
 	rooms_hold(room, func() {
 		if rooms_point(previous) {
 			return

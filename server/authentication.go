@@ -81,15 +81,18 @@ type mochi_claims struct {
 // because a URL is copied, pasted and logged in ways a header is not.
 const token_purpose_asset = "asset"
 
-// Exchange a login code for a JWT token and login cookie
+// Exchange a login code for a JWT token and login cookie. A native app sends
+// the token of a pending network identity as network (network_login_carry).
 func web_login_verify(c *gin.Context) {
 	var body struct {
-		Code string `json:"code"`
+		Code    string `json:"code"`
+		Network string `json:"network"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
+	network_login_carry(c, body.Network)
 	if body.Code == "" {
 		respond_error(c, http.StatusBadRequest, "missing_code", "errors.missing_code", nil)
 		return
@@ -396,13 +399,15 @@ func web_auth_methods(c *gin.Context) {
 // Used when a user has TOTP as their only or first auth method
 func web_auth_totp(c *gin.Context) {
 	var input struct {
-		Email string `json:"email"`
-		Code  string `json:"code"`
+		Email   string `json:"email"`
+		Code    string `json:"code"`
+		Network string `json:"network"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil || input.Email == "" || input.Code == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
+	network_login_carry(c, input.Network)
 
 	user := user_by_username(input.Email)
 	if user == nil {
@@ -860,11 +865,13 @@ func web_auth_mfa(c *gin.Context) {
 		EmailCode string   `json:"email_code"`        // Email code for atomic validation
 		TotpCode  string   `json:"totp_code"`         // TOTP code for atomic validation
 		Methods   []string `json:"methods,omitempty"` // Multiple methods for atomic validation
+		Network   string   `json:"network"`           // A native app's pending network identity
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
+	network_login_carry(c, input.Network)
 
 	// Load partial session
 	db := db_open("db/sessions.db")
@@ -1479,11 +1486,13 @@ func web_recovery_login(c *gin.Context) {
 	var input struct {
 		Username string `json:"username"`
 		Code     string `json:"code"`
+		Network  string `json:"network"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
+	network_login_carry(c, input.Network)
 
 	// Normalize code (remove dashes, case-sensitive)
 	code := strings.ReplaceAll(input.Code, "-", "")

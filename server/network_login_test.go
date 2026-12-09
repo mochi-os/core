@@ -18,9 +18,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/pquerna/otp/totp"
 	sl "go.starlark.net/starlark"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // network_login_env is the linked-account environment with the tables a
@@ -226,12 +229,9 @@ func TestNetworkLoginMastodon(t *testing.T) {
 		t.Errorf("begin with the switch off: %d", w.Code)
 	}
 	networks_development = true
-	// A link or a native sign-in is not begun here.
+	// A link is not begun here.
 	if w := network_login_begin_request("mastodon", `{"server":"`+host+`","link":true}`); w.Code != http.StatusNotFound {
 		t.Errorf("begin as a link: %d", w.Code)
-	}
-	if w := network_login_begin_request("mastodon", `{"server":"`+host+`","mode":"mobile","scheme":"mochi","challenge":"`+strings.Repeat("c", 43)+`"}`); w.Code != http.StatusNotFound {
-		t.Errorf("begin as a native app: %d", w.Code)
 	}
 }
 
@@ -860,5 +860,408 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', 'http://127.0.0.1:1/@alice', ?, 1, 'Alice', ?)", alice.UID, alice.Username, now())
 	if _, err := begin(challenge()); !refused(err, "errors.provider_unavailable", "") {
 		t.Errorf("a step-up through an unreachable server = %v", err)
+	}
+}
+
+// network_login_mobile_begin begins a native app's sign-in with the fake's
+// Mastodon account, for the app holding verifier, and answers the ceremony's
+// state and the nonce the app's return carries.
+func network_login_mobile_begin(t *testing.T, fake *mastodon_fake, verifier string) (string, string) {
+	t.Helper()
+	w := network_login_begin_request("mastodon", `{"server":"`+fake_host(fake.server)+`","mode":"mobile","scheme":"mochi","challenge":"`+oauth_challenge(verifier)+`"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("a native app's begin: %d %s", w.Code, w.Body.String())
+	}
+	var answer struct {
+		URL   string `json:"url"`
+		Nonce string `json:"nonce"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	consent, err := url.Parse(answer.URL)
+	if err != nil || consent.Host != fake_host(fake.server) || consent.Path != "/oauth/authorize" || consent.Query().Get("state") == "" || answer.Nonce == "" {
+		t.Fatalf("a native app's begin answered %s", w.Body.String())
+	}
+	if cookie_named(w, oauth_binding_cookie) != nil {
+		t.Error("a native app's begin set the browser's binding cookie")
+	}
+	fake.lock.Lock()
+	fake.challenge = consent.Query().Get("code_challenge")
+	fake.lock.Unlock()
+	return consent.Query().Get("state"), answer.Nonce
+}
+
+// network_login_mobile_return reads the deep link a native app's refused
+// sign-in sent the app back on; nil, and the test failed, for anything else.
+func network_login_mobile_return(t *testing.T, w *httptest.ResponseRecorder) url.Values {
+	t.Helper()
+	location, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || w.Code != http.StatusFound || location.Scheme != "mochi" || location.Opaque != "oauth-return" {
+		t.Errorf("THE POINT: the refusal went to %d %q, want the app's mochi:oauth-return", w.Code, w.Header().Get("Location"))
+		return nil
+	}
+	return location.Query()
+}
+
+// network_login_mobile_token runs a native app's sign-in with the fake's
+// account through its callback, page and exchange, and answers the exchange's
+// body for an identity nobody holds.
+func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string, string) {
+	t.Helper()
+	verifier := random_alphanumeric(64)
+	state, _ := network_login_mobile_begin(t, fake, verifier)
+	code := oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
+	w := oauth_exchange_request(code, verifier, "")
+	var answer struct {
+		Pending bool   `json:"pending"`
+		Network string `json:"network"`
+		Token   string `json:"token"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	if !answer.Pending {
+		answer.Network = ""
+	}
+	return w.Code, answer.Network, answer.Token
+}
+
+// network_login_post drives a login completion handler with a JSON body, as
+// the Android client posts it.
+func network_login_post(handler gin.HandlerFunc, path string, body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	encoded, _ := json.Marshal(body)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com"+path, strings.NewReader(string(encoded)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	for _, cookie := range cookies {
+		c.Request.AddCookie(cookie)
+	}
+	handler(c)
+	return w
+}
+
+// network_login_verify signs username in by an emailed code, the login
+// carrying network as a native app's does.
+func network_login_verify(username string, network string) *httptest.ResponseRecorder {
+	code := random_alphanumeric(16)
+	db_open("db/sessions.db").exec("insert into codes (code, username, expires) values (?, ?, ?)", code, username, now()+600)
+	return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": network})
+}
+
+// TestNetworkLoginMobileNewIdentity: a native app signs in with a Mastodon
+// account nobody holds yet. The callback's browser proves nothing about the
+// app, so it keeps no pending identity and carries none in a URL: it shows the
+// page naming the account, whose button sends the app a one-time exchange
+// code. Only the exchange with the app's verifier keeps the identity, answering
+// its token, and the login that carries the token joins it to the user it
+// proves, once.
+func TestNetworkLoginMobileNewIdentity(t *testing.T) {
+	alice := network_login_env(t)
+	load_core_labels()
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	sessions := db_open("db/sessions.db")
+	users := db_open("db/users.db")
+	waiting := func() int {
+		rows, _ := sessions.rows("select 1 from ceremonies where type='network_login'")
+		return len(rows)
+	}
+
+	verifier := random_alphanumeric(64)
+	state, nonce := network_login_mobile_begin(t, fake, verifier)
+	page := network_login_callback("mastodon", "state="+state+"&code=code-1")
+	value := oauth_confirm_page(t, page)
+	if !strings.Contains(page.Body.String(), "Continue to the Mochi app as @alice@"+host) {
+		t.Errorf("the page does not name the account: %s", page.Body.String())
+	}
+	if cookie_named(page, network_login_cookie) != nil || waiting() != 0 {
+		t.Fatal("THE POINT: the callback kept a pending identity before the app proved itself")
+	}
+	confirmed := oauth_confirm_request(value)
+	code := oauth_confirm_code(t, confirmed)
+	location, _ := url.Parse(confirmed.Header().Get("Location"))
+	if location.Query().Get("nonce") != nonce {
+		t.Errorf("the return carries nonce %q, want the begin's %q", location.Query().Get("nonce"), nonce)
+	}
+	if waiting() != 0 {
+		t.Fatal("THE POINT: the return to the app kept a pending identity, whose id its URL could carry")
+	}
+
+	// Another app's verifier is answered nothing, and spends the code.
+	if r := oauth_exchange_request(code, random_alphanumeric(64), ""); r.Code != http.StatusUnauthorized || strings.Contains(r.Body.String(), "token") || waiting() != 0 {
+		t.Fatalf("THE POINT: an exchange with another verifier: %d %s, %d waiting", r.Code, r.Body.String(), waiting())
+	}
+	if r := oauth_exchange_request(code, verifier, ""); r.Code != http.StatusNotFound || waiting() != 0 {
+		t.Errorf("a spent exchange code: %d %s", r.Code, r.Body.String())
+	}
+
+	// The app that began it is answered the token, and nobody is signed in.
+	state, _ = network_login_mobile_begin(t, fake, verifier)
+	code = oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
+	r := oauth_exchange_request(code, verifier, "")
+	var answer struct {
+		Pending bool   `json:"pending"`
+		Network string `json:"network"`
+		Token   string `json:"token"`
+	}
+	json.Unmarshal(r.Body.Bytes(), &answer)
+	if r.Code != http.StatusOK || !answer.Pending || answer.Network != "mastodon" || len(answer.Token) != 32 {
+		t.Fatalf("THE POINT: the app's exchange for a new identity: %d %s", r.Code, r.Body.String())
+	}
+	if session := cookie_named(r, "session"); session != nil || strings.Contains(r.Body.String(), "has_identity") {
+		t.Error("THE POINT: the exchange for a new identity signed someone in")
+	}
+	if held, _ := sessions.exists("select 1 from ceremonies where type='network_login' and id=? and expires<=?", answer.Token, now()+network_login_lifetime); !held || waiting() != 1 {
+		t.Fatalf("the token names no pending identity that ends within %d seconds (%d waiting)", network_login_lifetime, waiting())
+	}
+	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has {
+		t.Error("an identity was recorded before any login")
+	}
+
+	// CONTROL: a login without the token joins nothing.
+	if w := network_login_verify(alice.Username, ""); w.Code != http.StatusOK {
+		t.Fatalf("a login without the token: %d %s", w.Code, w.Body.String())
+	}
+	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has || waiting() != 1 {
+		t.Fatal("a login without the token joined the identity")
+	}
+
+	// The login carrying it joins the identity to the user it proves.
+	if w := network_login_verify(alice.Username, answer.Token); w.Code != http.StatusOK {
+		t.Fatalf("the login carrying the token: %d %s", w.Code, w.Body.String())
+	}
+	row, _ := users.row("select user, subject, email, verified from oauth where provider='mastodon'")
+	if row == nil || row_string(row, "user") != alice.UID || row_string(row, "subject") != fake.server.URL+"/@alice" || row_string(row, "email") != alice.Username || row_int(row, "verified") != 1 {
+		t.Fatalf("THE POINT: the identity after the login carrying the token = %v", row)
+	}
+	linked := accounts_network(alice, "mastodon")
+	if len(linked) != 1 || account_data(linked[0])["token"] != "mtok" || linked[0]["identifier"] != "@alice@"+host {
+		t.Fatalf("THE POINT: the linked account after the login = %v", linked)
+	}
+	if waiting() != 0 {
+		t.Error("the pending identity was not spent")
+	}
+
+	// Spent: the token carried again, by another user's login, joins nothing,
+	// even once alice no longer holds the identity.
+	users.exec("delete from oauth")
+	root := user_by_uid("u-root")
+	if w := network_login_verify(root.Username, answer.Token); w.Code != http.StatusOK {
+		t.Fatalf("root's login: %d %s", w.Code, w.Body.String())
+	}
+	if has, _ := users.exists("select 1 from oauth"); has || len(accounts_network(root, "mastodon")) != 0 {
+		t.Errorf("THE POINT: a spent token joined the identity again, root linked %d", len(accounts_network(root, "mastodon")))
+	}
+
+	// A token past its lifetime joins nothing.
+	users.exec("delete from oauth")
+	status, network, token := network_login_mobile_token(t, fake)
+	if status != http.StatusOK || network != "mastodon" {
+		t.Fatalf("a second new identity's exchange: %d %q", status, network)
+	}
+	sessions.exec("update ceremonies set expires=? where id=?", now()-1, token)
+	network_login_verify(alice.Username, token)
+	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has {
+		t.Error("THE POINT: a token past its lifetime joined the identity")
+	}
+}
+
+// TestNetworkLoginMobileKnownIdentity: a Mastodon account that signs a user
+// in signs them in to a native app as an ordinary provider's does: the page
+// names the user, the exchange with the app's verifier asks for the factors
+// the user still requires or makes the session, and the linked account's
+// credential is refreshed. A pending identity the app holds rides on the
+// exchange's login and joins the user.
+func TestNetworkLoginMobileKnownIdentity(t *testing.T) {
+	alice := network_login_env(t)
+	load_core_labels()
+	fake := create_mastodon_fake(t)
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	subject := fake.server.URL + "/@alice"
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', 1)", alice.UID, subject, alice.Username)
+	signed := func() int {
+		rows, _ := sessions.rows("select 1 from sessions where user=?", alice.UID)
+		return len(rows)
+	}
+
+	// With the emailed code required, the exchange answers the partial.
+	verifier := random_alphanumeric(64)
+	state, _ := network_login_mobile_begin(t, fake, verifier)
+	page := network_login_callback("mastodon", "state="+state+"&code=code-1")
+	value := oauth_confirm_page(t, page)
+	if !strings.Contains(page.Body.String(), "Continue to the Mochi app as Alice") {
+		t.Errorf("the page does not name the user: %s", page.Body.String())
+	}
+	if signed() != 0 {
+		t.Fatal("the callback made a session before the app exchanged")
+	}
+	w := oauth_exchange_request(oauth_confirm_code(t, oauth_confirm_request(value)), verifier, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"remaining":["email"]`) || signed() != 0 {
+		t.Fatalf("THE POINT: the exchange with the emailed code required: %d %s, %d sessions", w.Code, w.Body.String(), signed())
+	}
+	if linked := accounts_network(alice, "mastodon"); len(linked) != 1 || account_data(linked[0])["token"] != "mtok" {
+		t.Fatalf("the sign-in did not refresh the linked account: %v", linked)
+	}
+
+	// With nothing else required the exchange signs her in, and a pending
+	// Bluesky identity the app carries joins her.
+	users.exec("update users set methods='oauth' where uid=?", alice.UID)
+	carried := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:carried", "profile": linked_profile{ID: "did:plc:carried", Address: "carried.example", Name: "Carried"}, "data": map[string]any{"token": "t"}})
+	state, _ = network_login_mobile_begin(t, fake, verifier)
+	code := oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
+	w = network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": carried})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"has_identity":true`) || signed() != 1 {
+		t.Fatalf("THE POINT: the exchange for a known identity: %d %s, %d sessions", w.Code, w.Body.String(), signed())
+	}
+	if session := cookie_named(w, "session"); session == nil || session.Value == "" {
+		t.Error("the exchange set no session cookie")
+	}
+	if len(accounts_network(alice, "mastodon")) != 1 {
+		t.Error("the sign-in made a second linked account")
+	}
+	if holder, _ := users.row("select user from oauth where provider='bluesky' and subject='did:plc:carried'"); row_string(holder, "user") != alice.UID {
+		t.Errorf("THE POINT: the identity the exchange carried was not joined: %v", holder)
+	}
+}
+
+// TestNetworkLoginMobileRefusals: every refusal of a native app's sign-in
+// goes back to the app's scheme with the ceremony's nonce, as an ordinary
+// provider's does, not to the web login page in the browser the consent ran
+// in; and the begin takes a native app's scheme and challenge as the other
+// providers' does.
+func TestNetworkLoginMobileRefusals(t *testing.T) {
+	alice := network_login_env(t)
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	users := db_open("db/users.db")
+
+	for _, refused := range []struct {
+		body string
+		code int
+		key  string
+	}{
+		{`{"server":"` + host + `","mode":"mobile","scheme":"https","challenge":"` + strings.Repeat("c", 43) + `"}`, http.StatusBadRequest, "invalid_scheme"},
+		{`{"server":"` + host + `","mode":"mobile","scheme":"mochi","challenge":"short"}`, http.StatusBadRequest, "invalid_challenge"},
+		{`{"mode":"mobile","scheme":"mochi","challenge":"` + strings.Repeat("c", 43) + `"}`, http.StatusBadRequest, "invalid_request"},
+		{`{"server":"` + host + `","mode":"mobile","scheme":"mochi","challenge":"` + strings.Repeat("c", 43) + `","link":true}`, http.StatusNotFound, "unknown_provider"},
+	} {
+		if w := network_login_begin_request("mastodon", refused.body); w.Code != refused.code || !strings.Contains(w.Body.String(), refused.key) {
+			t.Errorf("THE POINT: begin %s: %d %s, want %d %s", refused.body, w.Code, w.Body.String(), refused.code, refused.key)
+		}
+	}
+
+	refusal := func(query func(state string) string, want string) {
+		t.Helper()
+		state, nonce := network_login_mobile_begin(t, fake, random_alphanumeric(64))
+		back := network_login_mobile_return(t, network_login_callback("mastodon", query(state)))
+		if back != nil && (back.Get("error") != want || back.Get("nonce") != nonce || back.Get("code") != "") {
+			t.Errorf("THE POINT: the app was sent back with %v, want error %q and the nonce", back, want)
+		}
+	}
+	// The consent refused, and a code the server does not take.
+	refusal(func(state string) string { return "state=" + state + "&error=access_denied" }, "access_denied")
+	refusal(func(state string) string { return "state=" + state + "&code=code-2" }, "provider_error")
+
+	// A known identity's user who turned sign-in through other providers off,
+	// and one who is suspended.
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', 1)", alice.UID, fake.server.URL+"/@alice", alice.Username)
+	users.exec("update users set disabled='oauth' where uid=?", alice.UID)
+	refusal(func(state string) string { return "state=" + state + "&code=code-1" }, "oauth_disallowed")
+	users.exec("update users set disabled='', suspended=1 where uid=?", alice.UID)
+	refusal(func(state string) string { return "state=" + state + "&code=code-1" }, "suspended")
+	if rows, _ := db_open("db/sessions.db").rows("select 1 from ceremonies where type in ('oauth_confirm', 'oauth_exchange', 'network_login')"); len(rows) != 0 {
+		t.Errorf("the refusals left %d pages, exchanges or pending identities", len(rows))
+	}
+}
+
+// TestNetworkLoginMobileSignupClosed: with sign-up closed a native app's new
+// identity still waits on a login, for an existing user to add; a login that
+// would make a new user with it is refused by sign-up and joins nothing, and
+// the identity waits on.
+func TestNetworkLoginMobileSignupClosed(t *testing.T) {
+	alice := network_login_env(t)
+	fake := create_mastodon_fake(t)
+	users := db_open("db/users.db")
+	setting_set("signup_enabled", "false")
+
+	status, network, token := network_login_mobile_token(t, fake)
+	if status != http.StatusOK || network != "mastodon" || token == "" {
+		t.Fatalf("the exchange with sign-up closed: %d %q", status, network)
+	}
+	w := network_login_verify("new@example.com", token)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "signup_disabled") {
+		t.Fatalf("THE POINT: a new user's login with sign-up closed: %d %s", w.Code, w.Body.String())
+	}
+	if user_by_username("new@example.com") != nil {
+		t.Fatal("THE POINT: the login made a user with sign-up closed")
+	}
+	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has {
+		t.Fatal("THE POINT: the refused login joined the identity")
+	}
+	// The identity still waits, and an existing user's login adds it.
+	if w := network_login_verify(alice.Username, token); w.Code != http.StatusOK {
+		t.Fatalf("alice's login: %d %s", w.Code, w.Body.String())
+	}
+	if holder, _ := users.row("select user from oauth where provider='mastodon'"); row_string(holder, "user") != alice.UID {
+		t.Errorf("alice's login did not join the waiting identity: %v", holder)
+	}
+}
+
+// TestNetworkLoginCarriedByEveryLogin: the token a native app holds joins its
+// identity whichever factor the login that follows completes with - an emailed
+// code, the authenticator, a recovery code, the factor a partial login still
+// asked for, or another provider's exchange - as the browser's cookie does.
+func TestNetworkLoginCarriedByEveryLogin(t *testing.T) {
+	alice := network_login_env(t)
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	users.exec("create table if not exists totp (user text primary key, secret text not null, verified integer not null default 0, used integer not null default 0, created integer not null)")
+	users.exec("create table if not exists recovery (id integer primary key, user text not null, hash text not null, created integer not null default 0)")
+	users.exec("update users set methods='' where uid=?", alice.UID)
+	users.exec("insert into totp (user, secret, verified, created) values (?, 'JBSWY3DPEHPK3PXP', 1, 1)", alice.UID)
+	pending := func(subject string) string {
+		return network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "carried.example", Name: "Carried"}, "data": map[string]any{"token": "t"}})
+	}
+
+	for _, login := range []struct {
+		name string
+		run  func(token string) *httptest.ResponseRecorder
+	}{
+		{"emailed code", func(token string) *httptest.ResponseRecorder {
+			return network_login_verify(alice.Username, token)
+		}},
+		{"authenticator", func(token string) *httptest.ResponseRecorder {
+			users.exec("update totp set used=0 where user=?", alice.UID)
+			code, _ := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Unix(now(), 0))
+			return network_login_post(web_auth_totp, "/_/auth/totp", map[string]any{"email": alice.Username, "code": code, "network": token})
+		}},
+		{"recovery code", func(token string) *httptest.ResponseRecorder {
+			hash, _ := bcrypt.GenerateFromPassword([]byte("RECOVERY1"), bcrypt.DefaultCost)
+			users.exec("insert into recovery (user, hash, created) values (?, ?, 1)", alice.UID, string(hash))
+			return network_login_post(web_recovery_login, "/_/auth/recovery", map[string]any{"username": alice.Username, "code": "RECOVERY1", "network": token})
+		}},
+		{"partial login", func(token string) *httptest.ResponseRecorder {
+			partial := random_alphanumeric(32)
+			partial_create(sessions, partial, alice.UID, "passkey", "email", now()+300)
+			code := random_alphanumeric(16)
+			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+			return network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code, "network": token})
+		}},
+		{"exchange", func(token string) *httptest.ResponseRecorder {
+			verifier := random_alphanumeric(64)
+			code, _ := oauth_mobile_store(oauth_challenge(verifier), map[string]any{"login": alice.UID})
+			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": token})
+		}},
+	} {
+		t.Run(login.name, func(t *testing.T) {
+			subject := "did:plc:" + strings.ReplaceAll(login.name, " ", "")
+			token := pending(subject)
+			w := login.run(token)
+			if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"mfa"`) {
+				t.Fatalf("CONTROL: the login by %s: %d %s", login.name, w.Code, w.Body.String())
+			}
+			if holder, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject); row_string(holder, "user") != alice.UID {
+				t.Errorf("THE POINT: the login by %s did not join the identity its token names: %v", login.name, holder)
+			}
+		})
 	}
 }

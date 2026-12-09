@@ -668,6 +668,15 @@ func linked_exchange(c *gin.Context, data map[string]any) {
 // user, and the identity joins them as a linked account and as a way to sign
 // in. The provider's email is never trusted for this (decision 6): the user
 // proves the address themselves.
+//
+// A native app signs in the same way, with the mobile mode, scheme and PKCE
+// challenge an ordinary provider's sign-in takes. Its callback ends on the page
+// a mobile sign-in shows (oauth_mobile_confirm), whose button sends the app a
+// one-time exchange code. For an identity seen before the exchange makes the
+// session, as for any provider; for a new one it keeps the pending identity,
+// only now that the app's verifier has proved the app that began the sign-in,
+// and answers {pending, network, token}. The app holds no cookie, so its login
+// carries the token in the body in the cookie's place (network_login_carry).
 
 const network_login_cookie = "mochi_network"
 const network_login_lifetime = 600
@@ -690,12 +699,15 @@ func network_login_offered(name string) bool {
 }
 
 // network_login_begin starts a sign-in: the ceremony is prepared as a web
-// login's is, bound to the browser, the protocol registers or pushes what it
-// must with no user yet, and the browser is sent to the server's consent.
-func network_login_begin(c *gin.Context, provider *oauth_provider, target string, server string, handle string) {
+// login's is, bound to the browser, or as a native app's is, bound to its PKCE
+// challenge, the mode being "" or "mobile" (web_oauth_begin checks which); the
+// protocol registers or pushes what it must with no user yet, and the browser
+// is sent to the server's consent. A native app is answered the return nonce
+// beside it.
+func network_login_begin(c *gin.Context, provider *oauth_provider, target string, mode string, scheme string, challenge string, server string, handle string) {
 	ctx, cancel := context.WithTimeout(context.Background(), linked_timeout)
 	defer cancel()
-	state, st := oauth_ceremony_prepare(c, provider.name, "", target, "", "", "", "")
+	state, st := oauth_ceremony_prepare(c, provider.name, "", target, mode, scheme, challenge, "")
 	var err error
 	switch provider.network {
 	case "mastodon":
@@ -711,12 +723,17 @@ func network_login_begin(c *gin.Context, provider *oauth_provider, target string
 		}
 		err = bluesky_prepare(ctx, nil, st, handle)
 	}
+	returned := ""
 	if err == nil {
-		_, _, err = oauth_ceremony_begin(c, provider, provider.name, "", state, st)
+		_, returned, err = oauth_ceremony_begin(c, provider, provider.name, "", state, st)
 	}
 	if err != nil {
 		warn("Signing in with a %s account: %v", provider.name, err)
 		respond_error(c, http.StatusServiceUnavailable, "provider_unavailable", "errors.provider_unavailable", nil)
+		return
+	}
+	if mode == "mobile" {
+		c.JSON(http.StatusOK, gin.H{"url": st.Consent, "nonce": returned})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"url": st.Consent})
@@ -825,6 +842,8 @@ func linked_subject(kind string, profile *linked_profile) string {
 }
 
 // linked_login completes a sign-in once the account's server has consented.
+// A native app's is completed through the page a mobile sign-in shows and the
+// app's exchange, and is refused to the app's scheme.
 func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 	ctx, cancel := context.WithTimeout(context.Background(), linked_timeout)
 	defer cancel()
@@ -839,7 +858,7 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 	}
 	if err != nil || profile == nil || profile.ID == "" {
 		warn("Signing in with a %s account: %v", kind, err)
-		oauth_error_redirect(c, "provider_error", nil)
+		network_login_refuse(c, st, "provider_error")
 		return
 	}
 	subject := linked_subject(kind, profile)
@@ -850,20 +869,24 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 		if user == nil {
 			if user_suspended(uid) {
 				audit_login_failed(profile.Address, rate_limit_client_ip(c), "suspended")
-				oauth_error_redirect(c, "suspended", nil)
+				network_login_refuse(c, st, "suspended")
 				return
 			}
 			audit_login_failed(profile.Address, rate_limit_client_ip(c), "oauth_user_missing")
-			oauth_error_redirect(c, "provider_error", nil)
+			network_login_refuse(c, st, "provider_error")
 			return
 		}
 		if !user_method_allowed(user, "oauth") {
 			audit_login_failed(user.Username, rate_limit_client_ip(c), "oauth_disabled")
-			oauth_error_redirect(c, "oauth_disallowed", nil)
+			network_login_refuse(c, st, "oauth_disallowed")
 			return
 		}
 		linked_store(user, kind, profile, data)
 		users.exec("update oauth set name=? where provider=? and subject=?", profile.Name, kind, subject)
+		if st.Mode == "mobile" {
+			oauth_mobile_login_complete(c, st, user)
+			return
+		}
 		oauth_login_complete(c, user, st.Target)
 		return
 	}
@@ -871,12 +894,67 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 	// them (network_login_apply), even where signup is closed: an existing
 	// user adds the account as a way to sign in, and only making a new user
 	// is refused, where signup itself refuses it.
-	pending := map[string]any{"kind": kind, "subject": subject, "profile": profile, "data": data, "target": st.Target}
+	pending := map[string]any{"kind": kind, "subject": subject, "profile": profile, "data": data}
+	if st.Mode == "mobile" {
+		// Kept only at the exchange, once the app's verifier has proved the
+		// app that began the sign-in; until then the page and the exchange
+		// code hold it. The page names the account, as there is no user yet.
+		name := profile.Address
+		if name == "" {
+			name = profile.Name
+		}
+		oauth_mobile_confirm_page(c, st, "", name, request_language(c, nil), map[string]any{"pending": pending})
+		return
+	}
+	pending["target"] = st.Target
+	network_login_set(c, network_login_keep(pending))
+	c.Redirect(http.StatusFound, app_login_route("")+"?network="+kind)
+}
+
+// network_login_refuse ends a sign-in with an account on another network,
+// saying why: the browser goes to the login page, and a native app is sent
+// back to its scheme with the code, as for an ordinary provider.
+func network_login_refuse(c *gin.Context, st *oauth_state, code string) {
+	if st.Mode == "mobile" {
+		oauth_mobile_error(c, st, code, nil)
+		return
+	}
+	oauth_error_redirect(c, code, nil)
+}
+
+// network_login_keep keeps a pending identity for the login that follows, for
+// network_login_lifetime, and answers its id: the value of the browser's
+// cookie, or the token a native app's login carries.
+func network_login_keep(pending map[string]any) string {
 	id := random_alphanumeric(32)
 	db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'network_login', '', ?, ?, ?)",
 		id, []byte(id), json_encode(pending), now()+network_login_lifetime)
-	network_login_set(c, id)
-	c.Redirect(http.StatusFound, app_login_route("")+"?network="+kind)
+	return id
+}
+
+// network_login_exchange keeps the pending identity a native app's sign-in
+// reached, now that the PKCE verifier (checked by the caller) has proved the
+// app that began it, and hands the app the token its login then carries in
+// place of the browser's cookie. Answers {pending, network, token}; no session
+// is made.
+func network_login_exchange(c *gin.Context, pending map[string]any) {
+	kind, _ := pending["kind"].(string)
+	subject, _ := pending["subject"].(string)
+	if !linked_signs_in(kind) || subject == "" {
+		respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"pending": true, "network": kind, "token": network_login_keep(pending)})
+}
+
+// network_login_carry holds, for the session the request may establish, the
+// pending identity's token a native app's login sent in its body: the app has
+// no cookie to keep it in (network_login_exchange). Every login completion
+// that establishes a session calls it with its body's network field.
+func network_login_carry(c *gin.Context, token string) {
+	if token != "" {
+		c.Set("network_login", token)
+	}
 }
 
 // network_login_set keeps the pending identity's id with the browser for the
@@ -895,14 +973,25 @@ func network_login_unset(c *gin.Context) {
 
 // network_login_apply joins a pending identity to the user a login has just
 // proved (auth_establish_session): the identity becomes a way to sign in and
-// the account a linked account, and the ceremony is spent. Without the cookie
-// nothing happens.
+// the account a linked account, and the ceremony is spent. The identity is the
+// one the browser's cookie names, or the one whose token a native app's login
+// carried (network_login_carry); without either nothing happens.
 func network_login_apply(c *gin.Context, user *User) {
-	id := web_cookie_get(c, network_login_cookie, "")
-	if id == "" || user == nil {
+	if user == nil {
 		return
 	}
-	network_login_unset(c)
+	if id := web_cookie_get(c, network_login_cookie, ""); id != "" {
+		network_login_unset(c)
+		network_login_join(user, id)
+	}
+	if token := c.GetString("network_login"); token != "" {
+		network_login_join(user, token)
+	}
+}
+
+// network_login_join joins the pending identity id names, if it is still
+// waiting, to user, spending it.
+func network_login_join(user *User, id string) {
 	row, _ := ceremony_take("data", "id=? and type='network_login'", id)
 	if row == nil {
 		return

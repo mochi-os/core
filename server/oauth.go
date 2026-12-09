@@ -337,26 +337,18 @@ func web_oauth_begin(c *gin.Context) {
 		Server    string `json:"server"`    // the account's server (a Mastodon sign-in)
 		Handle    string `json:"handle"`    // the account's handle (a Bluesky sign-in)
 	}
-	// A network provider signs a user in from the web login page; a link goes
-	// through mochi.account.link, and a native app's sign-in waits on the
-	// Android settings (phase 31).
-	if provider.network != "" {
-		if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
-			respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
-			return
-		}
-		if body.Link || body.Mode == "mobile" || !network_login_offered(name) {
-			respond_error(c, http.StatusNotFound, "unknown_provider", "errors.unknown_provider", nil)
-			return
-		}
-		network_login_begin(c, provider, body.Target, body.Server, body.Handle)
-		return
-	}
 	// An empty body is a legitimate "web login, no options" request, so io.EOF
 	// is not an error here; anything else is a malformed body that would
 	// otherwise start a ceremony with every field zeroed.
 	if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+		return
+	}
+
+	// A network provider signs a user in, from the web login page or a native
+	// app; a link goes through mochi.account.link instead.
+	if provider.network != "" && (body.Link || !network_login_offered(name)) {
+		respond_error(c, http.StatusNotFound, "unknown_provider", "errors.unknown_provider", nil)
 		return
 	}
 
@@ -382,6 +374,11 @@ func web_oauth_begin(c *gin.Context) {
 			respond_error(c, http.StatusBadRequest, "invalid_challenge", "errors.invalid_challenge", nil)
 			return
 		}
+	}
+
+	if provider.network != "" {
+		network_login_begin(c, provider, body.Target, body.Mode, body.Scheme, body.Challenge, body.Server, body.Handle)
+		return
 	}
 
 	// Linking requires an authenticated session, stored in the ceremony row. The
@@ -626,12 +623,13 @@ func web_oauth_callback(c *gin.Context) {
 
 	// A network link completes in its protocol, bound to the user's session
 	// as a grant is; a refused consent goes back to the app's target. A
-	// network sign-in, bound to the browser as a web login is, completes in
-	// its protocol too and then signs the user in.
+	// network sign-in, bound to the browser as a web login is or to a native
+	// app's PKCE challenge as a mobile login is, completes in its protocol too
+	// and then signs the user in.
 	if provider.network != "" {
-		if link_user == "" && st.Mode == "" {
+		if link_user == "" && (st.Mode == "" || st.Mode == "mobile") {
 			if perr != "" {
-				oauth_error_redirect(c, "access_denied", nil)
+				network_login_refuse(c, st, "access_denied")
 				return
 			}
 			linked_login(c, provider.network, st, code)
@@ -2028,33 +2026,7 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 		oauth_update_profile(db, provider, p)
 		account_oauth_linked(user.UID, provider, p)
 		oauth_verification_record(db, provider, p.Subject, user.UID)
-		// An unguessable factor proved, as partial_continue counts it on the
-		// web path.
-		account_failures_clear(user.UID)
-
-		remaining := auth_remaining_oauth(user)
-		if len(remaining) > 0 {
-			for _, method := range remaining {
-				if method == "email" {
-					code_send(user.Username, c)
-					break
-				}
-			}
-			partial := random_alphanumeric(32)
-			partial_create(db_open("db/sessions.db"), partial, user.UID, "oauth", strings.Join(remaining, ","), now()+300)
-			oauth_mobile_confirm(c, st, user, map[string]any{
-				"mfa":       true,
-				"partial":   partial,
-				"remaining": remaining,
-			})
-			return
-		}
-
-		// Full login, made when the app exchanges this code with its verifier
-		// (web_oauth_exchange): the browser carrying this callback has proved
-		// nothing about the app, so no session, sign-in stamp or audit line
-		// exists until the app that began the sign-in collects it.
-		oauth_mobile_confirm(c, st, user, map[string]any{"login": user.UID})
+		oauth_mobile_login_complete(c, st, user)
 		return
 	}
 
@@ -2095,6 +2067,40 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 	})
 }
 
+// oauth_mobile_login_complete signs in a user a native app's sign-in has
+// proved, the mobile form of oauth_login_complete: OAuth proves a linked
+// account, not the email factor, so any methods the user requires are still
+// asked for, the partial reaching the app through the exchange.
+func oauth_mobile_login_complete(c *gin.Context, st *oauth_state, user *User) {
+	// An unguessable factor proved, as partial_continue counts it on the
+	// web path.
+	account_failures_clear(user.UID)
+
+	remaining := auth_remaining_oauth(user)
+	if len(remaining) > 0 {
+		for _, method := range remaining {
+			if method == "email" {
+				code_send(user.Username, c)
+				break
+			}
+		}
+		partial := random_alphanumeric(32)
+		partial_create(db_open("db/sessions.db"), partial, user.UID, "oauth", strings.Join(remaining, ","), now()+300)
+		oauth_mobile_confirm(c, st, user, map[string]any{
+			"mfa":       true,
+			"partial":   partial,
+			"remaining": remaining,
+		})
+		return
+	}
+
+	// Full login, made when the app exchanges this code with its verifier
+	// (web_oauth_exchange): the browser carrying this callback has proved
+	// nothing about the app, so no session, sign-in stamp or audit line
+	// exists until the app that began the sign-in collects it.
+	oauth_mobile_confirm(c, st, user, map[string]any{"login": user.UID})
+}
+
 // oauth_confirm_lifetime is how long the page a mobile sign-in shows stays
 // good for: a reader's time to decide, not an exchange's.
 const oauth_confirm_lifetime = 600
@@ -2117,16 +2123,23 @@ type oauth_confirmation struct {
 // RFC 8252 section 8.6 asks of a client whose identity cannot be assured. The
 // button posts a value good once, and the exchange code is made only then.
 func oauth_mobile_confirm(c *gin.Context, st *oauth_state, user *User, result map[string]any) {
-	value := random_alphanumeric(32)
-	data := json_encode(oauth_confirmation{Scheme: st.Scheme, Nonce: st.Return.Nonce, Challenge: st.Challenge, Result: result})
-	db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'oauth_confirm', ?, ?, ?, ?)",
-		value, user.UID, []byte(value), data, now()+oauth_confirm_lifetime)
-
 	name := identity_name_or_empty(user)
 	if name == "" {
 		name = user.Username
 	}
-	language := request_language(c, user)
+	oauth_mobile_confirm_page(c, st, user.UID, name, request_language(c, user), result)
+}
+
+// oauth_mobile_confirm_page is oauth_mobile_confirm for a sign-in that names
+// what it signs in with itself: owner is the user the sign-in reached, empty
+// where it reached none yet, as a pending network identity has not, and name
+// is what the page shows, in language.
+func oauth_mobile_confirm_page(c *gin.Context, st *oauth_state, owner string, name string, language string, result map[string]any) {
+	value := random_alphanumeric(32)
+	data := json_encode(oauth_confirmation{Scheme: st.Scheme, Nonce: st.Return.Nonce, Challenge: st.Challenge, Result: result})
+	db_open("db/sessions.db").exec("insert into ceremonies (id, type, user, challenge, data, expires) values (?, 'oauth_confirm', ?, ?, ?, ?)",
+		value, owner, []byte(value), data, now()+oauth_confirm_lifetime)
+
 	label := resolve_core_label(language, "oauth.mobile.continue", map[string]any{"name": name})
 	page := `<!doctype html><html lang="` + html.EscapeString(language) + `" dir="` + language_direction(language) + `"><head><meta charset="utf-8">` +
 		`<meta name="viewport" content="width=device-width, initial-scale=1"><title>Mochi</title><style>` +
@@ -2194,19 +2207,23 @@ func identity_name_or_empty(user *User) string {
 }
 
 // POST /_/auth/oauth/exchange
-// Body: {code, verifier}. The app posts the exchange code it received in the
-// deep link, plus the PKCE verifier matching the challenge supplied at /begin.
-// Returns the same JSON shape as /code/verify (session via Set-Cookie + body
-// metadata, or {mfa, partial, remaining} for incomplete logins).
+// Body: {code, verifier, network}. The app posts the exchange code it received
+// in the deep link, plus the PKCE verifier matching the challenge supplied at
+// /begin, and the token of a pending network identity its sign-in joins, if it
+// holds one. Returns the same JSON shape as /code/verify (session via
+// Set-Cookie + body metadata, or {mfa, partial, remaining} for incomplete
+// logins), or {pending, network, token} for a network identity nobody holds.
 func web_oauth_exchange(c *gin.Context) {
 	var body struct {
 		Code     string `json:"code"`
 		Verifier string `json:"verifier"`
+		Network  string `json:"network"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Code == "" || body.Verifier == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
+	network_login_carry(c, body.Network)
 
 	// Single-use: consume the row whether or not the verifier matches, so a
 	// brute-force search of verifiers can't try multiple times.
@@ -2245,6 +2262,10 @@ func web_oauth_exchange(c *gin.Context) {
 	}
 	if linked, _ := data["linked"].(bool); linked {
 		linked_exchange(c, data)
+		return
+	}
+	if pending, ok := data["pending"].(map[string]any); ok {
+		network_login_exchange(c, pending)
 		return
 	}
 

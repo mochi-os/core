@@ -238,25 +238,28 @@ func request_origin(c *gin.Context) string {
 // request_loopback says whether the client is on the server's own machine: its
 // direct connection comes from a loopback address and no proxy says it carried
 // the request. A reverse proxy on the same machine connects from loopback for
-// every client, so a request bearing one of proxy_headers is never loopback;
-// no header can make a request loopback, as none moves rate_limit_client_ip.
-// A hop that keeps the source address hidden and adds no such header (a TCP
-// multiplexer, a tunnel) still makes every client look like this one.
+// every client, so a request bearing one of proxy_headers is never loopback,
+// whatever the header holds: a client can send a header empty, and a proxy
+// that appends its own line leaves that empty one first. No header can make a
+// request loopback, as none moves rate_limit_client_ip. A hop that keeps the
+// source address hidden and adds no such header (a TCP multiplexer, a tunnel,
+// a proxy configured to add none) still makes every client look like this one.
 func request_loopback(c *gin.Context) bool {
 	address := net.ParseIP(c.RemoteIP())
 	if address == nil || !address.IsLoopback() {
 		return false
 	}
 	for _, header := range proxy_headers {
-		if c.Request.Header.Get(header) != "" {
+		if len(c.Request.Header.Values(header)) > 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// proxy_headers are the headers a reverse proxy adds to say it carried a request.
-var proxy_headers = []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"}
+// proxy_headers are the headers a reverse proxy or a CDN in front of one adds
+// to say it carried a request.
+var proxy_headers = []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto", "Via", "CF-Connecting-IP", "True-Client-IP"}
 
 // WebAuthnUser adapts User for the go-webauthn library
 type WebAuthnUser struct {

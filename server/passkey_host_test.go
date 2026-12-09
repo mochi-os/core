@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -473,12 +474,35 @@ func TestRequestLoopbackRefusesProxiedRequests(t *testing.T) {
 	if loopback(passkey_host_remote) {
 		t.Errorf("a request from %s is loopback", passkey_host_remote)
 	}
-	for _, header := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded"} {
+	for _, header := range []string{"X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto", "Via", "CF-Connecting-IP", "True-Client-IP"} {
 		if loopback(passkey_host_local, header, "for=192.0.2.1") {
 			t.Errorf("THE POINT: a request from %s bearing %s is loopback", passkey_host_local, header)
+		}
+		if loopback(passkey_host_local, header, "") {
+			t.Errorf("THE POINT: a request from %s bearing an empty %s is loopback", passkey_host_local, header)
 		}
 		if loopback(passkey_host_remote, header, "for=127.0.0.1") {
 			t.Errorf("a request from %s bearing %s is loopback", passkey_host_remote, header)
 		}
+	}
+}
+
+// A client's empty proxy header sent ahead of the line a proxy appends hides
+// that line from Header.Get, so the header's presence is what counts: read off
+// the wire as a same-machine proxy would pass it on.
+func TestRequestLoopbackSeesAProxyLineBehindAnEmptyOne(t *testing.T) {
+	raw := "POST /_/auth/passkey/begin HTTP/1.1\r\nHost: localhost:3000\r\nX-Forwarded-For:\r\nX-Forwarded-For: 203.0.113.5\r\nContent-Length: 0\r\n\r\n"
+	request, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.Header.Get("X-Forwarded-For") != "" {
+		t.Fatalf("the empty line was not read first: %q", request.Header.Values("X-Forwarded-For"))
+	}
+	request.RemoteAddr = passkey_host_local
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = request
+	if request_loopback(c) {
+		t.Error("THE POINT: a proxied request whose first X-Forwarded-For line is empty is loopback")
 	}
 }

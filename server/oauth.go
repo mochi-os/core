@@ -1049,11 +1049,22 @@ func oauth_login(c *gin.Context, provider string, p *oauth_profile, target, expe
 	if expect_email != "" {
 		matched := false
 		if user_id != "" {
-			if u := user_by_uid(user_id); u != nil && u.Username == email_address(expect_email) {
+			if u := user_entering(user_id); u != nil && u.Username == email_address(expect_email) {
 				matched = true
 			}
 		}
 		if !matched {
+			// The provider proved the very account the address names, and an
+			// administrator has suspended it: say so, as the sign-in below
+			// would. A provider account linked to another account, or to
+			// none, learns nothing of the named one.
+			if user_id != "" {
+				if suspended, _ := db.exists("select 1 from users where uid=? and username=? and suspended=1", user_id, email_address(expect_email)); suspended {
+					audit_login_failed(expect_email, rate_limit_client_ip(c), "suspended")
+					oauth_error_redirect(c, "suspended", nil)
+					return
+				}
+			}
 			audit_login_failed(expect_email, rate_limit_client_ip(c), "oauth_account_mismatch")
 			oauth_error_redirect(c, "account_mismatch", nil)
 			return
@@ -1061,8 +1072,8 @@ func oauth_login(c *gin.Context, provider string, p *oauth_profile, target, expe
 	}
 
 	if user_id != "" {
-		// Existing linked account.
-		user := user_by_uid(user_id)
+		// Existing linked account, which may not have chosen its identity yet.
+		user := user_entering(user_id)
 		if user == nil {
 			// Suspension first: "provider_error" blames the identity provider
 			// for what is purely this account's own state, so the user retries
@@ -2002,7 +2013,7 @@ func oauth_mobile_login(c *gin.Context, provider string, p *oauth_profile, st *o
 	}
 
 	if user_id != "" {
-		user := user_by_uid(user_id)
+		user := user_entering(user_id)
 		if user == nil {
 			// Same ordering as the web path above, and for the same reason.
 			if user_suspended(user_id) {

@@ -865,7 +865,7 @@ func linked_login(c *gin.Context, kind string, st *oauth_state, code string) {
 	users := db_open("db/users.db")
 	if row, _ := users.row("select user from oauth where provider=? and subject=?", kind, subject); row != nil {
 		uid := row_string(row, "user")
-		user := user_by_uid(uid)
+		user := user_entering(uid)
 		if user == nil {
 			if user_suspended(uid) {
 				audit_login_failed(profile.Address, rate_limit_client_ip(c), "suspended")

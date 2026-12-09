@@ -413,6 +413,18 @@ func sessions_cleanup() {
 }
 
 func user_by_uid(uid string) *User {
+	u := user_entering(uid)
+	if u == nil || u.Identity == nil {
+		return nil
+	}
+	return u
+}
+
+// user_entering is user_by_uid for the account a sign-in reaches, whether or
+// not it has chosen its identity yet: a signup abandoned at the name step has
+// none, and signing in is how it gets back to choosing one (auth_redirect_login,
+// the exchange's has_identity). A suspended account is still refused.
+func user_entering(uid string) *User {
 	if uid == "" {
 		return nil
 	}
@@ -428,10 +440,6 @@ func user_by_uid(uid string) *User {
 
 	u.Preferences = user_preferences_load(&u)
 	u.Identity = u.identity()
-	if u.Identity == nil {
-		return nil
-	}
-
 	return &u
 }
 
@@ -476,8 +484,9 @@ func user_active(uid string) bool {
 }
 
 // user_suspended reports whether uid names a suspended account. user_by_uid
-// returns nil for suspended, no-such-user and no-identity alike; login paths
-// call this on that nil branch when they must explain the refusal.
+// returns nil for suspended, no-such-user and no-identity alike, and
+// user_entering for the first two; login paths call this on that nil branch
+// when they must explain the refusal.
 func user_suspended(uid string) bool {
 	if uid == "" {
 		return false

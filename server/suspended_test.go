@@ -87,10 +87,44 @@ func TestUserSuspendedTellsTheReasonsApart(t *testing.T) {
 	}
 }
 
+// TestUserEnteringAnswersAnAccountWithoutIdentity: a signup abandoned at the
+// name step leaves an account with no identity, which user_by_uid hides, so
+// the sign-ins that find an account by a provider's identity look it up with
+// user_entering instead. It answers that account, and still hides a suspended
+// one, with or without an identity.
+func TestUserEnteringAnswersAnAccountWithoutIdentity(t *testing.T) {
+	suspended_env(t)
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, role, created, updated) values ('u-unnamed', 'unnamed@example.com', 'user', ?, ?)", now(), now())
+	users.exec("insert into users (uid, username, role, suspended, created, updated) values ('u-unnamed-suspended', 'unnamed-suspended@example.com', 'user', 1, ?, ?)", now(), now())
+	users.exec("insert into users (uid, username, role, status, created, updated) values ('u-closing', 'closing@example.com', 'user', 'closing', ?, ?)", now(), now())
+
+	if user_by_uid("u-unnamed") != nil {
+		t.Fatal("CONTROL: user_by_uid answered an account with no identity")
+	}
+	unnamed := user_entering("u-unnamed")
+	if unnamed == nil || unnamed.UID != "u-unnamed" || unnamed.Username != "unnamed@example.com" || unnamed.Identity != nil {
+		t.Fatalf("THE POINT: user_entering for an account with no identity = %+v, want the account with no identity", unnamed)
+	}
+	if named := user_entering("u-active"); named == nil || named.Identity == nil || named.Identity.ID != "entity-u-active" {
+		t.Errorf("user_entering for an account with an identity = %+v, want it with its identity", named)
+	}
+	if closing := user_entering("u-closing"); closing == nil {
+		t.Error("user_entering refused a closing account, whose sign-in is how its closure is cancelled")
+	}
+	for _, refused := range []string{"u-suspended", "u-unnamed-suspended", "u-nonexistent", ""} {
+		if user := user_entering(refused); user != nil {
+			t.Errorf("THE POINT: user_entering(%q) answered %+v, want nil", refused, user)
+		}
+	}
+}
+
 // TestNoSuspendedCheckFollowsUserByUid is the dead code itself. A status check
 // placed after the lookup cannot run, and its presence is what made the paths
-// look correct on inspection for as long as they did.
+// look correct on inspection for as long as they did. user_entering filters
+// suspended accounts as user_by_uid does.
 func TestNoSuspendedCheckFollowsUserByUid(t *testing.T) {
+	lookups := regexp.MustCompile(`user_by_uid\(|user_entering\(`)
 	for file, functions := range map[string][]string{
 		"authentication.go": {"func web_auth_mfa(", "func web_recovery_login("},
 		"passkeys.go":       {"func web_passkey_login_finish("},
@@ -98,7 +132,10 @@ func TestNoSuspendedCheckFollowsUserByUid(t *testing.T) {
 	} {
 		for _, function := range functions {
 			body := function_body(t, file, function)
-			lookup := strings.Index(body, "user_by_uid(")
+			lookup := -1
+			if found := lookups.FindStringIndex(body); found != nil {
+				lookup = found[0]
+			}
 			if lookup < 0 {
 				t.Errorf("%s %s no longer looks a user up by uid; this test is checking the wrong function", file, function)
 				continue

@@ -589,9 +589,10 @@ func account_present(user *User, row map[string]any) map[string]any {
 
 // account_oauth_linked keeps the account an OAuth identity is, once the
 // identity is linked to the user for sign-in: the row the grants land on,
-// created here so the connected accounts list shows the link at once.
+// created here so the connected accounts list shows the link at once. A
+// signup has no identity yet, and its row is made all the same.
 func account_oauth_linked(user_id string, provider string, p *oauth_profile) {
-	user := user_by_uid(user_id)
+	user := user_entering(user_id)
 	if user == nil || provider_get(provider) == nil {
 		return
 	}

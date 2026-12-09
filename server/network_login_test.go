@@ -1123,6 +1123,108 @@ func TestNetworkLoginMobileKnownIdentity(t *testing.T) {
 	}
 }
 
+// TestNetworkLoginWithoutIdentity: a Mastodon account signs in an account
+// whose signup was abandoned at the name step, which has no identity yet, as
+// it signs in any other: the browser is signed in and sent to the identity
+// step, and a native app's exchange answers has_identity false, or with the
+// emailed code required the partial the code step then completes. A suspended
+// account is told it is suspended, in the browser and in the app.
+func TestNetworkLoginWithoutIdentity(t *testing.T) {
+	network_login_env(t)
+	load_core_labels()
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	bob, reason := user_create("bob@example.com")
+	if bob == nil {
+		t.Fatalf("user_create: %s", reason)
+	}
+	// The fake's Mastodon account is the one bob signed up with.
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Bob', 1)", bob.UID, fake.server.URL+"/@alice", bob.Username)
+	if user_by_uid(bob.UID) != nil {
+		t.Fatal("CONTROL: the account has an identity, so nothing here is about one without")
+	}
+	signed := func() int {
+		rows, _ := sessions.rows("select 1 from sessions where user=?", bob.UID)
+		return len(rows)
+	}
+	begin := func() (string, *http.Cookie) {
+		t.Helper()
+		w := network_login_begin_request("mastodon", `{"server":"`+host+`"}`)
+		var answer struct {
+			URL string `json:"url"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		consent, err := url.Parse(answer.URL)
+		binding := cookie_named(w, oauth_binding_cookie)
+		if w.Code != http.StatusOK || err != nil || consent.Query().Get("state") == "" || binding == nil {
+			t.Fatalf("begin: %d %s", w.Code, w.Body.String())
+		}
+		fake.lock.Lock()
+		fake.challenge = consent.Query().Get("code_challenge")
+		fake.lock.Unlock()
+		return consent.Query().Get("state"), binding
+	}
+	mobile := func(verifier string) *httptest.ResponseRecorder {
+		t.Helper()
+		state, _ := network_login_mobile_begin(t, fake, verifier)
+		return network_login_callback("mastodon", "state="+state+"&code=code-1")
+	}
+
+	state, binding := begin()
+	r := network_login_callback("mastodon", "state="+state+"&code=code-1", binding)
+	if r.Code != http.StatusFound || r.Header().Get("Location") != "/login/identity" || signed() != 1 {
+		t.Fatalf("THE POINT: the sign-in: %d %q with %d sessions, want the identity step signed in", r.Code, r.Header().Get("Location"), signed())
+	}
+	if session := cookie_named(r, "session"); session == nil || session.Value == "" {
+		t.Error("the sign-in set no session cookie")
+	}
+	if linked := accounts_network(bob, "mastodon"); len(linked) != 1 || account_data(linked[0])["token"] != "mtok" {
+		t.Errorf("THE POINT: the sign-in did not keep the linked account: %v", linked)
+	}
+
+	verifier := random_alphanumeric(64)
+	page := mobile(verifier)
+	value := oauth_confirm_page(t, page)
+	if !strings.Contains(page.Body.String(), "Continue to the Mochi app as bob@example.com") {
+		t.Errorf("the page does not name the account by its address: %s", page.Body.String())
+	}
+	w := oauth_exchange_request(oauth_confirm_code(t, oauth_confirm_request(value)), verifier, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"has_identity":false`) || signed() != 2 {
+		t.Fatalf("THE POINT: the app's exchange: %d %s with %d sessions, want has_identity false signed in", w.Code, w.Body.String(), signed())
+	}
+
+	setting_set("auth_email", "required")
+	w = oauth_exchange_request(oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, mobile(verifier)))), verifier, "")
+	var partial struct {
+		Partial   string   `json:"partial"`
+		Remaining []string `json:"remaining"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &partial)
+	if w.Code != http.StatusOK || partial.Partial == "" || len(partial.Remaining) != 1 || partial.Remaining[0] != "email" || signed() != 2 {
+		t.Fatalf("the app's exchange with the emailed code required: %d %s with %d sessions", w.Code, w.Body.String(), signed())
+	}
+	code := random_alphanumeric(16)
+	sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, bob.Username, now()+600)
+	mfa := network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial.Partial, "email_code": code})
+	if mfa.Code != http.StatusOK || !strings.Contains(mfa.Body.String(), `"has_identity":false`) || signed() != 3 {
+		t.Fatalf("THE POINT: the code step: %d %s with %d sessions, want has_identity false signed in", mfa.Code, mfa.Body.String(), signed())
+	}
+
+	users.exec("update users set suspended=1 where uid=?", bob.UID)
+	state, binding = begin()
+	if r := network_login_callback("mastodon", "state="+state+"&code=code-1", binding); !strings.Contains(r.Header().Get("Location"), "oauth_error=suspended") {
+		t.Errorf("THE POINT: a suspended account's sign-in went to %q, want the suspension", r.Header().Get("Location"))
+	}
+	if back := network_login_mobile_return(t, mobile(random_alphanumeric(64))); back != nil && back.Get("error") != "suspended" {
+		t.Errorf("THE POINT: a suspended account's app sign-in was sent back with %v, want the suspension", back)
+	}
+	if signed() != 3 {
+		t.Errorf("a suspended account was signed in: %d sessions", signed())
+	}
+}
+
 // TestNetworkLoginMobileRefusals: every refusal of a native app's sign-in
 // goes back to the app's scheme with the ceremony's nonce, as an ordinary
 // provider's does, not to the web login page in the browser the consent ran

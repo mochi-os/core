@@ -548,6 +548,163 @@ func TestOauthSignInKeepsItsAccountRow(t *testing.T) {
 	account("link@example.com")
 }
 
+// TestOauthSignInWithoutIdentity: a signup abandoned at the name step leaves
+// an account a provider's identity signs in to but that has no identity of
+// its own. Signing in with the provider again lets it in to choose one: the
+// browser is signed in and sent to the identity step, from the email-entry
+// flow too, and a native app's exchange answers has_identity false, which the
+// app turns into its own identity step. The sign-in, and a signup, make the
+// provider's connected account. With the emailed code required, the code step
+// completes the sign-in. A suspended account is told it is suspended on each
+// path, the email-entry flow included where the provider proved the account
+// the address names; a provider account linked to another account, or to
+// none, is still told only that it is not that account.
+func TestOauthSignInWithoutIdentity(t *testing.T) {
+	load_core_labels()
+	oauth_binding_setup(t)
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table logins (user text primary key, last integer not null)")
+	sessions.exec("create table partial (id text primary key, user text not null, completed text not null default '', remaining text not null, expires integer not null)")
+	sessions.exec("create table codes (code text not null, username text not null, expires integer not null, primary key (code, username))")
+	users := db_open("db/users.db")
+	bob, reason := user_create("bob@example.com")
+	if bob == nil {
+		t.Fatalf("user_create: %s", reason)
+	}
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'github', 'gh-bob', 'bob@example.com', 1, 'Bob', 1)", bob.UID)
+	if user_by_uid(bob.UID) != nil {
+		t.Fatal("CONTROL: the account has an identity, so nothing here is about one without")
+	}
+	profile := &oauth_profile{Subject: "gh-bob", Email: "bob@example.com", Verified: true, Name: "Bob"}
+	signed := func() int {
+		rows, _ := sessions.rows("select 1 from sessions where user=?", bob.UID)
+		return len(rows)
+	}
+	login := func(p *oauth_profile, expect string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/_/auth/oauth/github/callback", nil)
+		oauth_login(c, "github", p, "", expect)
+		return w
+	}
+	web := func(expect string) *httptest.ResponseRecorder {
+		return login(profile, expect)
+	}
+	connected := func(user *User, subject string) int {
+		rows, _ := db_user(user, "user").rows("select 1 from accounts where type='github' and identifier=?", subject)
+		return len(rows)
+	}
+	mobile := func(verifier string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/_/auth/oauth/github/callback", nil)
+		oauth_mobile_login(c, "github", profile, &oauth_state{Provider: "github", Mode: "mobile", Scheme: "mochi", Challenge: oauth_challenge(verifier)})
+		return w
+	}
+
+	w := web("")
+	if w.Code != http.StatusFound || w.Header().Get("Location") != "/login/identity" || signed() != 1 {
+		t.Fatalf("THE POINT: the sign-in: %d %q with %d sessions, want the identity step signed in", w.Code, w.Header().Get("Location"), signed())
+	}
+	if session := cookie_named(w, "session"); session == nil || session.Value == "" {
+		t.Error("the sign-in set no session cookie")
+	}
+	if connected(bob, "gh-bob") != 1 {
+		t.Errorf("THE POINT: the sign-in made %d connected accounts for the provider, want 1", connected(bob, "gh-bob"))
+	}
+
+	// The email-entry flow finds exactly the account whose address was typed.
+	if w := web("bob@example.com"); w.Code != http.StatusFound || w.Header().Get("Location") != "/login/identity" || signed() != 2 {
+		t.Fatalf("THE POINT: the email-entry sign-in: %d %q with %d sessions, want the identity step signed in", w.Code, w.Header().Get("Location"), signed())
+	}
+	if w := web("other@example.com"); !strings.Contains(w.Header().Get("Location"), "oauth_error=account_mismatch") || signed() != 2 {
+		t.Errorf("CONTROL: the email-entry sign-in for another address: %q with %d sessions", w.Header().Get("Location"), signed())
+	}
+
+	db_user(bob, "user").exec("delete from accounts where type='github'")
+	verifier := random_alphanumeric(64)
+	page := mobile(verifier)
+	value := oauth_confirm_page(t, page)
+	if !strings.Contains(page.Body.String(), "Continue to the Mochi app as bob@example.com") {
+		t.Errorf("the page does not name the account by its address: %s", page.Body.String())
+	}
+	if connected(bob, "gh-bob") != 1 {
+		t.Errorf("THE POINT: the app's sign-in made %d connected accounts for the provider, want 1", connected(bob, "gh-bob"))
+	}
+	answer := oauth_exchange_request(oauth_confirm_code(t, oauth_confirm_request(value)), verifier, "")
+	if answer.Code != http.StatusOK || !strings.Contains(answer.Body.String(), `"has_identity":false`) || signed() != 3 {
+		t.Fatalf("THE POINT: the app's exchange: %d %s with %d sessions, want has_identity false signed in", answer.Code, answer.Body.String(), signed())
+	}
+
+	// A signup, which has no identity until its name step, makes its connected
+	// account too.
+	if w := login(&oauth_profile{Subject: "gh-carol", Email: "carol@example.com", Verified: true, Name: "Carol"}, ""); w.Header().Get("Location") != "/login/identity" {
+		t.Fatalf("the signup went to %q, want the identity step", w.Header().Get("Location"))
+	}
+	if carol := user_by_username("carol@example.com"); carol == nil || connected(carol, "gh-carol") != 1 {
+		t.Errorf("THE POINT: the signup made no connected account for the provider")
+	}
+
+	// With the emailed code required, the provider's sign-in leaves a partial
+	// the code completes.
+	setting_set("auth_email", "required")
+	held := func() string {
+		t.Helper()
+		w := web("")
+		row, _ := sessions.row("select id, remaining from partial where user=?", bob.UID)
+		if w.Header().Get("Location") != "/login/codes" || row_string(row, "remaining") != "email" {
+			t.Fatalf("the sign-in with the emailed code required: %q, partial %v", w.Header().Get("Location"), row)
+		}
+		return row_string(row, "id")
+	}
+	code := func() string {
+		code := random_alphanumeric(16)
+		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, bob.Username, now()+600)
+		return code
+	}
+	partial := held()
+	if signed() != 3 {
+		t.Fatalf("the sign-in made a session before the emailed code: %d", signed())
+	}
+	mfa := network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code()})
+	if mfa.Code != http.StatusOK || !strings.Contains(mfa.Body.String(), `"has_identity":false`) || signed() != 4 {
+		t.Fatalf("THE POINT: the code step: %d %s with %d sessions, want has_identity false signed in", mfa.Code, mfa.Body.String(), signed())
+	}
+
+	partial = held()
+	users.exec("update users set suspended=1 where uid=?", bob.UID)
+	if w := web(""); !strings.Contains(w.Header().Get("Location"), "oauth_error=suspended") {
+		t.Errorf("THE POINT: a suspended account's sign-in went to %q, want the suspension", w.Header().Get("Location"))
+	}
+	if w := web("bob@example.com"); !strings.Contains(w.Header().Get("Location"), "oauth_error=suspended") {
+		t.Errorf("THE POINT: a suspended account's email-entry sign-in went to %q, want the suspension", w.Header().Get("Location"))
+	}
+	// Nothing is said of the suspended account to a provider account that is
+	// not its own: one linked to another account, one linked to none, or its
+	// own proving it while another address was typed.
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-link', 'github', 'gh-link', 'link@example.com', 1, 'Link', 1)")
+	for _, mismatch := range []struct {
+		subject, expect string
+	}{
+		{"gh-link", "bob@example.com"},
+		{"gh-nobody", "bob@example.com"},
+		{"gh-bob", "link@example.com"},
+	} {
+		if w := login(&oauth_profile{Subject: mismatch.subject, Email: "someone@example.com", Verified: true}, mismatch.expect); !strings.Contains(w.Header().Get("Location"), "oauth_error=account_mismatch") {
+			t.Errorf("THE POINT: the email-entry sign-in for %s by %s went to %q, want account_mismatch", mismatch.expect, mismatch.subject, w.Header().Get("Location"))
+		}
+	}
+	if location, _ := url.Parse(mobile(random_alphanumeric(64)).Header().Get("Location")); location == nil || location.Scheme != "mochi" || location.Query().Get("error") != "suspended" {
+		t.Errorf("THE POINT: a suspended account's app sign-in went to %v, want the suspension", location)
+	}
+	if mfa := network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code()}); mfa.Code != http.StatusForbidden || !strings.Contains(mfa.Body.String(), `"error":"suspended"`) {
+		t.Errorf("THE POINT: a suspended account's code step: %d %s, want the suspension", mfa.Code, mfa.Body.String())
+	}
+	if signed() != 4 {
+		t.Errorf("a suspended account was signed in: %d sessions", signed())
+	}
+}
+
 // TestOauthMobileGrantCompletesInTheApp: a grant a native app begins runs in
 // the system browser, which holds no session, so the callback stashes the
 // grant under the app's PKCE challenge and deep-links the app, and the grant

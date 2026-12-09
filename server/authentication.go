@@ -882,7 +882,7 @@ func web_auth_mfa(c *gin.Context) {
 	}
 
 	partial_user := row["user"].(string)
-	user := user_by_uid(partial_user)
+	user := user_entering(partial_user)
 	if user == nil {
 		if user_suspended(partial_user) {
 			respond_error(c, http.StatusForbidden, "suspended", "errors.suspended", nil)

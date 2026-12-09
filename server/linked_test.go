@@ -1299,3 +1299,74 @@ func TestLinkedRefusal(t *testing.T) {
 		t.Errorf("a limiter's refusal keeps its own answer: %#v", err)
 	}
 }
+
+// TestLinkedCreateShared: a create asked for again under its key while the
+// first still waits on the network waits for that one and takes its answer,
+// as a request sent again after its answer was lost arrives while the first
+// is still on its way: the server is asked once, and both answers are the one
+// post.
+func TestLinkedCreateShared(t *testing.T) {
+	alice := create_linked_test_env(t)
+	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	var creates sync.Map
+	asked := func() int {
+		count := 0
+		creates.Range(func(any, any) bool { count++; return true })
+		return count
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			creates.Store(time.Now().UnixNano(), true)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"post_view": map[string]any{"post": map[string]any{"id": 9, "name": "Hello", "ap_id": "https://lemmy.example/post/9"}}})
+	}))
+	t.Cleanup(server.Close)
+	// Before the server closes, which waits for the handler it holds.
+	t.Cleanup(free)
+	l := &linked{user: alice, id: "l-shared", kind: "lemmy", data: map[string]any{"server": fake_host(server), "token": "tok1"}}
+	results := make(chan map[string]any, 2)
+	ask := func() {
+		result, err := linked_create(t.Context(), l, map[string]any{"kind": "post", "name": "Hello", "community_id": 3}, "resend-1")
+		if err != nil {
+			t.Errorf("create: %v", err)
+		}
+		results <- result
+	}
+	// How many wait on the create under way under the key.
+	name := alice.UID + "\x00" + l.id + "\x00" + "resend-1"
+	joined := func() int {
+		linked_flight.Lock()
+		defer linked_flight.Unlock()
+		if call := linked_flight.calls[name]; call != nil {
+			return call.waiting
+		}
+		return 0
+	}
+	go ask()
+	deadline := time.Now().Add(5 * time.Second)
+	for asked() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// CONTROL: the first is with the server, which holds it.
+	if asked() != 1 {
+		t.Fatalf("CONTROL: the server was asked %d times before the resend", asked())
+	}
+	go ask()
+	// The resend either waits on the first or asks the server itself.
+	deadline = time.Now().Add(5 * time.Second)
+	for joined() < 1 && asked() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waiting, sent := joined(), asked()
+	free()
+	first, second := <-results, <-results
+	if waiting != 1 || sent != 1 || asked() != 1 {
+		t.Errorf("THE POINT: the resend waited on the first (%d waiting), and the server was asked %d times; want once", waiting, asked())
+	}
+	if fmt.Sprint(first) != fmt.Sprint(second) || first == nil {
+		t.Errorf("both answers are the one post: %v and %v", first, second)
+	}
+}

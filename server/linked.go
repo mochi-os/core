@@ -1327,12 +1327,68 @@ func account_unread(account string, fn *sl.Builtin, err error) (sl.Value, error)
 	return sl.None, nil
 }
 
+// linked_flight is the keyed creates under way, by user, account and key.
+var linked_flight = struct {
+	sync.Mutex
+	calls map[string]*linked_call
+}{calls: map[string]*linked_call{}}
+
+// A linked_call is a keyed create under way: another asking under its key
+// waits for it and takes its answer. waiting is how many do, counted under
+// linked_flight's lock.
+type linked_call struct {
+	done    chan struct{}
+	result  map[string]any
+	err     error
+	waiting int
+}
+
 // linked_create publishes an object through a linked social account, once per
-// key, and answers the remote id, the page and the network's own answer.
+// key, and answers the remote id, the page and the network's own answer. A
+// create asked for under a key one still under way holds waits for that one
+// and takes its answer: a request sent again after its answer was lost
+// arrives while the first still waits on the network, and would otherwise
+// publish twice.
 func linked_create(ctx context.Context, l *linked, object map[string]any, key string) (map[string]any, error) {
 	if result := l.remembered(key); result != nil {
 		return result, nil
 	}
+	if key == "" {
+		return linked_publish(ctx, l, object, key)
+	}
+	name := l.user.UID + "\x00" + l.id + "\x00" + key
+	linked_flight.Lock()
+	if call, ok := linked_flight.calls[name]; ok {
+		call.waiting++
+		linked_flight.Unlock()
+		select {
+		case <-call.done:
+			return call.result, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &linked_call{done: make(chan struct{})}
+	linked_flight.calls[name] = call
+	linked_flight.Unlock()
+	defer func() {
+		linked_flight.Lock()
+		delete(linked_flight.calls, name)
+		linked_flight.Unlock()
+		close(call.done)
+	}()
+	// Answered by a create that ended between the look above and this turn.
+	if result := l.remembered(key); result != nil {
+		call.result = result
+		return result, nil
+	}
+	call.result, call.err = linked_publish(ctx, l, object, key)
+	return call.result, call.err
+}
+
+// linked_publish publishes an object through the account's network, and keeps
+// the answer under its key.
+func linked_publish(ctx context.Context, l *linked, object map[string]any, key string) (map[string]any, error) {
 	var result map[string]any
 	var err error
 	switch l.kind {

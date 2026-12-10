@@ -892,18 +892,18 @@ func TestShellTokenCarriesTheFramesDomainRoute(t *testing.T) {
 		_ = json.Unmarshal(recorder.Body.Bytes(), &answer)
 		return answer
 	}
-	routed := token(`{"app":"feed","path":"/feed/post"}`)
+	routed := token(`{"app":"feed","address":"/feed/post"}`)
 	if domain, _ := routed["domain"].(map[string]any); domain["method"] != "app" {
 		t.Errorf("THE POINT: a frame at the routed /feed/post was told domain %v", routed["domain"])
 	}
-	plain := token(`{"app":"bearertest","path":"/bearertest/"}`)
+	plain := token(`{"app":"bearertest","address":"/bearertest/"}`)
 	if domain, found := plain["domain"]; !found || domain != nil {
 		t.Errorf("THE POINT: a frame at /bearertest/, which no route serves, was told domain %v (present %t)", domain, found)
 	}
 	// The path is read as a request's target is: escaped, so a percent sign
 	// and an encoded slash stay in their segments, and a path beginning //
 	// names no host.
-	escaped := token(`{"app":"feed","path":"/feed/100%25"}`)
+	escaped := token(`{"app":"feed","address":"/feed/100%25"}`)
 	if domain, _ := escaped["domain"].(map[string]any); domain["method"] != "app" {
 		t.Errorf("a frame at the routed /feed/100%%25 was told domain %v", escaped["domain"])
 	}
@@ -911,13 +911,18 @@ func TestShellTokenCarriesTheFramesDomainRoute(t *testing.T) {
 	// route's: the token is the app's the frame was stamped for, which here
 	// is one that exists, so that an answer carries a domain to judge.
 	for _, path := range []string{"/feed%2Fpost", "//elsewhere/feed/post"} {
-		answer := token(`{"app":"bearertest","path":"` + path + `"}`)
+		answer := token(`{"app":"bearertest","address":"` + path + `"}`)
 		if domain, found := answer["domain"]; !found || domain != nil {
 			t.Errorf("THE POINT: a frame at %s, which the /feed route does not serve, was told domain %v (present %t)", path, domain, found)
 		}
 	}
 	if _, found := token(`{"app":"bearertest"}`)["domain"]; found {
 		t.Error("a shell naming no address was told a domain")
+	}
+	// The frame's decoded path is not read: it cannot tell an encoded slash
+	// from a separator, so a shell naming only that is told no domain.
+	if domain, found := token(`{"app":"feed","path":"/feed/post"}`)["domain"]; found {
+		t.Errorf("a shell naming only the decoded /feed/post was told domain %v", domain)
 	}
 }
 
@@ -1282,17 +1287,31 @@ func TestShellTokenFollowsATwoSegmentRoute(t *testing.T) {
 	}
 
 	for _, path := range []string{"/feeds/x", "/feeds/x/post"} {
-		if code, answer := token(`{"app":"feeds","path":"` + path + `"}`); code != http.StatusOK || answer["app"] != nested.id {
+		if code, answer := token(`{"app":"feeds","address":"` + path + `"}`); code != http.StatusOK || answer["app"] != nested.id {
 			t.Errorf("THE POINT: a token for the frame at %s, under the nested route: %d %v, want %s's", path, code, answer["app"], nested.id)
 		}
 	}
 	// Controls: beside the nested route the root route's target serves the
-	// page, and a shell that names no path is answered by the segment.
-	if code, answer := token(`{"app":"feeds","path":"/feeds/y"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+	// page, and a shell that names no address is answered by the segment.
+	if code, answer := token(`{"app":"feeds","address":"/feeds/y"}`); code != http.StatusOK || answer["app"] != "bearertest" {
 		t.Errorf("a token for the frame at /feeds/y: %d %v, want bearertest's", code, answer["app"])
 	}
 	if code, answer := token(`{"app":"feeds"}`); code != http.StatusOK || answer["app"] != "bearertest" {
 		t.Errorf("a token asked for by the segment alone: %d %v, want bearertest's", code, answer["app"])
+	}
+	// The decoded path cannot tell an encoded slash from a separator: the page
+	// at /feeds%2Fx/post is the root route's, and its decoded path
+	// /feeds/x/post would mint it the nested route's token. It is not read,
+	// so the token is answered on the segment.
+	if code, answer := token(`{"app":"feeds%2Fx","path":"/feeds/x/post"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+		t.Errorf("THE POINT: a token for the frame at /feeds%%2Fx/post asked by its decoded path: %d %v, want bearertest's", code, answer["app"])
+	}
+	// An address that cannot be read is refused, not answered on the segment,
+	// which would mint the token for whatever a route there serves.
+	for _, address := range []string{"feeds/x", "/feeds/%zz", "/" + strings.Repeat("a", shell_address_maximum)} {
+		if code, answer := token(`{"app":"feeds","address":"` + address + `"}`); code != http.StatusBadRequest {
+			t.Errorf("THE POINT: a token for the unreadable address %.40q: %d %v, want a refusal", address, code, answer["app"])
+		}
 	}
 }
 

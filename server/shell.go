@@ -326,24 +326,33 @@ func web_shell_token(c *gin.Context) {
 	var input struct {
 		App     string `json:"app"`
 		Service string `json:"service"`
-		// Path is the frame's own address, for the domain route that serves
-		// it (shell_domain).
-		Path string `json:"path"`
+		// Address is the frame's own address as the browser escapes it: the
+		// token is minted for the app whose page it is, and the domain route
+		// serving it is answered (shell_domain).
+		Address string `json:"address"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		respond_error(c, http.StatusBadRequest, "app_required", "errors.app_required", nil)
 		return
 	}
 
-	// The frame's address, as the browser escapes it, parsed as net/http
-	// parses a request's target, keeping its escaping for the segments
-	// routing reads: a path beginning // is a path, not a host. A shell that
-	// names none leaves only the app's segment to resolve.
+	// The frame's address, parsed as net/http parses a request's target,
+	// keeping its escaping for the segments routing reads: a path beginning
+	// // is a path, not a host. One the shell names and that cannot be read
+	// is refused rather than passed over, since the segment alone would mint
+	// the token for whatever app a route at that segment serves.
 	var address *url.URL
-	if strings.HasPrefix(input.Path, "/") && len(input.Path) <= shell_path_maximum {
-		if parsed, err := url.ParseRequestURI(input.Path); err == nil {
-			address = parsed
+	if input.Address != "" {
+		if !strings.HasPrefix(input.Address, "/") || len(input.Address) > shell_address_maximum {
+			respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+			return
 		}
+		parsed, err := url.ParseRequestURI(input.Address)
+		if err != nil {
+			respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+			return
+		}
+		address = parsed
 	}
 
 	var a *App
@@ -362,7 +371,8 @@ func web_shell_token(c *gin.Context) {
 		// is minted for it: minted for the app the segment named, the root
 		// app's at /, it was one app's token in another app's page. The route
 		// is matched on the frame's whole address where the shell names it,
-		// since a route may cover a longer path than the first segment.
+		// since a route may cover a longer path than the first segment; a
+		// client naming none is answered on the segment.
 		route := address
 		if route == nil {
 			route = &url.URL{Path: "/" + input.App}
@@ -407,21 +417,17 @@ func web_shell_token(c *gin.Context) {
 	// The domain route serving the frame's own address, null where none does,
 	// for a shell that names it: per frame, so a shell loaded on a routed
 	// subpath stops telling the frames it later shows elsewhere on the host
-	// that they are routed. A shell that names no path gets no key, and keeps
-	// the one /_/shell resolved.
-	if strings.HasPrefix(input.Path, "/") && len(input.Path) <= shell_path_maximum {
-		var domain gin.H
-		if address != nil {
-			domain = shell_domain(c.Request.Host, address)
-		}
-		result["domain"] = domain
+	// that they are routed. A shell that names no address gets no key, and
+	// keeps the one /_/shell resolved.
+	if address != nil {
+		result["domain"] = shell_domain(c.Request.Host, address)
 	}
 	c.JSON(http.StatusOK, result)
 }
 
-// shell_path_maximum bounds the frame address /_/token resolves a domain
-// route for.
-const shell_path_maximum = 4096
+// shell_address_maximum bounds the frame address /_/token resolves a token's
+// app and a domain route for.
+const shell_address_maximum = 4096
 
 // shell_domain is the domain route a page at path on host is served by, as a
 // frame's init carries it - its method, and for an entity route the entity's

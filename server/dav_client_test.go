@@ -769,6 +769,75 @@ func TestDavClientAsksForTheHrefAsListed(t *testing.T) {
 	}
 }
 
+// TestDavClientKeepsAnEscapedSlashInItsSegment: an href holding "%2F" beside
+// a "|", which Go re-escapes into a separator, names one object wherever the
+// client takes it: in a listing, in a write or delete, and in a redirect.
+func TestDavClientKeepsAnEscapedSlashInItsSegment(t *testing.T) {
+	private_endpoints_allowed(t)
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "PROPFIND":
+			w.WriteHeader(http.StatusMultiStatus)
+			w.Write([]byte(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">` +
+				`<D:response><D:href>/cal/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+				`<D:response><D:href>/cal/plain.ics</D:href><D:propstat><D:prop><D:getetag>"p"</D:getetag><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+				`<D:response><D:href>/cal/a|b%2Fc.ics</D:href><D:propstat><D:prop><D:getetag>"s"</D:getetag><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>` +
+				`</D:multistatus>`))
+		case strings.HasPrefix(r.RequestURI, "/old"):
+			w.Header().Set("Location", "/cal/a|b%2Fc.ics")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		default:
+			asked = append(asked, r.Method+" "+r.RequestURI)
+			w.Header().Set("ETag", `"e"`)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(server.URL+"/cal/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	ctx := context.Background()
+
+	listed, err := client.list(ctx, server.URL+"/cal/")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	hrefs := map[string]string{}
+	for _, o := range listed {
+		hrefs[o.Etag] = o.Href
+	}
+	if hrefs[`"p"`] != server.URL+"/cal/plain.ics" {
+		t.Fatalf("CONTROL: the listing = %v, want the plain href", listed)
+	}
+	if hrefs[`"s"`] != server.URL+"/cal/a%7Cb%2Fc.ics" {
+		t.Errorf("THE POINT: the listing = %v, want the escaped slash kept in its segment", listed)
+	}
+
+	for _, href := range []string{server.URL + "/cal/plain.ics", server.URL + "/cal/a|b%2Fc.ics", server.URL + "/old|x%2Fy.ics"} {
+		if _, err := client.put(ctx, href, dav_test_event, ""); err != nil {
+			t.Fatalf("put %s: %v", href, err)
+		}
+	}
+	if err := client.delete(ctx, server.URL+"/cal/a|b%2Fc.ics", ""); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	want := []string{"PUT /cal/plain.ics", "PUT /cal/a%7Cb%2Fc.ics", "PUT /cal/a%7Cb%2Fc.ics", "DELETE /cal/a%7Cb%2Fc.ics"}
+	if len(asked) != len(want) || asked[0] != want[0] {
+		t.Fatalf("CONTROL: the requests = %v, want %v", asked, want)
+	}
+	if asked[1] != want[1] {
+		t.Errorf("THE POINT: a write asked for %q, want %q", asked[1], want[1])
+	}
+	if asked[2] != want[2] {
+		t.Errorf("THE POINT: a redirected write asked for %q, want %q", asked[2], want[2])
+	}
+	if asked[3] != want[3] {
+		t.Errorf("THE POINT: a delete asked for %q, want %q", asked[3], want[3])
+	}
+}
+
 // TestDavClientNeedsAGrant: a Google account without the calendar grant has
 // nothing to sync with, and answers unauthorised before any request.
 func TestDavClientNeedsAGrant(t *testing.T) {

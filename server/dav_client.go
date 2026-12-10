@@ -383,11 +383,22 @@ func (c *dav_client) permits(ctx context.Context, u *url.URL, redirected bool, s
 
 // dav_client_resolve makes an href absolute against the URL it came from.
 func dav_client_resolve(from *url.URL, href string) string {
-	ref, err := url.Parse(strings.TrimSpace(href))
+	resolved, err := dav_client_reference(from, href)
 	if err != nil {
 		return ""
 	}
-	return from.ResolveReference(ref).String()
+	return resolved.String()
+}
+
+// dav_client_reference resolves an href against the URL it came from, both
+// paths held as their senders escaped them (url_kept), so a "%2F" the server
+// put inside a segment stays there rather than becoming a separator.
+func dav_client_reference(from *url.URL, href string) (*url.URL, error) {
+	ref, err := url.Parse(strings.TrimSpace(href))
+	if err != nil {
+		return nil, err
+	}
+	return url_kept(from).ResolveReference(url_kept(ref)), nil
 }
 
 // dav_client_same reports whether two hrefs name one resource, ignoring a trailing slash.
@@ -409,6 +420,7 @@ func (c *dav_client) request(ctx context.Context, method string, target string, 
 	if err != nil {
 		return 0, nil, nil, nil, dav_client_fail("transport", 0)
 	}
+	current = url_kept(current)
 	secure := false
 	for hop := 0; ; hop++ {
 		current = c.upgrade(current)
@@ -433,7 +445,7 @@ func (c *dav_client) request(ctx context.Context, method string, target string, 
 			return 0, nil, nil, nil, dav_client_fail("transport", 0)
 		}
 		if response.StatusCode >= 300 && response.StatusCode < 400 && response.Header.Get("Location") != "" && hop < dav_client_hops {
-			next, err := current.Parse(response.Header.Get("Location"))
+			next, err := dav_client_reference(current, response.Header.Get("Location"))
 			io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 			response.Body.Close()
 			if err != nil {

@@ -715,6 +715,38 @@ func url_escaped(address *url.URL) string {
 	return address.EscapedPath()
 }
 
+// url_kept is the URL with its path held as its sender escaped it
+// (url_escaped), every byte Go will not keep in an escaped path ("|", "^",
+// "{", a space, non-ASCII) percent-encoded, so EscapedPath() answers it and
+// String(), ResolveReference and every request Go builds from the URL keep its
+// "%2F" inside the segment it was in.
+func url_kept(address *url.URL) *url.URL {
+	escaped := url_escaped(address)
+	var path strings.Builder
+	for i := 0; i < len(escaped); i++ {
+		c := escaped[i]
+		if c == '%' || url_path_byte(c) {
+			path.WriteByte(c)
+		} else {
+			fmt.Fprintf(&path, "%%%02X", c)
+		}
+	}
+	kept := *address
+	kept.RawPath = path.String()
+	return &kept
+}
+
+// url_path_byte reports whether Go keeps a byte as it is in an escaped path:
+// the unreserved characters, the sub-delimiters, ":", "@", "/" and the
+// brackets.
+func url_path_byte(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return true
+	}
+	return strings.IndexByte("-._~!$&'()*+,;=:@[]/", c) >= 0
+}
+
 // request_target is the target a request travelled with, path and query: as
 // its sender wrote it for a request this server received, and as Go's
 // transport writes it for one this server sends (which builds no opaque URL).

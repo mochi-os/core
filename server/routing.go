@@ -1575,6 +1575,23 @@ var (
 	xmpp_heard_lock sync.Mutex
 )
 
+// xmpp_presence_forget drops what was kept of a hosted account's presence as
+// it goes: what Mochi's own sessions last showed on it, what it heard of its
+// contacts and what the apps were told of each.
+func xmpp_presence_forget(account string) {
+	xmpp_shown_lock.Lock()
+	delete(xmpp_shown, account)
+	xmpp_shown_lock.Unlock()
+	xmpp_heard_lock.Lock()
+	delete(xmpp_heard, account)
+	for key := range xmpp_told {
+		if strings.HasPrefix(key, account+" ") {
+			delete(xmpp_told, key)
+		}
+	}
+	xmpp_heard_lock.Unlock()
+}
+
 // xmpp_contact_presence keeps a contact's presence on one resource and tells
 // the apps the contact's presence over all of them where it changed: the
 // most present, online over busy over away.

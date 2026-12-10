@@ -466,8 +466,10 @@ func xrpc_create_session(c *gin.Context) {
 
 // xrpc_refresh_session renews an old-style session by its refresh token:
 // the old tokens end. An account taken down renews none, and its sessions
-// wait for it to be restored; so do a quiet user's, closing or being
-// restored, refused as one never given, until they are not quiet.
+// wait for it to be restored; so do a quiet user's, closing, being restored
+// or suspended, refused as one never given, until they are not quiet. The
+// refresh token lasts so long unused (token_idle), the time a suspension
+// holds it not counted (tokens_restart).
 func xrpc_refresh_session(c *gin.Context) {
 	_, raw := xrpc_bearer(c)
 	// A session of an account reached elsewhere is refused as one never
@@ -477,8 +479,10 @@ func xrpc_refresh_session(c *gin.Context) {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
+	// user_by_uid answers no one for a suspended user, who is kept as a
+	// user gone is not.
 	user := user_by_uid(t.User)
-	if user_quiet(user) {
+	if user_quiet(user) || user == nil && user_suspended(t.User) {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
@@ -490,8 +494,9 @@ func xrpc_refresh_session(c *gin.Context) {
 		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
 		return
 	}
+	idle := token_idle(t.Hash, t.Created)
 	token_delete(t.Hash)
-	if row == nil || now()-t.Created > xrpc_refresh_lifetime {
+	if row == nil || idle > xrpc_refresh_lifetime {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}

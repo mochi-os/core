@@ -1656,9 +1656,8 @@ func (c *xmpp_client) enter(ctx context.Context, only map[string]bool) map[strin
 	}
 	for room, entry := range kept {
 		if _, found := nicks[room]; !found {
-			nick, _ := entry["nick"].(string)
 			name, _ := entry["name"].(string)
-			names[room], nicks[room] = name, nick
+			names[room], nicks[room] = name, ""
 		}
 	}
 	failed := map[string]bool{}
@@ -1671,14 +1670,15 @@ func (c *xmpp_client) enter(ctx context.Context, only map[string]bool) map[strin
 				continue
 			}
 		}
-		if nick == "" {
-			nick = c.address.Localpart()
-		}
+		// The nick the room was last joined under goes first, then the name
+		// it was taken from (xmpp_nicks).
 		var since int64
+		last := ""
 		if entry := kept[room]; entry != nil {
 			since = as_int64(entry["seen"])
+			last, _ = entry["nick"].(string)
 		}
-		nick, err := c.seat(ctx, room, nick, since)
+		nick, err := c.seat(ctx, room, xmpp_nicks(last, c.address.Localpart(), nick), since)
 		if err != nil {
 			debug("XMPP account %s: room %s not joined: %v", c.l.id, room, err)
 			if xmpp_passing(err) && ctx.Err() == nil {
@@ -1873,7 +1873,7 @@ func (c *xmpp_client) room_join(ctx context.Context, address string) (string, st
 	if name == "" {
 		name = room.Localpart()
 	}
-	nick, err := c.seat(ctx, room.String(), c.address.Localpart(), 0)
+	nick, err := c.seat(ctx, room.String(), xmpp_nicks("", c.address.Localpart(), ""), 0)
 	if err != nil {
 		return "", "", err
 	}
@@ -1882,12 +1882,11 @@ func (c *xmpp_client) room_join(ctx context.Context, address string) (string, st
 	return room.String(), name, nil
 }
 
-// seat joins a room under a nickname, or under it with a number after it
-// where someone there already goes by it (xmpp_nicks), and answers the one it
-// took.
-func (c *xmpp_client) seat(ctx context.Context, room string, nick string, since int64) (string, error) {
+// seat joins a room under the first of the nicknames given that no one there
+// already goes by (xmpp_nicks), and answers the one it took.
+func (c *xmpp_client) seat(ctx context.Context, room string, nicks []string, since int64) (string, error) {
 	var err error
-	for _, candidate := range xmpp_nicks(nick) {
+	for _, candidate := range nicks {
 		if err = c.join(ctx, room, candidate, since); !xmpp_taken(err) {
 			return candidate, err
 		}

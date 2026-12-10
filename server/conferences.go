@@ -412,9 +412,13 @@ func (c *conference) role(affiliation string) string {
 // conference_open makes a room an account of this server's joins where none
 // is: locked until its owner configures it, the account its owner. The room
 // is found by others only once it is kept and has its owner: its lock is
-// held from before it is entered among the rooms until then.
+// held from before it is entered among the rooms until then. Mochi's own
+// sessions make none: they join a room once it is there (xmpp_room_join,
+// xmpp_room_create), and a room they keep that is not there ended while they
+// were not in it to hear it end (xmpp_room_heard), which joining it again,
+// or showing it their presence, would make anew.
 func conference_open(address string, by jid.JID) *conference {
-	if xmpp_account_of(by.Bare()) == nil {
+	if by.Resourcepart() == xmpp_mochi_resource || xmpp_account_of(by.Bare()) == nil {
 		return nil
 	}
 	room, err := jid.Parse(address)
@@ -1598,7 +1602,15 @@ func (c *conference) form() string {
 	return text + `</x>`
 }
 
-// destroy ends the room: everyone in it is told, and it goes.
+// conference_endings are the rooms ended whose accounts here are being let go
+// of them (xmpp_room_ended), for a test to wait on.
+var conference_endings sync.WaitGroup
+
+// destroy ends the room: everyone in it is told, and it goes, from every
+// account here that kept or bookmarked it too (xmpp_room_ended), apart from
+// the caller's hold of the room, as that goes over every account. A room that
+// does not persist and goes once empty (forget) has not ended so: a client
+// that bookmarked it makes it again by joining, as it is meant to.
 func (c *conference) destroy(reason string, out *conference_outbox) {
 	for _, o := range c.sorted() {
 		for session := range o.sessions {
@@ -1613,6 +1625,14 @@ func (c *conference) destroy(reason string, out *conference_outbox) {
 	c.occupants = map[string]*conference_occupant{}
 	c.config.persistent = false
 	c.forget()
+	address := c.address
+	xmpp_running.Add(1)
+	conference_endings.Add(1)
+	go func() {
+		defer xmpp_running.Done()
+		defer conference_endings.Done()
+		xmpp_room_ended(address)
+	}()
 }
 
 // === Affiliations and roles ===

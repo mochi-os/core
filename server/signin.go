@@ -382,6 +382,18 @@ func signin_fail(c *gin.Context, status int, code string, description string) {
 	c.JSON(status, map[string]any{"error": code, "error_description": description})
 }
 
+// signin_unavailable answers that the server cannot answer the request now,
+// and when to ask again, in seconds.
+func signin_unavailable(c *gin.Context, retry int64, description string) {
+	c.Header("Retry-After", strconv.FormatInt(retry, 10))
+	signin_fail(c, http.StatusServiceUnavailable, "temporarily_unavailable", description)
+}
+
+// signin_waiting is how long a client is asked to wait before it refreshes
+// again the sign-in of a user suspended or being restored, as the Matrix
+// client interface asks a restored user's client to (clients_authenticate).
+const signin_waiting = 60
+
 // === Clients ===
 
 // client_registered reads a client registered through an issuer by id: one
@@ -1142,8 +1154,7 @@ func signin_proof(c *gin.Context, token string, required bool) (string, bool) {
 		return "", false
 	}
 	if !room {
-		c.Header("Retry-After", strconv.FormatInt(signin_proof_window-now()%signin_proof_window, 10))
-		signin_fail(c, http.StatusServiceUnavailable, "temporarily_unavailable", "too many proofs in this window")
+		signin_unavailable(c, signin_proof_window-now()%signin_proof_window, "too many proofs in this window")
 		return "", false
 	}
 	return thumbprint, true
@@ -1836,7 +1847,9 @@ func signin_issue(c *gin.Context, cl *signin_client, user *User, account string,
 // The old tokens end. The new ones hold only the scopes the client may still
 // ask for (signin_scope_allowed), so a sign-in made before a client was held
 // to its scopes, or by a client whose document has narrowed since, keeps no
-// more than it may now ask for.
+// more than it may now ask for. One whose user cannot take it now is refused
+// and kept (signin_held) before its life is judged, which the time a
+// suspension holds it does not count toward (tokens_restart).
 func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 	// A token with no refresh token keeps none, but rows kept before kept
 	// the empty one's hash: an empty refresh token refreshes nothing.
@@ -1852,17 +1865,17 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token is unknown or another client's")
 		return
 	}
-	used := token_useds(t.User)[t.Hash]
-	if used == 0 {
-		used = t.Created
-	}
-	if now()-used > signin_refresh_lifetime {
-		token_delete(t.Hash)
-		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token has expired")
-		return
-	}
+	// Nothing of the user is told to a request without the token's key.
 	if t.JKT != "" && t.JKT != key {
 		signin_fail(c, http.StatusBadRequest, "invalid_dpop_proof", "the proof is not by the token's key")
+		return
+	}
+	if signin_held(c, &t) {
+		return
+	}
+	if token_idle(t.Hash, t.Created) > signin_refresh_lifetime {
+		token_delete(t.Hash)
+		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token has expired")
 		return
 	}
 	user := user_by_uid(t.User)
@@ -1895,6 +1908,31 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 	signin_issue(c, cl, user, t.Account, strings.Join(kept, " "), t.JKT, t.Device)
 }
 
+// signin_held refuses the refresh of a sign-in whose user cannot take it now,
+// keeping it, and answers whether it did. One suspended, or whose files a
+// restore is replacing, is asked to come back (signin_unavailable), as every
+// other way in asks them: the suspension is lifted, the restore finishes. A
+// closing user's goes as their network has a closing user's client go: a
+// Matrix client renews, as the client interface keeps a closing user signed
+// in (clients_closing_allowed), and a Bluesky app is refused as the app of an
+// account taken down is (signin_down), as nothing of a closing user goes out
+// to the network (xrpc_authorize).
+func signin_held(c *gin.Context, t *Token) bool {
+	var u User
+	if !db_open("db/users.db").scan(&u, "select status, suspended from users where uid=?", t.User) {
+		return false
+	}
+	switch {
+	case u.Suspended || user_pending(&u):
+		signin_unavailable(c, signin_waiting, "the account is suspended or being restored")
+	case u.Status == "closing" && t.Network != "matrix":
+		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account is closing")
+	default:
+		return false
+	}
+	return true
+}
+
 // signin_token_client answers a client's own token, for the calls a Mastodon
 // app makes before any user signs in: a token of the client alone, bound to
 // no account, which the engines take for the public reads only.
@@ -1922,8 +1960,10 @@ func signin_token_client(c *gin.Context, cl *signin_client) {
 }
 
 // signin_revoke ends a token: an access or a refresh token of the client,
-// for an account reached where the request arrived (signin_arrived).
-// Answers 200 whatever happened, as the protocol asks.
+// for an account reached where the request arrived (signin_arrived). A
+// Matrix client's sign-in is its device's session, which ends whole, as
+// signing out ends it (clients_revoke). Answers 200 whatever happened, as the
+// protocol asks.
 func signin_revoke(c *gin.Context) {
 	cl := client_authenticate(c)
 	if cl == nil {
@@ -1931,8 +1971,10 @@ func signin_revoke(c *gin.Context) {
 	}
 	hash := token_hash(c.PostForm("token"))
 	db := db_open("db/users.db")
-	if row, _ := db.row("select hash, user, account from tokens where (hash=? or refresh=?) and kind=? and client=?", hash, hash, token_signin, cl.ID); row != nil && signin_token_arrived(c, row_string(row, "user"), row_string(row, "account")) {
-		token_delete(row_string(row, "hash"))
+	if row, _ := db.row("select hash, user, account, device from tokens where (hash=? or refresh=?) and kind=? and client=?", hash, hash, token_signin, cl.ID); row != nil && signin_token_arrived(c, row_string(row, "user"), row_string(row, "account")) {
+		if !clients_revoke(row_string(row, "user"), row_string(row, "account"), row_string(row, "device")) {
+			token_delete(row_string(row, "hash"))
+		}
 	}
 	db_open("db/networks.db").exec("delete from tokens where hash=? and client=?", hash, cl.ID)
 	c.JSON(http.StatusOK, map[string]any{})

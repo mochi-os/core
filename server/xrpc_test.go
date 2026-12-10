@@ -1958,6 +1958,64 @@ func TestXrpcQuietUserWritesNothing(t *testing.T) {
 	}
 }
 
+// TestXrpcSuspendedSessionKept: a Bluesky app's session of a suspended user
+// is refused renewal as one never given, and kept, for the app to go on with
+// once the suspension is lifted: a suspension longer than the refresh token
+// lasts unused counts nothing toward it, at the renewal or in the sweep. An
+// active user's session rested as long is ended.
+func TestXrpcSuspendedSessionKept(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	users, sessions := db_open("db/users.db"), db_open("db/sessions.db")
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, alice.UID)
+		xmpp_shown_lock.Unlock()
+	})
+	kept := func(refresh string) bool {
+		found, _ := users.exists("select 1 from tokens where refresh=?", token_hash(refresh))
+		return found
+	}
+	renew := func(refresh string) *httptest.ResponseRecorder {
+		t.Helper()
+		w, _ := xrpc_call(t, "POST", "com.atproto.server.refreshSession", refresh, nil, nil)
+		return w
+	}
+	long := now() - xrpc_refresh_lifetime - 86400
+	age := func(access string) {
+		users.exec("update tokens set created=?, expires=? where hash=?", long, long+xrpc_access_lifetime, token_hash(access))
+		sessions.exec("update accesses set used=? where hash=?", long, token_hash(access))
+	}
+	access, refresh := xrpc_signin(t, alice)
+
+	user_suspend(alice.UID)
+	here, absent := renew(refresh), renew("mochi-"+uid())
+	if here.Code == http.StatusOK || here.Code != absent.Code || here.Body.String() != absent.Body.String() || !kept(refresh) {
+		t.Errorf("THE POINT: a suspended user's app renewed = %d %s, a token never given = %d %s, kept %v", here.Code, here.Body.String(), absent.Code, absent.Body.String(), kept(refresh))
+	}
+	age(access)
+	if w := renew(refresh); w.Code == http.StatusOK || !kept(refresh) {
+		t.Errorf("THE POINT: a suspended user's session rested past its life renewed = %d, kept %v", w.Code, kept(refresh))
+	}
+	tokens_sweep()
+	if !kept(refresh) {
+		t.Error("THE POINT: the sweep ended a suspended user's session")
+	}
+	user_activate(alice.UID)
+	tokens_sweep()
+	if !kept(refresh) {
+		t.Error("THE POINT: the sweep ended a session kept through a long suspension")
+	}
+	if w := renew(refresh); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: a session kept through a long suspension did not renew once it was lifted: %d %s", w.Code, w.Body.String())
+	}
+
+	access, refresh = xrpc_signin(t, alice)
+	age(access)
+	if w := renew(refresh); w.Code == http.StatusOK || kept(refresh) {
+		t.Errorf("CONTROL: an active user's session rested past its life = %d, kept %v", w.Code, kept(refresh))
+	}
+}
+
 // TestXrpcImportActivated: an import that waited for the repository's writer
 // while the account was activated is refused under it, writing nothing.
 func TestXrpcImportActivated(t *testing.T) {

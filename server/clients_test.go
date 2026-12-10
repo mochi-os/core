@@ -476,11 +476,14 @@ func TestClientsAuthentication(t *testing.T) {
 // set, which tells a client to keep its device and its keys, and nothing of
 // the account is served. A token past its life and a refresh token are
 // answered the same, and kept, so once the suspension is lifted the same
-// devices carry on. A revoked token, and a token of a user gone, end the
-// device.
+// devices carry on, a suspension longer than a refresh token lasts unused
+// counting nothing toward it, at the refresh or in the sweep. A revoked
+// token, and a token of a user gone, end the device. A restoring user's
+// refresh token is kept, and they are asked to come back.
 func TestClientsSuspended(t *testing.T) {
 	alice, root := create_clients_test_env(t)
 	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
 	client := func(token string) *mautrix.Client {
 		cli, _ := mautrix.NewClient("http://example.com", "@alice:example.com", token)
 		return cli
@@ -519,6 +522,17 @@ func TestClientsSuspended(t *testing.T) {
 	if n := users.integer("select count(*) from tokens where refresh=?", token_hash(phone.refresh)); n != 1 {
 		t.Errorf("THE POINT: a suspended user's refresh token was not kept: %d", n)
 	}
+	// The suspension lasts longer than a refresh token lasts unused.
+	long := now() - signin_refresh_lifetime - 86400
+	users.exec("update tokens set created=?, expires=? where hash=?", long, long+signin_access_lifetime, token_hash(phone.token))
+	sessions.exec("update accesses set used=? where hash=?", long, token_hash(phone.token))
+	if status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": phone.refresh}); !locked(status, body) {
+		t.Errorf("THE POINT: a suspended user's refresh token rested past its life = %d %v", status, body)
+	}
+	tokens_sweep()
+	if n := users.integer("select count(*) from tokens where refresh=?", token_hash(phone.refresh)); n != 1 {
+		t.Errorf("THE POINT: the sweep ended a suspended user's sign-in: %d", n)
+	}
 	token_delete(token_hash(revoked.AccessToken))
 	if status, body := clients_request(t, revoked, "GET", "/_matrix/client/v3/account/whoami", nil); !ended(status, body) {
 		t.Errorf("THE POINT: a suspended user's revoked token = %d %v", status, body)
@@ -531,8 +545,35 @@ func TestClientsSuspended(t *testing.T) {
 	if _, body := clients_request(t, client(phone.token), "GET", "/_matrix/client/v3/account/whoami", nil); body["errcode"] != "M_UNKNOWN_TOKEN" || body["soft_logout"] != true {
 		t.Errorf("CONTROL: a token past its life once the suspension is lifted = %v", body)
 	}
-	if status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": phone.refresh}); status != 200 {
+	tokens_sweep()
+	if n := users.integer("select count(*) from tokens where refresh=?", token_hash(phone.refresh)); n != 1 {
+		t.Errorf("THE POINT: the sweep ended a sign-in kept through the suspension: %d", n)
+	}
+	status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": phone.refresh})
+	if status != 200 {
 		t.Errorf("THE POINT: the refresh token kept through the suspension = %d %v", status, body)
+	}
+
+	// A user whose files a restore is replacing is asked to come back, and
+	// keeps the refresh token.
+	renewed, _ := body["refresh_token"].(string)
+	users.exec("update users set status='pending-restore' where uid=?", alice.UID)
+	request := httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": renewed})))
+	response, err := clients_transport{}.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = nil
+	json.NewDecoder(response.Body).Decode(&body)
+	if response.StatusCode != 503 || body["errcode"] != "M_UNKNOWN" || response.Header.Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a restoring user's refresh = %d %v, Retry-After %q", response.StatusCode, body, response.Header.Get("Retry-After"))
+	}
+	if n := users.integer("select count(*) from tokens where refresh=?", token_hash(renewed)); n != 1 {
+		t.Errorf("THE POINT: a restoring user's refresh token was not kept: %d", n)
+	}
+	users.exec("update users set status='active' where uid=?", alice.UID)
+	if status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": renewed}); status != 200 {
+		t.Errorf("THE POINT: the refresh token kept through the restore = %d %v", status, body)
 	}
 
 	// A user gone.
@@ -540,6 +581,121 @@ func TestClientsSuspended(t *testing.T) {
 	users.exec("delete from users where uid=?", root.UID)
 	if status, body := clients_request(t, b, "GET", "/_matrix/client/v3/account/whoami", nil); !ended(status, body) {
 		t.Errorf("THE POINT: the token of a user gone = %d %v", status, body)
+	}
+}
+
+// TestClientsSuspendedLogout: a suspended user may still sign a device out,
+// with its token past its life too, and every device: their tokens and
+// pushers end at once, and their keys stay, told to no one, until the
+// suspension is lifted, when they go and the change is told. A closing
+// user's device loses its keys as it signs out. A device a user signed out
+// while suspended leaves nothing behind once the user is deleted.
+func TestClientsSuspendedLogout(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	users, networks := db_open("db/users.db"), networks_database()
+	address := "@alice:example.com"
+	device := func(name string) *mautrix.Client {
+		t.Helper()
+		cli := clients_client(t, alice, "m1", address, name)
+		networks.exec("update devices set keys=? where user=? and device=?", `{"device_id":"`+name+`"}`, address, name)
+		networks.exec("insert into onetime (user, device, id, key) values (?, ?, 'signed_curve25519:AAAA', '{}')", address, name)
+		return cli
+	}
+	keyed := func(name string) bool {
+		held, _ := networks.exists("select 1 from devices where user=? and device=? and keys!=''", address, name)
+		claimable, _ := networks.exists("select 1 from onetime where user=? and device=?", address, name)
+		return held && claimable
+	}
+	signed := func(name string) int {
+		return users.integer("select count(*) from tokens where user=? and device=?", alice.UID, name)
+	}
+	changes := func() int {
+		return networks.integer("select count(*) from changes where user=?", address)
+	}
+	logout := func(cli *mautrix.Client, path string) int {
+		t.Helper()
+		status, _ := clients_request(t, cli, "POST", "/_matrix/client/v3/"+path, nil)
+		return status
+	}
+	tablet, phone, desk := device("TABLET"), device("PHONE"), device("DESK")
+	if status, answer := clients_request(t, tablet, "POST", "/_matrix/client/v3/pushers/set", map[string]any{"kind": "http", "app_id": "org.example.app", "pushkey": "tablet-key", "data": map[string]any{"url": "https://push.example/_matrix/push/v1/notify"}}); status != 200 {
+		t.Fatalf("pushers/set = %d %v", status, answer)
+	}
+	pushed := func() int {
+		return db_user_brief(alice, "networks").integer("select count(*) from pushers where user=?", address) + networks.integer("select count(*) from pushers where user=?", address)
+	}
+	if pushed() != 2 {
+		t.Fatalf("CONTROL: the tablet's pusher = %d", pushed())
+	}
+
+	user_suspend(alice.UID)
+	told := changes()
+	if status := logout(tablet, "logout"); status != 200 {
+		t.Errorf("THE POINT: a suspended user signing a device out = %d", status)
+	}
+	if signed("TABLET") != 0 || pushed() != 0 {
+		t.Errorf("THE POINT: the device signed out while suspended kept %d tokens and %d pushers", signed("TABLET"), pushed())
+	}
+	if !keyed("TABLET") || changes() != told {
+		t.Errorf("THE POINT: the device signed out while suspended lost its keys (%v) or was told of (%d changes, was %d)", !keyed("TABLET"), changes(), told)
+	}
+	if status, body := clients_request(t, desk, "GET", "/_matrix/client/v3/account/whoami", nil); status != 401 || body["errcode"] != "M_USER_LOCKED" {
+		t.Errorf("CONTROL: the suspended user's other device = %d %v", status, body)
+	}
+	if status := logout(&mautrix.Client{AccessToken: "mochi-" + uid()}, "logout"); status == 200 {
+		t.Error("CONTROL: a token never given signed out")
+	}
+	users.exec("update tokens set expires=? where hash=?", now()-1, token_hash(phone.AccessToken))
+	if status := logout(phone, "logout/all"); status != 200 {
+		t.Errorf("THE POINT: a suspended user signing every device out with a token past its life = %d", status)
+	}
+	if signed("PHONE") != 0 || signed("DESK") != 0 {
+		t.Errorf("THE POINT: the devices signed out while suspended kept %d and %d tokens", signed("PHONE"), signed("DESK"))
+	}
+	if !keyed("PHONE") || !keyed("DESK") || changes() != told {
+		t.Errorf("THE POINT: the devices signed out while suspended lost their keys or were told of: %v %v, %d changes, was %d", keyed("PHONE"), keyed("DESK"), changes(), told)
+	}
+
+	user_activate(alice.UID)
+	for _, name := range []string{"TABLET", "PHONE", "DESK"} {
+		if keyed(name) {
+			t.Errorf("THE POINT: %s, signed out while suspended, kept its keys once the suspension was lifted", name)
+		}
+	}
+	if changes() != told+3 {
+		t.Errorf("THE POINT: the devices signed out while suspended were told of %d times once it was lifted, want 3", changes()-told)
+	}
+	if n := db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'"); n != 0 {
+		t.Errorf("THE POINT: %d devices still wait once the suspension is lifted", n)
+	}
+
+	// A closing user's device loses its keys as it signs out.
+	laptop := device("LAPTOP")
+	users.exec("update users set status='closing' where uid=?", alice.UID)
+	if status := logout(laptop, "logout"); status != 200 || keyed("LAPTOP") {
+		t.Errorf("THE POINT: a closing user's device signed out = %d, keyed %v", status, keyed("LAPTOP"))
+	}
+	users.exec("update users set status='active' where uid=?", alice.UID)
+
+	// A user deleted while a device waits leaves nothing of it behind.
+	pad := device("PAD")
+	user_suspend(alice.UID)
+	if status := logout(pad, "logout"); status != 200 || !keyed("PAD") {
+		t.Fatalf("CONTROL: the pad signed out while suspended = %d, keyed %v", status, keyed("PAD"))
+	}
+	if n := db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'"); n != 1 {
+		t.Fatalf("CONTROL: %d devices wait, want the pad", n)
+	}
+	// The rest of core's schema, which a purge goes through.
+	db_create()
+	if _, err := user_delete(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if found, _ := networks.exists("select 1 from devices where user=? and device='PAD'", address); found {
+		t.Error("THE POINT: a deleted user's device signed out while suspended was kept")
+	}
+	if file_exists(fmt.Sprintf("%s/users/%s/user.db", data_dir, alice.UID)) {
+		t.Error("THE POINT: a deleted user's record of the devices waiting was kept")
 	}
 }
 

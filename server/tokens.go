@@ -127,13 +127,58 @@ func tokens_manager() {
 // tokens_sweep deletes the sign-ins other networks' clients have left to
 // end, through token_delete so what each holds goes with it: one with a
 // refresh token once that can renew it no more - its access token expired
-// longer ago than any refresh token lasts unused - and one without once its
-// token has expired. A sign-in that never expires is kept.
+// longer ago than any refresh token lasts unused, and it has rested that long
+// (token_idle) - and one without once its token has expired. A sign-in that
+// never expires is kept, and so is every sign-in of a suspended user, as the
+// time suspended does not count toward a refresh token's life
+// (tokens_restart).
 func tokens_sweep() {
 	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
-	rows, _ := db_open("db/users.db").rows("select hash from tokens where kind=? and expires>0 and ((refresh!='' and expires<?) or (refresh='' and expires<?))", token_signin, now()-refresh, now())
+	rows, _ := db_open("db/users.db").rows("select hash, created, refresh from tokens where kind=? and expires>0 and ((refresh!='' and expires<?) or (refresh='' and expires<?)) and user not in (select uid from users where suspended=1)", token_signin, now()-refresh, now())
 	for _, row := range rows {
+		if row_string(row, "refresh") != "" && token_idle(row_string(row, "hash"), row_int(row, "created")) <= refresh {
+			continue
+		}
 		token_delete(row_string(row, "hash"))
+	}
+}
+
+// token_idle is how long a sign-in has rested, which its refresh token lasts
+// so long unused: since it was last used (accesses), else since it was made.
+func token_idle(hash string, created int64) int64 {
+	used := token_used(hash)
+	if used == 0 {
+		used = created
+	}
+	return now() - used
+}
+
+// tokens_lapsed ends a user's sign-ins whose refresh tokens have rested past
+// their life (token_idle), as the sweep would, as the user is suspended: the
+// suspension's lifting restarts the rest (tokens_restart), which would
+// otherwise renew one that had lapsed before it.
+func tokens_lapsed(uid string) {
+	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
+	rows, _ := db_open("db/users.db").rows("select hash, created from tokens where user=? and kind=? and refresh!=''", uid, token_signin)
+	for _, row := range rows {
+		if token_idle(row_string(row, "hash"), row_int(row, "created")) > refresh {
+			token_delete(row_string(row, "hash"))
+		}
+	}
+}
+
+// tokens_restart restarts the rest of each of a user's sign-ins that a
+// refresh token renews, as their suspension is lifted: the time suspended
+// does not count toward how long the refresh token lasts unused (token_idle),
+// which every check of it reads (signin_token_refresh, clients_refresh,
+// xrpc_refresh_session, tokens_sweep). It runs before the suspension is
+// lifted, so a refresh as it is lifted finds the user suspended or the rest
+// restarted.
+func tokens_restart(uid string) {
+	rows, _ := db_open("db/users.db").rows("select hash from tokens where user=? and kind=? and refresh!=''", uid, token_signin)
+	sessions := db_open("db/sessions.db")
+	for _, row := range rows {
+		sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", row_string(row, "hash"), uid, now())
 	}
 }
 

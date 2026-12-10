@@ -2263,11 +2263,26 @@ func TestActivatingAClaimedAccountResumesNothing(t *testing.T) {
 	if found, _ := followers.exists("select 1 from followers where actor=?", bob.id); found {
 		t.Error("CONTROL: activating a closing account not yet claimed did not apply the block")
 	}
+
+	// The account is read and resumed with its closure held, as its
+	// suspension is lifted, so a claim cannot land in between and delete it
+	// as it is resumed: the hold is taken at the top of the activation and
+	// released as it returns, by no closure of its own before the resume.
+	body := function_body(t, "users.go", "func user_activate(")
+	hold := strings.Index(body, "unlock := closure_holding(id)\n\tdefer unlock()\n")
+	resume := strings.Index(body, "user_resume(user)")
+	for _, step := range []string{"user_by_uid(id)", "user_pending(user)", "restore_mark(id)", "user_resume(user)"} {
+		if at := strings.Index(body, step); hold < 0 || at < hold || strings.Contains(body[hold:max(resume, hold)], "}()") {
+			t.Errorf("THE POINT: the activation runs %s outside the user's closure held", step)
+		}
+	}
 }
 
 // Deleting a user drops the mark an activation left while they were still
 // closing, for their Mochi sessions to return to their rooms once they are
-// not quiet, which they never are now.
+// not quiet, which they never are now. Deleting a user whose restore did not
+// finish, whose hosted accounts are not ended, drops what was kept of their
+// XMPP accounts' presence, and no other account's.
 func TestUserDeleteDropsTheReturningMark(t *testing.T) {
 	suspension_env(t)
 	suspension_account(t, 'p', "u-marked", "user", "closing", now()+3600)
@@ -2292,6 +2307,49 @@ func TestUserDeleteDropsTheReturningMark(t *testing.T) {
 	xmpp_shown_lock.Unlock()
 	if left {
 		t.Error("THE POINT: a deleted user's mark to return to their rooms was kept")
+	}
+
+	suspension_account(t, 'q', "u-restoring", "user", "pending-restore", 0)
+	restoring := user_held("u-restoring")
+	if restoring == nil {
+		t.Fatal("CONTROL: the restoring user")
+	}
+	db_user_brief(restoring, "user").exec(`insert into accounts (id, type, label, identifier, data, created, verified) values ('x9', 'xmpp', '', 'restoring@example.com', '{"hosted":true,"handle":"restoring","domain":"example.com"}', 1, 1)`)
+	forget := func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_shown, "x9")
+		xmpp_shown_lock.Unlock()
+		xmpp_heard_lock.Lock()
+		delete(xmpp_heard, "x9")
+		delete(xmpp_told, "x9 carol@remote.test")
+		delete(xmpp_told, "x90 carol@remote.test")
+		xmpp_heard_lock.Unlock()
+	}
+	t.Cleanup(forget)
+	xmpp_shown_lock.Lock()
+	xmpp_shown["x9"] = "quiet"
+	xmpp_shown_lock.Unlock()
+	xmpp_heard_lock.Lock()
+	xmpp_heard["x9"] = map[string]map[string][2]string{"carol@remote.test": {"phone": {"online", ""}}}
+	xmpp_told["x9 carol@remote.test"] = "online\n"
+	xmpp_told["x90 carol@remote.test"] = "online\n"
+	xmpp_heard_lock.Unlock()
+	if _, err := user_delete("u-restoring"); err != nil {
+		t.Fatal(err)
+	}
+	xmpp_shown_lock.Lock()
+	_, shown := xmpp_shown["x9"]
+	xmpp_shown_lock.Unlock()
+	xmpp_heard_lock.Lock()
+	_, heard := xmpp_heard["x9"]
+	_, told := xmpp_told["x9 carol@remote.test"]
+	_, other := xmpp_told["x90 carol@remote.test"]
+	xmpp_heard_lock.Unlock()
+	if shown || heard || told {
+		t.Errorf("THE POINT: what was kept of a restoring user's XMPP account's presence outlived them: shown %v, heard %v, told %v", shown, heard, told)
+	}
+	if !other {
+		t.Error("what was told of another account, whose id begins with the restoring user's account's, went too")
 	}
 }
 

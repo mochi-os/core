@@ -4308,6 +4308,9 @@ func TestMatrixKeyReplace(t *testing.T) {
 	old := federation_identity_of("example.com").key
 	// Nothing in flight: a request signed with the old key and checked once
 	// it has expired is refused, and waits out a backoff before it goes again.
+	// The join tells the room's servers alice's presence on its own goroutine,
+	// so that is waited for before the queue it fills.
+	presence_settle()
 	wait(t, "the queue empty", func() bool {
 		row, _ := networks_database().row("select count(*) as n from outbox")
 		return row_int(row, "n") == 0
@@ -4369,6 +4372,67 @@ func TestMatrixKeyReplace(t *testing.T) {
 
 	if _, err := api_server_key_replace(owner, fn, sl.Tuple{sl.String("other.example")}, nil); err == nil {
 		t.Error("a domain that is not one of the server's Matrix domains was given a key")
+	}
+}
+
+// TestMatrixKeyReplaceRetires: a key whose retirement is recorded is never
+// handed to a signer again, since what it signed from that moment is refused
+// by every server checking it; and of two replacements at once, each retires
+// the key before it, so no key the domain signed with goes unpublished.
+func TestMatrixKeyReplaceRetires(t *testing.T) {
+	create_matrix_test_env(t)
+	db := networks_database()
+	for range 20 {
+		old := federation_identity_of("example.com").key
+		done := make(chan struct{})
+		var stale atomic.Int64
+		var signer sync.WaitGroup
+		signer.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				retired, _ := db.exists("select 1 from retired where domain='example.com' and key=?", string(old))
+				if retired && federation_identity_of("example.com").key == old {
+					stale.Add(1)
+				}
+			}
+		})
+		_, err := federation_key_replace("example.com")
+		close(done)
+		signer.Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := stale.Load(); n > 0 {
+			t.Fatalf("THE POINT: the key %s was handed to a signer %d times after its retirement was recorded", old, n)
+		}
+	}
+
+	for range 20 {
+		before := federation_identity_of("example.com").key
+		var made [2]gomatrixserverlib.KeyID
+		var replacing sync.WaitGroup
+		for i := range made {
+			replacing.Go(func() {
+				made[i], _ = federation_key_replace("example.com")
+			})
+		}
+		replacing.Wait()
+		current := federation_identity_of("example.com").key
+		if current != made[0] && current != made[1] {
+			t.Fatalf("the key is %s, made neither by %s nor %s", current, made[0], made[1])
+		}
+		for _, key := range []gomatrixserverlib.KeyID{before, made[0], made[1]} {
+			if key == current {
+				continue
+			}
+			if retired, _ := db.exists("select 1 from retired where domain='example.com' and key=?", string(key)); !retired {
+				t.Fatalf("THE POINT: %s was the domain's key and is neither its key now nor retired", key)
+			}
+		}
 	}
 }
 

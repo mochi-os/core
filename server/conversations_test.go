@@ -19,6 +19,7 @@ import (
 	"time"
 
 	sl "go.starlark.net/starlark"
+	"mellium.im/xmpp"
 	"nhooyr.io/websocket"
 )
 
@@ -43,19 +44,29 @@ func xml_attribute(text string, name string) string {
 // the latest still open that has sent the fake anything. Not simply the
 // latest: a link signs in once to check the password, and under load that
 // session can finish its negotiation after the account's own, and so come
-// after it, though it has already gone.
+// after it, though it has already gone. The fake keeps a session once its
+// side of the negotiation returns, which can be after the client has said it
+// is connected, so one is waited for.
 func (f *xmpp_fake) push(t *testing.T, text string) {
 	t.Helper()
-	f.lock.Lock()
-	n := len(f.sessions)
-	for i := len(f.sessions) - 1; i >= 0; i-- {
-		if f.spoke[i] && !f.ended[i] {
-			n = i + 1
-			break
+	var session *xmpp.Session
+	n := 0
+	wait(t, "a session to send on", func() bool {
+		f.lock.Lock()
+		defer f.lock.Unlock()
+		n = len(f.sessions)
+		if n == 0 {
+			return false
 		}
-	}
-	session := f.sessions[n-1]
-	f.lock.Unlock()
+		for i := len(f.sessions) - 1; i >= 0; i-- {
+			if f.spoke[i] && !f.ended[i] {
+				n = i + 1
+				break
+			}
+		}
+		session = f.sessions[n-1]
+		return true
+	})
 	xmpp_fake_log("session %d sends %s", n, xmpp_fake_summary(text))
 	// A context never cancelled: mellium watches the one a send is given,
 	// and seeing it cancelled just after the send returns, puts the
@@ -492,6 +503,57 @@ func TestXMPPLinkedRejoinNickTaken(t *testing.T) {
 	c.lock.Unlock()
 	if nick != "alice2" {
 		t.Errorf("THE POINT: the bookmarked room joined under: %q", nick)
+	}
+}
+
+// TestXMPPLinkedRejoinNickReturns: a linked account's room joined again at
+// sign-in asks first for the nick it went by there, and where someone has
+// taken that meanwhile, goes back to the name it was taken from - the
+// account's own, or its bookmark's - rather than putting a number after the
+// number.
+func TestXMPPLinkedRejoinNickReturns(t *testing.T) {
+	alice := create_linked_test_env(t)
+	kept, marked := "kept@rooms.example.org", "marked@rooms.example.org"
+	taken := map[string]bool{kept + "/alice2": true, marked + "/alicia2": true}
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		id := xml_attribute(text, "id")
+		to := xml_attribute(text, "to")
+		switch {
+		case strings.HasPrefix(text, "<iq") && strings.Contains(text, "urn:xmpp:bookmarks:1") && strings.Contains(text, `type="get"`):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:bookmarks:1"><item id="` + marked + `"><conference xmlns="urn:xmpp:bookmarks:1" name="Marked" autojoin="true"><nick>alicia</nick></conference></item></items></pubsub></iq>`}
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+		case strings.HasPrefix(text, "<presence") && strings.Contains(text, `xmlns="http://jabber.org/protocol/muc"`) && taken[to]:
+			return []string{`<presence xmlns="jabber:client" from="` + to + `" type="error"><error type="cancel"><conflict xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`}
+		case strings.HasPrefix(text, "<presence") && strings.Contains(text, `xmlns="http://jabber.org/protocol/muc"`):
+			return []string{`<presence xmlns="jabber:client" from="` + to + `"><x xmlns="http://jabber.org/protocol/muc#user"><status code="110"/></x></presence>`}
+		}
+		return nil
+	}
+	rooms := map[string]any{kept: map[string]any{"nick": "alice2", "name": "Kept"}, marked: map[string]any{"nick": "alicia2", "name": "Marked"}}
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "secret", "rooms": rooms}))
+	log := &inbound_log{}
+	log.install(t)
+	linked_start(linked_get(alice, "x1"))
+	defer linked_halted(t, alice.UID, "x1")
+	for _, room := range []string{kept, marked} {
+		log.find(t, "room", func(e map[string]any) bool { return e["conversation"] == "xmpp:"+room })
+	}
+	c, err := linked_client(&linked{user: alice, id: "x1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.lock.Lock()
+	nicks := map[string]string{kept: c.rooms[kept], marked: c.rooms[marked]}
+	c.lock.Unlock()
+	if nicks[kept] != "alice" || nicks[marked] != "alicia" {
+		t.Errorf("THE POINT: the rooms joined again under %v, want alice in %s and alicia in %s", nicks, kept, marked)
+	}
+	for _, full := range []string{kept + "/alice2", marked + "/alicia2"} {
+		if n := len(fake.heard("<presence", `to="`+full+`"`, `xmlns="http://jabber.org/protocol/muc"`)); n != 1 {
+			t.Errorf("THE POINT: the nick last gone by, %s, asked %d times, want once", full, n)
+		}
 	}
 }
 

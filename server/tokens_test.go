@@ -549,6 +549,7 @@ func TestTokensSweep(t *testing.T) {
 	renewable, _ := xrpc_signin(t, alice)
 	live, _ := xrpc_signin(t, alice)
 	users.exec("update tokens set created=?, expires=? where hash=?", now()-xrpc_refresh_lifetime-xrpc_access_lifetime-60, now()-xrpc_refresh_lifetime-60, token_hash(abandoned))
+	sessions.exec("update accesses set used=? where hash=?", now()-xrpc_refresh_lifetime-60, token_hash(abandoned))
 	users.exec("update tokens set expires=? where hash=?", now()-86400, token_hash(renewable))
 	row := func(name string, expires int64, refresh string, kind string) string {
 		hash := token_hash(name)

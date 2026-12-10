@@ -423,6 +423,54 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	return &clients_session{token: t, user: user, h: h, device: t.Device}
 }
 
+// clients_held answers the session of a suspended user's device for signing
+// it out, which a suspension leaves them (clients_logout), or nil, writing
+// nothing, for any other, which clients_authenticate answers. Its token may
+// be past its life: a suspended user's is kept for the client to renew once
+// the suspension is lifted (clients_locked), so it is still the device's. A
+// user whose files a restore is replacing is not answered, as
+// clients_authenticate asks them to come back.
+func clients_held(c *gin.Context) *clients_session {
+	raw := clients_credential(c)
+	if raw == "" {
+		return nil
+	}
+	var t Token
+	if !db_open("db/users.db").scan(&t, "select hash, user, name, scopes, created, expires, kind, client, account, network, device from tokens where hash=?", token_hash(raw)) || t.Kind != token_signin || t.Network != "matrix" || t.Device == "" || !signin_token_arrived(c, t.User, t.Account) {
+		return nil
+	}
+	json.Unmarshal([]byte(t.ScopesDB), &t.Scopes)
+	if !clients_scoped(&t) {
+		return nil
+	}
+	user := user_held(t.User)
+	if user == nil || !user.Suspended || user_pending(user) {
+		return nil
+	}
+	h := matrix_hosted_of(user, account_hosted_get(user, t.Account))
+	if h == nil {
+		return nil
+	}
+	return &clients_session{token: &t, user: user, h: h, device: t.Device}
+}
+
+// clients_logout signs the session's device out, or every device signed in
+// to its account.
+func clients_logout(c *gin.Context, s *clients_session, all bool) {
+	devices := []string{s.device}
+	if all {
+		devices = nil
+		rows, _ := db_open("db/users.db").rows("select device from tokens where user=? and account=? and kind=? and network='matrix'", s.user.UID, s.h.id, token_signin)
+		for _, row := range rows {
+			devices = append(devices, row_string(row, "device"))
+		}
+	}
+	for _, device := range devices {
+		clients_device_delete(s, device)
+	}
+	c.JSON(http.StatusOK, map[string]any{})
+}
+
 // === Routing ===
 
 // clients_route answers one request of a Matrix client.
@@ -638,6 +686,14 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 		clients_profile_get(c, domain, taken[0], taken[1])
 		return
 	}
+	// A suspended user may still sign their devices out, which
+	// clients_authenticate refuses them (clients_held).
+	if route == "POST logout" || route == "POST logout/all" {
+		if s := clients_held(c); s != nil {
+			clients_logout(c, s, route == "POST logout/all")
+			return
+		}
+	}
 	s := clients_authenticate(c)
 	if s == nil {
 		return
@@ -656,16 +712,8 @@ func clients_dispatch(c *gin.Context, domain spec.ServerName, parts []string) {
 	case "GET account/whoami":
 		c.JSON(http.StatusOK, map[string]any{"user_id": s.h.address, "device_id": s.device, "is_guest": false})
 		return
-	case "POST logout":
-		clients_device_delete(s, s.device)
-		c.JSON(http.StatusOK, map[string]any{})
-		return
-	case "POST logout/all":
-		rows, _ := db_open("db/users.db").rows("select device from tokens where user=? and account=? and kind=? and network='matrix'", s.user.UID, s.h.id, token_signin)
-		for _, row := range rows {
-			clients_device_delete(s, row_string(row, "device"))
-		}
-		c.JSON(http.StatusOK, map[string]any{})
+	case "POST logout", "POST logout/all":
+		clients_logout(c, s, route == "POST logout/all")
 		return
 	case "GET capabilities":
 		clients_capabilities(c)
@@ -1083,7 +1131,9 @@ func clients_register_available(c *gin.Context, domain spec.ServerName) {
 }
 
 // clients_refresh renews a token a device signed in for the old way, by its
-// refresh token: the old tokens end, and the device keeps its id.
+// refresh token: the old tokens end, and the device keeps its id. The refresh
+// token lasts so long unused (token_idle), the time a suspension holds it not
+// counted (tokens_restart).
 func clients_refresh(c *gin.Context) {
 	var body struct {
 		Refresh string `json:"refresh_token"`
@@ -1098,18 +1148,20 @@ func clients_refresh(c *gin.Context) {
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
 		return
 	}
-	used := token_useds(t.User)[t.Hash]
-	if used == 0 {
-		used = t.Created
-	}
 	// A suspended user's sign-in is kept, and renews once the suspension is
-	// lifted (clients_locked).
+	// lifted (clients_locked); so does that of a user whose files a restore
+	// is replacing, asked to come back as clients_authenticate asks them.
 	user := user_by_uid(t.User)
 	if user == nil && user_suspended(t.User) {
 		clients_locked(c)
 		return
 	}
-	if now()-used > signin_refresh_lifetime || user == nil || account_hosted_get(user, t.Account) == nil {
+	if user_pending(user) {
+		c.Header("Retry-After", "60")
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account is being restored")
+		return
+	}
+	if token_idle(t.Hash, t.Created) > signin_refresh_lifetime || user == nil || account_hosted_get(user, t.Account) == nil {
 		token_delete(t.Hash)
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "The refresh token has expired")
 		return
@@ -1257,7 +1309,10 @@ func encryption_device_of(user *User, account string) string {
 }
 
 // clients_device_delete signs a device of the account out: its tokens end,
-// its keys go and its pushers with them. Mochi's own device is refused.
+// its keys go and its pushers with them. Mochi's own device is refused. A
+// suspended user's device keeps its keys until the suspension is lifted
+// (clients_departing), as nothing changes of a suspended user for those who
+// share a room with them.
 func clients_device_delete(s *clients_session, device string) bool {
 	if device == "" {
 		return true
@@ -1270,9 +1325,84 @@ func clients_device_delete(s *clients_session, device string) bool {
 		token_delete(row_string(row, "hash"))
 	}
 	pushers_device_forget(s, device)
+	if s.user.Suspended {
+		clients_departing(s, device)
+		return true
+	}
 	must(keyring_delete(s.h.address, device))
 	clients_wake()
 	return true
+}
+
+// clients_revoke ends the device of a sign-in to a hosted Matrix account its
+// client has revoked (signin_revoke), as signing out ends it
+// (clients_device_delete): every token of the device, its pushers and its
+// keys, a suspended user's keys once the suspension is lifted. Answers false
+// where it ends nothing - an account on another network, no device, the user
+// gone or their files being restored, the account gone, or Mochi's own
+// device - for the caller to end the token alone.
+func clients_revoke(uid string, account string, device string) bool {
+	if device == "" {
+		return false
+	}
+	user := user_held(uid)
+	if user == nil || user_pending(user) {
+		return false
+	}
+	h := matrix_hosted_of(user, account_hosted_get(user, account))
+	if h == nil {
+		return false
+	}
+	return clients_device_delete(&clients_session{user: user, h: h, device: device}, device)
+}
+
+// clients_departing records a device a suspended user signed out, whose keys
+// wait for the suspension to be lifted (clients_departed). The record is the
+// user's alone, among the internal settings of their own database, so a user
+// deleted meanwhile leaves none of it behind, and the deletion takes their
+// devices (clients_forget).
+func clients_departing(s *clients_session, device string) {
+	db := db_user(s.user, "user")
+	defer db.close()
+	if db == nil {
+		return
+	}
+	db.exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/"+s.h.id+"/"+device, json_encode(map[string]any{"account": s.h.id, "address": s.h.address, "device": device}), now())
+}
+
+// clients_departed deletes the keys of the devices a user signed out while
+// suspended (clients_departing), as the suspension is lifted, telling those
+// who share a room with them as signing out tells them. A device whose
+// account has gone since went with it (clients_forget), and its address may
+// be another account's now, so it is left alone. One whose deletion fails
+// stays recorded, for the next activation.
+func clients_departed(user *User) {
+	db := db_user(user, "user")
+	defer db.close()
+	if db == nil {
+		return
+	}
+	rows, _ := db.rows("select key, text from settings where key like 'logout/%'")
+	deleted := false
+	for _, row := range rows {
+		var departed struct {
+			Account string `json:"account"`
+			Address string `json:"address"`
+			Device  string `json:"device"`
+		}
+		json.Unmarshal([]byte(row_string(row, "text")), &departed)
+		if h := matrix_hosted_of(user, account_hosted_get(user, departed.Account)); h != nil && h.address == departed.Address && departed.Device != "" {
+			if err := keyring_delete(h.address, departed.Device); err != nil {
+				info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
+				continue
+			}
+			deleted = true
+		}
+		db.exec("delete from settings where key=?", row_string(row, "key"))
+	}
+	if deleted {
+		clients_wake()
+	}
 }
 
 // clients_key_changes answers whose devices changed between two of sync's

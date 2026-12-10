@@ -156,21 +156,33 @@ func TestUserConstructorsNeverYieldANilIdentity(t *testing.T) {
 	}
 	source := string(body)
 
-	// user_owning_entity answers what user_owner does.
-	for name, populate := range map[string]string{"func user_by_uid(": "u.Identity = u.identity()", "func user_owner(": "u.Identity, err = u.identity_read()"} {
+	function := func(name string) string {
 		start := strings.Index(source, name)
 		if start < 0 {
 			t.Errorf("%s no longer exists in users.go; the identity invariant this guard relies on cannot be checked", name)
-			continue
+			return ""
 		}
 		fn := source[start:]
 		if end := strings.Index(fn, "\n}\n"); end > 0 {
 			fn = fn[:end]
 		}
-		if !strings.Contains(fn, populate) {
+		return fn
+	}
+
+	// user_by_uid answers the user user_entering reads, which populates the
+	// identity and does not refuse its absence (a sign-in reaches an account
+	// still choosing one); user_by_uid refuses it. user_owning_entity answers
+	// what user_owner does, which both populates and refuses.
+	for name, populate := range map[string]string{"func user_entering(": "u.Identity = u.identity()", "func user_owner(": "u.Identity, err = u.identity_read()"} {
+		if fn := function(name); fn != "" && !strings.Contains(fn, populate) {
 			t.Errorf("%s no longer populates u.Identity; mochi.entity.info would treat every event handler as anonymous", name)
 		}
-		if !strings.Contains(fn, "if u.Identity == nil {") {
+	}
+	if fn := function("func user_by_uid("); fn != "" && !strings.Contains(fn, "user_entering(uid)") {
+		t.Errorf("user_by_uid no longer reads its user through user_entering, so the identity user_entering populates is not the one checked here")
+	}
+	for _, name := range []string{"func user_by_uid(", "func user_owner("} {
+		if fn := function(name); fn != "" && !strings.Contains(fn, "u.Identity == nil") {
 			t.Errorf("%s no longer refuses a user with no identity; mochi.entity.info would hide private entities from their own owner's handlers", name)
 		}
 	}

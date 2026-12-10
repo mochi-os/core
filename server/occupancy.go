@@ -25,6 +25,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -178,13 +179,44 @@ func (u xmpp_unknown) Error() string { return u.reason }
 // (xmpp_passing); a caller goes no further, as nothing of the user goes out.
 var xmpp_quieted = errors.New("the account's user is quiet")
 
-// xmpp_nicks are the nicknames an account asks a room for, in turn: its name,
-// then its name with a number after it, since a room refuses one that someone
-// there already goes by and the joiner chooses another (XEP-0045 7.2.9).
-func xmpp_nicks(name string) []string {
-	nicks := []string{name}
-	for n := 2; n <= 9; n++ {
-		nicks = append(nicks, fmt.Sprintf("%s%d", name, n))
+// xmpp_nicks are the nicknames an account asks a room for, in turn, each
+// once: the one it last went by there, where it went by one; then a name,
+// then the name with a number after it, since a room refuses one that
+// someone there already goes by and the joiner chooses another (XEP-0045
+// 7.2.9). The name is the one the last nick was taken from: the account's
+// own, else the one its bookmark of the room asks for, where the nick is
+// that name or that name with a number after it; else the nick itself. So a
+// room joined again where its nick was taken meanwhile goes back to the
+// name rather than putting a number after the number. With no last nick,
+// the name is the bookmark's, else the account's own.
+func xmpp_nicks(last string, own string, bookmark string) []string {
+	numbered := func(name string) []string {
+		nicks := []string{name}
+		for n := 2; n <= 9; n++ {
+			nicks = append(nicks, fmt.Sprintf("%s%d", name, n))
+		}
+		return nicks
+	}
+	name := own
+	switch {
+	case last == "":
+		if bookmark != "" {
+			name = bookmark
+		}
+	case slices.Contains(numbered(own), last):
+	case bookmark != "" && slices.Contains(numbered(bookmark), last):
+		name = bookmark
+	default:
+		name = last
+	}
+	var nicks []string
+	if last != "" {
+		nicks = append(nicks, last)
+	}
+	for _, nick := range numbered(name) {
+		if nick != last {
+			nicks = append(nicks, nick)
+		}
 	}
 	return nicks
 }
@@ -525,7 +557,7 @@ func xmpp_room_join(ctx context.Context, a *xmpp_account, address string) (strin
 	if !conference {
 		return "", "", xmpp_unknown{"not a room"}
 	}
-	nick, err := xmpp_room_seat(a, room, a.address.Localpart(), name, 0, true)
+	nick, err := xmpp_room_seat(a, room, xmpp_nicks("", a.address.Localpart(), ""), name, 0, true)
 	if err != nil {
 		return "", "", err
 	}
@@ -533,12 +565,11 @@ func xmpp_room_join(ctx context.Context, a *xmpp_account, address string) (strin
 	return "xmpp:" + room.String(), name, nil
 }
 
-// xmpp_room_seat enters a room under a nickname, or under it with a number
-// after it where someone there already goes by it (xmpp_nicks), and answers
-// the one it took.
-func xmpp_room_seat(a *xmpp_account, room jid.JID, nick string, name string, since int64, wait bool) (string, error) {
+// xmpp_room_seat enters a room under the first of the nicknames given that no
+// one there already goes by (xmpp_nicks), and answers the one it took.
+func xmpp_room_seat(a *xmpp_account, room jid.JID, nicks []string, name string, since int64, wait bool) (string, error) {
 	var err error
-	for _, candidate := range xmpp_nicks(nick) {
+	for _, candidate := range nicks {
 		var taken string
 		if taken, err = xmpp_room_enter(a, room, candidate, name, since, wait); !xmpp_taken(err) {
 			return taken, err
@@ -796,9 +827,11 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 		if !removed {
 			return true
 		}
-		db_user_brief(a.user, "networks").exec("delete from joined where account=? and room=?", a.id, room)
+		kept := xmpp_room_drop(a, room)
 		xmpp_bookmark_drop(a, room)
-		xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": conversation, "left": true}})
+		if kept {
+			xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": conversation, "left": true}})
+		}
 	case self:
 		if joining != nil {
 			joining.lock.Lock()
@@ -834,27 +867,91 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 
 // === Keeping the rooms ===
 
-// xmpp_room_rejoin joins a room again, asking for what came since its latest
-// message, and tells the apps what it said meanwhile; a room that will not
-// have the account is left. Nothing is joined for a user gone quiet
-// (user_quiet), read afresh, whose sessions left their rooms
+// xmpp_room_rejoin joins a room again, under the nick it went by there or
+// else the name that nick was taken from (xmpp_nicks), asking for what came
+// since its latest message, and tells the apps what it said meanwhile; a
+// room that will not have the account is left. Nothing is joined for a user
+// gone quiet (user_quiet), read afresh, whose sessions left their rooms
 // (xmpp_rooms_withdraw).
 func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 	room, err := jid.Parse(j.room)
 	if err != nil || user_quiet_now(a.user.UID) {
 		return nil
 	}
-	if _, err := xmpp_room_seat(a, room, j.nick, j.name, j.seen, false); err != nil {
+	if _, err := xmpp_room_seat(a, room, xmpp_nicks(j.nick, a.address.Localpart(), xmpp_bookmark_nick(a, j.room)), j.name, j.seen, false); err != nil {
 		debug("XMPP account %s: room %s not joined again: %v", a.address, j.room, err)
-		// Only a room's refusal puts the account out of it; a passing failure
-		// leaves it to be tried again.
+		// Only a room's refusal puts the account out of it, as the room
+		// putting it out does (xmpp_room_heard): it goes from the bookmarks
+		// too, so the account's clients do not join again a room chat no
+		// longer shows. A passing failure leaves it to be tried again. A room
+		// not found ended while Mochi's own sessions were not in it to hear it
+		// end - the user quiet, the room having forgotten them, or the server
+		// down - and one of this server's is not made anew by their joining it
+		// (conference_open), where a client joining its bookmark would.
 		if !xmpp_passing(err) {
-			db_user_brief(a.user, "networks").exec("delete from joined where account=? and room=?", a.id, j.room)
-			xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + j.room, "left": true}})
+			kept := xmpp_room_drop(a, j.room)
+			xmpp_bookmark_drop(a, j.room)
+			if kept {
+				xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + j.room, "left": true}})
+			}
 		}
 		return err
 	}
 	return nil
+}
+
+// xmpp_room_drop stops keeping a room for an account, and reports whether it
+// was kept. A room goes in more than one way at once - the room putting the
+// account out (xmpp_room_heard), its end here (xmpp_room_ended), a refusal
+// (xmpp_room_rejoin), a client's bookmark withdrawn (xmpp_bookmark_withdrawn)
+// - and the one that took it tells the apps the room was left, once.
+func xmpp_room_drop(a *xmpp_account, room string) bool {
+	result, err := db_user_brief(a.user, "networks").internal.Exec("delete from joined where account=? and room=?", a.id, strings.ToLower(room))
+	if err != nil {
+		return false
+	}
+	taken, _ := result.RowsAffected()
+	return taken > 0
+}
+
+// xmpp_room_ended lets a room of this server's that has ended go from every
+// hosted XMPP account here, as the room putting an account out does
+// (xmpp_room_heard): its bookmarks go, and its keeping, the apps told it was
+// left where it was kept. Mochi's own sessions hear the end only where they
+// are in the room; where they were not - their user quiet, the room having
+// forgotten them - and for an account whose clients alone bookmarked it, the
+// room would be joined again, and made anew. A bookmark withdrawn is told
+// only to clients available (xmpp_pep_notify), which a quiet user (user_quiet,
+// or suspended) has none of. A quiet user's room stays kept, as nothing of
+// it would reach their apps meanwhile (linked_inbound): joining it again as
+// they return is refused, the room not being made anew for them
+// (conference_open), and lets it go then, telling the apps
+// (xmpp_room_rejoin). A user being restored is passed over, their databases
+// being swapped (user_pending).
+func xmpp_room_ended(room string) {
+	room = strings.ToLower(room)
+	rows, _ := networks_database().rows("select distinct user from actors where network='xmpp' and deleted=0")
+	for _, row := range rows {
+		user := user_held(row_string(row, "user"))
+		if user == nil || user_pending(user) {
+			continue
+		}
+		quiet := user_quiet_now(user.UID)
+		for _, account := range accounts_hosted(user, "xmpp") {
+			a := xmpp_hosted_of(user, account)
+			if a == nil {
+				continue
+			}
+			kept := !quiet && xmpp_room_drop(a, room)
+			marks, _ := db_user_brief(user, "networks").rows("select item from items where account=? and node=? and lower(item)=?", a.id, xmpp_ns_bookmarks, room)
+			for _, mark := range marks {
+				xmpp_pep_remove(a, xmpp_ns_bookmarks, row_string(mark, "item"))
+			}
+			if kept {
+				xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
+			}
+		}
+	}
 }
 
 // xmpp_room_recover joins a room again that has said it no longer has the

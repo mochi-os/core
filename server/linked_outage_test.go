@@ -22,6 +22,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
+	"mellium.im/xmpp"
 	"mellium.im/xmpp/jid"
 	"nhooyr.io/websocket"
 )
@@ -585,9 +586,21 @@ func TestXMPPOutage(t *testing.T) {
 	if _, outage := linked_connected(alice.UID, "x1"); outage != nil {
 		t.Errorf("THE POINT: a connected session = %v", outage)
 	}
-	fake.lock.Lock()
-	session := fake.sessions[len(fake.sessions)-1]
-	fake.lock.Unlock()
+	// The fake keeps a session once its side of the negotiation returns,
+	// which can be after the client has said it is connected: the session
+	// is waited for, and the next is one begun after those seen before.
+	var session *xmpp.Session
+	seen := 0
+	newest := func() bool {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		if len(fake.sessions) <= seen {
+			return false
+		}
+		session, seen = fake.sessions[len(fake.sessions)-1], len(fake.sessions)
+		return true
+	}
+	wait(t, "the fake's session", newest)
 	session.Close()
 	wait(t, "the closed stream", func() bool {
 		connected, outage := linked_connected(alice.UID, "x1")
@@ -598,9 +611,7 @@ func TestXMPPOutage(t *testing.T) {
 	}
 
 	wait(t, "the connection again", func() bool { connected, _ := linked_connected(alice.UID, "x1"); return connected })
-	fake.lock.Lock()
-	session = fake.sessions[len(fake.sessions)-1]
-	fake.lock.Unlock()
+	wait(t, "the fake's new session", newest)
 	session.Conn().Write([]byte("<<not xml"))
 	wait(t, "the broken stream", func() bool { connected, _ := linked_connected(alice.UID, "x1"); return !connected })
 	wait(t, "the reason", func() bool { _, outage = linked_connected(alice.UID, "x1"); return outage != nil })

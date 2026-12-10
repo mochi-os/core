@@ -879,6 +879,305 @@ func TestSigninTakedown(t *testing.T) {
 	}
 }
 
+// A signin_refreshing is a sign-in a test refreshes: its network and its
+// refresh token, rotated as it renews.
+type signin_refreshing struct {
+	name    string
+	network string
+	refresh string
+}
+
+// TestSigninRefreshHeld: the refresh of a sign-in whose user cannot take it
+// now is refused and the token kept, before its life is judged: a suspended
+// or a restoring user's, a Bluesky app's or a Matrix client's, is asked to
+// come back after a wait, and a closing user's Bluesky app is refused as the
+// app of an account taken down is, while their Matrix client renews; each
+// renews once the user is back. A suspension longer than a refresh token
+// lasts unused counts nothing toward it, at the refresh or in the sweep, and
+// a sign-in that had lapsed before the suspension does not come back with its
+// lifting.
+func TestSigninRefreshHeld(t *testing.T) {
+	alice := create_signin_test_env(t)
+	users, sessions := db_open("db/users.db"), db_open("db/sessions.db")
+	// The test's users table predates the purge timestamp a closing sets.
+	if found, _ := users.exists("select 1 from pragma_table_info('users') where name='purge'"); !found {
+		users.exec("alter table users add column purge integer not null default 0")
+	}
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, alice.UID)
+		xmpp_shown_lock.Unlock()
+	})
+	f := create_bluesky_client_fake(t)
+	verifier := strings.Repeat("h", 43)
+	form := "client_id=" + url.QueryEscape(f.id) + "&redirect_uri=" + url.QueryEscape(f.server.URL+"/cb") + "&response_type=code&scope=" + url.QueryEscape(bluesky_scope) + "&state=hd&code_challenge=" + oauth_challenge(verifier) + "&code_challenge_method=S256"
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"Element X","client_uri":"https://element.example","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"],"scope":"urn:matrix:org.matrix.msc2967.client:api:*"}`, nil)
+	client, _ := registered["client_id"].(string)
+	signin := func(network string) *signin_refreshing {
+		t.Helper()
+		var w *httptest.ResponseRecorder
+		var token, pushed map[string]any
+		if network == "bluesky" {
+			w, pushed = signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+			if w.Code == 400 && pushed["error"] == "use_dpop_nonce" {
+				bluesky_nonce_set("example.com", w.Header().Get("DPoP-Nonce"))
+				w, pushed = signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+			}
+			if w.Code != 201 {
+				t.Fatalf("push: %d %v", w.Code, pushed)
+			}
+			w, _ = signin_call("GET", "/oauth/authorize?client_id="+url.QueryEscape(f.id)+"&request_uri="+url.QueryEscape(pushed["request_uri"].(string)), "", nil)
+			code, _ := approve(t, alice, consent_id(t, w), "b1", "")
+			w, token = signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape(f.server.URL+"/cb")+"&client_id="+url.QueryEscape(f.id)+"&code_verifier="+verifier, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+		} else {
+			w, _ = signin_call("GET", "/oauth/authorize?client_id="+client+"&redirect_uri=https%3A%2F%2Felement.example%2Fcb&response_type=code&scope=urn%3Amatrix%3Aorg.matrix.msc2967.client%3Aapi%3A*&state=h&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+			code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+			w, token = signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri=https%3A%2F%2Felement.example%2Fcb&client_id="+client+"&code_verifier="+verifier, nil)
+		}
+		refresh, _ := token["refresh_token"].(string)
+		if w.Code != 200 || refresh == "" {
+			t.Fatalf("CONTROL: the %s sign-in = %d %v", network, w.Code, token)
+		}
+		return &signin_refreshing{name: "a " + network + " client's", network: network, refresh: refresh}
+	}
+	refresh := func(s *signin_refreshing) (*httptest.ResponseRecorder, map[string]any) {
+		t.Helper()
+		if s.network == "bluesky" {
+			return signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+s.refresh+"&client_id="+url.QueryEscape(f.id), map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+		}
+		return signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+s.refresh+"&client_id="+client, nil)
+	}
+	renews := func(s *signin_refreshing) bool {
+		t.Helper()
+		w, answer := refresh(s)
+		if renewed, _ := answer["refresh_token"].(string); w.Code == 200 && renewed != "" {
+			s.refresh = renewed
+			return true
+		}
+		return false
+	}
+	kept := func(s *signin_refreshing) bool {
+		found, _ := users.exists("select 1 from tokens where refresh=?", token_hash(s.refresh))
+		return found
+	}
+	waits := func(w *httptest.ResponseRecorder, answer map[string]any) bool {
+		return w.Code == 503 && answer["error"] == "temporarily_unavailable" && w.Header().Get("Retry-After") != ""
+	}
+	long := now() - signin_refresh_lifetime - 86400
+	age := func(s *signin_refreshing) {
+		row, _ := users.row("select hash from tokens where refresh=?", token_hash(s.refresh))
+		users.exec("update tokens set created=?, expires=? where refresh=?", long, long+signin_access_lifetime, token_hash(s.refresh))
+		sessions.exec("update accesses set used=? where hash=?", long, row_string(row, "hash"))
+	}
+	sky, element := signin("bluesky"), signin("matrix")
+	both := []*signin_refreshing{sky, element}
+
+	// Closing: the Bluesky app is refused and kept, the Matrix client renews.
+	users.exec("update users set status='closing', purge=? where uid=?", now()+3600, alice.UID)
+	if w, answer := refresh(sky); w.Code != 400 || answer["error"] != "invalid_grant" || !kept(sky) {
+		t.Errorf("THE POINT: a closing user's Bluesky app's refresh = %d %v, kept %v", w.Code, answer, kept(sky))
+	}
+	if !renews(element) {
+		t.Error("THE POINT: a closing user's Matrix client did not renew")
+	}
+	if refusal := closure_cancel(alice.UID); refusal != nil {
+		t.Fatalf("CONTROL: the cancel was refused: %v", refusal.Key)
+	}
+	if !renews(sky) {
+		t.Error("THE POINT: the Bluesky app kept through the closing did not renew once it was cancelled")
+	}
+
+	// Restoring: both asked to come back, and kept.
+	users.exec("update users set status='pending-restore' where uid=?", alice.UID)
+	for _, s := range both {
+		if w, answer := refresh(s); !waits(w, answer) || !kept(s) {
+			t.Errorf("THE POINT: a restoring user's refresh of %s sign-in = %d %v, Retry-After %q, kept %v", s.name, w.Code, answer, w.Header().Get("Retry-After"), kept(s))
+		}
+	}
+	users.exec("update users set status='active' where uid=?", alice.UID)
+	for _, s := range both {
+		if !renews(s) {
+			t.Errorf("THE POINT: %s sign-in kept through the restore did not renew", s.name)
+		}
+	}
+
+	// Suspended longer than a refresh token lasts unused, with a sign-in that
+	// had lapsed before.
+	lapsed := signin("bluesky")
+	age(lapsed)
+	user_suspend(alice.UID)
+	if kept(lapsed) {
+		t.Error("THE POINT: a sign-in that had lapsed before the suspension was kept through it")
+	}
+	// Nothing of the user is told to a request without the token's key.
+	other := create_bluesky_client_fake(t)
+	if w, answer := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+sky.refresh+"&client_id="+url.QueryEscape(f.id), map[string]string{"DPoP": other.proof(t, "POST", "/oauth/token", "")}); w.Code != 400 || answer["error"] != "invalid_dpop_proof" {
+		t.Errorf("THE POINT: a suspended user's refresh with another key = %d %v", w.Code, answer)
+	}
+	for _, s := range both {
+		age(s)
+		if w, answer := refresh(s); !waits(w, answer) || !kept(s) {
+			t.Errorf("THE POINT: a suspended user's refresh of %s sign-in = %d %v, Retry-After %q, kept %v", s.name, w.Code, answer, w.Header().Get("Retry-After"), kept(s))
+		}
+	}
+	tokens_sweep()
+	for _, s := range both {
+		if !kept(s) {
+			t.Errorf("THE POINT: the sweep ended a suspended user's %s sign-in", s.name)
+		}
+	}
+	user_activate(alice.UID)
+	tokens_sweep()
+	for _, s := range both {
+		if swept := !kept(s); swept || !renews(s) {
+			t.Errorf("THE POINT: %s sign-in kept through a long suspension was swept (%v) or did not renew once it was lifted", s.name, swept)
+		}
+	}
+	if w, answer := refresh(lapsed); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("THE POINT: a sign-in that had lapsed before the suspension renewed after it: %d %v", w.Code, answer)
+	}
+	// An active user's sign-in rested as long is refused, and ends.
+	age(sky)
+	if w, answer := refresh(sky); w.Code != 400 || answer["error"] != "invalid_grant" || kept(sky) {
+		t.Errorf("CONTROL: an active user's sign-in rested past its life = %d %v, kept %v", w.Code, answer, kept(sky))
+	}
+}
+
+// TestSigninRevokeEndsTheDevice: a Matrix client revoking its sign-in, by its
+// access or its refresh token, signs its device out as POST logout does:
+// every token of the device ends, each sign-in naming it, with its pushers,
+// and its keys go with the change told; a suspended user's device loses its
+// tokens and pushers at once and its keys once the suspension is lifted. A
+// Bluesky app's revocation ends its own token alone.
+func TestSigninRevokeEndsTheDevice(t *testing.T) {
+	alice := create_signin_test_env(t)
+	users, networks := db_open("db/users.db"), networks_database()
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, alice.UID)
+		xmpp_shown_lock.Unlock()
+	})
+	address := "@alice:example.com"
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"Element X","client_uri":"https://element.example","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"],"scope":"urn:matrix:org.matrix.msc2967.client:api:*"}`, nil)
+	client, _ := registered["client_id"].(string)
+	verifier := strings.Repeat("r", 43)
+	// A sign-in for a device, the one named or a new one, with its keys and a
+	// pusher; answers its access token, its refresh token and its device.
+	signin := func(named string) (string, string, string) {
+		t.Helper()
+		scope := "urn%3Amatrix%3Aorg.matrix.msc2967.client%3Aapi%3A*"
+		if named != "" {
+			scope += "%20urn%3Amatrix%3Aorg.matrix.msc2967.client%3Adevice%3A" + named
+		}
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+client+"&redirect_uri=https%3A%2F%2Felement.example%2Fcb&response_type=code&scope="+scope+"&state=r&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+		w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri=https%3A%2F%2Felement.example%2Fcb&client_id="+client+"&code_verifier="+verifier, nil)
+		access, _ := token["access_token"].(string)
+		refresh, _ := token["refresh_token"].(string)
+		device, _ := token["device_id"].(string)
+		if w.Code != 200 || access == "" || refresh == "" || device == "" || (named != "" && device != named) {
+			t.Fatalf("CONTROL: the sign-in = %d %v", w.Code, token)
+		}
+		networks.exec("update devices set keys=? where user=? and device=?", `{"device_id":"`+device+`"}`, address, device)
+		networks.exec("insert or ignore into onetime (user, device, id, key) values (?, ?, 'signed_curve25519:AAAA', '{}')", address, device)
+		db_user_brief(alice, "networks").exec("insert or ignore into pushers (user, app, key, device, kind, body, created) values (?, 'org.example.app', ?, ?, 'http', '{}', 1)", address, "key-"+device, device)
+		networks.exec("insert or ignore into pushers (app, key, user) values ('org.example.app', ?, ?)", "key-"+device, address)
+		return access, refresh, device
+	}
+	keyed := func(device string) bool {
+		held, _ := networks.exists("select 1 from devices where user=? and device=? and keys!=''", address, device)
+		claimable, _ := networks.exists("select 1 from onetime where user=? and device=?", address, device)
+		return held && claimable
+	}
+	signed := func(device string) int {
+		return users.integer("select count(*) from tokens where user=? and device=?", alice.UID, device)
+	}
+	pushed := func(device string) int {
+		return db_user_brief(alice, "networks").integer("select count(*) from pushers where device=?", device) + networks.integer("select count(*) from pushers where key=?", "key-"+device)
+	}
+	changes := func() int {
+		return networks.integer("select count(*) from changes where user=?", address)
+	}
+	revoke := func(token string) {
+		t.Helper()
+		if w, answer := signin_call("POST", "/oauth/revoke", "token="+token+"&client_id="+client, nil); w.Code != 200 {
+			t.Errorf("CONTROL: the revocation = %d %v", w.Code, answer)
+		}
+	}
+
+	// By the access token, and by the refresh token of one of the two
+	// sign-ins naming a device.
+	access, _, first := signin("")
+	_, _, second := signin("")
+	_, refresh, _ := signin(second)
+	if signed(first) != 1 || signed(second) != 2 || !keyed(first) || !keyed(second) || pushed(first) != 2 {
+		t.Fatalf("CONTROL: the devices = %d and %d tokens, keyed %v and %v, %d pushers", signed(first), signed(second), keyed(first), keyed(second), pushed(first))
+	}
+	told := changes()
+	revoke(access)
+	revoke(refresh)
+	for _, device := range []string{first, second} {
+		if signed(device) != 0 || pushed(device) != 0 || keyed(device) {
+			t.Errorf("THE POINT: the device %s whose sign-in was revoked kept %d tokens, %d pushers, keyed %v", device, signed(device), pushed(device), keyed(device))
+		}
+	}
+	if changes() != told+2 {
+		t.Errorf("THE POINT: the devices whose sign-ins were revoked were told of %d times, want 2", changes()-told)
+	}
+
+	// A suspended user's device keeps its keys until the suspension is lifted.
+	access, _, held := signin("")
+	user_suspend(alice.UID)
+	told = changes()
+	revoke(access)
+	if signed(held) != 0 || pushed(held) != 0 {
+		t.Errorf("THE POINT: a suspended user's revoked device kept %d tokens and %d pushers", signed(held), pushed(held))
+	}
+	if !keyed(held) || changes() != told {
+		t.Errorf("THE POINT: a suspended user's revoked device lost its keys (%v) or was told of (%d changes, was %d)", !keyed(held), changes(), told)
+	}
+	user_activate(alice.UID)
+	if keyed(held) || changes() != told+1 {
+		t.Errorf("THE POINT: the revoked device kept its keys once the suspension was lifted (%v), told of %d times", keyed(held), changes()-told)
+	}
+
+	// A Bluesky app's revocation ends its own token alone, whatever device
+	// another sign-in shares with it.
+	f := create_bluesky_client_fake(t)
+	form := "client_id=" + url.QueryEscape(f.id) + "&redirect_uri=" + url.QueryEscape(f.server.URL+"/cb") + "&response_type=code&scope=" + url.QueryEscape(bluesky_scope) + "&state=rb&code_challenge=" + oauth_challenge(verifier) + "&code_challenge_method=S256"
+	bluesky := func() string {
+		t.Helper()
+		w, request := signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+		if w.Code == 400 && request["error"] == "use_dpop_nonce" {
+			bluesky_nonce_set("example.com", w.Header().Get("DPoP-Nonce"))
+			w, request = signin_call("POST", "/oauth/par", form, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/par", "")})
+		}
+		if w.Code != 201 {
+			t.Fatalf("push: %d %v", w.Code, request)
+		}
+		w, _ = signin_call("GET", "/oauth/authorize?client_id="+url.QueryEscape(f.id)+"&request_uri="+url.QueryEscape(request["request_uri"].(string)), "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "b1", "")
+		w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape(f.server.URL+"/cb")+"&client_id="+url.QueryEscape(f.id)+"&code_verifier="+verifier, map[string]string{"DPoP": f.proof(t, "POST", "/oauth/token", "")})
+		access, _ := token["access_token"].(string)
+		if w.Code != 200 || access == "" {
+			t.Fatalf("CONTROL: the Bluesky sign-in = %d %v", w.Code, token)
+		}
+		return access
+	}
+	ended, kept := bluesky(), bluesky()
+	users.exec("update tokens set device='SHARED' where hash=? or hash=?", token_hash(ended), token_hash(kept))
+	if w, answer := signin_call("POST", "/oauth/revoke", "token="+ended+"&client_id="+url.QueryEscape(f.id), nil); w.Code != 200 {
+		t.Errorf("CONTROL: the Bluesky revocation = %d %v", w.Code, answer)
+	}
+	gone := func(token string) bool {
+		found, _ := users.exists("select 1 from tokens where hash=?", token_hash(token))
+		return !found
+	}
+	if !gone(ended) || gone(kept) {
+		t.Errorf("THE POINT: a Bluesky app's revocation ended its token %v and the other sign-in's %v", gone(ended), gone(kept))
+	}
+}
+
 // TestAccountByDid: a hosted Bluesky account is found by its DID through the
 // registry of the identities the server holds, reading no user's accounts to
 // look: an account whose DID no entry names is not found, nor one an entry

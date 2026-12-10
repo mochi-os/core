@@ -427,9 +427,11 @@ func TestAccountNetworksAlphabetical(t *testing.T) {
 // Mochi's own sessions leave the rooms they are in; it is of no room here,
 // a room it alone owned given to its admin or, with none, ended; it is no
 // longer in any room; its files go; its rows in the user's networks.db go;
-// and its actor is marked gone. A deleted user's relayed rooms end, and the
-// files kept for them go; a user suspended before they were deleted is no
-// different.
+// its actor is marked gone; and what was kept of its presence goes - what
+// Mochi's own sessions showed, what it heard of its contacts and what chat
+// was told of each - and no other account's. A deleted user's relayed rooms
+// end, and the files kept for them go; a user suspended before they were
+// deleted is no different.
 func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 	for _, way := range []string{"removed", "released", "deleted", "suspended and deleted"} {
 		t.Run(way, func(t *testing.T) {
@@ -487,6 +489,22 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+
+			// What was kept of the account's presence, and of another's whose
+			// id begins with its.
+			xmpp_shown_lock.Lock()
+			xmpp_shown["x2"] = ""
+			xmpp_shown_lock.Unlock()
+			xmpp_heard_lock.Lock()
+			xmpp_heard["x2"] = map[string]map[string][2]string{"carol@remote.test": {"phone": {"online", ""}}}
+			xmpp_told["x2 carol@remote.test"] = "online\n"
+			xmpp_told["x20 carol@remote.test"] = "online\n"
+			xmpp_heard_lock.Unlock()
+			t.Cleanup(func() {
+				xmpp_heard_lock.Lock()
+				delete(xmpp_told, "x20 carol@remote.test")
+				xmpp_heard_lock.Unlock()
+			})
 
 			switch way {
 			case "removed":
@@ -547,6 +565,25 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 			}
 			if a := actor_get("x2"); a == nil || a.Deleted == 0 {
 				t.Errorf("THE POINT: the account's actor is not marked gone: %+v", a)
+			}
+			xmpp_shown_lock.Lock()
+			_, shown := xmpp_shown["x2"]
+			xmpp_shown_lock.Unlock()
+			xmpp_heard_lock.Lock()
+			_, heard := xmpp_heard["x2"]
+			var remaining []string
+			for key := range xmpp_told {
+				if strings.HasPrefix(key, "x2 ") {
+					remaining = append(remaining, key)
+				}
+			}
+			_, other := xmpp_told["x20 carol@remote.test"]
+			xmpp_heard_lock.Unlock()
+			if shown || heard || len(remaining) > 0 {
+				t.Errorf("THE POINT: what was kept of the account's presence: shown %v, heard %v, told %v", shown, heard, remaining)
+			}
+			if !other {
+				t.Error("what was told of another account, whose id begins with the account's, went too")
 			}
 			if deleted {
 				if bridge_of(relayed) != nil || conference_of(strings.TrimPrefix(relayed, "xmpp:")) != nil {

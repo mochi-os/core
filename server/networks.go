@@ -508,8 +508,11 @@ func account_hosted_gone(user *User, row map[string]any) error {
 // sessions leave the rooms they are in; each room on another server it is
 // known to be in is asked to drop its affiliation, and it is no longer of
 // any room here (conferences_gone); the files its clients uploaded go; its
-// rows in the user's networks.db go; and its actor is marked gone.
+// rows in the user's networks.db go; its actor is marked gone; and last,
+// what was kept of its presence goes (xmpp_presence_forget), even for an
+// account on no handle its user holds.
 func xmpp_account_gone(user *User, row map[string]any) {
+	defer xmpp_presence_forget(row_string(row, "id"))
 	a := xmpp_hosted_of(user, row)
 	if a == nil {
 		return

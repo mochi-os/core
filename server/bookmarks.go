@@ -90,8 +90,21 @@ func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string,
 }
 
 // xmpp_pep_retract withdraws an item of a node and tells the account's
-// clients.
+// clients; a room's bookmark withdrawn is left (xmpp_bookmark_withdrawn).
 func xmpp_pep_retract(a *xmpp_account, node string, item string) bool {
+	if !xmpp_pep_remove(a, node, item) {
+		return false
+	}
+	if node == xmpp_ns_bookmarks {
+		xmpp_bookmark_withdrawn(a, item)
+	}
+	return true
+}
+
+// xmpp_pep_remove withdraws an item of a node and tells the account's clients
+// and the contacts who may read it, and nothing more, reporting whether
+// there was one.
+func xmpp_pep_remove(a *xmpp_account, node string, item string) bool {
 	db := db_user(a.user, "networks")
 	defer db.close()
 	found, _ := db.exists("select 1 from items where account=? and node=? and item=?", a.id, node, item)
@@ -102,9 +115,6 @@ func xmpp_pep_retract(a *xmpp_account, node string, item string) bool {
 	inner := `<items node="` + xmpp_escape(node) + `"><retract id="` + xmpp_escape(item) + `"/></items>`
 	xmpp_pep_notify(a, inner)
 	xmpp_pep_tell(a, xmpp_node_of(a, node), inner)
-	if node == xmpp_ns_bookmarks {
-		xmpp_bookmark_withdrawn(a, item)
-	}
 	return true
 }
 
@@ -347,6 +357,23 @@ func xmpp_bookmark_drop(a *xmpp_account, room string) {
 	xmpp_pep_retract(a, xmpp_ns_bookmarks, room)
 }
 
+// xmpp_bookmark_nick is the nickname the account's bookmark of a room asks
+// for, or "" where it has none.
+func xmpp_bookmark_nick(a *xmpp_account, room string) string {
+	row, _ := db_user_brief(a.user, "networks").row("select payload from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, room)
+	s, err := xmpp_parse(row_string(row, "payload"))
+	if err != nil || s.space != xmpp_ns_bookmarks || s.name != "conference" {
+		return ""
+	}
+	var b struct {
+		Nick string `xml:"nick"`
+	}
+	if s.decode(&b) != nil {
+		return ""
+	}
+	return strings.TrimSpace(b.Nick)
+}
+
 // xmpp_bookmark_published joins a room a client bookmarked to be joined,
 // where Mochi's own sessions are not in it yet; the apps hear of it as of any
 // room joined.
@@ -368,10 +395,7 @@ func xmpp_bookmark_published(a *xmpp_account, item string, payload string) {
 	if xmpp_joined_of(a, room.String()) != nil || xmpp_joining_of(a, room.String()) != nil {
 		return
 	}
-	nick := strings.TrimSpace(b.Nick)
-	if nick == "" {
-		nick = a.address.Localpart()
-	}
+	nicks := xmpp_nicks("", a.address.Localpart(), strings.TrimSpace(b.Nick))
 	name := strings.TrimSpace(b.Name)
 	if name == "" {
 		name = room.Localpart()
@@ -379,7 +403,7 @@ func xmpp_bookmark_published(a *xmpp_account, item string, payload string) {
 	xmpp_running.Add(1)
 	go func() {
 		defer xmpp_running.Done()
-		if _, err := xmpp_room_seat(a, room, nick, name, 0, false); err != nil {
+		if _, err := xmpp_room_seat(a, room, nicks, name, 0, false); err != nil {
 			debug("XMPP account %s: bookmarked room %s not joined: %v", a.address, room, err)
 		}
 	}()
@@ -395,6 +419,7 @@ func xmpp_bookmark_withdrawn(a *xmpp_account, item string) {
 	if full, err := jid.Parse(j.room + "/" + j.nick); err == nil {
 		xmpp_route(xmpp_make("presence", "", "type", "unavailable"), a.mochi(), full)
 	}
-	db_user_brief(a.user, "networks").exec("delete from joined where account=? and room=?", a.id, j.room)
-	xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + j.room, "left": true}})
+	if xmpp_room_drop(a, j.room) {
+		xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + j.room, "left": true}})
+	}
 }

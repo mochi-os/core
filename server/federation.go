@@ -191,6 +191,12 @@ func federation_identity_of(name spec.ServerName) *federation_identity {
 	}
 	federation_identities_lock.Lock()
 	defer federation_identities_lock.Unlock()
+	return federation_identity_held(domain)
+}
+
+// federation_identity_held is a domain's identity, read from its key and made
+// on first use, for a caller holding federation_identities_lock.
+func federation_identity_held(domain spec.ServerName) *federation_identity {
 	if id := federation_identities[domain]; id != nil {
 		return id
 	}
@@ -249,21 +255,27 @@ func federation_signing() []*fclient.SigningIdentity {
 // federation_key_replace gives a Matrix domain of this server a new signing
 // key and answers its id. The key it replaces is retired: published among the
 // domain's old keys with the moment it stopped signing, and never signed with
-// again.
+// again. The retirement and the new key are one step under the lock signers
+// take a key under, so a signer is never handed a key once its retirement is
+// recorded, and of two replacements at once the second retires the key the
+// first made.
 func federation_key_replace(name string) (gomatrixserverlib.KeyID, error) {
 	domain := spec.ServerName(strings.ToLower(name))
-	old := federation_identity_of(domain)
-	if old == nil {
+	if federation_identity_of(domain) == nil {
 		return "", fmt.Errorf("not a Matrix domain of this server")
 	}
-	networks_database().exec("insert or ignore into retired (domain, key, public, expired) values (?, ?, ?, ?)", string(domain), string(old.key), base64.RawStdEncoding.EncodeToString(old.public), time.Now().UnixMilli())
 	federation_identities_lock.Lock()
+	defer federation_identities_lock.Unlock()
+	old := federation_identity_held(domain)
+	if old == nil {
+		return "", fmt.Errorf("no key to replace")
+	}
+	networks_database().exec("insert or ignore into retired (domain, key, public, expired) values (?, ?, ?, ?)", string(domain), string(old.key), base64.RawStdEncoding.EncodeToString(old.public), time.Now().UnixMilli())
 	networks_keys_lock.Lock()
 	db_open("db/networks.db").exec("delete from keys where name=?", "matrix "+string(domain))
 	networks_keys_lock.Unlock()
 	delete(federation_identities, domain)
-	federation_identities_lock.Unlock()
-	id := federation_identity_of(domain)
+	id := federation_identity_held(domain)
 	if id == nil {
 		return "", fmt.Errorf("no new key")
 	}

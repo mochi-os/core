@@ -529,6 +529,20 @@ func TestMastodonDomainsApart(t *testing.T) {
 	}
 }
 
+// TestMastodonPipeBesideEscapedSlash: a path part holding an escaped slash
+// stays one part when a `|` elsewhere in the path makes Go re-escape it, so
+// a hashtag of "a|b/c" reaches the tag timeline as one tag.
+func TestMastodonPipeBesideEscapedSlash(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	token := mastodon_token(t, alice, "read")
+	if w, body := mastodon_request(t, token, "GET", "/api/v1/timelines/tag/plain", nil); w.Code != 200 {
+		t.Fatalf("CONTROL: the tag timeline: %d %v", w.Code, body)
+	}
+	if w, body := mastodon_request(t, token, "GET", "/api/v1/timelines/tag/a|b%2Fc", nil); w.Code != 200 {
+		t.Errorf("THE POINT: a tag of a|b/c was split into two parts: %d %v", w.Code, body)
+	}
+}
+
 // TestMastodonAuthentication: a request without a token, with another
 // network's, or with one lacking the scope a request needs is refused; a
 // read token reads.

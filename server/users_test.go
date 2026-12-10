@@ -708,7 +708,9 @@ func TestPurgeTakesNoAccountGoneParameter(t *testing.T) {
 	if strings.Contains(text, "user_purge_local") {
 		t.Error("THE POINT: users.go names user_purge_local again; removing an account has one name, user_delete")
 	}
-	if strings.Contains(text, "account_gone") {
+	// The name on its own: xmpp_account_gone, a different function, may be
+	// named in users.go.
+	if regexp.MustCompile(`\baccount_gone\b`).MatchString(text) {
 		t.Error("account_gone is back in users.go; no caller can pass false, so its branch cannot run")
 	}
 	if strings.Contains(text, "delete_local(") {

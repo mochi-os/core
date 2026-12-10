@@ -932,7 +932,7 @@ func federation_route(c *gin.Context) bool {
 			return true
 		}
 		// Split as sent: an event id of version 3 may hold a slash, escaped.
-		federation_dispatch(c, method, strings.Split(strings.TrimPrefix(c.Request.URL.EscapedPath(), "/_matrix/federation/"), "/"), request)
+		federation_dispatch(c, method, strings.Split(strings.TrimPrefix(url_escaped(c.Request.URL), "/_matrix/federation/"), "/"), request)
 		return true
 	}
 	federation_error(c, http.StatusNotFound, "M_UNRECOGNIZED", "unrecognised request")

@@ -2788,17 +2788,62 @@ func web_logout(c *gin.Context) {
 // would be blank. The shell is never served to the last, and a page served
 // without it would run top-level, beside the session cookie.
 func web_login_detour(u *User) string {
+	if page := web_login_page(u); page != "" {
+		return app_login_route(page)
+	}
+	return ""
+}
+
+// web_login_page is the login app's page web_login_detour sends an account
+// to, or "".
+func web_login_page(u *User) string {
 	switch {
 	case u == nil:
 		return ""
 	case u.Status == "closing":
-		return app_login_route("closing")
+		return "closing"
 	case user_pending(u):
-		return app_login_route("restore")
+		return "restore"
 	case u.Identity == nil:
-		return app_login_route("identity")
+		return "identity"
 	}
 	return ""
+}
+
+// web_login_refusals answers each of web_login_page's pages on a host where the
+// login app does not serve it, as web_action answers a client that is not a
+// browser: a redirect there would meet the same detour again.
+var web_login_refusals = map[string]struct {
+	status int
+	code   string
+	key    string
+}{
+	"closing":  {http.StatusForbidden, "account_closing", "errors.account_closing"},
+	"restore":  {http.StatusServiceUnavailable, "restore_in_progress", "errors.restore_in_progress"},
+	"identity": {http.StatusForbidden, "identity_required", "errors.identity_required"},
+}
+
+// web_route_match is the domain route domains_middleware matched the request
+// to, or nil where none serves it.
+func web_route_match(c *gin.Context) *route_match {
+	value, _ := c.Get("domain_route")
+	if r, ok := value.(*route); ok && r != nil {
+		return &route_match{route: r, remaining: c.GetString("domain_remaining")}
+	}
+	return nil
+}
+
+// web_login_serves reports whether the login app answers a path on a host,
+// given the route the host's routing matches it to: the login app's own path
+// where no route covers it, and any path of a route to the login app. A route
+// covering /login with another target serves that target's page there, as
+// much an app page as any other of the target's; exempted as the login app's,
+// it ran top-level beside the session cookie.
+func web_login_serves(user *User, address *url.URL, match *route_match) bool {
+	if match == nil || match.route.Method == "" {
+		return app_login_owns(web_segments(address))
+	}
+	return match.route.Method == "app" && app_is_login(app_by_any(user, match.route.Target))
 }
 
 // web_navigation reports whether a request asks for a page to show, as a
@@ -2809,8 +2854,7 @@ func web_navigation(c *gin.Context) bool {
 	if c.Request.Method != http.MethodGet || !strings.Contains(accept, "text/html") || strings.Contains(accept, "application/json") {
 		return false
 	}
-	path := c.Request.URL.Path
-	if strings.HasPrefix(path, "/_/") || app_login_owns(web_segments(c.Request.URL)) {
+	if web_core_path(c.Request.URL) || web_login_serves(web_auth(c), c.Request.URL, web_route_match(c)) {
 		return false
 	}
 	method, _ := c.Get("domain_method")
@@ -2838,13 +2882,7 @@ func web_action_answer(c *gin.Context, a *App, name string, e *Entity, routing s
 // would leave unescaped itself, and otherwise escapes Path afresh, so a "|" or
 // "^" anywhere in the path turned each "%2F" back into a separator.
 func web_segments(address *url.URL) []string {
-	escaped := address.EscapedPath()
-	if address.RawPath != "" {
-		if decoded, err := url.PathUnescape(address.RawPath); err == nil && decoded == address.Path {
-			escaped = address.RawPath
-		}
-	}
-	raw := strings.Trim(escaped, "/")
+	raw := strings.Trim(url_escaped(address), "/")
 	if raw == "" {
 		return nil
 	}
@@ -2856,6 +2894,15 @@ func web_segments(address *url.URL) []string {
 		segments[i] = action_escape(segment)
 	}
 	return segments
+}
+
+// web_core_path reports whether a request's path is core's own, under "/_/",
+// judged on its first routed segment as everything else that routes is: a
+// "/_%2Fx" decodes to "/_/x" but is one segment, "_%2Fx", which core does not
+// own and routing hands to an app.
+func web_core_path(address *url.URL) bool {
+	segments := web_segments(address)
+	return len(segments) > 0 && segments[0] == "_"
 }
 
 // web_route_action is the action a request on a domain route names: its
@@ -2887,12 +2934,28 @@ func web_path(c *gin.Context) {
 		return
 	}
 
+	// Core owns every path under "/_/": one the router has no route for, or
+	// asks for by a method it does not take, is not found, rather than handed
+	// to the domain route or the root app, which would serve it as a page
+	// outside the shell.
+	if web_core_path(c.Request.URL) {
+		respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
+		return
+	}
+
 	// An account that may load only /login is redirected before any page
 	// renders: the shell's gated fetches would bounce it in a loop or leave it
-	// blank, and an app's page served without the shell runs unsandboxed.
+	// blank, and an app's page served without the shell runs unsandboxed. On a
+	// host whose route serves another page at /login it is told why instead.
 	if web_navigation(c) {
 		if route := web_login_detour(web_auth(c)); route != "" {
-			c.Redirect(http.StatusFound, route)
+			address := &url.URL{Path: route}
+			if web_login_serves(web_auth(c), address, domain_serving(c.Request.Host, address)) {
+				c.Redirect(http.StatusFound, route)
+			} else {
+				refusal := web_login_refusals[web_login_page(web_auth(c))]
+				respond_error(c, refusal.status, refusal.code, refusal.key, nil)
+			}
 			return
 		}
 	}
@@ -2926,8 +2989,8 @@ func web_path(c *gin.Context) {
 	// actions are routed on.
 	segments := web_segments(c.Request.URL)
 
-	// Check for domain-based routing first (skip /_/ paths which are core endpoints)
-	if method, exists := c.Get("domain_method"); exists && method.(string) != "" && !strings.HasPrefix(c.Request.URL.Path, "/_/") {
+	// Check for domain-based routing first
+	if method, exists := c.Get("domain_method"); exists && method.(string) != "" {
 		target := c.GetString("domain_target")
 		remaining := c.GetString("domain_remaining")
 		action := web_route_action(c, segments)

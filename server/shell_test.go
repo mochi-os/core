@@ -900,6 +900,22 @@ func TestShellTokenCarriesTheFramesDomainRoute(t *testing.T) {
 	if domain, found := plain["domain"]; !found || domain != nil {
 		t.Errorf("THE POINT: a frame at /bearertest/, which no route serves, was told domain %v (present %t)", domain, found)
 	}
+	// The path is read as a request's target is: escaped, so a percent sign
+	// and an encoded slash stay in their segments, and a path beginning //
+	// names no host.
+	escaped := token(`{"app":"feed","path":"/feed/100%25"}`)
+	if domain, _ := escaped["domain"].(map[string]any); domain["method"] != "app" {
+		t.Errorf("a frame at the routed /feed/100%%25 was told domain %v", escaped["domain"])
+	}
+	// The route is matched on the whole address, so neither is the /feed
+	// route's: the token is the app's the frame was stamped for, which here
+	// is one that exists, so that an answer carries a domain to judge.
+	for _, path := range []string{"/feed%2Fpost", "//elsewhere/feed/post"} {
+		answer := token(`{"app":"bearertest","path":"` + path + `"}`)
+		if domain, found := answer["domain"]; !found || domain != nil {
+			t.Errorf("THE POINT: a frame at %s, which the /feed route does not serve, was told domain %v (present %t)", path, domain, found)
+		}
+	}
 	if _, found := token(`{"app":"bearertest"}`)["domain"]; found {
 		t.Error("a shell naming no address was told a domain")
 	}
@@ -1228,6 +1244,55 @@ func TestShellTokenFollowsTheDomainRoute(t *testing.T) {
 	// Control: off any routed host the app's own path is minted its token.
 	if code, answer := token("localhost", "bearertest"); code != http.StatusOK || answer["app"] != "bearertest" {
 		t.Errorf("a token for /bearertest off any routed host: %d %v, want bearertest's", code, answer["app"])
+	}
+}
+
+// TestShellTokenFollowsATwoSegmentRoute: a hosted domain may route a longer
+// path than one segment to another app than its root. The page at
+// /feeds/x/post is the nested route's target's, so the token the shell asks
+// for that frame is too: matched on the first segment alone it was the root
+// route's, one app's token in another app's page.
+func TestShellTokenFollowsATwoSegmentRoute(t *testing.T) {
+	session := shell_routed(t)
+	version := &AppVersion{Version: "1.0", Paths: []string{"nestedapp"}}
+	nested := &App{id: "nestedapp", internal: version}
+	version.app = nested
+	apps_lock.Lock()
+	apps[nested.id] = nested
+	apps_lock.Unlock()
+	resolution_invalidate()
+	if _, err := route_create("site.test", "/feeds/x", "app", nested.id, "", "", 0); err != nil {
+		t.Fatalf("route site.test/feeds/x: %v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(domains_middleware())
+	r.POST("/_/token", web_shell_token)
+	token := func(body string) (int, map[string]any) {
+		request := httptest.NewRequest("POST", "/_/token", strings.NewReader(body))
+		request.Host = "site.test"
+		request.Header.Set("Content-Type", "application/json")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, request)
+		answer := map[string]any{}
+		_ = json.Unmarshal(recorder.Body.Bytes(), &answer)
+		return recorder.Code, answer
+	}
+
+	for _, path := range []string{"/feeds/x", "/feeds/x/post"} {
+		if code, answer := token(`{"app":"feeds","path":"` + path + `"}`); code != http.StatusOK || answer["app"] != nested.id {
+			t.Errorf("THE POINT: a token for the frame at %s, under the nested route: %d %v, want %s's", path, code, answer["app"], nested.id)
+		}
+	}
+	// Controls: beside the nested route the root route's target serves the
+	// page, and a shell that names no path is answered by the segment.
+	if code, answer := token(`{"app":"feeds","path":"/feeds/y"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+		t.Errorf("a token for the frame at /feeds/y: %d %v, want bearertest's", code, answer["app"])
+	}
+	if code, answer := token(`{"app":"feeds"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+		t.Errorf("a token asked for by the segment alone: %d %v, want bearertest's", code, answer["app"])
 	}
 }
 

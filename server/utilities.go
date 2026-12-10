@@ -700,6 +700,46 @@ func url_host(host string) string {
 	return host
 }
 
+// url_escaped is a URL's path as its sender escaped it, for splitting into
+// parts that are each unescaped afterwards, so an escaped slash stays inside
+// its part. EscapedPath() is not that: it answers RawPath only when RawPath is
+// the escaping it would choose itself, and otherwise escapes the decoded path
+// afresh, so a path holding a character the sender left as it was ("|", "^",
+// "{") loses every "%2F" in it to a separator.
+func url_escaped(address *url.URL) string {
+	if address.RawPath != "" {
+		if decoded, err := url.PathUnescape(address.RawPath); err == nil && decoded == address.Path {
+			return address.RawPath
+		}
+	}
+	return address.EscapedPath()
+}
+
+// request_target is the target a request travelled with, path and query: as
+// its sender wrote it for a request this server received, and as Go's
+// transport writes it for one this server sends (which builds no opaque URL).
+// A signature covers it, and the routes split the received form, so both must
+// read the same text.
+func request_target(r *http.Request) string {
+	target := request_path(r)
+	if r.URL.ForceQuery || r.URL.RawQuery != "" {
+		target += "?" + r.URL.RawQuery
+	}
+	return target
+}
+
+// request_path is request_target's path.
+func request_path(r *http.Request) string {
+	path := r.URL.EscapedPath()
+	if r.RequestURI != "" {
+		path = url_escaped(r.URL)
+	}
+	if path == "" {
+		return "/"
+	}
+	return path
+}
+
 // url_transport is the shared outbound transport for every app-driven HTTP
 // request.
 var url_transport = &http.Transport{

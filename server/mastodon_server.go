@@ -270,7 +270,7 @@ func mastodon_route(c *gin.Context) bool {
 		mastodon_error(c, http.StatusNotFound, "Record not found")
 		return true
 	}
-	path := strings.TrimSuffix(c.Request.URL.EscapedPath(), "/")
+	path := strings.TrimSuffix(url_escaped(c.Request.URL), "/")
 	version := "v1"
 	rest := ""
 	switch {

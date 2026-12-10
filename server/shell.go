@@ -75,7 +75,8 @@ func shell_file_load(path string) (string, error) {
 }
 
 // shell_wrap_candidate reports whether a request is the kind of top-level
-// navigation the shell wraps, independent of who is making it.
+// navigation the shell wraps. Who makes it decides nothing beyond which
+// version of a domain route's target app answers.
 // web_should_serve_shell adds the authentication requirements on top.
 func shell_wrap_candidate(c *gin.Context) bool {
 	// Sec-Fetch-Dest classifies the request: "document" for top-level navigations,
@@ -105,17 +106,18 @@ func shell_wrap_candidate(c *gin.Context) bool {
 		return false
 	}
 
-	// Skip system endpoints and static assets
-	path := c.Request.URL.Path
-	if strings.HasPrefix(path, "/_/") {
+	// Skip core's own endpoints
+	if web_core_path(c.Request.URL) {
 		return false
 	}
+	path := c.Request.URL.Path
 
 	// The login app is always full-page: wrapping loads its interstitials into the
 	// sandboxed iframe with cookies stripped, where they loop. Resolved through
-	// app_login_owns, not a literal "login": a rename would loop, and an app that
-	// squatted the path would get its bundle running top-level and cookie-bearing.
-	if app_login_owns(web_segments(c.Request.URL)) {
+	// web_login_serves, not a literal "login": a rename would loop, and an app
+	// that squatted the path, or a domain route serving another page there, would
+	// get its bundle running top-level and cookie-bearing.
+	if web_login_serves(web_auth(c), c.Request.URL, web_route_match(c)) {
 		return false
 	}
 
@@ -333,6 +335,17 @@ func web_shell_token(c *gin.Context) {
 		return
 	}
 
+	// The frame's address, as the browser escapes it, parsed as net/http
+	// parses a request's target, keeping its escaping for the segments
+	// routing reads: a path beginning // is a path, not a host. A shell that
+	// names none leaves only the app's segment to resolve.
+	var address *url.URL
+	if strings.HasPrefix(input.Path, "/") && len(input.Path) <= shell_path_maximum {
+		if parsed, err := url.ParseRequestURI(input.Path); err == nil {
+			address = parsed
+		}
+	}
+
 	var a *App
 	if input.Service != "" {
 		// A client that wants one app's token rather than a page's - a push
@@ -347,9 +360,15 @@ func web_shell_token(c *gin.Context) {
 		// class's app. On a hosted domain whose route covers that path, the
 		// page is the route target's whatever the segment names, so the token
 		// is minted for it: minted for the app the segment named, the root
-		// app's at /, it was one app's token in another app's page.
+		// app's at /, it was one app's token in another app's page. The route
+		// is matched on the frame's whole address where the shell names it,
+		// since a route may cover a longer path than the first segment.
+		route := address
+		if route == nil {
+			route = &url.URL{Path: "/" + input.App}
+		}
 		var routed bool
-		a, routed = shell_route_app(user, c.Request.Host, &url.URL{Path: "/" + input.App})
+		a, routed = shell_route_app(user, c.Request.Host, route)
 		if !routed {
 			a = app_for_path(user, input.App)
 			if a == nil {
@@ -390,11 +409,9 @@ func web_shell_token(c *gin.Context) {
 	// subpath stops telling the frames it later shows elsewhere on the host
 	// that they are routed. A shell that names no path gets no key, and keeps
 	// the one /_/shell resolved.
-	// The path is the frame's address as the browser escapes it, so it is
-	// parsed, keeping its escaping for the segments routing reads.
 	if strings.HasPrefix(input.Path, "/") && len(input.Path) <= shell_path_maximum {
 		var domain gin.H
-		if address, err := url.Parse(input.Path); err == nil {
+		if address != nil {
 			domain = shell_domain(c.Request.Host, address)
 		}
 		result["domain"] = domain

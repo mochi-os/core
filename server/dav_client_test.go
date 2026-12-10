@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -737,6 +738,34 @@ func TestDavClientTellsUnreadableFromGone(t *testing.T) {
 	}
 	if len(got) != 7 {
 		t.Errorf("objects = %d, want the seven the server holds", len(got))
+	}
+}
+
+// TestDavClientAsksForTheHrefAsListed: a multiget names each object by the
+// href the server listed, so an escaped slash beside a `|`, which Go would
+// re-escape into a separator, still names the one object.
+func TestDavClientAsksForTheHrefAsListed(t *testing.T) {
+	private_endpoints_allowed(t)
+	var asked string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		asked = string(body)
+		w.WriteHeader(http.StatusMultiStatus)
+		w.Write([]byte(`<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"></D:multistatus>`))
+	}))
+	defer server.Close()
+	client, err := dav_client_for(&User{UID: "u-sync"}, dav_client_test_account(server.URL+"/cal/"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	if _, err := client.get(context.Background(), server.URL+"/cal/", []string{server.URL + "/cal/plain.ics", server.URL + "/cal/a|b%2Fc.ics"}); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !strings.Contains(asked, "<D:href>/cal/plain.ics</D:href>") {
+		t.Fatalf("CONTROL: the multiget = %q, want the plain href", asked)
+	}
+	if !strings.Contains(asked, "<D:href>/cal/a|b%2Fc.ics</D:href>") {
+		t.Errorf("THE POINT: the multiget = %q, want the href as listed", asked)
 	}
 }
 

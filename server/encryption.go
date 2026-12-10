@@ -778,7 +778,7 @@ func (t *encryption_transport) RoundTrip(r *http.Request) (*http.Response, error
 // would leave the other side waiting.
 func (d *encryption_matrix) request(ctx context.Context, method string, address *url.URL, body []byte) (int, []byte, error) {
 	if d.linked != nil {
-		target := d.linked.get("base") + address.EscapedPath()
+		target := d.linked.get("base") + url_escaped(address)
 		if address.RawQuery != "" {
 			target += "?" + address.RawQuery
 		}
@@ -799,7 +799,7 @@ func (d *encryption_matrix) request(ctx context.Context, method string, address 
 			}
 		}
 	}
-	path := strings.TrimPrefix(address.EscapedPath(), "/_matrix/client/v3/")
+	path := strings.TrimPrefix(url_escaped(address), "/_matrix/client/v3/")
 	parts := strings.Split(path, "/")
 	for i, part := range parts {
 		if unescaped, err := url.PathUnescape(part); err == nil {

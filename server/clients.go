@@ -487,7 +487,7 @@ func clients_route(c *gin.Context) bool {
 		clients_error(c, http.StatusNotFound, "M_UNRECOGNIZED", "No Matrix server here")
 		return true
 	}
-	path := c.Request.URL.EscapedPath()
+	path := url_escaped(c.Request.URL)
 	if path == "/.well-known/matrix/client" {
 		c.JSON(http.StatusOK, map[string]any{"m.homeserver": map[string]any{"base_url": clients_base(domain)}})
 		return true

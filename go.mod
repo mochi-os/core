@@ -257,8 +257,9 @@ require (
 
 // gomatrixserverlib at the pinned commit with fixes upstream does not have,
 // each marked "Changed for Mochi:" in third_party/gomatrixserverlib: two to
-// state resolution version 2.1 (room version 12, stateresolutionv2.go) and a
-// lenient reading of join rules (eventcontent.go).
+// state resolution version 2.1 (room version 12, stateresolutionv2.go), a
+// lenient reading of join rules (eventcontent.go), and a received request's
+// signature checked against its target as sent (fclient/request.go).
 replace github.com/matrix-org/gomatrixserverlib => ./third_party/gomatrixserverlib
 
 // go-webdav at the pinned commit with changes upstream does not have, marked

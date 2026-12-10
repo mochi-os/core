@@ -864,7 +864,7 @@ func (c *dav_client) get(ctx context.Context, collection string, hrefs []string)
 			continue
 		}
 		body.WriteString("<D:href>")
-		xml.EscapeText(&body, []byte(u.EscapedPath()))
+		xml.EscapeText(&body, []byte(url_escaped(u)))
 		body.WriteString("</D:href>")
 	}
 	body.WriteString(`</C:calendar-multiget>`)

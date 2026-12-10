@@ -496,7 +496,7 @@ func signature_string(r *http.Request, names []string) string {
 		value := ""
 		switch name {
 		case "(request-target)":
-			value = strings.ToLower(r.Method) + " " + r.URL.RequestURI()
+			value = strings.ToLower(r.Method) + " " + request_target(r)
 		case "host":
 			value = r.Header.Get("Host")
 			if value == "" {
@@ -770,18 +770,15 @@ func signature_component(r *http.Request, name string) (string, error) {
 	case "@method":
 		return r.Method, nil
 	case "@target-uri":
-		return "https://" + r.Host + r.URL.RequestURI(), nil
+		return "https://" + r.Host + request_target(r), nil
 	case "@authority":
 		return strings.TrimSuffix(strings.ToLower(r.Host), ":443"), nil
 	case "@scheme":
 		return "https", nil
 	case "@request-target":
-		return r.URL.RequestURI(), nil
+		return request_target(r), nil
 	case "@path":
-		if path := r.URL.EscapedPath(); path != "" {
-			return path, nil
-		}
-		return "/", nil
+		return request_path(r), nil
 	case "@query":
 		return "?" + r.URL.RawQuery, nil
 	}

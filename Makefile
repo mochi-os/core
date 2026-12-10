@@ -483,7 +483,8 @@ vulnerability-scan:
 # Go vulnerability database has not picked up. Mirrors the dependencies job
 # in .github/workflows/security.yml. The vendored gomatrixserverlib's own
 # go.mod states its minimum versions, not what core builds with, which core's
-# go.mod decides; it is skipped.
+# go.mod decides; it is skipped. So is .review, where review worktrees of
+# older commits keep the go.mod they were checked out with.
 dependency-scan:
 	docker run --rm -v $(CURDIR):/src:ro \
 	    -v $(HOME)/.cache/trivy:/root/.cache/trivy \
@@ -492,6 +493,7 @@ dependency-scan:
 	    --scanners vuln --severity HIGH,CRITICAL \
 	    --exit-code 1 --no-progress --timeout 10m \
 	    --skip-dirs /src/third_party \
+	    --skip-dirs /src/.review \
 	    --ignorefile /.trivyignore /src
 
 # Report whether the base image tag has moved past the digest the Dockerfile

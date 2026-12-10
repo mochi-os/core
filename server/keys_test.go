@@ -1426,3 +1426,112 @@ func TestSignatureKeyFailures(t *testing.T) {
 		t.Errorf("a signed fetch's failure should be remembered: %v, fetches = %d", err, d.fetches-before)
 	}
 }
+
+// TestSignatureVerifiesTheTargetAsSent: a received request's signature covers
+// the target as its sender wrote it, the text the routes split. A path holding
+// a | beside an encoded slash verifies when signed over that text and is
+// refused when signed over Go's re-escaping of it, in both signature forms; a
+// request this server sends is signed over the target Go's transport writes.
+func TestSignatureVerifiesTheTargetAsSent(t *testing.T) {
+	public, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key_id := "https://remote.example/users/bob#main-key"
+	fetch := func(ctx context.Context, id string, fresh bool) (string, error) {
+		if id == key_id {
+			return public, nil
+		}
+		return "", fmt.Errorf("unknown key")
+	}
+	ctx := context.Background()
+	body := []byte(`{"type":"Follow"}`)
+	digest := sha256.Sum256(body)
+	raw := "/inbox/a|b%2Fc"
+	escaped := "/inbox/a%7Cb/c"
+	received := func() *http.Request {
+		r := httptest.NewRequest("POST", "https://remote.example"+raw+"?page=1", bytes.NewReader(body))
+		r.Host = "remote.example"
+		return r
+	}
+
+	// Draft-cavage: (request-target) is the target as sent.
+	names := []string{"(request-target)", "host", "date", "digest"}
+	cavage := func(target string) *http.Request {
+		r := received()
+		r.Header.Set("Host", "remote.example")
+		r.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		r.Header.Set("Digest", "SHA-256="+base64.StdEncoding.EncodeToString(digest[:]))
+		text := "(request-target): post " + target + "\nhost: remote.example\ndate: " + r.Header.Get("Date") + "\ndigest: " + r.Header.Get("Digest")
+		signature, err := key_sign_rsa(private, []byte(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Signature", fmt.Sprintf(`keyId="%s",algorithm="rsa-sha256",headers="%s",signature="%s"`, key_id, strings.Join(names, " "), base64.StdEncoding.EncodeToString(signature)))
+		return r
+	}
+	if got := signature_string(cavage(raw+"?page=1"), names); !strings.HasPrefix(got, "(request-target): post "+raw+"?page=1\n") {
+		t.Errorf("the signing string should name the target as sent: %q", got)
+	}
+	if _, err := signature_verify(ctx, cavage(raw+"?page=1"), body, fetch); err != nil {
+		t.Errorf("a signature over the target as sent should verify: %v", err)
+	}
+	if _, err := signature_verify(ctx, cavage(escaped+"?page=1"), body, fetch); err == nil {
+		t.Error("a signature over Go's re-escaping of the target should be refused")
+	}
+
+	// A request this server sends goes out as Go's transport writes its
+	// target, and is signed over that.
+	out, err := http.NewRequest("POST", "https://remote.example"+raw+"?page=1", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signature_sign(out, key_id, private, body); err != nil {
+		t.Fatal(err)
+	}
+	if out.URL.RequestURI() != escaped+"?page=1" {
+		t.Fatalf("Go's transport writes %q", out.URL.RequestURI())
+	}
+	arrived := httptest.NewRequest("POST", out.URL.RequestURI(), bytes.NewReader(body))
+	arrived.Host = "remote.example"
+	for name, values := range out.Header {
+		arrived.Header[name] = values
+	}
+	if _, err := signature_verify(ctx, arrived, body, fetch); err != nil {
+		t.Errorf("a request this server signs should verify as it arrives: %v", err)
+	}
+
+	// RFC 9421: @target-uri, @request-target and @path are the target as sent.
+	fresh := fmt.Sprintf(`;created=%d;keyid="%s";alg="rsa-v1_5-sha256"`, time.Now().Unix(), key_id)
+	pkcs := func(base []byte) []byte {
+		signature, err := key_sign_rsa(private, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signature
+	}
+	content := "sha-256=:" + base64.StdEncoding.EncodeToString(digest[:]) + ":"
+	message := func(component string, value string) *http.Request {
+		r := received()
+		r.Header.Set("Content-Digest", content)
+		components := [][2]string{{"@method", "POST"}}
+		if component != "@target-uri" {
+			components = append(components, [2]string{"@authority", "remote.example"})
+		}
+		components = append(components, [2]string{component, value}, [2]string{"content-digest", content})
+		signature_message_test_sign(r, "sig1", components, fresh, pkcs)
+		return r
+	}
+	for _, c := range []struct{ component, sent, reescaped string }{
+		{"@target-uri", "https://remote.example" + raw + "?page=1", "https://remote.example" + escaped + "?page=1"},
+		{"@request-target", raw + "?page=1", escaped + "?page=1"},
+		{"@path", raw, escaped},
+	} {
+		if _, err := signature_verify(ctx, message(c.component, c.sent), body, fetch); err != nil {
+			t.Errorf("%s as sent should verify: %v", c.component, err)
+		}
+		if _, err := signature_verify(ctx, message(c.component, c.reescaped), body, fetch); err == nil || !strings.Contains(err.Error(), "signature does not verify") {
+			t.Errorf("%s re-escaped should be refused: %v", c.component, err)
+		}
+	}
+}

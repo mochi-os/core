@@ -11,6 +11,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -1142,5 +1144,49 @@ func TestTextCut(t *testing.T) {
 		if got != test.want || len(got) > test.maximum || !utf8.ValidString(got) {
 			t.Errorf("THE POINT: %s: text_cut(%q, %d) = %q, want %q", test.name, test.text, test.maximum, got, test.want)
 		}
+	}
+}
+
+// TestURLEscaped: a path is split as it arrived, not as Go would escape it
+// again. A `|`, `^` or raw UTF-8 makes Go rebuild the path from its decoded
+// form, turning an escaped slash back into a separator.
+func TestURLEscaped(t *testing.T) {
+	for raw, want := range map[string]string{
+		"/a|b%2Fc":       "/a|b%2Fc",
+		"/a^b%2Fc":       "/a^b%2Fc",
+		"/caf\u00e9%2Fx": "/caf\u00e9%2Fx",
+		"/a%2Fb":         "/a%2Fb",
+		"/a/b":           "/a/b",
+		"/a%7Cb%2Fc":     "/a%7Cb%2Fc",
+	} {
+		address, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := url_escaped(address); got != want {
+			t.Errorf("THE POINT: url_escaped(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	// A RawPath that does not decode to Path is not the wire form of it.
+	stale := &url.URL{Path: "/x/y", RawPath: "/a%2Fb"}
+	if got := url_escaped(stale); got != "/x/y" {
+		t.Errorf("a RawPath that does not match Path = %q, want Go's escaping", got)
+	}
+
+	// A request a server received is signed as it arrived; one built here
+	// to send is signed as Go will send it.
+	received := httptest.NewRequest("GET", "http://example.com/inbox/a|b%2Fc?page=1", nil)
+	if got := request_target(received); got != "/inbox/a|b%2Fc?page=1" {
+		t.Errorf("THE POINT: request_target of a received request = %q", got)
+	}
+	if got := request_path(received); got != "/inbox/a|b%2Fc" {
+		t.Errorf("THE POINT: request_path of a received request = %q", got)
+	}
+	received.RequestURI = ""
+	if got := request_target(received); got != received.URL.RequestURI() {
+		t.Errorf("THE POINT: request_target of an outbound request = %q, want %q", got, received.URL.RequestURI())
+	}
+	if got := request_path(received); got != received.URL.EscapedPath() {
+		t.Errorf("THE POINT: request_path of an outbound request = %q, want %q", got, received.URL.EscapedPath())
 	}
 }

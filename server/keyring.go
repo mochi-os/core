@@ -273,7 +273,7 @@ func keyring_request(ctx context.Context, account string, user string, device st
 	}
 	// Split before unescaping, so an escaped slash in a part - a secret
 	// storage key's id, say - stays in it.
-	parts := strings.Split(strings.Trim(address.EscapedPath(), "/"), "/")
+	parts := strings.Split(strings.Trim(url_escaped(address), "/"), "/")
 	for i, part := range parts {
 		if unescaped, err := url.PathUnescape(part); err == nil {
 			parts[i] = unescaped

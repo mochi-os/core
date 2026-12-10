@@ -747,6 +747,36 @@ func (r *matrix_remote) call_as(t *testing.T, method string, path string, conten
 	return matrix_engine_request(t, built)
 }
 
+// call_raw sends a request whose target goes on the wire as raw, signed over
+// the target signed, as a server whose own escaping differs from Go's does.
+// The library builds only targets Go would write, so the request is put
+// together by hand.
+func (r *matrix_remote) call_raw(t *testing.T, method string, raw string, signed string) (int, map[string]any) {
+	t.Helper()
+	message, err := json.Marshal(map[string]any{"method": method, "uri": signed, "origin": string(r.name), "destination": "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err = gomatrixserverlib.SignJSON(string(r.name), r.key, r.private, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Signatures map[string]map[string]string `json:"signatures"`
+	}
+	if err := json.Unmarshal(message, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	signature := parsed.Signatures[string(r.name)][string(r.key)]
+	if signature == "" {
+		t.Fatalf("no signature in %s", message)
+	}
+	request := httptest.NewRequest(method, "http://example.com"+raw, nil)
+	request.Host = "example.com"
+	request.Header.Set("Authorization", fmt.Sprintf(`X-Matrix origin="%s",key="%s",sig="%s",destination="example.com"`, r.name, r.key, signature))
+	return matrix_engine_request(t, request)
+}
+
 // matrix_engine_request hands a request to the engine and answers its status
 // and body.
 func matrix_engine_request(t *testing.T, request *http.Request) (int, map[string]any) {
@@ -1009,6 +1039,16 @@ func TestMatrixRequests(t *testing.T) {
 	// An event id of version 3 may hold a slash, sent escaped.
 	if status, body := r.call(t, "GET", "/_matrix/federation/v1/event/"+url.PathEscape("$abc/def+ghi"), nil); status != 404 || body["errcode"] != "M_NOT_FOUND" {
 		t.Errorf("an escaped slash in an event id = %d %v, want the event looked for", status, body)
+	}
+	// A server that leaves `|` unescaped sends the path Go would rebuild with
+	// `%7C` and the slash unescaped: the signature covers the target as sent,
+	// and the path splits as sent.
+	raw := "/_matrix/federation/v1/event/$abc|def%2Fghi"
+	if status, body := r.call_raw(t, "GET", raw, raw); status != 404 || body["errcode"] != "M_NOT_FOUND" {
+		t.Errorf("THE POINT: an event id holding | beside an escaped slash = %d %v, want the event looked for", status, body)
+	}
+	if status, _ := r.call_raw(t, "GET", raw, "/_matrix/federation/v1/event/$abc%7Cdef/ghi"); status != 401 {
+		t.Errorf("THE POINT: a signature over Go's re-escaping of the target = %d, want 401", status)
 	}
 	// A user id naming no valid server is a bad request.
 	if status, _ := r.call(t, "GET", "/_matrix/federation/v1/query/profile?user_id="+url.QueryEscape("@user1:localhost:http")+"&field=displayname", nil); status != 400 {

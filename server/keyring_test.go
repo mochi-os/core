@@ -563,6 +563,11 @@ func TestKeyringBackup(t *testing.T) {
 	if _, read := keys_request(t, "m1", "@alice:example.com", ad, "GET", "user/@alice:example.com/account_data/m.secret_storage.key.ab%2Fcd", nil); read["key"] != "slashed" {
 		t.Errorf("THE POINT: a type with an escaped slash kept and read: %v", read)
 	}
+	// A `|` beside the escaped slash makes Go rebuild the path, unescaping it.
+	keys_request(t, "m1", "@alice:example.com", ad, "PUT", "user/@alice:example.com/account_data/m.secret_storage.key.a|b%2Fcd", map[string]any{"key": "piped"})
+	if _, read := keys_request(t, "m1", "@alice:example.com", ad, "GET", "user/@alice:example.com/account_data/m.secret_storage.key.a|b%2Fcd", nil); read["key"] != "piped" {
+		t.Errorf("THE POINT: a type with | beside an escaped slash kept and read: %v", read)
+	}
 	refused := func(account string, user string, device string, path string, want int) {
 		t.Helper()
 		if status, _ := keys_request(t, account, user, device, "GET", path, nil); status != want {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -271,7 +272,20 @@ func readHTTPRequest(req *http.Request) (*FederationRequest, error) { // nolint:
 	var result FederationRequest
 
 	result.fields.Method = req.Method
+	// Changed for Mochi: a request received is checked against its target as
+	// its sender wrote it, not as Go escapes the decoded path afresh. The two
+	// differ for a path holding a character Go escapes ("|", "^") beside an
+	// escaped slash, and the server routes on the target as sent, so a
+	// signature over the other form would not bind the parts it routes on.
 	result.fields.RequestURI = req.URL.RequestURI()
+	if raw := req.URL.RawPath; req.RequestURI != "" && raw != "" {
+		if path, err := url.PathUnescape(raw); err == nil && path == req.URL.Path {
+			result.fields.RequestURI = raw
+			if req.URL.ForceQuery || req.URL.RawQuery != "" {
+				result.fields.RequestURI += "?" + req.URL.RawQuery
+			}
+		}
+	}
 
 	content, err := io.ReadAll(req.Body)
 	if err != nil {

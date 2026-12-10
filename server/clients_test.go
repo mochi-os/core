@@ -2735,6 +2735,31 @@ func TestClientsParts(t *testing.T) {
 	}
 }
 
+// TestClientsPipeBesideEscapedSlash: a transaction id holding a `|` beside
+// an escaped slash, which makes Go rebuild the path with the slash
+// unescaped, stays one segment of the send route, and is the same id
+// however its `|` is written.
+func TestClientsPipeBesideEscapedSlash(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	room, err := a.CreateRoom(t.Context(), &mautrix.ReqCreateRoom{Name: "Pipes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/_matrix/client/v3/rooms/" + url.PathEscape(string(room.RoomID)) + "/send/org.example.pipe/"
+	status, body := clients_request(t, a, "PUT", base+"a|b%2Fc", map[string]any{"value": "piped"})
+	sent, _ := body["event_id"].(string)
+	if status != 200 || sent == "" {
+		t.Fatalf("THE POINT: a transaction id with | beside an escaped slash = %d %v", status, body)
+	}
+	if status, body := clients_request(t, a, "PUT", base+"a%7Cb%2Fc", map[string]any{"value": "again"}); status != 200 || body["event_id"] != sent {
+		t.Errorf("the same transaction written with %%7C = %d %v, want %s", status, body, sent)
+	}
+	if status, body := clients_request(t, a, "GET", "/_matrix/client/v3/rooms/"+url.PathEscape(string(room.RoomID))+"/event/"+url.PathEscape(sent), nil); status != 200 || fmt.Sprint(body["content"]) != "map[value:piped]" {
+		t.Errorf("the event sent = %d %v", status, body)
+	}
+}
+
 // TestClientsFederation: another server is answered what room one of this
 // server's aliases names, this server's directory, a walk of a space here,
 // and a knock of its user's on a room whose rule is to knock - which the

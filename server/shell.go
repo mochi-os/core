@@ -115,7 +115,7 @@ func shell_wrap_candidate(c *gin.Context) bool {
 	// sandboxed iframe with cookies stripped, where they loop. Resolved through
 	// app_login_owns, not a literal "login": a rename would loop, and an app that
 	// squatted the path would get its bundle running top-level and cookie-bearing.
-	if app_login_owns(strings.Trim(path, "/")) {
+	if app_login_owns(web_segments(c.Request.URL)) {
 		return false
 	}
 
@@ -349,7 +349,7 @@ func web_shell_token(c *gin.Context) {
 		// is minted for it: minted for the app the segment named, the root
 		// app's at /, it was one app's token in another app's page.
 		var routed bool
-		a, routed = shell_route_app(user, c.Request.Host, "/"+input.App)
+		a, routed = shell_route_app(user, c.Request.Host, &url.URL{Path: "/" + input.App})
 		if !routed {
 			a = app_for_path(user, input.App)
 			if a == nil {
@@ -390,8 +390,14 @@ func web_shell_token(c *gin.Context) {
 	// subpath stops telling the frames it later shows elsewhere on the host
 	// that they are routed. A shell that names no path gets no key, and keeps
 	// the one /_/shell resolved.
+	// The path is the frame's address as the browser escapes it, so it is
+	// parsed, keeping its escaping for the segments routing reads.
 	if strings.HasPrefix(input.Path, "/") && len(input.Path) <= shell_path_maximum {
-		result["domain"] = shell_domain(c.Request.Host, input.Path)
+		var domain gin.H
+		if address, err := url.Parse(input.Path); err == nil {
+			domain = shell_domain(c.Request.Host, address)
+		}
+		result["domain"] = domain
 	}
 	c.JSON(http.StatusOK, result)
 }
@@ -403,8 +409,8 @@ const shell_path_maximum = 4096
 // shell_domain is the domain route a page at path on host is served by, as a
 // frame's init carries it - its method, and for an entity route the entity's
 // id, fingerprint and class - or nil where none serves it.
-func shell_domain(host string, path string) gin.H {
-	match := domain_serving(host, path)
+func shell_domain(host string, address *url.URL) gin.H {
+	match := domain_serving(host, address)
 	if match == nil {
 		return nil
 	}
@@ -424,8 +430,8 @@ func shell_domain(host string, path string) gin.H {
 // entity's class - and whether a route serves the path at all. A path a route
 // serves is its target's or no app's: a redirect serves no page of ours, and a
 // target that is gone leaves an error page, and neither is given a token.
-func shell_route_app(user *User, host string, path string) (*App, bool) {
-	match := domain_serving(host, path)
+func shell_route_app(user *User, host string, address *url.URL) (*App, bool) {
+	match := domain_serving(host, address)
 	if match == nil {
 		return nil, false
 	}
@@ -491,7 +497,7 @@ func web_shell_init(c *gin.Context) {
 	result := gin.H{"menuToken": menu_token}
 	if referer := c.GetHeader("Referer"); referer != "" {
 		if u, err := url.Parse(referer); err == nil {
-			if domain := shell_domain(u.Hostname(), u.Path); domain != nil {
+			if domain := shell_domain(u.Hostname(), u); domain != nil {
 				result["domain"] = domain
 			}
 		}

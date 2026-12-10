@@ -648,7 +648,7 @@ func web_well_known_dav(c *gin.Context) {
 		dav_serve(c, a, aa, "/.well-known/"+feature)
 		return
 	}
-	if domain_match(c.Request.Host, root) != nil {
+	if domain_match(c.Request.Host, &url.URL{Path: root}) != nil {
 		root = "/.well-known/" + feature + "/"
 	}
 	c.Redirect(http.StatusPermanentRedirect, root)

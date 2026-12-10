@@ -217,6 +217,24 @@ func TestActionRoutesOnEscapedSegments(t *testing.T) {
 	if segments("/") != nil {
 		t.Error("the root has segments")
 	}
+	// A character Go escapes itself ("|", "^", "{") makes EscapedPath escape
+	// the decoded path afresh, where each %2F is a separator again.
+	for address, want := range map[string]string{
+		"/forums/abc/-/x%2Fdelete%7C|":   "forums|abc|-|x%2Fdelete||",
+		"/forums/abc/-/x%2Fdelete^":      "forums|abc|-|x%2Fdelete^",
+		"/forums/abc/-/x%2Fdelete/{a}":   "forums|abc|-|x%2Fdelete|{a}",
+		"/forums/abc/-/x%2Fdelete/a%20b": "forums|abc|-|x%2Fdelete|a b",
+	} {
+		if got := strings.Join(segments(address), "|"); got != want {
+			t.Errorf("THE POINT: %s split as %q; want %q", address, got, want)
+		}
+	}
+	// A RawPath that no longer decodes to Path (a Path rewritten in place) is
+	// not trusted: the path is escaped from Path, as EscapedPath does.
+	stale := &url.URL{Path: "/feeds/a/b", RawPath: "/forums/x%2Fy"}
+	if got := strings.Join(web_segments(stale), "|"); got != "feeds|a|b" {
+		t.Errorf("a stale RawPath was routed on: %q", got)
+	}
 
 	av := &AppVersion{Actions: map[string]AppAction{
 		":forum/-/:post":              {Function: "action_post"},

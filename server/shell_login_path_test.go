@@ -98,7 +98,7 @@ func TestShellAndClosingGateAgreeOnTheLoginApp(t *testing.T) {
 	for _, bound := range []string{"login", "welcome"} {
 		shell_login_app_set(t, bound)
 		for _, path := range []string{"/login", "/login/identity", "/welcome", "/welcome/identity", "/feeds"} {
-			owned := app_login_owns(trim_slashes(path))
+			owned := app_login_owns(web_segments(httptest.NewRequest("GET", path, nil).URL))
 			if shell_wraps(path) == owned {
 				t.Errorf("login_app=%q path=%q: shell wrap and login ownership disagree (owned=%v)", bound, path, owned)
 			}
@@ -106,14 +106,31 @@ func TestShellAndClosingGateAgreeOnTheLoginApp(t *testing.T) {
 	}
 }
 
-// trim_slashes matches how the closing gate in web.go normalises a request
-// path before asking app_login_owns.
-func trim_slashes(path string) string {
-	for len(path) > 0 && path[0] == '/' {
-		path = path[1:]
+// TestLoginExemptionReadsTheRoutedSegment: routing splits the escaped path, so
+// "/login%2Fx" names one segment, "login/x", and is served by the root app,
+// not by login. The exemptions judged the decoded path, "/login/x", and
+// exempted it as login's: the root app's page was served top-level, outside
+// the shell, and no account gate sent a closing or identity-less account on.
+func TestLoginExemptionReadsTheRoutedSegment(t *testing.T) {
+	create_test_routing_env(t)
+	shell_login_app_set(t, "login")
+
+	for _, path := range []string{"/login%2Fx", "/login%2fx", "/login%2F"} {
+		if !shell_wraps(path) {
+			t.Errorf("THE POINT: %s is routed to the root app, yet escaped the shell as the login app's", path)
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", path, nil)
+		c.Request.Header.Set("Accept", "text/html")
+		if !web_navigation(c) {
+			t.Errorf("THE POINT: %s is routed to the root app, yet the account gates passed it as the login app's", path)
+		}
 	}
-	for len(path) > 0 && path[len(path)-1] == '/' {
-		path = path[:len(path)-1]
+	// Control: the login app's own pages, escaped or not, stay exempt.
+	for _, path := range []string{"/login", "/login/", "/login/identity", "/login/a%2Fb"} {
+		if shell_wraps(path) {
+			t.Errorf("%s is the login app's and was shell-wrapped", path)
+		}
 	}
-	return path
 }

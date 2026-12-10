@@ -1553,9 +1553,17 @@ func app_login_route(name string) string {
 	return "/" + app_login_path() + "/" + name
 }
 
-func app_login_owns(raw string) bool {
+// app_login_owns reports whether a request path, given as the segments routing
+// reads (web_segments), is the login app's: its first segment is the login
+// path, which is one segment (the apppath pattern). Judged on the escaped
+// segments, as web_path routes, so "/login%2Fx" - routed to the root app with
+// "login/x" as its first segment - is not exempted as the login app's.
+func app_login_owns(segments []string) bool {
 	p := app_login_path()
-	return raw == p || strings.HasPrefix(raw, p+"/")
+	if len(segments) == 0 {
+		return p == ""
+	}
+	return segments[0] == p
 }
 
 // app_for_path finds the best app for a URL path with user preferences.

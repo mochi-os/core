@@ -9,8 +9,11 @@ package main
 import (
 	"context"
 	"net"
+	"net/http/httptest"
+	"net/url"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 )
 
@@ -528,7 +531,7 @@ func TestDomainMatch(t *testing.T) {
 	domain_update("example.com", map[string]any{"verified": 1})
 	route_create("example.com", "/blog", "app", "myapp", "", "", 0)
 
-	match := domain_match("example.com", "/blog/123")
+	match := domain_match_path("example.com", "/blog/123")
 	if match == nil {
 		t.Fatal("domain_match should find a match")
 	}
@@ -550,7 +553,7 @@ func TestDomainMatchVerificationRequired(t *testing.T) {
 	// Enable verification requirement
 	setting_set("domains_verification", "true")
 
-	match := domain_match("example.com", "/")
+	match := domain_match_path("example.com", "/")
 	if match != nil {
 		t.Error("domain_match should return nil for unverified domain when verification is required")
 	}
@@ -558,7 +561,7 @@ func TestDomainMatchVerificationRequired(t *testing.T) {
 	// Verify the domain
 	domain_update("example.com", map[string]any{"verified": 1})
 
-	match = domain_match("example.com", "/")
+	match = domain_match_path("example.com", "/")
 	if match == nil {
 		t.Error("domain_match should find match for verified domain")
 	}
@@ -575,7 +578,7 @@ func TestDomainMatchLongestPrefix(t *testing.T) {
 	route_create("example.com", "/blog/posts", "app", "posts", "", "", 0)
 
 	// Should match /blog/posts (longest prefix)
-	match := domain_match("example.com", "/blog/posts/123")
+	match := domain_match_path("example.com", "/blog/posts/123")
 	if match == nil {
 		t.Fatal("domain_match should find a match")
 	}
@@ -616,7 +619,7 @@ func TestDomainMatchSkipsDisabled(t *testing.T) {
 	route_create("example.com", "/blog", "app", "myapp", "", "", 0)
 	route_update("example.com", "/blog", map[string]any{"enabled": 0})
 
-	match := domain_match("example.com", "/blog")
+	match := domain_match_path("example.com", "/blog")
 	if match != nil {
 		t.Error("domain_match should skip disabled routes")
 	}
@@ -630,7 +633,7 @@ func TestDomainMatchWildcard(t *testing.T) {
 	domain_update("*.example.com", map[string]any{"verified": 1})
 	route_create("*.example.com", "/", "app", "wildcard", "", "", 0)
 
-	match := domain_match("blog.example.com", "/test")
+	match := domain_match_path("blog.example.com", "/test")
 	if match == nil {
 		t.Fatal("domain_match should match wildcard domain")
 	}
@@ -646,7 +649,7 @@ func TestDomainMatchNoRoute(t *testing.T) {
 	domain_register("example.com")
 	// No routes created
 
-	match := domain_match("example.com", "/blog")
+	match := domain_match_path("example.com", "/blog")
 	if match != nil {
 		t.Error("domain_match should return nil when no routes match")
 	}
@@ -656,7 +659,7 @@ func TestDomainMatchNoRoute(t *testing.T) {
 func TestDomainMatchUnknownDomain(t *testing.T) {
 	create_domains_test_env(t)
 
-	match := domain_match("unknown.com", "/")
+	match := domain_match_path("unknown.com", "/")
 	if match != nil {
 		t.Error("domain_match should return nil for unknown domain")
 	}
@@ -710,21 +713,81 @@ func TestDomainMatchPathBoundary(t *testing.T) {
 	route_create("example.com", "/blog", "app", "blog", "", "", 0)
 
 	// Should match /blog/anything
-	match := domain_match("example.com", "/blog/post")
+	match := domain_match_path("example.com", "/blog/post")
 	if match == nil {
 		t.Fatal("Should match /blog/post")
 	}
 
 	// Should match /blog exactly
-	match = domain_match("example.com", "/blog")
+	match = domain_match_path("example.com", "/blog")
 	if match == nil {
 		t.Fatal("Should match /blog exactly")
 	}
 
 	// Should NOT match /blogger (not a path boundary)
-	match = domain_match("example.com", "/blogger")
+	match = domain_match_path("example.com", "/blogger")
 	if match != nil {
 		t.Error("Should NOT match /blogger (not at path boundary)")
+	}
+}
+
+// domain_match_path is domain_match for a request path as a client sends it,
+// escaped.
+func domain_match_path(host, path string) *route_match {
+	address, err := url.Parse(path)
+	if err != nil {
+		panic(err)
+	}
+	return domain_match(host, address)
+}
+
+// TestDomainMatchReadsTheRoutedSegments: a route matched on the decoded path,
+// so with nested routes /a and /a/b a first segment "b%2Fzzz" under /a - an id
+// path() encoded - was served by /a/b, and the rest of the id routed there as
+// an action. A route serves a request only when the segments routing reads
+// begin with its own.
+func TestDomainMatchReadsTheRoutedSegments(t *testing.T) {
+	create_domains_test_env(t)
+	domain_register("example.com")
+	domain_update("example.com", map[string]any{"verified": 1})
+	route_create("example.com", "/a", "app", "outer", "", "", 0)
+	route_create("example.com", "/a/b", "app", "inner", "", "", 0)
+
+	target := func(path string) string {
+		if match := domain_match_path("example.com", path); match != nil {
+			return match.route.Target
+		}
+		return ""
+	}
+	if got := target("/a/b%2Fzzz/-/view"); got != "outer" {
+		t.Errorf("THE POINT: an encoded / in the id under /a was served by %q; want the route /a", got)
+	}
+	if got := target("/a%2Fb/-/view"); got != "" {
+		t.Errorf("THE POINT: the one segment \"a/b\" was served by %q; no route is named so", got)
+	}
+	// Controls: the paths as routes name them.
+	if got := target("/a/b/-/view"); got != "inner" {
+		t.Errorf("/a/b/-/view was served by %q; want /a/b", got)
+	}
+	if got := target("/a/c"); got != "outer" {
+		t.Errorf("/a/c was served by %q; want /a", got)
+	}
+}
+
+// TestRouteActionIsTheSegmentsAfterTheRoute: the action a request on a route
+// names is its segments after the route's own, with an encoded / kept in its
+// segment.
+func TestRouteActionIsTheSegmentsAfterTheRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set("domain_route", &route{Path: "/a"})
+	address, _ := url.Parse("/a/b%2Fzzz/-/view")
+	if got := web_route_action(c, web_segments(address)); got != "b%2Fzzz/-/view" {
+		t.Errorf("the action is %q; want b%%2Fzzz/-/view", got)
+	}
+	c.Set("domain_route", &route{Path: "/"})
+	if got := web_route_action(c, web_segments(address)); got != "a/b%2Fzzz/-/view" {
+		t.Errorf("the whole-domain route's action is %q", got)
 	}
 }
 
@@ -736,7 +799,7 @@ func TestDomainMatchEmptyPath(t *testing.T) {
 	domain_update("example.com", map[string]any{"verified": 1})
 	route_create("example.com", "", "app", "root", "", "", 0)
 
-	match := domain_match("example.com", "/anything/here")
+	match := domain_match_path("example.com", "/anything/here")
 	if match == nil {
 		t.Fatal("Empty path route should match any path")
 	}
@@ -843,7 +906,7 @@ func route_normalise_domain(t *testing.T, name string) {
 // route_normalise_target reports which route answers a request, by target, or ""
 // for no match.
 func route_normalise_target(name, path string) string {
-	match := domain_match(name, path)
+	match := domain_match_path(name, path)
 	if match == nil {
 		return ""
 	}
@@ -976,7 +1039,7 @@ func TestRootRouteSpellingsNameOneRoute(t *testing.T) {
 		t.Error("an empty path created a second whole-domain route alongside \"/\"")
 	}
 	for _, request := range []string{"/", "/anything", "/deep/path"} {
-		match := domain_match("example.com", request)
+		match := domain_match_path("example.com", request)
 		if match == nil || match.route.Target != "whole" {
 			t.Errorf("request %q did not resolve the whole-domain route", request)
 			continue

@@ -2155,10 +2155,10 @@ func TestAppIsLogin(t *testing.T) {
 	if got := app_login_route("closing"); got != "/login/closing" {
 		t.Errorf("route = %q, want /login/closing", got)
 	}
-	if !app_login_owns("login") || !app_login_owns("login/identity") {
+	if !app_login_owns([]string{"login"}) || !app_login_owns([]string{"login", "identity"}) {
 		t.Error("login path must be owned by the login app")
 	}
-	if app_login_owns("feeds") {
+	if app_login_owns([]string{"feeds"}) {
 		t.Error("an unrelated path must not be owned by the login app")
 	}
 
@@ -2178,7 +2178,7 @@ func TestAppIsLogin(t *testing.T) {
 	if got := app_login_route("identity"); got != "/welcome/identity" {
 		t.Errorf("override route = %q, want /welcome/identity", got)
 	}
-	if !app_login_owns("welcome") || app_login_owns("login") {
+	if !app_login_owns([]string{"welcome"}) || app_login_owns([]string{"login"}) {
 		t.Error("ownership must follow the override")
 	}
 }

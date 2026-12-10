@@ -335,7 +335,7 @@ func certificate_answered(host string) bool {
 // as the server in the route owner's context with the host as its argument. A
 // truthy answer claims the host.
 func certificate_app_answers(host string) bool {
-	match := domain_match(host, "/")
+	match := domain_match(host, &url.URL{Path: "/"})
 	if match == nil || match.route == nil || match.route.Method != "app" || match.route.Owner == "" {
 		return false
 	}
@@ -729,8 +729,13 @@ func domain_verify(name string) (bool, error) {
 	return false, nil
 }
 
-// domain_match finds the best matching route for a host and path
-func domain_match(host, path string) *route_match {
+// domain_match finds the best matching route for a host and a request's path.
+// A route serves the path only where the segments routing reads (web_segments)
+// begin with the route's own: "/blog%2Fx/y" is the one segment "blog/x" and
+// then "y", served by neither "/blog" nor "/blog/x", where the decoded path
+// "/blog/x/y" picked whichever of the two came first and routed the rest of the
+// id as an action.
+func domain_match(host string, address *url.URL) *route_match {
 	d := domain_lookup(host)
 	if d == nil {
 		return nil
@@ -744,6 +749,8 @@ func domain_match(host, path string) *route_match {
 	var routes []route
 	db.scans(&routes, "select * from routes where domain=? and enabled=1 order by priority desc, length(path) desc", d.Domain)
 
+	path := address.Path
+	segments := web_segments(address)
 	for _, r := range routes {
 		// The whole-domain route is a zero-length prefix, so the remainder is the
 		// request path entire, leading slash and all - the same shape every other
@@ -755,6 +762,9 @@ func domain_match(host, path string) *route_match {
 		if prefix == "/" {
 			prefix = ""
 		}
+		if !route_segments_begin(prefix, segments) {
+			continue
+		}
 		if strings.HasPrefix(path, prefix) {
 			remaining := strings.TrimPrefix(path, prefix)
 			if prefix == "" || remaining == "" || strings.HasPrefix(remaining, "/") {
@@ -764,6 +774,25 @@ func domain_match(host, path string) *route_match {
 	}
 
 	return nil
+}
+
+// route_segments_begin reports whether a request's segments, as routing reads
+// them (web_segments), begin with those of a route's path.
+func route_segments_begin(prefix string, segments []string) bool {
+	trimmed := strings.Trim(prefix, "/")
+	if trimmed == "" {
+		return true
+	}
+	parts := strings.Split(trimmed, "/")
+	if len(parts) > len(segments) {
+		return false
+	}
+	for i, part := range parts {
+		if action_escape(part) != segments[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // route_context_valid reports whether a route context survives use as one path
@@ -1005,8 +1034,8 @@ func delegation_check(domain_name, path string, owner string) bool {
 // cancelled closure need it to be, and leaves core's own endpoints on the
 // host working. A route naming nobody is left alone: it never resolved an owner in
 // the first place, so it is not the account-is-gone case this guards.
-func domain_serving(host, path string) *route_match {
-	match := domain_match(host, path)
+func domain_serving(host string, address *url.URL) *route_match {
+	match := domain_match(host, address)
 	if match != nil && match.route.Owner != "" && !user_active(match.route.Owner) {
 		return nil
 	}
@@ -1016,7 +1045,7 @@ func domain_serving(host, path string) *route_match {
 // domains_middleware returns gin middleware for domain routing
 func domains_middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		match := domain_serving(c.Request.Host, c.Request.URL.Path)
+		match := domain_serving(c.Request.Host, c.Request.URL)
 		if match != nil {
 			c.Set("domain_route", match.route)
 			c.Set("domain_method", match.route.Method)

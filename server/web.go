@@ -2810,7 +2810,7 @@ func web_navigation(c *gin.Context) bool {
 		return false
 	}
 	path := c.Request.URL.Path
-	if strings.HasPrefix(path, "/_/") || app_login_owns(strings.Trim(path, "/")) {
+	if strings.HasPrefix(path, "/_/") || app_login_owns(web_segments(c.Request.URL)) {
 		return false
 	}
 	method, _ := c.Get("domain_method")
@@ -2832,8 +2832,19 @@ func web_action_answer(c *gin.Context, a *App, name string, e *Entity, routing s
 // decoded path made x%2Fdelete as a forum post's id the path to its delete
 // action, so no id holding a "/" could be routed. Each segment is unescaped
 // and given back only the escapes the action router keeps (action_escape).
+//
+// The path is the client's own escaping, RawPath, wherever it still decodes to
+// Path. EscapedPath answers RawPath only when every character in it is one Go
+// would leave unescaped itself, and otherwise escapes Path afresh, so a "|" or
+// "^" anywhere in the path turned each "%2F" back into a separator.
 func web_segments(address *url.URL) []string {
-	raw := strings.Trim(address.EscapedPath(), "/")
+	escaped := address.EscapedPath()
+	if address.RawPath != "" {
+		if decoded, err := url.PathUnescape(address.RawPath); err == nil && decoded == address.Path {
+			escaped = address.RawPath
+		}
+	}
+	raw := strings.Trim(escaped, "/")
 	if raw == "" {
 		return nil
 	}
@@ -2848,25 +2859,20 @@ func web_segments(address *url.URL) []string {
 }
 
 // web_route_action is the action a request on a domain route names: its
-// segments after those of the route's own path. A request whose escaped
-// segments do not begin with the route's path - one that encoded a "/" inside
-// the route's prefix - is routed on the decoded remainder, as it always was.
-func web_route_action(c *gin.Context, segments []string, remaining string) string {
+// segments after those of the route's own path, which domain_match served the
+// request only for beginning them (route_segments_begin).
+func web_route_action(c *gin.Context, segments []string) string {
 	value, _ := c.Get("domain_route")
 	if r, ok := value.(*route); ok && r != nil {
-		var prefix []string
 		if path := strings.Trim(r.Path, "/"); path != "" {
-			prefix = strings.Split(path, "/")
-		}
-		if len(prefix) <= len(segments) && slices.Equal(prefix, segments[:len(prefix)]) {
-			return strings.Join(segments[len(prefix):], "/")
+			depth := len(strings.Split(path, "/"))
+			if depth > len(segments) {
+				return ""
+			}
+			return strings.Join(segments[depth:], "/")
 		}
 	}
-	parts := strings.Split(strings.TrimPrefix(remaining, "/"), "/")
-	for i, part := range parts {
-		parts[i] = action_escape(part)
-	}
-	return strings.Join(parts, "/")
+	return strings.Join(segments, "/")
 }
 
 func web_path(c *gin.Context) {
@@ -2924,7 +2930,7 @@ func web_path(c *gin.Context) {
 	if method, exists := c.Get("domain_method"); exists && method.(string) != "" && !strings.HasPrefix(c.Request.URL.Path, "/_/") {
 		target := c.GetString("domain_target")
 		remaining := c.GetString("domain_remaining")
-		action := web_route_action(c, segments, remaining)
+		action := web_route_action(c, segments)
 
 		switch method.(string) {
 		case "app":

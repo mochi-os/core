@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -483,6 +484,7 @@ func clients_route(c *gin.Context) bool {
 		return true
 	}
 	domain := federation_domain(c)
+	clients_adopt(domain)
 	if !federation_local(domain) {
 		clients_error(c, http.StatusNotFound, "M_UNRECOGNIZED", "No Matrix server here")
 		return true
@@ -961,11 +963,41 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 // Accounts are made in Mochi. A development server with [development]
 // registration on makes them through the client interface too, so a test
 // suite that registers its people, as Complement does, can drive the engine:
-// each registration is a user, their handle on the server's domain and a
-// hosted Matrix account on it, the password given kept as one minted for it.
+// each registration is a user, their handle on the domain the registration
+// came by, one the server serves, and a hosted Matrix account on it, the
+// password given kept as one minted for it.
 
 // clients_registration is whether the client interface takes registrations.
 var clients_registration = false
+
+// clients_adopt registers the host a request came by as a verified domain,
+// where it has none, while registrations are taken: a test suite reaches the
+// server it drives by the name it gave it, which its people register on and
+// other servers send to, and no owner is there to add it first. A host that
+// is no domain name, localhost or an address, is left alone.
+func clients_adopt(domain spec.ServerName) {
+	if !clients_registration {
+		return
+	}
+	name := domain_normalise(federation_host(domain))
+	if name == "" || name == "localhost" || net.ParseIP(name) != nil || !domain_name_valid(name) || strings.HasPrefix(name, "*.") || domain_lookup(name) != nil {
+		return
+	}
+	held := lock("domains automatic")
+	held.Lock()
+	defer held.Unlock()
+	if domain_lookup(name) != nil {
+		return
+	}
+	if _, err := domain_register(name); err != nil {
+		warn("Unable to register domain %s for registrations: %v", name, err)
+		return
+	}
+	if err := domain_update(name, map[string]any{"verified": 1}); err != nil {
+		warn("Unable to mark domain %s verified: %v", name, err)
+	}
+	info("Registered domain %s, which registrations came by", name)
+}
 
 // clients_localpart is the form of a name registered: a Matrix localpart of
 // letters, digits, hyphens and underscores. A registration records its handle
@@ -978,9 +1010,9 @@ func clients_register_flows() map[string]any {
 	return map[string]any{"flows": []any{map[string]any{"stages": []string{"m.login.dummy"}}}, "params": map[string]any{}, "session": random_alphanumeric(24)}
 }
 
-// clients_register makes an account for a name on the server's own domain,
-// once the client has answered the dummy stage, and signs a device in to it
-// unless asked not to.
+// clients_register makes an account for a name on the domain the request came
+// by, one the server serves, once the client has answered the dummy stage,
+// and signs a device in to it unless asked not to.
 func clients_register(c *gin.Context, domain spec.ServerName) {
 	var body struct {
 		Username string `json:"username"`
@@ -1000,8 +1032,8 @@ func clients_register(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusForbidden, "M_GUEST_ACCESS_FORBIDDEN", "Guests are not taken")
 		return
 	}
-	if string(domain) != server_domain() {
-		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "Accounts are registered on the server's own domain")
+	if !domain_served(string(domain)) {
+		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "Accounts are registered on a domain the server serves")
 		return
 	}
 	if body.Auth.Type != "m.login.dummy" {

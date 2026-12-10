@@ -33,12 +33,9 @@ import (
 	"mellium.im/xmpp/jid"
 )
 
-// relay_domain is the domain a user's server hosts relayed rooms under: its
-// own, else that of the user's first hosted XMPP account, or "".
+// relay_domain is the domain a user's server hosts relayed rooms under: that
+// of the user's first hosted XMPP account, or "".
 func relay_domain(user *User) string {
-	if domain := server_domain(); domain != "" && xmpp_served(domain) {
-		return domain
-	}
 	row, _ := networks_database().row("select domain from actors where user=? and network='xmpp' and deleted=0 order by created limit 1", user.UID)
 	return row_string(row, "domain")
 }

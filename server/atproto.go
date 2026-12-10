@@ -277,10 +277,10 @@ func atproto_apex_taken(user *User, domain string, id string) bool {
 }
 
 // atproto_apex_allowed says whether a user's account id on a domain may take
-// the domain itself as its handle: a domain the user runs, not this server's,
-// where no other account of theirs took it already.
+// the domain itself as its handle: a domain the user runs, where no other
+// account of theirs took it already.
 func atproto_apex_allowed(user *User, domain string, id string) bool {
-	return domain != server_domain() && domain_owned(user, domain) && !atproto_apex_taken(user, domain, id)
+	return domain_owned(user, domain) && !atproto_apex_taken(user, domain, id)
 }
 
 // atproto_reaches checks that a handle's host reaches this server before
@@ -398,10 +398,10 @@ func atproto_account_create(ctx context.Context, user *User, id string) error {
 // since is not this server's to end. With the directory not to be read, its
 // tombstone is owed (plc_owe), keyed to the user and the account, and sent
 // only once the identity is found to be this server's (plc_owed): naming
-// this server's domain with that key, where a move would take it there
-// (restore_target), or with one of the operations this server sent to move it
-// as its last, which on the account's own domain alone tells it from its old
-// server's; with none sent there, nothing is owed. The stream is told nothing
+// this server on the domain recorded as the one it moves onto, other than its
+// own, with that key (restore_recorded), or with one of the operations this
+// server sent to move it as its last, which on the account's own domain alone
+// tells it from its old server's; with none sent there, nothing is owed. The stream is told nothing
 // of it. The account is read under the identity's hold, which a move takes
 // until it has made the account this server's (restore_carry), so it goes as
 // the move left it. The error is a registration that could not be read, or a
@@ -432,14 +432,16 @@ func atproto_account_remove(user *User, id string) error {
 		here, operation, certain := restore_here(ctx, user, row, did)
 		switch {
 		case !certain:
-			// On this server's domain the identity naming it is this
-			// server's; on the account's own, which its old server's
-			// identity names as well, only the identity whose last operation
-			// is one this server sent to move it (restore_operations), and
-			// with none sent nothing is owed.
+			// On the domain recorded as the one it moves onto, other than
+			// its own, the identity naming it is this server's; on the
+			// account's own, which its old server's identity names as well,
+			// only the identity whose last operation is one this server sent
+			// to move it (restore_operations), and with none sent nothing is
+			// owed.
 			endpoint, sent := "", restore_operations(row)
-			if target := restore_target(user, row); target == server_domain() {
-				endpoint = atproto_endpoint(target)
+			own, _ := account_data(row)["domain"].(string)
+			if recorded := restore_recorded(row); recorded != "" && recorded != own {
+				endpoint = atproto_endpoint(recorded)
 			} else if len(sent) == 0 {
 				info("Bluesky identity %s of a restored account removed: nothing owed, no move of it sent from here", did)
 				did = ""
@@ -501,7 +503,7 @@ func atproto_profile_pinned(user *User, id string, did string) map[string]any {
 	if a == nil {
 		return nil
 	}
-	result, err := activitypub_call(user, a, "atproto/featured", Map{"account": id})
+	result, err := activitypub_call(user, a, "atproto/featured", app_call_on(actor_domain(user, id), Map{"account": id}))
 	if err != nil {
 		debug("Bluesky featured from %s: %v", a.id, err)
 		return nil
@@ -941,18 +943,14 @@ func atproto_host(domain string) string {
 }
 
 // atproto_crawl_all asks the relay to read every host this server keeps
-// Bluesky repositories on: the server's own domain, where a first account is
-// made, and each domain an account is on. At startup and when the owner
-// switches Bluesky on, so the relay is listening before a first account's
-// events go out rather than asked to after them.
+// Bluesky repositories on: each domain an account is on. At startup and when
+// the owner switches Bluesky on; a domain's first account asks for its own
+// crawl as it is made.
 func atproto_crawl_all() {
 	if !network_enabled("bluesky") {
 		return
 	}
 	domains := map[string]bool{}
-	if domain := server_domain(); domain != "" {
-		domains[domain] = true
-	}
 	for _, a := range atproto_active() {
 		domains[a.domain] = true
 	}
@@ -1708,13 +1706,13 @@ func atproto_well_known(c *gin.Context) {
 
 // atproto_describe_server describes this server as a data server: its own
 // identifier as the data server of the accounts on the domain asked, one of
-// its own, else on the server's domain (xrpc_server_did, which a token for
-// this server must name), the domain handles are made under, and that
-// accounts are not made through the protocol.
+// its own (xrpc_server_did, which a token for this server must name), the
+// domain handles are made under, and that accounts are not made through the
+// protocol. Asked through a host that is not its own, it describes nothing.
 func atproto_describe_server(c *gin.Context) {
 	domain := activitypub_host(c)
 	if !domain_ours(domain) {
-		domain = server_domain()
+		domain = ""
 	}
 	did := xrpc_server_did(domain)
 	if domain == "" || did == "" {
@@ -2492,27 +2490,30 @@ func atproto_generators(c *gin.Context) []map[string]any {
 
 // atproto_generators_repair names this server's service at the host each
 // account is reached at in the generator records made while every record
-// named it at the server's own domain: the index asks that host for the
+// named it at one domain the server shared: the index asks that host for the
 // feed, which answers no account reached at another (atproto_skeleton), and
-// the record showed every domain's accounts as the one server's. Rewritten
-// under its own key, a feed keeps its address. A record naming another
-// service is left as it is.
+// the record showed every domain's accounts as the one server's. A record
+// naming the service on any of the server's domains but the account's own is
+// renamed to the account's; rewritten under its own key, a feed keeps its
+// address. A record naming another service is left as it is.
 func atproto_generators_repair(ctx context.Context) {
-	own := server_domain()
-	if own == "" || !network_enabled("bluesky") {
+	if !network_enabled("bluesky") {
 		return
 	}
-	former := atproto_generator_did(own)
-	for _, a := range atproto_active() {
-		if named := atproto_generator_did(a.domain); named != former {
-			atproto_generators_rename(ctx, a.r.user, a.r.account, former, named)
+	formers := map[string]bool{}
+	for _, d := range domain_list() {
+		if !strings.HasPrefix(d.Domain, "*.") {
+			formers[atproto_generator_did(d.Domain)] = true
 		}
+	}
+	for _, a := range atproto_active() {
+		atproto_generators_rename(ctx, a.r.user, a.r.account, formers, atproto_generator_did(a.domain))
 	}
 }
 
-// atproto_generators_rename gives an account's generator records naming one
-// service another, under the repository's writer.
-func atproto_generators_rename(ctx context.Context, user *User, account string, former string, named string) {
+// atproto_generators_rename gives an account's generator records naming any
+// of the former services the one named, under the repository's writer.
+func atproto_generators_rename(ctx context.Context, user *User, account string, formers map[string]bool, named string) {
 	release := repository_lock(user, account)
 	defer release()
 	r := repository_get(user, account)
@@ -2529,7 +2530,7 @@ func atproto_generators_rename(ctx context.Context, user *User, account string, 
 		items, next := repository_records(user, account, "app.bsky.feed.generator", 100, cursor, true)
 		for _, item := range items {
 			value, _ := item["value"].(map[string]any)
-			if did, _ := value["did"].(string); did != former {
+			if did, _ := value["did"].(string); did == named || !formers[did] {
 				continue
 			}
 			value["did"] = named
@@ -2577,7 +2578,7 @@ func atproto_skeleton(c *gin.Context) {
 	limit := atproto_limit(c, 50, 100)
 	answer := map[string]any{"feed": []any{}}
 	if a := app_for_function(user, "atproto/skeleton"); a != nil {
-		result, err := activitypub_call(user, a, "atproto/skeleton", Map{"account": r.account, "feed": feed, "cursor": c.Query("cursor"), "limit": limit})
+		result, err := activitypub_call(user, a, "atproto/skeleton", app_call_on(actor_domain(user, r.account), Map{"account": r.account, "feed": feed, "cursor": c.Query("cursor"), "limit": limit}))
 		if err != nil {
 			debug("Feed skeleton from %s: %v", a.id, err)
 		} else if skeleton, ok := result.(map[string]any); ok {

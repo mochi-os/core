@@ -1213,46 +1213,54 @@ const site_policy = "sandbox allow-scripts allow-forms allow-popups"
 // site_whole reports whether the request reached its action through a domain
 // route that gives it the whole host, path "/", where a site's pages share
 // their origin with nothing else. A row from before routes were normalised may
-// still hold "" for the root. The server's own domain is never such a host,
-// whatever is routed over it, and nor is any host of the same site: sign-in,
-// its OAuth returns and every session cookie a browser holds for the server
-// are there.
+// still hold "" for the root. A host of the same site as a domain where
+// someone other than the route's owner signs in is never such a host,
+// whatever is routed over it (site_signin).
 func site_whole(c *gin.Context) bool {
 	value, routed := c.Get("domain_route")
 	if !routed {
 		return false
 	}
 	r, ok := value.(*route)
-	return ok && r != nil && (r.Path == "/" || r.Path == "") && !site_signin(c.Request.Host)
+	return ok && r != nil && (r.Path == "/" || r.Path == "") && !site_signin(c.Request.Host, r.Owner)
 }
 
-// site_signin reports whether host, as a request names it, is the server's own
-// configured domain, the host its sign-in pages, OAuth returns and session
-// cookies belong to, or shares that domain's registrable domain: a browser
-// counts such a host the same site, so a page there sends the server's
-// SameSite cookies with every request it makes of the server, and may set
-// cookies the server's domain receives. An address, and a name with no
-// registrable domain, is a site of its own. With no domain configured no host
-// is known to be the server's.
-func site_signin(host string) bool {
-	own := server_domain()
-	if own == "" {
-		return false
-	}
+// site_signin reports whether host, as a request names it, shares its
+// registrable domain with a domain of the server's where someone other than
+// owner, the owner of the route serving the host, may sign in: one nobody runs
+// (no route over its whole, route_root), whose sign-in pages, OAuth returns
+// and session cookies are anyone's with an account here, or one another user
+// runs. A browser counts such a host the same site, so a page there sends that
+// domain's SameSite cookies with every request it makes of the server, and may
+// set cookies the domain receives. A domain the route's owner runs is theirs
+// alone to sign in on, as handles on it are (handle_domains), so the owner's
+// own site beside it is no danger to anyone else. An address, and a name with
+// no registrable domain, is a site of its own.
+func site_signin(host string, owner string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
 	}
 	host = domain_normalise(host)
-	own = domain_normalise(own)
-	if host == own {
-		return true
+	if net.ParseIP(host) != nil {
+		return false
 	}
 	site, err := publicsuffix.EffectiveTLDPlusOne(host)
 	if err != nil {
 		return false
 	}
-	home, err := publicsuffix.EffectiveTLDPlusOne(own)
-	return err == nil && site == home
+	for _, d := range domain_list() {
+		name := strings.TrimPrefix(domain_normalise(d.Domain), "*.")
+		if net.ParseIP(name) != nil {
+			continue
+		}
+		if home, err := publicsuffix.EffectiveTLDPlusOne(name); err != nil || home != site {
+			continue
+		}
+		if r := route_root(d.Domain); r == nil || r.Owner == "" || r.Owner != owner {
+			return true
+		}
+	}
+	return false
 }
 
 // write_file_packed opens the gzipped copy of path kept beside it when the

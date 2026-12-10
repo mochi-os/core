@@ -850,7 +850,7 @@ func TestPlcKeyUnread(t *testing.T) {
 		restore_test_restored(t, alice)
 		plc_test_key(alice, "b1", key_rotation, true)
 		restore_test_kept(t, alice, did, 0, "restored with its key unread")
-		if _, err := api_account_update(atproto_thread(alice), fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}}); err != nil {
+		if _, err := api_account_update(atproto_thread(alice), fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}}); err != nil {
 			t.Fatalf("its key read, the restored account was not moved: %v", err)
 		}
 		restore_test_moved(t, alice, plc, did, "alice")
@@ -1057,7 +1057,7 @@ func TestPlcGarbledLogRestoreInactive(t *testing.T) {
 	restore_test_restored(t, alice)
 	restore_test_kept(t, alice, did, 0, "restored while the log could not be read")
 	move := func() error {
-		_, err := api_account_update(atproto_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+		_, err := api_account_update(atproto_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}})
 		return err
 	}
 	if err := move(); !restore_test_refused(err, "errors.directory_unreachable", http.StatusBadGateway) {
@@ -1142,7 +1142,7 @@ func TestAtprotoCreateAnswerLost(t *testing.T) {
 	networks_database().exec("delete from actors where id='b1'")
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	add := func() error {
-		_, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+		_, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}})
 		return err
 	}
 

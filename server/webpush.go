@@ -139,9 +139,9 @@ var webpush_once sync.Once
 
 // webpush_subject is the contact a push service reaches this server's operator
 // at, the VAPID "sub" claim (RFC 8292 section 2.1): the administrator's address
-// ([email] admin), else the server's own domain. A push service may refuse an
-// unreachable subject, and a 403 retires a subscription, so the placeholder is
-// left only to a server that names neither. webpush-go writes "mailto:" before
+// ([email] admin). A push service may refuse an unreachable subject, and a 403
+// retires a subscription, so the placeholder is left only to a server that
+// names none. webpush-go writes "mailto:" before
 // anything that is not an https address, so an address is given bare: the
 // literal "mailto:webpush@localhost" every send used went out as
 // "mailto:mailto:webpush@localhost".
@@ -151,9 +151,6 @@ var webpush_subject string
 func webpush_contact() string {
 	if admin := strings.TrimSpace(ini_string("email", "admin", "")); admin != "" && email_valid(admin) {
 		return admin
-	}
-	if domain := server_domain(); domain != "" {
-		return "https://" + domain
 	}
 	return "webpush@localhost"
 }

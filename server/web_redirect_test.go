@@ -114,8 +114,9 @@ func TestACMEChallengeIsNotRedirected(t *testing.T) {
 
 // TestRedirectHTTPSHost pins that the redirect target is validated rather than
 // reflected. Host is supplied by the caller, and domains_get_certificate serves
-// only names the domains table holds, so an unconfigured host must not become a
-// permanent redirect this server issues in its own name.
+// only names the domains table holds and names that resolve to this machine
+// (automatic HTTPS, domains_automatic_test.go), so any other host must not
+// become a permanent redirect this server issues in its own name.
 func TestRedirectHTTPSHost(t *testing.T) {
 	create_domains_test_env(t)
 	serving_domain(t, "mochi-os.org", "*.example.com")

@@ -281,6 +281,11 @@ func audit_handle(user string, action string, domain string, name string) {
 	audit_write("OPS", fmt.Sprintf("handle user=%s action=%s domain=%s name=%s", audit_value(user), audit_value(action), audit_value(domain), audit_value(name)))
 }
 
+// audit_handle_given logs an administrator giving a handle to a user
+func audit_handle_given(admin string, user string, domain string, name string) {
+	audit_write("OPS", fmt.Sprintf("handle admin=%s user=%s action=give domain=%s name=%s", audit_value(admin), audit_value(user), audit_value(domain), audit_value(name)))
+}
+
 // audit_user_version_changed logs user app version changes
 func audit_user_version_changed(user string, app string, version string, track string) {
 	audit_write("OPS", fmt.Sprintf("user_version_changed user=%s app=%s version=%s track=%s", audit_value(user), audit_value(app), audit_value(version), audit_value(track)))

@@ -136,17 +136,22 @@ func TestStaticCallersStopAfterAConditionalAnswer(t *testing.T) {
 	}
 }
 
-// robots.txt and the sitemap name the server by its own domain, never by the
-// Host header the client sent: the matched hosted domain first, then the
-// configured [web] domain, and no absolute URL at all when neither is set.
+// robots.txt and the sitemap name the server by a domain of its own, never by
+// a Host header naming one it does not serve: the matched hosted domain
+// first, then the host the request came by where the server serves it, and
+// no absolute URL at all otherwise. A [web] domain in the configuration is
+// ignored.
 func TestSiteHostNeverEchoesTheRequestHost(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	t.Setenv("MOCHI_WEB_DOMAIN", "")
+	test_data_directory(t)
+	setup_domains_test_schema().exec("insert into domains (domain, verified, created, updated) values ('served.example', 1, 1, 1), ('unverified.example', 0, 1, 1)")
+	t.Setenv("MOCHI_WEB_DOMAIN", "configured.example")
+	host := "attacker.example"
 	request := func(domain string) (*gin.Context, *httptest.ResponseRecorder) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest("GET", "/robots.txt", nil)
-		c.Request.Host = "attacker.example"
+		c.Request.Host = host
 		if domain != "" {
 			c.Set("domain_route", &route{Domain: domain})
 		}
@@ -170,27 +175,28 @@ func TestSiteHostNeverEchoesTheRequestHost(t *testing.T) {
 		t.Errorf("robots.txt on a hosted domain: %q", body)
 	}
 
-	t.Setenv("MOCHI_WEB_DOMAIN", "configured.example")
+	host = "Served.Example:8443"
 	c, w = request("")
 	web_robots(c)
-	if body := w.Body.String(); !strings.Contains(body, "Sitemap: https://configured.example/sitemap.xml") {
-		t.Errorf("robots.txt with a configured domain: %q", body)
+	if body := w.Body.String(); !strings.Contains(body, "Sitemap: https://served.example/sitemap.xml") {
+		t.Errorf("THE POINT: robots.txt asked by a served domain: %q", body)
 	}
 	c, w = request("")
 	web_sitemap(c)
-	if body := w.Body.String(); !strings.Contains(body, "<loc>https://configured.example/</loc>") {
-		t.Errorf("sitemap with a configured domain: %q", body)
+	if body := w.Body.String(); !strings.Contains(body, "<loc>https://served.example/</loc>") {
+		t.Errorf("THE POINT: sitemap asked by a served domain: %q", body)
 	}
 	c, w = request("hosted.example")
 	web_robots(c)
 	if body := w.Body.String(); !strings.Contains(body, "https://hosted.example/") {
-		t.Errorf("the matched domain should win over the configured one: %q", body)
+		t.Errorf("the matched domain should win over the request's host: %q", body)
 	}
 
-	t.Setenv("MOCHI_WEB_DOMAIN", "localhost")
-	c, w = request("")
-	web_robots(c)
-	if body := w.Body.String(); strings.Contains(body, "Sitemap") {
-		t.Errorf("localhost is not a name to advertise: %q", body)
+	for _, host = range []string{"unverified.example", "localhost", "configured.example"} {
+		c, w = request("")
+		web_robots(c)
+		if body := w.Body.String(); strings.Contains(body, "Sitemap") {
+			t.Errorf("THE POINT: %s is no domain the server serves, yet robots.txt names it: %q", host, body)
+		}
 	}
 }

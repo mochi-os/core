@@ -174,22 +174,22 @@ func TestWriteFileSandboxesASiteSharingItsHost(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "page.html"), []byte("<script>fetch('/_/token',{method:'POST'})</script>"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	// The server's own domain holds its sessions, so a site routed over the
-	// whole of it is sandboxed like one sharing its host.
-	saved := server_domain_name
-	server_domain_name = "mochi.example"
-	t.Cleanup(func() { server_domain_name = saved })
+	// site.example is its owner's; mochi.example is routed whole by a route
+	// naming nobody, so anyone with an account may sign in there and hold its
+	// sessions, and a site over it is sandboxed like one sharing its host.
+	site_rows(t, map[string]string{"site.example": "u-owner", "mochi.example": "-"})
+	owned, nobody := &route{Path: "/", Owner: "u-owner"}, &route{Path: "/"}
 	cases := []struct {
 		name   string
 		host   string
 		route  *route
 		policy string
 	}{
-		{"the whole host", "site.example", &route{Path: "/"}, ""},
-		{"a root stored before routes were normalised", "site.example", &route{Path: ""}, ""},
-		{"the whole of the server's own domain", "mochi.example", &route{Path: "/"}, site_policy},
-		{"the server's own domain, named with a port and in capitals", "Mochi.Example:443", &route{Path: "/"}, site_policy},
-		{"a path route", "site.example", &route{Path: "/blog"}, site_policy},
+		{"the whole host", "site.example", owned, ""},
+		{"a root stored before routes were normalised", "site.example", &route{Path: "", Owner: "u-owner"}, ""},
+		{"the whole of a domain nobody runs", "mochi.example", nobody, site_policy},
+		{"a domain nobody runs, named with a port and in capitals", "Mochi.Example:443", nobody, site_policy},
+		{"a path route", "site.example", &route{Path: "/blog", Owner: "u-owner"}, site_policy},
 		{"no route", "site.example", nil, site_policy},
 	}
 	for _, test := range cases {
@@ -204,41 +204,63 @@ func TestWriteFileSandboxesASiteSharingItsHost(t *testing.T) {
 	}
 }
 
-// TestWriteFileSandboxesASiteOfTheServersSite: a host sharing the server's
-// registrable domain is the same site to a browser, so its pages would send
-// the server's SameSite session cookie with their requests and could set
-// cookies for the server's domain; a site routed over the whole of one is
-// sandboxed. An address is a site of its own.
+// site_rows replaces the domains and their whole-domain routes: each domain
+// run by the user named, by a route naming nobody for "-", or by no route at
+// all for "".
+func site_rows(t *testing.T, rows map[string]string) {
+	t.Helper()
+	domains := setup_domains_test_schema()
+	domains.exec("delete from routes")
+	domains.exec("delete from domains")
+	for name, owner := range rows {
+		domains.exec("insert into domains (domain, verified, created, updated) values (?, 1, 1, 1)", name)
+		switch owner {
+		case "":
+		case "-":
+			domains.exec("insert into routes (domain, path, method, target, owner, created, updated) values (?, '/', 'app', 'files', '', 1, 1)", name)
+		default:
+			domains.exec("insert into routes (domain, path, method, target, owner, created, updated) values (?, '/', 'app', 'files', ?, 1, 1)", name, owner)
+		}
+	}
+}
+
+// TestWriteFileSandboxesASiteOfTheServersSite: a host sharing its registrable
+// domain with a domain of the server's where someone other than the route's
+// owner may sign in - one nobody runs, or one another user runs - is the same
+// site to a browser, so its pages would send that domain's SameSite session
+// cookie with their requests and could set cookies for it; a site routed over
+// the whole of one is sandboxed. One beside the route owner's own domains
+// alone is a whole site. An address is a site of its own.
 func TestWriteFileSandboxesASiteOfTheServersSite(t *testing.T) {
 	base := write_file_base(t)
 	if err := os.WriteFile(filepath.Join(base, "page.html"), []byte("<script>document.cookie='session=x; Domain=example.com'</script>"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	saved := server_domain_name
-	t.Cleanup(func() { server_domain_name = saved })
 	cases := []struct {
 		name   string
-		own    string
+		rows   map[string]string
 		host   string
 		policy string
 	}{
-		{"a subdomain of the server's domain", "example.com", "blog.example.com", site_policy},
-		{"a subdomain, named with a port and in capitals", "example.com", "Blog.Example.COM:8443", site_policy},
-		{"a sibling of the server's domain", "social.example.com", "blog.example.com", site_policy},
-		{"the parent of the server's domain", "social.example.com", "example.com", site_policy},
-		{"another site", "example.com", "example.org", ""},
-		{"a name ending like the server's", "example.com", "myexample.com", ""},
-		{"another address", "192.168.0.1", "10.0.0.1", ""},
+		{"a subdomain of a domain nobody runs", map[string]string{"example.com": "", "blog.example.com": "u-owner"}, "blog.example.com", site_policy},
+		{"a subdomain, named with a port and in capitals", map[string]string{"example.com": "", "blog.example.com": "u-owner"}, "Blog.Example.COM:8443", site_policy},
+		{"a sibling of a domain another user runs", map[string]string{"social.example.com": "u-other", "blog.example.com": "u-owner"}, "blog.example.com", site_policy},
+		{"the parent of a domain nobody runs", map[string]string{"social.example.com": "", "example.com": "u-owner"}, "example.com", site_policy},
+		{"beside a wildcard nobody runs", map[string]string{"*.example.com": "", "blog.example.com": "u-owner"}, "blog.example.com", site_policy},
+		{"a sibling of the route owner's own domain", map[string]string{"social.example.com": "u-owner", "blog.example.com": "u-owner"}, "blog.example.com", ""},
+		{"another site", map[string]string{"example.com": "", "example.org": "u-owner"}, "example.org", ""},
+		{"a name ending like a domain nobody runs", map[string]string{"example.com": "", "myexample.com": "u-owner"}, "myexample.com", ""},
+		{"an address", map[string]string{"192.168.0.1": ""}, "10.0.0.1", ""},
 	}
 	for _, test := range cases {
-		server_domain_name = test.own
+		site_rows(t, test.rows)
 		host := test.host
-		w := write_file_request(t, base, "/page.html", "page.html", true, &route{Path: "/"}, func(c *gin.Context) { c.Request.Host = host })
+		w := write_file_request(t, base, "/page.html", "page.html", true, &route{Path: "/", Owner: "u-owner"}, func(c *gin.Context) { c.Request.Host = host })
 		if w.Code != 200 || w.Header().Get("Content-Disposition") != "" {
 			t.Fatalf("%s: served = %d %q, want the page rendered", test.name, w.Code, w.Header().Get("Content-Disposition"))
 		}
 		if policy := w.Header().Get("Content-Security-Policy"); policy != test.policy {
-			t.Errorf("THE POINT: %s (%s on a server at %s): Content-Security-Policy = %q, want %q", test.name, test.host, test.own, policy, test.policy)
+			t.Errorf("THE POINT: %s (%s beside %v): Content-Security-Policy = %q, want %q", test.name, test.host, test.rows, policy, test.policy)
 		}
 	}
 }

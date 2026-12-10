@@ -781,8 +781,9 @@ func restore_attempt(uid string) bool {
 // restore_abandon gives up the settling of a restored user's hosted accounts
 // once restore_attempts_maximum settlings have begun, each failing or
 // stopped, settling none of them again, as one may stop every settling: a
-// Bluesky account not moved stays inactive, as the account list shows it, for
-// its user to move, and an account of another network the restore brought
+// Bluesky account not moved, or a fediverse one waiting (restore_addresses),
+// stays inactive, as the account list shows it, for its user to move, and an
+// account of another network the restore brought
 // (restore_owed) and did not carry over - no live actor of the user's holds
 // its id - is dropped (restore_drop). An account the user made since, which
 // may not be registered yet, is not the restore's to drop, nor is any where
@@ -817,9 +818,9 @@ func restore_abandon(uid string) bool {
 			continue
 		}
 		id, network := row_string(row, "id"), row_string(row, "type")
-		if network == "bluesky" {
+		if network == "bluesky" || atproto_restoring(row) {
 			if atproto_restoring(row) {
-				warn("Restore %s: Bluesky account %s given up, inactive for the user to move", uid, id)
+				warn("Restore %s: %s account %s given up, inactive for the user to move", uid, network, id)
 			}
 			continue
 		}
@@ -1177,17 +1178,18 @@ func restore_finish_account(uid string, manifest export_manifest, bundle string)
 // restore_hosted settles the restored user's hosted accounts once the user is
 // active, as "Export, restore and deletion" in the federation plan has it.
 // A Bluesky account, kept inactive since the swap (restore_deactivate), moves
-// here at once where restore_carry's checks hold - onto its own name on its
-// own domain where that is held again here, and otherwise onto the same name
-// on this server's domain, the domain recorded as the one it moves onto
-// (restore_target) - and otherwise stays inactive, registered nowhere, for the
-// user to move; one moved here already, by an earlier settling of the same
-// restore or by its user since, is this server's and left as it is. Another
-// network's account on a handle held again here carries over with its keys
-// and followers, at the address that handle makes (network_address), its
-// network's registry naming it this user's; a fediverse account whose handle
-// stayed behind takes the same name on this server's domain, its followers
-// sent a Move from the old address, while the old server still serves it.
+// here at once onto its own name on its own domain where that is held again
+// here and restore_carry's checks hold, and otherwise stays inactive,
+// registered nowhere, for the user to move onto a handle they choose
+// (restore_ask), no domain being the server's own; one moved here already, by
+// an earlier settling of the same restore or by its user since, is this
+// server's and left as it is. Another network's account on a handle held
+// again here carries over with its keys and followers, at the address that
+// handle makes (network_address), its network's registry naming it this
+// user's; a fediverse account whose handle stayed behind stays inactive, as
+// a Bluesky account with no domain to move onto does, for its user to move
+// onto a handle they hold here (restore_ask), its followers then sent a Move
+// from the old address, while the old server still serves it.
 // The rest, whose addresses stay with the domain they were on, are dropped
 // with their follows, for the user to make new ones on the Networks page; so
 // is an account of any network whose id another user's actor holds, as a
@@ -1269,11 +1271,19 @@ func restore_account(user *User, db *DB, held map[string]bool, row map[string]an
 			repository_delete(user, id)
 			return restore_drop(user, db, id)
 		}
-		target := server_domain()
-		if held[domain+"\x00"+name] {
-			target = domain
-		} else if restoring, _ := data["restoring"].(map[string]any); restoring != nil {
-			name, _ = restoring["name"].(string)
+		// Onto the domain it waits to move onto (restore_target): one an
+		// earlier settling recorded, or its own where its handle there is
+		// held again here; otherwise it waits for its user to choose a handle
+		// they hold (restore_ask), no domain being the server's own.
+		target := restore_target(user, row)
+		if target == "" {
+			info("Restore %s: Bluesky account %s stays inactive, for the user to move onto a handle", uid, atproto_did(row))
+			return nil
+		}
+		if target != domain {
+			if restoring, _ := data["restoring"].(map[string]any); restoring != nil {
+				name, _ = restoring["name"].(string)
+			}
 		}
 		if err := restore_carry(user, id, target, name); err != nil {
 			info("Restore %s: Bluesky account %s stays inactive, for the user to move here: %v", uid, atproto_did(row), err)
@@ -1288,6 +1298,9 @@ func restore_account(user *User, db *DB, held map[string]bool, row map[string]an
 	if held[domain+"\x00"+name] {
 		address := network_address(network, name, domain)
 		err := db.exec_e("update accounts set identifier=? where id=?", address, id)
+		if err == nil && atproto_restoring(row) {
+			err = db.account_data_set(id, map[string]any{"restoring": nil})
+		}
 		if err == nil {
 			err = actor_register(user, id, network, domain, name)
 		}
@@ -1298,7 +1311,8 @@ func restore_account(user *User, db *DB, held map[string]bool, row map[string]an
 			return nil
 		}
 		info("Restore %s: hosted %s account %s@%s not carried over: %v", uid, network, name, domain, err)
-	} else if network == "fediverse" && restore_fediverse(user, row, name) {
+	} else if network == "fediverse" && atproto_restoring(row) {
+		info("Restore %s: fediverse account %s stays inactive, for the user to move onto a handle", uid, id)
 		return nil
 	} else {
 		info("Restore %s: hosted %s account %s@%s stays with its domain", uid, network, name, domain)
@@ -1333,8 +1347,10 @@ func restore_drop(user *User, db *DB, id string) error {
 // writes each row's identifier and its handle and domain and may name
 // another's address with them. One on a name the user holds again here takes
 // the address that name makes (network_address); a fediverse account on
-// another server's domain, which restore_fediverse may move here once the
-// user is active, takes the address it has there; and the rest are dropped
+// another server's domain takes the address it has there, and waits for its
+// user to move it here onto a handle they hold (restore_ask,
+// restore_fediverse), marked restoring as a Bluesky account is; and the rest
+// are dropped
 // (restore_drop), staying with the domains they were on, as restore_hosted
 // would drop them. One that cannot be rewritten or dropped, or a list of the
 // accounts that cannot be read, fails the restore. The user's status is not
@@ -1362,6 +1378,14 @@ func restore_addresses(uid string) error {
 			if err := db.exec_e("update accounts set identifier=? where id=?", network_address(network, name, domain), id); err != nil {
 				return err
 			}
+			// One whose handle stayed with another server waits, as a
+			// Bluesky account does, for its user to move it onto a handle
+			// they hold here (restore_ask), with the name it would take.
+			if elsewhere && !held[domain+"\x00"+name] {
+				if err := db.account_data_set(id, map[string]any{"restoring": map[string]any{"name": name}}); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		info("Restore %s: hosted %s account %s@%s stays with its domain", uid, network, name, domain)
@@ -1374,8 +1398,8 @@ func restore_addresses(uid string) error {
 
 // restore_deactivate keeps every hosted Bluesky account a restore brings
 // inactive from the moment its user.db is in place, before the user is: each
-// is deactivated, with the name it would take on this server's domain - its
-// handle, or the name a restore before this one left it waiting for - and no
+// is deactivated, with the name it would take here - its handle, or the name
+// a restore before this one left it waiting for - and no
 // domain of the bundle's, the one it moves onto being recorded once the user
 // is active (restore_carry), and nothing of it is registered, so a restore
 // that fails or stops before the user is active has registered and moved
@@ -1447,13 +1471,19 @@ func restore_carry(user *User, id string, domain string, name string) error {
 // onto (restore_target) - only where that is the domain its user was shown:
 // shown, the domain the caller says it showed, and otherwise the one last
 // recorded (restore_recorded), as a caller from before shown was passed reads
-// it. One that differs, its own domain's handle released since or this
-// server's domain changed, is recorded in its place and the move refused, for
-// the user to see where it would go and ask again; a caller passing shown is
-// refused for as long as it shows the old one.
+// it. One that differs, its own domain's handle released since, is recorded
+// in its place and the move refused, for the user to see where it would go
+// and ask again; a caller passing shown is refused for as long as it shows
+// the old one. Where no domain waits for it, shown is the user's choice. A
+// hosted fediverse account restored here and waiting moves the same way onto
+// the name on the domain its user chooses (restore_fediverse_ask).
 func restore_ask(user *User, id string, name string, shown string) error {
 	unlock := restore_lock(user)
 	defer unlock()
+	// A fediverse account waits for no domain: shown is its user's choice.
+	if row := account_hosted_get(user, id); row != nil && row_string(row, "type") == "fediverse" && atproto_restoring(row) {
+		return restore_fediverse_ask(user, row, name, shown)
+	}
 	release := plc_hold(user, id)
 	defer release()
 	row, err := restore_waiting(user, id)
@@ -1464,6 +1494,15 @@ func restore_ask(user *User, id string, name string, shown string) error {
 	shown = strings.ToLower(strings.TrimSpace(shown))
 	if shown == "" {
 		shown = recorded
+	}
+	if domain == "" {
+		// No domain waits for it: the user chooses the one their handle is
+		// on, which restore_moving holds to a handle that is theirs, or one
+		// free for them to reserve. A move naming none is refused.
+		if shown == "" {
+			return refuse(http.StatusBadRequest, "errors.invalid_request", nil)
+		}
+		return restore_moving(user, row, shown, name)
 	}
 	if domain != shown {
 		if domain != recorded {
@@ -1509,13 +1548,11 @@ func restore_sent(user *User, id string, operation string) error {
 
 // restore_recorded is the domain last recorded as the one a restored
 // Bluesky account not moved yet moves onto (restore_note), as its user is
-// shown it, or this server's for one recorded by no restore.
+// shown it, or "" for one recorded by no restore and no move.
 func restore_recorded(row map[string]any) string {
 	restoring, _ := account_data(row)["restoring"].(map[string]any)
-	if domain, _ := restoring["domain"].(string); domain != "" {
-		return domain
-	}
-	return server_domain()
+	domain, _ := restoring["domain"].(string)
+	return domain
 }
 
 // restore_operations are the content ids of every operation this server sent
@@ -1584,7 +1621,7 @@ func restore_moving(user *User, row map[string]any, domain string, name string) 
 	if apex {
 		address = domain
 	}
-	if err := restore_move(ctx, user, id, did, last, key, own, domain, address); err != nil {
+	if err := restore_move(ctx, user, id, did, last, key, own, domain, restore_recorded(row), address); err != nil {
 		if reserved {
 			restore_release(user, domain, name)
 		}
@@ -1709,14 +1746,15 @@ func restore_release(user *User, domain string, name string) {
 // account did not then arrive here, or "" for neither; the operation that
 // confirmed it, which a tombstone must follow, or "" for none needed; and
 // whether that is certain: the directory read, or answering that it has no
-// such identity. On this server's domain the identity naming it is this
-// server's. On the account's own domain its old server's identity names the
-// same endpoint with the same key, so there the identity is this server's
-// only while its last operation is one this server sent to move it
-// (restore_operations), which is answered. An identity another user or
-// account here holds is certainly not this account's to end. A directory not
-// reached, busy, failing or refusing the read, or a key or a registration
-// that could not be read, says nothing.
+// such identity. On the domain recorded as the one it moves onto, other than
+// its own (restore_recorded, noted before any operation naming it is sent),
+// the identity naming it is this server's. On the account's own domain its
+// old server's identity names the same endpoint with the same key, so there
+// the identity is this server's only while its last operation is one this
+// server sent to move it (restore_operations), which is answered. An identity
+// another user or account here holds is certainly not this account's to end.
+// A directory not reached, busy, failing or refusing the read, or a key or a
+// registration that could not be read, says nothing.
 func restore_here(ctx context.Context, user *User, row map[string]any, did string) (string, string, bool) {
 	id := row_string(row, "id")
 	if taken, err := restore_taken(user, id, did); err != nil {
@@ -1735,24 +1773,45 @@ func restore_here(ctx context.Context, user *User, row map[string]any, did strin
 	if key == "" {
 		return "", "", true
 	}
-	if plc_holds(last, key, atproto_endpoint(server_domain())) {
-		return server_domain(), "", true
-	}
 	own, _ := account_data(row)["domain"].(string)
+	if here := restore_named_here(last, key, own); here != "" {
+		return here, "", true
+	}
 	if own != "" && current != "" && slices.Contains(restore_operations(row), current) && plc_holds(last, key, atproto_endpoint(own)) {
 		return own, current, true
 	}
 	return "", "", true
 }
 
+// restore_named_here is the domain an identity's last operation, listing key,
+// names this server's data server on: one the server serves, other than the
+// account's own, whose old server may have served it there too
+// (restore_here). Only a move from here leaves it so, onto whichever domain
+// that move was begun on, so such an identity is this server's. "" for any
+// other.
+func restore_named_here(last map[string]any, key string, own string) string {
+	services, _ := last["services"].(map[string]any)
+	pds, _ := services["atproto_pds"].(map[string]any)
+	endpoint, _ := pds["endpoint"].(string)
+	address, err := url.Parse(endpoint)
+	if err != nil || address.Hostname() == "" {
+		return ""
+	}
+	host := url_host(address.Hostname())
+	if host == "" || host == url_host(own) || !domain_served(host) || !plc_holds(last, key, atproto_endpoint(host)) {
+		return ""
+	}
+	return host
+}
+
 // restore_own says whether a restored Bluesky account's own domain is one
-// this server serves it on: not this server's domain, and its handle there
-// held again here as the user's own (restore_hosted moves it there).
+// this server serves it on: its handle there held again here as the user's
+// own (restore_hosted moves it there).
 func restore_own(user *User, row map[string]any) bool {
 	data := account_data(row)
 	own, _ := data["domain"].(string)
 	name, _ := data["handle"].(string)
-	if own == "" || own == server_domain() {
+	if own == "" {
 		return false
 	}
 	h := handle_get(own, handle_normalise(name))
@@ -1760,17 +1819,20 @@ func restore_own(user *User, row map[string]any) bool {
 }
 
 // restore_target is the domain a restored Bluesky account not moved yet moves
-// onto when its user moves it (restore_ask): the one recorded for it
-// (restore_carry) where that is its own domain and its handle there is still
-// held again here (restore_own), and otherwise this server's.
+// onto when its user moves it (restore_ask), or its settling does: its own
+// where its handle there is held again here (restore_own), else the one
+// recorded for it where that is another (restore_recorded), as a move begun
+// there left it, else "": none, the user choosing the domain of a handle they
+// hold, there being no default one.
 func restore_target(user *User, row map[string]any) string {
-	data := account_data(row)
-	restoring, _ := data["restoring"].(map[string]any)
-	domain, _ := restoring["domain"].(string)
-	if own, _ := data["domain"].(string); domain != "" && domain == own && restore_own(user, row) {
-		return domain
+	own, _ := account_data(row)["domain"].(string)
+	if restore_own(user, row) {
+		return own
 	}
-	return server_domain()
+	if recorded := restore_recorded(row); recorded != "" && recorded != own {
+		return recorded
+	}
+	return ""
 }
 
 // restore_move asks the directory to move a restored Bluesky account's
@@ -1781,22 +1843,28 @@ func restore_target(user *User, row map[string]any) string {
 // asked of an identity that names both already, as a move the directory took
 // leaves it when the account did not then arrive here; and nil follows an
 // answer lost on its way back where the identity names both once read again.
-// An identity naming neither the account's own server, on own, nor this one
-// has moved on since the bundle was made, and is not taken back. The
-// operation sent is recorded on the account before it goes (restore_sent),
-// as what tells the identity's naming this server apart from its old server's
-// naming the same address with the same key, where the account stays on its
-// own domain (restore_here); one that cannot be recorded is not sent. The
-// refusal says why, in the user's language. The caller holds plc_hold, until
-// restore_arrived has made the account this server's.
-func restore_move(ctx context.Context, user *User, id string, did string, last map[string]any, key string, own string, domain string, address string) error {
+// An identity naming neither the account's own server, on own, nor this one,
+// on domain, on recorded, the domain an earlier move of it here was begun
+// onto (restore_recorded), or on any other domain it serves
+// (restore_named_here), has moved on since the bundle was made, and is not
+// taken back. The operation sent is recorded on the account before it goes
+// (restore_sent), as what tells the identity's naming this server apart from
+// its old server's naming the same address with the same key, where the
+// account stays on its own domain (restore_here); one that cannot be recorded
+// is not sent. The refusal says why, in the user's language. The caller holds
+// plc_hold, until restore_arrived has made the account this server's.
+func restore_move(ctx context.Context, user *User, id string, did string, last map[string]any, key string, own string, domain string, recorded string, address string) error {
 	moved := func(op map[string]any) bool {
 		return plc_holds(op, key, atproto_endpoint(domain)) && slices.Contains(object_strings(op["alsoKnownAs"]), "at://"+address)
 	}
 	if moved(last) {
 		return nil
 	}
-	if !plc_holds(last, key, atproto_endpoint(own)) && !plc_holds(last, key, atproto_endpoint(server_domain())) {
+	ours := plc_holds(last, key, atproto_endpoint(own)) || plc_holds(last, key, atproto_endpoint(domain)) || restore_named_here(last, key, own) != ""
+	if recorded != "" && plc_holds(last, key, atproto_endpoint(recorded)) {
+		ours = true
+	}
+	if !ours {
 		return refuse(http.StatusConflict, "errors.account_elsewhere", nil)
 	}
 	var unrecorded error
@@ -1817,6 +1885,13 @@ func restore_move(ctx context.Context, user *User, id string, did string, last m
 		services["atproto_pds"] = map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": atproto_endpoint(domain)}
 		op["services"] = services
 	}, func(operation string) error {
+		// The domain first, as restore_carry notes it: once an operation
+		// naming it may have gone, it is the one the account moves onto
+		// (restore_target), and the one its identity names this server on
+		// (restore_here).
+		if unrecorded = restore_note(user, id, "domain", domain); unrecorded != nil {
+			return unrecorded
+		}
 		unrecorded = restore_sent(user, id, operation)
 		return unrecorded
 	})
@@ -1876,47 +1951,72 @@ func restore_arrived(user *User, id string, did string, domain string, name stri
 	return nil
 }
 
-// restore_name reserves a name on this server's domain for a restored
-// account, or finds it already the user's, as when another of their accounts
-// took it first: of the kind given, or of any kind where kind is empty. Says
-// whether this call reserved it, and whether it is theirs; the error is why a
-// free name could not be reserved, as mochi.handle.reserve gives it.
-func restore_name(user *User, domain string, name string, kind string) (bool, bool, error) {
-	if h := handle_get(domain, handle_normalise(name)); h != nil {
-		return false, h.User == user.UID && (kind == "" || h.Kind == kind), nil
+// restore_fediverse_ask moves a hosted fediverse account restored here and
+// waiting (restore_addresses) onto a name on the domain its user chooses
+// (restore_ask), as restore_moving moves a Bluesky account: the name is the
+// user's own handle, or free and reserved for them as mochi.handle.reserve
+// would reserve it, with no other fediverse account of theirs on it; and the
+// move is restore_fediverse's. Otherwise nothing changes - a name reserved
+// for the move is released again - and the refusal says why, in the user's
+// language. The caller holds restore_lock.
+func restore_fediverse_ask(user *User, row map[string]any, name string, domain string) error {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	name = handle_normalise(name)
+	if domain == "" || name == "" {
+		return refuse(http.StatusBadRequest, "errors.invalid_request", nil)
 	}
-	reserving := kind
-	if reserving == "" {
-		reserving = "handle"
+	h := handle_get(domain, name)
+	if h != nil && (h.User != user.UID || h.Kind != "handle") {
+		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 	}
-	if _, err := handle_reserve(user, domain, name, reserving); err != nil {
-		return false, false, err
+	if account_hosted(user, "fediverse", domain, name) != nil {
+		return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.fediverse")
 	}
-	return true, true, nil
+	reserved := false
+	if h == nil {
+		if _, err := handle_reserve(user, domain, name, "handle"); err != nil {
+			if err.Error() == "limit" {
+				return refuse(http.StatusForbidden, "errors.handle_limit", nil)
+			}
+			return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
+		}
+		reserved = true
+	}
+	if err := restore_fediverse(user, row, name, domain); err != nil {
+		if reserved {
+			restore_release(user, domain, name)
+		}
+		return err
+	}
+	return nil
 }
 
 // restore_fediverse moves a fediverse account whose handle stayed behind onto
-// the same name on this server's domain, while the old server still serves
-// the old address with the key the bundle holds: the account keeps its id and
-// key under the new address, which names the old one among its own; the old
-// address's followers are sent a Move, signed as the old address, so their
-// servers follow the new one; and the people it followed are followed again
-// from the new one. It says whether it moved the account.
-func restore_fediverse(user *User, row map[string]any, name string) bool {
-	domain, id := server_domain(), row_string(row, "id")
+// a name on domain, a handle the user holds here, while the old server still
+// serves the old address with the key the bundle holds: the account keeps its
+// id and key under the new address, which names the old one among its own;
+// the old address's followers are sent a Move, signed as the old address, so
+// their servers follow the new one; and the people it followed are followed
+// again from the new one. The refusal says why it was not moved, in the
+// user's language.
+func restore_fediverse(user *User, row map[string]any, name string, domain string) error {
+	id := row_string(row, "id")
 	data := account_data(row)
 	old, _ := data["domain"].(string)
 	if domain == "" || name == "" || old == "" || old == domain {
-		return false
+		return refuse(http.StatusBadRequest, "errors.invalid_request", nil)
 	}
 	key := keypair_get(user, id, key_signing)
 	if key == nil {
-		return false
+		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
 	}
 	// The id is another user's here: the address is theirs (actor_register).
-	if foreign, err := actor_foreign(user, id); err != nil || foreign {
-		info("Restore %s: fediverse account %s not moved here, its id another's: %v", user.UID, id, err)
-		return false
+	if foreign, err := actor_foreign(user, id); err != nil {
+		info("Restore %s: fediverse account %s not moved here, its id's actor not read: %v", user.UID, id, err)
+		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+	} else if foreign {
+		info("Restore %s: fediverse account %s not moved here, its id another's", user.UID, id)
+		return refuse(http.StatusConflict, "errors.identity_taken", nil)
 	}
 	// The bundle must hold the private half of the key the old server
 	// serves, not only a copy of its public half.
@@ -1927,10 +2027,10 @@ func restore_fediverse(user *User, row map[string]any, name string) bool {
 	served, err := signature_key_document(ctx, former+"#main-key")
 	if err != nil || public == "" || !key_same(fmt.Sprint(served["publicKeyPem"]), public) {
 		info("Restore %s: fediverse account %s not moved here, its old server not serving it: %v", user.UID, former, err)
-		return false
+		return refuse(http.StatusConflict, "errors.account_elsewhere", nil)
 	}
-	if _, held, _ := restore_name(user, domain, name, ""); !held {
-		return false
+	if h := handle_get(domain, handle_normalise(name)); h == nil || h.User != user.UID || h.Kind != "handle" {
+		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 	}
 	db := db_user(user, "user")
 	defer db.close()
@@ -1958,15 +2058,20 @@ func restore_fediverse(user *User, row map[string]any, name string) bool {
 			aliases = append(aliases, alias)
 		}
 	}
-	if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil}); err != nil {
-		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
-		return false
-	}
-	db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
+	// Its actor is registered before it is marked moved, so one that cannot
+	// be registered, or recorded, leaves it waiting as it was.
 	if err := actor_register(user, id, "fediverse", domain, name); err != nil {
 		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
-		return false
+		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
 	}
+	if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil, "restoring": nil}); err != nil {
+		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
+		if failed := networks_database().exec_e("delete from actors where id=? and user=?", id, user.UID); failed != nil {
+			warn("Restore %s: actor of fediverse account %s, not moved, not removed: %v", user.UID, id, failed)
+		}
+		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+	}
+	db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
 	actor := account_url(domain, id)
 
 	// The followers follow the new address once their servers take the
@@ -1991,7 +2096,7 @@ func restore_fediverse(user *User, row map[string]any, name string) bool {
 	}
 	follows_index(user, id, "")
 	info("Restore %s: fediverse account %s moved here as %s, %d follower servers told, %d follows sent again", user.UID, former, actor, len(inboxes), len(following))
-	return true
+	return nil
 }
 
 // restore_handles reserves the bundle's handles again, as the restored user,

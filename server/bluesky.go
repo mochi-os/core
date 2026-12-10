@@ -7,15 +7,15 @@
 //
 // A linked Bluesky account on the AT Protocol. The account's identity is
 // resolved from its handle to its DID and from the DID document to the server
-// that hosts it. Where the system has a configured domain the account links
-// by OAuth: Mochi publishes a client document and its keys at /oauth/ on that
-// domain, which the remote server fetches, pushes the authorisation request
-// (PAR) signed as a confidential client, and holds the tokens bound to a key
-// made for the session (DPoP), proving possession on every request and taking
-// up the nonce the server demands. Without a domain the account links by app
-// password, with the session the server issues. Records go in and out through
-// the repository interface (XRPC), and a session's tokens are renewed when the
-// server says they have expired.
+// that hosts it. Asked over HTTPS by a domain the server serves, the account
+// links by OAuth: Mochi publishes a client document and its keys at /oauth/ on
+// each such domain, which the remote server fetches, pushes the authorisation
+// request (PAR) signed as a confidential client, and holds the tokens bound to
+// a key made for the session (DPoP), proving possession on every request and
+// taking up the nonce the server demands. Asked anywhere else the account
+// links by app password, with the session the server issues. Records go in
+// and out through the repository interface (XRPC), and a session's tokens are
+// renewed when the server says they have expired.
 
 package main
 
@@ -276,20 +276,69 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 
 // === OAuth ===
 
-// bluesky_client_base is where this server publishes its client document:
-// the public URL the owner set for OAuth, else the configured domain.
-func bluesky_client_base() string {
-	return server_public_url()
+// bluesky_client_base is where the client document a request's ceremony names
+// is published, which the remote server fetches: the public URL the owner set
+// for OAuth, else https on the domain the request came by, where it came over
+// HTTPS by a domain the server serves. Empty for any other request, and for
+// none, where an account is linked by app password instead. No domain is the
+// server's own: each serves the document naming itself.
+func bluesky_client_base(c *gin.Context) string {
+	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
+		return base
+	}
+	if c == nil || c.Request == nil || c.Request.TLS == nil {
+		return ""
+	}
+	if host := web_served_host(c); host != "" {
+		return "https://" + host
+	}
+	return ""
 }
 
-// bluesky_client_id is the client's id: the URL of its document.
-func bluesky_client_id() string {
-	return bluesky_client_base() + "/oauth/client-metadata.json"
+// bluesky_offered says whether linking and signing in with a Bluesky account
+// is by OAuth for a request (bluesky_client_base); with no request, whether it
+// is anywhere: on the public URL the owner set, or on a domain the server
+// serves while it serves HTTPS.
+func bluesky_offered(c *gin.Context) bool {
+	if c != nil {
+		return bluesky_client_base(c) != ""
+	}
+	if bluesky_client_base(nil) != "" {
+		return true
+	}
+	if !web_https {
+		return false
+	}
+	for _, d := range domain_list() {
+		if d.Verified == 1 && !strings.HasPrefix(d.Domain, "*.") {
+			return true
+		}
+	}
+	return false
 }
 
-// bluesky_client_redirect is where the remote server sends the browser back.
-func bluesky_client_redirect() string {
-	return bluesky_client_base() + "/_/auth/oauth/bluesky/callback"
+// bluesky_client_id is the client's id on a base: the URL of its document.
+func bluesky_client_id(base string) string {
+	return base + "/oauth/client-metadata.json"
+}
+
+// bluesky_client_redirect is where the remote server sends the browser back,
+// on a base.
+func bluesky_client_redirect(base string) string {
+	return base + "/_/auth/oauth/bluesky/callback"
+}
+
+// bluesky_client_of is the client id an OAuth session was granted to, which
+// its renewal and its end must name: the one kept with it, else, for a session
+// from before each kept its own, the one on the public URL the owner set.
+func bluesky_client_of(l *linked) string {
+	if client := l.get("client"); client != "" {
+		return client
+	}
+	if base := bluesky_client_base(nil); base != "" {
+		return bluesky_client_id(base)
+	}
+	return ""
 }
 
 // bluesky_client_key is the server's P-256 key as a confidential client, made
@@ -321,14 +370,16 @@ func bluesky_kid(public *ecdsa.PublicKey) string {
 }
 
 // bluesky_client_engine serves the client document and the keys the remote
-// server fetches: at /oauth/client-metadata.json and /oauth/jwks.json, on a
-// server with a configured domain while the development switch is on.
+// server fetches: at /oauth/client-metadata.json and /oauth/jwks.json, on each
+// domain the server serves over HTTPS, naming that domain
+// (bluesky_client_base), while the development switch is on.
 func bluesky_client_engine() *engine {
 	return &engine{
 		name:     "bluesky-client",
 		prefixes: []string{"/oauth/client-metadata.json", "/oauth/jwks.json"},
 		handler: func(c *gin.Context) bool {
-			if !networks_development || bluesky_client_base() == "" {
+			base := bluesky_client_base(c)
+			if !networks_development || base == "" {
 				respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 				return true
 			}
@@ -346,10 +397,10 @@ func bluesky_client_engine() *engine {
 				return true
 			}
 			c.JSON(http.StatusOK, map[string]any{
-				"client_id":                       bluesky_client_id(),
+				"client_id":                       bluesky_client_id(base),
 				"client_name":                     "Mochi",
-				"client_uri":                      bluesky_client_base(),
-				"redirect_uris":                   []string{bluesky_client_redirect()},
+				"client_uri":                      base,
+				"redirect_uris":                   []string{bluesky_client_redirect(base)},
 				"grant_types":                     []string{"authorization_code", "refresh_token"},
 				"response_types":                  []string{"code"},
 				"scope":                           bluesky_scope,
@@ -357,7 +408,7 @@ func bluesky_client_engine() *engine {
 				"token_endpoint_auth_method":      "private_key_jwt",
 				"token_endpoint_auth_signing_alg": "ES256",
 				"dpop_bound_access_tokens":        true,
-				"jwks_uri":                        bluesky_client_base() + "/oauth/jwks.json",
+				"jwks_uri":                        base + "/oauth/jwks.json",
 			})
 			return true
 		},
@@ -516,15 +567,16 @@ func bluesky_proof(key *ecdsa.PrivateKey, method string, address string, token s
 }
 
 // bluesky_assertion makes the client assertion a confidential client sends
-// to the authorization server: a JWT signed with the client key.
-func bluesky_assertion(issuer string) (string, error) {
+// to the authorization server, as the client id given: a JWT signed with the
+// client key.
+func bluesky_assertion(issuer string, client string) (string, error) {
 	key, err := bluesky_client_key()
 	if err != nil {
 		return "", err
 	}
 	assertion := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
-		"iss": bluesky_client_id(),
-		"sub": bluesky_client_id(),
+		"iss": client,
+		"sub": client,
 		"aud": issuer,
 		"jti": random_alphanumeric(24),
 		"iat": time.Now().Unix(),
@@ -542,16 +594,19 @@ func bluesky_session_key(text string) (*ecdsa.PrivateKey, error) {
 	return key_p256_private(text)
 }
 
-// bluesky_post_signed sends a form to the authorization server with the
-// client assertion and a DPoP proof, taking up a demanded nonce once, and
-// decodes the answer.
-func bluesky_post_signed(ctx context.Context, user *User, limiter string, server *bluesky_server, endpoint string, key *ecdsa.PrivateKey, values url.Values, into any) (int, []byte, error) {
+// bluesky_post_signed sends a form to the authorization server as the client
+// id given, with the client assertion and a DPoP proof, taking up a demanded
+// nonce once, and decodes the answer.
+func bluesky_post_signed(ctx context.Context, user *User, limiter string, server *bluesky_server, endpoint string, client string, key *ecdsa.PrivateKey, values url.Values, into any) (int, []byte, error) {
+	if client == "" {
+		return 0, nil, fmt.Errorf("no client id for the session")
+	}
 	for attempt := 0; attempt < 2; attempt++ {
-		assertion, err := bluesky_assertion(server.Issuer)
+		assertion, err := bluesky_assertion(server.Issuer, client)
 		if err != nil {
 			return 0, nil, err
 		}
-		values.Set("client_id", bluesky_client_id())
+		values.Set("client_id", client)
 		values.Set("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
 		values.Set("client_assertion", assertion)
 		proof, err := bluesky_proof(key, "POST", endpoint, "")
@@ -590,13 +645,16 @@ func bluesky_post_signed(ctx context.Context, user *User, limiter string, server
 	return 0, nil, fmt.Errorf("the server kept demanding a nonce")
 }
 
-// bluesky_prepare readies a link ceremony by OAuth: the account is resolved,
-// its authorization server found, a key made for the session, and the
-// authorisation request pushed; the consent URL names what was pushed.
-func bluesky_prepare(ctx context.Context, user *User, st *oauth_state, handle string) error {
-	if bluesky_client_base() == "" {
-		return fmt.Errorf("linking by OAuth needs a configured domain")
+// bluesky_prepare readies a link ceremony by OAuth, as the client whose
+// document is on base (bluesky_client_base), which the ceremony keeps for its
+// callback: the account is resolved, its authorization server found, a key
+// made for the session, and the authorisation request pushed; the consent URL
+// names what was pushed.
+func bluesky_prepare(ctx context.Context, user *User, st *oauth_state, handle string, base string) error {
+	if base == "" {
+		return fmt.Errorf("linking by OAuth needs a domain the server serves over HTTPS")
 	}
+	st.Client = bluesky_client_id(base)
 	identity, err := bluesky_resolve(ctx, user, handle)
 	if err != nil {
 		return err
@@ -613,11 +671,11 @@ func bluesky_prepare(ctx context.Context, user *User, st *oauth_state, handle st
 	if err != nil {
 		return err
 	}
-	st.Redirect = bluesky_client_redirect()
+	st.Redirect = bluesky_client_redirect(base)
 	var pushed struct {
 		Request string `json:"request_uri"`
 	}
-	status, body, err := bluesky_post_signed(ctx, user, strings.ToLower(identifier_host(server.Push))+"|link", server, server.Push, key, url.Values{
+	status, body, err := bluesky_post_signed(ctx, user, strings.ToLower(identifier_host(server.Push))+"|link", server, server.Push, st.Client, key, url.Values{
 		"response_type":         {"code"},
 		"redirect_uri":          {st.Redirect},
 		"scope":                 {bluesky_scope},
@@ -636,7 +694,7 @@ func bluesky_prepare(ctx context.Context, user *User, st *oauth_state, handle st
 	st.Identifier = identity.DID
 	st.Issuer = server.Issuer
 	st.Key = private
-	st.Consent = server.Consent + "?" + url.Values{"client_id": {bluesky_client_id()}, "request_uri": {pushed.Request}}.Encode()
+	st.Consent = server.Consent + "?" + url.Values{"client_id": {st.Client}, "request_uri": {pushed.Request}}.Encode()
 	return nil
 }
 
@@ -663,7 +721,7 @@ func bluesky_callback(ctx context.Context, user *User, st *oauth_state, code str
 		Expires int64  `json:"expires_in"`
 		Scope   string `json:"scope"`
 	}
-	status, body, err := bluesky_post_signed(ctx, user, strings.ToLower(identifier_host(server.Token))+"|link", server, server.Token, key, url.Values{
+	status, body, err := bluesky_post_signed(ctx, user, strings.ToLower(identifier_host(server.Token))+"|link", server, server.Token, st.Client, key, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {st.Redirect},
@@ -685,6 +743,7 @@ func bluesky_callback(ctx context.Context, user *User, st *oauth_state, code str
 	l := bluesky_linked(user, identity)
 	l.data["oauth"] = true
 	l.data["issuer"] = server.Issuer
+	l.data["client"] = st.Client
 	l.data["key"] = st.Key
 	l.data["token"] = token.Access
 	l.data["refresh"] = token.Refresh
@@ -713,7 +772,7 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 		Subject string `json:"sub"`
 		Expires int64  `json:"expires_in"`
 	}
-	status, _, err := bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Token, key, url.Values{
+	status, _, err := bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Token, bluesky_client_of(l), key, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refresh},
 	}, &token)
@@ -747,7 +806,7 @@ func bluesky_forget(ctx context.Context, l *linked) {
 	if err != nil {
 		return
 	}
-	bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Revoke, key, url.Values{"token": {l.get("token")}}, nil)
+	bluesky_post_signed(ctx, l.user, l.get("server")+"|"+l.id, server, server.Revoke, bluesky_client_of(l), key, url.Values{"token": {l.get("token")}}, nil)
 }
 
 // === Requests ===

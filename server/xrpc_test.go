@@ -1174,14 +1174,13 @@ func TestXrpcTakedown(t *testing.T) {
 
 // TestXrpcDescribeServer: the identifier this server describes itself by is
 // the one a token for it must name: did:web on a domain of its own the
-// request asks under, else on its own domain, never on a host it does not
-// serve; with the endpoint set for development, the endpoint's host, its
-// port written as did:web writes one.
+// request asks under, never on a host it does not serve, which is answered
+// the error, no domain being the server's own; with the endpoint set for
+// development, the endpoint's host, its port written as did:web writes one.
 func TestXrpcDescribeServer(t *testing.T) {
 	create_xrpc_test_env(t)
-	saved, endpoint := server_domain_name, atproto_endpoint_override
-	server_domain_name = "example.com"
-	t.Cleanup(func() { server_domain_name, atproto_endpoint_override = saved, endpoint })
+	endpoint := atproto_endpoint_override
+	t.Cleanup(func() { atproto_endpoint_override = endpoint })
 	describe := func(host string) map[string]any {
 		t.Helper()
 		var answer map[string]any
@@ -1191,14 +1190,9 @@ func TestXrpcDescribeServer(t *testing.T) {
 	if answer := describe("example.com"); answer["did"] != "did:web:example.com" || answer["did"] != xrpc_server_did("example.com") {
 		t.Errorf("CONTROL: describeServer = %v", answer)
 	}
-	if answer := describe("elsewhere.example"); answer["did"] != "did:web:example.com" {
+	if answer := describe("elsewhere.example"); answer["did"] != nil || answer["error"] != "InvalidRequest" {
 		t.Errorf("THE POINT: describeServer under a host this server does not serve = %v", answer)
 	}
-	server_domain_name = ""
-	if answer := describe("elsewhere.example"); answer["did"] != nil || answer["error"] != "InvalidRequest" {
-		t.Errorf("THE POINT: describeServer under a host this server does not serve, with no domain of its own = %v", answer)
-	}
-	server_domain_name = "example.com"
 	atproto_endpoint_override = "http://localhost:8081/"
 	if did := xrpc_server_did("example.com"); did != "did:web:localhost%3A8081" {
 		t.Errorf("the identifier at a development endpoint = %q", did)
@@ -1217,7 +1211,7 @@ func TestXrpcMoveIn(t *testing.T) {
 	root := user_by_uid("u-root")
 
 	// The old server's account, with a post naming an image.
-	if _, err := handle_reserve(root, "", "carol", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "carol", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	db_user(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('c1', 'bluesky', '', 'carol.example.com', '{\"hosted\":true,\"handle\":\"carol\",\"domain\":\"example.com\"}', 1, 1)")
@@ -1254,11 +1248,11 @@ func TestXrpcMoveIn(t *testing.T) {
 	saved := setting_effective("handles")
 	setting_set("handles", "2")
 	t.Cleanup(func() { setting_set("handles", saved) })
-	if _, err := handle_reserve(alice, "", "arrival", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "arrival", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
-	value, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("arrival")}, {sl.String("arriving"), sl.String("true")}})
+	value, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("arrival")}, {sl.String("domain"), sl.String("example.com")}, {sl.String("arriving"), sl.String("true")}})
 	if err != nil {
 		t.Fatal(err)
 	}

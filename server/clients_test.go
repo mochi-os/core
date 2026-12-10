@@ -37,12 +37,18 @@ import (
 
 // A clients_transport hands a Matrix client's requests to the client engine
 // as requests to example.com.
-type clients_transport struct{}
+type clients_transport struct {
+	// host is the Host the request comes by: example.com where empty.
+	host string
+}
 
-func (clients_transport) RoundTrip(request *http.Request) (*http.Response, error) {
+func (transport clients_transport) RoundTrip(request *http.Request) (*http.Response, error) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	request.Host = "example.com"
+	if transport.host != "" {
+		request.Host = transport.host
+	}
 	if request.Body == nil {
 		request.Body = http.NoBody
 	}
@@ -108,16 +114,22 @@ func clients_client(t *testing.T, user *User, account string, address string, de
 // body.
 func clients_request(t *testing.T, cli *mautrix.Client, method string, path string, body any) (int, map[string]any) {
 	t.Helper()
+	return clients_request_at(t, cli, "example.com", method, path, body)
+}
+
+// clients_request_at is clients_request on the host given.
+func clients_request_at(t *testing.T, cli *mautrix.Client, host string, method string, path string, body any) (int, map[string]any) {
+	t.Helper()
 	var reader io.Reader = http.NoBody
 	if body != nil {
 		data, _ := json.Marshal(body)
 		reader = strings.NewReader(string(data))
 	}
-	request := httptest.NewRequest(method, "http://example.com"+path, reader)
+	request := httptest.NewRequest(method, "http://"+host+path, reader)
 	if cli != nil {
 		request.Header.Set("Authorization", "Bearer "+cli.AccessToken)
 	}
-	response, err := clients_transport{}.RoundTrip(request)
+	response, err := clients_transport{host: host}.RoundTrip(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2481,27 +2493,49 @@ func TestClientsPasswordRevoked(t *testing.T) {
 
 // TestClientsRegistration: with [development] registration on, the client
 // interface asks the dummy stage, then makes a user, their handle and a
-// hosted Matrix account, signs a device in and keeps the password to sign
-// in with again; a name taken, a guest and another domain are refused.
+// hosted Matrix account on the domain the request came by, signs a device in
+// and keeps the password to sign in with again; a name taken, a guest and a
+// domain the server does not serve are refused. Every domain the server
+// serves is a Matrix one before anyone registers on it, and a host with no
+// row the first request comes by is registered as one, as a test suite
+// reaches the server by the name it gave it.
 func TestClientsRegistration(t *testing.T) {
 	create_clients_test_env(t)
 	// A registration's user and identity live where any user's do.
 	db_create()
-	saved, domain := clients_registration, server_domain_name
-	clients_registration, server_domain_name = true, "example.com"
-	t.Cleanup(func() { clients_registration, server_domain_name = saved, domain })
+	saved := clients_registration
+	clients_registration = true
+	t.Cleanup(func() { clients_registration = saved })
 
-	// Before anyone registers, the domain is a Matrix one the server signs
-	// as, which the first registration's rooms need.
-	server_domain_name = "fresh.example"
+	// Before anyone registers, a served domain is a Matrix one the server
+	// signs as, which the first registration's rooms need.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('fresh.example', 1, 1, 1)")
 	if !federation_local("fresh.example") || !slices.Contains(federation_domains(), spec.ServerName("fresh.example")) {
-		t.Errorf("THE POINT: the registration domain is a Matrix domain before anyone registers: %v %v", federation_local("fresh.example"), federation_domains())
+		t.Errorf("THE POINT: a served domain is a Matrix domain before anyone registers: %v %v", federation_local("fresh.example"), federation_domains())
 	}
 	clients_registration = false
 	if federation_local("fresh.example") || slices.Contains(federation_domains(), spec.ServerName("fresh.example")) {
 		t.Errorf("CONTROL: with registration off, a domain no one holds is not a Matrix one")
 	}
-	clients_registration, server_domain_name = true, "example.com"
+	if status, _ := clients_request_at(t, nil, "unknown.example", "GET", "/_matrix/client/versions", nil); status != 404 || domain_get("unknown.example") != nil {
+		t.Errorf("CONTROL: with registration off, a host with no row answered %d and was registered: %v", status, domain_get("unknown.example"))
+	}
+	clients_registration = true
+	if status, _ := clients_request_at(t, nil, "hs1", "GET", "/_matrix/client/versions", nil); status != 200 {
+		t.Errorf("THE POINT: a test suite's first request by the name it gave the server answered %d", status)
+	}
+	if d := domain_get("hs1"); d == nil || d.Verified != 1 {
+		t.Errorf("THE POINT: the host a registration server is reached by was not registered, verified: %+v", d)
+	}
+	if status, answer := clients_request_at(t, nil, "hs1", "POST", "/_matrix/client/v3/register", map[string]any{"username": "frank", "auth": map[string]any{"type": "m.login.dummy"}}); status != 200 || answer["user_id"] != "@frank:hs1" {
+		t.Errorf("THE POINT: a registration on the host it came by: %d %v", status, answer)
+	}
+	for _, host := range []string{"localhost", "127.0.0.1"} {
+		clients_request_at(t, nil, host, "GET", "/_matrix/client/versions", nil)
+		if domain_get(host) != nil {
+			t.Errorf("%s, no domain name, was registered", host)
+		}
+	}
 
 	asked := map[string]any{"username": "carol", "password": "secret-carol-1"}
 	if status, answer := clients_request(t, nil, "POST", "/_matrix/client/v3/register", asked); status != 401 || answer["session"] == nil {
@@ -2552,11 +2586,13 @@ func TestClientsRegistration(t *testing.T) {
 	if status, _ := clients_request(t, nil, "POST", "/_matrix/client/v3/register?kind=guest", asked); status != 403 {
 		t.Errorf("a guest was taken: %d", status)
 	}
-	server_domain_name = "elsewhere.example"
-	if status, _ := clients_request(t, nil, "POST", "/_matrix/client/v3/register", map[string]any{"username": "erin", "auth": map[string]any{"type": "m.login.dummy"}}); status != 403 {
-		t.Errorf("a registration on a domain not the server's was taken: %d", status)
+	// A domain the server keeps stand-ins on, registered and not verified, is
+	// a Matrix one, and not one it serves.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('elsewhere.example', 0, 1, 1)")
+	networks_database().exec("insert into standins (id, domain, entity, name, user, created) values ('@s:elsewhere.example', 'elsewhere.example', '', '', '', 1)")
+	if status, _ := clients_request_at(t, nil, "elsewhere.example", "POST", "/_matrix/client/v3/register", map[string]any{"username": "erin", "auth": map[string]any{"type": "m.login.dummy"}}); status != 403 {
+		t.Errorf("THE POINT: a registration on a domain the server does not serve was taken: %d", status)
 	}
-	server_domain_name = "example.com"
 	clients_registration = false
 	if status, _ := clients_request(t, nil, "POST", "/_matrix/client/v3/register", map[string]any{"username": "erin", "auth": map[string]any{"type": "m.login.dummy"}}); status != 403 {
 		t.Errorf("THE POINT: with registration off, accounts are made in Mochi only: %d", status)

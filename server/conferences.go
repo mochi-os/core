@@ -97,9 +97,6 @@ type xmpp_reach struct {
 // with the reason.
 func xmpp_rooms_state(ctx context.Context) []any {
 	domains := map[string]bool{}
-	if domain := server_domain(); domain != "" && xmpp_served(domain) {
-		domains[domain] = true
-	}
 	rows, _ := networks_database().rows("select distinct domain from actors where network='xmpp' and deleted=0")
 	for _, row := range rows {
 		domains[strings.ToLower(row_string(row, "domain"))] = true

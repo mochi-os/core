@@ -130,6 +130,9 @@ func TestWebmentionReceive(t *testing.T) {
 	if got == nil {
 		t.Fatal("THE POINT: the checked mention never reached the app")
 	}
+	if got[app_call_domain] != "example.com" {
+		t.Errorf("THE POINT: the mention was handed over for the domain %v, want the target's, which mochi.server.url() answers on", got[app_call_domain])
+	}
 	for k, v := range got {
 		if sl_encode(v) == nil {
 			t.Errorf("THE POINT: the mention's %s (%T) cannot reach the app's Starlark", k, v)
@@ -259,11 +262,19 @@ func TestWebmentionSend(t *testing.T) {
 	}
 }
 
-// TestWebmentionEndpoint: an entity's endpoint is under the server's address,
-// for its owner's app alone.
+// TestWebmentionEndpoint: an entity's endpoint is under the address of the
+// domain the request came by, for its owner's app alone; asked with no
+// request, and no public URL set, there is none.
 func TestWebmentionEndpoint(t *testing.T) {
 	alice, a, _ := create_webmention_test_env(t)
-	value, err := api_webmention_endpoint(create_test_thread(alice, a), sl.NewBuiltin("mochi.webmention.endpoint", nil), sl.Tuple{sl.String("wmfp00001")}, nil)
+	thread := create_test_thread(alice, a)
+	if value, err := api_webmention_endpoint(thread, sl.NewBuiltin("mochi.webmention.endpoint", nil), sl.Tuple{sl.String("wmfp00001")}, nil); err != nil || value != sl.String("") {
+		t.Errorf("THE POINT: the endpoint with no request = %v %v", value, err)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("GET", "https://example.com/feeds/", nil)
+	thread.SetLocal("action", &Action{web: c})
+	value, err := api_webmention_endpoint(thread, sl.NewBuiltin("mochi.webmention.endpoint", nil), sl.Tuple{sl.String("wmfp00001")}, nil)
 	if err != nil || value != sl.String("https://example.com/webmention/wmfeed1") {
 		t.Errorf("THE POINT: the endpoint = %v %v", value, err)
 	}

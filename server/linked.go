@@ -409,15 +409,16 @@ func linked_forget(ctx context.Context, l *linked) {
 
 // === Linking ===
 
-// provider_link is how an existing account of a provider is linked now: the
-// provider's link as declared, except that a Bluesky account links by OAuth
-// only where the system has a configured domain for the client document the
-// remote server fetches, and by app password elsewhere.
-func provider_link(p *Provider) *ProviderLink {
+// provider_link is how an existing account of a provider is linked through a
+// request: the provider's link as declared, except that a Bluesky account
+// links by OAuth only where the request came by a domain that publishes the
+// client document the remote server fetches (bluesky_client_base), and by app
+// password elsewhere, and with no request.
+func provider_link(p *Provider, c *gin.Context) *ProviderLink {
 	if p.Link == nil {
 		return nil
 	}
-	if p.Type == "bluesky" && server_domain() == "" {
+	if p.Type == "bluesky" && bluesky_client_base(c) == "" {
 		return &ProviderLink{Flow: "form", Fields: []ProviderField{
 			{Name: "handle", Label: "accounts.field.handle", Type: "text", Required: true, Placeholder: "alice.bsky.social"},
 			{Name: "password", Label: "accounts.field.app", Type: "password", Required: true, Placeholder: "xxxx-xxxx-xxxx-xxxx"},
@@ -426,7 +427,7 @@ func provider_link(p *Provider) *ProviderLink {
 	return p.Link
 }
 
-// mochi.account.link(type, target=..., scheme=..., challenge=..., ...fields) -> dict: Link an existing account on another network. A form provider (lemmy, xmpp, matrix, and bluesky where the system has no configured domain) takes its fields, signs in to the server with them and returns the account as mochi.account.get does. An OAuth provider (mastodon, and bluesky with a configured domain) takes the server or the handle and returns {url}, a path on this server the browser visits at the top window; the remote server's consent returns the browser to target with linked=<account id>, or link_error=<code>. A native app passes its deep-link scheme and PKCE challenge as mochi.account.grant does, is answered {url, nonce}, and lands the link at the exchange
+// mochi.account.link(type, target=..., scheme=..., challenge=..., ...fields) -> dict: Link an existing account on another network. A form provider (lemmy, xmpp, matrix, and bluesky where the request did not come over HTTPS by a domain the server serves) takes its fields, signs in to the server with them and returns the account as mochi.account.get does. An OAuth provider (mastodon, and bluesky where the request came over HTTPS by a domain the server serves) takes the server or the handle and returns {url}, a path on this server the browser visits at the top window; the remote server's consent returns the browser to target with linked=<account id>, or link_error=<code>. A native app passes its deep-link scheme and PKCE challenge as mochi.account.grant does, is answered {url, nonce}, and lands the link at the exchange
 func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <type: string>, [target=...], [scheme=...], [challenge=...], fields...")
@@ -462,7 +463,7 @@ func api_account_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 			fields[key] = strings.TrimSpace(value)
 		}
 	}
-	link := provider_link(provider)
+	link := provider_link(provider, thread_request(t))
 	for _, f := range link.Fields {
 		if f.Required && fields[f.Name] == "" {
 			return sl_error(fn, "required field %q is missing", f.Name)
@@ -537,7 +538,7 @@ func linked_oauth_begin(t *sl.Thread, fn *sl.Builtin, user *User, kind string, f
 	case "mastodon":
 		err = mastodon_prepare(ctx, user, st, fields["server"])
 	case "bluesky":
-		err = bluesky_prepare(ctx, user, st, fields["handle"])
+		err = bluesky_prepare(ctx, user, st, fields["handle"], bluesky_client_base(action.web))
 	}
 	if err != nil {
 		return sl_error(fn, "%v", linked_refusal(kind, err))
@@ -683,9 +684,10 @@ const network_login_lifetime = 600
 
 // network_login_offered reports whether a network's accounts may sign users
 // in here: while the server offers networks and sign-in through other
-// providers, and for Bluesky only with a configured domain, since its consent
-// is by OAuth as a link's is.
-func network_login_offered(name string) bool {
+// providers, and for Bluesky only where its client document is published for
+// the request (bluesky_offered; with no request, on some domain), since its
+// consent is by OAuth as a link's is.
+func network_login_offered(name string, c *gin.Context) bool {
 	if !oauth_enabled(name) || !auth_method_allowed("oauth") {
 		return false
 	}
@@ -693,7 +695,7 @@ func network_login_offered(name string) bool {
 	case "mastodon":
 		return true
 	case "bluesky":
-		return bluesky_client_base() != ""
+		return bluesky_offered(c)
 	}
 	return false
 }
@@ -721,7 +723,7 @@ func network_login_begin(c *gin.Context, provider *oauth_provider, target string
 			respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 			return
 		}
-		err = bluesky_prepare(ctx, nil, st, handle)
+		err = bluesky_prepare(ctx, nil, st, handle, bluesky_client_base(c))
 	}
 	returned := ""
 	if err == nil {
@@ -766,7 +768,7 @@ func linked_reauthentication_begin(c *gin.Context, provider *oauth_provider, use
 			err = mastodon_prepare(ctx, user, st, address.Host)
 		}
 	case "bluesky":
-		err = bluesky_prepare(ctx, user, st, subject)
+		err = bluesky_prepare(ctx, user, st, subject, bluesky_client_base(c))
 	default:
 		return "", "", fmt.Errorf("unknown provider")
 	}

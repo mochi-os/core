@@ -133,8 +133,9 @@ func TestFallbackAddrsFactory(t *testing.T) {
 }
 
 // TestFallbackAutoEnable: with no explicit [p2p] https, the fallback
-// follows the web server's HTTPS — on when serving 443 with a domain,
-// off otherwise — and the explicit setting overrides either way.
+// follows the web server's HTTPS — on when serving 443, with a domain or
+// before its first, which automatic HTTPS takes up as it is reached, off
+// otherwise — and the explicit setting overrides either way.
 func TestFallbackAutoEnable(t *testing.T) {
 	setup_peer_discovery_test(t)
 	db_open("db/domains.db").exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
@@ -144,10 +145,10 @@ func TestFallbackAutoEnable(t *testing.T) {
 		t.Error("enabled with no HTTPS configured")
 	}
 
-	// 443 but still no domain → off (no certificate to share).
+	// 443 with no domain yet → HTTPS is served → fallback auto-on.
 	t.Setenv("MOCHI_WEB_PORTS", "443")
-	if fallback_enabled() {
-		t.Error("enabled on 443 with no domain")
+	if !fallback_enabled() {
+		t.Error("not auto-enabled while serving HTTPS on 443 with no domain yet")
 	}
 
 	// 443 + a domain → HTTPS is enabled → fallback auto-on.

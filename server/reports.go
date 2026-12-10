@@ -269,14 +269,14 @@ func person_local(address string) *User {
 	return nil
 }
 
-// domain_ours says whether a host is one of this server's own: its domain, a
-// verified domain, or one its hosted accounts are on.
+// domain_ours says whether a host is one of this server's own: a verified
+// domain, or one its hosted accounts are on.
 func domain_ours(host string) bool {
 	host = strings.ToLower(host)
 	if host == "" {
 		return false
 	}
-	if host == server_domain() || domain_served(host) {
+	if domain_served(host) {
 		return true
 	}
 	found, _ := networks_database().exists("select 1 from actors where domain=? and deleted=0", host)

@@ -89,20 +89,24 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
 
-	// The methods list offers Mastodon; Bluesky only with a configured domain.
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "http://example.com/_/auth/methods", nil)
-	web_auth_methods(c)
-	var methods struct {
-		OAuth map[string]bool `json:"oauth"`
+	// The methods list offers Mastodon; Bluesky only asked over HTTPS by a
+	// domain the server serves, which publishes its client document.
+	offered := func(address string) map[string]bool {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", address, nil)
+		web_auth_methods(c)
+		var methods struct {
+			OAuth map[string]bool `json:"oauth"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &methods)
+		return methods.OAuth
 	}
-	json.Unmarshal(w.Body.Bytes(), &methods)
-	if !methods.OAuth["mastodon"] {
-		t.Error("the methods do not offer Mastodon")
+	if methods := offered("http://example.com/_/auth/methods"); !methods["mastodon"] || methods["bluesky"] {
+		t.Errorf("THE POINT: the methods asked over plain HTTP = %v, want Mastodon and not Bluesky", methods)
 	}
-	if methods.OAuth["bluesky"] != (bluesky_client_base() != "") {
-		t.Errorf("bluesky offered = %v with client base %q", methods.OAuth["bluesky"], bluesky_client_base())
+	if methods := offered("https://example.com/_/auth/methods"); !methods["mastodon"] || !methods["bluesky"] {
+		t.Errorf("THE POINT: the methods asked over HTTPS by a served domain = %v, want both", methods)
 	}
 
 	begin := func() (string, *http.Cookie) {
@@ -167,8 +171,8 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	setting_set("signup_enabled", "true")
 
 	// The login that follows joins the identity to the user it proves.
-	w = httptest.NewRecorder()
-	c, _ = gin.CreateTestContext(w)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
 	c.Request.AddCookie(pending)
 	auth_establish_session(c, alice)

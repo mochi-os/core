@@ -133,9 +133,6 @@ func matrix_link(ctx context.Context, user *User, fields map[string]string) (*li
 		return nil, nil, fmt.Errorf("the server does not sign in with a password")
 	}
 	device := "Mochi"
-	if domain := server_domain(); domain != "" {
-		device = "Mochi (" + domain + ")"
-	}
 	var session struct {
 		User    string `json:"user_id"`
 		Token   string `json:"access_token"`

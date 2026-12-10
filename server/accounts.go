@@ -45,7 +45,7 @@ type Provider struct {
 	Verify       bool            `json:"verify"`
 	// Link is set on a network provider whose existing accounts can be
 	// linked (linked.go); provider_link reads it, since Bluesky's depends on
-	// the system having a configured domain.
+	// the request coming over HTTPS by a domain the server serves.
 	Link *ProviderLink `json:"link,omitempty"`
 }
 
@@ -539,6 +539,15 @@ func account_present(user *User, row map[string]any) map[string]any {
 			}
 			out["aliases"] = object_strings(data["aliases"])
 			out["moved"], _ = data["moved"].(string)
+			// A restored account whose handle stayed with its old server,
+			// kept inactive: the name it would take, and no domain, as a
+			// Bluesky account waiting for none reads, for the user to move
+			// it with mochi.account.update(id, handle=..., domain=...)
+			// onto the domain they choose.
+			if restoring, _ := data["restoring"].(map[string]any); restoring != nil {
+				name, _ := restoring["name"].(string)
+				out["restoring"] = map[string]any{"name": name, "domain": ""}
+			}
 		}
 		// A hosted Bluesky account's page on Bluesky, and whether the user
 		// has kept a recovery key for it.
@@ -555,9 +564,10 @@ func account_present(user *User, row map[string]any) map[string]any {
 			// A restored account not moved here yet, kept inactive: the
 			// name it would take and the domain recorded as the one it
 			// moves onto (restore_recorded) - its own, where its handle
-			// there is held again here, else this server's - for the user
-			// to move it with mochi.account.update(id, handle=...), which
-			// refuses a move onto any other.
+			// there is held again here, else empty - for the user to move it
+			// with mochi.account.update(id, handle=..., domain=...), which
+			// refuses a move onto any other recorded, and where none is
+			// takes the domain given.
 			if restoring, _ := data["restoring"].(map[string]any); restoring != nil {
 				name, _ := restoring["name"].(string)
 				out["restoring"] = map[string]any{"name": name, "domain": restore_recorded(row)}
@@ -792,7 +802,7 @@ func api_account_providers(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 			"flow":         p.Flow,
 			"verify":       p.Verify,
 		}
-		if link := provider_link(&p); link != nil {
+		if link := provider_link(&p, thread_request(t)); link != nil {
 			fields := make([]map[string]any, len(link.Fields))
 			for i, f := range link.Fields {
 				fields[i] = map[string]any{
@@ -1206,10 +1216,9 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		}
 		name, _ := fields["handle"].(string)
 		domain, _ := fields["domain"].(string)
+		// No domain is the default: an account names the one its handle is on,
+		// and one naming none holds no handle.
 		domain = strings.ToLower(strings.TrimSpace(domain))
-		if domain == "" {
-			domain = server_domain()
-		}
 		h := handle_lookup(domain, name)
 		if h == nil || h.User != user.UID {
 			return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain}))
@@ -1452,7 +1461,7 @@ func api_account_profile(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	return sl_encode(shown), nil
 }
 
-// mochi.account.update(id, label=..., enabled=..., profile=..., automated=..., aliases=[...], home=..., handle=..., domain=...) -> bool: Update an account; profile is whether it is shown on the user's profile page, automated whether a hosted account is marked as fed by sources, aliases the person's accounts elsewhere (handles or ids) that may move to this one, which its fediverse document names as its own, home the feed a hosted fediverse or Bluesky account's posts from other apps land in, or empty for none, and handle moves a hosted Bluesky account restored here and not moved yet (its restoring field) here onto that name on the domain its restoring field names - its own domain where its handle there is held again here, else this server's - one of the user's own handles or a free one reserved for them, if the identity directory lists a rotation key the account holds and no other account here holds its identity; domain, given with handle, is the domain the user was shown the move onto (the restoring field's), and the move is refused as changed (errors.account_target_changed) whenever the account now moves onto another; otherwise nothing changes and the call fails saying why
+// mochi.account.update(id, label=..., enabled=..., profile=..., automated=..., aliases=[...], home=..., handle=..., domain=...) -> bool: Update an account; profile is whether it is shown on the user's profile page, automated whether a hosted account is marked as fed by sources, aliases the person's accounts elsewhere (handles or ids) that may move to this one, which its fediverse document names as its own, home the feed a hosted fediverse or Bluesky account's posts from other apps land in, or empty for none, and handle moves a hosted Bluesky or fediverse account restored here and not moved yet (its restoring field) here onto that name - one of the user's own handles or a free one reserved for them - on the domain its restoring field names where it names one (a Bluesky account's own domain, its handle there held again here), else on domain, the user's choice; a Bluesky account moves if the identity directory lists a rotation key it holds and no other account here holds its identity, a fediverse one while its old server still serves it with the key it holds; where the restoring field names a domain, domain given with handle is the one the user was shown, and the move is refused as changed (errors.account_target_changed) whenever the account now moves onto another; where it names none and domain is not given, the move is refused (errors.invalid_request); otherwise nothing changes and the call fails saying why
 func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <id: integer>, [label=...], [enabled=...]")
@@ -1500,9 +1509,10 @@ func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 		key := string(kv[0].(sl.String))
 		switch key {
 		case "handle":
-			// A hosted Bluesky account restored here and not moved yet
-			// moves onto this name on the domain it moves onto, as its
-			// user was shown it (restore_ask).
+			// A hosted Bluesky or fediverse account restored here and not
+			// moved yet moves onto this name on the domain it moves onto,
+			// as its user was shown it, or on the one they chose
+			// (restore_ask).
 			handle, _ := sl.AsString(kv[1])
 			if err := restore_ask(user, id, handle, target); err != nil {
 				return sl_error(fn, "%v", err)

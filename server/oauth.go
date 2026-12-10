@@ -81,7 +81,8 @@ type oauth_state struct {
 	Hint       string `json:"hint,omitempty"`
 	// A network link carries the remote server and what its protocol needs
 	// across the round trip: Mochi's client id on a Mastodon server; for
-	// Bluesky the account's identifier, its authorization server and the
+	// Bluesky the client id, its document's URL on the domain the ceremony
+	// began on, the account's identifier, its authorization server and the
 	// DPoP key the session is bound to; and for both the consent URL already
 	// built, which the hop answers.
 	Server     string `json:"server,omitempty"`
@@ -273,11 +274,8 @@ func oauth_redirect(c *gin.Context, provider string) string {
 	if base != "" {
 		return strings.TrimRight(base, "/") + "/_/auth/oauth/" + provider + "/callback"
 	}
-	// A Bluesky link's redirect must be the one the client document names,
-	// which is on the configured domain whatever host the request came by.
-	if provider == "bluesky" && server_domain() != "" {
-		return bluesky_client_redirect()
-	}
+	// A Bluesky ceremony's redirect is the one its client document names, on
+	// the host the request came by, which bluesky_prepare sets.
 	scheme := "http"
 	if web_https && !web_is_localhost(c) {
 		scheme = "https"
@@ -347,7 +345,7 @@ func web_oauth_begin(c *gin.Context) {
 
 	// A network provider signs a user in, from the web login page or a native
 	// app; a link goes through mochi.account.link instead.
-	if provider.network != "" && (body.Link || !network_login_offered(name)) {
+	if provider.network != "" && (body.Link || !network_login_offered(name, c)) {
 		respond_error(c, http.StatusNotFound, "unknown_provider", "errors.unknown_provider", nil)
 		return
 	}
@@ -1466,7 +1464,7 @@ func api_user_oauth_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	for _, r := range rows {
 		id, _ := r["id"].(int64)
 		r["used"] = lasts[id]
-		r["verify"] = oauth_verifiable(row_string(r, "provider"))
+		r["verify"] = oauth_verifiable(row_string(r, "provider"), thread_request(t))
 		r["account"] = oauth_network_account(user, row_string(r, "provider"), row_string(r, "subject"))
 		delete(r, "id")
 		delete(r, "subject")
@@ -1492,10 +1490,11 @@ func oauth_network_account(user *User, provider string, subject string) string {
 }
 
 // oauth_verifiable reports whether verify.begin takes a provider: one this
-// server offers, and a network's only where its accounts sign users in here.
-func oauth_verifiable(name string) bool {
+// server offers, and a network's only where its accounts sign users in here,
+// on the request's host, or with no request on any (network_login_offered).
+func oauth_verifiable(name string, c *gin.Context) bool {
 	provider, ok := oauth_providers()[name]
-	return ok && oauth_enabled(name) && (provider.network == "" || network_login_offered(name))
+	return ok && oauth_enabled(name) && (provider.network == "" || network_login_offered(name, c))
 }
 
 // mochi.user.oauth.link(provider, target?) -> dict | None: Begin linking a
@@ -1572,7 +1571,7 @@ func api_user_oauth_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kw
 		return sl_error(fn, "no session")
 	}
 
-	if !oauth_verifiable(name) {
+	if !oauth_verifiable(name, thread_request(t)) {
 		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.unknown_provider", nil))
 	}
 	provider := oauth_providers()[name]

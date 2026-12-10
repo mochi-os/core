@@ -181,6 +181,16 @@ func actor_get(id string) *actor {
 	return &a
 }
 
+// actor_domain is the domain a user's live hosted account is on, as its actor
+// holds it, or "": what a call core makes of an app for the account carries
+// (app_call_on).
+func actor_domain(user *User, account string) string {
+	if a := actor_get(account); a != nil && user != nil && a.User == user.UID && a.Deleted == 0 {
+		return a.Domain
+	}
+	return ""
+}
+
 // actor_by_handle finds the fediverse actor of a handle on a domain, or nil.
 func actor_by_handle(domain string, name string) *actor {
 	h := handle_lookup(domain, name)
@@ -243,9 +253,10 @@ func actors_rebuild() {
 			}
 			id, _ := row["id"].(string)
 			ptype, _ := row["type"].(string)
-			// A Bluesky account restored here and not moved yet is
-			// registered nowhere (restore_deactivate).
-			if ptype == "bluesky" && atproto_restoring(row) {
+			// An account restored here and not moved yet, on Bluesky or
+			// the fediverse, is registered nowhere (restore_deactivate,
+			// restore_addresses).
+			if atproto_restoring(row) {
 				continue
 			}
 			created := row_int(row, "created")
@@ -952,7 +963,7 @@ func activitypub_profile(user *User, account string) map[string]any {
 	if a == nil {
 		return map[string]any{}
 	}
-	result, err := activitypub_call(user, a, "activitypub/profile", Map{"account": account, "person": person})
+	result, err := activitypub_call(user, a, "activitypub/profile", app_call_on(actor_domain(user, account), Map{"account": account, "person": person}))
 	if err != nil {
 		debug("ActivityPub profile from %s: %v", a.id, err)
 		return map[string]any{}
@@ -1061,7 +1072,7 @@ func activitypub_app_object(user *User, app_id string, account string, remote st
 	if a == nil {
 		return nil
 	}
-	result, err := activitypub_call(user, a, "activitypub/object", Map{"account": account, "id": remote})
+	result, err := activitypub_call(user, a, "activitypub/object", app_call_on(actor_domain(user, account), Map{"account": account, "id": remote}))
 	if err != nil {
 		debug("ActivityPub object %s from %s: %v", remote, app_id, err)
 		return nil
@@ -1295,7 +1306,7 @@ func activitypub_featured(c *gin.Context, user *User, a *actor, row map[string]a
 		if app == nil {
 			continue
 		}
-		result, err := activitypub_call(user, app, "activitypub/featured", Map{"account": a.ID})
+		result, err := activitypub_call(user, app, "activitypub/featured", app_call_on(a.Domain, Map{"account": a.ID}))
 		if err != nil {
 			debug("ActivityPub featured from %s: %v", app.id, err)
 			continue
@@ -2431,7 +2442,7 @@ func inbound_process() int {
 			// each hear them all and keep what is their own; an app bound to
 			// two of them hears them once.
 			for _, a := range apps_for_function(user, "activitypub/receive") {
-				if _, err := activitypub_call(user, a, "activitypub/receive", Map{"account": account, "activities": activities}); err != nil {
+				if _, err := activitypub_call(user, a, "activitypub/receive", app_call_on(actor_domain(user, account), Map{"account": account, "activities": activities})); err != nil {
 					info("ActivityPub receive in %s for account %s: %v", a.id, account, err)
 				}
 			}

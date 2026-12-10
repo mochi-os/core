@@ -11,7 +11,7 @@
 // its id names, which core fetches. It asks for a sign-in at /oauth/authorize,
 // directly or after pushing the request at /oauth/par; core checks the request
 // and sends the browser to the consent page in the login app, which reads the
-// request through mochi.oauth.request and answers through mochi.oauth.approve or
+// request through mochi.oauth.request and answers through mochi.oauth.grant or
 // refuse, naming the account the client signs in to. The code the browser
 // carries back is exchanged at /oauth/token for a token of a new kind in the
 // token store, bound to the client and the account, with a refresh token where
@@ -118,6 +118,7 @@ type signin_request struct {
 
 var api_oauth = sls.FromStringDict(sl.String("mochi.oauth"), sl.StringDict{
 	"approve": sl.NewBuiltin("mochi.oauth.approve", api_oauth_approve),
+	"grant":   sl.NewBuiltin("mochi.oauth.grant", api_oauth_grant),
 	"refuse":  sl.NewBuiltin("mochi.oauth.refuse", api_oauth_refuse),
 	"request": sl.NewBuiltin("mochi.oauth.request", api_oauth_request),
 })
@@ -128,7 +129,8 @@ var api_oauth = sls.FromStringDict(sl.String("mochi.oauth"), sl.StringDict{
 // registration, the pushed request, the authorisation, the token and the
 // revocation endpoints. Open to browsers from anywhere, since the clients are
 // often web pages; nothing here takes the session cookie. Served while the
-// development switch is on and the system has a configured domain.
+// development switch is on, on each verified domain of the server's
+// (signin_issuer).
 func signin_engine() *engine {
 	return &engine{
 		name:     "signin",
@@ -217,9 +219,8 @@ var signin_scopes = []string{
 }
 
 // signin_issuer is the sign-in server's identity for a request: HTTPS on the
-// host the request came by, when that host is the server's own domain or a
-// domain it serves accounts on; empty for any other host, which the server
-// does not sign in for. Tests may use a plain scheme. The host is read as
+// host the request came by, when that host is a verified domain of the
+// server's; empty for any other host, which the server does not sign in for. Tests may use a plain scheme. The host is read as
 // where a token is taken (signin_here) reads it, its port apart and written
 // as the transport writes it (url_host), so that a host with a trailing dot
 // is the same issuer as the one without, and a proof made for either names
@@ -234,12 +235,10 @@ func signin_issuer(c *gin.Context) string {
 	if port != "" {
 		host = net.JoinHostPort(bare, port)
 	}
-	known := bare == server_domain()
-	if !known {
-		for _, d := range domain_list() {
-			if d.Domain == bare && d.Verified != 0 {
-				known = true
-			}
+	known := false
+	for _, d := range domain_list() {
+		if d.Domain == bare && d.Verified != 0 {
+			known = true
 		}
 	}
 	if !known || bare == "" {
@@ -1597,52 +1596,92 @@ func signin_client_describe(id string) (string, string) {
 	return id, ""
 }
 
-// mochi.oauth.approve(id, account, feed="") -> dict | None: Approve a sign-in for one of the user's hosted accounts on the request's network, on the domain the client asked through, naming the feed posts made from the client land in where the client asks to write and the account has no home feed yet (decision 42). Returns {url}, where the browser is sent: the client's redirect carrying the code; or {code}, for a client that takes the code out of band, for the user to copy into it. None for a request that is gone: expired, or already answered. Only the login app holds the permission
+// mochi.oauth.grant(id, account, feed="") -> dict | None: Grant a sign-in for one of the user's hosted accounts on the request's network, on the domain the client asked through, naming the feed posts made from the client land in where the client asks to write and the account has no home feed yet (decision 42). Returns {url}, where the browser is sent: the client's redirect carrying the code; or {code}, for a client that takes the code out of band, for the user to copy into it; or {error} where the sign-in is not granted: "account", the account is not one of the user's the request may sign in to (on another network, without an address there, or not reached where the client asked), "down", the account has been taken down, or "feed", the feed is not an entity id, each leaving the request open for another answer; or "home", the home feed could not be saved, which spends the request. None for a request that is gone: expired, or already answered. Only the login app holds the permission
+func api_oauth_grant(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	value, refusal, err := signin_grant(t, fn, args, kwargs)
+	if err != nil {
+		return nil, err
+	}
+	if refusal != nil {
+		return sl_encode(map[string]any{"error": refusal.code}), nil
+	}
+	return value, nil
+}
+
+// mochi.oauth.approve(id, account, feed="") -> dict | None: mochi.oauth.grant for a login app from before it, raising an error where grant answers {error}. Only the login app holds the permission
 func api_oauth_approve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	value, refusal, err := signin_grant(t, fn, args, kwargs)
+	if err != nil {
+		return nil, err
+	}
+	if refusal != nil {
+		return sl_error(fn, "%s", refusal.message)
+	}
+	return value, nil
+}
+
+// A signin_refusal is why a sign-in is not granted: the code
+// mochi.oauth.grant answers, and the message mochi.oauth.approve raises.
+type signin_refusal struct {
+	code    string
+	message string
+}
+
+// signin_grant grants a sign-in, as mochi.oauth.grant and mochi.oauth.approve
+// do: the answer, None for a request that is gone, or why it is not granted.
+// An error is the caller's own: arguments it cannot be called with, or an app
+// that is not the consent page.
+func signin_grant(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, *signin_refusal, error) {
 	var id, account, feed string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "id", &id, "account", &account, "feed?", &feed); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	user, err := oauth_consent_app(t, fn)
 	if err != nil {
-		return sl_error(fn, "%v", err)
+		_, err = sl_error(fn, "%v", err)
+		return nil, nil, err
 	}
 	if !oauth_consent_given(t, id) {
-		return sl.None, nil
+		return sl.None, nil, nil
 	}
 	r := request_read("signin_consent", id)
 	if r == nil {
-		return sl.None, nil
+		return sl.None, nil, nil
 	}
+	// Refused before the request is taken, so it stays open: the user may
+	// choose another account.
 	row := account_hosted_get(user, account)
 	if row == nil || row["type"] != r.Network || ((r.Network == "matrix" || r.Network == "xmpp") && hosted_identifier(user, row) == "") {
-		return sl_error(fn, "the account is not the user's on %s", r.Network)
+		return nil, &signin_refusal{code: "account", message: "the account is not the user's on " + r.Network}, nil
 	}
 	if !signin_issued(r.Issuer, row) {
-		return sl_error(fn, "the account is not reached where the client asked")
+		return nil, &signin_refusal{code: "account", message: "the account is not reached where the client asked"}, nil
 	}
 	if signin_down(row) {
-		return sl_error(fn, "the account has been taken down")
+		return nil, &signin_refusal{code: "down", message: "the account has been taken down"}, nil
 	}
 	if feed != "" && !valid(feed, "entity") {
-		return sl_error(fn, "invalid feed")
+		return nil, &signin_refusal{code: "feed", message: "invalid feed"}, nil
 	}
 	// The request is answered once: of two answers racing, the one that
 	// takes it alone goes on.
 	if r = request_take("signin_consent", id); r == nil {
-		return sl.None, nil
+		return sl.None, nil, nil
 	}
 	if feed != "" {
 		if err := db_user_brief(user, "user").account_data_set(account, map[string]any{"home": feed}); err != nil {
-			return sl_error(fn, "%v", err)
+			// The request is spent and no code given: the client starts
+			// again.
+			warn("Sign-in to account %s: home feed not saved: %v", account, err)
+			return nil, &signin_refusal{code: "home", message: err.Error()}, nil
 		}
 	}
 	code := &signin_request{ID: signin_bound(r.Issuer), Client: r.Client, Redirect: r.Redirect, Scope: r.Scope, State: r.State, Challenge: r.Challenge, Network: r.Network, Issuer: r.Issuer, Key: r.Key, Nonce: r.Nonce, Hint: user.UID + "/" + account}
 	request_store("signin_code", code, signin_code_lifetime)
 	if r.Redirect == signin_out_of_band {
-		return sl_encode(map[string]any{"code": code.ID}), nil
+		return sl_encode(map[string]any{"code": code.ID}), nil, nil
 	}
-	return sl_encode(map[string]any{"url": signin_redirect(r.Redirect, r.Mode, map[string]string{"code": code.ID, "state": r.State, "iss": r.Issuer})}), nil
+	return sl_encode(map[string]any{"url": signin_redirect(r.Redirect, r.Mode, map[string]string{"code": code.ID, "state": r.State, "iss": r.Issuer})}), nil, nil
 }
 
 // mochi.oauth.refuse(id) -> dict | None: Refuse a sign-in. Returns {url}, the client's redirect carrying the refusal; or {error}, for a client that takes its answer out of band. None for a request that is gone: expired, or already answered. Only the login app holds the permission

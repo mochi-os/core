@@ -397,15 +397,14 @@ func TestBlueskyIdentity(t *testing.T) {
 	}
 }
 
-// TestBlueskyPassword: without a configured domain a Bluesky account links by
-// app password; the session is kept with the password, a post goes out as a
-// record with its page named, the feeds and notifications read, a blob
-// uploads, and an expired session is refreshed, or made again with the
-// password when the refresh is refused.
+// TestBlueskyPassword: asked where no client document is published (over
+// plain HTTP) a Bluesky account links by app password; the session is kept
+// with the password, a post goes out as a record with its page named, the
+// feeds and notifications read, a blob uploads, and an expired session is
+// refreshed, or made again with the password when the refresh is refused.
 func TestBlueskyPassword(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
-	server_domain_name = ""
-	thread := linked_thread(alice)
+	thread := linked_thread_plain(alice)
 	fn := sl.NewBuiltin("test", nil)
 
 	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "password", "wrong")); !refused(err, "errors.link_failed", "did not accept") {
@@ -510,8 +509,7 @@ func TestBlueskyPassword(t *testing.T) {
 // the one signing in with the account makes (linked_signin).
 func TestBlueskyUnlinkEndsTheSignin(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
-	server_domain_name = ""
-	thread := linked_thread(alice)
+	thread := linked_thread_plain(alice)
 	fn := sl.NewBuiltin("test", nil)
 	users := db_open("db/users.db")
 	signin := func() int {
@@ -576,11 +574,10 @@ func TestBlueskyClaimedHandle(t *testing.T) {
 		t.Errorf("THE POINT: an identity claiming another's handle links as %q, want its identifier", identity.Handle)
 	}
 
-	server_domain_name = ""
 	fake.lock.Lock()
 	fake.handle = typed
 	fake.lock.Unlock()
-	thread := linked_thread(alice)
+	thread := linked_thread_plain(alice)
 	fn := sl.NewBuiltin("test", nil)
 	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", typed, "password", "app-pass")))
 	l := linked_get(alice, account["id"].(string))
@@ -722,16 +719,19 @@ func TestBlueskyOAuth(t *testing.T) {
 	}
 }
 
-// TestBlueskyClientDocument: the client document and the keys are served on a
-// server with a configured domain while the development switch is on, naming
-// the redirect the ceremony uses; without either they are not found.
+// TestBlueskyClientDocument: the client document and the keys are served over
+// HTTPS on each domain the server serves while the development switch is on,
+// naming that domain and the redirect the ceremony uses there; over plain
+// HTTP, on a host the server does not serve, or with the switch off they are
+// not found.
 func TestBlueskyClientDocument(t *testing.T) {
 	create_linked_test_env(t)
 	e := bluesky_client_engine()
+	host := "https://example.com"
 	fetch := func(path string) (int, map[string]any) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("GET", path, nil)
+		c.Request = httptest.NewRequest("GET", host+path, nil)
 		e.handler(c)
 		var body map[string]any
 		json_decode(w.Body.Bytes(), &body)
@@ -757,11 +757,18 @@ func TestBlueskyClientDocument(t *testing.T) {
 	if again, _ := bluesky_client_key(); again.D.Cmp(client.D) != 0 {
 		t.Error("the client key changed between reads")
 	}
-	server_domain_name = ""
-	if status, _ := fetch("/oauth/client-metadata.json"); status != 404 {
-		t.Errorf("without a domain: %d", status)
+	// Another domain the server serves publishes its own.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	host = "https://other.example"
+	if status, document := fetch("/oauth/client-metadata.json"); status != 200 || document["client_id"] != "https://other.example/oauth/client-metadata.json" {
+		t.Errorf("THE POINT: the client document on another served domain = %d %v", status, document)
 	}
-	server_domain_name = "Example.com"
+	for _, host = range []string{"http://example.com", "https://elsewhere.example"} {
+		if status, _ := fetch("/oauth/client-metadata.json"); status != 404 {
+			t.Errorf("THE POINT: at %s: %d, want none", host, status)
+		}
+	}
+	host = "https://example.com"
 	networks_development = false
 	if status, _ := fetch("/oauth/jwks.json"); status != 404 {
 		t.Errorf("with the switch off: %d", status)
@@ -793,7 +800,7 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 		thread.SetLocal("session", began)
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
-		c.Request = httptest.NewRequest("POST", "http://example.com/settings/-/user/account/oauth/verify/begin", nil)
+		c.Request = httptest.NewRequest("POST", "https://example.com/settings/-/user/account/oauth/verify/begin", nil)
 		thread.SetLocal("action", &Action{web: c})
 		fn := sl.NewBuiltin("mochi.user.oauth.verify.begin", api_user_oauth_verify_begin)
 		v, err := api_user_oauth_verify_begin(thread, fn, sl.Tuple{sl.String("bluesky"), sl.String(challenge)}, nil)

@@ -34,7 +34,7 @@ func endpoints_free(t *testing.T) int {
 // first does.
 func TestWebServesEveryListedPort(t *testing.T) {
 	ports := []int{endpoints_free(t), endpoints_free(t)}
-	endpoints := web_endpoints("127.0.0.1", ports, false)
+	endpoints := web_endpoints("127.0.0.1", ports)
 	if len(endpoints) != 2 || endpoints[0].kind != web_plain || endpoints[1].kind != web_plain {
 		t.Fatalf("two plain ports gave endpoints %+v", endpoints)
 	}
@@ -74,47 +74,49 @@ func web_endpoints_has(endpoints []web_endpoint, address string, kind string) bo
 
 // While HTTPS is served on 443, port 80 is the ACME and redirect listener and
 // never also a plain listener serving the application in clear text, in
-// whichever order the ports are listed and whether or not 80 is listed.
+// whichever order the ports are listed and whether or not 80 is listed. HTTPS
+// is served whenever 443 is listed, a server with no domain yet taking up the
+// names it is reached by (automatic HTTPS).
 func TestWebPortEightyBelongsToTheRedirect(t *testing.T) {
 	for _, ports := range [][]int{{80, 443}, {443, 80}, {443}} {
-		endpoints := web_endpoints("", ports, true)
+		endpoints := web_endpoints("", ports)
 		if web_endpoints_has(endpoints, ":80", web_plain) {
-			t.Errorf("THE POINT: ports %v with a domain open a plain listener on 80: %+v", ports, endpoints)
+			t.Errorf("THE POINT: ports %v open a plain listener on 80: %+v", ports, endpoints)
 		}
 		if !web_endpoints_has(endpoints, ":80", web_redirect) || !web_endpoints_has(endpoints, ":443", web_secure) {
-			t.Errorf("ports %v with a domain: %+v, want HTTPS on 443 and the redirect on 80", ports, endpoints)
+			t.Errorf("THE POINT: ports %v: %+v, want HTTPS on 443 and the redirect on 80, with or without a domain", ports, endpoints)
 		}
 		if len(endpoints) != 2 {
-			t.Errorf("ports %v with a domain gave %d endpoints, want 2: %+v", ports, len(endpoints), endpoints)
+			t.Errorf("ports %v gave %d endpoints, want 2: %+v", ports, len(endpoints), endpoints)
 		}
 	}
 
-	// With no domain to hold a certificate there is no HTTPS, and 80 serves
-	// the application.
-	endpoints := web_endpoints("", []int{80, 443}, false)
-	if len(endpoints) != 1 || !web_endpoints_has(endpoints, ":80", web_plain) {
-		t.Errorf("ports 80, 443 with no domain: %+v, want only a plain listener on 80", endpoints)
+	// Without 443, 80 serves the application as any other port does.
+	endpoints := web_endpoints("", []int{80, 8081})
+	if len(endpoints) != 2 || !web_endpoints_has(endpoints, ":80", web_plain) || !web_endpoints_has(endpoints, ":8081", web_plain) {
+		t.Errorf("ports 80, 8081: %+v, want two plain listeners", endpoints)
 	}
 
 	// A port listed twice is one listener.
-	if endpoints := web_endpoints("", []int{8080, 8080}, false); len(endpoints) != 1 {
+	if endpoints := web_endpoints("", []int{8080, 8080}); len(endpoints) != 1 {
 		t.Errorf("a port listed twice gave %+v, want one listener", endpoints)
 	}
 }
 
 // web_https_enabled, which the 443 fallback follows, answers by web_endpoints'
 // rule: across the configurations these tests cover, it is on exactly when
-// web_endpoints opens a secure socket.
+// web_endpoints opens a secure socket, whatever domains are registered.
 func TestWebHttpsEnabledAgreesWithTheEndpoints(t *testing.T) {
 	test_data_directory(t)
 	domains := setup_domains_test_schema()
 	for _, configuration := range []struct {
 		ports  string
 		domain bool
+		secure bool
 	}{
-		{"80", false}, {"80,443", false}, {"443", false},
-		{"80,443", true}, {"443,80", true}, {"443", true},
-		{"8443", true}, {"8080,8080", false}, {"80,443,8080", true}, {"8080", true},
+		{"80", false, false}, {"80,443", false, true}, {"443", false, true},
+		{"80,443", true, true}, {"443,80", true, true}, {"443", true, true},
+		{"8443", true, false}, {"8080,8080", false, false}, {"80,443,8080", true, true}, {"8080", true, false},
 	} {
 		t.Setenv("MOCHI_WEB_PORTS", configuration.ports)
 		domains.exec("delete from domains")
@@ -122,8 +124,11 @@ func TestWebHttpsEnabledAgreesWithTheEndpoints(t *testing.T) {
 			domains.exec("insert into domains (domain, verified, created, updated) values ('mochi-os.org', 1, 1, 1)")
 		}
 		secure := false
-		for _, endpoint := range web_endpoints("", ini_ints_commas("web", "ports"), configuration.domain) {
+		for _, endpoint := range web_endpoints("", ini_ints_commas("web", "ports")) {
 			secure = secure || endpoint.kind == web_secure
+		}
+		if secure != configuration.secure {
+			t.Errorf("THE POINT: ports %s with a domain %v: web_endpoints secure %v, want %v", configuration.ports, configuration.domain, secure, configuration.secure)
 		}
 		if got := web_https_enabled(); got != secure {
 			t.Errorf("THE POINT: ports %s with a domain %v: web_https_enabled %v, web_endpoints secure %v", configuration.ports, configuration.domain, got, secure)
@@ -133,16 +138,16 @@ func TestWebHttpsEnabledAgreesWithTheEndpoints(t *testing.T) {
 
 // HTTPS is served on 443 alone: 8443 is a plain port like any other.
 func TestWebServesHttpsOnFourFortyThreeAlone(t *testing.T) {
-	endpoints := web_endpoints("", []int{8443}, true)
+	endpoints := web_endpoints("", []int{8443})
 	if len(endpoints) != 1 || !web_endpoints_has(endpoints, ":8443", web_plain) {
-		t.Errorf("port 8443 with a domain: %+v, want one plain listener", endpoints)
+		t.Errorf("port 8443: %+v, want one plain listener", endpoints)
 	}
 }
 
 // Every socket is bound on the configured listen address, the HTTPS and
 // redirect sockets included.
 func TestWebEndpointsBindTheListenAddress(t *testing.T) {
-	endpoints := web_endpoints("127.0.0.1", []int{80, 443, 8080}, true)
+	endpoints := web_endpoints("127.0.0.1", []int{80, 443, 8080})
 	for _, want := range []web_endpoint{
 		{address: "127.0.0.1:443", kind: web_secure},
 		{address: "127.0.0.1:80", kind: web_redirect},
@@ -153,7 +158,7 @@ func TestWebEndpointsBindTheListenAddress(t *testing.T) {
 		}
 	}
 	// An IPv6 address is bracketed, so its port is a port.
-	endpoints = web_endpoints("::1", []int{443}, true)
+	endpoints = web_endpoints("::1", []int{443})
 	if !web_endpoints_has(endpoints, "[::1]:443", web_secure) || !web_endpoints_has(endpoints, "[::1]:80", web_redirect) {
 		t.Errorf("listen ::1 gave %+v, want [::1]:443 and [::1]:80", endpoints)
 	}

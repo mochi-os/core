@@ -221,7 +221,7 @@ func (f *plc_fake) last(did string) map[string]any {
 func create_atproto_test_env(t *testing.T) (*User, *plc_fake) {
 	t.Helper()
 	alice := create_delivery_test_env(t)
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	if err := keypairs_create(alice, "b1", "bluesky"); err != nil {
@@ -1923,7 +1923,7 @@ func TestAtprotoCreateRefused(t *testing.T) {
 	networks_database().exec("delete from actors where id='b1'")
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	add := func() (map[string]any, error) {
-		value, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+		value, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}})
 		if err != nil {
 			return nil, err
 		}
@@ -2372,7 +2372,7 @@ func TestAtprotoDirectoryRefused(t *testing.T) {
 	networks_database().exec("delete from actors where id='b1'")
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	add := func() error {
-		_, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+		_, err := api_account_add(thread, fn, sl.Tuple{sl.String("bluesky")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}})
 		return err
 	}
 
@@ -2788,15 +2788,23 @@ func TestAtprotoRepairBudgeted(t *testing.T) {
 }
 
 // TestAtprotoCrawlAll: at startup and when the owner switches Bluesky on, the
-// relay is asked to crawl the server's own domain before any account's events
-// go out; with Bluesky off it is not.
+// relay is asked to crawl each host an account is on, and none other, no
+// domain being the server's own; with Bluesky off it is not.
 func TestAtprotoCrawlAll(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
 	relay := create_relay_fake(t)
 
 	atproto_crawl_all()
-	if crawled := relay.crawls(); len(crawled) != 1 || crawled[0] != atproto_host(server_domain()) {
-		t.Errorf("THE POINT: at startup the relay is asked to crawl the server's domain: %v", crawled)
+	if crawled := relay.crawls(); len(crawled) != 0 {
+		t.Errorf("THE POINT: with no account the relay is asked to crawl %v", crawled)
+	}
+	if err := atproto_account_create(context.Background(), alice, "b1"); err != nil {
+		t.Fatal(err)
+	}
+	relay.settle()
+	atproto_crawl_all()
+	if crawled := relay.crawls(); len(crawled) != 1 || crawled[0] != atproto_host("example.com") {
+		t.Errorf("THE POINT: at startup the relay is asked to crawl the account's host: %v", crawled)
 	}
 
 	alice.Role = "administrator"
@@ -2819,7 +2827,7 @@ func TestAtprotoCrawlAll(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		crawled = relay.crawls()
 	}
-	if len(crawled) != 1 || crawled[0] != atproto_host(server_domain()) {
+	if len(crawled) != 1 || crawled[0] != atproto_host("example.com") {
 		t.Errorf("THE POINT: switching Bluesky on asks the relay to crawl: %v", crawled)
 	}
 }
@@ -3300,15 +3308,53 @@ func restore_test_away(t *testing.T, alice *User, did string) {
 	networks_database().exec("delete from firehose")
 }
 
+// restore_test_home leaves alice's b1 as a bundle brings it from a server
+// that served it on example.com, its own domain, whose handle she holds again
+// here: its identity naming example.com's endpoint, nothing of it registered
+// here. Its restore's settling moves it onto its own name there, no domain
+// being the server's own to move it onto otherwise.
+func restore_test_home(t *testing.T, alice *User) {
+	t.Helper()
+	if h := handle_get("example.com", "alice"); h == nil || h.User != alice.UID || h.Kind != "handle" {
+		t.Fatalf("CONTROL: alice does not hold her handle on example.com: %+v", h)
+	}
+	networks_database().exec("delete from actors")
+	networks_database().exec("delete from identities")
+	networks_database().exec("delete from firehose")
+}
+
 // restore_test_restored brings alice's accounts across as a restore does once
 // her user.db is in place: each Bluesky account kept inactive
-// (restore_deactivate), then settled once she is active (restore_hosted).
+// (restore_deactivate), then settled once she is active (restore_hosted);
+// b1, left waiting for no domain, she then moves onto its name on
+// example.com, as she would on the Networks page (restore_test_chosen), no
+// domain being the server's own.
 func restore_test_restored(t *testing.T, alice *User) {
 	t.Helper()
 	if err := restore_deactivate(alice.UID); err != nil {
 		t.Fatal(err)
 	}
 	restore_hosted(alice)
+	restore_test_chosen(alice)
+}
+
+// restore_test_chosen moves each of a user's Bluesky accounts restored and
+// waiting for no domain onto the name it waits for on example.com, as they
+// would choose it on the Networks page (restore_ask), and answers the last
+// refusal; an account not waiting, or waiting for a domain, is left alone.
+func restore_test_chosen(user *User) error {
+	var refused error
+	for _, row := range accounts_hosted(user, "bluesky") {
+		if !atproto_restoring(row) || restore_target(user, row) != "" {
+			continue
+		}
+		restoring, _ := account_data(row)["restoring"].(map[string]any)
+		name, _ := restoring["name"].(string)
+		if err := restore_ask(user, row_string(row, "id"), name, "example.com"); err != nil {
+			refused = err
+		}
+	}
+	return refused
 }
 
 // restore_test_inactive restores alice's b1 from old.example while the
@@ -3463,12 +3509,12 @@ func TestRestoreBlueskyInactive(t *testing.T) {
 			networks_database().exec("insert into identities (did, account, user, created) values (?, 'r1', ?, 1)", did, root.UID)
 		}, nil},
 		{"name another's", 0, func(t *testing.T, alice *User, root *User, did string) {
-			if _, err := handle_reserve(root, "", "alice", "handle"); err != nil {
+			if _, err := handle_reserve(root, "example.com", "alice", "handle"); err != nil {
 				t.Fatal(err)
 			}
 		}, nil},
 		{"name a community", 1, func(t *testing.T, alice *User, root *User, did string) {
-			if _, err := handle_reserve(alice, "", "alice", "community"); err != nil {
+			if _, err := handle_reserve(alice, "example.com", "alice", "community"); err != nil {
 				t.Fatal(err)
 			}
 		}, nil},
@@ -3495,8 +3541,8 @@ func TestRestoreBlueskyInactive(t *testing.T) {
 				t.Errorf("THE POINT: the identity was changed, or asked to change (%d refused): %v", plc.refused, plc.last(did))
 			}
 			present, _ := account_present(alice, account_hosted_get(alice, "b1"))["restoring"].(map[string]any)
-			if present == nil || present["name"] != "alice" || present["domain"] != "example.com" || len(present) != 2 {
-				t.Errorf("THE POINT: the inactive account reads as %v, want its name and this server's domain alone", present)
+			if present == nil || present["name"] != "alice" || present["domain"] != "" || len(present) != 2 {
+				t.Errorf("THE POINT: the inactive account reads as %v, want its name and no domain, none being the server's own", present)
 			}
 			if c.name == "identity held here" {
 				if row, _ := networks_database().row("select account, user from identities where did=?", did); row_string(row, "user") != root.UID || row_string(row, "account") != "r1" {
@@ -3516,7 +3562,7 @@ func TestRestoreBlueskyInactive(t *testing.T) {
 // rooty@example.com, registered here, and answers its identifier.
 func restore_test_victim(t *testing.T, root *User) string {
 	t.Helper()
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	db_user_brief(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('r1', 'bluesky', '', 'rooty.example.com', '{\"hosted\":true,\"handle\":\"rooty\",\"domain\":\"example.com\"}', 1, 1)")
@@ -3648,14 +3694,14 @@ func TestRestoreBlueskyMove(t *testing.T) {
 	did := atproto_did(account_hosted_get(alice, "b1"))
 	restore_test_inactive(t, alice, plc, did)
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
-	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alicia")}}); err != nil {
+	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alicia")}, {sl.String("domain"), sl.String("example.com")}}); err != nil {
 		t.Fatalf("THE POINT: the move was refused: %v", err)
 	}
 	restore_test_moved(t, alice, plc, did, "alicia")
 	if _, restoring := account_present(alice, account_hosted_get(alice, "b1"))["restoring"]; restoring {
 		t.Error("THE POINT: the account moved here still reads as restoring")
 	}
-	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alison")}}); !restore_test_refused(err, "errors.account_not_waiting", http.StatusConflict) {
+	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alison")}, {sl.String("domain"), sl.String("example.com")}}); !restore_test_refused(err, "errors.account_not_waiting", http.StatusConflict) {
 		t.Errorf("THE POINT: an account moved here already was moved again: %v", err)
 	}
 }
@@ -3678,17 +3724,17 @@ func TestRestoreBlueskyMoveRefusals(t *testing.T) {
 			db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('b4', 'bluesky', '', 'other.example.com', '{\"hosted\":true,\"handle\":\"other\",\"domain\":\"example.com\",\"did\":\"did:plc:b4\"}', 1, 1)")
 		}, nil},
 		{"name another's", "errors.handle_not_held", http.StatusForbidden, 0, "b1", func(t *testing.T, alice *User, root *User, plc *plc_fake, did string) {
-			if _, err := handle_reserve(root, "", "alice", "handle"); err != nil {
+			if _, err := handle_reserve(root, "example.com", "alice", "handle"); err != nil {
 				t.Fatal(err)
 			}
 		}, nil},
 		{"name a community", "errors.handle_not_held", http.StatusForbidden, 1, "b1", func(t *testing.T, alice *User, root *User, plc *plc_fake, did string) {
-			if _, err := handle_reserve(alice, "", "alice", "community"); err != nil {
+			if _, err := handle_reserve(alice, "example.com", "alice", "community"); err != nil {
 				t.Fatal(err)
 			}
 		}, nil},
 		{"limit", "errors.handle_limit", http.StatusForbidden, 1, "b1", func(t *testing.T, alice *User, root *User, plc *plc_fake, did string) {
-			if _, err := handle_reserve(alice, "", "alicia", "handle"); err != nil {
+			if _, err := handle_reserve(alice, "example.com", "alicia", "handle"); err != nil {
 				t.Fatal(err)
 			}
 			saved := setting_effective("handles")
@@ -3744,7 +3790,7 @@ func TestRestoreBlueskyMoveRefusals(t *testing.T) {
 			c.before(t, alice, root, plc, did)
 			before, log := json_encode(plc.last(did)), len(plc.logs[did])
 			thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
-			_, err := api_account_update(thread, fn, sl.Tuple{sl.String(c.target)}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+			_, err := api_account_update(thread, fn, sl.Tuple{sl.String(c.target)}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}})
 			if c.after != nil {
 				c.after(t, alice, plc)
 			}
@@ -3819,7 +3865,10 @@ func TestRestoreBlueskyRemovedInactive(t *testing.T) {
 				t.Fatal("THE POINT: the removed account left its row, keys or repository")
 			}
 			owed, _ := networks_database().row("select operation from operations where did=?", did)
-			if c.unreadable {
+			// A tombstone is owed only where a move of it went from here,
+			// its domain recorded first: one never moved cannot name this
+			// server, no domain being the server's own.
+			if c.unreadable && c.here {
 				op := restore_test_decoded(row_string(owed, "operation"))
 				if op["user"] != alice.UID || op["account"] != "b1" || keypair_get(alice, did, key_rotation) == nil || keypair_get(alice, did, key_rotation).Public != rotation.Public {
 					t.Errorf("THE POINT: no tombstone owed, keyed to her and the account, with its key: %v", owed)
@@ -4031,14 +4080,14 @@ func restore_test_apply(t *testing.T, alice *User, tampered bool) {
 
 // TestRestoreMovesAfterActivation: a restore asks the directory nothing of a
 // Bluesky account, so neither moves nor registers it, until its user is
-// active; then it moves the account here. From before the user is active
-// until the account is settled, its settling is marked owed on disk, so a
-// process that stops between the two settles it at its next start
-// (TestRestoreResume); the mark goes once it is settled.
+// active; then it moves the account here, onto its own domain. From before
+// the user is active until the account is settled, its settling is marked
+// owed on disk, so a process that stops between the two settles it at its
+// next start (TestRestoreResume); the mark goes once it is settled.
 func TestRestoreMovesAfterActivation(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_away(t, alice, did)
+	restore_test_home(t, alice)
 	asked, pending, unmarked := 0, 0, 0
 	plc.set(func(f *plc_fake) {
 		f.hook = func(identity string) {
@@ -4078,7 +4127,7 @@ func TestRestoreMovesAfterActivation(t *testing.T) {
 func TestRestoreAddressesBeforeActivation(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_away(t, alice, did)
+	restore_test_home(t, alice)
 	users := db_open("db/users.db")
 	users.exec("insert into handles (domain, name, user, kind, created) values ('example.com', 'alicia', ?, 'handle', 1)", alice.UID)
 	users.exec("insert into handles (domain, name, user, kind, created) values ('example.com', 'rooty', 'u-root', 'handle', 1)")
@@ -4141,12 +4190,9 @@ func restore_test_deleted(t *testing.T, did string) int {
 func TestRestoreResume(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_away(t, alice, did)
 	// Her handle is hers again, so her fediverse account f1 is carried over
-	// rather than dropped with its followers.
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
-		t.Fatal(err)
-	}
+	// rather than dropped with its followers, and b1 moves onto it.
+	restore_test_home(t, alice)
 	if err := restore_deactivate(alice.UID); err != nil {
 		t.Fatal(err)
 	}
@@ -4224,10 +4270,18 @@ func TestRestoreResumeMovedAccount(t *testing.T) {
 func TestRestoreCarryMovedAccount(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_inactive(t, alice, plc, did)
+	// Restored onto its own domain while the directory could not be read,
+	// it waits to move there.
+	restore_test_home(t, alice)
+	plc.set(func(f *plc_fake) { f.unreadable = true })
+	restore_test_restored(t, alice)
+	plc.set(func(f *plc_fake) { f.unreadable = false })
+	if row := account_hosted_get(alice, "b1"); row == nil || !atproto_restoring(row) {
+		t.Fatalf("CONTROL: the account restored while the directory could not be read is not waiting: %v", row)
+	}
 	// Both names are hers, so neither move reserves one.
 	for _, name := range []string{"alice", "ally"} {
-		db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.com', ?, ?, 'handle', 1)", name, alice.UID)
+		db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', ?, ?, 'handle', 1)", name, alice.UID)
 	}
 	unlock := restore_lock(alice)
 	settled := make(chan error, 1)
@@ -4324,6 +4378,7 @@ func restore_test_own(t *testing.T, alice *User) {
 func TestRestoreOwnDomainTarget(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_named(t, alice, did, "at://alice.example")
 	restore_test_own(t, alice)
 	plc.set(func(f *plc_fake) { f.unreadable = true })
 	restore_test_restored(t, alice)
@@ -4349,15 +4404,16 @@ func TestRestoreOwnDomainTarget(t *testing.T) {
 	}
 }
 
-// TestRestoreTargetChanged: a move asked for of an account its user was
-// shown moving onto its own domain, which now moves onto this server's -
-// its handle there released meanwhile - is refused in the user's language,
-// with nothing moved, reserved or asked of the directory, and the account
-// then reads as moving onto this server's domain, where it moves when asked
-// again.
+// TestRestoreTargetChanged: an account its user was shown moving onto its own
+// domain, whose handle there is released meanwhile, waits for no domain - no
+// domain being the server's own to fall back on - and moves where its user
+// asks: with no domain named, onto the one they were shown, the name asked
+// reserved again there; a move naming no domain of an account shown none is
+// refused, nothing moved, reserved or asked of the directory.
 func TestRestoreTargetChanged(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_named(t, alice, did, "at://alice.example")
 	restore_test_own(t, alice)
 	plc.set(func(f *plc_fake) { f.unreadable = true })
 	restore_test_restored(t, alice)
@@ -4371,28 +4427,33 @@ func TestRestoreTargetChanged(t *testing.T) {
 		t.Fatalf("CONTROL: the account reads as moving onto %q", domain)
 	}
 	db_open("db/users.db").exec("delete from handles where user=? and domain='alice.example'", alice.UID)
-	before, reads, held, seen := json_encode(plc.last(did)), plc.reads, len(handles_user(alice.UID)), shown()
+	if target := restore_target(alice, account_hosted_get(alice, "b1")); target != "" {
+		t.Errorf("THE POINT: with its own handle released, the account waits to move onto %q", target)
+	}
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
-	_, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alicia")}})
-	if !restore_test_refused(err, "errors.account_target_changed", http.StatusConflict) {
-		t.Errorf("THE POINT: the move onto a domain the user was not shown = %v", err)
+
+	// Shown none, and naming none, it is refused.
+	db_user_brief(alice, "user").exec("update accounts set data=json_remove(data, '$.restoring.domain') where id='b1'")
+	before, reads, held := json_encode(plc.last(did)), plc.reads, len(handles_user(alice.UID))
+	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alicia")}}); !restore_test_refused(err, "errors.invalid_request", http.StatusBadRequest) {
+		t.Errorf("THE POINT: a move naming no domain, the account shown none, = %v", err)
 	}
-	if seen == "example.com" {
-		t.Error("THE POINT: the move was refused as changed though the user was shown the domain it moves onto")
+	if json_encode(plc.last(did)) != before || plc.reads != reads || len(handles_user(alice.UID)) != held || !atproto_restoring(account_hosted_get(alice, "b1")) {
+		t.Errorf("THE POINT: the refused move moved the account, asked the directory or reserved a name: %v", plc.last(did))
 	}
-	if row := account_hosted_get(alice, "b1"); row == nil || !atproto_restoring(row) || account_data(row)["domain"] != "alice.example" {
-		t.Fatalf("THE POINT: the refused move moved the account: %v", row)
+
+	// Shown its own domain, it moves there when asked, the name reserved.
+	db_user_brief(alice, "user").exec("update accounts set data=json_set(data, '$.restoring.domain', 'alice.example') where id='b1'")
+	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alicia")}}); err != nil {
+		t.Fatalf("THE POINT: the move onto the domain shown was refused: %v", err)
 	}
-	if json_encode(plc.last(did)) != before || plc.reads != reads || len(handles_user(alice.UID)) != held {
-		t.Errorf("THE POINT: the refused move asked the directory or reserved a name: %v", plc.last(did))
+	row := account_hosted_get(alice, "b1")
+	if data := account_data(row); atproto_restoring(row) || data["domain"] != "alice.example" || data["handle"] != "alicia" {
+		t.Errorf("THE POINT: the account did not move onto the name asked on the domain shown: %v", row)
 	}
-	if domain := shown(); domain != "example.com" {
-		t.Errorf("THE POINT: after the refusal the account reads as moving onto %q, not where it now would", domain)
+	if h := handle_get("alice.example", "alicia"); h == nil || h.User != alice.UID {
+		t.Errorf("THE POINT: the name asked was not reserved for her: %+v", h)
 	}
-	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}}); err != nil {
-		t.Fatalf("THE POINT: the move asked again, onto the domain shown, was refused: %v", err)
-	}
-	restore_test_moved(t, alice, plc, did, "alice")
 }
 
 // TestRestoreTargetShown: a move asked for with the domain its user was shown
@@ -4403,16 +4464,16 @@ func TestRestoreTargetChanged(t *testing.T) {
 func TestRestoreTargetShown(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_named(t, alice, did, "at://alice.example")
 	restore_test_own(t, alice)
 	plc.set(func(f *plc_fake) { f.unreadable = true })
 	restore_test_restored(t, alice)
 	plc.set(func(f *plc_fake) { f.unreadable = false })
-	db_open("db/users.db").exec("delete from handles where user=? and domain='alice.example'", alice.UID)
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	before, reads, held := json_encode(plc.last(did)), plc.reads, len(handles_user(alice.UID))
 	for _, kwargs := range [][]sl.Tuple{
-		{{sl.String("handle"), sl.String("alicia")}, {sl.String("domain"), sl.String("alice.example")}},
-		{{sl.String("domain"), sl.String("alice.example")}, {sl.String("handle"), sl.String("alicia")}},
+		{{sl.String("handle"), sl.String("alicia")}, {sl.String("domain"), sl.String("example.com")}},
+		{{sl.String("domain"), sl.String("example.com")}, {sl.String("handle"), sl.String("alicia")}},
 	} {
 		_, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, kwargs)
 		if !restore_test_refused(err, "errors.account_target_changed", http.StatusConflict) {
@@ -4425,10 +4486,12 @@ func TestRestoreTargetShown(t *testing.T) {
 	if json_encode(plc.last(did)) != before || plc.reads != reads || len(handles_user(alice.UID)) != held {
 		t.Errorf("THE POINT: a refused move asked the directory or reserved a name: %v", plc.last(did))
 	}
-	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("domain"), sl.String("example.com")}, {sl.String("handle"), sl.String("alice")}}); err != nil {
+	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("domain"), sl.String("alice.example")}, {sl.String("handle"), sl.String("alice")}}); err != nil {
 		t.Fatalf("THE POINT: the move asked with the domain it moves onto was refused: %v", err)
 	}
-	restore_test_moved(t, alice, plc, did, "alice")
+	if row := account_hosted_get(alice, "b1"); atproto_restoring(row) || account_data(row)["domain"] != "alice.example" || row_string(row, "identifier") != "alice.example" {
+		t.Errorf("THE POINT: the account did not move onto its own domain: %v", row)
+	}
 }
 
 // TestRestoreOwnDomainRemoved: on its own domain, held again here, a restored
@@ -4632,6 +4695,7 @@ func TestRestoreApexChecked(t *testing.T) {
 	t.Run("taken by another account", func(t *testing.T) {
 		alice, _, plc := create_appview_test_env(t)
 		did := atproto_did(account_hosted_get(alice, "b1"))
+		restore_test_named(t, alice, did, "at://alice.example")
 		restore_test_own(t, alice)
 		if err := restore_deactivate(alice.UID); err != nil {
 			t.Fatal(err)
@@ -4674,7 +4738,7 @@ func TestRestoreArrivedRegistersFirst(t *testing.T) {
 		}
 	})
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
-	_, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}})
+	_, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}})
 	plc.set(func(f *plc_fake) { f.hook = nil })
 	if err == nil {
 		t.Fatal("CONTROL: the move was not refused")
@@ -4683,7 +4747,7 @@ func TestRestoreArrivedRegistersFirst(t *testing.T) {
 		t.Errorf("THE POINT: an account registered nowhere was marked moved: %v", row)
 	}
 	networks_database().exec("delete from actors where id='b1' and user=?", root.UID)
-	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}}); err != nil {
+	if _, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}}); err != nil {
 		t.Fatalf("THE POINT: the account could not be moved again: %v", err)
 	}
 	restore_test_moved(t, alice, plc, did, "alice")
@@ -4695,21 +4759,21 @@ func TestRestoreArrivedRegistersFirst(t *testing.T) {
 // administrator, and a community name of the user's stays.
 func TestRestoreReleaseOwnHandle(t *testing.T) {
 	alice, root := create_handles_test_env(t)
-	if _, err := handle_reserve(alice, "", "zed", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "zed", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	restore_release(root, "example.com", "zed")
 	if h := handle_get("example.com", "zed"); h == nil || h.User != alice.UID {
 		t.Errorf("THE POINT: another user's name was released: %+v", h)
 	}
-	if _, err := handle_reserve(root, "", "zoe", "community"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "zoe", "community"); err != nil {
 		t.Fatal(err)
 	}
 	restore_release(root, "example.com", "zoe")
 	if h := handle_get("example.com", "zoe"); h == nil || h.User != root.UID {
 		t.Errorf("THE POINT: a community name was released: %+v", h)
 	}
-	if _, err := handle_reserve(root, "", "zak", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "zak", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	restore_release(root, "example.com", "zak")
@@ -4810,6 +4874,11 @@ func TestPlcClaimSquatted(t *testing.T) {
 		t.Fatal(err)
 	}
 	restore_test_restored(t, alice)
+	// A move onto example.com begun, as one is noted before its operation
+	// goes, so the removal owes the identity's tombstone there.
+	if err := restore_note(alice, "b1", "domain", "example.com"); err != nil {
+		t.Fatal(err)
+	}
 	plc.set(func(f *plc_fake) { f.unreadable = true })
 	if _, err := api_account_remove(atproto_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("b1")}, nil); err != nil {
 		t.Fatal(err)

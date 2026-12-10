@@ -10,8 +10,8 @@
 // members, and the server of the member who added the outside people relays
 // between it and a Matrix room it makes for them. Each Mochi member appears
 // in the room as a stand-in the relaying server keeps, named by a Matrix id
-// made from their fingerprint on the server's own domain (else the domain of
-// the relaying user's hosted Matrix account), under their plain Mochi name
+// made from their fingerprint on the domain of the relaying user's hosted
+// Matrix account, under their plain Mochi name
 // and avatar. Mochi members need no account on Matrix and no domain of their
 // own. The room is not end-to-end encrypted: the relaying server reads each
 // message to pass it on.
@@ -72,12 +72,9 @@ func bridge_standin_of(id string) map[string]any {
 	return row
 }
 
-// bridge_domain is the domain a user's server keeps stand-ins on: its own,
-// else that of the user's first hosted Matrix account, or "".
+// bridge_domain is the domain a user's server keeps stand-ins on: that of the
+// user's first hosted Matrix account, or "".
 func bridge_domain(user *User) string {
-	if domain := server_domain(); domain != "" {
-		return domain
-	}
 	row, _ := networks_database().row("select domain from actors where user=? and network='matrix' and deleted=0 order by created limit 1", user.UID)
 	return row_string(row, "domain")
 }

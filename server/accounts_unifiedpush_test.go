@@ -227,28 +227,20 @@ func TestWebPushGoneRetires(t *testing.T) {
 
 // TestWebPushSignsWithAContact: every server signed its pushes with the
 // unreachable mailto:webpush@localhost, which a push service may refuse - and
-// a 403 retires the subscription. The contact is the administrator's address,
-// else the server's own domain; the placeholder is left only to a server that
-// names neither.
+// a 403 retires the subscription. The contact is the administrator's address;
+// the placeholder is left only to a server that names none, no domain being
+// the server's own.
 func TestWebPushSignsWithAContact(t *testing.T) {
-	previous := server_domain_name
-	t.Cleanup(func() { server_domain_name = previous })
-
 	// An address is given bare: the library writes the "mailto:" itself.
-	server_domain_name = ""
 	if got := webpush_contact(); got != "webpush@localhost" {
-		t.Errorf("with neither, the contact is %q", got)
-	}
-	server_domain_name = "Mochi.Example"
-	if got := webpush_contact(); got != "https://mochi.example" {
-		t.Errorf("THE POINT: with a domain, the contact is %q, want the server's https address", got)
+		t.Errorf("with no administrator, the contact is %q", got)
 	}
 	t.Setenv("MOCHI_EMAIL_ADMIN", "operator@mochi.example")
 	if got := webpush_contact(); got != "operator@mochi.example" {
 		t.Errorf("THE POINT: with an administrator, the contact is %q, want their address", got)
 	}
 	t.Setenv("MOCHI_EMAIL_ADMIN", "not an address")
-	if got := webpush_contact(); got != "https://mochi.example" {
+	if got := webpush_contact(); got != "webpush@localhost" {
 		t.Errorf("an administrator setting that is no address gave the contact %q", got)
 	}
 

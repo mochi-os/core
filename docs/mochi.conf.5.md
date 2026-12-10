@@ -127,13 +127,26 @@ output, so the effective configuration is safe to copy into bug reports.
 
 **ports** = *port*[,*port*...]
 :   Comma-separated list of ports to bind. Port **443** serves HTTPS, with
-    certificates provisioned automatically for the domains registered
-    through the Domains UI, when at least one domain is registered as the
-    server starts; without one it is skipped. Every other port serves plain
+    certificates provisioned automatically. Every other port serves plain
     HTTP. HTTPS is served on 443 only, the one port certificate validation
     reaches. While it is served, port **80** answers certificate validation
     and redirects every other request to HTTPS, whether or not it is
     listed, and is never also a plain listener. When unset, *port* is used.
+
+    A certificate is obtained for each domain registered through the
+    Domains UI, and for any other name the server is reached by that
+    resolves to an address of this machine: the certificate is ordered at
+    the first HTTPS connection naming it, and once issued the name is
+    registered as a verified domain. A failed order registers nothing. An
+    address, *localhost*, a name under a local top-level domain such as
+    *.lan*, and a name under a wildcard domain are never set up this way.
+    At most 5 new names are set up in an hour, and a name whose order
+    failed is not ordered again within the hour, so DNS records pointing at
+    the server cannot exhaust the certificate authority's limits. To serve
+    HTTPS on a fresh server, point the domain's DNS at it and visit
+    *https://domain/*. A **domain** key left from an earlier version is
+    ignored: every domain is registered in the database, and none is the
+    server's own.
 
 **port** = *port*
 :   The one port to bind when *ports* is not set. Defaults to **80**. **0**
@@ -142,13 +155,6 @@ output, so the effective configuration is safe to copy into bug reports.
 **listen** = *address*
 :   Bind address for every listener, HTTPS and port 80 included, e.g.
     *127.0.0.1* to limit to loopback. Defaults to all interfaces.
-
-**domain** = *name*
-:   The server's own host name. It is registered as a verified domain at
-    startup, so HTTPS can be served for it on first boot; it names the
-    server in absolute links such as the sitemap's; and it is the domain
-    hosted accounts take their handles under. Empty or **localhost**
-    means none. Defaults to empty.
 
 **acme** = *url*
 :   ACME directory to obtain certificates from. Defaults to empty, meaning

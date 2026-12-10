@@ -240,7 +240,7 @@ func repository_test_xrpc_typed(method string, name string, token string, body [
 func repository_test_second(t *testing.T) *User {
 	t.Helper()
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "carol", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "carol", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	db_user_brief(root, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('c1', 'bluesky', '', 'carol.example.com', '{\"hosted\":true,\"handle\":\"carol\",\"domain\":\"example.com\"}', 1, 1)")

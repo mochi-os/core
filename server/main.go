@@ -266,7 +266,6 @@ func main_serve() int {
 	bluesky_appview = ini_string("development", "appview", bluesky_appview)
 	bluesky_appview_did = ini_string("development", "appview_did", bluesky_appview_did)
 	atproto_endpoint_override = ini_string("development", "endpoint", "")
-	server_domain_name = ini_string("web", "domain", "")
 	web_cache = ini_bool("web", "cache", true)
 	web_compress = ini_string("web", "compress", "auto")
 	web_gzip_level = ini_int("web", "gzip", 6)
@@ -352,9 +351,6 @@ func main_serve() int {
 	go sessions_manager()
 	go tokens_manager()
 	go update_manager()
-	// Register the configured [web] domain (if any) before the web server
-	// starts, so a fresh server can serve HTTPS on first boot.
-	domains_seed_config()
 	go web_start()
 	go apps_manager()
 	go schedule_start()

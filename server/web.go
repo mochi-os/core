@@ -210,14 +210,15 @@ type web_endpoint struct {
 }
 
 // web_endpoints is the sockets the configured listen address and ports call
-// for. HTTPS is served on 443 alone, and only where a domain is registered to
-// hold a certificate: ACME validates a domain on 443 and 80 and nowhere else.
-// While it is served, port 80 is the challenge and redirect listener, whether
-// or not it is listed, and is never also a plain listener: one serving the
-// application there would carry sessions in clear text. Every address is built
-// from listen, so a server limited to one interface is limited on each socket.
-func web_endpoints(listen string, ports []int, domains bool) []web_endpoint {
-	secure := domains && slices.Contains(ports, 443)
+// for. HTTPS is served on 443 alone, whenever 443 is listed: ACME validates a
+// domain on 443 and 80 and nowhere else, and a server with no domain yet takes
+// up the first name it is reached by (automatic HTTPS, domains.go). While it
+// is served, port 80 is the challenge and redirect listener, whether or not it
+// is listed, and is never also a plain listener: one serving the application
+// there would carry sessions in clear text. Every address is built from
+// listen, so a server limited to one interface is limited on each socket.
+func web_endpoints(listen string, ports []int) []web_endpoint {
+	secure := slices.Contains(ports, 443)
 	endpoints := []web_endpoint{}
 	seen := map[int]bool{}
 	for _, port := range ports {
@@ -226,7 +227,6 @@ func web_endpoints(listen string, ports []int, domains bool) []web_endpoint {
 		}
 		seen[port] = true
 		switch {
-		case port == 443 && !domains:
 		case port == 443:
 			endpoints = append(endpoints, web_endpoint{address: net.JoinHostPort(listen, "443"), kind: web_secure})
 		case port == 80 && secure:
@@ -320,7 +320,8 @@ func web_tls_config() *tls.Config {
 // certificate for host, following domains_get_certificate: the manual map
 // first, then the ACME manager's HostPolicy. Order matters - the policy governs
 // issuance only, so consulting it first refuses a hand-certificated host, the
-// only kind a wildcard is.
+// only kind a wildcard is. A name with no row that automatic HTTPS would take
+// up is one it could serve, and asking spends none of its places.
 func web_https_serves(host string) bool {
 	if domains_manual_cert(host) != nil {
 		return true
@@ -328,7 +329,7 @@ func web_https_serves(host string) bool {
 	if domains_acme_manager == nil {
 		return false // nothing left to issue one
 	}
-	return domains_host_policy(context.Background(), host) == nil
+	return domains_host_allowed(context.Background(), host, false) == nil
 }
 
 // web_redirect_https redirects plain HTTP to HTTPS, only for a host HTTPS can
@@ -3185,20 +3186,35 @@ func web_ping(c *gin.Context) {
 }
 
 // web_site_host is the name this server advertises for itself: the hosted
-// domain the request matched, else the configured [web] domain. Empty when
-// neither is set, so callers leave absolute URLs out rather than echo whatever
-// Host header the client chose to send.
+// domain the request matched, else the host the request came by where that is
+// a domain the server serves (web_served_host). Empty for any other host, so
+// callers leave absolute URLs out rather than echo whatever Host header the
+// client chose to send.
 func web_site_host(c *gin.Context) string {
 	if value, ok := c.Get("domain_route"); ok {
-		if r, ok := value.(*route); ok && r != nil && r.Domain != "" {
+		if r, ok := value.(*route); ok && r != nil && r.Domain != "" && !strings.HasPrefix(r.Domain, "*.") {
 			return r.Domain
 		}
 	}
-	domain := strings.TrimSpace(ini_string("web", "domain", ""))
-	if domain == "localhost" {
+	return web_served_host(c)
+}
+
+// web_served_host is the host a request came by, without a port and as
+// domain_normalise writes it, where it is a domain the server serves
+// (domain_served); empty for any other host, and for no request.
+func web_served_host(c *gin.Context) string {
+	if c == nil || c.Request == nil {
 		return ""
 	}
-	return domain
+	host := c.Request.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = domain_normalise(host)
+	if host == "" || !domain_served(host) {
+		return ""
+	}
+	return host
 }
 
 func web_robots(c *gin.Context) {
@@ -3296,16 +3312,13 @@ func web_start() {
 	// All other paths are handled by web_path()
 	r.NoRoute(web_path)
 
-	// HTTPS is served on 443 when a domain is registered to hold a certificate.
-	domains := len(domain_list()) > 0
-	if slices.Contains(ports, 443) && !domains {
-		warn("Port 443 configured but no domains in database, skipping HTTPS")
-	}
-	if domains && slices.Contains(ports, 443) && slices.Contains(ports, 80) {
+	// HTTPS is served on 443 whenever it is listed, for the registered domains
+	// and for any name automatic HTTPS takes up.
+	if slices.Contains(ports, 443) && slices.Contains(ports, 80) {
 		info("Web port 80 answers ACME challenges and redirects to HTTPS while HTTPS is served, so it is not also a plain listener")
 	}
 
-	sockets := web_open(web_endpoints(listen, ports, domains), r)
+	sockets := web_open(web_endpoints(listen, ports), r)
 	for _, socket := range sockets {
 		switch socket.endpoint.kind {
 		case web_secure:

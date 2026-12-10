@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -77,12 +79,12 @@ func TestServerNetworksStates(t *testing.T) {
 	}
 	setting_set("xmpp", "true")
 
-	server_domain_name = "localhost"
+	db_open("db/domains.db").exec("delete from domains")
 	states = networks_states(t, thread)
 	if states["fediverse"]["state"] != "unavailable" || states["fediverse"]["reason"] != "domain" {
-		t.Errorf("without a domain = %v, want unavailable/domain", states["fediverse"])
+		t.Errorf("THE POINT: with no domain rows = %v, want unavailable/domain", states["fediverse"])
 	}
-	server_domain_name = "Example.com"
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1)")
 
 	networks_development = false
 	states = networks_states(t, thread)
@@ -163,30 +165,91 @@ func TestNetworksSettingsHiddenUntilSwitch(t *testing.T) {
 	networks_development = true
 }
 
+// TestServerURLInACallForADomain: a function core calls for something on a
+// domain the server serves - an account's actor document, a topic's document
+// - has mochi.server.url() answer https on that domain, as a request by it
+// would; for a domain the server does not serve, or a call for none, it
+// answers nothing. The domain is not an argument the function is given.
+func TestServerURLInACallForADomain(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	if starlark_semaphore == nil {
+		starlark_semaphore = make(chan struct{}, 32)
+	}
+	saved_timeout := starlark_default_timeout
+	starlark_default_timeout = 30 * time.Second
+	t.Cleanup(func() { starlark_default_timeout = saved_timeout })
+	star := filepath.Join(t.TempDir(), "url.star")
+	if err := os.WriteFile(star, []byte("def function_url(context, account):\n    return mochi.server.url()\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	av := &AppVersion{Version: "1.0", Execute: []string{star}, Functions: map[string]AppFunction{"url": {Function: "function_url"}}}
+	av.Architecture.Engine = "starlark"
+	av.Architecture.Version = 4
+	a := &App{id: "urls", internal: av}
+	av.app = a
+	call := func(domain string) string {
+		t.Helper()
+		answer, err := app_call_as_server(alice, a, "url", app_call_on(domain, Map{"account": "f1"}))
+		if err != nil {
+			t.Fatalf("the call for %q failed: %v", domain, err)
+		}
+		text, _ := answer.(string)
+		return text
+	}
+	if got := call("Example.com"); got != "https://example.com" {
+		t.Errorf("THE POINT: mochi.server.url() in a call for a served domain = %q", got)
+	}
+	for _, domain := range []string{"", "elsewhere.example"} {
+		if got := call(domain); got != "" {
+			t.Errorf("THE POINT: mochi.server.url() in a call for %q = %q, want none", domain, got)
+		}
+	}
+	setting_set("oauth_public_url", "https://public.example")
+	if got := call("example.com"); got != "https://public.example" {
+		t.Errorf("the public URL the owner set gave way to the call's domain: %q", got)
+	}
+}
+
 // TestServerPublicURL: the address links back to this server are built from
-// - the configured public URL first, else https on the configured domain,
-// else nothing where the server has no public address.
+// - the configured public URL first, else https on the domain at hand, else
+// nothing. mochi.server.url takes the domain the calling request came by
+// where the server serves it, and none otherwise: no domain is the server's
+// own.
 func TestServerPublicURL(t *testing.T) {
 	create_handles_test_env(t)
-	if url := server_public_url(); url != "https://example.com" {
+	if url := server_public_url("Example.com"); url != "https://example.com" {
 		t.Errorf("with a domain = %q", url)
 	}
+	if url := server_public_url(""); url != "" {
+		t.Errorf("THE POINT: with no domain at hand = %q", url)
+	}
 	setting_set("oauth_public_url", "https://public.example/")
-	if url := server_public_url(); url != "https://public.example" {
+	if url := server_public_url("example.com"); url != "https://public.example" {
 		t.Errorf("with a public URL = %q", url)
 	}
 	setting_set("oauth_public_url", "")
-	server_domain_name = "localhost"
-	if url := server_public_url(); url != "" {
-		t.Errorf("without a domain = %q", url)
-	}
 	fn := sl.NewBuiltin("mochi.server.url", api_server_url)
-	value, err := api_server_url(nil, fn, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	asked := func(address string) string {
+		thread := &sl.Thread{}
+		if address != "" {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("GET", address, nil)
+			thread.SetLocal("action", &Action{web: c})
+		}
+		value, err := api_server_url(thread, fn, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _ := sl.AsString(value)
+		return text
 	}
-	if text, _ := sl.AsString(value); text != "" {
-		t.Errorf("mochi.server.url without a domain = %q", text)
+	if text := asked("https://example.com/feeds/"); text != "https://example.com" {
+		t.Errorf("THE POINT: mochi.server.url asked by a served domain = %q", text)
+	}
+	for _, address := range []string{"", "https://elsewhere.example/feeds/", "http://localhost:8081/feeds/"} {
+		if text := asked(address); text != "" {
+			t.Errorf("THE POINT: mochi.server.url asked at %q = %q, want none", address, text)
+		}
 	}
 }
 
@@ -1373,7 +1436,7 @@ func TestHostedAddressKept(t *testing.T) {
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	for _, network := range []string{"fediverse", "bluesky", "matrix", "xmpp"} {
 		for _, name := range []string{"alicia", "alicia_news"} {
-			value, err := api_account_add(thread, fn, sl.Tuple{sl.String(network)}, []sl.Tuple{{sl.String("handle"), sl.String(name)}})
+			value, err := api_account_add(thread, fn, sl.Tuple{sl.String(network)}, []sl.Tuple{{sl.String("handle"), sl.String(name)}, {sl.String("domain"), sl.String("example.com")}})
 			if err != nil {
 				t.Fatalf("CONTROL: the %s account on %s not made: %v", network, name, err)
 			}
@@ -1406,7 +1469,7 @@ func TestHostedAddressKept(t *testing.T) {
 func TestHostedAddressHeld(t *testing.T) {
 	create_activitypub_test_env(t)
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	db := db_user_brief(root, "user")

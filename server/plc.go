@@ -448,12 +448,12 @@ func plc_amend(ctx context.Context, user *User, account string, did string, chan
 		return fmt.Errorf("account has no rotation key")
 	}
 	// A restored account not moved yet is on its old server's domain, but
-	// its identity may name this server already, as a move the directory
-	// took leaves it when the account did not then arrive here: the user's
-	// move is made from here all the same (restore_carry).
+	// its identity may name this server already, on the domain a move the
+	// directory took left it on when the account did not then arrive here:
+	// the user's move is made from here all the same (restore_carry).
 	row := account_hosted_get(user, account)
 	domain, _ := account_data(row)["domain"].(string)
-	if !plc_holds(last, rotation.Public, atproto_endpoint(domain)) && !(atproto_restoring(row) && plc_holds(last, rotation.Public, atproto_endpoint(server_domain()))) {
+	if !plc_holds(last, rotation.Public, atproto_endpoint(domain)) && !(atproto_restoring(row) && (plc_holds(last, rotation.Public, atproto_endpoint(restore_recorded(row))) || restore_named_here(last, rotation.Public, domain) != "")) {
 		return fmt.Errorf("the identity %s no longer names this server", did)
 	}
 	op := map[string]any{"type": "plc_operation", "prev": previous}

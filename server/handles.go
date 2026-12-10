@@ -108,19 +108,6 @@ func handle_name_valid(name string) bool {
 	return handle_bare_re.MatchString(name) || handle_suffix_re.MatchString(name)
 }
 
-// server_domain_name is [web] domain as configured, read at startup.
-var server_domain_name string
-
-// server_domain is the server's own domain, lowercased, or empty when none is
-// configured. A server with no domain hosts no accounts.
-func server_domain() string {
-	domain := strings.ToLower(strings.TrimSpace(server_domain_name))
-	if domain == "localhost" {
-		return ""
-	}
-	return domain
-}
-
 // domain_owned reports whether a user runs a domain: the route over the
 // domain's whole (route_root) names them as owner.
 func domain_owned(user *User, name string) bool {
@@ -131,27 +118,25 @@ func domain_owned(user *User, name string) bool {
 	return r != nil && r.Owner == user.UID
 }
 
-// handle_domains lists the domains a user may reserve a handle on: the server's
-// own domain, the domains the user runs, and for an administrator every
-// registered domain. The server's domain comes first, as the default.
+// handle_domains lists the domains a user may reserve a handle on, each a
+// registered domain: one nobody runs (no route over its whole, route_root) is
+// open to every user, one a user runs to that user alone, and an
+// administrator may reserve on any. A wildcard is a pattern, never listed.
+// No domain is the default: a caller names the one it means.
 func handle_domains(user *User) []string {
-	seen := map[string]bool{}
-	var domains []string
-	add := func(name string) {
-		name = strings.ToLower(name)
-		if name == "" || strings.HasPrefix(name, "*.") || seen[name] {
-			return
-		}
-		seen[name] = true
-		domains = append(domains, name)
-	}
-	add(server_domain())
+	domains := []string{}
 	if user == nil {
 		return domains
 	}
+	seen := map[string]bool{}
 	for _, d := range domain_list() {
-		if user.administrator() || domain_owned(user, d.Domain) {
-			add(d.Domain)
+		name := strings.ToLower(d.Domain)
+		if name == "" || strings.HasPrefix(name, "*.") || seen[name] {
+			continue
+		}
+		if user.administrator() || route_root(name) == nil || domain_owned(user, name) {
+			seen[name] = true
+			domains = append(domains, name)
 		}
 	}
 	return domains
@@ -221,24 +206,25 @@ func handle_counted(user *User) int {
 }
 
 // handle_available says whether a user may reserve a name on a domain, and if
-// not why: invalid, domain, blocked, protected, taken, parent or limit. The
-// domain is the server's when empty. kind is "handle" or "community".
+// not why: invalid, domain, blocked, protected, taken, parent or limit. An
+// empty domain is refused as domain: there is no default one. kind is
+// "handle" or "community".
 func handle_available(user *User, domain string, name string, kind string) (string, string, string) {
 	name = handle_normalise(name)
 	domain = strings.ToLower(strings.TrimSpace(domain))
-	if domain == "" {
-		domain = server_domain()
-	}
 	if kind != "handle" && kind != "community" {
 		return domain, name, "invalid"
 	}
 	if !handle_name_valid(name) {
 		return domain, name, "invalid"
 	}
-	if domain == "" || !handle_domain_allowed(user, domain) {
+	// A name under a handle follows the handle (below), wherever the holder
+	// came by it: one an administrator gave on a domain the holder may not
+	// reserve on takes names under it all the same.
+	parent := handle_parent(name)
+	if domain == "" || (parent == "" && !handle_domain_allowed(user, domain)) {
 		return domain, name, "domain"
 	}
-	parent := handle_parent(name)
 	if parent == "" {
 		if handle_blocked[name] || engine_path_reserved(name) {
 			return domain, name, "blocked"
@@ -293,11 +279,12 @@ func handle_reserve(user *User, domain string, name string, kind string) (*handl
 
 // handle_release frees a name: its hosted accounts and the names under it are
 // deleted and the name may be reserved by anyone. The holder may release their
-// own; an administrator may release any.
+// own; an administrator may release any. A name is released on the domain
+// named, there being no default one.
 func handle_release(user *User, domain string, name string) error {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if domain == "" {
-		domain = server_domain()
+		return fmt.Errorf("domain")
 	}
 	name = handle_normalise(name)
 	h := handle_get(domain, name)
@@ -369,6 +356,7 @@ var api_handle = sls.FromStringDict(sl.String("mochi.handle"), sl.StringDict{
 	"available": sl.NewBuiltin("mochi.handle.available", api_handle_available),
 	"count":     sl.NewBuiltin("mochi.handle.count", api_handle_count),
 	"domains":   sl.NewBuiltin("mochi.handle.domains", api_handle_domains),
+	"give":      sl.NewBuiltin("mochi.handle.give", api_handle_give),
 	"list":      sl.NewBuiltin("mochi.handle.list", api_handle_list),
 	"registry":  sl.NewBuiltin("mochi.handle.registry", api_handle_registry),
 	"release":   sl.NewBuiltin("mochi.handle.release", api_handle_release),
@@ -417,8 +405,9 @@ func handle_present(h handle) map[string]any {
 }
 
 // mochi.handle.available(name, domain="", kind="handle") -> dict: Whether the
-// caller may reserve a name, with the reason when not: invalid, domain,
-// blocked, protected, taken, parent or limit.
+// caller may reserve a name on a domain, with the reason when not: invalid,
+// domain, blocked, protected, taken, parent or limit. There is no default
+// domain: an empty one answers the reason domain.
 func api_handle_available(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "accounts/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -440,8 +429,9 @@ func api_handle_available(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	}), nil
 }
 
-// mochi.handle.domains() -> list: The domains the caller may reserve on, the
-// server's own first.
+// mochi.handle.domains() -> list: The domains the caller may reserve on, by
+// name: each registered domain nobody runs, those the caller runs, and for an
+// administrator every one; none is the server's own or a default.
 func api_handle_domains(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "accounts/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -557,6 +547,120 @@ func handle_registrar(t *sl.Thread, fn *sl.Builtin) (*User, error) {
 	return user, nil
 }
 
+// handle_recipient is the user an administrator names to give a handle to,
+// by username or uid, a suspended one too so that the refusal can say so, or
+// nil for no such user.
+func handle_recipient(value string) *User {
+	value = strings.TrimSpace(value)
+	if address := email_address(value); address != "" {
+		u := user_by_username(address)
+		if u == nil {
+			return nil
+		}
+		value = u.UID
+	}
+	return user_held(value)
+}
+
+// handle_give reserves a name on a domain for a user an administrator names,
+// as if the user held it: they create their accounts on it and may release
+// it. The domain is one the administrator may reserve on, which is every
+// registered domain; the name's rules are judged for the user - a protected
+// name only for an administrator or on a domain they run, a name under a
+// handle only under one they hold - but neither their limit nor the domains
+// they may reserve on applies, as an administrator may reserve anywhere. The
+// reason when refused is unknown, suspended, inactive (closing their account
+// or mid-restore), invalid, domain, blocked, protected, taken or parent.
+func handle_give(administrator *User, user *User, domain string, name string) (*handle, string, error) {
+	if administrator == nil || !administrator.administrator() {
+		return nil, "", fmt.Errorf("not administrator")
+	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	name = handle_normalise(name)
+	// A gift names its domain: none is refused, never taken as the server's.
+	switch {
+	case user == nil:
+		return nil, "unknown", nil
+	case user.Suspended:
+		return nil, "suspended", nil
+	case user.Status != "active":
+		return nil, "inactive", nil
+	case domain == "":
+		return nil, "domain", nil
+	}
+	// One at a time with the user's own reservations, as handle_reserve makes
+	// them.
+	held := lock("handles " + user.UID)
+	held.Lock()
+	defer held.Unlock()
+	// The administrator's judgment: the name's shape, the domain, the names
+	// closed to everyone, and whether it or the handle it sits under is held.
+	if _, _, reason := handle_available(administrator, domain, name, "handle"); reason != "" {
+		return nil, reason, nil
+	}
+	// The user's: the rules that depend on who holds the name.
+	if parent := handle_parent(name); parent == "" {
+		if handle_protected[name] && !user.administrator() && !domain_owned(user, domain) {
+			return nil, "protected", nil
+		}
+	} else if above := handle_get(domain, parent); above == nil || (above.User != user.UID && !user.administrator()) {
+		return nil, "parent", nil
+	}
+	h := &handle{Domain: domain, Name: name, User: user.UID, Parent: handle_parent(name), Kind: "handle", Created: time.Now().Unix()}
+	result, err := db_open("db/users.db").internal.Exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?) on conflict (domain, name) do nothing", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
+	if err != nil {
+		return nil, "", err
+	}
+	if inserted, _ := result.RowsAffected(); inserted == 0 {
+		return nil, "taken", nil
+	}
+	return h, "", nil
+}
+
+// mochi.handle.give(name, domain, user) -> dict: Reserve a name on one of the
+// server's domains for another user, named by username or uid, as if they
+// held it: they create their accounts on it and may release it. The name's
+// rules are judged for that user - a protected name only for an
+// administrator or on a domain they run, a name under a handle only under
+// one they hold - but neither their limit nor the domains they may reserve
+// on applies. Answers given, the reason when not (unknown, suspended,
+// inactive, invalid, domain, blocked, protected, taken or parent), the domain
+// and the name; given, the handle as mochi.handle.reserve answers it, with
+// the holder's user and username. Administrators only
+func api_handle_give(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var name, domain, recipient string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "name", &name, "domain", &domain, "user", &recipient); err != nil {
+		return nil, err
+	}
+	if err := require_permission(t, fn, "accounts/write"); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	administrator, err := handle_registrar(t, fn)
+	if err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	if !networks_development {
+		return sl_error(fn, "networks are not available on this server")
+	}
+	user := handle_recipient(recipient)
+	h, reason, err := handle_give(administrator, user, domain, name)
+	if err != nil {
+		return sl_error(fn, "cannot give handle: %v", err)
+	}
+	if reason != "" {
+		return sl_encode(map[string]any{
+			"given":  false,
+			"reason": reason,
+			"domain": strings.ToLower(strings.TrimSpace(domain)),
+			"name":   handle_normalise(name),
+		}), nil
+	}
+	audit_handle_given(administrator.Username, user.Username, h.Domain, h.Name)
+	answer := handle_present(*h)
+	answer["given"], answer["reason"], answer["user"], answer["username"] = true, "", user.UID, user.Username
+	return sl_encode(answer), nil
+}
+
 // mochi.handle.registry(search="", limit=0, offset=0) -> list: The
 // reservations on the server a search matches, with each holder's username
 // and name and the hosted accounts on it, for the owner's table of handles:
@@ -652,8 +756,9 @@ func api_handle_reserve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 }
 
 // mochi.handle.release(name, domain="") -> bool: Release a name the caller
-// holds (an administrator may release any), deleting the hosted accounts on it
-// and the names under it.
+// holds on a domain (an administrator may release any), deleting the hosted
+// accounts on it and the names under it. There is no default domain: an empty
+// one is refused.
 func api_handle_release(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "accounts/write"); err != nil {
 		return sl_error(fn, "%v", err)

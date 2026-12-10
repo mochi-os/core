@@ -30,14 +30,6 @@ import (
 	sl "go.starlark.net/starlark"
 )
 
-// passkey_host_domain sets the configured [web] domain for the test.
-func passkey_host_domain(t *testing.T, domain string) {
-	t.Helper()
-	saved := server_domain_name
-	server_domain_name = domain
-	t.Cleanup(func() { server_domain_name = saved })
-}
-
 // passkey_host_registered adds a domain of the server's, verified or not.
 func passkey_host_registered(t *testing.T, name string, verified bool) {
 	t.Helper()
@@ -335,21 +327,17 @@ func TestPasskeyCeremoniesFollowTheDomainVerificationSetting(t *testing.T) {
 	passkey_host_refused(t, "with verification on, a registration at an unverified domain", passkey_host_registration(thread))
 }
 
-// The configured [web] domain is no domain of the server's unless it is
-// registered like any other, and a server configured with none still refuses
-// every host it has not registered.
-func TestPasskeyCeremoniesGiveTheConfiguredDomainNoPass(t *testing.T) {
+// No domain is the server's own: a server refuses every host it has not
+// registered.
+func TestPasskeyCeremoniesRefuseUnregisteredHosts(t *testing.T) {
 	load_core_labels()
 	thread := passkey_test_thread(t)
 
-	for _, configured := range []string{"configured.example", ""} {
-		passkey_host_domain(t, configured)
-		for _, origin := range []string{"https://configured.example", "https://anything.example"} {
-			thread.SetLocal("origin", origin)
-			_, answer := passkey_host_signin(origin, passkey_host_remote)
-			passkey_host_answered(t, "with [web] domain "+configured+", a sign-in at "+origin, answer)
-			passkey_host_refused(t, "with [web] domain "+configured+", a registration at "+origin, passkey_host_registration(thread))
-		}
+	for _, origin := range []string{"https://configured.example", "https://anything.example"} {
+		thread.SetLocal("origin", origin)
+		_, answer := passkey_host_signin(origin, passkey_host_remote)
+		passkey_host_answered(t, "a sign-in at "+origin, answer)
+		passkey_host_refused(t, "a registration at "+origin, passkey_host_registration(thread))
 	}
 }
 

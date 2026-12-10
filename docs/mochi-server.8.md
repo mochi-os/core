@@ -72,12 +72,14 @@ and drop privileges to *uid:gid* before serving traffic. Used by Docker;
 deb/rpm installs leave it false and rely on systemd to start as the mochi
 user directly.
 
-**[web]** — *ports* (comma-separated), *listen*, *domain*, *compress*,
-*cache*, *gzip*, *brotli*. Each entry in *ports* binds a listener on the
-*listen* address. Port 443 serves HTTPS, using auto-provisioned ACME
-certificates for the domains managed through the Domains UI, and port 80
-then answers certificate validation and redirects to HTTPS; every other
-port serves plain HTTP. HTTPS is served on 443 only.
+**[web]** — *ports* (comma-separated), *listen*, *compress*, *cache*,
+*gzip*, *brotli*. Each entry in *ports* binds a listener on the *listen*
+address. Port 443 serves HTTPS, using auto-provisioned ACME certificates
+for the domains managed through the Domains UI and for any other name the
+server is reached by that resolves to this machine, which is then
+registered as a domain; port 80 then answers certificate validation and
+redirects to HTTPS. Every other port serves plain HTTP. HTTPS is served on
+443 only.
 
 **[p2p]** — *port* for the libp2p TCP+QUIC listener.
 

@@ -7,7 +7,6 @@
 package main
 
 import (
-	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -1241,12 +1240,6 @@ func rate_limit_password_key(ip string, domain string) string {
 func rate_limit_domain(host string) string {
 	if d := domain_lookup(host); d != nil {
 		return d.Domain
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	if url_host(host) == server_domain() {
-		return server_domain()
 	}
 	return ""
 }

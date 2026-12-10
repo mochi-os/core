@@ -389,8 +389,8 @@ func web_auth_methods(c *gin.Context) {
 			"microsoft": oauth_enabled("microsoft"),
 			"facebook":  oauth_enabled("facebook"),
 			"x":         oauth_enabled("x"),
-			"mastodon":  network_login_offered("mastodon"),
-			"bluesky":   network_login_offered("bluesky"),
+			"mastodon":  network_login_offered("mastodon", c),
+			"bluesky":   network_login_offered("bluesky", c),
 		},
 	})
 }
@@ -623,7 +623,7 @@ func user_method_available(user *User, method string) bool {
 		// can neither sign in nor re-verify a step-up, so it does not count.
 		rows, _ := db.rows("select provider from oauth where user=?", user.UID)
 		for _, row := range rows {
-			if oauth_verifiable(row_string(row, "provider")) {
+			if oauth_verifiable(row_string(row, "provider"), nil) {
 				return true
 			}
 		}
@@ -1312,8 +1312,9 @@ func api_user_totp_setup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 		return sl_error(fn, "totp disabled")
 	}
 
-	// Generate new TOTP key
-	domain := ini_string("web", "domain", "localhost")
+	// Generate new TOTP key. The domain answered is the one the request came
+	// by where the server serves it, else empty: no domain is the server's own.
+	domain := thread_served_host(t)
 	key, err := totp.Generate(totp.GenerateOpts{
 		Issuer:      "Mochi",
 		AccountName: user.Username,

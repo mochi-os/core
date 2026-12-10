@@ -18,12 +18,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/net/publicsuffix"
 )
 
 var (
@@ -280,11 +283,20 @@ func domains_certificates_migrate() {
 	}
 }
 
-// domains_host_policy determines if we should provision a cert for a host
+// domains_host_policy determines if we should provision a cert for a host: a
+// registered domain, or a name with no row that automatic HTTPS takes up,
+// spending one of its places (domains_automatic_policy).
 func domains_host_policy(ctx context.Context, host string) error {
+	return domains_host_allowed(ctx, host, true)
+}
+
+// domains_host_allowed is the host policy, spending a place of automatic
+// HTTPS for a name with no row only where take says so: a check of whether a
+// certificate could be had, as the plain-HTTP redirect makes, spends none.
+func domains_host_allowed(ctx context.Context, host string, take bool) error {
 	d := domain_certified(host)
 	if d == nil {
-		return fmt.Errorf("unknown domain: %s", host)
+		return domains_automatic_policy(ctx, host, take)
 	}
 
 	if setting_effective("domains_verification") == "true" && d.Verified == 0 {
@@ -306,6 +318,218 @@ func domains_host_policy(ctx context.Context, host string) error {
 	}
 
 	return nil
+}
+
+// === Automatic HTTPS ===
+//
+// A server serving HTTPS sets it up for any name it is reached by that has no
+// row, for as long as it runs, where the name resolves to this machine: the
+// certificate is ordered at the first handshake naming it, and once issued the
+// name is registered as a verified domain, as one the owner added would be.
+// An order that fails leaves no row.
+
+// domains_automatic_maximum is how many names automatic HTTPS takes up in one
+// domains_automatic_window, across the server. A wildcard DNS record pointing
+// at the server would otherwise have it order a certificate, and add a
+// domain, for every name anyone makes up under it, spending the certificate
+// authority's allowance of new orders (300 in three hours an account) that
+// the owner's own domains renew from.
+const (
+	domains_automatic_maximum = 5
+	domains_automatic_window  = time.Hour
+	// domains_automatic_timeout bounds the lookup of a name, which a
+	// handshake waits on.
+	domains_automatic_timeout = 10 * time.Second
+)
+
+// domains_automatic_lookup resolves a name for the check that it leads to this
+// machine. A variable so tests need no DNS.
+var domains_automatic_lookup = net.DefaultResolver.LookupHost
+
+// domains_automatic_now is the clock the window is kept by. A variable so
+// tests can move it.
+var domains_automatic_now = time.Now
+
+// domains_automatic_names are the names taken up in the current window, each
+// with when it was taken and whether its order then failed; held under
+// domains_automatic_lock.
+var (
+	domains_automatic_names = map[string]domains_automatic_entry{}
+	domains_automatic_lock  sync.Mutex
+)
+
+// domains_automatic_entry is a name taken up: when, and whether its order
+// failed, which refuses the name until its window has passed rather than
+// letting each handshake order it again.
+type domains_automatic_entry struct {
+	taken  time.Time
+	failed bool
+}
+
+// domains_automatic_policy says whether automatic HTTPS takes up a name with
+// no row, as the host policy asks of one: a host name (not an address,
+// localhost or a name under no public suffix) under no wildcard row, with a
+// place left in the window, which resolves to an address of this machine
+// (domains_automatic_reaches). Only a name passing every check takes a place,
+// and only where take says so; one taken already passes again unless its
+// order failed.
+func domains_automatic_policy(ctx context.Context, host string, take bool) error {
+	name := domains_automatic_name(host)
+	if !domains_automatic_eligible(name) {
+		return fmt.Errorf("unknown domain: %s", host)
+	}
+	if err := domains_automatic_guard(name, false); err != nil {
+		return err
+	}
+	if !domains_automatic_reaches(ctx, name) {
+		return fmt.Errorf("unknown domain, not resolving to this server: %s", host)
+	}
+	if take {
+		return domains_automatic_guard(name, true)
+	}
+	return nil
+}
+
+// domains_automatic_name is a host as automatic HTTPS keeps it: without a
+// port, as domain_normalise writes it.
+func domains_automatic_name(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return domain_normalise(host)
+}
+
+// domains_automatic_eligible says whether a name may be taken up by its shape
+// and the rows: a host name under a top-level domain of the public DNS, which
+// the certificate authority issues for (not a local one such as .lan), and
+// not itself a public suffix; not an address, not localhost, and neither
+// registered nor under a wildcard row, which is a pattern served from a
+// hand-supplied certificate (domains_host_allowed).
+func domains_automatic_eligible(name string) bool {
+	if name == "" || strings.HasPrefix(name, "*.") || !domain_name_valid(name) || net.ParseIP(name) != nil {
+		return false
+	}
+	if name == "localhost" || strings.HasSuffix(name, ".localhost") || !strings.Contains(name, ".") {
+		return false
+	}
+	if _, icann := publicsuffix.PublicSuffix(name[strings.LastIndex(name, ".")+1:]); !icann {
+		return false
+	}
+	if suffix, _ := publicsuffix.PublicSuffix(name); suffix == name {
+		return false
+	}
+	return domain_lookup(name) == nil
+}
+
+// domains_automatic_reaches says whether a name resolves to an address of
+// this machine: its addresses, as other servers reach it (domain_addresses,
+// which reads a loopback answer from the hosts file as the machine's own
+// interfaces), meet those of the machine (domains_machine).
+func domains_automatic_reaches(ctx context.Context, name string) bool {
+	ctx, cancel := context.WithTimeout(ctx, domains_automatic_timeout)
+	defer cancel()
+	found, err := domains_automatic_lookup(ctx, name)
+	if err != nil || len(found) == 0 {
+		return false
+	}
+	own := map[string]bool{}
+	for _, address := range domains_machine() {
+		if ip := net.ParseIP(address); ip != nil {
+			own[ip.String()] = true
+		}
+	}
+	for _, address := range domain_addresses(found) {
+		if ip := net.ParseIP(address); ip != nil && own[ip.String()] {
+			return true
+		}
+	}
+	return false
+}
+
+// domains_machine lists this machine's addresses: those on its interfaces
+// (domain_interfaces), and the public addresses the P2P layer has learnt from
+// the peers that reach it, which a machine behind a 1:1 NAT has on none of
+// them.
+func domains_machine() []string {
+	out := domain_interfaces()
+	if net_me != nil {
+		for _, a := range net_me.Addrs() {
+			if ip := net_address_ip(a); ip != "" {
+				out = append(out, ip)
+			}
+		}
+	}
+	return out
+}
+
+// domains_automatic_guard keeps the window: a name taken already in it passes
+// unless its order failed, and a new name passes while fewer than
+// domains_automatic_maximum are taken, taking a place where take says so.
+func domains_automatic_guard(name string, take bool) error {
+	domains_automatic_lock.Lock()
+	defer domains_automatic_lock.Unlock()
+	now := domains_automatic_now()
+	for held, entry := range domains_automatic_names {
+		if now.Sub(entry.taken) >= domains_automatic_window {
+			delete(domains_automatic_names, held)
+		}
+	}
+	if entry, held := domains_automatic_names[name]; held {
+		if entry.failed {
+			return fmt.Errorf("certificate order for %s failed within the hour", name)
+		}
+		return nil
+	}
+	if len(domains_automatic_names) >= domains_automatic_maximum {
+		return fmt.Errorf("too many new domains set up in the hour: %s", name)
+	}
+	if take {
+		domains_automatic_names[name] = domains_automatic_entry{taken: now}
+	}
+	return nil
+}
+
+// domains_automatic_settle follows a handshake for a name with no row to its
+// end: a certificate presented registers the name, verified, as a domain
+// (domains_automatic_register); an error marks a name taken up as failed for
+// the rest of its window. A TLS-ALPN challenge's handshake is the authority's
+// validation of an order still running, and settles nothing.
+func domains_automatic_settle(hello *tls.ClientHelloInfo, err error) {
+	if len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto {
+		return
+	}
+	name := domains_automatic_name(hello.ServerName)
+	if err == nil {
+		domains_automatic_register(name)
+		return
+	}
+	domains_automatic_lock.Lock()
+	defer domains_automatic_lock.Unlock()
+	if entry, held := domains_automatic_names[name]; held {
+		entry.failed = true
+		domains_automatic_names[name] = entry
+	}
+}
+
+// domains_automatic_register registers a name automatic HTTPS has a
+// certificate for, through domain_register as every domain is, and marks it
+// verified, as its certificate shows it leads here: domains_verification would
+// otherwise refuse it. Once only: a name registered meanwhile is left alone.
+func domains_automatic_register(name string) {
+	held := lock("domains automatic")
+	held.Lock()
+	defer held.Unlock()
+	if !domains_automatic_eligible(name) {
+		return
+	}
+	if _, err := domain_register(name); err != nil {
+		warn("Unable to register domain %s after its certificate was issued: %v", name, err)
+		return
+	}
+	if err := domain_update(name, map[string]any{"verified": 1}); err != nil {
+		warn("Unable to mark domain %s verified: %v", name, err)
+	}
+	info("Registered domain %s, reached here with a certificate issued for it", name)
 }
 
 // certificate_answerers say which names under a wildcard domain something on
@@ -424,7 +648,10 @@ func domains_load_certs() error {
 	return nil
 }
 
-// domains_get_certificate returns the TLS certificate for a domain
+// domains_get_certificate returns the TLS certificate for a domain. A name
+// with no row goes to the manager as well, whose host policy decides whether
+// automatic HTTPS takes it up; its handshake's end registers or refuses it
+// (domains_automatic_settle).
 func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	host := hello.ServerName
 
@@ -433,18 +660,18 @@ func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, erro
 	}
 
 	d := domain_certified(host)
-	if d == nil {
-		return nil, fmt.Errorf("unknown domain: %s", host)
-	}
-	if d.TLS == 0 {
+	if d != nil && d.TLS == 0 {
 		return nil, fmt.Errorf("tls disabled for domain: %s", host)
 	}
 
-	if domains_acme_manager != nil {
-		return domains_acme_manager.GetCertificate(hello)
+	if domains_acme_manager == nil {
+		return nil, fmt.Errorf("no certificate for %s", host)
 	}
-
-	return nil, fmt.Errorf("no certificate for %s", host)
+	certificate, err := domains_acme_manager.GetCertificate(hello)
+	if d == nil {
+		domains_automatic_settle(hello, err)
+	}
+	return certificate, err
 }
 
 // domains_manual_cert looks up a manual certificate from domains.conf
@@ -627,30 +854,6 @@ func domain_register(name string) (*domain, error) {
 	peers_publish_request()
 
 	return domain_get(name), nil
-}
-
-// domains_seed_config registers the domain named in [web] domain, if set, so a
-// fresh server serves HTTPS for it on first boot. Idempotent. The domain must
-// resolve here and ports 80/443 be reachable for the certificate to provision.
-func domains_seed_config() {
-	name := domain_normalise(ini_string("web", "domain", ""))
-	if name == "" || name == "localhost" {
-		return
-	}
-	if domain_stored(name) != nil {
-		return
-	}
-	if _, err := domain_register(name); err != nil {
-		warn("Unable to register configured domain %s: %v", name, err)
-		return
-	}
-	// Mark it verified: naming the domain in mochi.conf is itself the
-	// authorization, and without it domains_verification would refuse a
-	// certificate for this server's own configured domain.
-	if err := domain_update(name, map[string]any{"verified": 1}); err != nil {
-		warn("Unable to mark configured domain %s verified: %v", name, err)
-	}
-	info("Registered domain %s from [web] domain config (HTTPS on first boot)", name)
 }
 
 // Valid column names for domain updates

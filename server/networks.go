@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
 	sls "go.starlark.net/starlarkstruct"
 	"mellium.im/xmpp/jid"
@@ -71,13 +72,15 @@ func networks_enabled() []string {
 }
 
 // server_public_url is the address people and other servers reach this server
-// at: the configured public URL, else https on the configured domain, else
-// empty where the server has no public address.
-func server_public_url() string {
+// at, for a link made on a domain: the public URL the owner set, else https on
+// the domain, else empty where neither is known. No domain is the server's
+// own, so a caller passes the one at hand - the host a request came by, an
+// account's - or none.
+func server_public_url(domain string) string {
 	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
 		return base
 	}
-	if domain := server_domain(); domain != "" {
+	if domain = strings.ToLower(strings.TrimSpace(domain)); domain != "" {
 		return "https://" + domain
 	}
 	return ""
@@ -127,11 +130,40 @@ var domain_interfaces = func() []string {
 	return out
 }
 
-// mochi.server.url() -> string: The server's public address, https on its
-// configured domain, or empty where it has none - what a link back to a page
-// here is built from
+// mochi.server.url() -> string: The server's public address, what a link back to a page here is built from: the public URL the owner set, else https on the domain the calling request came by where the server serves it, or in a function core calls for an account, a topic or a page on a domain it serves, on that domain, else empty
 func api_server_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	return sl.String(server_public_url()), nil
+	return sl.String(server_public_url(thread_served_host(t))), nil
+}
+
+// thread_request is the web request a thread's action answers, or nil for one
+// that answers none: an event, a schedule, a service call from elsewhere.
+func thread_request(t *sl.Thread) *gin.Context {
+	if t == nil {
+		return nil
+	}
+	if action, ok := t.Local("action").(*Action); ok && action != nil {
+		return action.web
+	}
+	return nil
+}
+
+// thread_served_host is the domain a thread's request came by where the
+// server serves it (web_served_host), else, for a call core makes of an app
+// for something on a domain - an account, a topic, a page - the domain the
+// call carries (app_call_on) where the server serves it, else "".
+func thread_served_host(t *sl.Thread) string {
+	if host := web_served_host(thread_request(t)); host != "" {
+		return host
+	}
+	if t == nil {
+		return ""
+	}
+	if domain, ok := t.Local("domain").(string); ok {
+		if domain = domain_normalise(domain); domain != "" && domain_served(domain) {
+			return domain
+		}
+	}
+	return ""
 }
 
 // network_address is the address a hosted account has on its network: the
@@ -197,11 +229,11 @@ func networks_setting(name string) bool {
 }
 
 // network_state is an enabled network's state for the owner: unavailable with
-// the reason "domain" while the server has no configured domain, since a
-// hosted account needs a public address; otherwise working. Each engine adds
-// its own checks here as it is built.
+// the reason "domain" while the server has no domain, since a hosted account
+// needs a public address; otherwise working. Each engine adds its own checks
+// here as it is built.
 func network_state(name string) (string, string) {
-	if server_domain() == "" && len(domain_list()) == 0 {
+	if len(domain_list()) == 0 {
 		return "unavailable", "domain"
 	}
 	if name == "xmpp" {
@@ -217,7 +249,8 @@ func network_state(name string) (string, string) {
 // the development switch off); for Bluesky how many certificates the server
 // has had issued this week against the authority's allowance and how much of
 // the relay's hourly and daily budget of events, which is each host's, the
-// busiest host has used in each; for Matrix each domain's signing key; for
+// busiest host has used in each, and each host's standing with the relay
+// (relays, and relay where there is one host); for Matrix each domain's signing key; for
 // XMPP each domain's room service, as {host, state, reason}, unavailable
 // ("dns") where its name does not lead to this server; and whether the
 // development switch is on.
@@ -238,11 +271,15 @@ func api_server_networks(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 				"hour": map[string]any{"used": hour, "limit": atproto_budget_hour},
 				"day":  map[string]any{"used": day, "limit": atproto_budget_day},
 			}
-			// The server's standing with the relay: whether it follows this
-			// server, and how many accounts it admits.
+			// The standing with the relay of each host with Bluesky
+			// accounts: whether it follows the host, and how many accounts
+			// it admits. relay is the one entry where there is exactly one,
+			// as a Status page from before relays reads it.
 			if network_enabled(n) {
-				if relay := atproto_relay_status(thread_context(t)); relay != nil {
-					state["relay"] = relay
+				relays := atproto_relays(thread_context(t))
+				state["relays"] = relays
+				if len(relays) == 1 {
+					state["relay"] = relays[0]
 				}
 			}
 		}

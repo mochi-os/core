@@ -108,21 +108,17 @@ func xmpp_secret() string {
 }
 
 // xmpp_local reports whether this server answers for a domain on XMPP: one
-// with hosted XMPP accounts, the server's own, which its notices come from,
-// or the room service of either.
+// with hosted XMPP accounts, which its notices come from, or the room service
+// of one.
 func xmpp_local(domain string) bool {
 	return xmpp_served(domain) || xmpp_room_base(domain) != ""
 }
 
-// xmpp_served reports whether a domain is one with hosted XMPP accounts, or
-// the server's own.
+// xmpp_served reports whether a domain is one with hosted XMPP accounts.
 func xmpp_served(domain string) bool {
 	domain = strings.ToLower(domain)
 	if domain == "" || !network_enabled("xmpp") {
 		return false
-	}
-	if domain == server_domain() {
-		return true
 	}
 	found, _ := networks_database().exists("select 1 from actors where network='xmpp' and domain=? and deleted=0", domain)
 	return found

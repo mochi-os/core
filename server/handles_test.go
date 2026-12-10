@@ -15,8 +15,9 @@ import (
 )
 
 // create_handles_test_env builds users.db with users and handles, the domains
-// and settings databases, a configured server domain, and two users: an
-// administrator and an ordinary user. Restores the globals it changes.
+// and settings databases with example.com registered, verified and run by
+// nobody, so open to every user, and two users: an administrator and an
+// ordinary user. Restores the globals it changes.
 func create_handles_test_env(t *testing.T) (*User, *User) {
 	t.Helper()
 	create_domains_test_env(t)
@@ -30,11 +31,11 @@ func create_handles_test_env(t *testing.T) (*User, *User) {
 	users.exec("insert into entities (id, fingerprint, user, class, name) values ('e-alice', 'fp-alice1', 'u-alice', 'person', 'Alice')")
 	users.exec("insert into entities (id, fingerprint, user, class, name) values ('e-root', 'fp-root12', 'u-root', 'person', 'Root')")
 
-	saved_domain, saved_development := server_domain_name, networks_development
-	server_domain_name = "Example.com"
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1)")
+	saved_development := networks_development
 	networks_development = true
 	t.Cleanup(func() {
-		server_domain_name, networks_development = saved_domain, saved_development
+		networks_development = saved_development
 	})
 	alice, root := user_by_uid("u-alice"), user_by_uid("u-root")
 	if alice == nil || root == nil {
@@ -78,53 +79,53 @@ func TestHandleNames(t *testing.T) {
 func TestHandleReserve(t *testing.T) {
 	alice, root := create_handles_test_env(t)
 
-	h, err := handle_reserve(alice, "", "Alice", "handle")
+	h, err := handle_reserve(alice, "example.com", "Alice", "handle")
 	if err != nil || h.Domain != "example.com" || h.Name != "alice" || h.Parent != "" {
 		t.Fatalf("reserve alice: %+v, %v", h, err)
 	}
-	if _, _, reason := handle_available(alice, "", "alice", "handle"); reason != "taken" {
+	if _, _, reason := handle_available(alice, "example.com", "alice", "handle"); reason != "taken" {
 		t.Errorf("a reserved name should be taken, got %q", reason)
 	}
-	if _, _, reason := handle_available(root, "", "alice", "handle"); reason != "taken" {
+	if _, _, reason := handle_available(root, "example.com", "alice", "handle"); reason != "taken" {
 		t.Errorf("a reserved name is taken for an administrator too, got %q", reason)
 	}
-	if _, err := handle_reserve(alice, "", "alice-news", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice-news", "handle"); err != nil {
 		t.Errorf("a name under the user's own handle should be free: %v", err)
 	}
-	if _, _, reason := handle_available(root, "", "alice_other", "handle"); reason != "" {
+	if _, _, reason := handle_available(root, "example.com", "alice_other", "handle"); reason != "" {
 		t.Errorf("an administrator may add a name under any handle, got %q", reason)
 	}
-	if _, _, reason := handle_available(alice, "", "bob_news", "handle"); reason != "parent" {
+	if _, _, reason := handle_available(alice, "example.com", "bob_news", "handle"); reason != "parent" {
 		t.Errorf("a name under a handle nobody holds should be refused as parent, got %q", reason)
 	}
-	if _, _, reason := handle_available(alice, "", "second", "handle"); reason != "limit" {
+	if _, _, reason := handle_available(alice, "example.com", "second", "handle"); reason != "limit" {
 		t.Errorf("a second bare name at a limit of one should be refused as limit, got %q", reason)
 	}
 	if n := handle_counted(alice); n != 1 {
 		t.Errorf("counted = %d, want 1 (names under a handle are free)", n)
 	}
-	if _, _, reason := handle_available(root, "", "second", "handle"); reason != "" {
+	if _, _, reason := handle_available(root, "example.com", "second", "handle"); reason != "" {
 		t.Errorf("an administrator has no limit, got %q", reason)
 	}
-	if _, _, reason := handle_available(alice, "", "www", "handle"); reason != "blocked" {
+	if _, _, reason := handle_available(alice, "example.com", "www", "handle"); reason != "blocked" {
 		t.Errorf("www should be blocked, got %q", reason)
 	}
-	if _, _, reason := handle_available(root, "", "xrpc", "handle"); reason != "blocked" {
+	if _, _, reason := handle_available(root, "example.com", "xrpc", "handle"); reason != "blocked" {
 		t.Errorf("an engine segment is blocked for everyone, got %q", reason)
 	}
-	if _, _, reason := handle_available(alice, "", "admin", "handle"); reason != "protected" {
+	if _, _, reason := handle_available(alice, "example.com", "admin", "handle"); reason != "protected" {
 		t.Errorf("admin should be protected from a user, got %q", reason)
 	}
-	if _, _, reason := handle_available(root, "", "admin", "handle"); reason != "" {
+	if _, _, reason := handle_available(root, "example.com", "admin", "handle"); reason != "" {
 		t.Errorf("an administrator may take a protected name, got %q", reason)
 	}
-	if _, _, reason := handle_available(alice, "", "Bad Name", "handle"); reason != "invalid" {
+	if _, _, reason := handle_available(alice, "example.com", "Bad Name", "handle"); reason != "invalid" {
 		t.Errorf("a malformed name should be invalid, got %q", reason)
 	}
 	if _, _, reason := handle_available(alice, "other.example", "fresh", "handle"); reason != "domain" {
 		t.Errorf("a domain the user may not reserve on should be refused as domain, got %q", reason)
 	}
-	if _, _, reason := handle_available(alice, "", "fresh", "feed"); reason != "invalid" {
+	if _, _, reason := handle_available(alice, "example.com", "fresh", "feed"); reason != "invalid" {
 		t.Errorf("an unknown kind should be invalid, got %q", reason)
 	}
 }
@@ -137,7 +138,7 @@ func TestHandleRegistry(t *testing.T) {
 		user *User
 		name string
 	}{{alice, "alice"}, {alice, "alice_news"}, {root, "admin"}} {
-		if _, err := handle_reserve(r.user, "", r.name, "handle"); err != nil {
+		if _, err := handle_reserve(r.user, "example.com", r.name, "handle"); err != nil {
 			t.Fatalf("reserve %s: %v", r.name, err)
 		}
 	}
@@ -274,17 +275,17 @@ func TestHandleRegistrySearch(t *testing.T) {
 func TestHandleLimitSetting(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
 	setting_set("handles", "2")
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handle_reserve(alice, "", "gardening", "community"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "gardening", "community"); err != nil {
 		t.Fatalf("a community name is the second of two: %v", err)
 	}
-	if _, _, reason := handle_available(alice, "", "third", "handle"); reason != "limit" {
+	if _, _, reason := handle_available(alice, "example.com", "third", "handle"); reason != "limit" {
 		t.Errorf("a community name counts like a handle, got %q", reason)
 	}
 	setting_set("handles", "0")
-	if _, _, reason := handle_available(alice, "", "third", "handle"); reason != "limit" {
+	if _, _, reason := handle_available(alice, "example.com", "third", "handle"); reason != "limit" {
 		t.Errorf("zero leaves bare names to administrators, got %q", reason)
 	}
 }
@@ -299,10 +300,10 @@ func TestHandleOwnDomain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if list := handle_domains(alice); len(list) != 2 || list[0] != "example.com" || list[1] != "alice.example" {
-		t.Fatalf("handle_domains = %v, want the server's domain then the user's own", list)
+	if list := handle_domains(alice); len(list) != 2 || list[0] != "alice.example" || list[1] != "example.com" {
+		t.Fatalf("handle_domains = %v, want the user's own and the one nobody runs", list)
 	}
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := handle_reserve(alice, "alice.example", "admin", "handle"); err != nil {
@@ -324,35 +325,38 @@ func TestHandleOwnDomain(t *testing.T) {
 // free what they should.
 func TestHandleRelease(t *testing.T) {
 	alice, root := create_handles_test_env(t)
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handle_reserve(alice, "", "alice_news", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice_news", "handle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handle_reserve(root, "", "admin", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "admin", "handle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := handle_reserve(root, "", "rootname", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rootname", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	bob := &User{UID: "u-bob", Username: "bob@example.com", Role: "user"}
-	if err := handle_release(bob, "", "alice"); err == nil {
+	if err := handle_release(bob, "example.com", "alice"); err == nil {
 		t.Error("another user must not release a handle")
 	}
-	if err := handle_release(alice, "", "alice"); err != nil {
+	if err := handle_release(alice, "", "alice"); err == nil || err.Error() != "domain" || handle_get("example.com", "alice") == nil {
+		t.Errorf("THE POINT: a release naming no domain = %v, want it refused as domain, there being no default one", err)
+	}
+	if err := handle_release(alice, "example.com", "alice"); err != nil {
 		t.Fatalf("the holder releases: %v", err)
 	}
 	if handle_get("example.com", "alice") != nil || handle_get("example.com", "alice_news") != nil {
 		t.Error("release should delete the handle and the names under it")
 	}
-	if _, _, reason := handle_available(root, "", "alice", "handle"); reason != "" {
+	if _, _, reason := handle_available(root, "example.com", "alice", "handle"); reason != "" {
 		t.Errorf("a released name is free for anyone, got %q", reason)
 	}
-	if err := handle_release(root, "", "rootname"); err != nil {
+	if err := handle_release(root, "example.com", "rootname"); err != nil {
 		t.Fatalf("an administrator releases their own: %v", err)
 	}
-	if _, err := handle_reserve(root, "", "rootname", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rootname", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	handles_demoted("u-root")
@@ -372,7 +376,7 @@ func TestHandleRelease(t *testing.T) {
 // a handle's host only once its holder has a Bluesky account on it.
 func TestHandleHostAnswers(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	if handle_host_answers("alice.example.com") {
@@ -403,7 +407,7 @@ func TestHandleHostCertified(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
 	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, tls, created, updated) values ('example.com', 1, 1, 1, 1)")
 	for _, name := range []string{"alice", "alice_test"} {
-		if _, err := handle_reserve(alice, "", name, "handle"); err != nil {
+		if _, err := handle_reserve(alice, "example.com", name, "handle"); err != nil {
 			t.Fatal(err)
 		}
 	}

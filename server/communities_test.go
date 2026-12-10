@@ -23,7 +23,7 @@ import (
 func create_community_test_env(t *testing.T) (*User, *remote_person, string, *sl.Thread) {
 	t.Helper()
 	alice, bob := create_activitypub_test_env(t)
-	if _, err := handle_reserve(alice, "", "alice_books", "community"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice_books", "community"); err != nil {
 		t.Fatal(err)
 	}
 	app := create_external_app("forums")
@@ -32,7 +32,7 @@ func create_community_test_env(t *testing.T) (*User, *remote_person, string, *sl
 	thread := create_test_thread(alice, app)
 	thread.SetLocal("context", context.Background())
 	fn := sl.NewBuiltin("test", nil)
-	value, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice_books")}, {sl.String("kind"), sl.String("group")}, {sl.String("label"), sl.String("Books")}})
+	value, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice_books")}, {sl.String("domain"), sl.String("example.com")}, {sl.String("kind"), sl.String("group")}, {sl.String("label"), sl.String("Books")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,13 +55,13 @@ func TestCommunityAccount(t *testing.T) {
 	alice, _, id, thread := create_community_test_env(t)
 	fn := sl.NewBuiltin("test", nil)
 
-	if _, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("kind"), sl.String("group")}}); !refused(err, "errors.handle_not_community", "") {
+	if _, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}, {sl.String("kind"), sl.String("group")}}); !refused(err, "errors.handle_not_community", "") {
 		t.Errorf("a group on a person's handle: %v", err)
 	}
-	if _, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice_books")}}); !refused(err, "errors.handle_not_held", "") {
+	if _, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice_books")}, {sl.String("domain"), sl.String("example.com")}}); !refused(err, "errors.handle_not_held", "") {
 		t.Errorf("a person's account on a community name: %v", err)
 	}
-	if _, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice_books")}, {sl.String("kind"), sl.String("club")}}); err == nil || !strings.Contains(err.Error(), "invalid kind") {
+	if _, err := api_account_add(thread, fn, sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("alice_books")}, {sl.String("domain"), sl.String("example.com")}, {sl.String("kind"), sl.String("club")}}); err == nil || !strings.Contains(err.Error(), "invalid kind") {
 		t.Errorf("an unknown kind: %v", err)
 	}
 
@@ -300,7 +300,7 @@ func TestAccountAddRefused(t *testing.T) {
 	if err := add("handle", "nobody"); !refused(err, "errors.handle_not_held", "") || status(err) != http.StatusForbidden {
 		t.Errorf("THE POINT: a handle the user does not hold: %v", err)
 	}
-	err := add("handle", "alice_books", "kind", "group")
+	err := add("handle", "alice_books", "domain", "example.com", "kind", "group")
 	var refusal *Refusal
 	if !refused(err, "errors.account_exists", "") || status(err) != http.StatusConflict || !errors.As(err, &refusal) || refusal.Names["network"] != "account.display.fediverse" {
 		t.Errorf("THE POINT: a second account on the handle, named by its network: %v", err)

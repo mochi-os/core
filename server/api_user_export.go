@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1188,38 +1189,22 @@ func export_store_uncompressed(rel string) bool {
 	return strings.Contains(filepath.ToSlash(rel), "/files/")
 }
 
-// export_source_server returns this server's public https URL for the manifest.
-// Prefers the domain the user actually reached, so a multi-domain server
-// records the right one; else the first configured domain, the email-from
-// domain, or "".
+// export_source_server returns this server's public https URL for the
+// manifest: on the domain the user reached it by, where the server serves
+// that domain, so a server of several domains records the one the user
+// knows it by; else "", no domain being the server's own. Only a domain the
+// server serves is trusted, so a spoofed Host header cannot inject an
+// arbitrary value. A bundle with none restores as one with any, without the
+// banner naming the old server (user_restore).
 func export_source_server(host string) string {
-	db := db_open("db/domains.db")
-
-	// Strip any port and match the request host against the configured
-	// domains. Only a domain this server actually serves is trusted, so a
-	// spoofed Host header cannot inject an arbitrary value.
-	host = strings.ToLower(strings.TrimSpace(host))
-	if colon := strings.IndexByte(host, ':'); colon >= 0 {
-		host = host[:colon]
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
-	if host != "" {
-		if row, _ := db.row("select domain from domains where domain=?", host); row != nil {
-			return "https://" + host
-		}
+	host = domain_normalise(host)
+	if host == "" || !domain_served(host) {
+		return ""
 	}
-
-	if row, _ := db.row("select domain from domains order by domain limit 1"); row != nil {
-		if domain := as_string(row["domain"]); domain != "" {
-			return "https://" + domain
-		}
-	}
-	// Deliberately not setting_effective: the registered email_from default
-	// (mochi-server@localhost) would fabricate https://localhost here; only
-	// an explicitly configured address yields a usable public domain.
-	if from := setting_get("email_from", ""); strings.Contains(from, "@") {
-		return "https://" + from[strings.LastIndex(from, "@")+1:]
-	}
-	return ""
+	return "https://" + host
 }
 
 // as_string and as_int64 coerce a database row value (the driver yields

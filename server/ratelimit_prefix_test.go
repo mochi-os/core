@@ -254,12 +254,10 @@ func TestLoginChargeCountsSuccesses(t *testing.T) {
 // server keeps it, without the port and in lower case, a host under a
 // wildcard domain counting as the wildcard; every host the server does not
 // serve shares one count, so a request cannot open a new count with each
-// name or port it sends.
+// name or port it sends. A host with no row is one of those, no domain being
+// the server's own.
 func TestRateLimitDomain(t *testing.T) {
 	test_data_directory(t)
-	saved := server_domain_name
-	t.Cleanup(func() { server_domain_name = saved })
-	server_domain_name = "home.example"
 	domains := db_open("db/domains.db")
 	domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
 	domains.exec("insert into domains (domain, verified, created, updated) values ('example.com', 1, 1, 1), ('*.wild.example', 1, 1, 1)")
@@ -269,8 +267,8 @@ func TestRateLimitDomain(t *testing.T) {
 		"EXAMPLE.com:01":                  "example.com",
 		"a.wild.example":                  "*.wild.example",
 		"b.wild.example:8443":             "*.wild.example",
-		"home.example":                    "home.example",
-		"home.example:443":                "home.example",
+		"home.example":                    "",
+		"home.example:443":                "",
 		"unknown.example":                 "",
 		"example.com:x:" + "unknown-tail": "",
 		strings.Repeat("x", 4096):         "",

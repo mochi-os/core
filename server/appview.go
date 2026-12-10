@@ -25,9 +25,10 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -216,30 +217,50 @@ type atproto_relay_answer struct {
 	answer map[string]any
 }
 
-// atproto_relay_cache keeps the relay's last answer for a few minutes, for
-// any number of requests reading it at once.
-var atproto_relay_cache atomic.Pointer[atproto_relay_answer]
+// atproto_relay_cache keeps the relay's last answer for each host for a few
+// minutes, for any number of requests reading it at once.
+var atproto_relay_cache sync.Map
 
-// atproto_relay_status is this server's standing with the relay, for the
-// owner's Status page: whether the relay follows it, how many accounts it
-// admits and how many it counts, read at most every few minutes. Each caller
-// has its own copy of the answer.
-func atproto_relay_status(ctx context.Context) map[string]any {
-	if held := atproto_relay_cache.Load(); held != nil && time.Since(held.when) < 5*time.Minute {
-		return maps.Clone(held.answer)
+// atproto_relays is this server's standing with the relay for each host it
+// keeps Bluesky repositories on, for the owner's Status page: one entry for
+// each domain with an active account (atproto_active), as the relay knows
+// it (atproto_host), in the order of their hosts.
+func atproto_relays(ctx context.Context) []map[string]any {
+	seen := map[string]bool{}
+	var hosts []string
+	for _, a := range atproto_active() {
+		if host := atproto_host(a.domain); host != "" && !seen[host] {
+			seen[host] = true
+			hosts = append(hosts, host)
+		}
 	}
-	endpoint, err := url.Parse(atproto_endpoint(server_domain()))
-	if err != nil || endpoint.Host == "" {
-		return nil
+	slices.Sort(hosts)
+	out := []map[string]any{}
+	for _, host := range hosts {
+		if relay := atproto_relay_status(ctx, host); relay != nil {
+			out = append(out, relay)
+		}
+	}
+	return out
+}
+
+// atproto_relay_status is a host's standing with the relay: whether the
+// relay follows it, how many accounts it admits and how many it counts, read
+// at most every few minutes. Each caller has its own copy of the answer.
+func atproto_relay_status(ctx context.Context, host string) map[string]any {
+	if value, found := atproto_relay_cache.Load(host); found {
+		if held := value.(*atproto_relay_answer); time.Since(held.when) < 5*time.Minute {
+			return maps.Clone(held.answer)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(bluesky_relay, "/")+"/xrpc/com.atproto.sync.getHostStatus?hostname="+url.QueryEscape(endpoint.Host), nil)
+	request, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(bluesky_relay, "/")+"/xrpc/com.atproto.sync.getHostStatus?hostname="+url.QueryEscape(host), nil)
 	if err != nil {
 		return nil
 	}
 	request.Header.Set("Accept", "application/json")
-	answer := map[string]any{"host": endpoint.Host, "status": "unknown"}
+	answer := map[string]any{"host": host, "status": "unknown"}
 	if response, err := network_request(ctx, nil, "", request, 0); err == nil {
 		defer response.Body.Close()
 		var status struct {
@@ -261,6 +282,6 @@ func atproto_relay_status(ctx context.Context) map[string]any {
 			}
 		}
 	}
-	atproto_relay_cache.Store(&atproto_relay_answer{when: time.Now(), answer: answer})
+	atproto_relay_cache.Store(host, &atproto_relay_answer{when: time.Now(), answer: answer})
 	return maps.Clone(answer)
 }

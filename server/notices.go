@@ -7,8 +7,7 @@
 //
 // Notifications to a user's linked Matrix or XMPP account (the federation
 // plan, phases 24 and 25): a message from the server's notices account on the
-// server's own domain, else on the domain of the user's hosted account on that
-// network. On Matrix it is @notices, a stand-in standing for no member, which
+// domain of the user's hosted account on that network. On Matrix it is @notices, a stand-in standing for no member, which
 // speaks for the server and takes no invitations, in a room made with the
 // account the first time and kept; someone who leaves the room, or refuses it,
 // is told nothing more there. On XMPP it is notices@, a message to the
@@ -75,7 +74,7 @@ func notices_send(user *User, account string, address string, title string, body
 		room = made
 		db.exec("insert into notices (account, room, created) values (?, ?, ?) on conflict(account) do update set room=excluded.room, created=excluded.created", account, room, now())
 	}
-	if _, err := rooms_message(ctx, "notices", sender, room, "m.room.message", map[string]any{"msgtype": "m.text", "body": notices_text(title, body, link)}, ""); err != nil {
+	if _, err := rooms_message(ctx, "notices", sender, room, "m.room.message", map[string]any{"msgtype": "m.text", "body": notices_text(title, body, link, domain)}, ""); err != nil {
 		info("Matrix notices to %s not sent: %v", address, err)
 		return false
 	}
@@ -83,14 +82,14 @@ func notices_send(user *User, account string, address string, title string, body
 }
 
 // notices_text is a notification as a message: its title, its body, and the
-// link to it, made absolute.
-func notices_text(title string, body string, link string) string {
+// link to it, made absolute on the domain the notice comes from.
+func notices_text(title string, body string, link string, domain string) string {
 	text := title
 	if body != "" {
 		text += "\n" + body
 	}
 	if strings.HasPrefix(link, "/") {
-		if base := server_public_url(); base != "" {
+		if base := server_public_url(domain); base != "" {
 			link = strings.TrimSuffix(base, "/") + link
 		} else {
 			link = ""
@@ -103,17 +102,14 @@ func notices_text(title string, body string, link string) string {
 }
 
 // notices_xmpp tells a user's linked XMPP account a notification, from
-// notices@ on the server's domain, else on the domain of the user's hosted
-// XMPP account, and answers whether it went.
+// notices@ on the domain of the user's hosted XMPP account, and answers
+// whether it went.
 func notices_xmpp(user *User, address string, title string, body string, link string) bool {
 	if !network_enabled("xmpp") {
 		return false
 	}
-	domain := server_domain()
-	if domain == "" {
-		row, _ := networks_database().row("select domain from actors where user=? and network='xmpp' and deleted=0 order by created limit 1", user.UID)
-		domain = row_string(row, "domain")
-	}
+	row, _ := networks_database().row("select domain from actors where user=? and network='xmpp' and deleted=0 order by created limit 1", user.UID)
+	domain := row_string(row, "domain")
 	to, err := xmpp_address(address)
 	if domain == "" || err != nil {
 		return false
@@ -122,7 +118,7 @@ func notices_xmpp(user *User, address string, title string, body string, link st
 	if err != nil {
 		return false
 	}
-	s := xmpp_make("message", `<body>`+xmpp_escape(notices_text(title, body, link))+`</body><nick xmlns="http://jabber.org/protocol/nick">`+notices_name+`</nick>`, "type", "chat", "id", uid())
+	s := xmpp_make("message", `<body>`+xmpp_escape(notices_text(title, body, link, domain))+`</body><nick xmlns="http://jabber.org/protocol/nick">`+notices_name+`</nick>`, "type", "chat", "id", uid())
 	xmpp_route(s, from, to)
 	return true
 }

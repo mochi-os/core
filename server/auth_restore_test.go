@@ -116,10 +116,9 @@ func TestUserRestoreRoundTrip(t *testing.T) {
 	settings := db_open("db/settings.db")
 	settings.exec("create table settings ( name text not null primary key, value text not null )")
 
-	// Source server URL so restore_source has a non-empty value to verify.
-	// export_source_server falls back to the email_from domain when no
-	// directory domain is configured.
-	setting_set("email_from", "noreply@test.example")
+	// Source server URL so restore_source has a non-empty value to verify:
+	// the export is asked by a domain the server serves.
+	setup_domains_test_schema().exec("insert into domains (domain, verified, created, updated) values ('test.example', 1, 1, 1)")
 
 	// Source user: a private person entity, a durable schedule event, and
 	// one attachment file under an app subtree.
@@ -168,7 +167,7 @@ func TestUserRestoreRoundTrip(t *testing.T) {
 	}
 
 	passphrase := "correct horse battery staple"
-	rel, err := user_export(src, "settings", passphrase, "")
+	rel, err := user_export(src, "settings", passphrase, "Test.Example:443")
 	if err != nil {
 		t.Fatalf("export: %v", err)
 	}
@@ -319,6 +318,32 @@ func TestRestoreSafeMethods(t *testing.T) {
 				t.Errorf("disabled = %q, want %q", d, c.want_disabled)
 			}
 		})
+	}
+}
+
+// TestExportSourceServer: a bundle names the server by the domain the export
+// was asked by, where the server serves it, and by none otherwise - not the
+// first domain row, nor the email sender's domain, no domain being the
+// server's own; a bundle naming none restores with no source recorded.
+func TestExportSourceServer(t *testing.T) {
+	test_data_directory(t)
+	setup_domains_test_schema().exec("insert into domains (domain, verified, created, updated) values ('a.example', 1, 1, 1), ('served.example', 1, 1, 1), ('unverified.example', 0, 1, 1)")
+	db_open("db/settings.db").exec("create table if not exists settings (name text not null primary key, value text not null)")
+	setting_set("email_from", "noreply@mail.example")
+	for host, want := range map[string]string{
+		"served.example":      "https://served.example",
+		"Served.Example:8443": "https://served.example",
+		"":                    "",
+		"elsewhere.example":   "",
+		"unverified.example":  "",
+		"127.0.0.1:8081":      "",
+	} {
+		if got := export_source_server(host); got != want {
+			t.Errorf("THE POINT: the source of an export asked by %q = %q, want %q", host, got, want)
+		}
+	}
+	if origin := restore_source_origin(export_source_server("")); origin != "" {
+		t.Errorf("a bundle naming no source restored as from %q", origin)
 	}
 }
 
@@ -553,10 +578,14 @@ func TestRestoreCleanupSurvivesAPanickingPurge(t *testing.T) {
 // handle, with whatever parent and time the file gave.
 func TestRestoreHandlesGoThroughReserve(t *testing.T) {
 	alice, root := create_handles_test_env(t)
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
+	// A domain another user runs, which no one else reserves on.
 	db_open("db/domains.db").exec("insert into domains (domain, created, updated) values ('elsewhere.example', 1, 1)")
+	if _, err := route_create("elsewhere.example", "/", "app", "feeds", "", "u-root", 0); err != nil {
+		t.Fatal(err)
+	}
 	bundle := t.TempDir()
 	restore_test_json(t, bundle, "handles.json", []export_handle{
 		{Domain: "example.com", Name: "www", Kind: "handle"},
@@ -1186,7 +1215,7 @@ func accounts_test_unreadable(t *testing.T, user *User, unreadable bool) {
 func TestRestoreSettleEachAccount(t *testing.T) {
 	create_activitypub_test_env(t)
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	db := db_user_brief(root, "user")
@@ -1498,7 +1527,7 @@ func TestRestoreSuspendedUser(t *testing.T) {
 		// A failed restore deletes the user, which needs every table.
 		db_create()
 		did := atproto_did(account_hosted_get(alice, "b1"))
-		restore_test_away(t, alice, did)
+		restore_test_home(t, alice)
 		user_suspend(alice.UID)
 		restore_test_apply(t, alice, false)
 		row, _ := db_open("db/users.db").row("select status, suspended from users where uid=?", alice.UID)
@@ -1664,7 +1693,7 @@ func TestRestoreSuspendedWhileSettling(t *testing.T) {
 	t.Cleanup(func() { networks_development = saved })
 	networks_development = true
 	alice := create_linked_test_env(t)
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	actor_register(alice, "f1", "fediverse", "example.com", "alice")
@@ -1826,7 +1855,7 @@ func TestServerBlockWaitsForSettling(t *testing.T) {
 func TestRestoreSettleUnread(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_away(t, alice, did)
+	restore_test_home(t, alice)
 	if err := restore_deactivate(alice.UID); err != nil {
 		t.Fatal(err)
 	}
@@ -1907,7 +1936,7 @@ func TestRestoreSettledMarkFirst(t *testing.T) {
 func TestRestoreUnpackedBeforeSettling(t *testing.T) {
 	alice, _, plc := create_appview_test_env(t)
 	did := atproto_did(account_hosted_get(alice, "b1"))
-	restore_test_away(t, alice, did)
+	restore_test_home(t, alice)
 	directory := filepath.Join(data_dir, "users", alice.UID, "restore")
 	unpacked := filepath.Join(directory, "staging", "bundle")
 	if err := os.MkdirAll(unpacked, 0o700); err != nil {
@@ -1993,7 +2022,7 @@ func TestRestoreResumeGivesUp(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			alice, _, plc := create_appview_test_env(t)
 			did := atproto_did(account_hosted_get(alice, "b1"))
-			restore_test_away(t, alice, did)
+			restore_test_home(t, alice)
 			capture := log_captured(t)
 			// The account failing is the bundle's, there before the
 			// settling is owed.

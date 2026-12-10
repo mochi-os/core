@@ -135,6 +135,18 @@ func encryption_settle() {
 // linked_thread is a thread of an external app granted the account
 // permissions, with a request context for a ceremony to begin in.
 func linked_thread(alice *User) *sl.Thread {
+	return linked_thread_at(alice, "https://example.com/settings/-/networks/link")
+}
+
+// linked_thread_plain is linked_thread for a request that came over plain
+// HTTP, where a Bluesky account links by app password.
+func linked_thread_plain(alice *User) *sl.Thread {
+	return linked_thread_at(alice, "http://example.com/settings/-/networks/link")
+}
+
+// linked_thread_at is linked_thread for a request to the address given: one
+// over HTTPS by a domain the server serves offers Bluesky linking by OAuth.
+func linked_thread_at(alice *User, address string) *sl.Thread {
 	app := create_external_app("app1")
 	for _, permission := range []string{"accounts/read", "accounts/write", "account:*"} {
 		permission_grant(alice, app.id, permission)
@@ -143,7 +155,7 @@ func linked_thread(alice *User) *sl.Thread {
 	thread.SetLocal("context", context.Background())
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("POST", "http://example.com/settings/-/networks/link", nil)
+	c.Request = httptest.NewRequest("POST", address, nil)
 	thread.SetLocal("action", &Action{web: c})
 	return thread
 }
@@ -241,9 +253,10 @@ func answer(w http.ResponseWriter, status int, value any) {
 
 // TestLinkedProviders: the network providers are offered with how an existing
 // account is linked while the development switch is on, and not at all with it
-// off; Bluesky links by OAuth with a configured domain and by app password
-// without; and a hosted account is listed under the network, a linked one
-// under its social or chat capability.
+// off; Bluesky links by OAuth asked over HTTPS by a domain the server serves,
+// which publishes the client document, and by app password otherwise; and a
+// hosted account is listed under the network, a linked one under its social
+// or chat capability.
 func TestLinkedProviders(t *testing.T) {
 	alice := create_linked_test_env(t)
 	thread := linked_thread(alice)
@@ -275,7 +288,7 @@ func TestLinkedProviders(t *testing.T) {
 	}
 	bluesky, _ := listed["bluesky"]["link"].(map[string]any)
 	if bluesky == nil || bluesky["flow"] != "oauth" || listed["bluesky"]["flow"] != "handle" {
-		t.Errorf("bluesky with a domain = %v", listed["bluesky"])
+		t.Errorf("THE POINT: bluesky asked over HTTPS by a served domain = %v", listed["bluesky"])
 	}
 	for _, kind := range []string{"matrix", "xmpp"} {
 		link, _ := listed[kind]["link"].(map[string]any)
@@ -287,13 +300,16 @@ func TestLinkedProviders(t *testing.T) {
 		t.Error("a hosted fediverse account offers a link")
 	}
 
-	saved := server_domain_name
-	server_domain_name = ""
-	bluesky, _ = providers()["bluesky"]["link"].(map[string]any)
-	server_domain_name = saved
-	if bluesky == nil || bluesky["flow"] != "form" || len(bluesky["fields"].([]any)) != 2 {
-		t.Errorf("bluesky without a domain = %v", bluesky)
+	// Asked over plain HTTP, and by a host the server does not serve, there
+	// is no client document for the remote server to fetch.
+	for _, address := range []string{"http://example.com/settings/-/networks/link", "https://elsewhere.example/settings/-/networks/link"} {
+		thread.Local("action").(*Action).web.Request = httptest.NewRequest("POST", address, nil)
+		bluesky, _ = providers()["bluesky"]["link"].(map[string]any)
+		if bluesky == nil || bluesky["flow"] != "form" || len(bluesky["fields"].([]any)) != 2 {
+			t.Errorf("THE POINT: bluesky asked at %s = %v, want the app-password form", address, bluesky)
+		}
 	}
+	thread.Local("action").(*Action).web.Request = httptest.NewRequest("POST", "https://example.com/settings/-/networks/link", nil)
 
 	networks_development = false
 	off := providers()

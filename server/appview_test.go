@@ -495,11 +495,8 @@ func TestAtprotoGenerator(t *testing.T) {
 		t.Fatalf("generator id = %q", uri)
 	}
 	// A record naming no service is given this server, at the host the
-	// account is reached at, whatever the server's own domain.
-	saved_domain := server_domain_name
-	server_domain_name = "hub.example"
+	// account is reached at.
 	value, err = api_account_object_create(thread, fn, sl.Tuple{sl.String("b1"), sl_encode(map[string]any{"$type": "app.bsky.feed.generator", "displayName": "Unnamed service"})}, nil)
-	server_domain_name = saved_domain
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,16 +574,14 @@ func TestAtprotoGenerator(t *testing.T) {
 }
 
 // TestAtprotoGeneratorsRenamed: a generator record made while every record
-// named this server's service at its own domain is renamed to the host its
-// account is reached at, under its own key, once, waiting for the relay's
-// budget behind what people write themselves; one naming another service, and
-// the records of an account deactivated as it stands under the writer, are
-// left as they are.
+// named this server's service at one domain it shared, any of its domains but
+// the account's own, is renamed to the host its account is reached at, under
+// its own key, once, waiting for the relay's budget behind what people write
+// themselves; one naming another service, and the records of an account
+// deactivated as it stands under the writer, are left as they are.
 func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	alice, f, _ := create_appview_test_env(t)
-	saved_domain := server_domain_name
-	server_domain_name = "hub.example"
-	t.Cleanup(func() { server_domain_name = saved_domain })
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('hub.example', 1, 1, 1)")
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	made := map[string]string{}
 	for _, service := range []string{"did:web:hub.example", "did:web:feeds.elsewhere"} {
@@ -613,7 +608,7 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	if err := user.account_data_set("b1", map[string]any{"deactivated": true}); err != nil {
 		t.Fatal(err)
 	}
-	atproto_generators_rename(context.Background(), alice, "b1", "did:web:hub.example", "did:web:example.com")
+	atproto_generators_rename(context.Background(), alice, "b1", map[string]bool{"did:web:hub.example": true}, "did:web:example.com")
 	if named := services(); named[made["did:web:hub.example"]] != "did:web:hub.example" {
 		t.Errorf("THE POINT: a deactivated account's record was renamed: %v", named)
 	}
@@ -632,7 +627,7 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	}
 	named := services()
 	if named[made["did:web:hub.example"]] != "did:web:example.com" {
-		t.Errorf("THE POINT: the record naming the server's own domain names %q under its key, want did:web:example.com", named[made["did:web:hub.example"]])
+		t.Errorf("THE POINT: the record naming another of the server's domains names %q under its key, want did:web:example.com", named[made["did:web:hub.example"]])
 	}
 	if named[made["did:web:feeds.elsewhere"]] != "did:web:feeds.elsewhere" || len(named) != 2 {
 		t.Errorf("the record naming another service, or the records, changed: %v", named)
@@ -663,23 +658,34 @@ func TestAtprotoSubject(t *testing.T) {
 	}
 }
 
-// TestAtprotoRelayStatus: the relay's answer is kept for a few minutes for
-// the Status page, read by many requests at once; each has its own copy, so
-// one changing what it was given changes no other's.
+// TestAtprotoRelayStatus: the relay's answer for a host is kept for a few
+// minutes for the Status page, read by many requests at once; each has its
+// own copy, so one changing what it was given changes no other's. The page is
+// given one entry for each host with an active Bluesky account, asked of the
+// relay by that host, and no domain stands in for a host with none.
 func TestAtprotoRelayStatus(t *testing.T) {
-	create_atproto_test_env(t)
+	create_appview_test_env(t)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('quiet.example', 1, 1, 1)")
 	var asked atomic.Int64
+	var lock sync.Mutex
+	hosts := map[string]int{}
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/xrpc/com.atproto.sync.getHostStatus" {
+			return
+		}
 		asked.Add(1)
+		lock.Lock()
+		hosts[r.URL.Query().Get("hostname")]++
+		lock.Unlock()
 		answer(w, 200, map[string]any{"status": "active", "accountCount": 3, "accountLimit": 10, "seq": 7})
 	}))
 	t.Cleanup(relay.Close)
-	saved, domain := bluesky_relay, server_domain_name
-	bluesky_relay, server_domain_name = relay.URL, "example.com"
-	atproto_relay_cache.Store(nil)
+	saved := bluesky_relay
+	bluesky_relay = relay.URL
+	atproto_relay_cache.Clear()
 	t.Cleanup(func() {
-		bluesky_relay, server_domain_name = saved, domain
-		atproto_relay_cache.Store(nil)
+		bluesky_relay = saved
+		atproto_relay_cache.Clear()
 	})
 
 	var wait sync.WaitGroup
@@ -688,22 +694,34 @@ func TestAtprotoRelayStatus(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			answers[i] = atproto_relay_status(context.Background())
+			answers[i] = atproto_relay_status(context.Background(), "example.com")
 		}()
 	}
 	wait.Wait()
 	for i, a := range answers {
-		if a["status"] != "active" || a["accounts"] != int64(3) {
+		if a["status"] != "active" || a["accounts"] != int64(3) || a["host"] != "example.com" {
 			t.Errorf("answer %d = %v", i, a)
 		}
 	}
 	before := asked.Load()
-	given := atproto_relay_status(context.Background())
+	given := atproto_relay_status(context.Background(), "example.com")
 	given["status"] = "changed by a caller"
-	if again := atproto_relay_status(context.Background()); again["status"] != "active" {
+	if again := atproto_relay_status(context.Background(), "example.com"); again["status"] != "active" {
 		t.Errorf("THE POINT: a caller's change reached the kept answer: %v", again)
 	}
 	if asked.Load() != before {
 		t.Errorf("the kept answer was not used: the relay was asked %d more times", asked.Load()-before)
+	}
+
+	relays := atproto_relays(context.Background())
+	if len(relays) != 1 || relays[0]["host"] != "example.com" || relays[0]["status"] != "active" {
+		t.Errorf("THE POINT: the relays for the hosts with accounts = %v, want example.com's alone", relays)
+	}
+	lock.Lock()
+	defer lock.Unlock()
+	for host := range hosts {
+		if host != "example.com" {
+			t.Errorf("THE POINT: the relay was asked about %q, a host with no account", host)
+		}
 	}
 }

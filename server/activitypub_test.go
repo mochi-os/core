@@ -45,7 +45,7 @@ type remote_person struct {
 func create_activitypub_test_env(t *testing.T) (*User, *remote_person) {
 	t.Helper()
 	alice := create_delivery_test_env(t)
-	if _, err := handle_reserve(alice, "", "alice", "handle"); err != nil {
+	if _, err := handle_reserve(alice, "example.com", "alice", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	actor_register(alice, "f1", "fediverse", "example.com", "alice")
@@ -240,6 +240,9 @@ func TestActivityPubActor(t *testing.T) {
 	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
 		if function != "activitypub/profile" || args["account"] != "f1" {
 			t.Errorf("profile call %s %v", function, args)
+		}
+		if args[app_call_domain] != "example.com" {
+			t.Errorf("THE POINT: the profile was asked for the domain %v, want the account's, which mochi.server.url() answers on", args[app_call_domain])
 		}
 		return map[string]any{"summary": "<p>Hi</p>", "avatar": "https://example.com/people/fp-alice1/-/avatar", "links": []any{map[string]any{"name": "Mastodon", "url": "https://mastodon.example/@alice"}}}, nil
 	}
@@ -1563,10 +1566,11 @@ func TestActivityPubFollowReadsDocumentOnce(t *testing.T) {
 
 // TestRestoreFediverseMove: restored onto another domain while the old server
 // still serves the old address with the key the bundle holds, a fediverse
-// account takes the same name here under its id and key, names the old
-// address among its own, sends its followers' servers a Move signed as the
-// old address, and follows again from the new one; with the old server not
-// serving it, the account stays behind.
+// account takes the same name here, where its user holds it as a handle on
+// one domain, under its id and key, names the old address among its own,
+// sends its followers' servers a Move signed as the old address, and follows
+// again from the new one; with the old server not serving it, or the name
+// held on no domain here or on more than one, the account stays behind.
 func TestRestoreFediverseMove(t *testing.T) {
 	alice := create_delivery_test_env(t)
 	key := keypair_get(alice, "f1", key_signing)
@@ -1594,7 +1598,7 @@ func TestRestoreFediverseMove(t *testing.T) {
 	networks_database().exec("insert or ignore into blocked (actor, created) values ('https://blocked.example/u/erin', 1)")
 
 	// The bundle came from old.example, which served the account; none of
-	// her handles came with her.
+	// her handles came with her, and she holds the name here on one domain.
 	data := account_data(account_hosted_get(alice, "f1"))
 	data["domain"] = "old.example"
 	db.account_set("f1", map[string]any{"data": json_encode(data), "identifier": "@alice@old.example"})
@@ -1610,10 +1614,46 @@ func TestRestoreFediverseMove(t *testing.T) {
 	}
 	t.Cleanup(func() { resolve_fetch = saved })
 
+	// The restore keeps it waiting, as a Bluesky account with no domain to
+	// move onto: registered nowhere, its followers kept, nothing sent, and it
+	// reads as waiting for a name on a domain its user chooses.
+	if err := restore_addresses(alice.UID); err != nil {
+		t.Fatal(err)
+	}
 	restore_hosted(alice)
 	row := account_hosted_get(alice, "f1")
-	if row == nil {
-		t.Fatal("THE POINT: the account the old server still serves was dropped")
+	if row == nil || !atproto_restoring(row) || actor_get("f1") != nil {
+		t.Fatalf("THE POINT: the account whose handle stayed behind is not kept waiting, registered nowhere: %v", row)
+	}
+	if present, _ := account_present(alice, row)["restoring"].(map[string]any); present == nil || present["name"] != "alice" || present["domain"] != "" || len(present) != 2 {
+		t.Errorf("THE POINT: the waiting account reads as %v, want its name and no domain", present)
+	}
+	if found, _ := db.exists("select 1 from followers where account='f1'"); !found {
+		t.Error("THE POINT: the waiting account's followers were dropped")
+	}
+	for delivery_process() > 0 {
+	}
+	lock.Lock()
+	if len(received) != 0 {
+		t.Errorf("THE POINT: the waiting account sent %v", received)
+	}
+	lock.Unlock()
+
+	// Its user moves it onto a name on a domain they choose: none named is
+	// refused, nothing moved or reserved.
+	thread := atproto_thread(alice)
+	if _, err := api_account_update(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}}); !restore_test_refused(err, "errors.invalid_request", http.StatusBadRequest) {
+		t.Errorf("THE POINT: a move naming no domain = %v", err)
+	}
+	if row := account_hosted_get(alice, "f1"); !atproto_restoring(row) || handle_get("example.com", "alice") != nil {
+		t.Errorf("THE POINT: the refused move moved the account or reserved a name: %v", row)
+	}
+	if _, err := api_account_update(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}}); err != nil {
+		t.Fatalf("THE POINT: the move onto a name on the domain chosen = %v", err)
+	}
+	row = account_hosted_get(alice, "f1")
+	if row == nil || atproto_restoring(row) {
+		t.Fatalf("THE POINT: the account moved here still reads as waiting: %v", row)
 	}
 	moved := account_data(row)
 	if moved["domain"] != "example.com" || row_string(row, "identifier") != "@alice@example.com" || moved["former"] != "https://old.example/~f1" {
@@ -1674,17 +1714,8 @@ func TestRestoreFediverseMove(t *testing.T) {
 		t.Error("THE POINT: the restored account still follows a person the server blocks")
 	}
 
-	// A name already hers is shared, not taken again; one another holds is
-	// not hers; a Bluesky account that fails to move onto a name shared
-	// with the account moved here leaves the name, and the account, alone.
-	if reserved, held, _ := restore_name(alice, "example.com", "alice", ""); reserved || !held {
-		t.Errorf("THE POINT: a name already hers: reserved %v, held %v", reserved, held)
-	}
-	other := &User{UID: "other"}
-	handle_reserve(other, "example.com", "taken", "handle")
-	if reserved, held, _ := restore_name(alice, "example.com", "taken", ""); reserved || held {
-		t.Errorf("THE POINT: a name another holds: reserved %v, held %v", reserved, held)
-	}
+	// A Bluesky account that fails to move onto a name shared with the
+	// account moved here leaves the name, and the account, alone.
 	refusing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }))
 	t.Cleanup(refusing.Close)
 	saved_plc := bluesky_plc
@@ -1698,25 +1729,33 @@ func TestRestoreFediverseMove(t *testing.T) {
 		t.Error("THE POINT: the Bluesky account's failure released the name, and the account moved onto it")
 	}
 
-	// The old server not serving it, the account stays with its domain.
+	// The old server not serving it, the move is refused as the account's
+	// having gone elsewhere, and it waits as it was, the name reserved for
+	// the move released again.
 	db.exec("delete from accounts")
-	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f2', 'fediverse', '', '@alice@old.example', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"old.example\"}', 1, 1)")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('f2', 'fediverse', '', '@alicia@old.example', '{\"hosted\":true,\"handle\":\"alicia\",\"domain\":\"old.example\"}', 1, 1)")
 	if err := keypairs_create(alice, "f2", "fediverse"); err != nil {
 		t.Fatal(err)
 	}
+	if err := restore_addresses(alice.UID); err != nil {
+		t.Fatal(err)
+	}
 	restore_hosted(alice)
-	if account_hosted_get(alice, "f2") != nil {
-		t.Error("THE POINT: an account its old server does not serve was moved")
+	setting_set("handles", "5")
+	if _, err := api_account_update(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f2")}, []sl.Tuple{{sl.String("handle"), sl.String("alicia")}, {sl.String("domain"), sl.String("example.com")}}); !restore_test_refused(err, "errors.account_elsewhere", http.StatusConflict) {
+		t.Errorf("THE POINT: the move of an account its old server does not serve = %v", err)
+	}
+	if row := account_hosted_get(alice, "f2"); row == nil || !atproto_restoring(row) || actor_get("f2") != nil || handle_get("example.com", "alicia") != nil {
+		t.Errorf("THE POINT: the refused move left the account %v and the name %+v", row, handle_get("example.com", "alicia"))
 	}
 }
 
-// TestRestoreFediverseMoveSuspended: a user an administrator suspends as
-// their restore's settling moves a fediverse account here keeps the
-// account's followers. The Move to their servers and the Follow sent again
-// wait in the queue while the user is suspended, not dropped as an account
-// gone; the settling stops before the next account and keeps the mark; and
-// the activation settles the rest, after which the Move goes out signed as
-// the old address and the Follow as the new one.
+// TestRestoreFediverseMoveSuspended: a user suspended before their restore's
+// accounts are settled keeps a restored fediverse account waiting through the
+// suspension: the settling waits for the activation, which keeps the account
+// waiting for its user, sending nothing, and drops one on a name no one
+// holds; the user then moves it, and the Move goes out signed as the old
+// address and the Follow as the new one.
 func TestRestoreFediverseMoveSuspended(t *testing.T) {
 	alice := create_delivery_test_env(t)
 	key := keypair_get(alice, "f1", key_signing)
@@ -1741,19 +1780,22 @@ func TestRestoreFediverseMoveSuspended(t *testing.T) {
 	db.account_set("f1", map[string]any{"data": json_encode(data), "identifier": "@alice@old.example"})
 	db.exec("delete from accounts where id='b1'")
 	db_open("db/users.db").exec("delete from handles where user=?", alice.UID)
+	// The name she moves it onto, held here.
+	db_open("db/users.db").exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice', ?, '', 'handle', 1)", alice.UID)
 	networks_database().exec("delete from actors")
 	// Brought after it, on a name no one holds here: dropped as it settles.
 	restore_test_account(t, alice, "x8", "xmpp", "zed")
 	db.exec("update accounts set created=2 where id='x8'")
+	// As restore_addresses leaves it, its handle having stayed behind.
+	if err := db.account_data_set("f1", map[string]any{"restoring": map[string]any{"name": "alice"}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := restore_owe(alice.UID); err != nil {
 		t.Fatal(err)
 	}
-	// The suspension lands as the old server is asked for the account's key.
-	var suspend sync.Once
 	saved := resolve_fetch
 	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
 		if address == "https://old.example/~f1" {
-			suspend.Do(func() { user_suspend(alice.UID) })
 			return []byte(`{"id":"https://old.example/~f1","type":"Person","preferredUsername":"alice","inbox":"https://old.example/~f1/inbox","publicKey":{"id":"https://old.example/~f1#main-key","owner":"https://old.example/~f1","publicKeyPem":` + json_encode(key.Public) + `}}`), nil
 		}
 		return nil, &resolve_refusal{Status: 404}
@@ -1765,34 +1807,21 @@ func TestRestoreFediverseMoveSuspended(t *testing.T) {
 		return len(received)
 	}
 
-	if !restore_conclude(alice.UID, nil) {
-		t.Fatal("CONTROL: the restore's mark was not there to settle")
-	}
-	if a := actor_get("f1"); a == nil || a.Domain != "example.com" || !user_suspended(alice.UID) {
-		t.Fatalf("CONTROL: the account was not moved here as the user was suspended: %+v", a)
-	}
+	// Suspended before the settling, which then waits, dropping and moving
+	// nothing, the mark kept.
+	user_suspend(alice.UID)
+	restore_conclude(alice.UID, nil)
 	if !file_exists(restore_mark(alice.UID)) {
-		t.Fatal("THE POINT: the settling of a user suspended part way through it was taken as done")
+		t.Fatal("CONTROL: the settling of a suspended user was taken as done")
 	}
-	if account_hosted_get(alice, "x8") == nil {
-		t.Error("THE POINT: an account was settled after the user was suspended")
-	}
-	delivery_process()
-	rows := delivery_rows(t)
-	if len(rows) != 2 {
-		t.Fatalf("THE POINT: the Move and the Follow of a suspended user's account were not kept: %v", rows)
-	}
-	for _, row := range rows {
-		if row_int(row, "attempts") != 0 || row_int(row, "next") <= now() || row_int(row, "claimed") != 0 {
-			t.Errorf("THE POINT: a suspended user's row was not put off: %v", row)
-		}
-	}
-	if n := count(); n != 0 {
-		t.Errorf("THE POINT: a suspended user's account sent %d requests", n)
+	if row := account_hosted_get(alice, "f1"); row == nil || !atproto_restoring(row) || account_hosted_get(alice, "x8") == nil {
+		t.Fatalf("CONTROL: the suspended user's accounts were settled: %v", row)
 	}
 
-	// The activation settles the rest, on its own goroutine, done once the
-	// restore's directory is gone and the lock it holds is free.
+	// The activation settles them, on its own goroutine, done once the
+	// restore's directory is gone and the lock it holds is free: the
+	// fediverse account stays waiting for its user, nothing of it sent, and
+	// the one on a name no one holds goes.
 	user_activate(alice.UID)
 	directory := filepath.Dir(restore_mark(alice.UID))
 	for deadline := time.Now().Add(30 * time.Second); file_exists(directory) && time.Now().Before(deadline); {
@@ -1801,20 +1830,31 @@ func TestRestoreFediverseMoveSuspended(t *testing.T) {
 	unlock := restore_settling(alice.UID)
 	unlock()
 	if file_exists(restore_mark(alice.UID)) {
-		t.Fatal("THE POINT: the restore did not settle on the user's activation")
+		t.Fatal("CONTROL: the restore did not settle on the user's activation")
+	}
+	if row := account_hosted_get(alice, "f1"); row == nil || !atproto_restoring(row) || actor_get("f1") != nil {
+		t.Fatalf("THE POINT: the settling did not keep the account waiting for its user: %v", row)
 	}
 	if account_hosted_get(alice, "x8") != nil {
-		t.Error("CONTROL: the activation's settling kept the account on a name no one holds")
+		t.Error("CONTROL: the settling kept the account on a name no one holds")
+	}
+	for delivery_process() > 0 {
+	}
+	if n := count(); n != 0 {
+		t.Errorf("THE POINT: the waiting account sent %d requests", n)
+	}
+
+	// Its user moves it onto a handle she holds.
+	if err := restore_ask(alice, "f1", "alice", "example.com"); err != nil {
+		t.Fatalf("THE POINT: the move onto a handle she holds = %v", err)
 	}
 	if a := actor_get("f1"); a == nil || a.Domain != "example.com" || a.User != alice.UID || a.Deleted != 0 {
-		t.Errorf("CONTROL: the moved account's actor after the activation = %+v", a)
+		t.Errorf("CONTROL: the moved account's actor = %+v", a)
 	}
-	// The hour the rows were put off has passed.
-	db_open("db/networks.db").exec("update deliveries set next=0")
 	for delivery_process() > 0 {
 	}
 	if rows := delivery_rows(t); len(rows) != 0 {
-		t.Errorf("CONTROL: rows left once the user was active: %v", rows)
+		t.Errorf("CONTROL: rows left once the account moved: %v", rows)
 	}
 	lock.Lock()
 	defer lock.Unlock()
@@ -1838,6 +1878,41 @@ func TestRestoreFediverseMoveSuspended(t *testing.T) {
 	}
 	if follow == nil || follow.path != "/u/carol/inbox" || follow.key != "https://example.com/~f1#main-key" {
 		t.Errorf("THE POINT: the follow sent again once the user was active = %+v", follow)
+	}
+}
+
+// TestRestoreAbandonKeepsWaitingFediverse: giving up a restore's settling
+// drops an account of another network the restore brought and did not carry
+// over, but a fediverse account waiting for its user to move it here stays,
+// as a waiting Bluesky account does; a rebuild of the actors registers
+// nothing for it.
+func TestRestoreAbandonKeepsWaitingFediverse(t *testing.T) {
+	alice := create_delivery_test_env(t)
+	db := db_user(alice, "user")
+	data := account_data(account_hosted_get(alice, "f1"))
+	data["domain"] = "old.example"
+	data["restoring"] = map[string]any{"name": "alice"}
+	db.account_set("f1", map[string]any{"data": json_encode(data), "identifier": "@alice@old.example"})
+	db.exec("delete from accounts where id='b1'")
+	networks_database().exec("delete from actors")
+	restore_test_account(t, alice, "x8", "xmpp", "zed")
+	if err := restore_owe(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	if !restore_abandon(alice.UID) {
+		t.Fatal("CONTROL: the settling was not given up")
+	}
+	if row := account_hosted_get(alice, "f1"); row == nil || !atproto_restoring(row) {
+		t.Errorf("THE POINT: giving up the settling dropped the fediverse account waiting for its user: %v", row)
+	}
+	if account_hosted_get(alice, "x8") != nil {
+		t.Error("CONTROL: giving up the settling kept an account not carried over")
+	}
+	// Its name held here again, the rebuild still leaves it to its user.
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, parent, kind, created) values ('old.example', 'alice', ?, '', 'handle', 1)", alice.UID)
+	actors_rebuild()
+	if a := actor_get("f1"); a != nil {
+		t.Errorf("THE POINT: the rebuild registered the waiting account: %+v", a)
 	}
 }
 
@@ -2402,7 +2477,7 @@ func TestAccountRemoveKeyUnreadRefused(t *testing.T) {
 	if _, err := api_account_remove(thread, fn, sl.Tuple{sl.String("f1")}, nil); !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
 		t.Errorf("THE POINT: the removal with the key unread = %v", err)
 	}
-	if _, err := api_handle_release(thread, fn, sl.Tuple{sl.String("alice")}, nil); !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
+	if _, err := api_handle_release(thread, fn, sl.Tuple{sl.String("alice")}, []sl.Tuple{{sl.String("domain"), sl.String("example.com")}}); !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
 		t.Errorf("THE POINT: the release with the key unread = %v", err)
 	}
 	if account_hosted_get(alice, "f1") == nil || handle_get("example.com", "alice") == nil {
@@ -3457,10 +3532,13 @@ func TestActorIdsStayTheirUsers(t *testing.T) {
 
 // TestRestoreForeignActorDropped: a restore bundle whose hosted account
 // carries another user's account id carries nothing of it over - not on a
-// handle held again here, and not moved here from the old server - and the
-// other user's actor stays theirs. A fediverse account moves here only with
-// the private half of the key the old server serves, not a copy of its
-// public half.
+// handle held again here, and not moved here from the old server when its
+// user asks, which is refused as the identity's being another's, without the
+// old server asked - and the other user's actor stays theirs. A fediverse
+// account moves here only with the private half of the key the old server
+// serves, not a copy of its public half: the move is refused as the account's
+// being elsewhere. A refused move leaves the account waiting and the name as
+// it was.
 func TestRestoreForeignActorDropped(t *testing.T) {
 	served := func(t *testing.T, public string) *int {
 		t.Helper()
@@ -3482,21 +3560,28 @@ func TestRestoreForeignActorDropped(t *testing.T) {
 		data["domain"] = "old.example"
 		db_user(alice, "user").account_set("f1", map[string]any{"data": json_encode(data), "identifier": "@alice@old.example"})
 		db_open("db/users.db").exec("delete from handles where user=?", alice.UID)
+		// The name its user would move it onto, held here.
+		db_open("db/users.db").exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice', ?, '', 'handle', 1)", alice.UID)
+		// As restore_addresses leaves it, its handle having stayed behind.
+		if err := db_user(alice, "user").account_data_set("f1", map[string]any{"restoring": map[string]any{"name": "alice"}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, c := range []struct {
-		name  string
-		setup func(t *testing.T, alice *User, root *User) *int
-		owner string
+		name    string
+		setup   func(t *testing.T, alice *User, root *User) *int
+		owner   string
+		refusal string
 	}{
 		{"on a handle held again", func(t *testing.T, alice *User, root *User) *int {
 			networks_database().exec("update actors set user=?, handle='root' where id='f1'", root.UID)
 			return nil
-		}, "u-root"},
+		}, "u-root", ""},
 		{"moved from the old server", func(t *testing.T, alice *User, root *User) *int {
 			networks_database().exec("update actors set user=?, handle='root' where id='f1'", root.UID)
 			moved(t, alice)
 			return served(t, keypair_get(alice, "f1", key_signing).Public)
-		}, "u-root"},
+		}, "u-root", "errors.identity_taken"},
 		{"moved with a forged key", func(t *testing.T, alice *User, root *User) *int {
 			networks_database().exec("delete from actors")
 			key := keypair_get(alice, "f1", key_signing)
@@ -3507,7 +3592,7 @@ func TestRestoreForeignActorDropped(t *testing.T) {
 			db_user(alice, "user").exec("update keys set private=? where account='f1' and kind=?", other, key_signing)
 			moved(t, alice)
 			return served(t, key.Public)
-		}, ""},
+		}, "", "errors.account_elsewhere"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			alice, _ := create_activitypub_test_env(t)
@@ -3515,16 +3600,28 @@ func TestRestoreForeignActorDropped(t *testing.T) {
 			db_user(alice, "user").exec("delete from accounts where id='b1'")
 			fetched := c.setup(t, alice, root)
 			restore_hosted(alice)
-			if account_hosted_get(alice, "f1") != nil || keypair_get(alice, "f1", key_signing) != nil {
-				t.Errorf("THE POINT: %s, the account was carried over", c.name)
+			if c.refusal == "" {
+				if account_hosted_get(alice, "f1") != nil || keypair_get(alice, "f1", key_signing) != nil {
+					t.Errorf("THE POINT: %s, the account was carried over", c.name)
+				}
+			} else {
+				err := restore_ask(alice, "f1", "alice", "example.com")
+				if !restore_test_refused(err, c.refusal, http.StatusConflict) {
+					t.Errorf("THE POINT: %s, the move = %v, want %s", c.name, err, c.refusal)
+				}
+				if row := account_hosted_get(alice, "f1"); row == nil || !atproto_restoring(row) || account_data(row)["domain"] != "old.example" {
+					t.Errorf("THE POINT: %s, the refused move changed the account: %v", c.name, row)
+				}
 			}
 			if a := actor_get("f1"); c.owner == "" && a != nil {
 				t.Errorf("THE POINT: %s, the account is an actor here: %+v", c.name, a)
 			} else if c.owner != "" && (a == nil || a.User != c.owner || a.Deleted != 0 || a.Handle != "root") {
 				t.Errorf("THE POINT: %s, root's actor = %+v", c.name, a)
 			}
-			if h := handle_get("example.com", "alice"); c.name != "on a handle held again" && h != nil {
-				t.Errorf("THE POINT: %s, a name was reserved for the account: %+v", c.name, h)
+			// The name it would move onto, held before, is left as it was:
+			// neither released nor given an account.
+			if h := handle_get("example.com", "alice"); c.name != "on a handle held again" && (h == nil || h.User != alice.UID || account_hosted(alice, "fediverse", "example.com", "alice") != nil) {
+				t.Errorf("THE POINT: %s, the name it would move onto = %+v", c.name, h)
 			}
 			if fetched != nil && c.owner != "" && *fetched != 0 {
 				t.Errorf("THE POINT: %s, the old server was asked for an account whose id is another's", c.name)
@@ -3692,7 +3789,7 @@ func TestRestoreDropKeepsNoIndex(t *testing.T) {
 func TestRestoreHostedAddress(t *testing.T) {
 	create_activitypub_test_env(t)
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	db := db_user_brief(root, "user")
@@ -3721,7 +3818,7 @@ func TestRestoreHostedAddress(t *testing.T) {
 func TestHostedGoneOwnAddress(t *testing.T) {
 	create_activitypub_test_env(t)
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	networks := networks_database()
@@ -3797,7 +3894,7 @@ func TestFollowsIndexOwner(t *testing.T) {
 func TestAccountAddRefusalTranslated(t *testing.T) {
 	create_activitypub_test_env(t)
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
 	app := create_external_app("app2")
@@ -3806,7 +3903,7 @@ func TestAccountAddRefusalTranslated(t *testing.T) {
 	thread.SetLocal("context", context.Background())
 	networks := networks_database()
 	networks.exec("alter table actors rename to hidden")
-	_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("rooty")}})
+	_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("rooty")}, {sl.String("domain"), sl.String("example.com")}})
 	networks.exec("alter table hidden rename to actors")
 	if !restore_test_refused(err, "errors.account_unreadable", http.StatusInternalServerError) {
 		t.Errorf("THE POINT: the account was refused as %v", err)
@@ -3823,10 +3920,10 @@ func TestAccountAddRefusalTranslated(t *testing.T) {
 func TestAccountAddOneHostedAccountPerHandle(t *testing.T) {
 	create_activitypub_test_env(t)
 	root := user_by_uid("u-root")
-	if _, err := handle_reserve(root, "", "rooty", "handle"); err != nil {
+	if _, err := handle_reserve(root, "example.com", "rooty", "handle"); err != nil {
 		t.Fatal(err)
 	}
-	h, err := handle_reserve(root, "", "rootier", "handle")
+	h, err := handle_reserve(root, "example.com", "rootier", "handle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3870,7 +3967,7 @@ func TestAccountAddOneHostedAccountPerHandle(t *testing.T) {
 	overlap("mochi.account.add", func() error {
 		thread := create_test_thread(root, app)
 		thread.SetLocal("context", context.Background())
-		_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("rooty")}})
+		_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String("rooty")}, {sl.String("domain"), sl.String("example.com")}})
 		return err
 	})
 	overlap("account_hosted_add", func() error {

@@ -217,7 +217,9 @@ func websub_signature(secret string, body string) string {
 // and pushes inside the quiet time join the next; an unsigned or wrongly
 // signed push prompts nothing; a push to a callback that is gone answers
 // gone; unsubscribing tells the hub and ends once it checks; a hub's refusal
-// is kept and not asked again.
+// is kept and not asked again. The callback is on the public URL the owner
+// set, as a subscription is renewed with no request at hand: with none, no
+// domain being the server's own, nothing is subscribed.
 func TestWebsubSubscriber(t *testing.T) {
 	alice, a, calls := create_websub_test_env(t)
 	thread := create_test_thread(alice, a)
@@ -230,6 +232,11 @@ func TestWebsubSubscriber(t *testing.T) {
 		}
 		return value
 	}
+	if subscribe("s0") != sl.False {
+		t.Error("THE POINT: a subscription was asked for with no public URL for its callback")
+	}
+	setting_set("oauth_public_url", "https://example.com")
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
 	if subscribe("s1") != sl.True {
 		t.Fatal("THE POINT: the subscription was not asked for")
 	}
@@ -438,6 +445,9 @@ func TestWebsubHub(t *testing.T) {
 	if args := calls.last("websub/topic"); args["key"] != "t1" || args["topic"] != topic {
 		t.Errorf("THE POINT: the app was asked about %v", args)
 	}
+	if args := calls.last("websub/topic"); args[app_call_domain] != "example.com" {
+		t.Errorf("THE POINT: the app was asked about the topic for the domain %v, want its own, which mochi.server.url() answers on", args[app_call_domain])
+	}
 	websub_eventually(t, "the subscription was not kept once the subscriber confirmed it", func() bool {
 		held, _ := networks_database().exists("select 1 from subscribers where topic=? and callback=?", topic, callback)
 		return held
@@ -476,6 +486,9 @@ func TestWebsubHub(t *testing.T) {
 	websub_work()
 	if reader.received() != 1 || calls.count("websub/content") != 1 {
 		t.Errorf("THE POINT: three changes in a row went out %d times", reader.received())
+	}
+	if args := calls.last("websub/content"); args[app_call_domain] != "example.com" {
+		t.Errorf("THE POINT: the app was asked for the topic's document for the domain %v, want the topic's", args[app_call_domain])
 	}
 	reader.lock.Lock()
 	body, headers := reader.bodies[0], reader.headers[0]

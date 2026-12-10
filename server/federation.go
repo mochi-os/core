@@ -132,9 +132,9 @@ func federation_local(name spec.ServerName) bool {
 	if domain == "" {
 		return false
 	}
-	// The domain registrations are taken on, in development, is a Matrix
-	// domain before anyone registers (clients.go).
-	if clients_registration && domain == server_domain() {
+	// While registrations are taken, in development, every domain the server
+	// serves is a Matrix domain before anyone registers on it (clients.go).
+	if clients_registration && domain_served(domain) {
 		return true
 	}
 	found, _ := networks_database().exists("select 1 from actors where network='matrix' and domain=? and deleted=0", domain)
@@ -218,17 +218,22 @@ func federation_identity_held(domain spec.ServerName) *federation_identity {
 }
 
 // federation_domains are the Matrix domains this server speaks for: those of
-// its accounts and those it keeps stand-ins on, each once.
+// its accounts and those it keeps stand-ins on, and while registrations are
+// taken every domain it serves, each once.
 func federation_domains() []spec.ServerName {
 	rows, _ := networks_database().rows("select distinct domain from actors where network='matrix' and deleted=0")
 	standins, _ := networks_database().rows("select distinct domain from standins")
 	seen := map[string]bool{}
 	var out []spec.ServerName
-	// The domain registrations are taken on, in development, before anyone
-	// registers (clients.go).
-	if clients_registration && server_domain() != "" {
-		seen[server_domain()] = true
-		out = append(out, spec.ServerName(server_domain()))
+	// While registrations are taken, in development, every domain the server
+	// serves, before anyone registers on it (clients.go).
+	if clients_registration {
+		for _, d := range domain_list() {
+			if domain := strings.ToLower(d.Domain); d.Verified == 1 && !strings.HasPrefix(domain, "*.") && !seen[domain] {
+				seen[domain] = true
+				out = append(out, spec.ServerName(domain))
+			}
+		}
 	}
 	for _, row := range append(rows, standins...) {
 		if domain := strings.ToLower(row_string(row, "domain")); domain != "" && !seen[domain] {
@@ -876,6 +881,7 @@ func federation_route(c *gin.Context) bool {
 	path := c.Request.URL.Path
 	method := c.Request.Method
 	domain := federation_domain(c)
+	clients_adopt(domain)
 	// A domain this server still sends as is found, and asked of the events
 	// it is sent, as before: the server sent to checks them by its keys and
 	// may ask for those they follow.

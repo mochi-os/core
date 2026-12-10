@@ -680,11 +680,11 @@ func TestSigninDocuments(t *testing.T) {
 		t.Errorf("with the switch off: %d", w.Code)
 	}
 	networks_development = true
-	server_domain_name = ""
+	db_open("db/domains.db").exec("update domains set verified=0 where domain='example.com'")
 	if w, _ := signin_call("POST", "/oauth/token", "grant_type=client_credentials", nil); w.Code != 404 {
-		t.Errorf("without a domain: %d", w.Code)
+		t.Errorf("THE POINT: on a domain not verified: %d", w.Code)
 	}
-	server_domain_name = "Example.com"
+	db_open("db/domains.db").exec("update domains set verified=1 where domain='example.com'")
 }
 
 // TestPasswords: a minted password opens the account its address names on
@@ -1655,6 +1655,112 @@ func TestSigninConsentGone(t *testing.T) {
 		wg.Wait()
 		if answered.Load() != 1 {
 			t.Fatalf("THE POINT: %d approvals of one request each issued a code", answered.Load())
+		}
+	}
+}
+
+// TestSigninGrantRefusals: mochi.oauth.grant answers why it grants no
+// sign-in, for the consent page to remove a home feed it made and say why,
+// where mochi.oauth.approve raises, which a login app from before grant
+// expects: an account not the user's on the request's network, one not
+// reached where the client asked, one taken down, and a feed that is not an
+// entity each leave the request open for another account; a home feed not
+// saved spends it. Neither gives a code, and a request that is gone is
+// still None.
+func TestSigninGrantRefusals(t *testing.T) {
+	alice := create_signin_test_env(t)
+	user := db_user_brief(alice, "user")
+	db_open("db/domains.db").exec("insert or replace into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('other.example', 'alice', 'u-alice', 'handle', 1)")
+	user.exec(`insert into accounts (id, type, label, identifier, data, created, verified) values ('m2', 'matrix', '', '@alice:other.example', '{"hosted":true,"handle":"alice","domain":"other.example"}', 2, 1)`)
+	actor_register(alice, "m2", "matrix", "other.example", "alice")
+	if err := user.account_data_set("b1", map[string]any{"status": "takendown"}); err != nil {
+		t.Fatal(err)
+	}
+	fn := sl.NewBuiltin("test", nil)
+	pending := func(network string) string {
+		id := signin_bound("http://example.com")
+		request_store("signin_consent", &signin_request{ID: id, Client: "c", Redirect: "https://client.example/cb", Network: network, Issuer: "http://example.com"}, signin_consent_lifetime)
+		return id
+	}
+	call := func(api func(*sl.Thread, *sl.Builtin, sl.Tuple, []sl.Tuple) (sl.Value, error), id string, account string, feed string) (sl.Value, error) {
+		var kwargs []sl.Tuple
+		if feed != "" {
+			kwargs = linked_kwargs("feed", feed)
+		}
+		return api(login_thread(alice), fn, sl.Tuple{sl.String(id), sl.String(account)}, kwargs)
+	}
+	open := func(id string) bool {
+		return request_read("signin_consent", id) != nil
+	}
+	codes := func() string {
+		count, _ := db_open("db/sessions.db").row("select count(*) as n from ceremonies where type='signin_code'")
+		return fmt.Sprint(count["n"])
+	}
+	home := strings.Repeat("h", 50)
+
+	for _, refused := range []struct{ name, network, account, feed, code string }{
+		{"an account on another network", "fediverse", "m1", "", "account"},
+		{"an account that is not the user's", "fediverse", "nobody", "", "account"},
+		{"an account not reached where the client asked", "matrix", "m2", "", "account"},
+		{"an account taken down", "bluesky", "b1", "", "down"},
+		{"a feed that is not an entity", "fediverse", "f1", "not a feed", "feed"},
+	} {
+		id := pending(refused.network)
+		answer := decoded(t)(call(api_oauth_grant, id, refused.account, refused.feed))
+		if answer["error"] != refused.code || len(answer) != 1 {
+			t.Errorf("THE POINT: granting %s answers %v, want {error: %s}", refused.name, answer, refused.code)
+		}
+		if !open(id) {
+			t.Errorf("THE POINT: granting %s spent the request", refused.name)
+		}
+		if _, err := call(api_oauth_approve, id, refused.account, refused.feed); err == nil {
+			t.Errorf("THE POINT: approving %s did not raise", refused.name)
+		}
+		if !open(id) {
+			t.Errorf("approving %s spent the request", refused.name)
+		}
+	}
+	if got := codes(); got != "0" {
+		t.Errorf("THE POINT: refused sign-ins gave %s codes", got)
+	}
+
+	// A request left open is granted for another account, as approve would.
+	id := pending("fediverse")
+	decoded(t)(call(api_oauth_grant, id, "m1", ""))
+	answer := decoded(t)(call(api_oauth_grant, id, "f1", home))
+	location, err := url.Parse(fmt.Sprint(answer["url"]))
+	if err != nil || location.Host != "client.example" || location.Query().Get("code") == "" {
+		t.Errorf("THE POINT: the open request granted for another account answers %v", answer)
+	}
+	if saved := account_data(account_hosted_get(alice, "f1"))["home"]; saved != home {
+		t.Errorf("home feed = %v, want %s", saved, home)
+	}
+
+	// A home feed not saved spends the request and gives no code: grant
+	// answers why, approve raises.
+	user.exec("create trigger held before update on accounts begin select raise(abort, 'held for the test'); end")
+	spent := pending("fediverse")
+	answer = decoded(t)(call(api_oauth_grant, spent, "f1", strings.Repeat("g", 50)))
+	if answer["error"] != "home" || len(answer) != 1 {
+		t.Errorf("THE POINT: granting with a home feed not saved answers %v, want {error: home}", answer)
+	}
+	if open(spent) {
+		t.Error("THE POINT: a home feed not saved left the request open")
+	}
+	raised := pending("fediverse")
+	if _, err := call(api_oauth_approve, raised, "f1", strings.Repeat("g", 50)); err == nil || !strings.Contains(err.Error(), "held for the test") {
+		t.Errorf("THE POINT: approving with a home feed not saved raised %v", err)
+	}
+	user.exec("drop trigger held")
+	if got := codes(); got != "1" {
+		t.Errorf("THE POINT: codes given = %s, want the one granted", got)
+	}
+
+	// A request that is gone, or spent, is None.
+	for _, gone := range []string{"gone", spent} {
+		if value, err := call(api_oauth_grant, gone, "f1", ""); err != nil || value != sl.None {
+			t.Errorf("THE POINT: granting a request that is gone: %v %v", value, err)
 		}
 	}
 }

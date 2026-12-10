@@ -57,7 +57,7 @@ func TestHandleReserveLimitHoldsAtOnce(t *testing.T) {
 	for i := 0; i < 16; i++ {
 		name := fmt.Sprintf("name%d", i)
 		reservations = append(reservations, func() error {
-			_, err := handle_reserve(alice, "", name, "handle")
+			_, err := handle_reserve(alice, "example.com", name, "handle")
 			return err
 		})
 	}
@@ -86,8 +86,8 @@ func TestHandleReserveSameNameAtOnce(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		name := fmt.Sprintf("shared%d", i)
 		errors := handles_at_once([]func() error{
-			func() error { _, err := handle_reserve(alice, "", name, "handle"); return err },
-			func() error { _, err := handle_reserve(root, "", name, "handle"); return err },
+			func() error { _, err := handle_reserve(alice, "example.com", name, "handle"); return err },
+			func() error { _, err := handle_reserve(root, "example.com", name, "handle"); return err },
 		})
 		won := 0
 		for _, err := range errors {

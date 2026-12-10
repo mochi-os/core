@@ -134,6 +134,11 @@ func TestMatrixRelayStandinKept(t *testing.T) {
 	thread, _ := matrix_bridge_env(t, alice)
 	fn := sl.NewBuiltin("test", nil)
 	administrator := user_by_uid("u-root")
+	// The other user relays on the domain of their own hosted Matrix
+	// account, no domain being the server's own.
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.com', 'root', 'u-root', 'handle', 1)")
+	db_user(administrator, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m2', 'matrix', 'Root', '@root:example.com', ?, 1, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "root", "domain": "example.com"}))
+	actor_register(administrator, "m2", "matrix", "example.com", "root")
 	other := linked_thread(administrator)
 	if app, _ := other.Local("app").(*App); app != nil {
 		permission_grant(administrator, app.id, "bridge/write")

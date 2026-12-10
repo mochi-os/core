@@ -543,10 +543,28 @@ func service_call_as_server(target_user_uid string, service string, function str
 	return err
 }
 
+// app_call_domain is the key under which a caller acting for something on a
+// domain - an account, a topic, a page - passes that domain to
+// app_call_as_server (app_call_on), so the function's mochi.server.url()
+// answers on it (thread_served_host). It is never handed to the function, and
+// no keyword can be spelled so.
+const app_call_domain = "\x00domain"
+
+// app_call_on adds the domain a call is made for to its arguments
+// (app_call_domain); an empty one adds nothing.
+func app_call_on(domain string, args Map) Map {
+	if domain != "" {
+		args[app_call_domain] = domain
+	}
+	return args
+}
+
 // app_call_as_server invokes one of an app's functions as the server, in the
 // user's own app context, and returns the decoded result. No permission is
 // checked: the server is not an app asking for the user's data, it is the
 // user's own request arriving by another protocol, as the DAV routes are.
+// The domain the call is made for (app_call_on) is the thread's, not an
+// argument.
 func app_call_as_server(user *User, a *App, function string, args Map) (any, error) {
 	av := a.active(user)
 	if av == nil {
@@ -567,6 +585,9 @@ func app_call_as_server(user *User, a *App, function string, args Map) (any, err
 	s.set("user", user)
 	s.set("owner", user)
 	s.set("depth", 1)
+	if domain, ok := args[app_call_domain].(string); ok {
+		s.set("domain", domain)
+	}
 
 	var call_args sl.Tuple
 	if av.Architecture.Version >= 3 {
@@ -578,6 +599,9 @@ func app_call_as_server(user *User, a *App, function string, args Map) (any, err
 
 	kwargs := make([]sl.Tuple, 0, len(args))
 	for k, v := range args {
+		if k == app_call_domain {
+			continue
+		}
 		kwargs = append(kwargs, sl.Tuple{sl.String(k), sl_encode(v)})
 	}
 

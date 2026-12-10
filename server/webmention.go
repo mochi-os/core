@@ -107,7 +107,7 @@ func webmention_here(value string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return host != "" && (host == server_domain() || domain_served(host))
+	return host != "" && domain_served(host)
 }
 
 // webmention_accept takes a mention for an entity's page: refused where the
@@ -280,7 +280,7 @@ func webmention_check(row map[string]any) bool {
 			}
 		}
 	}
-	if _, err := webmention_caller(user, a, "webmention/receive", mention); err != nil {
+	if _, err := webmention_caller(user, a, "webmention/receive", app_call_on(activitypub_host_of(target), mention)); err != nil {
 		info("Webmention from %s to %s not taken: %v", source, target, err)
 	}
 	return false
@@ -708,8 +708,9 @@ var api_webmention = sls.FromStringDict(sl.String("mochi.webmention"), sl.String
 
 // mochi.webmention.endpoint(entity) -> string: The endpoint an entity of the
 // user's names on its pages, where mentions of them are taken and, once
-// checked, handed to the app's webmention/receive function; "" where the
-// server has no public address or the entity is not the user's
+// checked, handed to the app's webmention/receive function, on the public
+// address mochi.server.url() gives; "" where there is none or the entity is
+// not the user's
 func api_webmention_endpoint(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var id string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "entity", &id); err != nil {
@@ -722,7 +723,7 @@ func api_webmention_endpoint(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	if !websub_declares(user, a, "webmention/receive") {
 		return sl_error(fn, "the app declares no webmention/receive function")
 	}
-	base := server_public_url()
+	base := server_public_url(thread_served_host(t))
 	if !networks_development || base == "" {
 		return sl.String(""), nil
 	}

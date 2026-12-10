@@ -71,15 +71,15 @@ func fallback_enabled() bool {
 }
 
 // web_https_enabled reports whether the web server serves HTTPS with the
-// configured ports and domains: whether web_endpoints, the rule web_start
-// opens its sockets by, calls for a secure one. This is the signal that a
-// usable certificate exists for the WSS half to share.
+// configured ports: whether web_endpoints, the rule web_start opens its
+// sockets by, calls for a secure one. This is the signal that a usable
+// certificate exists for the WSS half to share.
 func web_https_enabled() bool {
 	ports := ini_ints_commas("web", "ports")
 	if len(ports) == 0 {
 		ports = []int{ini_int("web", "port", 80)}
 	}
-	for _, endpoint := range web_endpoints("", ports, len(domain_list()) > 0) {
+	for _, endpoint := range web_endpoints("", ports) {
 		if endpoint.kind == web_secure {
 			return true
 		}

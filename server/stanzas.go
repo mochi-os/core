@@ -141,35 +141,41 @@ func xmpp_unavailable() string {
 var xmpp_listen_retry = time.Minute
 
 // xmpp_listen_manager opens each listener, trying those it could not open
-// again each minute until all are open.
+// again each minute until all are open. Each pass is guarded, as are the
+// listeners' goroutines and each stream's: nothing above them would recover a
+// panic, which would end the server; a pass that panics is tried again.
 func xmpp_listen_manager() {
 	open := map[string]bool{}
 	for {
-		var closed []string
-		names := make([]string, 0, len(xmpp_ports))
-		for name := range xmpp_ports {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			port := xmpp_ports[name]
-			if open[name] || port <= 0 {
-				continue
+		all := false
+		guard("XMPP listeners", nil, func() {
+			var closed []string
+			names := make([]string, 0, len(xmpp_ports))
+			for name := range xmpp_ports {
+				names = append(names, name)
 			}
-			listener, err := net.Listen("tcp", net.JoinHostPort(xmpp_listen_address, strconv.Itoa(port)))
-			if err != nil {
-				closed = append(closed, name)
-				info("XMPP %s listener on port %d not opened: %v", name, port, err)
-				continue
+			sort.Strings(names)
+			for _, name := range names {
+				port := xmpp_ports[name]
+				if open[name] || port <= 0 {
+					continue
+				}
+				listener, err := net.Listen("tcp", net.JoinHostPort(xmpp_listen_address, strconv.Itoa(port)))
+				if err != nil {
+					closed = append(closed, name)
+					info("XMPP %s listener on port %d not opened: %v", name, port, err)
+					continue
+				}
+				open[name] = true
+				info("XMPP %s listener on port %d", name, port)
+				go xmpp_accept(listener, name)
 			}
-			open[name] = true
-			info("XMPP %s listener on port %d", name, port)
-			go xmpp_accept(listener, name)
-		}
-		xmpp_closed_lock.Lock()
-		xmpp_closed = closed
-		xmpp_closed_lock.Unlock()
-		if len(closed) == 0 {
+			xmpp_closed_lock.Lock()
+			xmpp_closed = closed
+			xmpp_closed_lock.Unlock()
+			all = len(closed) == 0
+		})
+		if all {
 			return
 		}
 		time.Sleep(xmpp_listen_retry)
@@ -178,7 +184,9 @@ func xmpp_listen_manager() {
 
 // xmpp_accept takes the connections to a listener, each in its own goroutine.
 // While XMPP is off they are closed as they come, as is one from an address
-// with as many streams not yet signed in as it may have.
+// with as many streams not yet signed in as it may have. Each is taken
+// guarded, a connection whose taking panics closed, and each stream is served
+// guarded, its connection closed and its place given up as it unwinds.
 func xmpp_accept(listener net.Listener, name string) {
 	for {
 		conn, err := listener.Accept()
@@ -189,29 +197,40 @@ func xmpp_accept(listener net.Listener, name string) {
 			time.Sleep(time.Second)
 			continue
 		}
-		if !network_enabled("xmpp") {
-			conn.Close()
-			continue
-		}
-		address, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
-		pool := xmpp_unproven_clients
-		if name == "server" {
-			pool = xmpp_unproven_servers
-		}
-		admission := xmpp_admit(address, pool)
-		if admission == nil {
-			conn.Close()
-			continue
-		}
-		admission.closing(func() { conn.Close() })
-		switch name {
-		case "client":
-			xmpp_running.Go(func() { xmpp_client_serve(conn, false, admission) })
-		case "direct":
-			xmpp_running.Go(func() { xmpp_client_serve(tls.Server(conn, xmpp_tls_config("")), true, admission) })
-		case "server":
-			xmpp_running.Go(func() { xmpp_server_serve(conn, admission) })
-		}
+		guard("XMPP connection", func() { conn.Close() }, func() { xmpp_connected(conn, name) })
+	}
+}
+
+// xmpp_connected takes a connection to a listener (xmpp_accept).
+func xmpp_connected(conn net.Conn, name string) {
+	if !network_enabled("xmpp") {
+		conn.Close()
+		return
+	}
+	address, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+	pool := xmpp_unproven_clients
+	if name == "server" {
+		pool = xmpp_unproven_servers
+	}
+	admission := xmpp_admit(address, pool)
+	if admission == nil {
+		conn.Close()
+		return
+	}
+	admission.closing(func() { conn.Close() })
+	switch name {
+	case "client":
+		xmpp_running.Go(func() {
+			guard("XMPP client stream", nil, func() { xmpp_client_serve(conn, false, admission) })
+		})
+	case "direct":
+		xmpp_running.Go(func() {
+			guard("XMPP client stream", nil, func() { xmpp_client_serve(tls.Server(conn, xmpp_tls_config("")), true, admission) })
+		})
+	case "server":
+		xmpp_running.Go(func() {
+			guard("XMPP server stream", nil, func() { xmpp_server_serve(conn, admission) })
+		})
 	}
 }
 
@@ -1083,7 +1102,10 @@ func xmpp_client_negotiate(x xmpp_stream, ip string, secure bool, starttls func(
 				return
 			}
 			x.deadline(time.Time{})
-			xmpp_client_run(r, x)
+			// A stanza whose handling panics ends the client's resource, its
+			// stream told the server failed, rather than leaving it bound to
+			// a stream no one reads.
+			guard("XMPP client", func() { r.end("internal-server-error") }, func() { xmpp_client_run(r, x) })
 			return
 		}
 	}

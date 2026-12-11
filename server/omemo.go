@@ -720,19 +720,23 @@ func (d *omemo_device) heard(ctx context.Context, person jid.JID, node string, p
 		d.list_touch(person, version)
 		d.listing.Unlock()
 		encryption_running.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
-			defer cancel()
-			if devices, err := d.listed(ctx, person, version, true); err == nil {
-				d.relist(ctx, person, version, devices)
-			}
+			guard("OMEMO list", nil, func() {
+				ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
+				defer cancel()
+				if devices, err := d.listed(ctx, person, version, true); err == nil {
+					d.relist(ctx, person, version, devices)
+				}
+			})
 		})
 		return
 	}
 	d.list_keep(person, version, devices)
 	encryption_running.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
-		defer cancel()
-		d.relist(ctx, person, version, devices)
+		guard("OMEMO list", nil, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
+			defer cancel()
+			d.relist(ctx, person, version, devices)
+		})
 	})
 }
 
@@ -846,9 +850,12 @@ func (d *omemo_device) presented(person jid.JID, id uint32, key []byte) {
 }
 
 // tell hands the apps events of the device's, away from whatever is under
-// way.
+// way. Each goroutine of a device's own is guarded, as nothing above it would
+// recover a panic, which would end the server.
 func (d *omemo_device) tell(events []map[string]any) {
-	encryption_running.Go(func() { linked_inbound(d.user, d.account, "xmpp", events) })
+	encryption_running.Go(func() {
+		guard("OMEMO telling", nil, func() { linked_inbound(d.user, d.account, "xmpp", events) })
+	})
 }
 
 // trust records the user's word on a device of someone's. A distrust is on
@@ -1411,9 +1418,11 @@ func (d *omemo_device) open(a omemo_arrival, latest *omemo_element, original *om
 	// sending its key exchange; the one-time pre-key it used is replaced.
 	if answer != nil {
 		encryption_running.Go(func() {
-			ctx := context.Background()
-			d.replenish(ctx)
-			d.answer(ctx, *answer)
+			guard("OMEMO answer", nil, func() {
+				ctx := context.Background()
+				d.replenish(ctx)
+				d.answer(ctx, *answer)
+			})
 		})
 	}
 	return opened, nil
@@ -1865,10 +1874,12 @@ func omemo_read(user *User, account string, m *xmpp_message, sender jid.JID, roo
 		}
 		// A device not in their lists is news of the lists changed.
 		encryption_running.Go(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
-			defer cancel()
-			d.listed(ctx, sender.Bare(), omemo_current, true)
-			d.listed(ctx, sender.Bare(), omemo_legacy, true)
+			guard("OMEMO lists", nil, func() {
+				ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
+				defer cancel()
+				d.listed(ctx, sender.Bare(), omemo_current, true)
+				d.listed(ctx, sender.Bare(), omemo_legacy, true)
+			})
 		})
 		return
 	}
@@ -1929,11 +1940,13 @@ func omemo_start(user *User, account string) {
 		return
 	}
 	encryption_running.Go(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*xmpp_query_timeout)
-		defer cancel()
-		if err := d.announce(ctx, false); err != nil {
-			debug("OMEMO %s: device not published: %v", d.address, err)
-		}
+		guard("OMEMO announce", nil, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*xmpp_query_timeout)
+			defer cancel()
+			if err := d.announce(ctx, false); err != nil {
+				debug("OMEMO %s: device not published: %v", d.address, err)
+			}
+		})
 	})
 }
 

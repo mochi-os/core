@@ -2242,15 +2242,20 @@ func linked_run(ctx context.Context, l *linked, s *linked_session) {
 			return
 		}
 		started := time.Now()
+		// A session whose running panics has failed, and is run again after
+		// the wait a failure brings: nothing above it would recover the
+		// panic, which would end the server.
 		var err error
-		switch fresh.kind {
-		case "xmpp":
-			err = xmpp_run(ctx, fresh, s)
-		case "matrix":
-			err = matrix_run(ctx, fresh, s)
-		case "mastodon":
-			err = mastodon_run(ctx, fresh, s)
-		}
+		guard("linked session", func() { err = fmt.Errorf("the session failed") }, func() {
+			switch fresh.kind {
+			case "xmpp":
+				err = xmpp_run(ctx, fresh, s)
+			case "matrix":
+				err = matrix_run(ctx, fresh, s)
+			case "mastodon":
+				err = mastodon_run(ctx, fresh, s)
+			}
+		})
 		s.connected.Store(false)
 		if ctx.Err() != nil {
 			return

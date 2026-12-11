@@ -516,10 +516,14 @@ func xmpp_bosh_start(c *gin.Context, b *xmpp_bosh_body, rid int64) {
 		attrs["lang"] = lang
 	}
 	session.inbound <- xmpp_bosh_item{attrs: attrs}
+	// The session's stream is served guarded: one whose serving panics is
+	// ended, the server's failure its condition.
 	xmpp_running.Go(func() {
 		defer admission.release()
-		xmpp_client_negotiate(session, ip, true, nil, admission)
-		session.finish("", io.EOF)
+		guard("XMPP BOSH session", func() { session.finish("internal-server-error", io.EOF) }, func() {
+			xmpp_client_negotiate(session, ip, true, nil, admission)
+			session.finish("", io.EOF)
+		})
 	})
 	session.hold_request(c, rid)
 }

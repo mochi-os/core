@@ -632,23 +632,29 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 	defer stop()
 	defer close(done)
 	// A session stopped closes its stream, and Serve returns as the other side
-	// closes its own; the loop below then closes the connection.
-	go func() {
+	// closes its own; the loop below then closes the connection. What runs
+	// on goroutines of the session's own is guarded, as nothing above it
+	// would recover a panic, which would end the server: a panic in the
+	// handling, the delivery or what follows signing in ends the session
+	// instead, to be run again.
+	go guard("XMPP session end", nil, func() {
 		select {
 		case <-ctx.Done():
 			xmpp_end(session)
 		case <-done:
 		}
-	}()
-	started.Go(func() { c.deliver(done) })
+	})
+	started.Go(func() {
+		guard("XMPP session delivery", func() { xmpp_close(session) }, func() { c.deliver(done) })
+	})
 	defer c.stop()
 	// The app hears that the session began and says whether the user's
 	// presence is shared before any is sent.
 	linked_inbound(l.user, l.id, "xmpp", []map[string]any{{"kind": "session"}})
 	served := make(chan error, 1)
-	go func() {
+	go guard("XMPP session", func() { served <- fmt.Errorf("the session failed") }, func() {
 		served <- session.Serve(xmpp.HandlerFunc(c.handle))
-	}()
+	})
 	if err := c.announce(ctx, true); err != nil {
 		xmpp_close(session)
 		return err
@@ -657,7 +663,9 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 	defer s.client.Store(nil)
 	s.connected.Store(true)
 	s.outage.Store(nil)
-	started.Go(func() { c.begin(running) })
+	started.Go(func() {
+		guard("XMPP session start", func() { xmpp_close(session) }, func() { c.begin(running) })
+	})
 	for {
 		select {
 		case err := <-served:
@@ -1148,19 +1156,27 @@ func invitations_rename(account string, rooms []jid.JID, named func(ctx context.
 			xmpp_names_lock.Unlock()
 			continue
 		}
+		// Guarded: a room whose asking panics is forgotten, to be asked again.
 		xmpp_running.Go(func() {
 			defer func() { <-xmpp_naming }()
-			ctx, cancel := context.WithTimeout(context.Background(), xmpp_naming_timeout)
-			defer cancel()
-			name := strings.TrimSpace(named(ctx, room))
-			xmpp_names_lock.Lock()
-			if _, found := xmpp_names[key]; found {
-				xmpp_names[key] = xmpp_asked{name: name, asked: now()}
+			forget := func() {
+				xmpp_names_lock.Lock()
+				delete(xmpp_names, key)
+				xmpp_names_lock.Unlock()
 			}
-			xmpp_names_lock.Unlock()
-			if name != "" && name != room.Localpart() {
-				tell([]map[string]any{{"kind": "named", "conversation": "xmpp:" + room.String(), "name": name}})
-			}
+			guard("XMPP room name", forget, func() {
+				ctx, cancel := context.WithTimeout(context.Background(), xmpp_naming_timeout)
+				defer cancel()
+				name := strings.TrimSpace(named(ctx, room))
+				xmpp_names_lock.Lock()
+				if _, found := xmpp_names[key]; found {
+					xmpp_names[key] = xmpp_asked{name: name, asked: now()}
+				}
+				xmpp_names_lock.Unlock()
+				if name != "" && name != room.Localpart() {
+					tell([]map[string]any{{"kind": "named", "conversation": "xmpp:" + room.String(), "name": name}})
+				}
+			})
 		})
 	}
 }

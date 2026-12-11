@@ -545,9 +545,10 @@ func account_hosted_gone(user *User, row map[string]any) error {
 // sessions leave the rooms they are in; each room on another server it is
 // known to be in is asked to drop its affiliation, and it is no longer of
 // any room here (conferences_gone); the files its clients uploaded go; its
-// rows in the user's networks.db go; its actor is marked gone; and last,
-// what was kept of its presence goes (xmpp_presence_forget), even for an
-// account on no handle its user holds.
+// rows in the user's networks.db go, and the ends of rooms it is owed
+// (xmpp_room_owe); its actor is marked gone; and last, what was kept of its
+// presence goes (xmpp_presence_forget), even for an account on no handle its
+// user holds.
 func xmpp_account_gone(user *User, row map[string]any) {
 	defer xmpp_presence_forget(row_string(row, "id"))
 	a := xmpp_hosted_of(user, row)
@@ -582,6 +583,10 @@ func xmpp_account_gone(user *User, row map[string]any) {
 	db.exec("delete from pushes where account=?", a.id)
 	db.exec("delete from nodes where account=?", a.id)
 	db.exec("delete from items where account=?", a.id)
+	owed := db_user(user, "user")
+	defer owed.close()
+	prefix := xmpp_owed_prefix(a)
+	owed.exec("delete from settings where substr(key, 1, length(?))=?", prefix, prefix)
 	// An XMPP account has no key for its tombstone to keep.
 	actor_tombstone(user, a.id, "")
 }

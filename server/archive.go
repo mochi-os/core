@@ -347,7 +347,8 @@ func xmpp_item_id(id string) (string, int) {
 // xmpp_archive_iq answers a client's query of its account's archive: the
 // form, or the messages a page holds, each sent to the client before the
 // answer saying whether the page is the last. Chat is asked off the client's
-// stream, so the stream is read meanwhile.
+// stream, so the stream is read meanwhile; guarded, a query whose answering
+// panics is answered that the server failed.
 func xmpp_archive_iq(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) *xmpp_stanza {
 	if s.get("type") == "get" {
 		return xmpp_archive_form(s)
@@ -356,21 +357,27 @@ func xmpp_archive_iq(a *xmpp_account, r *xmpp_resource, s *xmpp_stanza) *xmpp_st
 	if !ok {
 		return xmpp_failure(s, "bad-request", "modify", "")
 	}
-	xmpp_running.Add(1)
-	go func() {
-		defer xmpp_running.Done()
-		items, complete, found := xmpp_archive_answer(a, q)
-		var reply *xmpp_stanza
-		if !found {
-			reply = xmpp_failure(s, "item-not-found", "cancel", "")
-		} else {
-			for _, item := range items {
-				r.send(xmpp_make("message", `<result xmlns="`+xmpp_ns_archive+`" queryid="`+xmpp_escape(q.id)+`" id="`+xmpp_escape(item.archive)+`"><forwarded xmlns="`+xmpp_ns_forward+`"><delay xmlns="`+xmpp_ns_delay+`" stamp="`+time.Unix(item.created, 0).UTC().Format(time.RFC3339)+`"/>`+item.text+`</forwarded></result>`, "from", a.address.String(), "to", r.full.String()).text(xmpp_ns_client))
-			}
-			reply = xmpp_result(s, xmpp_archive_fin(items, complete))
+	answer := func(reply *xmpp_stanza) {
+		if reply == nil {
+			return
 		}
 		reply.set("to", r.full.String())
 		r.send(reply.text(xmpp_ns_client))
+	}
+	xmpp_running.Add(1)
+	go func() {
+		defer xmpp_running.Done()
+		guard("XMPP archive query", func() { answer(xmpp_failure(s, "internal-server-error", "wait", "")) }, func() {
+			items, complete, found := xmpp_archive_answer(a, q)
+			if !found {
+				answer(xmpp_failure(s, "item-not-found", "cancel", ""))
+				return
+			}
+			for _, item := range items {
+				r.send(xmpp_make("message", `<result xmlns="`+xmpp_ns_archive+`" queryid="`+xmpp_escape(q.id)+`" id="`+xmpp_escape(item.archive)+`"><forwarded xmlns="`+xmpp_ns_forward+`"><delay xmlns="`+xmpp_ns_delay+`" stamp="`+time.Unix(item.created, 0).UTC().Format(time.RFC3339)+`"/>`+item.text+`</forwarded></result>`, "from", a.address.String(), "to", r.full.String()).text(xmpp_ns_client))
+			}
+			answer(xmpp_result(s, xmpp_archive_fin(items, complete)))
+		})
 	}()
 	return nil
 }

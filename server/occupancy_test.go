@@ -6,7 +6,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net"
 	"runtime"
 	"strconv"
 	"strings"
@@ -357,11 +359,11 @@ func TestXMPPHostedRoomGoneWhileAway(t *testing.T) {
 // account keeps, whether or not Mochi's own sessions were in it to hear the
 // end - the room having forgotten them - chat told it was left, once, also
 // where they were in it and heard the end too. A quiet user's - closing their
-// account, or suspended - stays kept, their client sent nothing and chat told
-// nothing meanwhile, and goes as they return: joining it again is refused,
-// and chat is told then, once, the room not made anew. An available client
-// is told of the bookmark withdrawn. Another account keeps what it keeps of
-// other rooms, and is told nothing.
+// account, or suspended - goes too, their client sent nothing and chat told
+// nothing meanwhile, the end kept for them; chat is told as they return,
+// once, the room not made anew, and the end kept no longer. An available
+// client is told of the bookmark withdrawn. Another account keeps what it
+// keeps of other rooms, and is told nothing.
 func TestXMPPHostedRoomEnded(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	env.apps(t)
@@ -429,12 +431,20 @@ func TestXMPPHostedRoomEnded(t *testing.T) {
 		}
 	}
 
-	// A quiet user's room loses its bookmark at once and stays kept, chat
-	// told nothing, until they return.
+	// The end of a room kept for a quiet user, to tell chat as they return.
+	owed := func(room string) bool {
+		found, _ := db_user_brief(env.alice, "user").exists("select 1 from settings where key=?", "xmpp/ended/x1/"+room)
+		return found
+	}
+	// A quiet user's room loses its bookmark and its keeping at once, chat
+	// told nothing until they return.
 	kept := func(what string, room string) {
 		t.Helper()
-		if xmpp_joined_of(a, room) == nil || bookmarked(env.alice, "x1", room) {
-			t.Errorf("THE POINT: %s: the room that ended kept %v (want kept), or bookmarked %v (want not)", what, xmpp_joined_of(a, room) != nil, bookmarked(env.alice, "x1", room))
+		if xmpp_joined_of(a, room) != nil || bookmarked(env.alice, "x1", room) {
+			t.Errorf("THE POINT: %s: the room that ended kept %v, or bookmarked %v", what, xmpp_joined_of(a, room) != nil, bookmarked(env.alice, "x1", room))
+		}
+		if !owed(room) {
+			t.Errorf("THE POINT: %s: the room's end not kept to tell chat as the user returns", what)
 		}
 		time.Sleep(300 * time.Millisecond)
 		if n := lefts("x1", room); n != 0 {
@@ -443,10 +453,13 @@ func TestXMPPHostedRoomEnded(t *testing.T) {
 	}
 	returned := func(what string, room string) {
 		t.Helper()
-		wait(t, "THE POINT: "+what+": the room let go and chat told", func() bool { return xmpp_joined_of(a, room) == nil && lefts("x1", room) > 0 })
+		wait(t, "THE POINT: "+what+": chat told the room was left", func() bool { return lefts("x1", room) > 0 })
 		time.Sleep(300 * time.Millisecond)
 		if n := lefts("x1", room); n != 1 {
 			t.Errorf("THE POINT: %s: chat told the room was left %d times, want once", what, n)
+		}
+		if owed(room) {
+			t.Errorf("THE POINT: %s: the room's end still kept once told", what)
 		}
 		if conference_of(room) != nil {
 			t.Errorf("THE POINT: %s: the room that ended made anew", what)
@@ -644,7 +657,7 @@ func TestXMPPHostedRoomEndedBeforeItsPass(t *testing.T) {
 		conference_ended_lock.Lock()
 		conference_ending = false
 		conference_ended_lock.Unlock()
-		conference_release("other@rooms.example.com")
+		conference_release("other@rooms.example.com", &conference_end{addresses: map[string]bool{}})
 		conference_endings.Wait()
 	}
 	t.Cleanup(func() {
@@ -662,7 +675,7 @@ func TestXMPPHostedRoomEndedBeforeItsPass(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond)
 	conference_ended_lock.Lock()
-	waiting := conference_ended[room]
+	waiting := conference_ended[room] != nil
 	conference_ended_lock.Unlock()
 	if !waiting {
 		t.Error("CONTROL: the room's accounts were let go of before the cancel")
@@ -677,20 +690,25 @@ func TestXMPPHostedRoomEndedBeforeItsPass(t *testing.T) {
 // ended before it is configured - its making cancelled or the room destroyed -
 // leaves every other account's joins and bookmarks of the address as they
 // were, as none but its owner can have joined it. One ended once configured
-// lets them go, a bookmark spelt in capitals beyond ASCII among them. The
-// rooms ended are let go of in turn by one goroutine: a
-// room ended while it is at work waits for it, starting none of its own.
+// lets go of it only the accounts that were of it: one that kept and
+// bookmarked the address before it was made, never in it, keeps both, as
+// does one its owner made a member of it, which needs no word from them; one
+// made its owner while it was locked who then joined it, Mochi's own
+// sessions keeping it from before it was made, lets them go, the room having
+// forgotten them, a bookmark spelt in capitals beyond ASCII among them. The
+// rooms ended are let go of in turn by one goroutine: a room ended while it
+// is at work waits for it, starting none of its own.
 func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	env.apps(t)
 	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
-	ghost, spectre, haunt, wraith := "ghost@rooms.example.com", "spectre@rooms.example.com", "équipe@rooms.example.com", "wraith@rooms.example.com"
+	ghost, spectre, haunt, spirit, phantom, wraith := "ghost@rooms.example.com", "spectre@rooms.example.com", "équipe@rooms.example.com", "spirit@rooms.example.com", "fantôme@rooms.example.com", "wraith@rooms.example.com"
 	bob := db_user_brief(env.bob, "networks")
 	b := &xmpp_account{user: env.bob, id: "x2", address: mustjid("bob@example.com")}
-	// Bob's client bookmarked one room with its letters in capitals, beyond
-	// ASCII too.
-	spelt := map[string]string{ghost: ghost, spectre: spectre, haunt: "ÉQUIPE@Rooms.example.com", wraith: wraith}
-	for _, room := range []string{ghost, spectre, haunt, wraith} {
+	// Bob's client bookmarked two rooms with their letters in capitals,
+	// beyond ASCII too.
+	spelt := map[string]string{ghost: ghost, spectre: spectre, haunt: "ÉQUIPE@Rooms.example.com", spirit: spirit, phantom: "FANTÔME@Rooms.example.com", wraith: wraith}
+	for _, room := range []string{ghost, spectre, haunt, spirit, phantom, wraith} {
 		bob.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x2', 'bob@example.com', ?, 'bob', '', 0, 1)", room)
 		bob.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", xmpp_ns_bookmarks, spelt[room])
 	}
@@ -731,26 +749,71 @@ func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
 		t.Error("THE POINT: chat told rooms ended before they were configured were left")
 	}
 
+	// Someone else made a room at an address bob kept and bookmarked, and
+	// ended it once configured: bob was never of it, and keeps both.
+	open(haunt)
+	xmpp_configure(t, client, haunt, "c1", "muc#roomconfig_persistentroom", "1")
+	owned(haunt, "o3", `<destroy/>`)
+	conference_endings.Wait()
+	if conference_of(haunt) != nil {
+		t.Fatalf("CONTROL: %s not ended", haunt)
+	}
+	if !kept(haunt) {
+		t.Error("THE POINT: a room someone else made at an address bob kept, and ended, let bob go of it, though he was never of it")
+	}
+	if occupancy_test_left(env, haunt) {
+		t.Error("THE POINT: chat told a room bob was never of was left")
+	}
+
+	// Its owner made bob a member while it was locked, and ended it once
+	// configured: bob never joined it, and keeps both.
+	open(spirit)
+	xmpp_affiliate(t, client, spirit, "a0", `<item affiliation="member" jid="bob@example.com"/>`)
+	xmpp_configure(t, client, spirit, "c0", "muc#roomconfig_persistentroom", "1")
+	owned(spirit, "o0", `<destroy/>`)
+	conference_endings.Wait()
+	if conference_of(spirit) != nil {
+		t.Fatalf("CONTROL: %s not ended", spirit)
+	}
+	if !kept(spirit) {
+		t.Error("THE POINT: a room whose owner made bob a member, and ended, let bob go of it, though he never joined it")
+	}
+
 	// A room ended once configured, while the rooms ended before it are being
-	// let go of, waits its turn.
+	// let go of, waits its turn; bob, made its owner while it was locked, who
+	// then joined it, was of it, and is let go of it then, though the room
+	// forgot him.
+	ending := func() *conference_end { return &conference_end{addresses: map[string]bool{"bob@example.com": true}} }
 	released := false
 	t.Cleanup(func() {
 		if !released {
 			conference_ended_lock.Lock()
 			conference_ending = false
 			conference_ended_lock.Unlock()
-			conference_release(wraith)
+			conference_release(wraith, ending())
 			conference_endings.Wait()
 		}
 	})
 	conference_ended_lock.Lock()
 	conference_ending = true
 	conference_ended_lock.Unlock()
-	open(haunt)
-	xmpp_configure(t, client, haunt, "c1", "muc#roomconfig_persistentroom", "1")
-	owned(haunt, "o3", `<destroy/>`)
+	open(phantom)
+	xmpp_affiliate(t, client, phantom, "a1", `<item affiliation="owner" jid="bob@example.com"/>`)
+	xmpp_configure(t, client, phantom, "c2", "muc#roomconfig_persistentroom", "1")
+	if err := xmpp_room_rejoin(b, xmpp_joined_of(b, phantom)); err != nil {
+		t.Fatalf("CONTROL: bob's own sessions joining %s: %v", phantom, err)
+	}
+	c := conference_of(phantom)
+	c.lock.Lock()
+	_, joined := c.occupants["bob"]
+	delete(c.occupants, "bob")
+	c.lock.Unlock()
+	if !joined {
+		t.Fatalf("CONTROL: bob's own sessions not in %s", phantom)
+	}
+	owned(phantom, "o4", `<destroy/>`)
 	time.Sleep(300 * time.Millisecond)
-	if !kept(haunt) {
+	if !kept(phantom) {
 		t.Error("THE POINT: a room ended while others were being let go of was let go of beside them")
 	}
 	conference_ended_lock.Lock()
@@ -760,12 +823,250 @@ func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
 	if waiting != 1 {
 		t.Errorf("THE POINT: %d rooms wait their turn, want the one ended", waiting)
 	}
-	conference_release(wraith)
+	conference_release(wraith, ending())
 	released = true
 	conference_endings.Wait()
-	if !gone(haunt) || !gone(wraith) {
-		t.Errorf("THE POINT: the rooms ended once configured were not let go of in turn: %v %v", gone(haunt), gone(wraith))
+	if !gone(phantom) || !gone(wraith) {
+		t.Errorf("THE POINT: the rooms ended once configured, bob of them, were not let go of in turn: %v %v", gone(phantom), gone(wraith))
 	}
+	if !kept(haunt) {
+		t.Error("THE POINT: the room bob was never of let go of later")
+	}
+}
+
+// TestXMPPHostedRoomKeptAnew: a room Mochi's own sessions kept since before
+// the room of this server's now at its address was made is kept as joined
+// when they join it again, so its end counts them among those of it; one
+// joined since that room was made, and one on another server, keep when they
+// were joined, the order they are joined again in at start.
+func TestXMPPHostedRoomKeptAnew(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	b := &xmpp_account{user: env.bob, id: "x2", address: mustjid("bob@example.com")}
+	db := db_user_brief(env.bob, "networks")
+	club, den, other := "club@rooms.example.com", "den@rooms.example.com", "other@remote.test"
+	conference_make(club, "Club", mustjid("alice@example.com"))
+	conference_make(den, "Den", mustjid("alice@example.com"))
+	made := conference_made(club)
+	if made == 0 {
+		t.Fatal("CONTROL: the room made has no time it was made")
+	}
+	joined := map[string]int64{club: 1, den: made + 1000, other: 1}
+	for room, created := range joined {
+		db.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x2', 'bob@example.com', ?, 'bob', '', 0, ?)", room, created)
+	}
+	created := func(room string) int64 {
+		row, _ := db.row("select created from joined where account='x2' and room=?", room)
+		return row_int(row, "created")
+	}
+	for room := range joined {
+		xmpp_room_keep(b, mustjid(room), "bob", "", 0)
+	}
+	if n := created(club); n < made {
+		t.Errorf("THE POINT: a room kept from before the room now at its address was made still kept as joined at %d, before it was made at %d", n, made)
+	}
+	if n := created(den); n != made+1000 {
+		t.Errorf("THE POINT: a room joined since it was made kept as joined at %d, want %d", n, made+1000)
+	}
+	if n := created(other); n != 1 {
+		t.Errorf("THE POINT: another server's room kept as joined at %d, want 1", n)
+	}
+}
+
+// TestXMPPHostedRoomEndedRemadeWhileQuiet: a room of this server's that ends
+// while its user is suspended goes at once from what Mochi's own sessions
+// keep, chat told nothing meanwhile; a room someone makes at the address
+// before the suspension is lifted is not joined as the user returns, as if it
+// were the one that ended; chat is told the room was left as they do, once,
+// and the end kept for them goes. An end kept for an account that goes goes
+// with it.
+func TestXMPPHostedRoomEndedRemadeWhileQuiet(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	room := "club@rooms.example.com"
+	owed := func(room string) bool {
+		found, _ := db_user_brief(env.alice, "user").exists("select 1 from settings where key=?", "xmpp/ended/x1/"+room)
+		return found
+	}
+	lefts := func() int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] == true {
+				n++
+			}
+		}
+		return n
+	}
+	in := func() bool {
+		c := conference_of(room)
+		if c == nil {
+			return false
+		}
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants["alice"]
+		return in
+	}
+	create := func(id string) {
+		t.Helper()
+		owner.forget()
+		owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		owner.expect(t, "the room made", `from="`+room+`/Bob"`, `code="201"`)
+		xmpp_configure(t, owner, room, id, "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+	}
+	create("c1")
+	xmpp_call(t, env.alice, api_account_room_join, sl.Tuple{sl.String("x1"), sl.String(room)})
+	if !in() || xmpp_joined_of(a, room) == nil {
+		t.Fatalf("CONTROL: alice's own sessions in the room %v, kept %v", in(), xmpp_joined_of(a, room) != nil)
+	}
+	user_suspend(env.alice.UID)
+	wait(t, "CONTROL: suspending takes Mochi's own sessions out of the room", func() bool { return !in() })
+	owner.send(`<iq xmlns="jabber:client" type="set" id="d1" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#owner"><destroy/></query></iq>`)
+	owner.expect(t, "the room ended", `id="d1"`, `type="result"`)
+	conference_endings.Wait()
+	if xmpp_joined_of(a, room) != nil {
+		t.Error("THE POINT: a suspended user's room that ended still kept, to be joined as they return")
+	}
+	if !owed(room) {
+		t.Error("THE POINT: the room's end not kept to tell chat as the user returns")
+	}
+	create("c2")
+	time.Sleep(300 * time.Millisecond)
+	if n := lefts(); n != 0 {
+		t.Errorf("THE POINT: chat told %d times while the user is suspended that the room was left", n)
+	}
+	user_activate(env.alice.UID)
+	wait(t, "THE POINT: chat told the room was left as the user returns", func() bool { return lefts() > 0 })
+	time.Sleep(300 * time.Millisecond)
+	if in() {
+		t.Error("THE POINT: the user's return joined the room someone made where the one that ended was")
+	}
+	if n := lefts(); n != 1 {
+		t.Errorf("THE POINT: chat told the room was left %d times, want once", n)
+	}
+	if owed(room) {
+		t.Error("THE POINT: the room's end still kept once told")
+	}
+
+	// An end kept for an account goes with it.
+	den := "den@rooms.example.com"
+	user_suspend(env.alice.UID)
+	xmpp_room_owe(a, den)
+	if !owed(den) {
+		t.Fatal("CONTROL: the end kept while the user is suspended")
+	}
+	xmpp_account_gone(env.alice, account_hosted_get(env.alice, "x1"))
+	if owed(den) {
+		t.Error("THE POINT: the end kept for an account that went stayed")
+	}
+}
+
+// TestXMPPBackgroundContainsAPanic: what the hosted accounts' work runs on
+// goroutines of its own - a room joined again (xmpp_room_recover), the rooms
+// returned to (xmpp_rooms_return), a client given what it should know as it
+// comes online (xmpp_arrived) - is guarded: a panic in it, as a failed
+// database's must() raises, ends that work and not the server, and what
+// waits on it is let go. An account with no user panics at its first read.
+func TestXMPPBackgroundContainsAPanic(t *testing.T) {
+	create_xmpp_server_env(t)
+	broken := &xmpp_account{id: "x-broken", address: mustjid("broken@example.com")}
+	room := "club@rooms.example.com"
+	xmpp_room_recover(broken, &xmpp_joined{room: room, nick: "broken"})
+	wait(t, "THE POINT: a rejoin that panicked let go of its hold", func() bool {
+		xmpp_joinings_lock.Lock()
+		defer xmpp_joinings_lock.Unlock()
+		return !xmpp_rejoining["x-broken "+room]
+	})
+	xmpp_rooms_return(broken)
+	xmpp_arrived(broken, nil)
+	done := make(chan struct{})
+	go func() {
+		xmpp_running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("THE POINT: work that panicked was not let go of")
+	}
+}
+
+// TestXMPPWorkContainsAPanic: the rest of what the XMPP engine runs on
+// goroutines and timers of its own is guarded too, a panic ending that work
+// and not the server, and what depends on it let go: a device's telling the
+// apps, a client's ending (still told it is over), a room's naming (asked
+// again later), a user's queue (the next piece still done), an archive query
+// (answered that the server failed) and a link to another server (failed,
+// what waited on it answered as for a server not found).
+func TestXMPPWorkContainsAPanic(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	settled := func(what string, group *sync.WaitGroup) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			group.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("THE POINT: %s that panicked was not let go of", what)
+		}
+	}
+
+	saved_inbound := linked_inbound
+	linked_inbound = func(*User, string, string, []map[string]any) { panic("told") }
+	(&omemo_device{user: env.alice, account: "x1"}).tell([]map[string]any{{"kind": "session"}})
+	settled("a device's telling", &encryption_running)
+	linked_inbound = saved_inbound
+
+	r := xmpp_resource_new(nil, "x-broken", mustjid("broken@example.com"), mustjid("broken@example.com/phone"))
+	r.end("")
+	select {
+	case <-r.done:
+	default:
+		t.Error("THE POINT: a client whose ending panicked not told it is over")
+	}
+
+	key := "x-broken|club@rooms.example.com"
+	xmpp_names_lock.Lock()
+	xmpp_names[key] = xmpp_asked{}
+	xmpp_names_lock.Unlock()
+	invitations_rename("x-broken", []jid.JID{mustjid("club@rooms.example.com")}, func(context.Context, jid.JID) string { panic("named") }, func([]map[string]any) {})
+	wait(t, "THE POINT: a room whose naming panicked forgotten, to be asked again", func() bool {
+		xmpp_names_lock.Lock()
+		defer xmpp_names_lock.Unlock()
+		_, found := xmpp_names[key]
+		return !found
+	})
+
+	ran := make(chan struct{})
+	xmpp_queue(env.alice, func() { panic("queued") })
+	xmpp_queue(env.alice, func() { close(ran) })
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Error("THE POINT: a user's queue stopped at a piece that panicked")
+	}
+
+	saved_ask := xmpp_archive_ask
+	xmpp_archive_ask = func(*xmpp_account, Map) map[string]any { panic("archive") }
+	t.Cleanup(func() { xmpp_archive_ask = saved_ask })
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	client.send(`<iq xmlns="jabber:client" type="set" id="q1"><query xmlns="urn:xmpp:mam:2" queryid="Q1"><set xmlns="http://jabber.org/protocol/rsm"><max>10</max></set></query></iq>`)
+	client.expect(t, "THE POINT: an archive query whose answering panicked answered that the server failed", `id="q1"`, `type="error"`, "internal-server-error")
+
+	saved_dial := xmpp_server_dial
+	xmpp_server_dial = func(context.Context, string) (net.Conn, error) { panic("dial") }
+	t.Cleanup(func() { xmpp_server_dial = saved_dial })
+	client.send(`<message xmlns="jabber:client" to="carol@broken.test" type="chat" id="m1"><body>Hello</body></message>`)
+	client.expect(t, "THE POINT: a message on a link whose serving panicked answered as for a server not found", `id="m1"`, `type="error"`, "remote-server-not-found")
 }
 
 // TestXMPPHostedJoinAnsweredWhileQuiet: a join the room took in as the user
@@ -1300,6 +1601,48 @@ func TestXMPPRejoinBookmarkNickAsSpelt(t *testing.T) {
 	// The room ends the join, under whichever nick it was asked.
 	link.write(`<presence xmlns="jabber:server" from="` + room + `/bobby" ` + to + ` type="error"><error type="auth"><forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
 	<-done
+}
+
+// TestXMPPBookmarksPrivate: bookmarks a client publishes with no options
+// (XEP-0402) make a node the account alone reads, which keeps each of them:
+// a contact who sees its presence is neither told of them nor given them on
+// asking. A node no
+// specification keeps private is told to them as ever, and an access a
+// publish asks for is taken.
+func TestXMPPBookmarksPrivate(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.alice, "bob@example.com")
+	fake.allow(env.bob, "alice@example.com")
+	env.both()
+	a, b := env.pair(t)
+	alice := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	room := "club@rooms.example.com"
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p1"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:bookmarks:1"><item id="`+room+`"><conference xmlns="urn:xmpp:bookmarks:1" name="Club" autojoin="false"/></item></publish></pubsub></iq>`)
+	a.expect(t, "the bookmark kept", `id="p1"`, `type="result"`)
+	if config := xmpp_node_of(alice, xmpp_ns_bookmarks); config == nil || config.access != "whitelist" {
+		t.Errorf("THE POINT: the bookmarks published with no options are read as %+v, want by the account alone", config)
+	}
+	den := "den@rooms.example.com"
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p5"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:bookmarks:1"><item id="`+den+`"><conference xmlns="urn:xmpp:bookmarks:1" name="Den" autojoin="false"/></item></publish></pubsub></iq>`)
+	a.expect(t, "the second bookmark kept", `id="p5"`, `type="result"`)
+	if n := len(xmpp_bookmarked(alice, room)) + len(xmpp_bookmarked(alice, den)); n != 2 {
+		t.Errorf("THE POINT: of two bookmarks published with no options, %d kept", n)
+	}
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p2"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:avatar:metadata"><item id="v1"><metadata xmlns="urn:xmpp:avatar:metadata"/></item></publish></pubsub></iq>`)
+	b.expect(t, "CONTROL: a contact told of a node it may read, published after the bookmark", "urn:xmpp:avatar:metadata")
+	b.silent(t, "THE POINT: a contact told of the account's bookmark", room)
+	b.send(t, `<iq xmlns="jabber:client" type="get" id="p3" to="alice@example.com"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:bookmarks:1"/></pubsub></iq>`)
+	if got := b.expect(t, "the bookmarks asked for answered", `id="p3"`); !strings.Contains(got, `type="error"`) || strings.Contains(got, room) {
+		t.Errorf("THE POINT: a contact given the account's bookmarks: %s", got)
+	}
+
+	// An access the publish asks for is taken, for a node kept private too.
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p4"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="storage:bookmarks"><item id="current"><storage xmlns="storage:bookmarks"/></item></publish><publish-options><x xmlns="jabber:x:data" type="submit"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var="pubsub#access_model"><value>presence</value></field></x></publish-options></pubsub></iq>`)
+	a.expect(t, "the storage kept", `id="p4"`, `type="result"`)
+	if config := xmpp_node_of(alice, "storage:bookmarks"); config == nil || config.access != "presence" {
+		t.Errorf("THE POINT: an access a publish asked for not taken: %+v", config)
+	}
 }
 
 // occupancy_test_remote is the remote server remote.test with a link of its

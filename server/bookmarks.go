@@ -16,6 +16,7 @@
 package main
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -34,6 +35,13 @@ const (
 	xmpp_pep_items = 1000
 	xmpp_pep_size  = 65536
 )
+
+// xmpp_pep_private are the nodes the account alone reads, and that keep as
+// many items as any node may, unless a publish asks otherwise, as their
+// specifications have them: its bookmarks, as XEP-0402 keeps them and as
+// XEP-0048 keeps them through PEP (XEP-0223), and what it has displayed of
+// each conversation (XEP-0490), an item for each room or conversation.
+var xmpp_pep_private = []string{xmpp_ns_bookmarks, "storage:bookmarks", "urn:xmpp:mds:displayed:0"}
 
 // An xmpp_node is how a node is set up: who may read it, and how many items
 // it keeps.
@@ -65,14 +73,19 @@ func xmpp_pep_options(fields map[string]string, config *xmpp_node_config) {
 }
 
 // xmpp_pep_publish keeps an item of a node, made where it is new with the
-// options given, and tells the account's clients. Only the newest items the
-// node keeps stay.
+// options given, and tells the account's clients. A node made with no
+// options asked for is read by the account's contacts and keeps one item,
+// unless it is one the account alone reads, which keeps as many as any node
+// may (xmpp_pep_private). Only the newest items the node keeps stay.
 func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string, fields map[string]string) {
 	config := xmpp_node_of(a, node)
 	db := db_user(a.user, "networks")
 	defer db.close()
 	if config == nil {
 		config = &xmpp_node_config{access: "presence", maximum: 1}
+		if slices.Contains(xmpp_pep_private, node) {
+			config = &xmpp_node_config{access: "whitelist", maximum: xmpp_pep_items}
+		}
 		xmpp_pep_options(fields, config)
 		db.exec("insert into nodes (account, node, access, maximum, created) values (?, ?, ?, ?, ?)", a.id, node, config.access, config.maximum, now())
 	} else if len(fields) > 0 {
@@ -436,9 +449,11 @@ func xmpp_bookmark_published(a *xmpp_account, item string, payload string) {
 	xmpp_running.Add(1)
 	go func() {
 		defer xmpp_running.Done()
-		if _, err := xmpp_room_seat(a, room, nicks, name, 0, false); err != nil {
-			debug("XMPP account %s: bookmarked room %s not joined: %v", a.address, room, err)
-		}
+		guard("bookmarked room", nil, func() {
+			if _, err := xmpp_room_seat(a, room, nicks, name, 0, false); err != nil {
+				debug("XMPP account %s: bookmarked room %s not joined: %v", a.address, room, err)
+			}
+		})
 	}()
 }
 

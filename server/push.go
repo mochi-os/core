@@ -742,7 +742,7 @@ func api_account_sync(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 	if user := principal_caller(t); user != nil {
 		account_sync_signal(user, kind)
 		if kind == "contacts" {
-			go xmpp_friends_changed(user)
+			go guard("XMPP friends changed", nil, func() { xmpp_friends_changed(user) })
 		}
 	}
 	return sl.None, nil

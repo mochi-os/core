@@ -4510,6 +4510,57 @@ func app_address(a *App, caller *User, domain string) string {
 	return ""
 }
 
+// service_address is the address on a domain (app_address) of the app a
+// user's service resolves to (app_for_service), which core builds a link to
+// one of the service's pages there on; empty where no app gives the service
+// or it does not answer on the domain.
+func service_address(user *User, service string, domain string) string {
+	a := app_for_service(user, service)
+	if a == nil {
+		return ""
+	}
+	return app_address(a, user, domain)
+}
+
+// app_link is where a link to a page here, written as a path from a host's
+// root as a notification or a redirect names one (/forums/<fingerprint>),
+// leads on a domain: the path as it stands where no route there takes it,
+// which a request reaches as web_path reaches an unrouted path; else the
+// address there (app_address) of the app the path's first segment names, as
+// web_path resolves an unrouted path's (web_path_app), with the rest of the
+// path after it. Empty where the link is not such a path, or a route takes
+// it and no app its first segment names answers on the domain.
+func app_link(user *User, domain string, link string) string {
+	address, err := url.Parse(link)
+	if err != nil || address.Scheme != "" || address.Host != "" || !strings.HasPrefix(address.Path, "/") {
+		return ""
+	}
+	if domain_serving(domain, &url.URL{Path: address.Path, RawPath: address.RawPath}) == nil {
+		return link
+	}
+	path, tail := link, ""
+	if i := strings.IndexAny(link, "?#"); i >= 0 {
+		path, tail = link[:i], link[i:]
+	}
+	first, rest, nested := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	segment, err := url.PathUnescape(first)
+	if err != nil {
+		return ""
+	}
+	a := web_path_app(user, segment)
+	if a == nil {
+		return ""
+	}
+	base := app_address(a, user, domain)
+	if base == "" {
+		return ""
+	}
+	if nested {
+		base += "/" + rest
+	}
+	return base + tail
+}
+
 // mochi.app.services() -> list: The services the calling app is the active
 // handler for. P2P frames route by service, not by URL path prefix - the two
 // differ for some apps (paths ["comptroller"], services ["market"]).

@@ -390,6 +390,61 @@ func TestXMPPNoticesComeFromTheAccountThatKnowsThem(t *testing.T) {
 	}
 }
 
+// TestNoticesLinkWhereTheAppAnswers: a notice's link, a path here, is made
+// absolute on the notice's domain where the app its first segment names
+// answers there: as it stands with no route, at the domain's root under a
+// route over the whole of it to the app, and left out, the notice going
+// without it, under one to another app; a path no app's keeps its form
+// where no route takes it, and a link that is no path is kept as it is.
+func TestNoticesLinkWhereTheAppAnswers(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	apps_lock.Lock()
+	apps["chatapp"] = &App{id: "chatapp", internal: &AppVersion{Paths: []string{"chat"}}}
+	apps["peopleapp"] = &App{id: "peopleapp", internal: &AppVersion{Paths: []string{"people"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "chatapp")
+		delete(apps, "peopleapp")
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	text := func(link string) string {
+		return notices_text(alice, "New message", "Hello", link, "example.com")
+	}
+	if got := text("/chat/c1?seen=1"); got != "New message\nHello\nhttps://example.com/chat/c1?seen=1" {
+		t.Errorf("with no route = %q", got)
+	}
+	if got := text("/fp-alice1/profile"); got != "New message\nHello\nhttps://example.com/fp-alice1/profile" {
+		t.Errorf("a path no app's, with no route = %q", got)
+	}
+	if got := text("https://elsewhere.example/page"); got != "New message\nHello\nhttps://elsewhere.example/page" {
+		t.Errorf("a link that is no path = %q", got)
+	}
+	if _, err := route_create("example.com", "/", "app", "chatapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := text("/chat/c1?seen=1"); got != "New message\nHello\nhttps://example.com/c1?seen=1" {
+		t.Errorf("THE POINT: under a route over the whole domain to chat = %q, want the link at the domain's root", got)
+	}
+	if got := text("/chat"); got != "New message\nHello\nhttps://example.com" {
+		t.Errorf("the app's own root under the route = %q", got)
+	}
+	if got := text("/fp-alice1/profile"); got != "New message\nHello" {
+		t.Errorf("a path no app's, under the route = %q, want no link", got)
+	}
+	if err := route_update("example.com", "/", map[string]any{"target": "peopleapp"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := text("/chat/c1?seen=1"); got != "New message\nHello" {
+		t.Errorf("THE POINT: under a route over the whole domain to another app = %q, want the notice without its link", got)
+	}
+	if got := text("/people/fp-alice1"); got != "New message\nHello\nhttps://example.com/fp-alice1" {
+		t.Errorf("CONTROL: the routed app's own link under the route = %q", got)
+	}
+}
+
 // subscription_rows is the delivery queue's rows of subscription changes for
 // a contact: each one's inbox (the side it changes), body and attempts.
 func subscription_rows(t *testing.T, address string) []map[string]any {

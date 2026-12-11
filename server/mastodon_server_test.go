@@ -878,6 +878,90 @@ func TestMastodonStatuses(t *testing.T) {
 	}
 }
 
+// TestMastodonLinksWhereTheAppAnswers: a post's hashtags, the feed it came
+// from, a hashtag a search finds and a direct message's conversation are
+// linked where the app keeping them answers on the account's domain: under
+// the app's own path with no route, at the domain's root under a route over
+// the whole of it to the app, and left out, the fields kept empty, under a
+// route to another app.
+func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	apps_lock.Lock()
+	apps["feeds1"].internal.Paths = []string{"feeds"}
+	apps["chat1"].internal.Paths = []string{"chat"}
+	apps["people1"] = &App{id: "people1", internal: &AppVersion{Paths: []string{"people"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "people1")
+		apps_lock.Unlock()
+	})
+	row, _ := db_user(alice, "user").row("select * from accounts where id='f1'")
+	s := mastodon_session_for(alice, row)
+	if s == nil {
+		t.Fatal("no session for the account")
+	}
+	lemmy := &lemmy_session{user: alice, row: row, account: "f1", handle: "alice", domain: "example.com", actor: s.actor}
+	token := mastodon_token(t, alice, "read")
+	post := map[string]any{"id": "p1", "feed": "feed1", "feed_name": "Feed", "fingerprint": "fpfeed1", "created": now(), "body": "Hello #Mochi", "format": "markdown",
+		"data": map[string]any{}, "tags": []any{map[string]any{"label": "#cats"}}, "copies": []any{}, "attachments": []any{}}
+	message := map[string]any{"id": "m1", "chat": "chat9", "member": "e-alice", "name": "Alice", "body": "Hi", "created": now(), "remote": "", "mine": true}
+	check := func(when string, feeds string, chat string) {
+		t.Helper()
+		search := ""
+		if feeds != "" {
+			search = feeds + "/search?q=%23"
+		}
+		status := mastodon_post(s, post)
+		content, _ := status["content"].(string)
+		if linked := strings.Contains(content, `href="`+search+`Mochi"`); search != "" && !linked {
+			t.Errorf("THE POINT: %s, the hashtag in the content = %s, want it linked to %sMochi", when, content, search)
+		}
+		if search == "" && strings.Contains(content, "href") {
+			t.Errorf("THE POINT: %s, the hashtag in the content = %s, want it left unlinked", when, content)
+		}
+		tags := mastodon_items(status["tags"])
+		if len(tags) != 2 || tags[0]["name"] != "mochi" || tags[0]["url"] != mastodon_tag_link(search, "Mochi") || tags[1]["name"] != "cats" || tags[1]["url"] != mastodon_tag_link(search, "cats") {
+			t.Errorf("THE POINT: %s, the status's tags = %v, want them under %q", when, tags, search)
+		}
+		page := ""
+		if feeds != "" {
+			page = feeds + "/fpfeed1"
+		}
+		if account := mastodon_map(status["account"]); account["url"] != page || account["group"] != true {
+			t.Errorf("THE POINT: %s, the feed's account url = %v, want %q", when, account["url"], page)
+		}
+		_, found := mastodon_request(t, token, "GET", "/api/v2/search?q=%23cats&type=hashtags", nil)
+		if hashtags := mastodon_items(mastodon_map(found)["hashtags"]); len(hashtags) != 1 || hashtags[0]["url"] != mastodon_tag_link(search, "cats") {
+			t.Errorf("THE POINT: %s, the hashtag a search finds = %v, want it under %q", when, hashtags, search)
+		}
+		conversation := ""
+		if chat != "" {
+			conversation = chat + "/chat9"
+		}
+		if direct := mastodon_direct_status(nil, s, message); direct["uri"] != conversation {
+			t.Errorf("THE POINT: %s, the direct status's uri = %v, want %q", when, direct["uri"], conversation)
+		}
+		if view := mastodon_map(lemmy_message_view(lemmy, message)["private_message"]); view["ap_id"] != conversation {
+			t.Errorf("THE POINT: %s, the private message's ap_id = %v, want %q", when, view["ap_id"], conversation)
+		}
+	}
+	check("with no route", "https://example.com/feeds", "https://example.com/chat")
+	if _, err := route_create("example.com", "/", "app", "feeds1", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	check("under a route over the whole domain to feeds", "https://example.com", "")
+	if err := route_update("example.com", "/", map[string]any{"target": "chat1"}); err != nil {
+		t.Fatal(err)
+	}
+	check("under a route over the whole domain to chat", "", "https://example.com")
+	if err := route_update("example.com", "/", map[string]any{"target": "people1"}); err != nil {
+		t.Fatal(err)
+	}
+	check("under a route over the whole domain to another app", "", "")
+}
+
 // TestMastodonNotifications: the notifications the feeds app accounts for -
 // a reply, a favourite, a follow - are the account's, newest first, of the
 // kinds asked, grouped for newer clients; one dismissed is gone, and a

@@ -393,6 +393,16 @@ func TestAppAddress(t *testing.T) {
 			t.Errorf("THE POINT: on %q, which the server does not serve = %q, want none", domain, got)
 		}
 	}
+	// Where the owner has switched verification off, routing serves a merely
+	// registered domain, so the app answers there as on a verified one.
+	setting_set("domains_verification", "false")
+	if got := address("unverified.example"); got != "https://unverified.example/feeds" {
+		t.Errorf("THE POINT: on an unverified domain with verification off = %q, want the app's path there", got)
+	}
+	if got := address("elsewhere.example"); got != "" {
+		t.Errorf("on a domain with no row, verification off = %q, want none", got)
+	}
+	setting_set("domains_verification", "true")
 	setting_set("oauth_public_url", "https://a.example:8443/")
 	if got := address("a.example"); got != "https://a.example:8443/feeds" {
 		t.Errorf("THE POINT: on the domain the public URL names = %q, want the public URL's", got)

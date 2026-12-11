@@ -1986,11 +1986,44 @@ func opengraph_absolute(image, scheme, host, path string) string {
 	return scheme + "://" + host + path + image
 }
 
+// web_opengraph_subject is the entity an Open Graph function describes, and the
+// account whose storage it reads, for a page that reached its app with no
+// entity. On a whole-site route (method "app") a page's path names its entity
+// in its first segment, as /<app>/<entity>/... does on the app's own path,
+// where web_path resolves it: that entity, read in its owner's storage, so the
+// page describes what the same page does there and no more. A first segment of
+// an entity's shape that names none here, or one whose owner is suspended or
+// closing, leaves nobody, as it does there. A path naming no entity reads the
+// route's owner's storage, which the route's own actions read for an
+// anonymous caller. A page reached any other way has nobody.
+func web_opengraph_subject(c *gin.Context) (*Entity, *User) {
+	if c.GetString("domain_method") != "app" {
+		return nil, nil
+	}
+	first, _, _ := strings.Cut(web_route_action(c, web_segments(c.Request.URL)), "/")
+	if e := entity_by_any(first); e != nil {
+		owner := user_owning_entity(e.ID)
+		if owner == nil {
+			return nil, nil
+		}
+		return e, owner
+	}
+	if is_entity_segment(first) {
+		return nil, nil
+	}
+	return nil, web_anonymous_owner(c.GetString("domain_owner"))
+}
+
 func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *AppAction, e *Entity, file string) bool {
-	// Get owner for database access - use entity owner if available
+	// The entity the page describes, and its owner for database access: the
+	// routed entity, or the one a whole-site route's path names
+	// (web_opengraph_subject).
+	subject := e
 	var owner *User
 	if e != nil {
 		owner = user_owning_entity(e.ID)
+	} else {
+		subject, owner = web_opengraph_subject(c)
 	}
 	user := web_auth(c)
 
@@ -2028,9 +2061,9 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 	}
 
 	// Add entity info if present
-	if e != nil {
-		params.SetKey(sl.String("entity"), sl.String(e.ID))
-		params.SetKey(sl.String("fingerprint"), sl.String(e.Fingerprint))
+	if subject != nil {
+		params.SetKey(sl.String("entity"), sl.String(subject.ID))
+		params.SetKey(sl.String("fingerprint"), sl.String(subject.Fingerprint))
 	}
 
 	// Build request URL for og:url
@@ -2108,7 +2141,9 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 		content = regexp_replace_meta(content, "og:url", url)
 	}
 
-	// Inject routing meta tags
+	// Inject routing meta tags: the routed entity's, not the subject's, as the
+	// page carries without Open Graph (web_serve_html), so its script routes the
+	// same either way.
 	content = web_inject_meta_tags(c, a, e, content)
 	content = web_mark_anonymous(content, user)
 	content = web_apply_user_document_theme(content, user)

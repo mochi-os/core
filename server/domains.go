@@ -1107,11 +1107,13 @@ func domain_certified(host string) *domain {
 	return nil
 }
 
-// domain_served says whether the server itself answers for a host: a
-// verified domain of its own, exactly or by wildcard.
+// domain_served says whether the server itself answers for a host: a domain
+// of its own, exactly or by wildcard, served as domain_match serves it -
+// verified, or merely registered where the owner has switched
+// domains_verification off.
 func domain_served(host string) bool {
 	d := domain_lookup(host)
-	return d != nil && d.Verified == 1
+	return d != nil && (d.Verified == 1 || setting_effective("domains_verification") != "true")
 }
 
 // domain_hosted says whether the server serves a host by a row of its own,

@@ -74,23 +74,28 @@ func notices_send(user *User, account string, address string, title string, body
 		room = made
 		db.exec("insert into notices (account, room, created) values (?, ?, ?) on conflict(account) do update set room=excluded.room, created=excluded.created", account, room, now())
 	}
-	if _, err := rooms_message(ctx, "notices", sender, room, "m.room.message", map[string]any{"msgtype": "m.text", "body": notices_text(title, body, link, domain)}, ""); err != nil {
+	if _, err := rooms_message(ctx, "notices", sender, room, "m.room.message", map[string]any{"msgtype": "m.text", "body": notices_text(user, title, body, link, domain)}, ""); err != nil {
 		info("Matrix notices to %s not sent: %v", address, err)
 		return false
 	}
 	return true
 }
 
-// notices_text is a notification as a message: its title, its body, and the
-// link to it, made absolute on the domain the notice comes from.
-func notices_text(title string, body string, link string, domain string) string {
+// notices_text is a notification as a message to a user: its title, its
+// body, and the link to it, a path here taken where it leads on the domain
+// the notice comes from (app_link) and made absolute there, and left out
+// where a route there sends its app's paths elsewhere.
+func notices_text(user *User, title string, body string, link string, domain string) string {
 	text := title
 	if body != "" {
 		text += "\n" + body
 	}
 	if strings.HasPrefix(link, "/") {
+		link = app_link(user, domain, link)
+	}
+	if strings.HasPrefix(link, "/") {
 		if base := server_public_url(domain); base != "" {
-			link = strings.TrimSuffix(base, "/") + link
+			link = base + link
 		} else {
 			link = ""
 		}
@@ -120,7 +125,7 @@ func notices_xmpp(user *User, address string, title string, body string, link st
 	if err != nil {
 		return false
 	}
-	s := xmpp_make("message", `<body>`+xmpp_escape(notices_text(title, body, link, domain))+`</body><nick xmlns="http://jabber.org/protocol/nick">`+notices_name+`</nick>`, "type", "chat", "id", uid())
+	s := xmpp_make("message", `<body>`+xmpp_escape(notices_text(user, title, body, link, domain))+`</body><nick xmlns="http://jabber.org/protocol/nick">`+notices_name+`</nick>`, "type", "chat", "id", uid())
 	xmpp_route(s, from, to)
 	return true
 }

@@ -1,0 +1,255 @@
+// Mochi server: a page on a domain routed whole to an app describes what the
+// same page describes on the app's own path, and no more.
+//
+// Copyright © 2026 Mochisoft OÜ
+// SPDX-License-Identifier: AGPL-3.0-only
+// This file is part of Mochi, licensed under the GNU AGPL v3 with the Mochi
+// Application Interface Exception - see license.txt and license-exception.md.
+
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+)
+
+// opengraph_route_source is the app's Starlark: a post is described to whoever
+// asks as a stranger sees it, so a private one is described to nobody, and a
+// page naming no entity reads the title of the site whose storage it is given.
+const opengraph_route_source = `
+def database_create():
+    mochi.db.execute("create table posts (id text not null primary key, feed text not null, title text not null, body text not null, public integer not null)")
+    mochi.db.execute("create table site (title text not null)")
+
+def opengraph_post(params):
+    og = {"title": "Nothing here"}
+    post = mochi.db.row("select * from posts where id=? and feed=?", params.get("post", ""), params.get("entity", ""))
+    if post and post["public"]:
+        og["title"] = post["title"]
+        og["description"] = post["body"]
+        og["type"] = "article"
+        og["entry"] = {"content": "<p>" + post["body"] + "</p>", "author": "News"}
+    return og
+
+def opengraph_site(params):
+    row = mochi.db.row("select title from site")
+    return {"title": row["title"] if row else "Nothing here"}
+`
+
+const opengraph_route_page = `<!doctype html>
+<html lang="en">
+  <head>
+    <title>Original</title>
+    <meta property="og:title" content="Original" />
+    <meta property="og:description" content="Original" />
+    <meta property="og:type" content="website" />
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+`
+
+// opengraph_route_env holds one account's feed, with a public post and a
+// private one in that account's storage, served by an app with a database at
+// /routetest/ and on site.example, a domain routed whole to the app and owned
+// by a second account, whose storage holds a site title and no posts. Returns
+// the router and the feed.
+func opengraph_route_env(t *testing.T) (*gin.Engine, *Entity) {
+	t.Helper()
+	create_web_test_env(t)
+	request_starlark()
+	users := db_open("db/users.db")
+	users.exec("drop table if exists users")
+	users.exec("create table users (uid text not null primary key, username text not null, role text not null default 'user', methods text not null default '', disabled text not null default '', status text not null default 'active', suspended integer not null default 0)")
+	users.exec("insert into users (uid, username) values ('feed-owner', 'owner@example.com'), ('site-owner', 'site@example.com')")
+	users.exec("drop table if exists entities")
+	users.exec("create table entities (id text not null primary key, private text not null default '', fingerprint text not null default '', user text not null, parent text not null default '', class text not null default '', name text not null default '', privacy text not null default 'public', data text not null default '', published integer not null default 0)")
+	owner, site, feed := test_entity_id('p'), test_entity_id('s'), test_entity_id('f')
+	users.exec("insert into entities (id, fingerprint, user, class, name) values (?, ?, 'feed-owner', 'person', 'Owner')", owner, fingerprint(owner))
+	users.exec("insert into entities (id, fingerprint, user, class, name) values (?, ?, 'site-owner', 'person', 'Site')", site, fingerprint(site))
+	users.exec("insert into entities (id, fingerprint, user, class, name) values (?, ?, 'feed-owner', 'feed', 'News')", feed, fingerprint(feed))
+
+	base := t.TempDir()
+	star := filepath.Join(base, "routetest.star")
+	if err := os.WriteFile(star, []byte(opengraph_route_source), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "index.html"), []byte(opengraph_route_page), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	version := &AppVersion{Version: "1.0", base: base, Execute: []string{star}, Paths: []string{"routetest"}, Classes: []string{"feed"},
+		Actions: map[string]AppAction{
+			":feed/:post": {File: "index.html", Public: true, OpenGraph: "opengraph_post"},
+			"about":       {File: "index.html", Public: true, OpenGraph: "opengraph_site"},
+		}}
+	version.Architecture.Engine = "starlark"
+	version.Database.File = "routetest.db"
+	version.Database.Schema = 1
+	version.Database.Create.Function = "database_create"
+	app := &App{id: "routetest", internal: version}
+	version.app = app
+
+	apps_lock.Lock()
+	saved := apps
+	apps = map[string]*App{app.id: app}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	ready := apps_bootstrap_ready.Load()
+	apps_bootstrap_ready.Store(true)
+	t.Cleanup(func() {
+		db_purge_prefix("users")
+		apps_lock.Lock()
+		apps = saved
+		apps_lock.Unlock()
+		resolution_invalidate()
+		apps_bootstrap_ready.Store(ready)
+	})
+
+	e := entity_by_any(feed)
+	if e == nil {
+		t.Fatal("the feed did not load")
+	}
+	opengraph_route_seed(t, app, user_owning_entity(feed), "insert into posts (id, feed, title, body, public) values ('open', ?, 'Open post title', 'Open post body', 1)", feed)
+	opengraph_route_seed(t, app, user_owning_entity(feed), "insert into posts (id, feed, title, body, public) values ('closed', ?, 'Closed post title', 'Closed post body', 0)", feed)
+	opengraph_route_seed(t, app, user_by_uid("site-owner"), "insert into site (title) values ('Route owner site')")
+
+	if _, err := domain_register("site.example"); err != nil {
+		t.Fatal(err)
+	}
+	domain_update("site.example", map[string]any{"verified": 1})
+	if _, err := route_create("site.example", "", "app", app.id, "", "site-owner", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(domains_middleware())
+	router.NoRoute(web_path)
+	return router, e
+}
+
+// opengraph_route_seed runs a statement in an account's database for the app.
+func opengraph_route_seed(t *testing.T, app *App, u *User, statement string, arguments ...any) {
+	t.Helper()
+	if u == nil {
+		t.Fatal("the account to seed did not load")
+	}
+	db := db_app(u, app)
+	if db == nil {
+		t.Fatalf("no database for %s", u.UID)
+	}
+	defer db.close()
+	db.exec(statement, arguments...)
+}
+
+// opengraph_route_get fetches a page as a crawler does: anonymously, asking for
+// HTML.
+func opengraph_route_get(t *testing.T, router *gin.Engine, host string, path string) string {
+	t.Helper()
+	request := httptest.NewRequest("GET", path, nil)
+	request.Host = host
+	request.Header.Set("Accept", "text/html")
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("%s%s answered %d: %.300s", host, path, recorder.Code, recorder.Body.String())
+	}
+	return recorder.Body.String()
+}
+
+var opengraph_route_tag = regexp.MustCompile(`<meta property="og:(?:title|description|type)" content="[^"]*" />|<div hidden>.*?</div><div id="root">`)
+
+// opengraph_route_described is what a page tells those that read it without
+// running it: its og:title, og:description and og:type, and its entry. Its
+// og:url and base differ by address, so are left out.
+func opengraph_route_described(body string) string {
+	return strings.Join(opengraph_route_tag.FindAllString(body, -1), "\n")
+}
+
+// TestOpenGraphOnAWholeSiteRouteMatchesTheAppsOwnPath is the finding: a post's
+// page on a domain routed whole to its app reached the app with no entity, so
+// the Open Graph path found no owner, declined, and the page went out with the
+// app's static tags and no entry, where /<app>/<feed>/<post> describes the
+// post. The feed's owner is not the route's, so reading the route owner's
+// storage finds no post either.
+func TestOpenGraphOnAWholeSiteRouteMatchesTheAppsOwnPath(t *testing.T) {
+	load_core_labels()
+	router, feed := opengraph_route_env(t)
+
+	own := opengraph_route_get(t, router, "localhost", "/routetest/"+feed.Fingerprint+"/open")
+	if !strings.Contains(own, `<meta property="og:title" content="Open post title" />`) || !strings.Contains(own, "Open post body</p>") {
+		t.Fatalf("the app's own path does not describe the post, so there is nothing to compare with:\n%s", own)
+	}
+
+	routed := opengraph_route_get(t, router, "site.example", "/"+feed.Fingerprint+"/open")
+	if !strings.Contains(routed, `<meta property="og:title" content="Open post title" />`) || !strings.Contains(routed, `<article class="h-entry">`) {
+		t.Errorf("THE POINT: the post's page on the routed domain does not describe the post:\n%s", routed)
+	}
+	if got, want := opengraph_route_described(routed), opengraph_route_described(own); got != want {
+		t.Errorf("the routed page describes\n%s\nwhere the app's own path describes\n%s", got, want)
+	}
+}
+
+// TestOpenGraphOnAWholeSiteRouteDescribesNoPrivatePost: the routed page asks
+// the same function in the same storage, so a post it describes to nobody
+// stays undescribed there too. The function's own answer is on both pages,
+// so it ran on both.
+func TestOpenGraphOnAWholeSiteRouteDescribesNoPrivatePost(t *testing.T) {
+	load_core_labels()
+	router, feed := opengraph_route_env(t)
+
+	for _, page := range []struct{ host, path string }{
+		{"localhost", "/routetest/" + feed.Fingerprint + "/closed"},
+		{"site.example", "/" + feed.Fingerprint + "/closed"},
+	} {
+		body := opengraph_route_get(t, router, page.host, page.path)
+		if strings.Contains(body, "Closed post") {
+			t.Errorf("THE POINT: %s%s describes a private post to an anonymous visitor:\n%s", page.host, page.path, body)
+		}
+		if !strings.Contains(body, `<meta property="og:title" content="Nothing here" />`) {
+			t.Errorf("%s%s was not described by the app's function:\n%s", page.host, page.path, body)
+		}
+	}
+}
+
+// TestOpenGraphOnAWholeSiteRouteNamesNoUnknownEntity: a first segment of an
+// entity's shape that names none here is described by nobody on the app's own
+// path, so not by the route owner's storage either.
+func TestOpenGraphOnAWholeSiteRouteNamesNoUnknownEntity(t *testing.T) {
+	load_core_labels()
+	router, _ := opengraph_route_env(t)
+	unknown := fingerprint(test_entity_id('u'))
+	if !is_entity_segment(unknown) || entity_by_any(unknown) != nil {
+		t.Fatalf("%q is not an unknown entity's fingerprint", unknown)
+	}
+
+	own := opengraph_route_get(t, router, "localhost", "/routetest/"+unknown+"/open")
+	routed := opengraph_route_get(t, router, "site.example", "/"+unknown+"/open")
+	if !strings.Contains(own, `<meta property="og:title" content="Original" />`) {
+		t.Fatalf("the app's own path described a page naming an unknown entity:\n%s", own)
+	}
+	if got, want := opengraph_route_described(routed), opengraph_route_described(own); got != want {
+		t.Errorf("THE POINT: the routed page describes\n%s\nwhere the app's own path describes\n%s", got, want)
+	}
+}
+
+// TestOpenGraphOnAWholeSiteRouteReadsTheRouteOwnerForAPageNamingNoEntity: a
+// page whose path names no entity is described from the route owner's
+// storage, which the route's own actions read for an anonymous caller.
+func TestOpenGraphOnAWholeSiteRouteReadsTheRouteOwnerForAPageNamingNoEntity(t *testing.T) {
+	load_core_labels()
+	router, _ := opengraph_route_env(t)
+
+	routed := opengraph_route_get(t, router, "site.example", "/about")
+	if !strings.Contains(routed, `<meta property="og:title" content="Route owner site" />`) {
+		t.Errorf("THE POINT: the routed page naming no entity is not described from the route owner's storage:\n%s", routed)
+	}
+}

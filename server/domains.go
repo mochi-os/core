@@ -119,7 +119,9 @@ func (d *DomainInfo) String() string        { return "DomainInfo" }
 func (d *DomainInfo) Truth() sl.Bool        { return sl.True }
 func (d *DomainInfo) Type() string          { return "DomainInfo" }
 
-// route_match contains the result of matching a request to a route
+// route_match contains the result of matching a request to a route: the route,
+// and the rest of the request's path after the route's own, as the client
+// escaped it (domain_match).
 type route_match struct {
 	route     *route
 	remaining string
@@ -1159,6 +1161,11 @@ func domain_verify(name string) (bool, error) {
 // then "y", served by neither "/blog" nor "/blog/x", where the decoded path
 // "/blog/x/y" picked whichever of the two came first and routed the rest of the
 // id as an action.
+//
+// The remainder handed on is the rest of the path as the client escaped it
+// (url_kept), after the route's own segments, so a redirect route appends
+// "/a%3Fb%23c%2Fd" to its target as the one segment it was, where the decoded
+// "/a?b#c/d" gave the target a query, a fragment and another segment.
 func domain_match(host string, address *url.URL) *route_match {
 	d := domain_lookup(host)
 	if d == nil {
@@ -1174,6 +1181,7 @@ func domain_match(host string, address *url.URL) *route_match {
 	db.scans(&routes, "select * from routes where domain=? and enabled=1 order by priority desc, length(path) desc", d.Domain)
 
 	path := address.Path
+	escaped := url_kept(address).EscapedPath()
 	segments := web_segments(address)
 	for _, r := range routes {
 		// The whole-domain route is a zero-length prefix, so the remainder is the
@@ -1192,12 +1200,29 @@ func domain_match(host string, address *url.URL) *route_match {
 		if strings.HasPrefix(path, prefix) {
 			remaining := strings.TrimPrefix(path, prefix)
 			if prefix == "" || remaining == "" || strings.HasPrefix(remaining, "/") {
-				return &route_match{route: &r, remaining: remaining}
+				return &route_match{route: &r, remaining: route_remaining(prefix, escaped)}
 			}
 		}
 	}
 
 	return nil
+}
+
+// route_remaining is the rest of an escaped request path after the segments of
+// a route's path, which domain_match has found it to begin with: "" where
+// nothing follows them, otherwise beginning "/". The decoded path began with
+// the route's path, so the escaped one begins with a single "/".
+func route_remaining(prefix string, escaped string) string {
+	trimmed := strings.Trim(prefix, "/")
+	if trimmed == "" {
+		return escaped
+	}
+	depth := len(strings.Split(trimmed, "/"))
+	parts := strings.SplitN(strings.TrimPrefix(escaped, "/"), "/", depth+1)
+	if len(parts) <= depth {
+		return ""
+	}
+	return "/" + parts[depth]
 }
 
 // route_segments_begin reports whether a request's segments, as routing reads

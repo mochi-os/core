@@ -1308,10 +1308,16 @@ func TestShellTokenFollowsATwoSegmentRoute(t *testing.T) {
 	}
 	// An address that cannot be read is refused, not answered on the segment,
 	// which would mint the token for whatever a route there serves.
-	for _, address := range []string{"feeds/x", "/feeds/%zz", "/" + strings.Repeat("a", shell_address_maximum)} {
+	for _, address := range []string{"feeds/x", "/feeds/%zz"} {
 		if code, answer := token(`{"app":"feeds","address":"` + address + `"}`); code != http.StatusBadRequest {
 			t.Errorf("THE POINT: a token for the unreadable address %.40q: %d %v, want a refusal", address, code, answer["app"])
 		}
+	}
+	// A long address is a page's like any other: net/http serves a request
+	// line of up to a megabyte, so the page at it is given its token.
+	long := "/feeds/x/" + strings.Repeat("%E6%96%87", 2000)
+	if code, answer := token(`{"app":"feeds","address":"` + long + `"}`); code != http.StatusOK || answer["app"] != nested.id {
+		t.Errorf("THE POINT: a token for the frame at an address of %d bytes: %d %v, want %s's", len(long), code, answer["app"], nested.id)
 	}
 }
 

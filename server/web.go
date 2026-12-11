@@ -3029,7 +3029,8 @@ func web_path(c *gin.Context) {
 			return
 
 		case "redirect":
-			c.Redirect(http.StatusFound, target+remaining)
+			// The remainder as the client escaped it, and the query with it.
+			c.Redirect(http.StatusFound, web_with_query(c, target+remaining))
 			return
 
 		case "entity":

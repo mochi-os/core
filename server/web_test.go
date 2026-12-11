@@ -279,6 +279,13 @@ func TestWebPathRemainingPath(t *testing.T) {
 		{"/v1/users", "/users"},
 		{"/v1/users/123", "/users/123"},
 		{"/v1", ""},
+		{"/v1/", "/"},
+		// The rest of the path as the client escaped it: an escaped "?", "#"
+		// or "/" stays escaped, and a byte Go will not keep in an escaped
+		// path is percent-encoded.
+		{"/v1/a%3Fb%23c%2Fd", "/a%3Fb%23c%2Fd"},
+		{"/v1/a|b%2Fc", "/a%7Cb%2Fc"},
+		{"/v1//x", "//x"},
 	}
 
 	for _, tt := range tests {
@@ -300,6 +307,60 @@ func TestWebPathRemainingPath(t *testing.T) {
 		}
 		if body.Remaining != tt.expected {
 			t.Errorf("Path %s: remaining %q, want %q", tt.path, body.Remaining, tt.expected)
+		}
+	}
+}
+
+// TestRedirectRouteKeepsTheEscapedRemainder: a redirect route appends the rest
+// of the path to its target as the client escaped it, and the query after it.
+// Appending the decoded rest turned an escaped "?" into the target's query, an
+// escaped "#" into its fragment and an escaped "/" into another segment, and
+// the request's own query was dropped.
+func TestRedirectRouteKeepsTheEscapedRemainder(t *testing.T) {
+	create_web_test_env(t)
+	original := apps_bootstrap_ready.Load()
+	apps_bootstrap_ready.Store(true)
+	t.Cleanup(func() { apps_bootstrap_ready.Store(original) })
+	for _, name := range []string{"go.test", "away.test"} {
+		if _, err := domain_register(name); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+		domain_update(name, map[string]any{"verified": 1})
+	}
+	if _, err := route_create("go.test", "/go", "redirect", "https://elsewhere.example", "", "", 0); err != nil {
+		t.Fatalf("route go.test: %v", err)
+	}
+	if _, err := route_create("away.test", "/", "redirect", "https://elsewhere.example", "", "", 0); err != nil {
+		t.Fatalf("route away.test: %v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(domains_middleware())
+	r.NoRoute(web_path)
+
+	tests := []struct {
+		host     string
+		path     string
+		location string
+	}{
+		{"go.test", "/go/a%3Fb%23c%2Fd", "https://elsewhere.example/a%3Fb%23c%2Fd"},
+		{"go.test", "/go/a%3Fb?x=1&y=2", "https://elsewhere.example/a%3Fb?x=1&y=2"},
+		{"go.test", "/go/a|b%2Fc", "https://elsewhere.example/a%7Cb%2Fc"},
+		{"go.test", "/go?x=1", "https://elsewhere.example?x=1"},
+		{"away.test", "/x%2Fy?q=1", "https://elsewhere.example/x%2Fy?q=1"},
+	}
+	for _, tt := range tests {
+		request := httptest.NewRequest("GET", tt.path, nil)
+		request.Host = tt.host
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusFound {
+			t.Errorf("%s%s: answered %d, want 302", tt.host, tt.path, recorder.Code)
+			continue
+		}
+		if location := recorder.Header().Get("Location"); location != tt.location {
+			t.Errorf("THE POINT: %s%s redirected to %q, want %q", tt.host, tt.path, location, tt.location)
 		}
 	}
 }

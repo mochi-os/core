@@ -340,10 +340,12 @@ func web_shell_token(c *gin.Context) {
 	// keeping its escaping for the segments routing reads: a path beginning
 	// // is a path, not a host. One the shell names and that cannot be read
 	// is refused rather than passed over, since the segment alone would mint
-	// the token for whatever app a route at that segment serves.
+	// the token for whatever app a route at that segment serves. Its length is
+	// the body's limit, as a request line's is (web_server): a page this
+	// server serves can always name its own address.
 	var address *url.URL
 	if input.Address != "" {
-		if !strings.HasPrefix(input.Address, "/") || len(input.Address) > shell_address_maximum {
+		if !strings.HasPrefix(input.Address, "/") {
 			respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 			return
 		}
@@ -424,10 +426,6 @@ func web_shell_token(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, result)
 }
-
-// shell_address_maximum bounds the frame address /_/token resolves a token's
-// app and a domain route for.
-const shell_address_maximum = 4096
 
 // shell_domain is the domain route a page at path on host is served by, as a
 // frame's init carries it - its method, and for an entity route the entity's

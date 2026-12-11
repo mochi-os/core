@@ -1804,6 +1804,18 @@ func signin_device(scope string) string {
 	return ""
 }
 
+// signin_device_free reports whether a client may sign in to an account as
+// the device it names: not Mochi's own device for the account, and not one a
+// live sign-in of any other client holds (a password sign-in's included). A
+// client signing in again as a device of its own keeps it.
+func signin_device_free(user *User, client string, account string, device string) bool {
+	if device == encryption_device_of(user, account) {
+		return false
+	}
+	held, _ := db_open("db/users.db").exists("select 1 from tokens where user=? and account=? and kind=? and device=? and client!=?", user.UID, account, token_signin, device, client)
+	return !held
+}
+
 // signin_mint mints the tokens for a sign-in: an access token that expires
 // when expiring is set, with a refresh token then, bound to the client, the
 // account, the key and the device - the one named, else the one the scope
@@ -1849,6 +1861,15 @@ func signin_mint(user *User, client string, name string, network string, account
 // token that lasts on the fediverse and expires elsewhere, with a refresh
 // token where it expires, bound to the client, the account and the key.
 func signin_issue(c *gin.Context, cl *signin_client, user *User, account string, scope string, key string, device string) {
+	// A Matrix client names its device in the scope; one that is Mochi's own,
+	// or another client's on the account, is not its to sign in as, since the
+	// token would read that device's messages and could sign it out.
+	if device == "" && cl.Network == "matrix" {
+		if named := signin_device(scope); named != "" && !signin_device_free(user, cl.ID, account, named) {
+			signin_fail(c, http.StatusBadRequest, "invalid_scope", "the device is not this client's")
+			return
+		}
+	}
 	m, _ := signin_mint(user, cl.ID, cl.Name, cl.Network, account, scope, key, device, cl.Network != "fediverse", "")
 	if m == nil {
 		signin_fail(c, http.StatusInternalServerError, "server_error", "no token")

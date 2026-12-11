@@ -404,6 +404,68 @@ func TestSigninMatrixClient(t *testing.T) {
 	}
 }
 
+// TestSigninMatrixDeviceHeld: a Matrix client signs in as the device its
+// scope names only where that device is its own or new: one another client's
+// sign-in holds, a password sign-in's included, and Mochi's own device are
+// refused at the exchange, minting nothing and leaving the device's sign-ins
+// as they were; a client signing in again as its own device keeps it.
+func TestSigninMatrixDeviceHeld(t *testing.T) {
+	alice := create_signin_test_env(t)
+	register := func(name string) string {
+		_, registered := signin_call("POST", "/oauth/register", `{"client_name":"`+name+`","redirect_uris":["https://`+name+`.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+		return registered["client_id"].(string)
+	}
+	verifier := strings.Repeat("d", 43)
+	signin := func(client string, name string, device string) (int, map[string]any) {
+		scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:" + device
+		redirect := "https://" + name + ".example/cb"
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+client+"&redirect_uri="+url.QueryEscape(redirect)+"&response_type=code&state=d&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+		w, answer := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape(redirect)+"&client_id="+client+"&code_verifier="+verifier, nil)
+		return w.Code, answer
+	}
+	minted := func(client string, device string) int64 {
+		row, _ := db_open("db/users.db").row("select count(*) as n from tokens where user=? and client=? and device=?", alice.UID, client, device)
+		return row_int(row, "n")
+	}
+	element, other := register("element"), register("other")
+
+	code, first := signin(element, "element", "PHONE")
+	if code != 200 || first["device_id"] != "PHONE" {
+		t.Fatalf("CONTROL: a client signing in as a new device: %d %v", code, first)
+	}
+	if code, again := signin(element, "element", "PHONE"); code != 200 || again["device_id"] != "PHONE" {
+		t.Errorf("THE POINT: a client signing in again as its own device: %d %v", code, again)
+	}
+
+	if code, answer := signin(other, "other", "PHONE"); code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: another client signed in as the device a client holds: %d %v", code, answer)
+	}
+	if n := minted(other, "PHONE"); n != 0 {
+		t.Errorf("THE POINT: the refused sign-in minted %d tokens", n)
+	}
+	if held, _ := validate(first["access_token"].(string), "Bearer", ""); held == nil || held.Device != "PHONE" {
+		t.Error("THE POINT: the device's own sign-in ended")
+	}
+
+	// A device a password sign-in holds is another client's too.
+	if m, err := signin_mint(alice, "", "Element", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, ""); err != nil || m == nil {
+		t.Fatalf("a password sign-in: %v", err)
+	}
+	if code, answer := signin(other, "other", "LAPTOP"); code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: a client signed in as a password sign-in's device: %d %v", code, answer)
+	}
+
+	// Mochi's own device is no client's, whatever it holds.
+	encryption_database(alice).exec("insert into devices (account, device, created) values ('m1', 'MOCHI', 1)")
+	if code, answer := signin(element, "element", "MOCHI"); code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: a client signed in as Mochi's own device: %d %v", code, answer)
+	}
+	if n := minted(element, "MOCHI"); n != 0 {
+		t.Errorf("THE POINT: the refused sign-in as Mochi's device minted %d tokens", n)
+	}
+}
+
 // TestSigninFragment: a client asking to be answered in the fragment, as
 // Element Web does, gets its code there, and its refusal, since it reads
 // nowhere else; one asking for a mode the server does not offer is refused.

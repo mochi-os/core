@@ -1566,7 +1566,8 @@ func restore_operations(row map[string]any) []string {
 
 // restore_moving is the move restore_carry and restore_ask make, of an
 // account restore_waiting read under their holds onto a name on domain. It
-// is made only if each of these holds, checked in this order: the identity
+// is made only if each of these holds, checked in this order: the domain is
+// one the server serves by a row of its own (domain_hosted); the identity
 // directory, read now, lists among the identity's rotation keys the one
 // whose private half the account holds (restore_identity); no other user or
 // account here holds the identity (restore_taken); and the name is the
@@ -1580,6 +1581,11 @@ func restore_operations(row map[string]any) []string {
 func restore_moving(user *User, row map[string]any, domain string, name string) error {
 	id := row_string(row, "id")
 	did := atproto_did(row)
+	// An identity names this server's data server on the domain, which must
+	// answer for it: an administrator may reserve on a domain not served.
+	if !domain_hosted(domain) {
+		return refuse(http.StatusBadRequest, "errors.domain_unavailable", map[string]any{"domain": domain})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*plc_timeout)
 	defer cancel()
 	last, key, err := restore_identity(ctx, user, id, did)
@@ -1784,7 +1790,8 @@ func restore_here(ctx context.Context, user *User, row map[string]any, did strin
 }
 
 // restore_named_here is the domain an identity's last operation, listing key,
-// names this server's data server on: one the server serves, other than the
+// names this server's data server on: one the server serves by a row of its
+// own (domain_hosted, not a name a wildcard row matches), other than the
 // account's own, whose old server may have served it there too
 // (restore_here). Only a move from here leaves it so, onto whichever domain
 // that move was begun on, so such an identity is this server's. "" for any
@@ -1798,7 +1805,7 @@ func restore_named_here(last map[string]any, key string, own string) string {
 		return ""
 	}
 	host := url_host(address.Hostname())
-	if host == "" || host == url_host(own) || !domain_served(host) || !plc_holds(last, key, atproto_endpoint(host)) {
+	if host == "" || host == url_host(own) || !domain_hosted(host) || !plc_holds(last, key, atproto_endpoint(host)) {
 		return ""
 	}
 	return host
@@ -1868,6 +1875,7 @@ func restore_move(ctx context.Context, user *User, id string, did string, last m
 		return refuse(http.StatusConflict, "errors.account_elsewhere", nil)
 	}
 	var unrecorded error
+	noted := false
 	err := plc_amend(ctx, user, id, did, func(op map[string]any) {
 		aliases := []any{"at://" + address}
 		for _, alias := range object_strings(op["alsoKnownAs"]) {
@@ -1892,18 +1900,34 @@ func restore_move(ctx context.Context, user *User, id string, did string, last m
 		if unrecorded = restore_note(user, id, "domain", domain); unrecorded != nil {
 			return unrecorded
 		}
+		noted = true
 		unrecorded = restore_sent(user, id, operation)
 		return unrecorded
 	})
 	if err == nil {
 		return nil
 	}
+	// An operation that certainly did not go, or that the directory refused
+	// for good, leaves no identity naming domain: the domain recorded before
+	// it is recorded again, or the account would wait to move onto domain
+	// for ever (restore_target). One the directory may still take keeps it.
+	unsent := func() {
+		if noted {
+			if failed := restore_note(user, id, "domain", recorded); failed != nil {
+				warn("Restore %s: Bluesky account %s's move onto %s, refused, not cleared: %v", user.UID, did, domain, failed)
+			}
+		}
+	}
 	if unrecorded != nil {
+		unsent()
 		warn("Restore %s: Bluesky account %s not moved, the operation for its move not recorded: %v", user.UID, did, unrecorded)
 		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
 	}
 	if latest, _, unread := plc_fresh(ctx, did); unread == nil && moved(latest) {
 		return nil
+	}
+	if plc_settled(err) {
+		unsent()
 	}
 	var refusal *Refusal
 	switch {
@@ -1953,7 +1977,8 @@ func restore_arrived(user *User, id string, did string, domain string, name stri
 
 // restore_fediverse_ask moves a hosted fediverse account restored here and
 // waiting (restore_addresses) onto a name on the domain its user chooses
-// (restore_ask), as restore_moving moves a Bluesky account: the name is the
+// (restore_ask), as restore_moving moves a Bluesky account: the domain is one
+// the server serves by a row of its own (domain_hosted), the name is the
 // user's own handle, or free and reserved for them as mochi.handle.reserve
 // would reserve it, with no other fediverse account of theirs on it; and the
 // move is restore_fediverse's. Otherwise nothing changes - a name reserved
@@ -1964,6 +1989,12 @@ func restore_fediverse_ask(user *User, row map[string]any, name string, domain s
 	name = handle_normalise(name)
 	if domain == "" || name == "" {
 		return refuse(http.StatusBadRequest, "errors.invalid_request", nil)
+	}
+	// The followers are sent to the account's address on the domain, which
+	// must answer for it: an administrator may reserve on a domain not
+	// served.
+	if !domain_hosted(domain) {
+		return refuse(http.StatusBadRequest, "errors.domain_unavailable", map[string]any{"domain": domain})
 	}
 	h := handle_get(domain, name)
 	if h != nil && (h.User != user.UID || h.Kind != "handle") {

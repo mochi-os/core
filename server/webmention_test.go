@@ -130,8 +130,8 @@ func TestWebmentionReceive(t *testing.T) {
 	if got == nil {
 		t.Fatal("THE POINT: the checked mention never reached the app")
 	}
-	if got[app_call_domain] != "example.com" {
-		t.Errorf("THE POINT: the mention was handed over for the domain %v, want the target's, which mochi.server.url() answers on", got[app_call_domain])
+	if domain, given := got[app_call_domain]; given {
+		t.Errorf("THE POINT: the mention for an entity no domain routes to was handed over for the domain %v, the target's, which its sender chose", domain)
 	}
 	for k, v := range got {
 		if sl_encode(v) == nil {
@@ -383,6 +383,36 @@ func TestWebmentionResent(t *testing.T) {
 	}
 	if row, _ := networks_database().row("select attempts, next from webmentions where source=?", blog.URL+"/page"); row == nil || row_int(row, "next") > now() {
 		t.Errorf("THE POINT: the mention sent again during its check went with it: %v", row)
+	}
+}
+
+// TestWebmentionDomainIsTheEntitys: a received mention is handed to the app
+// for the entity's own domain, one the server serves with a route serving
+// the entity - the target's where it is one of them - whichever served
+// domain its sender put the target on; a route on a domain not served, or
+// serving another entity, is not the entity's.
+func TestWebmentionDomainIsTheEntitys(t *testing.T) {
+	create_webmention_test_env(t)
+	domains := db_open("db/domains.db")
+	domains.exec("insert into domains (domain, verified, created, updated) values ('notes.example', 1, 1, 1), ('second.example', 1, 1, 1), ('other.example', 1, 1, 1), ('unserved.example', 0, 1, 1)")
+	domains.exec("insert into routes (domain, path, method, target, owner, created, updated) values ('unserved.example', '/', 'entity', 'wmfeed1', 'u-alice', 1, 1), ('other.example', '/', 'entity', 'somebody', 'u-root', 2, 2), ('notes.example', '/', 'entity', 'wmfp00001', 'u-alice', 3, 3), ('second.example', '/', 'entity', 'wmfeed1', 'u-alice', 4, 4)")
+	for target, want := range map[string]string{
+		"https://notes.example/post1":     "notes.example",
+		"https://second.example/post1":    "second.example",
+		"https://other.example/post1":     "notes.example",
+		"https://unserved.example/post1":  "notes.example",
+		"https://example.com/feeds/post1": "notes.example",
+	} {
+		if got := webmention_domain("wmfeed1", target); got != want {
+			t.Errorf("THE POINT: a mention of %s is handed over for %q, want %q", target, got, want)
+		}
+	}
+	if got := webmention_domain("nobody", "https://notes.example/post1"); got != "" {
+		t.Errorf("a mention for no entity is handed over for %q", got)
+	}
+	domains.exec("delete from routes where domain in ('notes.example', 'second.example')")
+	if got := webmention_domain("wmfeed1", "https://other.example/post1"); got != "" {
+		t.Errorf("THE POINT: a mention for an entity no served domain routes to is handed over for %q", got)
 	}
 }
 

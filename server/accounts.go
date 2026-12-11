@@ -562,15 +562,16 @@ func account_present(user *User, row map[string]any) map[string]any {
 			// owner's (phase 19).
 			out["labelers"] = object_strings(data["labelers"])
 			// A restored account not moved here yet, kept inactive: the
-			// name it would take and the domain recorded as the one it
-			// moves onto (restore_recorded) - its own, where its handle
-			// there is held again here, else empty - for the user to move it
-			// with mochi.account.update(id, handle=..., domain=...), which
-			// refuses a move onto any other recorded, and where none is
-			// takes the domain given.
+			// name it would take and the domain it moves onto
+			// (restore_target) - its own, where its handle there is held
+			// again here, else one a move begun there left it waiting for,
+			// else empty - for the user to move it with
+			// mochi.account.update(id, handle=..., domain=...), which
+			// refuses a move onto any other, and where none is takes the
+			// domain given.
 			if restoring, _ := data["restoring"].(map[string]any); restoring != nil {
 				name, _ := restoring["name"].(string)
-				out["restoring"] = map[string]any{"name": name, "domain": restore_recorded(row)}
+				out["restoring"] = map[string]any{"name": name, "domain": restore_target(user, row)}
 			}
 		}
 	}
@@ -1001,6 +1002,15 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 	login := ""
 	if ptype == "browser" {
 		login, _ = t.Local("login").(string)
+	}
+
+	// A Web Push subscription is tied to the domain it was made on, where the
+	// server serves it, as the contact its pushes are signed with names
+	// (webpush_signer).
+	if ptype == "browser" || ptype == "unifiedpush" {
+		if host := thread_served_host(t); host != "" {
+			data["host"] = host
+		}
 	}
 
 	switch ptype {
@@ -1461,7 +1471,7 @@ func api_account_profile(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	return sl_encode(shown), nil
 }
 
-// mochi.account.update(id, label=..., enabled=..., profile=..., automated=..., aliases=[...], home=..., handle=..., domain=...) -> bool: Update an account; profile is whether it is shown on the user's profile page, automated whether a hosted account is marked as fed by sources, aliases the person's accounts elsewhere (handles or ids) that may move to this one, which its fediverse document names as its own, home the feed a hosted fediverse or Bluesky account's posts from other apps land in, or empty for none, and handle moves a hosted Bluesky or fediverse account restored here and not moved yet (its restoring field) here onto that name - one of the user's own handles or a free one reserved for them - on the domain its restoring field names where it names one (a Bluesky account's own domain, its handle there held again here), else on domain, the user's choice; a Bluesky account moves if the identity directory lists a rotation key it holds and no other account here holds its identity, a fediverse one while its old server still serves it with the key it holds; where the restoring field names a domain, domain given with handle is the one the user was shown, and the move is refused as changed (errors.account_target_changed) whenever the account now moves onto another; where it names none and domain is not given, the move is refused (errors.invalid_request); otherwise nothing changes and the call fails saying why
+// mochi.account.update(id, label=..., enabled=..., profile=..., automated=..., aliases=[...], home=..., handle=..., domain=...) -> bool: Update an account; profile is whether it is shown on the user's profile page, automated whether a hosted account is marked as fed by sources, aliases the person's accounts elsewhere (handles or ids) that may move to this one, which its fediverse document names as its own, home the feed a hosted fediverse or Bluesky account's posts from other apps land in, or empty for none, and handle moves a hosted Bluesky or fediverse account restored here and not moved yet (its restoring field) here onto that name - one of the user's own handles or a free one reserved for them - on the domain its restoring field names where it names one (a Bluesky account's own domain, its handle there held again here, or one a move begun there that the directory may yet take left it waiting for), else on domain, the user's choice; a Bluesky account moves if the identity directory lists a rotation key it holds and no other account here holds its identity, a fediverse one while its old server still serves it with the key it holds; where the restoring field names a domain, domain given with handle is the one the user was shown, and the move is refused as changed (errors.account_target_changed) whenever the account now moves onto another; where it names none and domain is not given, the move is refused (errors.invalid_request); otherwise nothing changes and the call fails saying why
 func api_account_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <id: integer>, [label=...], [enabled=...]")
@@ -2520,7 +2530,8 @@ func account_test_webpush(provider string, data map[string]any, language string,
 		"body":  resolve_core_label(language, "push.test.body", map[string]any{"account": account_label}),
 	})
 
-	status, err := webpush_send(endpoint, auth, p256dh, payload, 60)
+	host, _ := data["host"].(string)
+	status, err := webpush_send(endpoint, auth, p256dh, host, payload, 60)
 	if err != nil {
 		return account_failure(language, "accounts.test.push_failed", provider, err)
 	}
@@ -2961,7 +2972,8 @@ func webpush_deliver(data map[string]any, fields map[string]string) (success, re
 		return false, true, false
 	}
 	payload, _ := json.Marshal(fields)
-	return webpush_outcome(webpush_send(endpoint, auth, p256dh, payload, 86400))
+	host, _ := data["host"].(string)
+	return webpush_outcome(webpush_send(endpoint, auth, p256dh, host, payload, 86400))
 }
 
 // webpush_keys_usable reports whether a subscription's keys decode as a push

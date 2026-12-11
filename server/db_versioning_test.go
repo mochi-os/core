@@ -1019,6 +1019,17 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_55.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_56()
 	check("db_upgrade_56.networks", versioning_schema(db_open("db/networks.db")))
+	// domains.db as db_create laid it before schema 57, for db_upgrade_57 to
+	// add to.
+	domains := db_open("db/domains.db")
+	domains.exec("create table domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
+	domains.exec("create table routes (domain text not null, path text not null default '', method text not null default 'app', target text not null, context text not null default '', owner text not null default '', priority integer not null default 0, enabled integer not null default 1, created integer not null, updated integer not null, primary key (domain, path), foreign key (domain) references domains(domain) on delete cascade)")
+	domains.exec("create index routes_domain on routes(domain)")
+	domains.exec("create table delegations (id integer primary key, domain text not null, path text not null, owner text not null, created integer not null, updated integer not null, unique(domain, path, owner), foreign key (domain) references domains(domain) on delete cascade)")
+	domains.exec("create index delegations_domain on delegations(domain)")
+	domains.exec("create index delegations_owner on delegations(owner)")
+	db_upgrade_57()
+	check("db_upgrade_57.domains", versioning_schema(domains))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1309,6 +1320,31 @@ func TestSchema56IndexesTheStreamByIdentifierAndTime(t *testing.T) {
 		if !strings.Contains(plan, "COVERING INDEX firehose_did_created") {
 			t.Errorf("THE POINT: %q reads %q, not the identifier and time index alone", query, plan)
 		}
+	}
+}
+
+// TestSchema57MarksAutomaticDomains: schema 57 gives the domains held before
+// automatic 0, so none of them loses the handles it offered, and lays the
+// refusals; run again it changes nothing. A new install lays the same.
+func TestSchema57MarksAutomaticDomains(t *testing.T) {
+	test_bare_directory(t)
+	domains := db_open("db/domains.db")
+	domains.exec("create table domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
+	domains.exec("insert into domains (domain, verified, created, updated) values ('kept.example', 1, 1, 1)")
+	for range 2 {
+		db_upgrade_57()
+		if !versioning_column(domains, "domains", "automatic") || !versioning_has(domains, "refusals") {
+			t.Fatal("THE POINT: the domains have no automatic, or there are no refusals")
+		}
+	}
+	if d := domain_get("kept.example"); d == nil || d.Automatic != 0 || d.Verified != 1 {
+		t.Errorf("THE POINT: a domain held before is %+v, want automatic 0", d)
+	}
+	test_bare_directory(t)
+	db_create("domains")
+	fresh := db_open("db/domains.db")
+	if !versioning_column(fresh, "domains", "automatic") || !versioning_has(fresh, "refusals") {
+		t.Error("THE POINT: a new install's domains have no automatic, or there are no refusals")
 	}
 }
 

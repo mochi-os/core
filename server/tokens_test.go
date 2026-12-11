@@ -590,6 +590,79 @@ func TestTokensSweep(t *testing.T) {
 	}
 }
 
+// TestTokensSuspensionHeld: a suspension holds the rest of each sign-in a
+// refresh token renews where it was, and its lifting goes on from there: one
+// that had rested all but a day of its life before the suspension has that
+// day left after it, not a life anew, also where the suspension is lifted
+// once the account's purge has come. A listing meanwhile shows no time for
+// it. One whose user was suspended by a core that held nothing rests as long
+// as it has once the suspension is lifted, and lapses.
+func TestTokensSuspensionHeld(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	t.Cleanup(func() {
+		xmpp_shown_lock.Lock()
+		delete(xmpp_returning, alice.UID)
+		xmpp_shown_lock.Unlock()
+	})
+	users, sessions := db_open("db/users.db"), db_open("db/sessions.db")
+	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
+	day := int64(86400)
+	created := now() - 200*day
+	sign := func(name string, used int64) string {
+		hash := token_hash(name)
+		users.exec("insert into tokens (hash, user, app, name, scopes, created, expires, kind, account, network, refresh) values (?, ?, '', ?, '[]', ?, ?, ?, 'b1', 'bluesky', ?)", hash, alice.UID, name, created, now()-150*day, token_signin, token_hash("refresh-"+name))
+		sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?)", hash, alice.UID, used)
+		return hash
+	}
+	near := sign("near", now()-refresh+day)
+	rested := token_idle(near, created)
+
+	user_suspend(alice.UID)
+	for _, row := range token_list_kind(alice, token_signin) {
+		if used, _ := row["used"].(int64); used < 0 {
+			t.Errorf("THE POINT: a held sign-in listed as last used at %d", used)
+		}
+	}
+	// The suspension lasts three seconds, which the rest does not count: the
+	// clock counts whole seconds as the rest is held, lifted and read, two at
+	// most between them.
+	time.Sleep(3100 * time.Millisecond)
+	user_activate(alice.UID)
+	if idle := token_idle(near, created); idle < rested || idle > rested+2 {
+		t.Errorf("THE POINT: a sign-in rested %d seconds before the suspension has rested %d after it", rested, idle)
+	}
+	tokens_sweep()
+	if found, _ := users.exists("select 1 from tokens where hash=?", near); !found {
+		t.Error("CONTROL: the sweep ended a sign-in within its life")
+	}
+
+	// Lifted once the purge has come, which shows and resumes nothing of an
+	// account being deleted: the rest goes on all the same, not held for
+	// good.
+	if found, _ := users.exists("select 1 from pragma_table_info('users') where name='purge'"); !found {
+		users.exec("alter table users add column purge integer not null default 0")
+	}
+	user_suspend(alice.UID)
+	users.exec("update users set status='closing', purge=? where uid=?", now()-1, alice.UID)
+	user_activate(alice.UID)
+	if used := token_used(near); used <= 0 || now()-used < rested || now()-used > rested+60 {
+		t.Errorf("THE POINT: a sign-in's rest held by a suspension lifted once the purge came: used %d, rested %d before", used, rested)
+	}
+	users.exec("update users set status='active', purge=0 where uid=?", alice.UID)
+
+	// Suspended as a core that held nothing suspended them.
+	old := sign("old", now()-refresh-day)
+	users.exec("update users set suspended=1 where uid=?", alice.UID)
+	user_activate(alice.UID)
+	if idle := token_idle(old, created); idle <= refresh {
+		t.Errorf("THE POINT: a sign-in rested past its life through an earlier core's suspension rested %d seconds once it was lifted", idle)
+	}
+	tokens_sweep()
+	if found, _ := users.exists("select 1 from tokens where hash=?", old); found {
+		t.Error("THE POINT: a sign-in rested past its life through an earlier core's suspension outlived the sweep")
+	}
+}
+
 // TestXrpcDeleteSession: a session an app signs out of goes with its record
 // of use, by its access token or its refresh token.
 func TestXrpcDeleteSession(t *testing.T) {

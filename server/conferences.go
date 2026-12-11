@@ -1603,11 +1603,71 @@ func (c *conference) form() string {
 // of them (xmpp_room_ended), for a test to wait on.
 var conference_endings sync.WaitGroup
 
+// conference_ended are the rooms ended whose accounts here are still to be
+// let go of them (xmpp_room_ended), each once however often it ended
+// meanwhile, and conference_ending whether a goroutine is letting them go
+// (conferences_release). One does, a room at a time, so rooms made and ended
+// over and over neither start a goroutine each nor go over every account side
+// by side.
+var (
+	conference_ended      = map[string]bool{}
+	conference_ended_lock sync.Mutex
+	conference_ending     bool
+)
+
+// conference_release has the accounts here let go of a room ended, in turn
+// (conference_ended), starting the goroutine that lets them go where none is.
+func conference_release(address string) {
+	conference_ended_lock.Lock()
+	if !conference_ended[address] {
+		conference_ended[address] = true
+		conference_endings.Add(1)
+	}
+	start := !conference_ending
+	conference_ending = true
+	conference_ended_lock.Unlock()
+	if start {
+		xmpp_running.Add(1)
+		go conferences_release()
+	}
+}
+
+// conferences_release lets the accounts here go of each room ended
+// (conference_release), one room at a time, until none is left.
+func conferences_release() {
+	defer xmpp_running.Done()
+	for {
+		conference_ended_lock.Lock()
+		address := ""
+		for ended := range conference_ended {
+			address = ended
+			break
+		}
+		if address == "" {
+			conference_ending = false
+			conference_ended_lock.Unlock()
+			return
+		}
+		delete(conference_ended, address)
+		conference_ended_lock.Unlock()
+		func() {
+			defer conference_endings.Done()
+			guard("room ended", nil, func() { xmpp_room_ended(address) })
+		}()
+	}
+}
+
 // destroy ends the room: everyone in it is told, and it goes, from every
 // account here that kept or bookmarked it too (xmpp_room_ended), apart from
-// the caller's hold of the room, as that goes over every account. A room that
-// does not persist and goes once empty (forget) has not ended so: a client
-// that bookmarked it makes it again by joining, as it is meant to.
+// the caller's hold of the room, as that goes over every account. A client
+// kept to be put back in it as its user's quiet is lifted is let go of it
+// here, before the room goes (xmpp_unkept), so a quiet lifted meanwhile puts
+// it back in no room made anew. A room that does not persist and goes once
+// empty (forget) has not ended so: a client that bookmarked it makes it again
+// by joining, as it is meant to. Nor, for the accounts' bookmarks and joins,
+// has one never configured (conference_open), which none but its owners can
+// join, each told here: anyone may make one at any address and end it, and an
+// account here that bookmarked the address keeps its bookmark.
 func (c *conference) destroy(reason string, out *conference_outbox) {
 	for _, o := range c.sorted() {
 		for session := range o.sessions {
@@ -1621,15 +1681,11 @@ func (c *conference) destroy(reason string, out *conference_outbox) {
 	}
 	c.occupants = map[string]*conference_occupant{}
 	c.config.persistent = false
+	xmpp_unkept(c.address)
 	c.forget()
-	address := c.address
-	xmpp_running.Add(1)
-	conference_endings.Add(1)
-	go func() {
-		defer xmpp_running.Done()
-		defer conference_endings.Done()
-		xmpp_room_ended(address)
-	}()
+	if !c.config.locked {
+		conference_release(c.address)
+	}
 }
 
 // === Affiliations and roles ===

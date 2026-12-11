@@ -1975,9 +1975,14 @@ func TestXrpcSuspendedSessionKept(t *testing.T) {
 		return w
 	}
 	long := now() - xrpc_refresh_lifetime - 86400
+	// A session rested past its life: its access token's life long past, and
+	// unused since. A suspended user's rest is held as it was when the
+	// suspension began (tokens_lapsed), however long it lasts.
 	age := func(access string) {
 		users.exec("update tokens set created=?, expires=? where hash=?", long, long+xrpc_access_lifetime, token_hash(access))
-		sessions.exec("update accesses set used=? where hash=?", long, token_hash(access))
+		if !user_suspended(alice.UID) {
+			sessions.exec("update accesses set used=? where hash=?", long, token_hash(access))
+		}
 	}
 	access, refresh := xrpc_signin(t, alice)
 

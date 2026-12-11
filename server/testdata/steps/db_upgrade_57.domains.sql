@@ -1,0 +1,7 @@
+index delegations_domain: CREATE INDEX delegations_domain on delegations(domain)
+index delegations_owner: CREATE INDEX delegations_owner on delegations(owner)
+index routes_domain: CREATE INDEX routes_domain on routes(domain)
+table delegations: CREATE TABLE delegations (id integer primary key, domain text not null, path text not null, owner text not null, created integer not null, updated integer not null, unique(domain, path, owner), foreign key (domain) references domains(domain) on delete cascade)
+table domains: CREATE TABLE domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null, automatic integer not null default 0)
+table refusals: CREATE TABLE refusals (domain text not null primary key, created integer not null)
+table routes: CREATE TABLE routes (domain text not null, path text not null default '', method text not null default 'app', target text not null, context text not null default '', owner text not null default '', priority integer not null default 0, enabled integer not null default 1, created integer not null, updated integer not null, primary key (domain, path), foreign key (domain) references domains(domain) on delete cascade)

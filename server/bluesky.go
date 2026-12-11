@@ -279,9 +279,12 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 // bluesky_client_base is where the client document a request's ceremony names
 // is published, which the remote server fetches: the public URL the owner set
 // for OAuth, else https on the domain the request came by, where it came over
-// HTTPS by a domain the server serves. Empty for any other request, and for
-// none, where an account is linked by app password instead. No domain is the
-// server's own: each serves the document naming itself.
+// HTTPS by a domain the server serves by a row of its own (domain_hosted).
+// Empty for any other request - one by a name a wildcard row matches
+// included, each of which would otherwise have a client key made and kept
+// for it (bluesky_client_key) - and for none, where an account is linked by
+// app password instead. No domain is the server's own: each serves the
+// document naming itself.
 func bluesky_client_base(c *gin.Context) string {
 	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
 		return base
@@ -289,7 +292,11 @@ func bluesky_client_base(c *gin.Context) string {
 	if c == nil || c.Request == nil || c.Request.TLS == nil {
 		return ""
 	}
-	if host := web_served_host(c); host != "" {
+	host := c.Request.Host
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	if host = domain_normalise(host); host != "" && domain_hosted(host) {
 		return "https://" + host
 	}
 	return ""
@@ -341,10 +348,17 @@ func bluesky_client_of(l *linked) string {
 	return ""
 }
 
-// bluesky_client_key is the server's P-256 key as a confidential client, made
-// once and kept in networks.db.
-func bluesky_client_key() (*ecdsa.PrivateKey, error) {
-	private := networks_key("bluesky-client", key_p256)
+// bluesky_client_key is the server's P-256 key as a confidential client on
+// the host of client, a client id or the base it is on, made once for each
+// host and kept in networks.db: each domain publishes its own
+// (/oauth/jwks.json), so no two domains' keys show they share a server. A
+// session is renewed and ended with the key of the host its client id names.
+func bluesky_client_key(client string) (*ecdsa.PrivateKey, error) {
+	address, err := url.Parse(client)
+	if err != nil || address.Hostname() == "" {
+		return nil, fmt.Errorf("no client host")
+	}
+	private := networks_key("bluesky-client "+strings.ToLower(address.Hostname()), key_p256)
 	if private == "" {
 		return nil, fmt.Errorf("no client key")
 	}
@@ -383,7 +397,7 @@ func bluesky_client_engine() *engine {
 				respond_error(c, http.StatusNotFound, "not_found", "errors.not_found", nil)
 				return true
 			}
-			key, err := bluesky_client_key()
+			key, err := bluesky_client_key(base)
 			if err != nil {
 				respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
 				return true
@@ -568,9 +582,9 @@ func bluesky_proof(key *ecdsa.PrivateKey, method string, address string, token s
 
 // bluesky_assertion makes the client assertion a confidential client sends
 // to the authorization server, as the client id given: a JWT signed with the
-// client key.
+// client key of the id's host.
 func bluesky_assertion(issuer string, client string) (string, error) {
-	key, err := bluesky_client_key()
+	key, err := bluesky_client_key(client)
 	if err != nil {
 		return "", err
 	}
@@ -752,10 +766,13 @@ func bluesky_callback(ctx context.Context, user *User, st *oauth_state, code str
 	return bluesky_profile(ctx, l), l.data, nil
 }
 
-// bluesky_renew_oauth renews the tokens with the refresh token.
+// bluesky_renew_oauth renews the tokens with the refresh token. A session
+// whose client id is not known - one from before each kept its own, on a
+// server with no public URL set for OAuth (bluesky_client_of) - cannot be
+// renewed, and asks its user to link the account again.
 func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 	refresh := l.get("refresh")
-	if refresh == "" {
+	if refresh == "" || bluesky_client_of(l) == "" {
 		return linked_signed_out
 	}
 	server, err := bluesky_authorization(ctx, l.user, l.get("pds"))
@@ -795,7 +812,7 @@ func bluesky_renew_oauth(ctx context.Context, l *linked) error {
 // bluesky_forget revokes an OAuth session when the account is unlinked, best
 // effort.
 func bluesky_forget(ctx context.Context, l *linked) {
-	if l.data["oauth"] != true || l.get("token") == "" {
+	if l.data["oauth"] != true || l.get("token") == "" || bluesky_client_of(l) == "" {
 		return
 	}
 	server, err := bluesky_authorization(ctx, l.user, l.get("pds"))

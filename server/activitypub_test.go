@@ -1648,6 +1648,20 @@ func TestRestoreFediverseMove(t *testing.T) {
 	if row := account_hosted_get(alice, "f1"); !atproto_restoring(row) || handle_get("example.com", "alice") != nil {
 		t.Errorf("THE POINT: the refused move moved the account or reserved a name: %v", row)
 	}
+	// A domain she runs that the server does not serve, which she may
+	// reserve on, is refused: her followers would be sent to an address
+	// nothing answers.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('mine.example', 0, 1, 1)")
+	db_open("db/domains.db").exec("insert into routes (domain, path, method, target, owner, created, updated) values ('mine.example', '/', 'app', 'feeds', ?, 1, 1)", alice.UID)
+	if !handle_domain_allowed(alice, "mine.example") {
+		t.Fatal("CONTROL: she may not reserve on the domain she runs")
+	}
+	if _, err := api_account_update(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("mine.example")}}); !restore_test_refused(err, "errors.domain_unavailable", http.StatusBadRequest) {
+		t.Errorf("THE POINT: a move onto a domain not served = %v", err)
+	}
+	if row := account_hosted_get(alice, "f1"); !atproto_restoring(row) || handle_get("mine.example", "alice") != nil {
+		t.Errorf("THE POINT: the move onto a domain not served moved the account or reserved a name: %v", row)
+	}
 	if _, err := api_account_update(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("f1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String("example.com")}}); err != nil {
 		t.Fatalf("THE POINT: the move onto a name on the domain chosen = %v", err)
 	}

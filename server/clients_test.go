@@ -534,10 +534,14 @@ func TestClientsSuspended(t *testing.T) {
 	if n := users.integer("select count(*) from tokens where refresh=?", token_hash(phone.refresh)); n != 1 {
 		t.Errorf("THE POINT: a suspended user's refresh token was not kept: %d", n)
 	}
-	// The suspension lasts longer than a refresh token lasts unused.
+	// The suspension lasts longer than a refresh token lasts unused: the
+	// access token's life is long past, and the rest is held as it was when
+	// the suspension began (tokens_lapsed).
 	long := now() - signin_refresh_lifetime - 86400
 	users.exec("update tokens set created=?, expires=? where hash=?", long, long+signin_access_lifetime, token_hash(phone.token))
-	sessions.exec("update accesses set used=? where hash=?", long, token_hash(phone.token))
+	if used := sessions.integer64("select used from accesses where hash=?", token_hash(phone.token)); used >= 0 {
+		t.Errorf("THE POINT: a suspended user's sign-in's rest not held: used %d", used)
+	}
 	if status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/refresh", map[string]any{"refresh_token": phone.refresh}); !locked(status, body) {
 		t.Errorf("THE POINT: a suspended user's refresh token rested past its life = %d %v", status, body)
 	}
@@ -708,6 +712,75 @@ func TestClientsSuspendedLogout(t *testing.T) {
 	}
 	if file_exists(fmt.Sprintf("%s/users/%s/user.db", data_dir, alice.UID)) {
 		t.Error("THE POINT: a deleted user's record of the devices waiting was kept")
+	}
+}
+
+// TestClientsSignOutAsSuspensionChanges: a device signed out by a request
+// that read its user suspended, the suspension lifted before the keys are
+// decided on, loses its keys at once and leaves nothing waiting for an
+// activation already done; one signed out by a request that read the user
+// active, suspended since, keeps them for the activation. The keys are
+// decided on with the user's closure held, as an activation holds it.
+func TestClientsSignOutAsSuspensionChanges(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	device := func(name string) {
+		t.Helper()
+		clients_client(t, alice, "m1", address, name)
+		networks.exec("update devices set keys=? where user=? and device=?", `{"device_id":"`+name+`"}`, address, name)
+	}
+	keyed := func(name string) bool {
+		held, _ := networks.exists("select 1 from devices where user=? and device=? and keys!=''", address, name)
+		return held
+	}
+	waiting := func() int {
+		return db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'")
+	}
+	// A request's session, its user as read when it began.
+	session := func() *clients_session {
+		t.Helper()
+		user := user_held(alice.UID)
+		h := matrix_hosted_of(user, account_hosted_get(user, "m1"))
+		if h == nil {
+			t.Fatal("CONTROL: no Matrix account")
+		}
+		return &clients_session{user: user, h: h}
+	}
+	device("TABLET")
+	device("PHONE")
+	device("DESK")
+
+	user_suspend(alice.UID)
+	stale := session()
+	user_activate(alice.UID)
+	clients_device_delete(stale, "TABLET")
+	if keyed("TABLET") || waiting() != 0 {
+		t.Errorf("THE POINT: a device signed out as the suspension was lifted kept its keys (%v), %d devices waiting", keyed("TABLET"), waiting())
+	}
+
+	stale = session()
+	user_suspend(alice.UID)
+	clients_device_delete(stale, "PHONE")
+	if !keyed("PHONE") || waiting() != 1 {
+		t.Errorf("THE POINT: a device signed out as its user was suspended lost its keys (%v), %d devices waiting", !keyed("PHONE"), waiting())
+	}
+
+	desk := session()
+	unlock := closure_holding(alice.UID)
+	done := make(chan bool, 1)
+	go func() { done <- clients_device_delete(desk, "DESK") }()
+	select {
+	case <-done:
+		unlock()
+		t.Fatal("THE POINT: a device's keys decided on while the user's closure was held")
+	case <-time.After(300 * time.Millisecond):
+	}
+	unlock()
+	<-done
+	user_activate(alice.UID)
+	if keyed("PHONE") || keyed("DESK") || waiting() != 0 {
+		t.Errorf("CONTROL: the devices signed out while suspended kept their keys once it was lifted: %v %v, %d waiting", keyed("PHONE"), keyed("DESK"), waiting())
 	}
 }
 

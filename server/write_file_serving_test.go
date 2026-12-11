@@ -206,9 +206,12 @@ func TestWriteFileSandboxesASiteSharingItsHost(t *testing.T) {
 
 // site_rows replaces the domains and their whole-domain routes: each domain
 // run by the user named, by a route naming nobody for "-", or by no route at
-// all for "".
+// all for "". The handle registry is emptied.
 func site_rows(t *testing.T, rows map[string]string) {
 	t.Helper()
+	users := db_open("db/users.db")
+	users.exec("create table if not exists handles (domain text not null, name text not null, user text not null, parent text not null default '', kind text not null default 'handle', created integer not null, primary key (domain, name))")
+	users.exec("delete from handles")
 	domains := setup_domains_test_schema()
 	domains.exec("delete from routes")
 	domains.exec("delete from domains")
@@ -261,6 +264,42 @@ func TestWriteFileSandboxesASiteOfTheServersSite(t *testing.T) {
 		}
 		if policy := w.Header().Get("Content-Security-Policy"); policy != test.policy {
 			t.Errorf("THE POINT: %s (%s beside %v): Content-Security-Policy = %q, want %q", test.name, test.host, test.rows, policy, test.policy)
+		}
+	}
+}
+
+// TestWriteFileSandboxesASiteBesideAnothersHandle: a domain the route's owner
+// runs is not theirs alone to sign in on where someone else holds a handle on
+// it, or on another domain of the same site - one an administrator gave, or
+// one reserved before the route was made - so a site routed over the whole
+// of it is sandboxed. The owner's own handles, and another's on another site,
+// leave it whole.
+func TestWriteFileSandboxesASiteBesideAnothersHandle(t *testing.T) {
+	base := write_file_base(t)
+	if err := os.WriteFile(filepath.Join(base, "page.html"), []byte("<script>fetch('/_/token',{method:'POST'})</script>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		holder string
+		domain string
+		policy string
+	}{
+		{"another's handle on the owner's domain", "u-other", "example.com", site_policy},
+		{"another's handle on a sibling the owner runs", "u-other", "social.example.com", site_policy},
+		{"the owner's own handle", "u-owner", "example.com", ""},
+		{"another's handle on another site", "u-other", "example.org", ""},
+		{"another's handle on a name ending like the site", "u-other", "myexample.com", ""},
+	}
+	for _, test := range cases {
+		site_rows(t, map[string]string{"example.com": "u-owner", "social.example.com": "u-owner", "example.org": "u-third", "myexample.com": "u-third"})
+		db_open("db/users.db").exec("insert into handles (domain, name, user, created) values (?, 'zelda', ?, 1)", test.domain, test.holder)
+		w := write_file_request(t, base, "/page.html", "page.html", true, &route{Path: "/", Owner: "u-owner"}, func(c *gin.Context) { c.Request.Host = "example.com" })
+		if w.Code != 200 || w.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("%s: served = %d %q, want the page rendered", test.name, w.Code, w.Header().Get("Content-Disposition"))
+		}
+		if policy := w.Header().Get("Content-Security-Policy"); policy != test.policy {
+			t.Errorf("THE POINT: %s: Content-Security-Policy = %q, want %q", test.name, policy, test.policy)
 		}
 	}
 }

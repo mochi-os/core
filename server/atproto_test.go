@@ -3781,6 +3781,18 @@ func TestRestoreBlueskyMoveRefusals(t *testing.T) {
 		{"key unreadable", "errors.account_unreadable", http.StatusInternalServerError, 0, "b1", func(t *testing.T, alice *User, root *User, plc *plc_fake, did string) {
 			plc_test_key(alice, "b1", key_rotation, false)
 		}, func(t *testing.T, alice *User, plc *plc_fake) { plc_test_key(alice, "b1", key_rotation, true) }},
+		// A domain registered here but not served, which an administrator
+		// or the user running it may reserve on: the identity would name a
+		// data server nothing answers for. Alice runs it, so nothing else
+		// refuses the move.
+		{"domain not served", "errors.domain_unavailable", http.StatusBadRequest, 0, "b1", func(t *testing.T, alice *User, root *User, plc *plc_fake, did string) {
+			domains := db_open("db/domains.db")
+			domains.exec("update domains set verified=0 where domain='example.com'")
+			domains.exec("insert into routes (domain, path, method, target, owner, created, updated) values ('example.com', '/', 'app', 'feeds', ?, 1, 1)", alice.UID)
+			if !handle_domain_allowed(alice, "example.com") {
+				t.Fatal("CONTROL: she may not reserve on the domain she runs")
+			}
+		}, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			alice, _, plc := create_appview_test_env(t)
@@ -3801,7 +3813,129 @@ func TestRestoreBlueskyMoveRefusals(t *testing.T) {
 			if json_encode(plc.last(did)) != before || len(plc.logs[did]) != log {
 				t.Errorf("THE POINT: the refused move changed the identity: %v", plc.last(did))
 			}
+			if target := restore_target(alice, account_hosted_get(alice, "b1")); target != "" {
+				t.Errorf("THE POINT: the refused move left the account waiting to move onto %q", target)
+			}
 		})
+	}
+}
+
+// TestRestoreRefusedMoveLeavesNoTarget: a move whose operation the directory
+// refuses for good leaves the account waiting for no domain, as it was, so
+// its user may move it onto another; one the directory may still take keeps
+// the domain it was begun on, as an operation naming it may have gone, and
+// the account moves onto no other until it has moved there.
+func TestRestoreRefusedMoveLeavesNoTarget(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_inactive(t, alice, plc, did)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
+	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
+	move := func(domain string) error {
+		_, err := api_account_update(thread, fn, sl.Tuple{sl.String("b1")}, []sl.Tuple{{sl.String("handle"), sl.String("alice")}, {sl.String("domain"), sl.String(domain)}})
+		return err
+	}
+	shown := func() any {
+		present, _ := account_present(alice, account_hosted_get(alice, "b1"))["restoring"].(map[string]any)
+		return present["domain"]
+	}
+	t.Cleanup(func() { bluesky_plc = plc.server.URL })
+
+	bluesky_plc = plc_refusing(t, plc).URL
+	if err := move("other.example"); !restore_test_refused(err, "errors.directory_refused", http.StatusBadGateway) {
+		t.Fatalf("CONTROL: the move = %v", err)
+	}
+	if target := restore_target(alice, account_hosted_get(alice, "b1")); target != "" || shown() != "" {
+		t.Errorf("THE POINT: a move the directory refused left the account waiting to move onto %q, shown %v", target, shown())
+	}
+
+	// The directory failing as it is sent the operation, which it may yet
+	// take: the domain stays, and a move onto another is refused.
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		response, err := http.Get(plc.server.URL + r.URL.Path)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer response.Body.Close()
+		w.Header().Set("Content-Type", response.Header.Get("Content-Type"))
+		w.WriteHeader(response.StatusCode)
+		io.Copy(w, response.Body)
+	}))
+	t.Cleanup(busy.Close)
+	bluesky_plc = busy.URL
+	if err := move("example.com"); !restore_test_refused(err, "errors.directory_refused", http.StatusBadGateway) {
+		t.Fatalf("CONTROL: the move = %v", err)
+	}
+	if target := restore_target(alice, account_hosted_get(alice, "b1")); target != "example.com" || shown() != "example.com" {
+		t.Errorf("THE POINT: a move the directory may still take left the account waiting for %q, shown %v; want example.com", target, shown())
+	}
+	if err := move("other.example"); !restore_test_refused(err, "errors.account_target_changed", http.StatusConflict) {
+		t.Errorf("THE POINT: a move onto another domain while one may have gone = %v", err)
+	}
+	bluesky_plc = plc.server.URL
+	if err := move("example.com"); err != nil {
+		t.Fatalf("THE POINT: the move onto the domain recorded was refused: %v", err)
+	}
+	restore_test_moved(t, alice, plc, did, "alice")
+}
+
+// TestRestorePresentsTheTarget: a restored account waiting to move reads as
+// moving onto the domain a move would take it to (restore_target), not the
+// one last recorded: none where that is its own domain but its handle there
+// is not held here again, and its own once it is.
+func TestRestorePresentsTheTarget(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	restore_test_inactive(t, alice, plc, did)
+	if err := restore_note(alice, "b1", "domain", "old.example"); err != nil {
+		t.Fatal(err)
+	}
+	shown := func() any {
+		present, _ := account_present(alice, account_hosted_get(alice, "b1"))["restoring"].(map[string]any)
+		return present["domain"]
+	}
+	if got := shown(); got != "" {
+		t.Errorf("THE POINT: the account reads as moving onto %v, which no move would take it to", got)
+	}
+	db_open("db/users.db").exec("insert into handles (domain, name, user, created) values ('old.example', 'alice', ?, 1)", alice.UID)
+	if got := shown(); got != "old.example" {
+		t.Errorf("THE POINT: with its own handle held here again, the account reads as moving onto %v", got)
+	}
+}
+
+// TestRestoreNamedHereExactly: an identity names this server only on a
+// domain it serves by a row of its own: one a wildcard row matches is a
+// name anyone under that domain may point anywhere.
+func TestRestoreNamedHereExactly(t *testing.T) {
+	create_domains_test_env(t)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('*.wild.example', 1, 1, 1), ('exact.example', 1, 1, 1), ('unserved.example', 0, 1, 1)")
+	saved := atproto_endpoint_override
+	atproto_endpoint_override = ""
+	t.Cleanup(func() { atproto_endpoint_override = saved })
+	named := func(host string) map[string]any {
+		return map[string]any{"rotationKeys": []any{"did:key:k"}, "services": map[string]any{"atproto_pds": map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": atproto_endpoint(host)}}}
+	}
+	if got := restore_named_here(named("exact.example"), "did:key:k", "old.example"); got != "exact.example" {
+		t.Errorf("CONTROL: an identity naming a domain served = %q", got)
+	}
+	for _, host := range []string{"pds.wild.example", "unserved.example"} {
+		if got := restore_named_here(named(host), "did:key:k", "old.example"); got != "" {
+			t.Errorf("THE POINT: an identity naming %s was taken for this server's: %q", host, got)
+		}
+	}
+	// With verification switched off, a registered domain is served as
+	// domain_match serves it; a wildcard's match still is not a row.
+	db_open("db/settings.db").exec("insert or replace into settings (name, value) values ('domains_verification', 'false')")
+	if got := restore_named_here(named("unserved.example"), "did:key:k", "old.example"); got != "unserved.example" {
+		t.Errorf("THE POINT: with verification off, an identity naming a registered domain = %q", got)
+	}
+	if got := restore_named_here(named("pds.wild.example"), "did:key:k", "old.example"); got != "" {
+		t.Errorf("THE POINT: with verification off, an identity naming a wildcard's match = %q", got)
 	}
 }
 

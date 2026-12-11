@@ -47,16 +47,19 @@ func TestNoServerDomain(t *testing.T) {
 }
 
 // TestHandleDomainsFollowRoutes: no domain is the server's own. A registered
-// domain nobody runs (no route over its whole) is open to every user; one a
-// user runs is open to that user alone; an administrator may reserve on any;
-// a wildcard is never listed; and a reservation naming no domain is refused
-// as domain, there being no default to fall back on.
+// domain nobody runs (no route over its whole) is open to every user where
+// it is served (verified) and automatic HTTPS did not set it up, which offers
+// no handles until an administrator routes or opens it; one a user runs is
+// open to that user alone; an administrator may reserve on any; a wildcard is
+// never listed; and a reservation naming no domain is refused as domain,
+// there being no default to fall back on.
 func TestHandleDomainsFollowRoutes(t *testing.T) {
 	alice, root := create_handles_test_env(t)
 	bob := &User{UID: "u-bob", Username: "bob@example.com", Role: "user"}
 	db_open("db/users.db").exec("insert into users (uid, username, role) values ('u-bob', 'bob@example.com', 'user')")
 	domains := db_open("db/domains.db")
-	domains.exec("insert into domains (domain, verified, created, updated) values ('alice.example', 1, 1, 1), ('open.example', 0, 1, 1), ('*.wild.example', 1, 1, 1), ('admin.example', 1, 1, 1)")
+	domains.exec("insert into domains (domain, verified, created, updated) values ('alice.example', 1, 1, 1), ('open.example', 1, 1, 1), ('*.wild.example', 1, 1, 1), ('admin.example', 1, 1, 1), ('unverified.example', 0, 1, 1)")
+	domains.exec("insert into domains (domain, verified, created, updated, automatic) values ('automatic.example', 1, 1, 1, 1)")
 	if _, err := route_create("alice.example", "/", "app", "feeds", "", "u-alice", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +77,7 @@ func TestHandleDomainsFollowRoutes(t *testing.T) {
 	}{
 		{alice, []string{"alice.example", "example.com", "open.example"}},
 		{bob, []string{"example.com", "open.example"}},
-		{root, []string{"admin.example", "alice.example", "example.com", "open.example"}},
+		{root, []string{"admin.example", "alice.example", "automatic.example", "example.com", "open.example", "unverified.example"}},
 	} {
 		if got := handle_domains(test.user); !slices.Equal(got, test.want) {
 			t.Errorf("THE POINT: %s may reserve on %v, want %v", test.user.UID, got, test.want)
@@ -93,6 +96,9 @@ func TestHandleDomainsFollowRoutes(t *testing.T) {
 		{bob, "open.example", ""},
 		{bob, "alice.example", "domain"},
 		{bob, "admin.example", "domain"},
+		{bob, "unverified.example", "domain"},
+		{bob, "automatic.example", "domain"},
+		{root, "automatic.example", ""},
 		{alice, "alice.example", ""},
 		{root, "alice.example", ""},
 		{root, "admin.example", ""},
@@ -111,5 +117,13 @@ func TestHandleDomainsFollowRoutes(t *testing.T) {
 	}
 	if h, err := handle_reserve(bob, "open.example", "zelda", "handle"); err != nil || h.Domain != "open.example" {
 		t.Errorf("a reservation on a domain nobody runs = %+v, %v", h, err)
+	}
+
+	// With verification switched off, a registered domain is served
+	// verified or not, as domain_match serves it, and so open to everyone;
+	// one automatic HTTPS set up is still not.
+	db_open("db/settings.db").exec("insert or replace into settings (name, value) values ('domains_verification', 'false')")
+	if got := handle_domains(bob); !slices.Equal(got, []string{"example.com", "open.example", "unverified.example"}) {
+		t.Errorf("THE POINT: with verification off, bob may reserve on %v", got)
 	}
 }

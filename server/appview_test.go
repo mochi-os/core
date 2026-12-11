@@ -577,14 +577,15 @@ func TestAtprotoGenerator(t *testing.T) {
 // named this server's service at one domain it shared, any of its domains but
 // the account's own, is renamed to the host its account is reached at, under
 // its own key, once, waiting for the relay's budget behind what people write
-// themselves; one naming another service, and the records of an account
-// deactivated as it stands under the writer, are left as they are.
+// themselves; one naming another service, one naming the service on a domain
+// registered here but not served, and the records of an account deactivated
+// as it stands under the writer, are left as they are.
 func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	alice, f, _ := create_appview_test_env(t)
-	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('hub.example', 1, 1, 1)")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('hub.example', 1, 1, 1), ('unserved.example', 0, 1, 1)")
 	thread, fn := atproto_thread(alice), sl.NewBuiltin("test", nil)
 	made := map[string]string{}
-	for _, service := range []string{"did:web:hub.example", "did:web:feeds.elsewhere"} {
+	for _, service := range []string{"did:web:hub.example", "did:web:feeds.elsewhere", "did:web:unserved.example"} {
 		value, err := api_account_object_create(thread, fn, sl.Tuple{sl.String("b1"), sl_encode(map[string]any{"$type": "app.bsky.feed.generator", "did": service, "displayName": service, "createdAt": "2026-10-15T00:00:00Z"})}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -600,7 +601,7 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 		}
 		return out
 	}
-	if named := services(); len(named) != 2 || named[made["did:web:hub.example"]] != "did:web:hub.example" {
+	if named := services(); len(named) != 3 || named[made["did:web:hub.example"]] != "did:web:hub.example" {
 		t.Fatalf("CONTROL: the records name %v", named)
 	}
 
@@ -622,6 +623,7 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	atproto_budget_hour = used + 1
 	t.Cleanup(func() { atproto_budget_hour = saved_hour })
 	atproto_generators_repair(context.Background())
+	// One renaming: the record on the domain not served is not renamed.
 	if row, _ := db_user_brief(alice, "networks").row("select count(*) as n, coalesce(sum(sourced), 0) as sourced from waiting where account='b1'"); row_int(row, "n") != 1 || row_int(row, "sourced") != 1 {
 		t.Errorf("THE POINT: with the budget spent but for people's own writes, %d renamings wait, %d of them behind those", row_int(row, "n"), row_int(row, "sourced"))
 	}
@@ -629,8 +631,11 @@ func TestAtprotoGeneratorsRenamed(t *testing.T) {
 	if named[made["did:web:hub.example"]] != "did:web:example.com" {
 		t.Errorf("THE POINT: the record naming another of the server's domains names %q under its key, want did:web:example.com", named[made["did:web:hub.example"]])
 	}
-	if named[made["did:web:feeds.elsewhere"]] != "did:web:feeds.elsewhere" || len(named) != 2 {
+	if named[made["did:web:feeds.elsewhere"]] != "did:web:feeds.elsewhere" || len(named) != 3 {
 		t.Errorf("the record naming another service, or the records, changed: %v", named)
+	}
+	if named[made["did:web:unserved.example"]] != "did:web:unserved.example" {
+		t.Errorf("THE POINT: the record naming the service on a domain registered but not served was renamed: %v", named)
 	}
 	// Again, nothing is written.
 	head := repository_get(alice, "b1").head

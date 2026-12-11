@@ -964,10 +964,15 @@ func TestSigninRefreshHeld(t *testing.T) {
 		return w.Code == 503 && answer["error"] == "temporarily_unavailable" && w.Header().Get("Retry-After") != ""
 	}
 	long := now() - signin_refresh_lifetime - 86400
+	// A sign-in rested past its life: its access token's life long past, and
+	// unused since. A suspended user's rest is held as it was when the
+	// suspension began (tokens_lapsed), however long it lasts.
 	age := func(s *signin_refreshing) {
 		row, _ := users.row("select hash from tokens where refresh=?", token_hash(s.refresh))
 		users.exec("update tokens set created=?, expires=? where refresh=?", long, long+signin_access_lifetime, token_hash(s.refresh))
-		sessions.exec("update accesses set used=? where hash=?", long, row_string(row, "hash"))
+		if !user_suspended(alice.UID) {
+			sessions.exec("update accesses set used=? where hash=?", long, row_string(row, "hash"))
+		}
 	}
 	sky, element := signin("bluesky"), signin("matrix")
 	both := []*signin_refreshing{sky, element}

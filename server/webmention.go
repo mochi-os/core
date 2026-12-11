@@ -280,10 +280,37 @@ func webmention_check(row map[string]any) bool {
 			}
 		}
 	}
-	if _, err := webmention_caller(user, a, "webmention/receive", app_call_on(activitypub_host_of(target), mention)); err != nil {
+	if _, err := webmention_caller(user, a, "webmention/receive", app_call_on(webmention_domain(row_string(row, "entity"), target), mention)); err != nil {
 		info("Webmention from %s to %s not taken: %v", source, target, err)
 	}
 	return false
+}
+
+// webmention_domain is the domain a received mention's call is made for
+// (app_call_on): the entity's own, a domain the server serves by a row of its
+// own (domain_hosted) with a route serving the entity - the target's where
+// it is one of them, else the first routed - or none. The target is the
+// sender's to choose, among every domain the server serves.
+func webmention_domain(entity string, target string) string {
+	e := entity_by_any(entity)
+	if e == nil {
+		return ""
+	}
+	rows, _ := db_open("db/domains.db").rows("select domain from routes where method='entity' and enabled=1 and target in (?, ?) order by created", e.ID, e.Fingerprint)
+	host, first := activitypub_host_of(target), ""
+	for _, row := range rows {
+		domain := domain_normalise(row_string(row, "domain"))
+		if !domain_hosted(domain) {
+			continue
+		}
+		if domain == host {
+			return domain
+		}
+		if first == "" {
+			first = domain
+		}
+	}
+	return first
 }
 
 // webmention_tell sends a mention: finds the target's endpoint and posts the

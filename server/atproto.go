@@ -2495,14 +2495,16 @@ func atproto_generators(c *gin.Context) []map[string]any {
 // the record showed every domain's accounts as the one server's. A record
 // naming the service on any of the server's domains but the account's own is
 // renamed to the account's; rewritten under its own key, a feed keeps its
-// address. A record naming another service is left as it is.
+// address. A record naming another service is left as it is, as is one
+// naming the service on a domain registered here but not served (not
+// verified).
 func atproto_generators_repair(ctx context.Context) {
 	if !network_enabled("bluesky") {
 		return
 	}
 	formers := map[string]bool{}
 	for _, d := range domain_list() {
-		if !strings.HasPrefix(d.Domain, "*.") {
+		if d.Verified == 1 && !strings.HasPrefix(d.Domain, "*.") {
 			formers[atproto_generator_did(d.Domain)] = true
 		}
 	}

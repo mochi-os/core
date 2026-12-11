@@ -18,6 +18,8 @@ import (
 	"testing"
 
 	webpush "github.com/SherClockHolmes/webpush-go"
+	"github.com/gin-gonic/gin"
+	sl "go.starlark.net/starlark"
 )
 
 // generate_subscription_keys returns a valid (auth, p256dh) pair for tests.
@@ -228,19 +230,30 @@ func TestWebPushGoneRetires(t *testing.T) {
 // TestWebPushSignsWithAContact: every server signed its pushes with the
 // unreachable mailto:webpush@localhost, which a push service may refuse - and
 // a 403 retires the subscription. The contact is the administrator's address;
-// the placeholder is left only to a server that names none, no domain being
-// the server's own.
+// with none, a subscription made on a domain the server serves is signed for
+// https on that domain, its test push included, and the placeholder is left
+// only to one tied to no domain served, no domain being the server's own.
 func TestWebPushSignsWithAContact(t *testing.T) {
+	create_domains_test_env(t)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('push.example', 1, 1, 1), ('unserved.example', 0, 1, 1)")
+	saved := webpush_subject
+	t.Cleanup(func() { webpush_subject = saved })
 	// An address is given bare: the library writes the "mailto:" itself.
-	if got := webpush_contact(); got != "webpush@localhost" {
-		t.Errorf("with no administrator, the contact is %q", got)
+	webpush_subject = webpush_contact()
+	if webpush_subject != "" {
+		t.Errorf("with no administrator, the contact is %q", webpush_subject)
+	}
+	for host, want := range map[string]string{"push.example": "https://push.example", "Push.Example.": "https://push.example", "unserved.example": "webpush@localhost", "": "webpush@localhost"} {
+		if got := webpush_signer(host); got != want {
+			t.Errorf("THE POINT: with no administrator, a subscription made on %q is signed for %q, want %q", host, got, want)
+		}
 	}
 	t.Setenv("MOCHI_EMAIL_ADMIN", "operator@mochi.example")
-	if got := webpush_contact(); got != "operator@mochi.example" {
-		t.Errorf("THE POINT: with an administrator, the contact is %q, want their address", got)
+	if webpush_subject = webpush_contact(); webpush_signer("push.example") != "operator@mochi.example" {
+		t.Errorf("THE POINT: with an administrator, the contact is %q, want their address", webpush_signer("push.example"))
 	}
 	t.Setenv("MOCHI_EMAIL_ADMIN", "not an address")
-	if got := webpush_contact(); got != "webpush@localhost" {
+	if got := webpush_contact(); got != "" {
 		t.Errorf("an administrator setting that is no address gave the contact %q", got)
 	}
 
@@ -268,6 +281,84 @@ func TestWebPushSignsWithAContact(t *testing.T) {
 	claims, _ := base64.RawURLEncoding.DecodeString(parts[1])
 	if !strings.Contains(string(claims), `"sub":"mailto:operator@mochi.example"`) {
 		t.Errorf("THE POINT: the push was signed with the claims %s, not the server's contact", claims)
+	}
+
+	// With no administrator, a subscription made on a domain served is
+	// signed for that domain.
+	webpush_subject = ""
+	data["host"] = "push.example"
+	if ok, _, _ := account_deliver_browser(data, "T", "B", "", "tag", ""); !ok {
+		t.Fatal("CONTROL: the push was not delivered")
+	}
+	parts = strings.Split(strings.TrimPrefix(strings.SplitN(header, ",", 2)[0], "vapid t="), ".")
+	if len(parts) != 3 {
+		t.Fatalf("no VAPID token in %q", header)
+	}
+	claims, _ = base64.RawURLEncoding.DecodeString(parts[1])
+	if !strings.Contains(string(claims), `"sub":"https://push.example"`) {
+		t.Errorf("THE POINT: the push was signed with the claims %s, not the subscription's domain", claims)
+	}
+
+	// The test push a user sends from their settings is signed the same way.
+	header = ""
+	if result := account_test_webpush("browser", data, "en", "Phone"); !result.Success {
+		t.Fatalf("CONTROL: the test push was not delivered: %s", result.Message)
+	}
+	parts = strings.Split(strings.TrimPrefix(strings.SplitN(header, ",", 2)[0], "vapid t="), ".")
+	if len(parts) != 3 {
+		t.Fatalf("no VAPID token in %q", header)
+	}
+	claims, _ = base64.RawURLEncoding.DecodeString(parts[1])
+	if !strings.Contains(string(claims), `"sub":"https://push.example"`) {
+		t.Errorf("THE POINT: the test push was signed with the claims %s, not the subscription's domain", claims)
+	}
+}
+
+// TestWebPushSubscriptionKeepsItsDomain: a browser's subscription, and a
+// UnifiedPush distributor's, keeps the domain it was made on where the server
+// serves it, which its pushes are signed for; one made by no request, or on
+// a host the server does not serve, keeps none.
+func TestWebPushSubscriptionKeepsItsDomain(t *testing.T) {
+	user := push_test_setup(t, "http://127.0.0.1:1")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('push.example', 1, 1, 1)")
+	permission_grant(user, "notifier", "accounts/write")
+	auth, p256dh := generate_subscription_keys(t)
+	add := func(kind string, host string, endpoint string) map[string]any {
+		t.Helper()
+		thread := &sl.Thread{Name: "test"}
+		thread.SetLocal("user", user)
+		thread.SetLocal("app", &App{id: "notifier"})
+		if host != "" {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "https://"+host+"/notifications/-/subscribe", nil)
+			thread.SetLocal("action", &Action{web: c})
+		}
+		added, err := api_account_add(thread, sl.NewBuiltin("mochi.account.add", api_account_add), sl.Tuple{sl.String(kind)}, []sl.Tuple{
+			{sl.String("endpoint"), sl.String(endpoint)},
+			{sl.String("auth"), sl.String(auth)},
+			{sl.String("p256dh"), sl.String(p256dh)},
+		})
+		if err != nil {
+			t.Fatalf("mochi.account.add(%s): %v", kind, err)
+		}
+		id, _ := sl_decode_map(added)["id"].(string)
+		row, _ := db_user(user, "user").row("select data from accounts where id=?", id)
+		var data map[string]any
+		json_decode([]byte(row_string(row, "data")), &data)
+		return data
+	}
+	for _, c := range []struct {
+		kind, host, endpoint, want string
+	}{
+		{"browser", "push.example:443", "https://push.service.example/a", "push.example"},
+		{"unifiedpush", "push.example", "https://distributor.example/b", "push.example"},
+		{"browser", "unserved.example", "https://push.service.example/c", ""},
+		{"browser", "", "https://push.service.example/d", ""},
+	} {
+		data := add(c.kind, c.host, c.endpoint)
+		if host, _ := data["host"].(string); host != c.want {
+			t.Errorf("THE POINT: a %s subscription made on %q keeps the domain %q, want %q", c.kind, c.host, host, c.want)
+		}
 	}
 }
 

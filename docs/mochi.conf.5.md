@@ -130,23 +130,32 @@ output, so the effective configuration is safe to copy into bug reports.
     certificates provisioned automatically. Every other port serves plain
     HTTP. HTTPS is served on 443 only, the one port certificate validation
     reaches. While it is served, port **80** answers certificate validation
-    and redirects every other request to HTTPS, whether or not it is
-    listed, and is never also a plain listener. When unset, *port* is used.
+    and redirects to HTTPS each request for a name HTTPS can be served for,
+    whether or not it is listed, and is never also a plain listener. A
+    request for any other name, or by address, is answered 404. When unset,
+    *port* is used.
 
     A certificate is obtained for each domain registered through the
     Domains UI, and for any other name the server is reached by that
-    resolves to an address of this machine: the certificate is ordered at
-    the first HTTPS connection naming it, and once issued the name is
-    registered as a verified domain. A failed order registers nothing. An
-    address, *localhost*, a name under a local top-level domain such as
-    *.lan*, and a name under a wildcard domain are never set up this way.
-    At most 5 new names are set up in an hour, and a name whose order
-    failed is not ordered again within the hour, so DNS records pointing at
-    the server cannot exhaust the certificate authority's limits. To serve
-    HTTPS on a fresh server, point the domain's DNS at it and visit
-    *https://domain/*. A **domain** key left from an earlier version is
-    ignored: every domain is registered in the database, and none is the
-    server's own.
+    resolves to a public address of this machine: the certificate is
+    ordered at the first HTTPS connection naming it, and once issued the
+    name is registered as a verified domain. A failed order registers
+    nothing. An address, *localhost*, a name under a local top-level domain
+    such as *.lan*, a name resolving only to loopback or private addresses
+    (except the machine's own host name, which a hosts file may map to
+    loopback), and a name sharing its registrable domain with a registered
+    domain or wildcard are never set up this way, so at most one name is
+    set up under each registrable domain. At most 5 new names are set up in
+    an hour, and a name whose order failed is not ordered again within the
+    hour, which limits what DNS records pointing at the server can spend of
+    the certificate authority's allowance. A domain set up this way serves
+    HTTPS only: it offers no handles until an administrator routes it to an
+    owner or opens it to everyone. Once an administrator deletes a domain,
+    no name under its registrable domain is set up this way until one is
+    registered by hand. To serve HTTPS on a fresh server, point the
+    domain's DNS at it and visit *https://domain/*. A **domain** key left
+    from an earlier version is ignored: every domain is registered in the
+    database, and none is the server's own.
 
 **port** = *port*
 :   The one port to bind when *ports* is not set. Defaults to **80**. **0**

@@ -202,3 +202,28 @@ func TestHandleGiveRefusals(t *testing.T) {
 		t.Errorf("a name under the user's own handle: %v, %v", given, err)
 	}
 }
+
+// A gift judges the user as they stand under the lock their reservations are
+// made under, not as they were read before it: one suspended, closing their
+// account or deleted since is refused.
+func TestHandleGiveRereadsTheUser(t *testing.T) {
+	_, root, _ := create_give_test_env(t)
+	users := db_open("db/users.db")
+	for _, c := range []struct {
+		about, name, change, reason string
+	}{
+		{"suspended since", "latea", "update users set suspended=1 where uid='u-frank'", "suspended"},
+		{"closing since", "lateb", "update users set suspended=0, status='closing' where uid='u-frank'", "inactive"},
+		{"deleted since", "latec", "delete from users where uid='u-frank'", "unknown"},
+	} {
+		read := &User{UID: "u-frank", Username: "frank@example.com", Role: "user", Status: "active"}
+		users.exec(c.change)
+		h, reason, err := handle_give(root, read, "example.com", c.name)
+		if err != nil || h != nil || reason != c.reason {
+			t.Errorf("THE POINT: a gift to a user %s = %+v, %q, %v; want refused as %s", c.about, h, reason, err, c.reason)
+		}
+		if held := handle_get("example.com", c.name); held != nil {
+			t.Errorf("THE POINT: the gift to a user %s was made: %+v", c.about, held)
+		}
+	}
+}

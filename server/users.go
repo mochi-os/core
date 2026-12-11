@@ -2037,19 +2037,20 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // this server's until it is done. A user the suspension alone kept quiet is
 // shown again (user_unquiet); one still closing or restoring stays quiet. The
 // refresh tokens their other networks' clients kept through the suspension
-// have their rest restarted before it is lifted (tokens_restart), and the
-// devices they signed out of meanwhile lose their keys (clients_departed). An
-// account whose purge has come, or that the purge has claimed
-// (closure_claim), is being deleted, as a cancel finds it (closure_cancel):
-// its suspension is lifted, and nothing of it shown or resumed. All of it but
-// the restore's settling is done with the user's closure held, so the purge
-// cannot claim the account between the lifting and the resume, and delete it
-// as it is resumed.
+// have their rest go on from where it held it before it is lifted
+// (tokens_restart), and the devices they signed out of meanwhile lose their
+// keys (clients_departed). An account whose purge has come, or that the purge
+// has claimed (closure_claim), is being deleted, as a cancel finds it
+// (closure_cancel): its suspension is lifted, its tokens' rest going on, and
+// nothing of it shown or resumed. All of it but the restore's settling is done
+// with the user's closure held, so the purge cannot claim the account between
+// the lifting and the resume, and delete it as it is resumed.
 func user_activate(id string) {
 	unlock := closure_holding(id)
 	defer unlock()
 	db := db_open("db/users.db")
 	if claimed, _ := db.exists("select 1 from users where uid=? and "+closure_due, id, now()); claimed {
+		tokens_restart(id)
 		db.exec("update users set suspended=0 where uid=?", id)
 		return
 	}

@@ -1234,8 +1234,11 @@ func site_whole(c *gin.Context) bool {
 // domain's SameSite cookies with every request it makes of the server, and may
 // set cookies the domain receives. A domain the route's owner runs is theirs
 // alone to sign in on, as handles on it are (handle_domains), so the owner's
-// own site beside it is no danger to anyone else. An address, and a name with
-// no registrable domain, is a site of its own.
+// own site beside it is no danger to anyone else - unless someone else holds
+// a handle on a domain of the same site, which an administrator may give
+// them, or they may have reserved before the route was made, and signs in
+// there by it (site_handled). An address, and a name with no registrable
+// domain, is a site of its own.
 func site_signin(host string, owner string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
@@ -1248,6 +1251,7 @@ func site_signin(host string, owner string) bool {
 	if err != nil {
 		return false
 	}
+	domains := []string{}
 	for _, d := range domain_list() {
 		name := strings.TrimPrefix(domain_normalise(d.Domain), "*.")
 		if net.ParseIP(name) != nil {
@@ -1259,8 +1263,27 @@ func site_signin(host string, owner string) bool {
 		if r := route_root(d.Domain); r == nil || r.Owner == "" || r.Owner != owner {
 			return true
 		}
+		if !strings.HasPrefix(d.Domain, "*.") {
+			domains = append(domains, name)
+		}
 	}
-	return false
+	return site_handled(domains, owner)
+}
+
+// site_handled says whether anyone other than owner holds a handle on one of
+// domains, the server's domains of one registrable domain, read through the
+// handles' index by domain. A registry that cannot be read is taken to hold
+// one.
+func site_handled(domains []string, owner string) bool {
+	if len(domains) == 0 {
+		return false
+	}
+	args := []any{owner}
+	for _, domain := range domains {
+		args = append(args, domain)
+	}
+	held, err := db_open("db/users.db").exists("select 1 from handles where user!=? and domain in ("+strings.TrimSuffix(strings.Repeat("?,", len(domains)), ",")+") limit 1", args...)
+	return err != nil || held
 }
 
 // write_file_packed opens the gzipped copy of path kept beside it when the

@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 56
+	schema_version = 57
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -521,7 +521,11 @@ func db_create(names ...string) {
 	if lay("domains") {
 		// Domains
 		domains := db_open("db/domains.db")
-		domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null)")
+		domains.exec("create table if not exists domains (domain text primary key, verified integer not null default 0, token text not null default '', tls integer not null default 1, created integer not null, updated integer not null, automatic integer not null default 0)")
+		// The registrable domains of the domains an administrator deleted,
+		// under which automatic HTTPS sets up no name until one is
+		// registered by hand.
+		domains.exec("create table if not exists refusals (domain text not null primary key, created integer not null)")
 		domains.exec("create table if not exists routes (domain text not null, path text not null default '', method text not null default 'app', target text not null, context text not null default '', owner text not null default '', priority integer not null default 0, enabled integer not null default 1, created integer not null, updated integer not null, primary key (domain, path), foreign key (domain) references domains(domain) on delete cascade)")
 		domains.exec("create index if not exists routes_domain on routes(domain)")
 		domains.exec("create table if not exists delegations (id integer primary key, domain text not null, path text not null, owner text not null, created integer not null, updated integer not null, unique(domain, path, owner), foreign key (domain) references domains(domain) on delete cascade)")
@@ -2513,6 +2517,8 @@ func db_upgrade() {
 			db_upgrade_55()
 		case 56:
 			db_upgrade_56()
+		case 57:
+			db_upgrade_57()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5367,6 +5373,28 @@ func db_upgrade_56() {
 		return
 	}
 	networks.exec("create index if not exists firehose_did_created on firehose(did, created)")
+}
+
+// db_upgrade_57 gives domains.db's domains automatic, whether automatic HTTPS
+// set the domain up: such a domain offers no handles until an administrator
+// routes it to an owner or opens it to everyone (handle_domains). The rows
+// held before take 0. It lays refusals, the registrable domains of the
+// domains an administrator deleted, under which automatic HTTPS sets up no
+// name until one is registered by hand (domains_automatic_refused). A
+// domains.db with no domains table gets only
+// refusals; db_create lays the same for new installs.
+func db_upgrade_57() {
+	domains := db_open("db/domains.db")
+	found, err := domains.exists("select 1 from sqlite_master where type='table' and name='domains'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 57: domains table lookup: %v", err))
+	}
+	if found {
+		if have, _ := domains.exists("select 1 from pragma_table_info('domains') where name='automatic'"); !have {
+			domains.exec("alter table domains add column automatic integer not null default 0")
+		}
+	}
+	domains.exec("create table if not exists refusals (domain text not null primary key, created integer not null)")
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

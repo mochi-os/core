@@ -352,15 +352,48 @@ func xmpp_bookmark_keep(a *xmpp_account, room string, name string, nick string) 
 	xmpp_pep_publish(a, xmpp_ns_bookmarks, room, payload, map[string]string{"pubsub#access_model": "whitelist", "pubsub#max_items": "max"})
 }
 
-// xmpp_bookmark_drop withdraws a room from the account's bookmarks.
+// xmpp_bookmark_drop withdraws a room from the account's bookmarks, however
+// the client that bookmarked it spelt the room (xmpp_bookmarked).
 func xmpp_bookmark_drop(a *xmpp_account, room string) {
-	xmpp_pep_retract(a, xmpp_ns_bookmarks, room)
+	for _, item := range xmpp_bookmarked(a, room) {
+		xmpp_pep_retract(a, xmpp_ns_bookmarks, item)
+	}
+}
+
+// xmpp_bookmarked is the items of the account's bookmarks of a room, the
+// latest first, each as the client that bookmarked it spelt the room: an
+// address is the same in any case, its letters folded as its rules fold them
+// (xmpp_folded), beyond ASCII too.
+func xmpp_bookmarked(a *xmpp_account, room string) []string {
+	folded := xmpp_folded(room)
+	rows, _ := db_user_brief(a.user, "networks").rows("select item from items where account=? and node=? order by updated desc, rowid desc", a.id, xmpp_ns_bookmarks)
+	var items []string
+	for _, row := range rows {
+		if item := row_string(row, "item"); xmpp_folded(item) == folded {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+// xmpp_folded is an address as its rules have it (jid.Parse), its case
+// folded, or the text lowercased where it is no address.
+func xmpp_folded(address string) string {
+	if parsed, err := jid.Parse(address); err == nil {
+		return parsed.String()
+	}
+	return strings.ToLower(address)
 }
 
 // xmpp_bookmark_nick is the nickname the account's bookmark of a room asks
-// for, or "" where it has none.
+// for, or "" where it has none. The bookmark is found however the client
+// spelt the room (xmpp_bookmarked), the latest of several.
 func xmpp_bookmark_nick(a *xmpp_account, room string) string {
-	row, _ := db_user_brief(a.user, "networks").row("select payload from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, room)
+	items := xmpp_bookmarked(a, room)
+	if len(items) == 0 {
+		return ""
+	}
+	row, _ := db_user_brief(a.user, "networks").row("select payload from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, items[0])
 	s, err := xmpp_parse(row_string(row, "payload"))
 	if err != nil || s.space != xmpp_ns_bookmarks || s.name != "conference" {
 		return ""

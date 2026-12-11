@@ -332,6 +332,23 @@ func web_https_serves(host string) bool {
 	return domains_host_allowed(context.Background(), host, false) == nil
 }
 
+// web_redirect_notice is what the log says at startup of port 80 while HTTPS
+// is served: it answers certificate validation and redirects only, and with
+// no domain registered yet, a visit by address or by a name not leading here
+// finds nothing there, and its 404 is not logged. "" while HTTPS is not
+// served.
+func web_redirect_notice(ports []int, registered bool) string {
+	switch {
+	case !slices.Contains(ports, 443):
+		return ""
+	case !registered:
+		return "Web port 80 answers certificate validation and redirects to HTTPS only, and no domain is registered yet: until a name that resolves to this server is visited over HTTPS, a visit by address or by any other name is answered 404"
+	case slices.Contains(ports, 80):
+		return "Web port 80 answers certificate validation and redirects to HTTPS while HTTPS is served, so it is not also a plain listener"
+	}
+	return ""
+}
+
 // web_redirect_https redirects plain HTTP to HTTPS, only for a host HTTPS can
 // actually answer for - Host is caller-supplied. The Location carries the
 // requested name minus any port: a wildcard row's Domain is a pattern, not a
@@ -3314,8 +3331,8 @@ func web_start() {
 
 	// HTTPS is served on 443 whenever it is listed, for the registered domains
 	// and for any name automatic HTTPS takes up.
-	if slices.Contains(ports, 443) && slices.Contains(ports, 80) {
-		info("Web port 80 answers ACME challenges and redirects to HTTPS while HTTPS is served, so it is not also a plain listener")
+	if notice := web_redirect_notice(ports, len(domain_list()) > 0); notice != "" {
+		info("%s", notice)
 	}
 
 	sockets := web_open(web_endpoints(listen, ports), r)

@@ -120,21 +120,27 @@ func domain_owned(user *User, name string) bool {
 
 // handle_domains lists the domains a user may reserve a handle on, each a
 // registered domain: one nobody runs (no route over its whole, route_root) is
-// open to every user, one a user runs to that user alone, and an
-// administrator may reserve on any. A wildcard is a pattern, never listed.
-// No domain is the default: a caller names the one it means.
+// open to every user where it is served (verified, or registered where the
+// owner has switched domains_verification off, as domain_match serves it)
+// and was not set up by automatic HTTPS, which offers no handles until an
+// administrator routes it to an owner or opens it to everyone; one a user
+// runs is open to that user alone, and an administrator may reserve on any. A
+// wildcard is a pattern, never listed. No domain is the default: a caller
+// names the one it means.
 func handle_domains(user *User) []string {
 	domains := []string{}
 	if user == nil {
 		return domains
 	}
 	seen := map[string]bool{}
+	unverified := setting_effective("domains_verification") != "true"
 	for _, d := range domain_list() {
 		name := strings.ToLower(d.Domain)
 		if name == "" || strings.HasPrefix(name, "*.") || seen[name] {
 			continue
 		}
-		if user.administrator() || route_root(name) == nil || domain_owned(user, name) {
+		open := (d.Verified == 1 || unverified) && d.Automatic == 0 && route_root(name) == nil
+		if user.administrator() || open || domain_owned(user, name) {
 			seen[name] = true
 			domains = append(domains, name)
 		}
@@ -593,6 +599,16 @@ func handle_give(administrator *User, user *User, domain string, name string) (*
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
+	// The user as they stand now: one deleted, suspended or closing their
+	// account since they were read is refused.
+	switch user = user_held(user.UID); {
+	case user == nil:
+		return nil, "unknown", nil
+	case user.Suspended:
+		return nil, "suspended", nil
+	case user.Status != "active":
+		return nil, "inactive", nil
+	}
 	// The administrator's judgment: the name's shape, the domain, the names
 	// closed to everyone, and whether it or the handle it sits under is held.
 	if _, _, reason := handle_available(administrator, domain, name, "handle"); reason != "" {

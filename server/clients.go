@@ -1344,7 +1344,10 @@ func encryption_device_of(user *User, account string) string {
 // its keys go and its pushers with them. Mochi's own device is refused. A
 // suspended user's device keeps its keys until the suspension is lifted
 // (clients_departing), as nothing changes of a suspended user for those who
-// share a room with them.
+// share a room with them. Whether the user is suspended is read afresh with
+// their closure held (closure_holding), under which an activation lifts the
+// suspension and deletes the keys waiting (clients_departed), so a device is
+// never left waiting for an activation that has been.
 func clients_device_delete(s *clients_session, device string) bool {
 	if device == "" {
 		return true
@@ -1357,7 +1360,9 @@ func clients_device_delete(s *clients_session, device string) bool {
 		token_delete(row_string(row, "hash"))
 	}
 	pushers_device_forget(s, device)
-	if s.user.Suspended {
+	unlock := closure_holding(s.user.UID)
+	defer unlock()
+	if user_suspended(s.user.UID) {
 		clients_departing(s, device)
 		return true
 	}

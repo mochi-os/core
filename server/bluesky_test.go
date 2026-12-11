@@ -96,7 +96,8 @@ func create_bluesky_fake(t *testing.T) *bluesky_fake {
 		if r.Form.Get("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" || r.Form.Get("client_id") != "https://example.com/oauth/client-metadata.json" {
 			return "no client assertion"
 		}
-		key, _ := bluesky_client_key()
+		// Signed with the key example.com publishes, its own.
+		key, _ := bluesky_client_key("https://example.com")
 		parsed, err := jwt.Parse(r.Form.Get("client_assertion"), func(t *jwt.Token) (any, error) { return &key.PublicKey, nil }, jwt.WithValidMethods([]string{"ES256"}), jwt.WithAudience(base()), jwt.WithIssuer("https://example.com/oauth/client-metadata.json"))
 		if err != nil || !parsed.Valid || parsed.Header["kid"] != bluesky_kid(&key.PublicKey) {
 			return "invalid client assertion: " + fmt.Sprint(err)
@@ -750,18 +751,45 @@ func TestBlueskyClientDocument(t *testing.T) {
 		t.Fatalf("jwks = %d %v", status, keys)
 	}
 	key := list[0].(map[string]any)
-	client, _ := bluesky_client_key()
+	client, _ := bluesky_client_key("https://example.com")
 	if key["kty"] != "EC" || key["crv"] != "P-256" || key["kid"] != bluesky_kid(&client.PublicKey) || key["alg"] != "ES256" {
 		t.Errorf("key = %v", key)
 	}
-	if again, _ := bluesky_client_key(); again.D.Cmp(client.D) != 0 {
-		t.Error("the client key changed between reads")
+	if again, _ := bluesky_client_key("https://EXAMPLE.com/oauth/client-metadata.json"); again.D.Cmp(client.D) != 0 {
+		t.Error("the client key changed between reads, or the client id's host has another")
 	}
-	// Another domain the server serves publishes its own.
+	// Another domain the server serves publishes its own document and its
+	// own key: the two key sets do not show the domains share a server.
 	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('other.example', 1, 1, 1)")
 	host = "https://other.example"
 	if status, document := fetch("/oauth/client-metadata.json"); status != 200 || document["client_id"] != "https://other.example/oauth/client-metadata.json" {
 		t.Errorf("THE POINT: the client document on another served domain = %d %v", status, document)
+	}
+	status, keys = fetch("/oauth/jwks.json")
+	list, _ = keys["keys"].([]any)
+	other, _ := bluesky_client_key("https://other.example/oauth/client-metadata.json")
+	if status != 200 || len(list) != 1 || other == nil || list[0].(map[string]any)["kid"] != bluesky_kid(&other.PublicKey) {
+		t.Fatalf("jwks on another served domain = %d %v", status, keys)
+	}
+	if list[0].(map[string]any)["kid"] == key["kid"] || other.D.Cmp(client.D) == 0 {
+		t.Error("THE POINT: two served domains publish the same client key")
+	}
+	if _, err := bluesky_client_key(""); err == nil {
+		t.Error("a client key for no host")
+	}
+	// A name a wildcard row matches, and a domain registered but not
+	// verified, are answered as a host the server does not serve, and no key
+	// is made for them: any name under a wildcard would otherwise mint one.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('*.wild.example', 1, 1, 1), ('unverified.example', 0, 1, 1)")
+	for _, host = range []string{"https://x.wild.example", "https://unverified.example"} {
+		for _, path := range []string{"/oauth/jwks.json", "/oauth/client-metadata.json"} {
+			if status, _ := fetch(path); status != 404 {
+				t.Errorf("THE POINT: %s at %s = %d, want none", path, host, status)
+			}
+		}
+	}
+	if minted, _ := networks_database().exists("select 1 from keys where name in ('bluesky-client x.wild.example', 'bluesky-client unverified.example')"); minted {
+		t.Error("THE POINT: a client key was made for a host the server does not serve by a row of its own")
 	}
 	for _, host = range []string{"http://example.com", "https://elsewhere.example"} {
 		if status, _ := fetch("/oauth/client-metadata.json"); status != 404 {
@@ -774,6 +802,37 @@ func TestBlueskyClientDocument(t *testing.T) {
 		t.Errorf("with the switch off: %d", status)
 	}
 	networks_development = true
+}
+
+// TestBlueskySessionWithoutClient: an OAuth session from before each kept
+// its client id, on a server with no public URL set for OAuth, has no client
+// to renew or end it as: its renewal asks the user to link the account again
+// (linked_signed_out) rather than failing with an error that says nothing,
+// and no revocation is sent; with its client id it is revoked.
+func TestBlueskySessionWithoutClient(t *testing.T) {
+	alice, fake := bluesky_test_setup(t)
+	_, private, err := key_generate(key_p256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &linked{user: alice, id: "old", kind: "bluesky", data: map[string]any{"oauth": true, "token": "at1", "refresh": "rt1", "key": private, "pds": fake.server.URL, "server": fake.server.URL}}
+	if err := bluesky_renew_oauth(context.Background(), l); err != linked_signed_out {
+		t.Errorf("THE POINT: renewing a session with no client id = %v, want linked_signed_out", err)
+	}
+	revoked := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.revokes
+	}
+	bluesky_forget(context.Background(), l)
+	if n := revoked(); n != 0 {
+		t.Errorf("THE POINT: a session with no client id was revoked as some client: %d", n)
+	}
+	l.data["client"] = "https://example.com/oauth/client-metadata.json"
+	bluesky_forget(context.Background(), l)
+	if n := revoked(); n != 1 {
+		t.Errorf("CONTROL: a session with its client id was revoked %d times, want 1", n)
+	}
 }
 
 // TestNetworkStepUpBluesky: a Bluesky account linked as a way to sign in

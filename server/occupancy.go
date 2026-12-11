@@ -887,8 +887,10 @@ func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 		// not found ended while Mochi's own sessions were not in it to hear it
 		// end - the user quiet, the room having forgotten them, or the server
 		// down - and one of this server's is not made anew by their joining it
-		// (conference_open), where a client joining its bookmark would.
-		if !xmpp_passing(err) {
+		// (conference_open), where a client joining its bookmark would. A room
+		// where others go by every nick the account asks for has refused the
+		// nicks alone, and is tried again as a passing failure is.
+		if !xmpp_passing(err) && !xmpp_taken(err) {
 			kept := xmpp_room_drop(a, j.room)
 			xmpp_bookmark_drop(a, j.room)
 			if kept {
@@ -927,7 +929,9 @@ func xmpp_room_drop(a *xmpp_account, room string) bool {
 // they return is refused, the room not being made anew for them
 // (conference_open), and lets it go then, telling the apps
 // (xmpp_room_rejoin). A user being restored is passed over, their databases
-// being swapped (user_pending).
+// being swapped (user_pending). A quiet user's bookmark goes untold, as their
+// address answers as no one's meanwhile. A client of a quiet user kept to be
+// put back in the room was let go of it as the room ended (xmpp_unkept).
 func xmpp_room_ended(room string) {
 	room = strings.ToLower(room)
 	rows, _ := networks_database().rows("select distinct user from actors where network='xmpp' and deleted=0")
@@ -943,9 +947,12 @@ func xmpp_room_ended(room string) {
 				continue
 			}
 			kept := !quiet && xmpp_room_drop(a, room)
-			marks, _ := db_user_brief(user, "networks").rows("select item from items where account=? and node=? and lower(item)=?", a.id, xmpp_ns_bookmarks, room)
-			for _, mark := range marks {
-				xmpp_pep_remove(a, xmpp_ns_bookmarks, row_string(mark, "item"))
+			for _, item := range xmpp_bookmarked(a, room) {
+				if quiet {
+					db_user_brief(user, "networks").exec("delete from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, item)
+				} else {
+					xmpp_pep_remove(a, xmpp_ns_bookmarks, item)
+				}
 			}
 			if kept {
 				xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
@@ -998,7 +1005,7 @@ func xmpp_rooms_retry(pending []*xmpp_joined, accounts []*xmpp_account) {
 			if j == nil {
 				continue
 			}
-			if err := xmpp_room_rejoin(a, j); err != nil && xmpp_passing(err) {
+			if err := xmpp_room_rejoin(a, j); err != nil && (xmpp_passing(err) || xmpp_taken(err)) {
 				still = append(still, j)
 				waiting = append(waiting, a)
 			}
@@ -1073,7 +1080,7 @@ func xmpp_rooms_enter(a *xmpp_account) []*xmpp_joined {
 		if j == nil {
 			continue
 		}
-		if err := xmpp_room_rejoin(a, j); err != nil && xmpp_passing(err) {
+		if err := xmpp_room_rejoin(a, j); err != nil && (xmpp_passing(err) || xmpp_taken(err)) {
 			pending = append(pending, j)
 		}
 	}

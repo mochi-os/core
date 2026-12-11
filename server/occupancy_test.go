@@ -513,6 +513,261 @@ func TestXMPPHostedRoomEnded(t *testing.T) {
 	}
 }
 
+// TestXMPPHostedRoomEndedClientKept: a room of this server's ended while a
+// closing user's client was in it - taken out of it as they went quiet, and
+// kept to be put back - is not put back as the closing is cancelled, so it is
+// not made anew; nor is the client pulled into a room made at the address
+// since by someone else. A room that did not end is put back as ever. The
+// quiet user's bookmark of the room goes untold to their contacts, as an
+// active user's is told.
+func TestXMPPHostedRoomEndedClientKept(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	remote := env.remote(t, "remote.test")
+	if _, valid := remote.link(t, false); valid != "valid" {
+		t.Fatalf("the remote's link: %s", valid)
+	}
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	client.send(`<presence xmlns="jabber:client"/>`)
+	occupant := func(room string, nick string) bool {
+		c := conference_of(room)
+		if c == nil {
+			return false
+		}
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants[nick]
+		return in
+	}
+	// A room made again at an address answers as it did the first time.
+	create := func(room string) {
+		t.Helper()
+		owner.forget()
+		owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		owner.expect(t, "the room made", `from="`+room+`/Bob"`, `code="201"`)
+		xmpp_configure(t, owner, room, "c-"+room, "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+	}
+	end := func(room string) {
+		t.Helper()
+		owner.send(`<iq xmlns="jabber:client" type="set" id="d-` + room + `" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#owner"><destroy/></query></iq>`)
+		owner.expect(t, "the room ended", `id="d-`+room+`"`, `type="result"`)
+		conference_endings.Wait()
+	}
+	// Alice's bookmarks are read by her contacts, carol among them.
+	alice := db_user_brief(env.alice, "networks")
+	alice.exec("insert into roster (account, address, subscription, listed, created, updated) values ('x1', 'carol@remote.test', 'both', 1, 1, 1)")
+	alice.exec("insert into nodes (account, node, access, maximum, created) values ('x1', ?, 'presence', 1000, 1)", xmpp_ns_bookmarks)
+	retracted := func(room string) int {
+		return len(remote.heard(`to="carol@remote.test"`, `<retract id="`+room+`"`))
+	}
+	club, den, hall := "club@rooms.example.com", "den@rooms.example.com", "hall@rooms.example.com"
+	for _, room := range []string{club, den, hall} {
+		create(room)
+		client.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		wait(t, "CONTROL: alice's client in "+room, func() bool { return occupant(room, "Alice") })
+		alice.exec("insert into items (account, node, item, payload, updated) values ('x1', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", xmpp_ns_bookmarks, room)
+	}
+
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "CONTROL: closing takes alice's client out of the rooms", func() bool {
+		return !occupant(club, "Alice") && !occupant(den, "Alice") && !occupant(hall, "Alice")
+	})
+	end(club)
+	end(den)
+	create(den)
+	if found, _ := alice.exists("select 1 from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, club); found {
+		t.Error("CONTROL: the closing user's bookmark of the room that ended kept")
+	}
+	if code := closure_cancelled(env.alice.UID); code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	wait(t, "CONTROL: cancelling puts alice's client back in the room that did not end", func() bool { return occupant(hall, "Alice") })
+	time.Sleep(300 * time.Millisecond)
+	if conference_of(club) != nil {
+		t.Error("THE POINT: putting alice's client back made anew the room that ended while she was closing")
+	}
+	if occupant(den, "Alice") {
+		t.Error("THE POINT: putting alice's client back pulled it into a room someone else made where the one that ended was")
+	}
+
+	// Active again, her bookmark of a room that ends is told to carol, after
+	// the one that ended while she was closing would have been.
+	end(hall)
+	wait(t, "CONTROL: an active user's bookmark withdrawn told to her contacts", func() bool { return retracted(hall) == 1 })
+	if n := retracted(club); n != 0 {
+		t.Errorf("THE POINT: a closing user's bookmark withdrawn was told to her contacts %d times", n)
+	}
+}
+
+// TestXMPPHostedRoomEndedBeforeItsPass: a closing user's client, kept to be
+// put back in a room of this server's, is let go of it as the room ends, not
+// once the accounts here are let go of it in turn: a cancel landing while
+// that waits behind other rooms ended puts it back in no room made anew.
+func TestXMPPHostedRoomEndedBeforeItsPass(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	// The test's users table predates the purge timestamp a closing sets.
+	db_open("db/users.db").exec("alter table users add column purge integer not null default 0")
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	client.send(`<presence xmlns="jabber:client"/>`)
+	room := "club@rooms.example.com"
+	in := func() bool {
+		c := conference_of(room)
+		if c == nil {
+			return false
+		}
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants["Alice"]
+		return in
+	}
+	owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	owner.expect(t, "the room made", `from="`+room+`/Bob"`, `code="201"`)
+	xmpp_configure(t, owner, room, "c1", "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+	client.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	wait(t, "CONTROL: alice's client in the room", in)
+	if _, err := user_close(env.alice, ""); err != nil {
+		t.Fatal(err)
+	}
+	wait(t, "CONTROL: closing takes alice's client out of the room", func() bool { return !in() })
+
+	// The rooms ended before it are still being let go of.
+	released := false
+	release := func() {
+		released = true
+		conference_ended_lock.Lock()
+		conference_ending = false
+		conference_ended_lock.Unlock()
+		conference_release("other@rooms.example.com")
+		conference_endings.Wait()
+	}
+	t.Cleanup(func() {
+		if !released {
+			release()
+		}
+	})
+	conference_ended_lock.Lock()
+	conference_ending = true
+	conference_ended_lock.Unlock()
+	owner.send(`<iq xmlns="jabber:client" type="set" id="d1" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#owner"><destroy/></query></iq>`)
+	owner.expect(t, "the room ended", `id="d1"`, `type="result"`)
+	if code := closure_cancelled(env.alice.UID); code != 200 {
+		t.Fatalf("cancel = %d", code)
+	}
+	time.Sleep(300 * time.Millisecond)
+	conference_ended_lock.Lock()
+	waiting := conference_ended[room]
+	conference_ended_lock.Unlock()
+	if !waiting {
+		t.Error("CONTROL: the room's accounts were let go of before the cancel")
+	}
+	if conference_of(room) != nil {
+		t.Error("THE POINT: a cancel landing before the room's accounts were let go of put alice's client back in it, made anew")
+	}
+	release()
+}
+
+// TestXMPPHostedRoomEndedUnconfigured: a room anyone here makes by joining it,
+// ended before it is configured - its making cancelled or the room destroyed -
+// leaves every other account's joins and bookmarks of the address as they
+// were, as none but its owner can have joined it. One ended once configured
+// lets them go, a bookmark spelt in capitals beyond ASCII among them. The
+// rooms ended are let go of in turn by one goroutine: a
+// room ended while it is at work waits for it, starting none of its own.
+func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	ghost, spectre, haunt, wraith := "ghost@rooms.example.com", "spectre@rooms.example.com", "équipe@rooms.example.com", "wraith@rooms.example.com"
+	bob := db_user_brief(env.bob, "networks")
+	b := &xmpp_account{user: env.bob, id: "x2", address: mustjid("bob@example.com")}
+	// Bob's client bookmarked one room with its letters in capitals, beyond
+	// ASCII too.
+	spelt := map[string]string{ghost: ghost, spectre: spectre, haunt: "ÉQUIPE@Rooms.example.com", wraith: wraith}
+	for _, room := range []string{ghost, spectre, haunt, wraith} {
+		bob.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x2', 'bob@example.com', ?, 'bob', '', 0, 1)", room)
+		bob.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", xmpp_ns_bookmarks, spelt[room])
+	}
+	kept := func(room string) bool {
+		bookmarked, _ := bob.exists("select 1 from items where account='x2' and node=? and item=?", xmpp_ns_bookmarks, spelt[room])
+		return bookmarked && xmpp_joined_of(b, room) != nil
+	}
+	gone := func(room string) bool {
+		bookmarked, _ := bob.exists("select 1 from items where account='x2' and node=? and item=?", xmpp_ns_bookmarks, spelt[room])
+		return !bookmarked && xmpp_joined_of(b, room) == nil
+	}
+	open := func(room string) {
+		t.Helper()
+		client.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		client.expect(t, "the room made", `from="`+room+`/Alice"`, `code="201"`)
+	}
+	owned := func(room string, id string, inner string) {
+		t.Helper()
+		client.send(`<iq xmlns="jabber:client" type="set" id="` + id + `" to="` + room + `"><query xmlns="http://jabber.org/protocol/muc#owner">` + inner + `</query></iq>`)
+		client.expect(t, "the owner's request answered", `id="`+id+`"`, `type="result"`)
+	}
+
+	open(ghost)
+	owned(ghost, "o1", `<x xmlns="jabber:x:data" type="cancel"/>`)
+	open(spectre)
+	owned(spectre, "o2", `<destroy/>`)
+	conference_endings.Wait()
+	time.Sleep(300 * time.Millisecond)
+	for _, room := range []string{ghost, spectre} {
+		if conference_of(room) != nil {
+			t.Fatalf("CONTROL: %s not ended", room)
+		}
+		if !kept(room) {
+			t.Errorf("THE POINT: a room ended before it was configured let another account go of %s", room)
+		}
+	}
+	if occupancy_test_left(env, ghost) || occupancy_test_left(env, spectre) {
+		t.Error("THE POINT: chat told rooms ended before they were configured were left")
+	}
+
+	// A room ended once configured, while the rooms ended before it are being
+	// let go of, waits its turn.
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			conference_ended_lock.Lock()
+			conference_ending = false
+			conference_ended_lock.Unlock()
+			conference_release(wraith)
+			conference_endings.Wait()
+		}
+	})
+	conference_ended_lock.Lock()
+	conference_ending = true
+	conference_ended_lock.Unlock()
+	open(haunt)
+	xmpp_configure(t, client, haunt, "c1", "muc#roomconfig_persistentroom", "1")
+	owned(haunt, "o3", `<destroy/>`)
+	time.Sleep(300 * time.Millisecond)
+	if !kept(haunt) {
+		t.Error("THE POINT: a room ended while others were being let go of was let go of beside them")
+	}
+	conference_ended_lock.Lock()
+	waiting := len(conference_ended)
+	conference_ending = false
+	conference_ended_lock.Unlock()
+	if waiting != 1 {
+		t.Errorf("THE POINT: %d rooms wait their turn, want the one ended", waiting)
+	}
+	conference_release(wraith)
+	released = true
+	conference_endings.Wait()
+	if !gone(haunt) || !gone(wraith) {
+		t.Errorf("THE POINT: the rooms ended once configured were not let go of in turn: %v %v", gone(haunt), gone(wraith))
+	}
+}
+
 // TestXMPPHostedJoinAnsweredWhileQuiet: a join the room took in as the user
 // closed their account, ending only once their sessions have left the rooms
 // they were in - the history waited for, which nothing of the room's reaches
@@ -930,6 +1185,121 @@ func TestXMPPHostedRejoinRetriedAfresh(t *testing.T) {
 	link.write(`<presence xmlns="jabber:server" from="` + room + `/bobby" ` + to + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
 	link.write(`<message xmlns="jabber:server" from="` + room + `" ` + to + ` type="groupchat" id="s1"><subject/></message>`)
 	wait(t, "the room joined", func() bool { return xmpp_joining_of(a, room) == nil })
+}
+
+// TestXMPPHostedRejoinNicksTaken: a room joined again where others go by
+// every nick the account asks for has refused the nicks alone: it stays kept
+// and bookmarked, chat is not told it was left, and it is tried again, after
+// a retry refused so too.
+func TestXMPPHostedRejoinNicksTaken(t *testing.T) {
+	saved, history := xmpp_retries, xmpp_history_wait
+	xmpp_retries = []time.Duration{100 * time.Millisecond, 100 * time.Millisecond}
+	xmpp_history_wait = 5 * time.Second
+	t.Cleanup(func() { xmpp_retries, xmpp_history_wait = saved, history })
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	room := "crowded@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, room)
+	db := db_user_brief(env.bob, "networks")
+	db.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"><nick>bob</nick></conference>', 1)", xmpp_ns_bookmarks, room)
+	asked := func(nick string) int {
+		return len(remote.heard(`to="`+room+`/`+nick+`"`, `xmlns="http://jabber.org/protocol/muc"`))
+	}
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+	nicks := xmpp_nicks("bob", "bob", "bob")
+	// The room refuses each nick it is asked under, the nth time it is asked.
+	refuse := func(n int) {
+		t.Helper()
+		for _, nick := range nicks {
+			wait(t, "the room asked under "+nick, func() bool { return asked(nick) == n })
+			link.write(`<presence xmlns="jabber:server" from="` + room + `/` + nick + `" ` + to + ` type="error"><error type="cancel"><conflict xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+		}
+	}
+	go xmpp_rooms_check(true)
+	refuse(1)
+	wait(t, "THE POINT: the room where every nick is taken tried again", func() bool { return asked(nicks[0]) == 2 })
+	bookmarked, _ := db.exists("select 1 from items where account='x2' and node=? and item=?", xmpp_ns_bookmarks, room)
+	if xmpp_joined_of(a, room) == nil || !bookmarked || occupancy_test_left(env, room) {
+		t.Errorf("THE POINT: the room where every nick is taken kept %v, bookmarked %v, chat told it was left %v", xmpp_joined_of(a, room) != nil, bookmarked, occupancy_test_left(env, room))
+	}
+	refuse(2)
+	wait(t, "THE POINT: the room where every nick is taken on a retry tried again", func() bool { return asked(nicks[0]) == 3 })
+	link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" ` + to + `><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="participant"/><status code="110"/></x></presence>`)
+	link.write(`<message xmlns="jabber:server" from="` + room + `" ` + to + ` type="groupchat" id="s1"><subject/></message>`)
+	wait(t, "the room joined", func() bool { return xmpp_joining_of(a, room) == nil })
+}
+
+// TestXMPPRoomBookmarkDroppedAsSpelt: a room the account is put out of, or
+// whose rejoin it refuses, goes from the bookmarks as the client that
+// bookmarked it spelt its address, in whatever case, beyond ASCII too.
+func TestXMPPRoomBookmarkDroppedAsSpelt(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	kicked, banned, closed := "kicked@remote.test", "équipe@remote.test", "closed@remote.test"
+	remote, link, a := occupancy_test_remote(t, env, kicked, banned, closed)
+	db := db_user_brief(env.bob, "networks")
+	spelt := map[string]string{kicked: "Kicked@Remote.test", banned: "ÉQUIPE@remote.test", closed: "CLOSED@remote.test"}
+	for _, item := range spelt {
+		db.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", xmpp_ns_bookmarks, item)
+	}
+	bookmarked := func(room string) bool {
+		found, _ := db.exists("select 1 from items where account='x2' and node=? and item=?", xmpp_ns_bookmarks, spelt[room])
+		return found
+	}
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+
+	for room, code := range map[string]string{kicked: "307", banned: "301"} {
+		link.write(`<presence xmlns="jabber:server" from="` + room + `/bob" ` + to + ` type="unavailable"><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="member" role="none"/><status code="` + code + `"/><status code="110"/></x></presence>`)
+		wait(t, "CONTROL: the account put out of "+room, func() bool { return xmpp_joined_of(a, room) == nil && occupancy_test_left(env, room) })
+		if bookmarked(room) {
+			t.Errorf("THE POINT: the room the account was put out of kept its bookmark spelt %s", spelt[room])
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- xmpp_room_rejoin(a, xmpp_joined_of(a, closed)) }()
+	wait(t, "the room asked", func() bool {
+		return len(remote.heard(`to="`+closed+`/bob"`, `xmlns="http://jabber.org/protocol/muc"`)) == 1
+	})
+	link.write(`<presence xmlns="jabber:server" from="` + closed + `/bob" ` + to + ` type="error"><error type="auth"><forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+	if err := <-done; err == nil {
+		t.Fatal("CONTROL: the room's refusal joined it")
+	}
+	if xmpp_joined_of(a, closed) != nil {
+		t.Error("CONTROL: the room that refused the account still kept")
+	}
+	if bookmarked(closed) {
+		t.Errorf("THE POINT: the room that refused the account kept its bookmark spelt %s", spelt[closed])
+	}
+}
+
+// TestXMPPRejoinBookmarkNickAsSpelt: a room joined again under a nick taken
+// from its bookmark's name, the nick taken meanwhile, goes back to the
+// bookmark's name, however the client spelt the room it bookmarked, in
+// capitals beyond ASCII too.
+func TestXMPPRejoinBookmarkNickAsSpelt(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	room, spelt := "équipe@remote.test", "ÉQUIPE@Remote.test"
+	remote, link, a := occupancy_test_remote(t, env, room)
+	db := db_user_brief(env.bob, "networks")
+	db.exec("update joined set nick='bobby2' where account='x2' and room=?", room)
+	db.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"><nick>bobby</nick></conference>', 1)", xmpp_ns_bookmarks, spelt)
+	asked := func(nick string) int {
+		return len(remote.heard(`to="`+room+`/`+nick+`"`, `xmlns="http://jabber.org/protocol/muc"`))
+	}
+	to := `to="bob@example.com/` + xmpp_mochi_resource + `"`
+	done := make(chan error, 1)
+	go func() { done <- xmpp_room_rejoin(a, xmpp_joined_of(a, room)) }()
+	wait(t, "the room asked under the nick it went by", func() bool { return asked("bobby2") == 1 })
+	link.write(`<presence xmlns="jabber:server" from="` + room + `/bobby2" ` + to + ` type="error"><error type="cancel"><conflict xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+	wait(t, "THE POINT: the room asked under the bookmark's name, the nick it went by taken", func() bool { return asked("bobby") == 1 || asked("bobby22") == 1 })
+	if asked("bobby") != 1 {
+		t.Errorf("THE POINT: the room was asked under bobby22, not the name the bookmark spelt %s gives", spelt)
+	}
+	// The room ends the join, under whichever nick it was asked.
+	link.write(`<presence xmlns="jabber:server" from="` + room + `/bobby" ` + to + ` type="error"><error type="auth"><forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+	<-done
 }
 
 // occupancy_test_remote is the remote server remote.test with a link of its

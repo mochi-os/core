@@ -1325,7 +1325,7 @@ func mastodon_push(s *mastodon_session, notification map[string]any) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		response, err := webpush.SendNotificationWithContext(ctx, []byte(json_encode(payload)), subscription, &webpush.Options{
 			HTTPClient:      mastodon_guarded{s.user},
-			Subscriber:      webpush_subject,
+			Subscriber:      webpush_signer(s.domain),
 			VAPIDPublicKey:  webpush_public,
 			VAPIDPrivateKey: webpush_private,
 			TTL:             86400,

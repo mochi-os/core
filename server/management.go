@@ -265,6 +265,40 @@ func (r *xmpp_resource) unkeep(to jid.JID) {
 	}
 }
 
+// xmpp_unkept forgets a room of this server's that has ended, and each
+// address in it, for every client kept to be put back where its user's quiet
+// took it from (keep): putting it back (rejoin) would make the room anew, or
+// pull the client into one someone made at the address since. It runs as the
+// room ends (destroy), before a quiet lifted meanwhile can take what is kept
+// (xmpp_reappear). An address is the same in any case (xmpp_folded).
+func xmpp_unkept(room string) {
+	folded := xmpp_folded(room)
+	xmpp_resources_lock.Lock()
+	var bound []*xmpp_resource
+	for _, resources := range xmpp_resources {
+		for _, r := range resources {
+			bound = append(bound, r)
+		}
+	}
+	xmpp_resources_lock.Unlock()
+	for _, r := range bound {
+		r.lock.Lock()
+		if r.kept != nil {
+			for kept := range r.kept.rooms {
+				if xmpp_folded(kept) == folded {
+					delete(r.kept.rooms, kept)
+				}
+			}
+			for address := range r.kept.directed {
+				if target, err := jid.Parse(address); err == nil && target.Bare().String() == folded {
+					delete(r.kept.directed, address)
+				}
+			}
+		}
+		r.lock.Unlock()
+	}
+}
+
 // xmpp_directed_drop forgets an address a client sent presence of its own,
 // and with a bare address each of its resources, as presence to a bare
 // address reaches each of them.

@@ -145,8 +145,13 @@ func tokens_sweep() {
 
 // token_idle is how long a sign-in has rested, which its refresh token lasts
 // so long unused: since it was last used (accesses), else since it was made.
+// A suspended user's rest is held as it was at the suspension (tokens_lapsed),
+// kept negated in place of the time last used.
 func token_idle(hash string, created int64) int64 {
 	used := token_used(hash)
+	if used < 0 {
+		return -used
+	}
 	if used == 0 {
 		used = created
 	}
@@ -154,31 +159,39 @@ func token_idle(hash string, created int64) int64 {
 }
 
 // tokens_lapsed ends a user's sign-ins whose refresh tokens have rested past
-// their life (token_idle), as the sweep would, as the user is suspended: the
-// suspension's lifting restarts the rest (tokens_restart), which would
-// otherwise renew one that had lapsed before it.
+// their life (token_idle), as the sweep would, as the user is suspended, and
+// holds the rest of each other where it is (token_idle), for the suspension's
+// lifting to go on with (tokens_restart): the time suspended does not count
+// toward it. One held already stays as it is held.
 func tokens_lapsed(uid string) {
 	refresh := max(signin_refresh_lifetime, int64(xrpc_refresh_lifetime))
 	rows, _ := db_open("db/users.db").rows("select hash, created from tokens where user=? and kind=? and refresh!=''", uid, token_signin)
+	sessions := db_open("db/sessions.db")
 	for _, row := range rows {
-		if token_idle(row_string(row, "hash"), row_int(row, "created")) > refresh {
-			token_delete(row_string(row, "hash"))
+		hash := row_string(row, "hash")
+		idle := token_idle(hash, row_int(row, "created"))
+		if idle > refresh {
+			token_delete(hash)
+			continue
 		}
+		sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", hash, uid, -max(idle, 1))
 	}
 }
 
-// tokens_restart restarts the rest of each of a user's sign-ins that a
-// refresh token renews, as their suspension is lifted: the time suspended
-// does not count toward how long the refresh token lasts unused (token_idle),
-// which every check of it reads (signin_token_refresh, clients_refresh,
-// xrpc_refresh_session, tokens_sweep). It runs before the suspension is
+// tokens_restart goes on with the rest of each of a user's sign-ins that a
+// refresh token renews where their suspension held it (tokens_lapsed), as the
+// suspension is lifted: the time suspended does not count toward how long the
+// refresh token lasts unused (token_idle), which every check of it reads
+// (signin_token_refresh, clients_refresh, xrpc_refresh_session, tokens_sweep).
+// One not held - its user suspended by a core that held none - rests as long
+// as it has, and lapses as its life is past. It runs before the suspension is
 // lifted, so a refresh as it is lifted finds the user suspended or the rest
-// restarted.
+// going on.
 func tokens_restart(uid string) {
 	rows, _ := db_open("db/users.db").rows("select hash from tokens where user=? and kind=? and refresh!=''", uid, token_signin)
 	sessions := db_open("db/sessions.db")
 	for _, row := range rows {
-		sessions.exec("insert into accesses (hash, user, used) values (?, ?, ?) on conflict(hash) do update set used=excluded.used", row_string(row, "hash"), uid, now())
+		sessions.exec("update accesses set used=?+used where hash=? and used<0", now(), row_string(row, "hash"))
 	}
 }
 
@@ -237,7 +250,8 @@ func token_list(user string, app string, scope string) []map[string]any {
 }
 
 // token_useds returns the last-used timestamp by hash for every token belonging
-// to a user. Unknown hashes map to 0.
+// to a user. Unknown hashes map to 0, as does a sign-in whose rest a
+// suspension holds (tokens_lapsed), which keeps no time.
 func token_useds(user string) map[string]int64 {
 	out := map[string]int64{}
 	rows, err := db_open("db/sessions.db").rows("select hash, used from accesses where user=?", user)
@@ -247,7 +261,7 @@ func token_useds(user string) map[string]int64 {
 	for _, r := range rows {
 		hash, _ := r["hash"].(string)
 		used, _ := r["used"].(int64)
-		out[hash] = used
+		out[hash] = max(used, 0)
 	}
 	return out
 }

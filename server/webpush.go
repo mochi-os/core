@@ -138,19 +138,33 @@ var webpush_private string
 var webpush_once sync.Once
 
 // webpush_subject is the contact a push service reaches this server's operator
-// at, the VAPID "sub" claim (RFC 8292 section 2.1): the administrator's address
-// ([email] admin). A push service may refuse an unreachable subject, and a 403
-// retires a subscription, so the placeholder is left only to a server that
-// names none. webpush-go writes "mailto:" before
-// anything that is not an https address, so an address is given bare: the
-// literal "mailto:webpush@localhost" every send used went out as
-// "mailto:mailto:webpush@localhost".
+// at: the administrator's address ([email] admin), or "" for none. A push is
+// signed with the subject webpush_signer gives.
 var webpush_subject string
 
 // webpush_contact builds webpush_subject from the configuration.
 func webpush_contact() string {
 	if admin := strings.TrimSpace(ini_string("email", "admin", "")); admin != "" && email_valid(admin) {
 		return admin
+	}
+	return ""
+}
+
+// webpush_signer is the VAPID "sub" claim (RFC 8292 section 2.1) a push to a
+// subscription made on host is signed with: the administrator's address
+// (webpush_subject), else https on host where the server serves it, else
+// the placeholder webpush@localhost. A push service may refuse an
+// unreachable subject, and a 403 retires a subscription, so the placeholder
+// is left only to a subscription tied to no domain the server serves.
+// webpush-go writes "mailto:" before anything that is not an https address,
+// so an address is given bare: the literal "mailto:webpush@localhost" every
+// send used went out as "mailto:mailto:webpush@localhost".
+func webpush_signer(host string) string {
+	if webpush_subject != "" {
+		return webpush_subject
+	}
+	if host = domain_normalise(host); host != "" && !strings.HasPrefix(host, "*.") && domain_served(host) {
+		return "https://" + host
 	}
 	return "webpush@localhost"
 }
@@ -177,12 +191,13 @@ func webpush_ensure() {
 }
 
 // webpush_send posts one payload to a subscription, sealed to its keys and
-// signed with this server's VAPID key and contact, and answers the push
+// signed with this server's VAPID key and the contact for host, the domain
+// the subscription was made on (webpush_signer), and answers the push
 // service's status; 0 with the error when the payload could not be sealed or
 // no answer came. Every Web Push this server sends - a browser's, a
 // UnifiedPush distributor's, and the tests of both - goes through here, so
 // they cannot drift apart again.
-func webpush_send(endpoint, auth, p256dh string, payload []byte, ttl int) (int, error) {
+func webpush_send(endpoint, auth, p256dh, host string, payload []byte, ttl int) (int, error) {
 	webpush_ensure()
 	if webpush_public == "" || webpush_private == "" {
 		return 0, errors.New("no VAPID keys")
@@ -193,7 +208,7 @@ func webpush_send(endpoint, auth, p256dh string, payload []byte, ttl int) (int, 
 		// http.Client with no timeout; a hanging push endpoint then blocks the
 		// notifications commit hook until the Starlark execution cap kills it.
 		HTTPClient:      account_client(15 * time.Second),
-		Subscriber:      webpush_subject,
+		Subscriber:      webpush_signer(host),
 		VAPIDPublicKey:  webpush_public,
 		VAPIDPrivateKey: webpush_private,
 		TTL:             ttl,

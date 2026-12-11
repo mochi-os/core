@@ -399,7 +399,7 @@ func TestPasskeyActionTakesLoopbackFromTheClient(t *testing.T) {
 	app := &App{id: "settings", latest: version, versions: map[string]*AppVersion{"1.0": version}}
 	version.app = app
 	resolution_invalidate()
-	session := login_create(user.UID, "127.0.0.1", "test")
+	session := login_create(user.UID, "127.0.0.1", "test", "")
 	token := auth_create_app_token(user.UID, session_hash(session), app.id)
 	if token == "" {
 		t.Fatal("could not mint the app token")

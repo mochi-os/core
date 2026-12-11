@@ -669,13 +669,13 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table if not exists verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	fake := create_mastodon_fake(t)
 	host := fake_host(fake.server)
 	// The browser whose session begins every step-up here, and another live
 	// session of the same user.
-	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
-	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "", "")}
+	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "", "")}
 	began := session_hash(browser.Value)
 
 	begin := func(challenge string) (string, error) {

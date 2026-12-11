@@ -647,7 +647,7 @@ func TestBlueskyOAuth(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
-	session := login_create(alice.UID, "", "")
+	session := login_create(alice.UID, "", "", "")
 
 	begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("bluesky")}, linked_kwargs("handle", fake.handle, "target", "/settings/networks")))
 	fake.lock.Lock()
@@ -804,6 +804,39 @@ func TestBlueskyClientDocument(t *testing.T) {
 	networks_development = true
 }
 
+// TestBlueskyClientPublicURL: the public URL the owner set names the client
+// on its own host alone - reached through a proxy there, so over plain HTTP -
+// and with no request at hand, as for a session from before each kept its
+// client id; another domain the server serves publishes the document naming
+// itself, so no client id shows the two share a server.
+func TestBlueskyClientPublicURL(t *testing.T) {
+	create_linked_test_env(t)
+	setting_set("oauth_public_url", "https://a.example:8443/")
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	e := bluesky_client_engine()
+	fetch := func(address string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", address, nil)
+		e.handler(c)
+		var body map[string]any
+		json_decode(w.Body.Bytes(), &body)
+		return w.Code, body
+	}
+	if status, document := fetch("https://example.com/oauth/client-metadata.json"); status != 200 || document["client_id"] != "https://example.com/oauth/client-metadata.json" {
+		t.Errorf("THE POINT: the client document on another served domain = %d %v, want it naming that domain", status, document)
+	}
+	if status, document := fetch("http://a.example/oauth/client-metadata.json"); status != 200 || document["client_id"] != "https://a.example:8443/oauth/client-metadata.json" {
+		t.Errorf("THE POINT: the client document on the public URL's host = %d %v, want it naming the public URL", status, document)
+	}
+	if base := bluesky_client_base(nil); base != "https://a.example:8443" {
+		t.Errorf("with no request at hand = %q, want the public URL", base)
+	}
+	if client := bluesky_client_of(&linked{data: map[string]any{}}); client != "https://a.example:8443/oauth/client-metadata.json" {
+		t.Errorf("a session that kept no client id = %q, want the public URL's", client)
+	}
+}
+
 // TestBlueskySessionWithoutClient: an OAuth session from before each kept
 // its client id, on a server with no public URL set for OAuth, has no client
 // to renew or end it as: its renewal asks the user to link the account again
@@ -845,10 +878,10 @@ func TestNetworkStepUpBluesky(t *testing.T) {
 	alice, fake := bluesky_test_setup(t)
 	sessions := db_open("db/sessions.db")
 	sessions.exec("create table if not exists verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'bluesky', ?, ?, 1, 'Alice', ?)", alice.UID, fake.did, alice.Username, now())
-	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
-	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "")}
+	browser := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "", "")}
+	stranger := &http.Cookie{Name: "session", Value: login_create(alice.UID, "", "", "")}
 	began := session_hash(browser.Value)
 
 	begin := func(challenge string) {

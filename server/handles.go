@@ -25,9 +25,11 @@ package main
 
 import (
 	"fmt"
+	"hash/fnv"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	sl "go.starlark.net/starlark"
@@ -258,19 +260,50 @@ func handle_available(user *User, domain string, name string, kind string) (stri
 	return domain, name, ""
 }
 
+// handle_locks are the locks names are reserved, given and released under
+// (handle_lock): a fixed number, so the names asked for, refused ones too, do
+// not each keep one for good. Handles sharing one wait on each other, which
+// is all it costs.
+var handle_locks [64]sync.Mutex
+
+// handle_lock is the lock a name is reserved, given and released under: the
+// handle's on a domain, for the handle and every name under it, as a name
+// under a handle is judged on the handle (handle_available) and goes with it
+// (handle_delete). A reservation under a handle and the handle's release go
+// one at a time, so none lands under a handle just released. Taken after the
+// user's own lock where both are held (handle_reserve, handle_give), alone by
+// a release, and never two at once, as two handles may share one.
+func handle_lock(domain string, name string) *sync.Mutex {
+	if parent := handle_parent(name); parent != "" {
+		name = parent
+	}
+	hash := fnv.New32a()
+	hash.Write([]byte(domain + "/" + name))
+	return &handle_locks[hash.Sum32()%uint32(len(handle_locks))]
+}
+
+// handle_checked runs between a reservation's or a gift's checks and its
+// insert, holding its locks; tests hold one there.
+var handle_checked = func() {}
+
 // handle_reserve reserves a name for a user, under the rules above. The
 // user's reservations are made one at a time, so the limit is judged on every
 // name they hold: several requests at once each passed the count before any
 // inserted. A name someone else reserves between the check and the insert is
-// answered as taken.
+// answered as taken, and one under a handle waits for the handle's release
+// (handle_lock), then is answered as parent.
 func handle_reserve(user *User, domain string, name string, kind string) (*handle, error) {
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
+	family := handle_lock(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	family.Lock()
+	defer family.Unlock()
 	domain, name, reason := handle_available(user, domain, name, kind)
 	if reason != "" {
 		return nil, fmt.Errorf("%s", reason)
 	}
+	handle_checked()
 	h := &handle{Domain: domain, Name: name, User: user.UID, Parent: handle_parent(name), Kind: kind, Created: time.Now().Unix()}
 	db := db_open("db/users.db")
 	result, err := db.internal.Exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?) on conflict (domain, name) do nothing", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
@@ -307,8 +340,12 @@ func handle_release(user *User, domain string, name string) error {
 // each, for whichever user holds them, one suspended too, whose accounts
 // would otherwise stay on a name someone else may take next. An account that
 // could not be removed keeps every name, to be released again, and says why
-// in its user's language (account_unremoved).
+// in its user's language (account_unremoved). No name is reserved under it
+// meanwhile (handle_lock).
 func handle_delete(h *handle) error {
+	family := handle_lock(h.Domain, h.Name)
+	family.Lock()
+	defer family.Unlock()
 	db := db_open("db/users.db")
 	var rows []handle
 	if err := db.scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name); err != nil {
@@ -595,10 +632,13 @@ func handle_give(administrator *User, user *User, domain string, name string) (*
 		return nil, "domain", nil
 	}
 	// One at a time with the user's own reservations, as handle_reserve makes
-	// them.
+	// them, and with the release of the handle the name is or sits under.
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
+	family := handle_lock(domain, name)
+	family.Lock()
+	defer family.Unlock()
 	// The user as they stand now: one deleted, suspended or closing their
 	// account since they were read is refused.
 	switch user = user_held(user.UID); {
@@ -622,6 +662,7 @@ func handle_give(administrator *User, user *User, domain string, name string) (*
 	} else if above := handle_get(domain, parent); above == nil || (above.User != user.UID && !user.administrator()) {
 		return nil, "parent", nil
 	}
+	handle_checked()
 	h := &handle{Domain: domain, Name: name, User: user.UID, Parent: handle_parent(name), Kind: "handle", Created: time.Now().Unix()}
 	result, err := db_open("db/users.db").internal.Exec("insert into handles (domain, name, user, parent, kind, created) values (?, ?, ?, ?, ?, ?) on conflict (domain, name) do nothing", h.Domain, h.Name, h.User, h.Parent, h.Kind, h.Created)
 	if err != nil {

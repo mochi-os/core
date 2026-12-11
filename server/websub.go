@@ -217,14 +217,31 @@ func websub_send(user *User, timeout time.Duration, method string, target string
 
 // === Subscribing at other hubs ===
 
+// websub_base is where a user's subscriptions have their callbacks: on the
+// domain of the user's first hosted account the server still serves by a row
+// of its own (domain_hosted, server_public_url), which a subscription renewed
+// or ended with no request at hand finds again; with none, on the public URL
+// the owner set; else nowhere. No domain is the server's own, and the user's
+// own shows the hub no other domain the server serves.
+func websub_base(user *User) string {
+	rows, _ := networks_database().rows("select domain from actors where user=? and deleted=0 order by created, id", user.UID)
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); domain_hosted(domain) {
+			return server_public_url(domain)
+		}
+	}
+	return server_public_url("")
+}
+
 // websub_ask asks a subscription's hub to subscribe or to unsubscribe; the
-// hub then checks with the callback, on the public URL the owner set: a
-// subscription is renewed with no request at hand, and no domain is the
-// server's own.
+// hub then checks with the callback, on the user's domain (websub_base).
 func websub_ask(row map[string]any, mode string) error {
 	user := user_by_uid(row_string(row, "user"))
-	base := server_public_url("")
-	if user == nil || base == "" {
+	if user == nil {
+		return fmt.Errorf("no callback")
+	}
+	base := websub_base(user)
+	if base == "" {
 		return fmt.Errorf("no callback")
 	}
 	form := url.Values{}
@@ -920,8 +937,9 @@ func websub_calling(t *sl.Thread) (*User, *App) {
 // call the app's websub/notify function with the source; answers whether the
 // subscription is asked for or held. A source already subscribed to the same
 // topic at the same hub stays as it is; one that moves to another lets the
-// old subscription go. False where the owner has set no public URL for the
-// hub to reach, or a hub refused the same subscription within the day
+// old subscription go. The hub reaches the callback on the domain of the
+// user's hosted account, else on the public URL the owner set. False where
+// there is neither, or a hub refused the same subscription within the day
 func api_websub_subscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var source, topic, hub string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "source", &source, "topic", &topic, "hub", &hub); err != nil {
@@ -937,7 +955,7 @@ func api_websub_subscribe(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	if source == "" || !websub_web(topic) || !websub_web(hub) {
 		return sl_error(fn, "invalid source, topic or hub")
 	}
-	if !networks_development || server_public_url("") == "" {
+	if !networks_development || websub_base(user) == "" {
 		return sl.False, nil
 	}
 	db := networks_database()
@@ -1015,11 +1033,12 @@ func api_websub_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 
 // mochi.websub.hub(topic, key) -> string: Name a web feed the app serves as a
 // topic this server's hub publishes, under a key of the app's own, and answer
-// the hub's address for the feed to name, on the public URL the owner set,
-// else on the topic's own domain; "" while the development switch is off. The
-// topic must be an address on a domain this server serves. The hub asks the
-// app's websub/topic function whether the topic is still published before it
-// takes a subscription, and its websub/content function for the document
+// the hub's address for the feed to name, on the topic's own domain, or on
+// the public URL the owner set where it names that domain; "" while the
+// development switch is off. The topic must be an address on a domain this
+// server serves. The hub asks the app's websub/topic function whether the
+// topic is still published before it takes a subscription, and its
+// websub/content function for the document
 func api_websub_hub(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var topic, key string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "topic", &topic, "key", &key); err != nil {

@@ -152,7 +152,7 @@ func TestAnonymousPageIsMarked(t *testing.T) {
 	n := now()
 	users.exec("insert into users (uid, username, role, created, updated) values ('u1', 'test@example.com', 'user', ?, ?)", n, n)
 	sessions := db_open("db/sessions.db")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u1', ?, 'secret-for-marked-test-123456', ?, ?, '127.0.0.1', 'test')", session_hash("marked-session"), n+86400, n)
 

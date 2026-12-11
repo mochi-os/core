@@ -1474,7 +1474,7 @@ func TestBrowserPushEndsWithItsSignIn(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer server.Close()
-	code := login_create(user.UID, "127.0.0.1", "test")
+	code := login_create(user.UID, "127.0.0.1", "test", "")
 	live := session_hash(code)
 	permission_grant(user, "notifier", "accounts/write")
 

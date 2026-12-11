@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 57
+	schema_version = 58
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -366,7 +366,7 @@ func db_create(names ...string) {
 		sessions := db_open("db/sessions.db")
 		sessions.exec("create table if not exists codes ( code text not null, username text not null, expires integer not null, primary key ( code, username ) )")
 		sessions.exec("create index if not exists codes_expires on codes( expires )")
-		sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+		sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 		sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 		sessions.exec("create index if not exists sessions_expires on sessions(expires)")
 		sessions.exec("create index if not exists sessions_user on sessions(user)")
@@ -2519,6 +2519,8 @@ func db_upgrade() {
 			db_upgrade_56()
 		case 57:
 			db_upgrade_57()
+		case 58:
+			db_upgrade_58()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5395,6 +5397,26 @@ func db_upgrade_57() {
 		}
 	}
 	domains.exec("create table if not exists refusals (domain text not null primary key, created integer not null)")
+}
+
+// db_upgrade_58 gives sessions.db's sessions host, the host each was issued
+// on (login_create), which a whole site beside a host people sign in on
+// with no domain of the server's is sandboxed by (site_signin). The sessions
+// held before take an empty host, which counts as none. A sessions.db with no
+// sessions table has nothing to change; db_create lays the same for new
+// installs.
+func db_upgrade_58() {
+	sessions := db_open("db/sessions.db")
+	found, err := sessions.exists("select 1 from sqlite_master where type='table' and name='sessions'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 58: sessions table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if have, _ := sessions.exists("select 1 from pragma_table_info('sessions') where name='host'"); !have {
+		sessions.exec("alter table sessions add column host text not null default ''")
+	}
 }
 
 // db_upgrade_12 adds the handle registry to users.db; db_create carries the

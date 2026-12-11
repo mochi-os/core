@@ -479,8 +479,12 @@ func TestAutomaticHTTPSRegistersOnIssue(t *testing.T) {
 	}
 	t.Cleanup(func() { domains_acme_manager = saved })
 
-	// The authority validating an order: the challenge's certificate is
-	// presented, and the name is not registered on it.
+	// The authority validating an order, which a browser's handshake taking
+	// up the name began: the challenge's certificate is presented, and the
+	// name is not registered on it.
+	if err := automatic_take("www.here.example.com"); err != nil {
+		t.Fatalf("CONTROL: the name was not taken up: %v", err)
+	}
 	automatic_certificate(t, directory, "www.here.example.com+token", "www.here.example.com")
 	challenge := automatic_hello("www.here.example.com")
 	challenge.SupportedProtos = []string{acme.ALPNProto}
@@ -590,6 +594,93 @@ func TestAutomaticHTTPSDeletedStaysDeleted(t *testing.T) {
 	}
 	if domains_automatic_refused("www.here3.com") {
 		t.Error("a name under another registrable domain is refused")
+	}
+}
+
+// TestDomainDeleteForgetsCertificates: deleting a domain removes from the
+// certificate cache its certificates and its challenge's, and those of the
+// names under it no row covers now, keeping a name under it with a row of its
+// own, one automatic HTTPS has taken up in the window, a name merely ending
+// in it, another domain's and the account key. The cache then stores no
+// certificate for the name, nor for any other no row covers, while it stores
+// one for a name automatic HTTPS has taken up, as its first issue is, before
+// its row; and the authority's validation of the name is not answered, so a
+// renewal the manager has under way for it issues nothing.
+func TestDomainDeleteForgetsCertificates(t *testing.T) {
+	create_automatic_test_env(t)
+	directory := t.TempDir()
+	saved := domains_acme_manager
+	domains_acme_manager = &autocert.Manager{
+		Prompt:     autocert.AcceptTOS,
+		HostPolicy: domains_host_policy,
+		Cache:      domains_cache{autocert.DirCache(directory)},
+	}
+	t.Cleanup(func() { domains_acme_manager = saved })
+	thread := domains_names_thread(t)
+	remove := sl.NewBuiltin("mochi.domain.delete", api_domain_delete)
+	if err := automatic_take("www.here7.com"); err != nil {
+		t.Fatalf("CONTROL: the name was not taken up: %v", err)
+	}
+	for _, name := range []string{"shop.example.com", "blog.shop.example.com", "other.example.org", "here7.com"} {
+		if _, err := domain_register(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := []string{"shop.example.com", "shop.example.com+rsa", "shop.example.com+token", "www.shop.example.com",
+		"blog.shop.example.com", "notshop.example.com", "other.example.org", "acme_account+key", "here7.com", "www.here7.com"}
+	for _, entry := range entries {
+		if err := os.WriteFile(filepath.Join(directory, entry), []byte("pem"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"shop.example.com", "here7.com"} {
+		if _, err := api_domain_delete(thread, remove, sl.Tuple{sl.String(name)}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gone := map[string]bool{"shop.example.com": true, "shop.example.com+rsa": true, "shop.example.com+token": true, "www.shop.example.com": true, "here7.com": true}
+	for _, entry := range entries {
+		_, err := os.Stat(filepath.Join(directory, entry))
+		if gone[entry] && err == nil {
+			t.Errorf("THE POINT: %s is still in the cache once its domain was deleted", entry)
+		}
+		if !gone[entry] && err != nil {
+			t.Errorf("%s was removed from the cache with another domain: %v", entry, err)
+		}
+	}
+
+	cache := domains_acme_manager.Cache
+	ctx := context.Background()
+	for _, entry := range []string{"shop.example.com", "shop.example.com+rsa", "www.here9.com"} {
+		if err := cache.Put(ctx, entry, []byte("pem")); err == nil {
+			t.Errorf("THE POINT: a certificate for %s, which no row covers, was stored", entry)
+		}
+		if _, err := os.Stat(filepath.Join(directory, entry)); err == nil {
+			t.Errorf("THE POINT: %s is in the cache", entry)
+		}
+	}
+	if err := automatic_take("www.here8.com"); err != nil {
+		t.Fatalf("CONTROL: the name was not taken up: %v", err)
+	}
+	for _, entry := range []string{"www.here8.com", "blog.shop.example.com", "acme_account+key"} {
+		if err := cache.Put(ctx, entry, []byte("pem")); err != nil {
+			t.Errorf("THE POINT: %s was not stored: %v", entry, err)
+		}
+	}
+
+	// The authority validating an order for the deleted domain, as a renewal
+	// under way makes one: not answered. One for a name taken up is.
+	for _, name := range []string{"shop.example.com", "www.here8.com"} {
+		automatic_certificate(t, directory, name+"+token", name)
+		challenge := automatic_hello(name)
+		challenge.SupportedProtos = []string{acme.ALPNProto}
+		certificate, err := domains_get_certificate(challenge)
+		if name == "shop.example.com" && (err == nil || certificate != nil) {
+			t.Error("THE POINT: the authority's validation of a deleted domain was answered")
+		}
+		if name == "www.here8.com" && (err != nil || certificate == nil) {
+			t.Errorf("the authority's validation of a name taken up was not answered: %v", err)
+		}
 	}
 }
 

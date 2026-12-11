@@ -356,6 +356,40 @@ func TestXMPPNotices(t *testing.T) {
 	}
 }
 
+// TestXMPPNoticesComeFromTheAccountThatKnowsThem: a user with hosted XMPP
+// accounts on two domains is sent notices to an address from notices@ on
+// the domain of the account whose roster holds the address with a
+// subscription, newer though it is; with none holding it, or one holding it
+// with no subscription either way, from the oldest's.
+func TestXMPPNoticesComeFromTheAccountThatKnowsThem(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 2, 1)")
+	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
+	networks_database().exec("update actors set created=created+1 where id='x3'")
+	roster := db_user_brief(env.alice, "networks")
+	send := func(title string) string {
+		t.Helper()
+		if !notices_xmpp(env.alice, "carol@remote.test", title, "Hello", "") {
+			t.Fatalf("%s: the notice did not go", title)
+		}
+		wait(t, title+" at the linked account", func() bool { return len(remote.heard(title)) == 1 })
+		return remote.heard(title)[0]
+	}
+	if got := send("Known to no account"); !strings.Contains(got, `from="notices@example.com"`) {
+		t.Errorf("CONTROL: a notice to an address no account knows = %s, want it from the oldest account's domain", got)
+	}
+	roster.exec("insert into roster (account, address, subscription, ask, created, updated) values ('x3', 'carol@remote.test', 'none', 1, 1, 1)")
+	if got := send("Asked by the newer account"); !strings.Contains(got, `from="notices@example.com"`) {
+		t.Errorf("THE POINT: a notice to an address the newer account has only asked for = %s, want it from the oldest account's domain", got)
+	}
+	roster.exec("update roster set subscription='both', ask=0 where account='x3' and address='carol@remote.test'")
+	if got := send("Known to the newer account"); !strings.Contains(got, `from="notices@example.net"`) || !strings.Contains(got, `to="carol@remote.test"`) {
+		t.Errorf("THE POINT: a notice to an address on the newer account's roster = %s, want it from notices@example.net", got)
+	}
+}
+
 // subscription_rows is the delivery queue's rows of subscription changes for
 // a contact: each one's inbox (the side it changes), body and attempts.
 func subscription_rows(t *testing.T, address string) []map[string]any {

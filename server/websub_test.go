@@ -217,8 +217,9 @@ func websub_signature(secret string, body string) string {
 // and pushes inside the quiet time join the next; an unsigned or wrongly
 // signed push prompts nothing; a push to a callback that is gone answers
 // gone; unsubscribing tells the hub and ends once it checks; a hub's refusal
-// is kept and not asked again. The callback is on the public URL the owner
-// set, as a subscription is renewed with no request at hand: with none, no
+// is kept and not asked again. The callback is on the domain of the user's
+// hosted account, which a subscription renewed with no request at hand finds
+// again, with no public URL set: with no account and no public URL, no
 // domain being the server's own, nothing is subscribed.
 func TestWebsubSubscriber(t *testing.T) {
 	alice, a, calls := create_websub_test_env(t)
@@ -232,11 +233,11 @@ func TestWebsubSubscriber(t *testing.T) {
 		}
 		return value
 	}
+	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
 	if subscribe("s0") != sl.False {
-		t.Error("THE POINT: a subscription was asked for with no public URL for its callback")
+		t.Error("THE POINT: a subscription was asked for with no domain for its callback")
 	}
-	setting_set("oauth_public_url", "https://example.com")
-	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	networks_database().exec("update actors set deleted=0 where user=?", alice.UID)
 	if subscribe("s1") != sl.True {
 		t.Fatal("THE POINT: the subscription was not asked for")
 	}
@@ -360,6 +361,39 @@ func TestWebsubSubscriber(t *testing.T) {
 		t.Error("THE POINT: a source subscribed with the networks off")
 	}
 	networks_development = true
+}
+
+// TestWebsubCallbackDomain: a user's subscriptions have their callbacks on the
+// domain of the user's first hosted account the server still serves, the
+// public URL the owner set standing for that domain only where it names it;
+// with no such account, on the public URL the owner set, else nowhere.
+func TestWebsubCallbackDomain(t *testing.T) {
+	alice, _, _ := create_websub_test_env(t)
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	if base := websub_base(alice); base != "https://example.com" {
+		t.Errorf("THE POINT: with no public URL set = %q, want the account's domain", base)
+	}
+	setting_set("oauth_public_url", "https://a.example:8443")
+	if base := websub_base(alice); base != "https://example.com" {
+		t.Errorf("THE POINT: with a public URL naming another domain = %q, want the account's domain", base)
+	}
+	setting_set("oauth_public_url", "https://example.com:8443/")
+	if base := websub_base(alice); base != "https://example.com:8443" {
+		t.Errorf("with a public URL naming the account's domain = %q, want the public URL", base)
+	}
+	setting_set("oauth_public_url", "")
+	networks_database().exec("insert into actors (id, user, domain, handle, network, created) values ('g1', ?, 'gone.example', 'alice', 'fediverse', 0)", alice.UID)
+	if base := websub_base(alice); base != "https://example.com" {
+		t.Errorf("THE POINT: with an older account on a domain no longer served = %q, want the served one's", base)
+	}
+	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
+	if base := websub_base(alice); base != "" {
+		t.Errorf("with no account and no public URL = %q, want none", base)
+	}
+	setting_set("oauth_public_url", "https://a.example:8443")
+	if base := websub_base(alice); base != "https://a.example:8443" {
+		t.Errorf("with no account = %q, want the public URL", base)
+	}
 }
 
 // A websub_reader is a feed reader's server subscribing at the hub here: it

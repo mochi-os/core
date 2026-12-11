@@ -26,7 +26,7 @@ func oauth_binding_setup(t *testing.T) {
 	create_test_users_db(t)
 
 	sessions := db_open("db/sessions.db")
-	sessions.exec("create table sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '')")
+	sessions.exec("create table sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '', host text not null default '')")
 	sessions.exec("create table ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	sessions.exec("create table verifications (oauth integer not null, user text not null, last integer not null, primary key (oauth, user))")
@@ -179,8 +179,8 @@ func TestOauthLinkCeremonyBoundToSession(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
 
-	link_session := login_create("u-link", "", "")
-	other_session := login_create("u-other", "", "")
+	link_session := login_create("u-link", "", "", "")
+	other_session := login_create("u-other", "", "", "")
 
 	begin := func() (string, *http.Cookie) {
 		t.Helper()
@@ -241,7 +241,7 @@ func TestOauthLinkCeremonyBoundToSession(t *testing.T) {
 func TestOauthLinkBuiltin(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
-	link_session := login_create("u-link", "", "")
+	link_session := login_create("u-link", "", "", "")
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -433,8 +433,8 @@ func TestOauthMobileLinkCompletesInTheApp(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
 
-	link_session := login_create("u-link", "", "")
-	other_session := login_create("u-other", "", "")
+	link_session := login_create("u-link", "", "", "")
+	other_session := login_create("u-other", "", "", "")
 	link_token := auth_create_app_token("u-link", session_hash(link_session), "settings")
 	other_token := auth_create_app_token("u-other", session_hash(other_session), "settings")
 
@@ -535,7 +535,7 @@ func TestOauthMobileLinkRefusesAnotherUsersIdentity(t *testing.T) {
 	db_open("db/users.db").exec(
 		"insert into oauth (user, provider, subject, email, verified, name, created) values ('u-other', 'github', 'gh-taken', '', 1, '', ?)", now())
 
-	link_session := login_create("u-link", "", "")
+	link_session := login_create("u-link", "", "", "")
 	link_token := auth_create_app_token("u-link", session_hash(link_session), "settings")
 	state, verifier := oauth_mobile_link_begin(t, link_session)
 	callback, _ := oauth_callback_context(state)
@@ -604,10 +604,10 @@ func TestOauthReauthenticate(t *testing.T) {
 
 	// The step-up begins in one of u-x's sessions. Another of u-x's sessions,
 	// and a cookie naming no live session, are other browsers.
-	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
-	cookie := login_create("u-x", "", "")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
+	cookie := login_create("u-x", "", "", "")
 	began := session_hash(cookie)
-	other := login_create("u-x", "", "")
+	other := login_create("u-x", "", "", "")
 	browser := func(value string) *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("GET", "/", nil)

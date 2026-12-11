@@ -101,6 +101,9 @@ func TestServerNetworksStates(t *testing.T) {
 // the account key or a challenge entry.
 func TestCertificateCacheRecordsNewNames(t *testing.T) {
 	create_handles_test_env(t)
+	// The names' row: the cache stores a certificate only for a name a row
+	// covers.
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('*.example.com', 1, 1, 1)")
 	cache := domains_cache{autocert.DirCache(t.TempDir())}
 	ctx := context.Background()
 	put := func(name string) {
@@ -204,17 +207,24 @@ func TestServerURLInACallForADomain(t *testing.T) {
 			t.Errorf("THE POINT: mochi.server.url() in a call for %q = %q, want none", domain, got)
 		}
 	}
+	// The public URL the owner set stands for the one domain it names.
 	setting_set("oauth_public_url", "https://public.example")
-	if got := call("example.com"); got != "https://public.example" {
-		t.Errorf("the public URL the owner set gave way to the call's domain: %q", got)
+	if got := call("example.com"); got != "https://example.com" {
+		t.Errorf("THE POINT: the public URL the owner set for another domain answered for the call's: %q", got)
+	}
+	setting_set("oauth_public_url", "https://Example.com:8443/")
+	if got := call("example.com"); got != "https://Example.com:8443" {
+		t.Errorf("the public URL the owner set for the call's domain gave way to https on it: %q", got)
 	}
 }
 
 // TestServerPublicURL: the address links back to this server are built from
-// - the configured public URL first, else https on the domain at hand, else
-// nothing. mochi.server.url takes the domain the calling request came by
-// where the server serves it, and none otherwise: no domain is the server's
-// own.
+// - https on the domain at hand, or the configured public URL where it names
+// that domain, else with no domain the configured public URL, else nothing.
+// The public URL stands for its own host alone: answered for every domain, it
+// linked each of them to that host. mochi.server.url takes the domain the
+// calling request came by where the server serves it, and none otherwise: no
+// domain is the server's own.
 func TestServerPublicURL(t *testing.T) {
 	create_handles_test_env(t)
 	if url := server_public_url("Example.com"); url != "https://example.com" {
@@ -223,9 +233,20 @@ func TestServerPublicURL(t *testing.T) {
 	if url := server_public_url(""); url != "" {
 		t.Errorf("THE POINT: with no domain at hand = %q", url)
 	}
-	setting_set("oauth_public_url", "https://public.example/")
-	if url := server_public_url("example.com"); url != "https://public.example" {
-		t.Errorf("with a public URL = %q", url)
+	// A port and a path the host is reached by through a proxy, so the
+	// setting's own answer differs from https on its host.
+	setting_set("oauth_public_url", "https://a.example:8443/mochi/")
+	if url := server_public_url("a.example"); url != "https://a.example:8443/mochi" {
+		t.Errorf("THE POINT: on the domain the public URL names = %q, want the public URL", url)
+	}
+	if url := server_public_url("A.Example."); url != "https://a.example:8443/mochi" {
+		t.Errorf("on that domain written another way = %q, want the public URL", url)
+	}
+	if url := server_public_url("b.example"); url != "https://b.example" {
+		t.Errorf("THE POINT: on another domain = %q, want https on it", url)
+	}
+	if url := server_public_url(""); url != "https://a.example:8443/mochi" {
+		t.Errorf("THE POINT: with no domain at hand = %q, want the public URL", url)
 	}
 	setting_set("oauth_public_url", "")
 	fn := sl.NewBuiltin("mochi.server.url", api_server_url)
@@ -250,6 +271,137 @@ func TestServerPublicURL(t *testing.T) {
 		if text := asked(address); text != "" {
 			t.Errorf("THE POINT: mochi.server.url asked at %q = %q, want none", address, text)
 		}
+	}
+}
+
+// TestOAuthRedirectPublicURL: a sign-in ceremony's callback is on the public
+// URL the owner set where the request came by that URL's host, or with no
+// request at hand, and on the host the request came by otherwise: one begun
+// on another domain comes back to that domain, not to the setting's host.
+func TestOAuthRedirectPublicURL(t *testing.T) {
+	create_handles_test_env(t)
+	saved := web_https
+	web_https = true
+	t.Cleanup(func() { web_https = saved })
+	at := func(host string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "http://"+host+"/_/auth/oauth/github/begin", nil)
+		return c
+	}
+	if got := oauth_redirect(at("b.example"), "github"); got != "https://b.example/_/auth/oauth/github/callback" {
+		t.Errorf("with no public URL = %q", got)
+	}
+	setting_set("oauth_public_url", "https://a.example:8443/")
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	if got := oauth_redirect(at("a.example"), "github"); got != "https://a.example:8443/_/auth/oauth/github/callback" {
+		t.Errorf("THE POINT: begun on the public URL's host = %q, want the public URL", got)
+	}
+	if got := oauth_redirect(at("b.example:80"), "github"); got != "https://b.example:80/_/auth/oauth/github/callback" {
+		t.Errorf("THE POINT: begun on another domain = %q, want that domain", got)
+	}
+	if got := oauth_redirect(nil, "github"); got != "https://a.example:8443/_/auth/oauth/github/callback" {
+		t.Errorf("with no request at hand = %q, want the public URL", got)
+	}
+}
+
+// TestAppAddress: mochi.app.address(domain) is where the calling app answers
+// on a domain, as a request to the app's own path there is routed: the
+// server's address on the domain and the app's path where no route takes the
+// path; the route's own path where a route to the app takes it, none for a
+// route over the whole domain, as there the app is handed the rest of the
+// path; nothing where a route sends the path to another app, an entity or a
+// redirect, or where the server does not serve the domain. The server's
+// address is the public URL the owner set on the domain it names.
+func TestAppAddress(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	feeds := &App{id: "feedsapp", internal: &AppVersion{Paths: []string{"feeds"}}}
+	people := &App{id: "peopleapp", internal: &AppVersion{Paths: []string{"people"}}}
+	apps_lock.Lock()
+	apps["feedsapp"], apps["peopleapp"] = feeds, people
+	apps_lock.Unlock()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "feedsapp")
+		delete(apps, "peopleapp")
+		apps_lock.Unlock()
+		setting_set("oauth_public_url", "")
+	})
+	thread := create_test_thread(alice, feeds)
+	fn := sl.NewBuiltin("mochi.app.address", api_app_address)
+	address := func(domain string) string {
+		t.Helper()
+		value, err := api_app_address(thread, fn, sl.Tuple{sl.String(domain)}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, _ := sl.AsString(value)
+		return text
+	}
+	update := func(path string, updates map[string]any) {
+		t.Helper()
+		if err := route_update("example.com", path, updates); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := address("Example.com"); got != "https://example.com/feeds" {
+		t.Errorf("with no route = %q", got)
+	}
+	if _, err := route_create("example.com", "/blog", "app", "peopleapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("with a route over another path = %q", got)
+	}
+	if _, err := route_create("example.com", "/feeds", "app", "feeds", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("THE POINT: with a route over /feeds to the app, named by its path = %q", got)
+	}
+	update("/feeds", map[string]any{"target": "peopleapp"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over /feeds to another app = %q, want none", got)
+	}
+	if err := route_delete("example.com", "/feeds"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := route_create("example.com", "/", "app", "feedsapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := address("example.com"); got != "https://example.com" {
+		t.Errorf("THE POINT: with a route over the whole domain to the app = %q, want the domain's root", got)
+	}
+	update("/", map[string]any{"target": "peopleapp"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over the whole domain to another app = %q, want none", got)
+	}
+	update("/", map[string]any{"method": "entity", "target": "e-alice"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over the whole domain to an entity = %q, want none", got)
+	}
+	update("/", map[string]any{"method": "redirect", "target": "https://elsewhere.example"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("with a route over the whole domain redirecting = %q, want none", got)
+	}
+	update("/", map[string]any{"enabled": 0})
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("with the route over the whole domain disabled = %q", got)
+	}
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('unverified.example', 0, 1, 1), ('a.example', 1, 1, 1)")
+	for _, domain := range []string{"elsewhere.example", "unverified.example", ""} {
+		if got := address(domain); got != "" {
+			t.Errorf("THE POINT: on %q, which the server does not serve = %q, want none", domain, got)
+		}
+	}
+	setting_set("oauth_public_url", "https://a.example:8443/")
+	if got := address("a.example"); got != "https://a.example:8443/feeds" {
+		t.Errorf("THE POINT: on the domain the public URL names = %q, want the public URL's", got)
+	}
+	if got := address("example.com"); got != "https://example.com/feeds" {
+		t.Errorf("on another domain with a public URL set = %q", got)
+	}
+	if _, err := api_app_address(&sl.Thread{}, fn, sl.Tuple{sl.String("example.com")}, nil); err == nil {
+		t.Error("a call with no app answered")
 	}
 }
 

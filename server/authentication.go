@@ -257,8 +257,7 @@ func auth_establish_session(c *gin.Context, user *User) {
 	// The address's sign-in limit is left as it is: it counts failed requests
 	// only (rate_limit_login_middleware), and a sign-in to an account of the
 	// caller's own must not forgive failures against someone else's.
-	session := login_create(user.UID, c.ClientIP(), c.GetHeader("User-Agent"))
-	web_cookie_set(c, "session", session)
+	login_issue(c, user.UID)
 	db_open("db/sessions.db").exec("replace into logins (user, last) values (?, ?)", user.UID, now())
 	audit_login(user.Username, rate_limit_client_ip(c))
 	// A sign-in with an account on another network that reached no user yet

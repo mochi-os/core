@@ -1030,6 +1030,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	domains.exec("create index delegations_owner on delegations(owner)")
 	db_upgrade_57()
 	check("db_upgrade_57.domains", versioning_schema(domains))
+	db_upgrade_58()
+	check("db_upgrade_58.sessions", versioning_schema(sessions))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1345,6 +1347,36 @@ func TestSchema57MarksAutomaticDomains(t *testing.T) {
 	fresh := db_open("db/domains.db")
 	if !versioning_column(fresh, "domains", "automatic") || !versioning_has(fresh, "refusals") {
 		t.Error("THE POINT: a new install's domains have no automatic, or there are no refusals")
+	}
+}
+
+// TestSchema58KeepsSessionsHosts: schema 58 gives the sessions held before an
+// empty host, which is none, and keeps them; run again it changes nothing. A
+// sessions.db with no sessions is left as it is, and a new install's sessions
+// have the host.
+func TestSchema58KeepsSessionsHosts(t *testing.T) {
+	test_bare_directory(t)
+	sessions := db_open("db/sessions.db")
+	sessions.exec("create table sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	sessions.exec("insert into sessions (user, code, expires) values ('u-kept', 'c-kept', ?)", now()+3600)
+	for range 2 {
+		db_upgrade_58()
+		if !versioning_column(sessions, "sessions", "host") {
+			t.Fatal("THE POINT: the sessions have no host")
+		}
+	}
+	if row, _ := sessions.row("select user, host from sessions where code='c-kept'"); row_string(row, "user") != "u-kept" || row_string(row, "host") != "" {
+		t.Errorf("THE POINT: a session held before is %v, want it kept with host ''", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_58()
+	if versioning_has(db_open("db/sessions.db"), "sessions") {
+		t.Error("a sessions.db with no sessions was given them")
+	}
+	test_bare_directory(t)
+	db_create("sessions")
+	if !versioning_column(db_open("db/sessions.db"), "sessions", "host") {
+		t.Error("THE POINT: a new install's sessions have no host")
 	}
 }
 

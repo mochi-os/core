@@ -278,25 +278,27 @@ func bluesky_refresh_session(ctx context.Context, l *linked) error {
 
 // bluesky_client_base is where the client document a request's ceremony names
 // is published, which the remote server fetches: the public URL the owner set
-// for OAuth, else https on the domain the request came by, where it came over
-// HTTPS by a domain the server serves by a row of its own (domain_hosted).
-// Empty for any other request - one by a name a wildcard row matches
-// included, each of which would otherwise have a client key made and kept
-// for it (bluesky_client_key) - and for none, where an account is linked by
-// app password instead. No domain is the server's own: each serves the
-// document naming itself.
+// for OAuth where the request came by its host (server_public_setting), else
+// https on the domain the request came by, where it came over HTTPS by a
+// domain the server serves by a row of its own (domain_hosted). Empty for any
+// other request - one by a name a wildcard row matches included, each of
+// which would otherwise have a client key made and kept for it
+// (bluesky_client_key) - and, with no request, the public URL the owner set
+// or nothing, where an account is linked by app password instead. No domain
+// is the server's own: each serves the document naming itself.
 func bluesky_client_base(c *gin.Context) string {
-	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
-		return base
-	}
-	if c == nil || c.Request == nil || c.Request.TLS == nil {
-		return ""
+	if c == nil || c.Request == nil {
+		return server_public_setting("")
 	}
 	host := c.Request.Host
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
 	}
-	if host = domain_normalise(host); host != "" && domain_hosted(host) {
+	host = domain_normalise(host)
+	if base := server_public_setting(host); base != "" {
+		return base
+	}
+	if host != "" && c.Request.TLS != nil && domain_hosted(host) {
 		return "https://" + host
 	}
 	return ""

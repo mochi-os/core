@@ -1131,7 +1131,7 @@ func TestRestoreFailureIsKeptForTheWaitingPage(t *testing.T) {
 	db_create()
 	uid := "u-failed"
 	db_open("db/users.db").exec("insert into users (uid, username, status) values (?, ?, 'pending-restore')", uid, "failed@example.com")
-	cookie := login_create(uid, "127.0.0.1", "test")
+	cookie := login_create(uid, "127.0.0.1", "test", "")
 	sessions := db_open("db/sessions.db")
 	sessions.exec("insert into restores (session, reason, expires) values ('stale', 'panic', ?)", now()-1)
 

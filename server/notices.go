@@ -102,16 +102,18 @@ func notices_text(title string, body string, link string, domain string) string 
 }
 
 // notices_xmpp tells a user's linked XMPP account a notification, from
-// notices@ on the domain of the user's hosted XMPP account, and answers
-// whether it went.
+// notices@ on the domain of one of the user's hosted XMPP accounts
+// (notices_domain), and answers whether it went.
 func notices_xmpp(user *User, address string, title string, body string, link string) bool {
 	if !network_enabled("xmpp") {
 		return false
 	}
-	row, _ := networks_database().row("select domain from actors where user=? and network='xmpp' and deleted=0 order by created limit 1", user.UID)
-	domain := row_string(row, "domain")
 	to, err := xmpp_address(address)
-	if domain == "" || err != nil {
+	if err != nil {
+		return false
+	}
+	domain := notices_domain(user, to)
+	if domain == "" {
 		return false
 	}
 	from, err := jid.New(xmpp_notices_name, domain, "")
@@ -121,6 +123,28 @@ func notices_xmpp(user *User, address string, title string, body string, link st
 	s := xmpp_make("message", `<body>`+xmpp_escape(notices_text(title, body, link, domain))+`</body><nick xmlns="http://jabber.org/protocol/nick">`+notices_name+`</nick>`, "type", "chat", "id", uid())
 	xmpp_route(s, from, to)
 	return true
+}
+
+// notices_domain is the domain a user's notices to an XMPP address come from:
+// that of the oldest of the user's hosted XMPP accounts whose roster holds
+// the address with a presence subscription either way, the account that
+// knows them, else of the oldest of all; "" where the user has none.
+func notices_domain(user *User, to jid.JID) string {
+	accounts, _ := networks_database().rows("select id, domain from actors where user=? and network='xmpp' and deleted=0 order by created, rowid", user.UID)
+	if len(accounts) == 0 {
+		return ""
+	}
+	if len(accounts) > 1 {
+		address := strings.ToLower(to.Bare().String())
+		roster := db_user(user, "networks")
+		defer roster.close()
+		for _, account := range accounts {
+			if known, _ := roster.exists("select 1 from roster where account=? and address=? and subscription in ('to','from','both')", row_string(account, "id"), address); known {
+				return row_string(account, "domain")
+			}
+		}
+	}
+	return row_string(accounts[0], "domain")
 }
 
 // notices_heard reports whether an event a user's linked session heard is this

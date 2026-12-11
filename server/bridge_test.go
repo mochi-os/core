@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -123,6 +124,38 @@ func bridge_test_gone(t *testing.T, suspended bool) {
 	wait(t, "THE POINT: the domain no longer one this server sends as, its leaves sent", func() bool {
 		return federation_identity_of("example.com") == nil && get("/_matrix/key/v2/server") == 404 && get("/.well-known/matrix/server") == 0 && get(event) == 404
 	})
+}
+
+// TestMatrixRelayKeepsItsDomain: a relayed room's stand-ins are made on the
+// domain of the user's first hosted Matrix account and stay there once
+// another account is added, even one that comes first (one a restore brings
+// keeps its own creation time): a member seated after is seated as a
+// stand-in on the room's domain.
+func TestMatrixRelayKeepsItsDomain(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	thread, _ := matrix_bridge_env(t, alice)
+	fn := sl.NewBuiltin("test", nil)
+	made := decoded(t)(api_bridge_create(thread, fn, sl.Tuple{sl.String("chat1"), sl.String("Group"), sl.NewList([]sl.Value{sl.String(r.user("bob"))})}, nil))
+	room, _ := made["room"].(string)
+	if room == "" || !strings.HasSuffix(bridge_of(room).standin, ":example.com") {
+		t.Fatalf("CONTROL: create = %v", made)
+	}
+
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', '', '@alice:example.net', ?, 0, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "example.net"}))
+	actor_register(alice, "m3", "matrix", "example.net", "alice")
+	networks_database().exec("update actors set created=0 where id='m3'")
+	if domain := bridge_domain(alice); domain != "example.net" {
+		t.Fatalf("CONTROL: the account first now is on %q, not example.net", domain)
+	}
+
+	member := "1DanaEntityForTheBridgeDomainTestXXXXXXXXXXXXXXXXX"
+	seated, err := api_bridge_member(thread, fn, sl.Tuple{sl.String(room), sl.String(member), sl.String("Dana")}, nil)
+	standin, _ := sl.AsString(seated)
+	if err != nil || standin != "@mochi-"+fmt.Sprintf("%x", fingerprint(member))+":example.com" || rooms_membership(room, standin) != spec.Join {
+		t.Errorf("THE POINT: the member seated after the account was added = %v %v, want a stand-in on example.com in the room", seated, err)
+	}
 }
 
 // TestMatrixRelayStandinKept: a stand-in of a deleted user's that another

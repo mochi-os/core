@@ -191,7 +191,7 @@ func TestOauthGrantCeremony(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("POST", "/calendars/-/calendars/grant", nil)
 	provider := oauth_providers()["github"]
-	session := login_create("u-link", "", "")
+	session := login_create("u-link", "", "", "")
 	hop, _, err := oauth_begin_ceremony(c, provider, "github", "u-link", "/calendars/", "grant", "", "", "", &oauth_grant{capability: "calendar"})
 	if err != nil {
 		t.Fatal(err)
@@ -716,8 +716,8 @@ func TestOauthMobileGrantCompletesInTheApp(t *testing.T) {
 	oauth_grants["github"] = map[string][]string{"calendar": {"repo"}}
 	t.Cleanup(func() { oauth_grants["github"] = previous })
 	sessions := db_open("db/sessions.db")
-	link_session := login_create("u-link", "", "")
-	other_session := login_create("u-other", "", "")
+	link_session := login_create("u-link", "", "", "")
+	other_session := login_create("u-other", "", "", "")
 	link_token := auth_create_app_token("u-link", session_hash(link_session), "calendars")
 	other_token := auth_create_app_token("u-other", session_hash(other_session), "calendars")
 	verifier, challenge := oauth_pkce()

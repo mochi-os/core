@@ -275,7 +275,7 @@ func TestMastodonLink(t *testing.T) {
 	thread := linked_thread(alice)
 	fn := sl.NewBuiltin("test", nil)
 	host := fake_host(fake.server)
-	session := login_create(alice.UID, "", "")
+	session := login_create(alice.UID, "", "", "")
 
 	// A server named wrongly is a refusal for the user, not a server fault.
 	if _, err := api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", "not a server", "target", "/settings/networks")); !refused(err, "errors.link_failed", "invalid server") {
@@ -459,7 +459,7 @@ func TestMastodonStepupProvesTheBeginningSession(t *testing.T) {
 	subject := fake.server.URL + "/@alice"
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, created) values (?, 'mastodon', ?, 1)", alice.UID, subject)
 	sessions := db_open("db/sessions.db")
-	cookie := login_create(alice.UID, "", "")
+	cookie := login_create(alice.UID, "", "", "")
 	began := session_hash(cookie)
 	challenge := strings.Repeat("c", 43)
 

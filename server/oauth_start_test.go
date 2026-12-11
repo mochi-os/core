@@ -53,8 +53,8 @@ func oauth_consent_from_hop(t *testing.T, hop string, session string) *url.URL {
 func TestOauthLinkBeginsAtTheSameOriginHop(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
-	link_session := login_create("u-link", "", "")
-	other_session := login_create("u-other", "", "")
+	link_session := login_create("u-link", "", "", "")
+	other_session := login_create("u-other", "", "", "")
 
 	proof := uid()
 	sessions.exec("insert into reauthentication (id, user, session, methods, expires) values (?, 'u-link', ?, 'email', ?)", proof, session_hash(link_session), now()+300)
@@ -116,7 +116,7 @@ func TestOauthLinkBeginsAtTheSameOriginHop(t *testing.T) {
 func TestOauthHopOnlyForSessionBoundCeremonies(t *testing.T) {
 	oauth_binding_setup(t)
 	sessions := db_open("db/sessions.db")
-	link_session := login_create("u-link", "", "")
+	link_session := login_create("u-link", "", "", "")
 
 	for _, kind := range []struct{ name, body string }{
 		{"web login", `{}`},

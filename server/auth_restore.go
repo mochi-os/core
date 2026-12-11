@@ -371,8 +371,7 @@ func web_auth_restore(c *gin.Context) {
 	// Synchronous validation passed. Issue a session and apply the rest in
 	// the background; the client polls /_/identity and the progress route
 	// from the /restoring page.
-	session := login_create(uid, c.ClientIP(), c.Request.UserAgent())
-	web_cookie_set(c, "session", session)
+	login_issue(c, uid)
 	restore_progress(uid, "validated", 5, "")
 	// secrets.age (authenticator secret + recovery hashes) is optional —
 	// absent from pre-secrets bundles. Decrypted with the same passphrase;
@@ -1733,8 +1732,12 @@ func restore_other(user *User, id string, domain string, name string) bool {
 // and reserved by someone else, whose name and accounts are not this move's
 // to end. With no account and no name under it, releasing it is removing its
 // row alone, which is done in one statement holding it to the user and the
-// kind.
+// kind, under the handle's lock, so no name is reserved under it meanwhile
+// (handle_lock).
 func restore_release(user *User, domain string, name string) {
+	family := handle_lock(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	family.Lock()
+	defer family.Unlock()
 	for _, row := range accounts_hosted(user, "") {
 		data := account_data(row)
 		if handle, _ := data["handle"].(string); data["domain"] == domain && handle_normalise(handle) == name {

@@ -220,11 +220,21 @@ func domains_init_acme() {
 // see how much of the authority's weekly allowance is used. A renewal rewrites
 // an existing entry and is exempt from the allowance; the account key and the
 // challenge entries, whose names carry a "+", are not certificates.
+//
+// A certificate is stored only for a name a row covers (domain_certified) or
+// one automatic HTTPS took up in the window, whose row comes once its
+// certificate is presented (domains_automatic_settle): the manager renews
+// every certificate it has loaded for as long as the server runs, whatever
+// the policy says, so one for a domain deleted since (domain_delete) is not
+// stored again by a renewal under way as it was deleted.
 type domains_cache struct {
 	autocert.DirCache
 }
 
 func (c domains_cache) Put(ctx context.Context, name string, data []byte) error {
+	if host, certificate := domains_certificate_entry(name); certificate && domain_certified(host) == nil && !domains_automatic_taken(host) {
+		return fmt.Errorf("no domain for a certificate for %s", host)
+	}
 	fresh := false
 	if !strings.Contains(name, "+") {
 		_, err := os.Stat(filepath.Join(string(c.DirCache), name))
@@ -237,6 +247,72 @@ func (c domains_cache) Put(ctx context.Context, name string, data []byte) error 
 		certificates_record(name)
 	}
 	return nil
+}
+
+// domains_certificate_entry reads the name of an entry in the certificate
+// cache as autocert writes it: a certificate under its host name, "+rsa"
+// after it for an RSA one, and a TLS-ALPN challenge's under "+token". host is
+// the name the entry is kept for, "" for one kept for none (the account key,
+// "acme_account+key", and an HTTP challenge's, under its token and
+// "+http-01"); certificate is whether it is a certificate rather than a
+// challenge's.
+func domains_certificate_entry(entry string) (host string, certificate bool) {
+	if name, found := strings.CutSuffix(entry, "+rsa"); found {
+		return name, true
+	}
+	if name, found := strings.CutSuffix(entry, "+token"); found {
+		return name, false
+	}
+	if strings.Contains(entry, "+") {
+		return "", false
+	}
+	return entry, true
+}
+
+// domains_certificates_kept is the directory the manager keeps its
+// certificates in: its own cache's, or with none running, the configured
+// one.
+func domains_certificates_kept() string {
+	if domains_acme_manager != nil {
+		if cache, ok := domains_acme_manager.Cache.(domains_cache); ok {
+			return string(cache.DirCache)
+		}
+	}
+	return domains_certificates()
+}
+
+// domains_certificates_forget removes from the certificate cache what is kept
+// for a deleted domain's name and for each name under it that no row covers
+// now (domain_certified) - its rooms host and its handles' hosts among them -
+// and that automatic HTTPS has not taken up in the window: its certificates
+// and a challenge's (domains_certificate_entry). The manager renews a
+// certificate it has loaded until the server stops, and a renewal finding the
+// cache empty orders anew; the order's TLS-ALPN challenge for a name with no
+// row is not answered (domains_get_certificate), nor its HTTP challenge for
+// one automatic HTTPS refuses, so nothing is issued for the name again.
+func domains_certificates_forget(name string) {
+	base := strings.TrimPrefix(domain_normalise(name), "*.")
+	if base == "" {
+		return
+	}
+	directory := domains_certificates_kept()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	cache := autocert.DirCache(directory)
+	for _, entry := range entries {
+		host, _ := domains_certificate_entry(entry.Name())
+		if entry.IsDir() || host == "" || (host != base && !strings.HasSuffix(host, "."+base)) {
+			continue
+		}
+		if domain_certified(host) != nil || domains_automatic_taken(host) {
+			continue
+		}
+		if err := cache.Delete(context.Background(), entry.Name()); err != nil {
+			warn("Certificates: unable to remove %s, kept for the deleted domain %s: %v", entry.Name(), name, err)
+		}
+	}
 }
 
 // domains_certificates_migrate copies an existing autocert cache from its old
@@ -683,6 +759,17 @@ func domains_automatic_guard(name string, take bool) error {
 	return nil
 }
 
+// domains_automatic_taken says whether automatic HTTPS took up a name in the
+// window: one whose certificate is ordered, its challenge answered and the
+// certificate stored before its row is registered (domains_automatic_settle).
+func domains_automatic_taken(host string) bool {
+	name := domains_automatic_name(host)
+	domains_automatic_lock.Lock()
+	defer domains_automatic_lock.Unlock()
+	entry, held := domains_automatic_names[name]
+	return held && domains_automatic_now().Sub(entry.taken) < domains_automatic_window
+}
+
 // domains_automatic_settle follows a handshake for a name with no row to its
 // end: a certificate presented registers the name, verified, as a domain
 // (domains_automatic_register); an error marks a name taken up as failed for
@@ -849,7 +936,10 @@ func domains_load_certs() error {
 // with no row that automatic HTTPS takes up takes its place here, at a
 // handshake that is not the authority's TLS-ALPN validation, and goes to the
 // manager as well; its handshake's end registers or refuses it
-// (domains_automatic_settle).
+// (domains_automatic_settle). The authority's validation of a name with no
+// row is answered only for one taken up in the window, whose order it is: the
+// manager renews a certificate it has loaded whatever the policy says, so a
+// domain deleted since would otherwise have one issued again at its renewal.
 func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	host := hello.ServerName
 
@@ -865,7 +955,11 @@ func domains_get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, erro
 	if domains_acme_manager == nil {
 		return nil, fmt.Errorf("no certificate for %s", host)
 	}
-	if d == nil && !(len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto) {
+	challenge := len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == acme.ALPNProto
+	if d == nil && challenge && !domains_automatic_taken(host) {
+		return nil, fmt.Errorf("no certificate ordered for %s", host)
+	}
+	if d == nil && !challenge {
 		ctx := context.Background()
 		if c := hello.Context(); c != nil {
 			ctx = c
@@ -1073,9 +1167,6 @@ func domain_register(name string) (*domain, error) {
 
 	db.exec("insert into domains (domain, verified, token, tls, created, updated) values (?, 0, ?, 1, ?, ?)", name, token, n, n)
 
-	// Served domains are part of the peers/publish announcement.
-	peers_publish_request()
-
 	return domain_get(name), nil
 }
 
@@ -1106,14 +1197,13 @@ func domain_update(name string, updates map[string]any) error {
 	return nil
 }
 
-// domain_delete removes a domain and its routes.
+// domain_delete removes a domain and its routes, and the certificates kept
+// for its names (domains_certificates_forget).
 func domain_delete(name string) error {
 	db := db_open("db/domains.db")
 	db.exec("delete from routes where domain=?", name)
 	db.exec("delete from domains where domain=?", name)
-
-	// Served domains are part of the peers/publish announcement.
-	peers_publish_request()
+	domains_certificates_forget(name)
 	return nil
 }
 
@@ -1682,10 +1772,19 @@ func api_domain_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	return sl_encode(domain_certificate(row)), nil
 }
 
-// mochi.domain.list() -> list: List all domains, each with automatic (bool) as mochi.domain.get answers it
+// mochi.domain.list() -> list: List all domains, each with automatic (bool) as mochi.domain.get answers it. Administrators only
 func api_domain_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	if !user.administrator() {
+		return sl_error(fn, "not administrator")
 	}
 
 	db := db_open("db/domains.db")

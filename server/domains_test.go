@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -158,6 +159,23 @@ func TestDomainList(t *testing.T) {
 	domains := domain_list()
 	if len(domains) != 3 {
 		t.Errorf("domain_list() returned %d domains, want 3", len(domains))
+	}
+}
+
+// TestDomainListAdministratorsOnly: mochi.domain.list answers every domain to
+// an administrator, and refuses anyone else as register and delete do,
+// whatever permission the app holds.
+func TestDomainListAdministratorsOnly(t *testing.T) {
+	create_domains_test_env(t)
+	domain_register("example.com")
+	list := sl.NewBuiltin("mochi.domain.list", api_domain_list)
+	user := create_test_thread(&User{UID: "u-bob", Username: "bob@example.com", Role: "user"}, create_internal_app("domainstest"))
+	if value, err := api_domain_list(user, list, nil, nil); err == nil || !strings.Contains(err.Error(), "not administrator") {
+		t.Errorf("THE POINT: a user who is no administrator was answered %v, %v", value, err)
+	}
+	value, err := api_domain_list(domains_names_thread(t), list, nil, nil)
+	if rows, _ := sl_decode(value).([]any); err != nil || len(rows) != 1 {
+		t.Errorf("an administrator was answered %v, %v", value, err)
 	}
 }
 

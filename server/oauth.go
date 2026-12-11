@@ -267,12 +267,18 @@ func oauth_oidc_provider(issuer string, tenanted bool) (*oidc.Provider, error) {
 	return p, nil
 }
 
-// oauth_redirect returns the absolute callback URL for a provider, using
-// oauth_public_url if set, otherwise deriving from the request host.
+// oauth_redirect returns the absolute callback URL for a provider: on the
+// public URL the owner set where the request came by its host, or with no
+// request at hand (server_public_setting), otherwise on the host the request
+// came by. A ceremony begun on another domain comes back to it, where its
+// browser's binding cookie is.
 func oauth_redirect(c *gin.Context, provider string) string {
-	base := setting_effective("oauth_public_url")
-	if base != "" {
-		return strings.TrimRight(base, "/") + "/_/auth/oauth/" + provider + "/callback"
+	path := "/_/auth/oauth/" + provider + "/callback"
+	if c == nil || c.Request == nil {
+		return server_public_setting("") + path
+	}
+	if base := server_public_setting((&url.URL{Host: c.Request.Host}).Hostname()); base != "" {
+		return base + path
 	}
 	// A Bluesky ceremony's redirect is the one its client document names, on
 	// the host the request came by, which bluesky_prepare sets.
@@ -280,7 +286,7 @@ func oauth_redirect(c *gin.Context, provider string) string {
 	if web_https && !web_is_localhost(c) {
 		scheme = "https"
 	}
-	return scheme + "://" + c.Request.Host + "/_/auth/oauth/" + provider + "/callback"
+	return scheme + "://" + c.Request.Host + path
 }
 
 // oauth_pkce generates a 64-character code verifier and its S256 challenge.

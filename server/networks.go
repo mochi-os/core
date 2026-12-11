@@ -72,18 +72,40 @@ func networks_enabled() []string {
 }
 
 // server_public_url is the address people and other servers reach this server
-// at, for a link made on a domain: the public URL the owner set, else https on
-// the domain, else empty where neither is known. No domain is the server's
-// own, so a caller passes the one at hand - the host a request came by, an
-// account's - or none.
+// at, for a link made on a domain: the public URL the owner set where it
+// names that domain (server_public_setting), else https on the domain; with
+// no domain at hand the public URL the owner set, else empty. No domain is the
+// server's own, so a caller passes the one at hand - the host a request came
+// by, an account's - or none.
 func server_public_url(domain string) string {
-	if base := strings.TrimRight(setting_effective("oauth_public_url"), "/"); base != "" {
+	if base := server_public_setting(domain); base != "" {
 		return base
 	}
 	if domain = strings.ToLower(strings.TrimSpace(domain)); domain != "" {
 		return "https://" + domain
 	}
 	return ""
+}
+
+// server_public_setting is the public URL the owner set (oauth_public_url),
+// without a trailing slash, for a domain it names as its host, or for none
+// where no domain is at hand; empty for any other domain. The URL is the one
+// host's own address - its scheme, a port or a path a proxy gives it - and
+// answering it for every domain linked each of them to that host, which shows
+// which domains share a server.
+func server_public_setting(domain string) string {
+	base := strings.TrimRight(setting_effective("oauth_public_url"), "/")
+	if base == "" {
+		return ""
+	}
+	if domain = strings.TrimSpace(domain); domain == "" {
+		return base
+	}
+	address, err := url.Parse(base)
+	if err != nil || address.Hostname() == "" || domain_normalise(address.Hostname()) != domain_normalise(domain) {
+		return ""
+	}
+	return base
 }
 
 // domain_addresses are the addresses other servers reach a domain at, from
@@ -130,7 +152,7 @@ var domain_interfaces = func() []string {
 	return out
 }
 
-// mochi.server.url() -> string: The server's public address, what a link back to a page here is built from: the public URL the owner set, else https on the domain the calling request came by where the server serves it, or in a function core calls for an account, a topic or a page on a domain it serves, on that domain, else empty
+// mochi.server.url() -> string: The server's public address, what a link back to a page here is built from: https on the domain the calling request came by where the server serves it, or in a function core calls for an account, a topic or a page on a domain it serves, on that domain, the public URL the owner set standing for the one domain it names; with no domain, the public URL the owner set, else empty
 func api_server_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	return sl.String(server_public_url(thread_served_host(t))), nil
 }

@@ -630,7 +630,7 @@ func TestJwtAppClaim(t *testing.T) {
 
 	// Create a session with a secret
 	db := db_open("db/sessions.db")
-	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db.exec("create unique index if not exists sessions_code on sessions(code)")
 	n := now()
 	db.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'test-secret-1234567890123456', ?, ?, '127.0.0.1', 'test')", "u1", "test-session-code", n+86400, n)
@@ -658,7 +658,7 @@ func TestJwtAppClaimDifferentApps(t *testing.T) {
 	create_web_test_env(t)
 
 	db := db_open("db/sessions.db")
-	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db.exec("create unique index if not exists sessions_code on sessions(code)")
 	n := now()
 	db.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'test-secret-app-claim-diff-1234', ?, ?, '127.0.0.1', 'test')", "u1", "session-app-test", n+86400, n)
@@ -702,7 +702,7 @@ func shell_token_test_env(t *testing.T) {
 	db_users.exec("insert into entities (id, fingerprint, user, class, name, privacy) values (?, ?, ?, ?, ?, ?)", "wiki1", "wkfp12345", "u1", "wiki", "Notes", "private")
 
 	db_sessions := db_open("db/sessions.db")
-	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-token-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", session_hash("token-test-session"), n+86400, n)
 
@@ -971,7 +971,7 @@ func TestShellInitReturnsTheme(t *testing.T) {
 	db_users.exec("insert into users (uid, username, role, created, updated) values (?, ?, ?, ?, ?)", "u1", "test@example.com", "user", n, n)
 
 	db_sessions := db_open("db/sessions.db")
-	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values (?, ?, 'secret-for-theme-test-12345678', ?, ?, '127.0.0.1', 'test')", "u1", session_hash("theme-test-session"), n+86400, n)
 
@@ -1041,7 +1041,7 @@ func TestShellInitReturnsIdentity(t *testing.T) {
 	db_users.exec("insert into entities (id, private, fingerprint, user, class, name, privacy) values (?, 'secret', ?, 'u1', 'person', 'Alice', 'public')", "identity-alice", "alicefp12")
 
 	db_sessions := db_open("db/sessions.db")
-	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', primary key (user, code))")
+	db_sessions.exec("create table if not exists sessions (user text not null, code text not null, secret text not null default '', expires integer not null, created integer not null default 0, accessed integer not null default 0, address text not null default '', agent text not null default '', host text not null default '', primary key (user, code))")
 	db_sessions.exec("create unique index if not exists sessions_code on sessions(code)")
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u1', ?, 'secret-for-identity-test-1234', ?, ?, '127.0.0.1', 'test')", session_hash("identity-session"), n+86400, n)
 	db_sessions.exec("insert into sessions (user, code, secret, expires, created, address, agent) values ('u2', ?, 'secret-for-nobody-test-123456', ?, ?, '127.0.0.1', 'test')", session_hash("nobody-session"), n+86400, n)

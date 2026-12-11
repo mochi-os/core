@@ -32,7 +32,7 @@ func create_linked_test_env(t *testing.T) *User {
 	t.Helper()
 	alice := create_delivery_test_env(t)
 	sessions := db_open("db/sessions.db")
-	sessions.exec("create table if not exists sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '')")
+	sessions.exec("create table if not exists sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '', host text not null default '')")
 	sessions.exec("create table if not exists ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	// A Mastodon or Bluesky account the user has signed in with is a way to
 	// sign in (linked_signin), kept where every server keeps its sign-ins.

@@ -36,7 +36,7 @@ func TestOauthLinkRequiresReauthentication(t *testing.T) {
 	create_test_users_db(t)
 
 	sessions := db_open("db/sessions.db")
-	sessions.exec("create table sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '')")
+	sessions.exec("create table sessions (user text not null, code text not null primary key, secret text not null, expires integer not null, created integer not null, accessed integer not null, address text not null default '', agent text not null default '', host text not null default '')")
 	sessions.exec("create table ceremonies (id text primary key, type text not null, user text not null default '', challenge blob not null, data text not null default '', expires integer not null)")
 	sessions.exec("create table reauthentication (id text primary key, user text not null, session text not null default '', methods text not null default '', expires integer not null)")
 	db_open("db/settings.db").exec("create table settings (name text primary key, value text not null default '')")
@@ -49,7 +49,7 @@ func TestOauthLinkRequiresReauthentication(t *testing.T) {
 	setting_set("oauth_github_client_id", "test-client")
 	setting_set("oauth_github_client_secret", "test-secret")
 
-	session := login_create("u-link", "", "")
+	session := login_create("u-link", "", "", "")
 
 	ceremonies := func() int {
 		row, _ := sessions.row("select count(*) as n from ceremonies where type='oauth'")

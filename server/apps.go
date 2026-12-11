@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -917,6 +918,7 @@ var (
 		"themes":   sl.NewBuiltin("mochi.app.themes", api_app_themes),
 		"track":    api_app_track,
 		"url":      sl.NewBuiltin("mochi.app.url", api_app_url),
+		"address":  sl.NewBuiltin("mochi.app.address", api_app_address),
 		"version":  api_app_version,
 	})
 )
@@ -4456,6 +4458,56 @@ func api_app_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple)
 	}
 	user := principal_caller(t)
 	return sl.String(app.url_path(user)), nil
+}
+
+// mochi.app.address(domain) -> string: The address the calling app answers at
+// on a domain this server serves, which a link to one of its pages there is
+// built on: the server's address on the domain (mochi.server.url's, the public
+// URL the owner set where it names the domain) and the app's own path, where
+// no route takes that path; the server's address and the route's path - none
+// for a route over the whole domain - where a route to the app takes it; empty
+// where a route sends the path elsewhere (another app, an entity, a redirect),
+// or the server does not serve the domain
+func api_app_address(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
+	var domain string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "domain", &domain); err != nil {
+		return sl_error(fn, "%v", err)
+	}
+	app := principal_app(t)
+	if app == nil {
+		return sl_error(fn, "no app")
+	}
+	return sl.String(app_address(app, principal_caller(t), domain)), nil
+}
+
+// app_address is the address an app answers at on a domain
+// (mochi.app.address), as a request reaches the app's own path there
+// (domain_serving): the app's path is read as the domain's owner - the owner
+// of the route over its whole - has it, else as the caller has it, and a
+// route's target is resolved as web_path resolves an "app" route's.
+func app_address(a *App, caller *User, domain string) string {
+	domain = domain_normalise(domain)
+	if domain == "" || !domain_served(domain) {
+		return ""
+	}
+	user := caller
+	if root := route_root(domain); root != nil && root.Owner != "" {
+		if owner := user_by_uid(root.Owner); owner != nil {
+			user = owner
+		}
+	}
+	path := a.url_path(user)
+	base := server_public_url(domain)
+	match := domain_serving(domain, &url.URL{Path: "/" + path + "/x"})
+	if match == nil {
+		return base + "/" + path
+	}
+	if match.route.Method == "app" {
+		if target := app_by_any(user, match.route.Target); target != nil && target.id == a.id {
+			return base + strings.TrimRight(match.route.Path, "/")
+		}
+	}
+	return ""
 }
 
 // mochi.app.services() -> list: The services the calling app is the active

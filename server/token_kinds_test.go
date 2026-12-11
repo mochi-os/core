@@ -259,7 +259,7 @@ func TestCoreRoutesRefuseAnAssetToken(t *testing.T) {
 // which an asset token is not.
 func TestOauthLinkBeginRefusesAnAssetToken(t *testing.T) {
 	oauth_binding_setup(t)
-	session := session_hash(login_create("u-link", "", ""))
+	session := session_hash(login_create("u-link", "", "", ""))
 	begin := func(token string) (int, string) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)

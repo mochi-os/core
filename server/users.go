@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,6 +39,7 @@ type Session struct {
 	Accessed int
 	Address  string
 	Agent    string
+	Host     string
 }
 
 type User struct {
@@ -371,17 +373,52 @@ func session_hash(cookie string) string {
 }
 
 // login_create starts a session and returns its cookie, which only its hash
-// is kept of.
-func login_create(user string, address string, agent string) string {
+// is kept of. host is the host it is issued on (login_host), whose cookie it
+// is; "" for none.
+func login_create(user string, address string, agent string, host string) string {
 	code := random_alphanumeric(20)
 	// Create a per-login secret for signing JWTs for this login/device
 	secret := random_alphanumeric(32)
 	expires := now() + 365*86400
 	created := now()
 	db := db_open("db/sessions.db")
-	db.exec("replace into sessions (user, code, secret, expires, created, accessed, address, agent) values (?, ?, ?, ?, ?, ?, ?, ?)", user, session_hash(code), secret, expires, created, created, address, agent)
+	db.exec("replace into sessions (user, code, secret, expires, created, accessed, address, agent, host) values (?, ?, ?, ?, ?, ?, ?, ?, ?)", user, session_hash(code), secret, expires, created, created, address, agent, host)
+	// A host people sign in on counts from now (site_signin).
+	site_sessions_forget()
 
 	return code
+}
+
+// login_issue starts a session for the user a request signs in, kept with
+// the address, the browser and the host the request came by, and sets its
+// cookie.
+func login_issue(c *gin.Context, user string) string {
+	session := login_create(user, c.ClientIP(), c.Request.UserAgent(), login_host(c))
+	web_cookie_set(c, "session", session)
+	return session
+}
+
+// login_host is the host a request came by, without its port and as
+// domain_normalise writes it: the host a session issued for the request is
+// a cookie of. Over TLS it is the name the connection was opened for, which
+// passed the certificate's host policy, not the Host header, which nothing
+// binds to the connection and a client may set to any name; "" where the
+// client named none. A plain request's is its Host header: behind a proxy
+// that ends TLS, the proxy decides which hosts reach the server. "" for a
+// name longer than any host's.
+func login_host(c *gin.Context) string {
+	host := c.Request.Host
+	if c.Request.TLS != nil {
+		host = c.Request.TLS.ServerName
+	}
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	host = domain_normalise(host)
+	if len(host) > 253 {
+		return ""
+	}
+	return host
 }
 
 // login_delete ends the session a cookie names.

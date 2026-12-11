@@ -450,9 +450,19 @@ func encryption_matrix_retry(user *User, account string) *encryption_matrix {
 	}
 	encryption_retrying[key] = true
 	encryption_running.Go(func() {
-		if _, err := encryption_matrix_of(user, account); err != nil {
-			debug("Encryption: account %s: device not opened: %v", account, err)
-		}
+		// An opening that panics, as a failed database's must() raises,
+		// failed: it is answered so until its time is up, as a failure is.
+		guard("encryption opening", func() {
+			encryption_lock.Lock()
+			if encryption_matrices[key] == nil && !encryption_forgotten[key] {
+				encryption_failures[key] = encryption_failure{err: fmt.Errorf("the device's opening failed"), until: now() + encryption_failure_seconds}
+			}
+			encryption_lock.Unlock()
+		}, func() {
+			if _, err := encryption_matrix_of(user, account); err != nil {
+				debug("Encryption: account %s: device not opened: %v", account, err)
+			}
+		})
 		encryption_lock.Lock()
 		delete(encryption_retrying, key)
 		encryption_lock.Unlock()
@@ -634,11 +644,14 @@ func encryption_open(ctx context.Context, user *User, account string) (*encrypti
 
 	cryptostore := crypto.NewSQLCryptoStore(store, dbutil.NoopLogger, account, id.DeviceID(d.device), encryption_pickle(user))
 	// The store the user's accounts share is laid by one opening at a time;
-	// nothing under this lock asks another server.
+	// nothing under this lock asks another server. It is let go of however
+	// the laying ends, a panic too.
 	shared := lock("encryption " + user.UID)
-	shared.Lock()
-	err = cryptostore.DB.Upgrade(ctx)
-	shared.Unlock()
+	err = func() error {
+		shared.Lock()
+		defer shared.Unlock()
+		return cryptostore.DB.Upgrade(ctx)
+	}()
 	if err != nil {
 		return d, err
 	}
@@ -1052,10 +1065,13 @@ func encryption_delivered(address string, device string) {
 	if row_string(row, "device") != device {
 		return
 	}
+	// A poll that panics leaves what was sent waiting, for the next to take.
 	encryption_running.Go(func() {
-		if d, err := encryption_matrix_of(user, account); err == nil {
-			d.poll(context.Background())
-		}
+		guard("encryption delivery", nil, func() {
+			if d, err := encryption_matrix_of(user, account); err == nil {
+				d.poll(context.Background())
+			}
+		})
 	})
 }
 
@@ -1254,10 +1270,11 @@ func (d *encryption_matrix) step(work func(context.Context)) bool {
 	if d.steps == nil {
 		d.steps = make(chan func(context.Context), 64)
 		go func(steps chan func(context.Context)) {
-			// The library's warnings go to core's log.
+			// The library's warnings go to core's log. A step that panics
+			// ends, and the next is taken.
 			ctx := encryption_logger.WithContext(context.Background())
 			for work := range steps {
-				work(ctx)
+				guard("verification step", nil, func() { work(ctx) })
 			}
 		}(d.steps)
 	}
@@ -1286,30 +1303,41 @@ func (d *encryption_matrix) end() {
 // session is tried whatever index the key begins at, since the store may
 // hold an earlier copy than the one that came.
 func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, session id.SessionID, first uint32) {
-	encryption_running.Go(func() { d.backup(context.Background(), room, session) })
+	encryption_running.Go(func() {
+		guard("key backup", nil, func() { d.backup(context.Background(), room, session) })
+	})
 	db := encryption_database(d.user)
 	rows, _ := db.rows("select id, event from pending where account=? and room=? and session=?", d.account, room.String(), session.String())
 	if len(rows) == 0 {
 		return
 	}
+	// The events read leave their wait once the apps are told of them, so a
+	// reading that panics, as a failed database's must() raises, leaves each
+	// waiting, read again the next time.
 	encryption_running.Go(func() {
-		var events []map[string]any
-		for _, row := range rows {
-			var e matrix_event
-			if json.Unmarshal([]byte(row_string(row, "event")), &e) != nil {
-				db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), row_string(row, "id"))
-				continue
+		guard("encryption pending", nil, func() {
+			var events []map[string]any
+			var taken []string
+			for _, row := range rows {
+				var e matrix_event
+				if json.Unmarshal([]byte(row_string(row, "event")), &e) != nil {
+					db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), row_string(row, "id"))
+					continue
+				}
+				message, read := d.conversation(context.Background(), room.String(), &e)
+				if !read {
+					continue
+				}
+				taken = append(taken, row_string(row, "id"))
+				events = append(events, message...)
 			}
-			message, read := d.conversation(context.Background(), room.String(), &e)
-			if !read {
-				continue
+			if len(events) > 0 {
+				linked_inbound(d.user, d.account, "matrix", events)
 			}
-			db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), row_string(row, "id"))
-			events = append(events, message...)
-		}
-		if len(events) > 0 {
-			linked_inbound(d.user, d.account, "matrix", events)
-		}
+			for _, identifier := range taken {
+				db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), identifier)
+			}
+		})
 	})
 }
 
@@ -1670,28 +1698,36 @@ func (d *encryption_matrix) tell(v *encryption_verification) {
 	}
 	d.heralding = true
 	d.herald.Unlock()
+	// A telling that panics, as a failed database's must() raises, ends as
+	// a failed one: the next change starts another, which tells what waits.
 	encryption_running.Go(func() {
-		for {
+		guard("verification telling", func() {
 			d.herald.Lock()
-			news := d.news
-			d.news = nil
-			if len(news) == 0 {
-				d.heralding = false
-				d.herald.Unlock()
-				return
-			}
+			d.heralding = false
 			d.herald.Unlock()
-			events := make([]map[string]any, 0, len(news))
-			for _, v := range news {
-				told, _ := encryption_plain(v).(map[string]any)
-				if told == nil {
-					continue
+		}, func() {
+			for {
+				d.herald.Lock()
+				news := d.news
+				d.news = nil
+				if len(news) == 0 {
+					d.heralding = false
+					d.herald.Unlock()
+					return
 				}
-				told["kind"] = "verification"
-				events = append(events, told)
+				d.herald.Unlock()
+				events := make([]map[string]any, 0, len(news))
+				for _, v := range news {
+					told, _ := encryption_plain(v).(map[string]any)
+					if told == nil {
+						continue
+					}
+					told["kind"] = "verification"
+					events = append(events, told)
+				}
+				linked_inbound(d.user, d.account, "matrix", events)
 			}
-			linked_inbound(d.user, d.account, "matrix", events)
-		}
+		})
 	})
 }
 
@@ -1830,9 +1866,13 @@ func (d *encryption_matrix) act(ctx context.Context, flow string, action string)
 		return fmt.Errorf("unknown action")
 	}
 	// The step is the worker's, so the other side's answer to it waits for
-	// it to finish.
+	// it to finish. One that panics is answered as failed.
 	done := make(chan error, 1)
-	if !d.step(func(ctx context.Context) { done <- work(ctx) }) {
+	if !d.step(func(ctx context.Context) {
+		err := fmt.Errorf("the step failed")
+		defer func() { done <- err }()
+		err = work(ctx)
+	}) {
 		return fmt.Errorf("the device is busy")
 	}
 	select {

@@ -560,6 +560,155 @@ func TestEncryptionVerificationsTold(t *testing.T) {
 	}
 }
 
+// TestEncryptionWorkContainsAPanic: what a Matrix account's device runs on
+// goroutines of its own is guarded, a panic - as a failed database's must()
+// raises - ending that work and not the server, and what depends on it let
+// go: the telling of its verifications (a later change told), a room key's
+// backup, a poll for what was sent to it, and its verification steps (the
+// next taken, the one asked for answered as failed). A device with no
+// machine, user or helper panics at its first use of it.
+func TestEncryptionWorkContainsAPanic(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	settled := func(what string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			encryption_running.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("THE POINT: %s that panicked was not let go of", what)
+		}
+	}
+
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var lock sync.Mutex
+	var told []string
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+		for _, e := range events {
+			if e["kind"] == "verification" && e["flow"] == "f1" {
+				panic("told")
+			}
+		}
+		lock.Lock()
+		defer lock.Unlock()
+		for _, e := range events {
+			if e["kind"] == "verification" {
+				told = append(told, fmt.Sprint(e["flow"]))
+			}
+		}
+	}
+	d := &encryption_matrix{user: &User{UID: "u-told"}, account: "m9"}
+	d.verification("f1", func(v *encryption_verification) { v.Phase = "requested" })
+	settled("a verification's telling")
+	d.verification("f2", func(v *encryption_verification) { v.Phase = "requested" })
+	wait(t, "THE POINT: a change told after a telling that panicked", func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+		return slices.Contains(told, "f2")
+	})
+	settled("a verification's telling")
+	linked_inbound = saved
+
+	bare := &encryption_matrix{user: alice, account: "m1"}
+	bare.received(context.Background(), id.RoomID("!r:example.com"), id.SessionID("s1"), 0)
+	settled("a room key's backup")
+
+	key := alice.UID + "|m1"
+	encryption_database(alice).exec("insert or replace into devices (account, device, created) values ('m1', 'BROKEN', 1)")
+	encryption_lock.Lock()
+	encryption_matrices[key] = &encryption_matrix{account: "m1", hosted: &matrix_hosted{}}
+	encryption_lock.Unlock()
+	encryption_delivered("@alice:example.com", "BROKEN")
+	settled("a poll")
+	encryption_lock.Lock()
+	delete(encryption_matrices, key)
+	encryption_lock.Unlock()
+
+	steps := &encryption_matrix{}
+	t.Cleanup(steps.end)
+	steps.step(func(context.Context) { panic("step") })
+	ran := make(chan struct{})
+	steps.step(func(context.Context) { close(ran) })
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Error("THE POINT: the step after one that panicked not taken")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := steps.act(ctx, "f1", "start"); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("THE POINT: a step that panicked answered %v, want failed", err)
+	}
+}
+
+// TestEncryptionPendingContainsAPanic: a reading of the events that waited
+// for a key now come, which panics as it tells the apps - as a failed
+// database's must() raises - ends and not the server; the events wait still,
+// and the next reading tells them and lets them go.
+func TestEncryptionPendingContainsAPanic(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	// Root's device is not told the key came, which waits on its way.
+	encryption_database(root).exec("delete from devices where account='m2'")
+	members, _ := ad.rooms.GetRoomJoinedOrInvitedMembers(ctx, id.RoomID(room))
+	if err := ad.machine.ShareGroupSession(ctx, id.RoomID(room), members); err != nil {
+		t.Fatal(err)
+	}
+	db := networks_database()
+	held, _ := db.rows("select * from messages where user='@root:example.com' and device=?", rd.device)
+	if len(held) == 0 {
+		t.Fatal("no room key on its way to root's device")
+	}
+	db.exec("delete from messages where user='@root:example.com' and device=?", rd.device)
+	sent := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Late"}, "chat|p1")
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
+	waiting := func() bool {
+		found, _ := encryption_database(root).exists("select 1 from pending where account='m2' and id=?", sent["id"])
+		return found
+	}
+	if !waiting() {
+		t.Fatal("CONTROL: the message does not wait for its key")
+	}
+
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var panicked atomic.Bool
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+		for _, e := range events {
+			if e["kind"] == "decrypted" {
+				panicked.Store(true)
+				panic("told")
+			}
+		}
+		saved(user, account, network, events)
+	}
+	for _, row := range held {
+		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
+	}
+	encryption_database(root).exec("insert into devices (account, device, created) values ('m2', ?, 1)", rd.device)
+	encryption_delivered("@root:example.com", rd.device)
+	wait(t, "CONTROL: the message read once its key came", panicked.Load)
+	encryption_running.Wait()
+	if !waiting() {
+		t.Error("THE POINT: the message no longer waits once its telling panicked")
+	}
+
+	linked_inbound = saved
+	rd.retry(ctx)
+	read := log.find(t, "decrypted", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
+	if read["body"] != "Late" {
+		t.Errorf("THE POINT: the message read by the next reading: %v", read)
+	}
+	encryption_running.Wait()
+	if waiting() {
+		t.Error("THE POINT: the message still waits once read and told")
+	}
+}
+
 // TestEncryptionOpenedApart: a linked account's device whose server does not
 // answer its opening holds up no other user's opening; the opening gives up
 // within its deadline, and the failure is answered from memory for a while

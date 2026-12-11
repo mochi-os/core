@@ -874,10 +874,22 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 // since its latest message, and tells the apps what it said meanwhile; a
 // room that will not have the account is left. Nothing is joined for a user
 // gone quiet (user_quiet), read afresh, whose sessions left their rooms
-// (xmpp_rooms_withdraw).
+// (xmpp_rooms_withdraw). A room of this server's made since the account kept
+// the address is not the room it kept: that one ended with no end that
+// reached the account - one not persisting gone once empty, or one gone while
+// the server was down - and the one there now is someone else's. The account
+// is let go of the room that ended as its end lets it go (xmpp_room_over),
+// joining nothing. One kept since the room there now was made, as a join of
+// it keeps it (xmpp_room_keep), is joined again; a room on another server has
+// no making here.
 func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 	room, err := jid.Parse(j.room)
 	if err != nil || user_quiet_now(a.user.UID) {
+		return nil
+	}
+	row, _ := db_user_brief(a.user, "networks").row("select created from joined where account=? and room=?", a.id, strings.ToLower(j.room))
+	if row != nil && conference_made(j.room) > row_int(row, "created") {
+		xmpp_room_over(a, j.room, user_quiet_now(a.user.UID))
 		return nil
 	}
 	if _, err := xmpp_room_seat(a, room, xmpp_nicks(j.nick, a.address.Localpart(), xmpp_bookmark_nick(a, j.room)), j.name, j.seen, false); err != nil {
@@ -950,21 +962,29 @@ func xmpp_room_ended(room string, ending *conference_end) {
 			if a == nil || !ending.includes(a, room) {
 				continue
 			}
-			kept := xmpp_room_drop(a, room)
-			for _, item := range xmpp_bookmarked(a, room) {
-				if quiet {
-					db_user_brief(user, "networks").exec("delete from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, item)
-				} else {
-					xmpp_pep_remove(a, xmpp_ns_bookmarks, item)
-				}
-			}
-			switch {
-			case kept && quiet:
-				xmpp_room_owe(a, room)
-			case kept:
-				xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
-			}
+			xmpp_room_over(a, room, quiet)
 		}
+	}
+}
+
+// xmpp_room_over lets an account go of a room of this server's that ended
+// (xmpp_room_ended): its bookmarks go, and its keeping, the apps told it was
+// left where it was kept, or, for a user quiet (user_quiet) as read by the
+// caller, once they return (xmpp_room_owe), their bookmark going untold.
+func xmpp_room_over(a *xmpp_account, room string, quiet bool) {
+	kept := xmpp_room_drop(a, room)
+	for _, item := range xmpp_bookmarked(a, room) {
+		if quiet {
+			db_user_brief(a.user, "networks").exec("delete from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, item)
+		} else {
+			xmpp_pep_remove(a, xmpp_ns_bookmarks, item)
+		}
+	}
+	switch {
+	case kept && quiet:
+		xmpp_room_owe(a, room)
+	case kept:
+		xmpp_tell(a, []map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
 	}
 }
 

@@ -354,6 +354,112 @@ func TestXMPPHostedRoomGoneWhileAway(t *testing.T) {
 	gone("the server started", hall)
 }
 
+// TestXMPPHostedRoomRemade: a room of this server's that went with no end the
+// account was told of, where someone else has made a room since, is not
+// joined again as the one Mochi's own sessions kept, as the server starts or
+// the user returns: they are let go of it, from the bookmarks too, chat told
+// it was left, once, and the room there now goes on without them. A room
+// joined since it was made, which forgot them, is joined again, as is one
+// kept from before it was made that a join of it kept anew (xmpp_room_keep).
+func TestXMPPHostedRoomRemade(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	alice := db_user_brief(env.alice, "networks")
+	bookmarked := func(room string) bool {
+		found, _ := alice.exists("select 1 from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, room)
+		return found
+	}
+	lefts := func(room string) int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] == true {
+				n++
+			}
+		}
+		return n
+	}
+	in := func(room string) bool {
+		c := conference_of(room)
+		if c == nil {
+			return false
+		}
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants["alice"]
+		return in
+	}
+	create := func(room string, id string) {
+		t.Helper()
+		owner.forget()
+		owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		owner.expect(t, "the room made", `from="`+room+`/Bob"`, `code="201"`)
+		xmpp_configure(t, owner, room, id, "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+	}
+	join := func(room string) {
+		t.Helper()
+		xmpp_call(t, env.alice, api_account_room_join, sl.Tuple{sl.String("x1"), sl.String(room)})
+		if !in(room) || !bookmarked(room) || xmpp_joined_of(a, room) == nil {
+			t.Fatalf("CONTROL: %s joined %v, bookmarked %v, kept %v", room, in(room), bookmarked(room), xmpp_joined_of(a, room) != nil)
+		}
+	}
+
+	// The club goes while the server is down, a minute after alice's account
+	// joined it, and bob makes a room at its address again.
+	club := "club@rooms.example.com"
+	create(club, "c1")
+	join(club)
+	conference_of(club).forget()
+	alice.exec("update joined set created=created-60 where account='x1' and room=?", club)
+	create(club, "c2")
+	if made, row := conference_made(club), xmpp_joined_of(a, club); made == 0 || row == nil {
+		t.Fatalf("CONTROL: the room made again at %d, the one that went still kept %v", made, row != nil)
+	}
+
+	// A room joined since it was made, that forgot Mochi's own sessions.
+	den := "den@rooms.example.com"
+	create(den, "c3")
+	join(den)
+	c := conference_of(den)
+	c.lock.Lock()
+	delete(c.occupants, "alice")
+	c.lock.Unlock()
+
+	// A room kept from before it was made, kept anew by a join of it.
+	hall := "hall@rooms.example.com"
+	create(hall, "c4")
+	alice.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x1', 'alice@example.com', ?, 'alice', 'Hall', 0, 1)", hall)
+	xmpp_room_keep(a, mustjid(hall), "alice", "Hall", 0)
+	if in(den) || in(hall) {
+		t.Fatalf("CONTROL: alice's own sessions in the den %v, the hall %v, before they join again", in(den), in(hall))
+	}
+
+	xmpp_rooms_enter(a)
+	if in(club) || len(owner.heard("<presence", `from="`+club+`/alice"`)) > 0 {
+		t.Error("THE POINT: the room someone made where the one that went was joined as that one")
+	}
+	wait(t, "THE POINT: chat told the room that went was left", func() bool { return lefts(club) > 0 })
+	time.Sleep(300 * time.Millisecond)
+	if n := lefts(club); n != 1 {
+		t.Errorf("THE POINT: chat told the room that went was left %d times, want once", n)
+	}
+	if xmpp_joined_of(a, club) != nil || bookmarked(club) {
+		t.Errorf("THE POINT: the room that went still kept %v, or bookmarked %v", xmpp_joined_of(a, club) != nil, bookmarked(club))
+	}
+	if conference_of(club) == nil {
+		t.Error("THE POINT: the room someone made where the one that went was ended")
+	}
+	if !in(den) || xmpp_joined_of(a, den) == nil || !bookmarked(den) || lefts(den) != 0 {
+		t.Errorf("THE POINT: a room joined since it was made: joined again %v, kept %v, bookmarked %v, chat told it was left %d times", in(den), xmpp_joined_of(a, den) != nil, bookmarked(den), lefts(den))
+	}
+	if !in(hall) || xmpp_joined_of(a, hall) == nil || lefts(hall) != 0 {
+		t.Errorf("THE POINT: a room kept anew by a join of it: joined again %v, kept %v, chat told it was left %d times", in(hall), xmpp_joined_of(a, hall) != nil, lefts(hall))
+	}
+}
+
 // TestXMPPHostedRoomEnded: a room of this server's that its owner ends goes
 // at once from the bookmarks of every account here, and from what the
 // account keeps, whether or not Mochi's own sessions were in it to hear the
@@ -693,9 +799,9 @@ func TestXMPPHostedRoomEndedBeforeItsPass(t *testing.T) {
 // lets go of it only the accounts that were of it: one that kept and
 // bookmarked the address before it was made, never in it, keeps both, as
 // does one its owner made a member of it, which needs no word from them; one
-// made its owner while it was locked who then joined it, Mochi's own
-// sessions keeping it from before it was made, lets them go, the room having
-// forgotten them, a bookmark spelt in capitals beyond ASCII among them. The
+// made its owner while it was locked whose own sessions then joined it lets
+// them go, the room having forgotten them, a bookmark spelt in capitals
+// beyond ASCII among them. The
 // rooms ended are let go of in turn by one goroutine: a room ended while it
 // is at work waits for it, starting none of its own.
 func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
@@ -800,6 +906,9 @@ func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
 	open(phantom)
 	xmpp_affiliate(t, client, phantom, "a1", `<item affiliation="owner" jid="bob@example.com"/>`)
 	xmpp_configure(t, client, phantom, "c2", "muc#roomconfig_persistentroom", "1")
+	// Bob's own sessions join it since it was made: kept from before, they
+	// would join nothing (TestXMPPHostedRoomRemade).
+	bob.exec("update joined set created=? where account='x2' and room=?", conference_made(phantom), phantom)
 	if err := xmpp_room_rejoin(b, xmpp_joined_of(b, phantom)); err != nil {
 		t.Fatalf("CONTROL: bob's own sessions joining %s: %v", phantom, err)
 	}

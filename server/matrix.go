@@ -423,7 +423,8 @@ func matrix_run(ctx context.Context, l *linked, s *linked_session) error {
 		for {
 			select {
 			case <-s.presence:
-				shown = matrix_announce(ctx, l, shown)
+				// One that panics is shown again at the next change.
+				guard("Matrix presence", nil, func() { shown = matrix_announce(ctx, l, shown) })
 			case <-done:
 				return
 			}

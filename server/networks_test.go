@@ -313,7 +313,11 @@ func TestOAuthRedirectPublicURL(t *testing.T) {
 // entity - even one of the app's own, whose route serves that entity's pages
 // alone, where the address is built on for a link to any of the app's - or
 // where the server does not serve the domain. The server's address is the
-// public URL the owner set on the domain it names.
+// public URL the owner set on the domain it names. Given an entity, by id or
+// fingerprint, a route to that entity, served with the app, answers its path
+// as a route to the app does; a route to another entity, or to the entity
+// where another app serves it, still answers nothing, and the rest answers as
+// with no entity.
 func TestAppAddress(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
 	feeds := &App{id: "feedsapp", internal: &AppVersion{Paths: []string{"feeds"}, Classes: []string{"feed"}}}
@@ -330,20 +334,40 @@ func TestAppAddress(t *testing.T) {
 		resolution_invalidate()
 		setting_set("oauth_public_url", "")
 	})
-	db_open("db/users.db").exec("insert into entities (id, fingerprint, user, class, name) values ('e-feed', 'fp-feed12', 'u-alice', 'feed', 'News')")
+	db_open("db/users.db").exec("insert into entities (id, fingerprint, user, class, name) values ('e-feed', 'fp-feed12', 'u-alice', 'feed', 'News'), ('e-other', 'fp-other1', 'u-alice', 'feed', 'Other')")
 	if a := class_app_for(alice, "feed"); a != feeds {
 		t.Fatalf("CONTROL: alice's feed class is served by %v", a)
 	}
 	thread := create_test_thread(alice, feeds)
 	fn := sl.NewBuiltin("mochi.app.address", api_app_address)
-	address := func(domain string) string {
+	addressed := func(domain string, entity string) string {
 		t.Helper()
-		value, err := api_app_address(thread, fn, sl.Tuple{sl.String(domain)}, nil)
+		var kwargs []sl.Tuple
+		if entity != "" {
+			kwargs = []sl.Tuple{{sl.String("entity"), sl.String(entity)}}
+		}
+		value, err := api_app_address(thread, fn, sl.Tuple{sl.String(domain)}, kwargs)
 		if err != nil {
 			t.Fatal(err)
 		}
 		text, _ := sl.AsString(value)
 		return text
+	}
+	address := func(domain string) string {
+		t.Helper()
+		return addressed(domain, "")
+	}
+	// entities checks the address given each entity, against want.
+	entities := func(when string, want map[string]string) {
+		t.Helper()
+		for _, entity := range []string{"e-feed", "fp-feed12", "e-other", "e-alice"} {
+			if got := addressed("example.com", entity); got != want[entity] {
+				t.Errorf("THE POINT: %s, given %s = %q, want %q", when, entity, got, want[entity])
+			}
+		}
+	}
+	every := func(address string) map[string]string {
+		return map[string]string{"e-feed": address, "fp-feed12": address, "e-other": address, "e-alice": address}
 	}
 	update := func(path string, updates map[string]any) {
 		t.Helper()
@@ -354,6 +378,7 @@ func TestAppAddress(t *testing.T) {
 	if got := address("Example.com"); got != "https://example.com/feeds" {
 		t.Errorf("with no route = %q", got)
 	}
+	entities("with no route", every("https://example.com/feeds"))
 	if _, err := route_create("example.com", "/blog", "app", "peopleapp", "", alice.UID, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -366,18 +391,22 @@ func TestAppAddress(t *testing.T) {
 	if got := address("example.com"); got != "https://example.com/feeds" {
 		t.Errorf("THE POINT: with a route over /feeds to the app, named by its path = %q", got)
 	}
+	entities("with a route over /feeds to the app", every("https://example.com/feeds"))
 	update("/feeds", map[string]any{"target": "peopleapp"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over /feeds to another app = %q, want none", got)
 	}
+	entities("with a route over /feeds to another app", every(""))
 	update("/feeds", map[string]any{"method": "entity", "target": "e-feed"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over /feeds to one of the app's entities = %q, want none: a link to another of its entities would land on that one's page", got)
 	}
+	entities("with a route over /feeds to one of the app's entities", map[string]string{"e-feed": "https://example.com/feeds", "fp-feed12": "https://example.com/feeds"})
 	update("/feeds", map[string]any{"target": "e-alice"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over /feeds to another app's entity = %q, want none", got)
 	}
+	entities("with a route over /feeds to another app's entity", every(""))
 	if err := route_delete("example.com", "/feeds"); err != nil {
 		t.Fatal(err)
 	}
@@ -387,26 +416,32 @@ func TestAppAddress(t *testing.T) {
 	if got := address("example.com"); got != "https://example.com" {
 		t.Errorf("THE POINT: with a route over the whole domain to the app = %q, want the domain's root", got)
 	}
+	entities("with a route over the whole domain to the app", every("https://example.com"))
 	update("/", map[string]any{"target": "peopleapp"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over the whole domain to another app = %q, want none", got)
 	}
+	entities("with a route over the whole domain to another app", every(""))
 	update("/", map[string]any{"method": "entity", "target": "e-feed"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over the whole domain to one of the app's entities = %q, want none: a link to another of its entities would land on that one's page", got)
 	}
+	entities("with a route over the whole domain to one of the app's entities", map[string]string{"e-feed": "https://example.com", "fp-feed12": "https://example.com"})
 	update("/", map[string]any{"target": "e-alice"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over the whole domain to another app's entity = %q, want none", got)
 	}
+	entities("with a route over the whole domain to another app's entity", every(""))
 	update("/", map[string]any{"method": "redirect", "target": "https://elsewhere.example"})
 	if got := address("example.com"); got != "" {
 		t.Errorf("with a route over the whole domain redirecting = %q, want none", got)
 	}
+	entities("with a route over the whole domain redirecting", every(""))
 	update("/", map[string]any{"enabled": 0})
 	if got := address("example.com"); got != "https://example.com/feeds" {
 		t.Errorf("with the route over the whole domain disabled = %q", got)
 	}
+	entities("with the route over the whole domain disabled", every("https://example.com/feeds"))
 	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('unverified.example', 0, 1, 1), ('a.example', 1, 1, 1)")
 	for _, domain := range []string{"elsewhere.example", "unverified.example", ""} {
 		if got := address(domain); got != "" {
@@ -430,6 +465,20 @@ func TestAppAddress(t *testing.T) {
 	if got := address("example.com"); got != "https://example.com/feeds" {
 		t.Errorf("on another domain with a public URL set = %q", got)
 	}
+	// A server with a public address and no domain row for its host serves
+	// every path there as its own, so the app answers on it, and on no other
+	// host without a row.
+	setting_set("oauth_public_url", "http://own.example:8081")
+	if got := address("own.example"); got != "http://own.example:8081/feeds" {
+		t.Errorf("THE POINT: on the public URL's host, which has no row = %q, want the public URL's", got)
+	}
+	if got := addressed("own.example", "e-feed"); got != "http://own.example:8081/feeds" {
+		t.Errorf("THE POINT: on the public URL's host, given a feed = %q, want the public URL's", got)
+	}
+	if got := address("elsewhere.example"); got != "" {
+		t.Errorf("on another host with no row, a public URL set = %q, want none", got)
+	}
+
 	if _, err := api_app_address(&sl.Thread{}, fn, sl.Tuple{sl.String("example.com")}, nil); err == nil {
 		t.Error("a call with no app answered")
 	}
@@ -1612,6 +1661,10 @@ func TestNetworkProvokedBudget(t *testing.T) {
 // acts as it.
 func TestHostedAddressKept(t *testing.T) {
 	alice, _ := create_atproto_test_env(t)
+	// Registered after the data directory, so it runs first: each XMPP
+	// account's device is published away from its making (omemo_start), and
+	// finishes with its writes before the directory goes.
+	t.Cleanup(encryption_running.Wait)
 	users := db_open("db/users.db")
 	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alicia', ?, '', 'handle', 1)", alice.UID)
 	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alicia_news', ?, 'alicia', 'handle', 1)", alice.UID)

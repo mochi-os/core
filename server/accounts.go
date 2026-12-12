@@ -1233,16 +1233,15 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		// and, for Bluesky, its identity - are one step per user: two
 		// requests for one handle that overlap, a double submit, both
 		// passed the check and made two accounts on one address. They are
-		// one step with the handle's release too (handle_lock, taken after
+		// one step with the handle's release too (handle_hold, taken after
 		// the user's lock as a reservation takes it): a release between the
 		// check that the user holds the handle and the making left an
 		// account on a name no longer held.
 		hosted := account_hosted_lock(user)
 		hosted.Lock()
 		defer hosted.Unlock()
-		family := handle_lock(domain, handle_normalise(name))
-		family.Lock()
-		defer family.Unlock()
+		release := handle_hold(domain, handle_normalise(name))
+		defer release()
 		h := handle_lookup(domain, name)
 		if h == nil || h.User != user.UID {
 			return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain}))
@@ -1402,15 +1401,14 @@ var account_hosted_checked = func() {}
 // its keys and its actor, as mochi.account.add makes one, for a caller in
 // core: a registration in development (clients.go). Not for Bluesky, whose
 // identity the directory must hold first. The handle is read again under its
-// lock (handle_lock), as mochi.account.add reads it, so none is made on a
+// lock (handle_hold), as mochi.account.add reads it, so none is made on a
 // name released since the caller read it. Answers the account's id.
 func account_hosted_add(user *User, ptype string, h *handle) (string, error) {
 	hosted := account_hosted_lock(user)
 	hosted.Lock()
 	defer hosted.Unlock()
-	family := handle_lock(h.Domain, h.Name)
-	family.Lock()
-	defer family.Unlock()
+	release := handle_hold(h.Domain, h.Name)
+	defer release()
 	if held := handle_get(h.Domain, h.Name); held == nil || held.User != user.UID {
 		return "", fmt.Errorf("the handle is not held")
 	}

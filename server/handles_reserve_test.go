@@ -9,6 +9,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"sync"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ func TestHandleReserveLimitHoldsAtOnce(t *testing.T) {
 // the handle between the reservation's checks, which found the handle held,
 // and its insert, leaving a name under no handle, kept by its holder under
 // whoever takes the handle next. The release waits for the reservation now
-// (handle_lock), and takes its name with the handle or, for a restore's,
+// (handle_hold), and takes its name with the handle or, for a restore's,
 // keeps the handle the name is under.
 func TestHandleReserveUnderARelease(t *testing.T) {
 	alice, root := create_handles_test_env(t)
@@ -190,7 +191,7 @@ func TestHandleReserveSameNameAtOnce(t *testing.T) {
 // under the user's lock alone, so the release went between the check, which
 // found the handle held, and the account's row, leaving an account on a name
 // no longer held, to answer for whoever takes it next. The release waits for
-// the making now (handle_lock), and takes the account with the handle or,
+// the making now (handle_hold), and takes the account with the handle or,
 // for a restore's, keeps the handle the account is on.
 func TestHostedAccountUnderARelease(t *testing.T) {
 	create_activitypub_test_env(t)
@@ -270,5 +271,106 @@ func TestHostedAccountUnderARelease(t *testing.T) {
 			}
 		}
 		db_open("db/users.db").exec("delete from handles where domain='example.com' and name='rooty'")
+	}
+}
+
+// handle_holding answers how many hold or wait for a handle's lock
+// (handle_hold), and whether it is kept at all.
+func handle_holding(domain string, name string) (int, bool) {
+	handle_families_lock.Lock()
+	defer handle_families_lock.Unlock()
+	family, found := handle_families[domain+"/"+name]
+	if !found {
+		return 0, false
+	}
+	return family.holders, true
+}
+
+// handle_taken takes a handle's lock in a goroutine of its own and releases it
+// at once, and answers a channel closed once it has.
+func handle_taken(domain string, name string) chan struct{} {
+	taken := make(chan struct{})
+	go func() {
+		handle_hold(domain, name)()
+		close(taken)
+	}()
+	return taken
+}
+
+// Two handles whose locks were one of 64 shared ones, as a release leaving
+// Matrix rooms or an account made at the Bluesky directory held it, so one
+// user stalled every handle sharing it: each has its own now, and neither
+// waits for the other.
+func TestHandleHoldApart(t *testing.T) {
+	stripes := map[uint32]string{}
+	var first, second string
+	for i := 0; second == ""; i++ {
+		name := fmt.Sprintf("name%d", i)
+		hash := fnv.New32a()
+		hash.Write([]byte("example.com/" + name))
+		if other, found := stripes[hash.Sum32()%64]; found {
+			first, second = other, name
+		} else {
+			stripes[hash.Sum32()%64] = name
+		}
+	}
+	release := handle_hold("example.com", first)
+	taken := handle_taken("example.com", second)
+	select {
+	case <-taken:
+	case <-time.After(5 * time.Second):
+		t.Errorf("THE POINT: %s waits for %s, held by someone else", second, first)
+	}
+	release()
+	<-taken
+}
+
+// A handle's lock still holds its own operations one at a time: the same
+// handle's, and a name's under it with the handle's, as a name under a handle
+// is judged on it and goes with it.
+func TestHandleHoldExcludes(t *testing.T) {
+	for _, c := range []struct{ what, held, asked string }{
+		{"the handle taken again", "alicia", "alicia"},
+		{"a name under the handle", "alicia", "alicia_news"},
+		{"the handle, a name under it held", "alicia_news", "alicia"},
+		{"another name under the handle", "alicia_news", "alicia_blog"},
+	} {
+		release := handle_hold("example.com", c.held)
+		taken := handle_taken("example.com", c.asked)
+		select {
+		case <-taken:
+			t.Errorf("THE POINT: %s, %s did not wait for %s", c.what, c.asked, c.held)
+		case <-time.After(500 * time.Millisecond):
+		}
+		release()
+		select {
+		case <-taken:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: %s not taken once %s was released", c.what, c.asked, c.held)
+		}
+	}
+}
+
+// A handle's lock is kept while held or waited for, and goes with its last
+// holder, so the names asked for, refused ones too, keep none for good.
+func TestHandleHoldForgotten(t *testing.T) {
+	release := handle_hold("example.com", "alicia")
+	taken := handle_taken("example.com", "alicia_news")
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if holders, _ := handle_holding("example.com", "alicia"); holders == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CONTROL: the second holder never waited")
+		}
+	}
+	release()
+	<-taken
+	if holders, kept := handle_holding("example.com", "alicia"); kept {
+		t.Errorf("THE POINT: the handle's lock kept with %d holders once each released it", holders)
+	}
+	handle_hold("example.com", "refused")()
+	if _, kept := handle_holding("example.com", "refused"); kept {
+		t.Error("THE POINT: a name's lock kept once its only holder released it")
 	}
 }

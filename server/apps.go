@@ -4460,34 +4460,41 @@ func api_app_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple)
 	return sl.String(app.url_path(user)), nil
 }
 
-// mochi.app.address(domain) -> string: The address the calling app answers at
+// mochi.app.address(domain, entity="") -> string: The address the calling app answers at
 // on a domain this server serves, which a link to one of its pages there is
 // built on: the server's address on the domain (mochi.server.url's, the public
 // URL the owner set where it names the domain) and the app's own path, where
 // no route takes that path; the server's address and the route's path - none
-// for a route over the whole domain - where a route to the app takes it; empty
-// where a route sends the path elsewhere (another app, an entity, a redirect),
-// or the server does not serve the domain
+// for a route over the whole domain - where a route to the app takes it, or,
+// given an entity (an id or fingerprint), a route to that entity, beneath
+// which /<fingerprint>/... reaches the entity's pages; empty where a route
+// sends the path elsewhere (another app, another entity, a redirect), or the
+// server does not serve the domain
 func api_app_address(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	var domain string
-	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "domain", &domain); err != nil {
+	var domain, entity string
+	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "domain", &domain, "entity?", &entity); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	app := principal_app(t)
 	if app == nil {
 		return sl_error(fn, "no app")
 	}
-	return sl.String(app_address(app, principal_caller(t), domain)), nil
+	return sl.String(app_address(app, principal_caller(t), domain, entity)), nil
 }
 
 // app_address is the address an app answers at on a domain
 // (mochi.app.address), as a request reaches the app's own path there
 // (domain_serving): the app's path is read as the domain's owner - the owner
 // of the route over its whole - has it, else as the caller has it, and a
-// route's target is resolved as web_path resolves an "app" route's.
-func app_address(a *App, caller *User, domain string) string {
+// route's target is resolved as web_path resolves an "app" or "entity"
+// route's. An "entity" route answers only for the entity given, "" for none,
+// and only where it serves that entity with the app. Of the domains with no
+// row of the server's, only the host of the public URL the owner set
+// (server_public_setting) answers: a request there reaches the app's own
+// path, as mochi.server.url() names it.
+func app_address(a *App, caller *User, domain string, entity string) string {
 	domain = domain_normalise(domain)
-	if domain == "" || !domain_served(domain) {
+	if domain == "" || (!domain_served(domain) && server_public_setting(domain) == "") {
 		return ""
 	}
 	user := caller
@@ -4502,9 +4509,24 @@ func app_address(a *App, caller *User, domain string) string {
 	if match == nil {
 		return base + "/" + path
 	}
-	if match.route.Method == "app" {
+	prefix := strings.TrimRight(match.route.Path, "/")
+	switch match.route.Method {
+	case "app":
 		if target := app_by_any(user, match.route.Target); target != nil && target.id == a.id {
-			return base + strings.TrimRight(match.route.Path, "/")
+			return base + prefix
+		}
+	case "entity":
+		if entity == "" {
+			return ""
+		}
+		routed, given := entity_by_any(match.route.Target), entity_by_any(entity)
+		if routed == nil || given == nil || routed.ID != given.ID {
+			return ""
+		}
+		if owner := user_owning_entity(routed.ID); owner != nil {
+			if served := class_app_for(owner, routed.Class); served != nil && served.id == a.id {
+				return base + prefix
+			}
 		}
 	}
 	return ""
@@ -4519,7 +4541,7 @@ func service_address(user *User, service string, domain string) string {
 	if a == nil {
 		return ""
 	}
-	return app_address(a, user, domain)
+	return app_address(a, user, domain, "")
 }
 
 // app_link is where a link to a page here, written as a path from a host's
@@ -4551,7 +4573,7 @@ func app_link(user *User, domain string, link string) string {
 	if a == nil {
 		return ""
 	}
-	base := app_address(a, user, domain)
+	base := app_address(a, user, domain, "")
 	if base == "" {
 		return ""
 	}

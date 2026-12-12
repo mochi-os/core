@@ -53,6 +53,9 @@ def action_attachment(a):
 def opengraph_site(params):
     row = mochi.db.row("select title from site")
     return {"title": row["title"] if row else "Nothing here"}
+
+def opengraph_server(params):
+    return {"title": mochi.server.url() or "No address"}
 `
 
 const opengraph_route_page = `<!doctype html>
@@ -101,6 +104,7 @@ func opengraph_route_env(t *testing.T) (*gin.Engine, *Entity) {
 		Actions: map[string]AppAction{
 			":feed/:post":             {File: "index.html", Public: true, OpenGraph: "opengraph_post"},
 			"about":                   {File: "index.html", Public: true, OpenGraph: "opengraph_site"},
+			"server":                  {File: "index.html", Public: true, OpenGraph: "opengraph_server"},
 			"-/base":                  {Function: "action_base", Public: true, Read: true},
 			":feed/-/base":            {Function: "action_base", Public: true, Read: true},
 			":feed/-/attachments/:id": {Function: "action_attachment", Public: true, Read: true, Asset: true},
@@ -355,6 +359,56 @@ func TestActionBaseIsWhereTheAppAnswers(t *testing.T) {
 	}
 }
 
+// TestEntityRouteServesNoOtherEntity: under a route to one feed, a path
+// beginning with another of the owner's entities answers not found, where the
+// class's pattern took it for its parameter and served the other feed's page
+// under the route; the routed feed's own fingerprint or id still reaches its
+// post, as a.base links and the app's own navigation build them, and a
+// segment of a fingerprint's shape naming no entity still reaches its page.
+func TestEntityRouteServesNoOtherEntity(t *testing.T) {
+	load_core_labels()
+	router, feed := opengraph_route_env(t)
+	opengraph_route_more(t, feed)
+	other := test_entity_id('o')
+	db_open("db/users.db").exec("insert into entities (id, fingerprint, user, class, name) values (?, ?, 'feed-owner', 'feed', 'Elsewhere')", other, fingerprint(other))
+	app := app_by_id("routetest")
+	opengraph_route_seed(t, app, user_owning_entity(feed.ID), "insert into posts (id, feed, title, body, public) values ('elsewhere', ?, 'Elsewhere post title', 'Elsewhere post body', 1)", other)
+	opengraph_route_seed(t, app, user_owning_entity(feed.ID), "insert into posts (id, feed, title, body, public) values ('Something', ?, 'Something post title', 'Something post body', 1)", feed.ID)
+	person, _ := db_open("db/users.db").row("select fingerprint from entities where user='feed-owner' and class='person'")
+	if !is_entity_segment("Something") || entity_by_any("Something") != nil {
+		t.Fatal("CONTROL: Something is not a segment of a fingerprint's shape naming no entity")
+	}
+	if page := opengraph_route_fetch(router, "http://localhost/routetest/"+fingerprint(other)+"/elsewhere", "text/html"); page.Code != http.StatusOK {
+		t.Fatalf("CONTROL: the other feed's post on the app's own path answered %d", page.Code)
+	}
+
+	for _, c := range []struct{ when, address string }{
+		{"another feed's post under a route at /journal", "http://journal.example/journal/" + fingerprint(other) + "/elsewhere"},
+		{"another feed's post under a route over the whole host", "http://blog.example/" + fingerprint(other) + "/elsewhere"},
+		{"another feed's post by its id", "http://blog.example/" + other + "/elsewhere"},
+		{"another feed's root", "http://blog.example/" + fingerprint(other)},
+		{"another feed's action", "http://blog.example/" + fingerprint(other) + "/-/base"},
+		{"the owner's person", "http://blog.example/" + row_string(person, "fingerprint") + "/elsewhere"},
+	} {
+		if page := opengraph_route_fetch(router, c.address, "text/html"); page.Code != http.StatusNotFound || strings.Contains(page.Body.String(), "Elsewhere") {
+			t.Errorf("THE POINT: %s, %s, answered %d %.300s, want not found", c.when, c.address, page.Code, page.Body.String())
+		}
+	}
+
+	for _, c := range []struct{ when, address, want string }{
+		{"the routed feed's post by its fingerprint under /journal", "http://journal.example/journal/" + feed.Fingerprint + "/open", "Open post title"},
+		{"the routed feed's post by its fingerprint over the whole host", "http://blog.example/" + feed.Fingerprint + "/open", "Open post title"},
+		{"the routed feed's post by its id", "http://blog.example/" + feed.ID + "/open", "Open post title"},
+		{"a page of a fingerprint's shape naming no entity under /journal", "http://journal.example/journal/Something", "Something post title"},
+		{"a page of a fingerprint's shape naming no entity over the whole host", "http://blog.example/Something", "Something post title"},
+	} {
+		page := opengraph_route_fetch(router, c.address, "text/html")
+		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `<meta property="og:title" content="`+c.want+`" />`) {
+			t.Errorf("THE POINT: %s, %s, answered %d %.300s, want the page describing %q", c.when, c.address, page.Code, page.Body.String(), c.want)
+		}
+	}
+}
+
 // TestOpenGraphImageIsRootedAtTheBase: an OpenGraph function is given the
 // path the app answers at on the page's host, as a.base, so a picture it
 // names from the host's root is the address the app serves it at there,
@@ -388,5 +442,26 @@ func TestOpenGraphImageIsRootedAtTheBase(t *testing.T) {
 		if served.Code != http.StatusOK || !strings.Contains(served.Body.String(), `"attachment":"picture"`) {
 			t.Errorf("THE POINT: on %s, the picture's address %s answered %d %.300s, want the picture", c.when, image, served.Code, served.Body.String())
 		}
+	}
+}
+
+// TestOpenGraphServerAddressIsTheServedHost: a page's OpenGraph function
+// names the host the page is served on with mochi.server.url(), as an action
+// there does, so a link it builds (a post's h-entry url) leads to where the
+// page answers, not to the public URL the owner set, which may be another
+// domain or none.
+func TestOpenGraphServerAddressIsTheServedHost(t *testing.T) {
+	load_core_labels()
+	router, _ := opengraph_route_env(t)
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+
+	routed := opengraph_route_get(t, router, "site.example", "/server")
+	if !strings.Contains(routed, `<meta property="og:title" content="https://site.example" />`) {
+		t.Errorf("THE POINT: on a served domain, the function names another address than the domain's:\n%s", routed)
+	}
+	setting_set("oauth_public_url", "https://public.example")
+	routed = opengraph_route_get(t, router, "site.example", "/server")
+	if !strings.Contains(routed, `<meta property="og:title" content="https://site.example" />`) {
+		t.Errorf("THE POINT: on a served domain, with a public URL on another host, the function names another address than the domain's:\n%s", routed)
 	}
 }

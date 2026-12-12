@@ -1733,11 +1733,10 @@ func restore_other(user *User, id string, domain string, name string) bool {
 // to end. With no account and no name under it, releasing it is removing its
 // row alone, which is done in one statement holding it to the user and the
 // kind, under the handle's lock, so no name is reserved under it meanwhile
-// (handle_lock).
+// (handle_hold).
 func restore_release(user *User, domain string, name string) {
-	family := handle_lock(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
-	family.Lock()
-	defer family.Unlock()
+	release := handle_hold(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	defer release()
 	for _, row := range accounts_hosted(user, "") {
 		data := account_data(row)
 		if handle, _ := data["handle"].(string); data["domain"] == domain && handle_normalise(handle) == name {

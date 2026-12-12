@@ -142,6 +142,7 @@ func TestMatrixRelayKeepsItsDomain(t *testing.T) {
 		t.Fatalf("CONTROL: create = %v", made)
 	}
 
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
 	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
 	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', '', '@alice:example.net', ?, 0, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "example.net"}))
 	actor_register(alice, "m3", "matrix", "example.net", "alice")
@@ -155,6 +156,62 @@ func TestMatrixRelayKeepsItsDomain(t *testing.T) {
 	standin, _ := sl.AsString(seated)
 	if err != nil || standin != "@mochi-"+fmt.Sprintf("%x", fingerprint(member))+":example.com" || rooms_membership(room, standin) != spec.Join {
 		t.Errorf("THE POINT: the member seated after the account was added = %v %v, want a stand-in on example.com in the room", seated, err)
+	}
+}
+
+// TestMatrixRelayOnServedDomains: once the domain of the user's first hosted
+// Matrix account is deleted, a new relayed room is made on the domain of the
+// next account, and once no domain of theirs is served, relaying is offered
+// no more and no room is made.
+func TestMatrixRelayOnServedDomains(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	thread, _ := matrix_bridge_env(t, alice)
+	fn := sl.NewBuiltin("test", nil)
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', '', '@alice:example.net', ?, 2, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "example.net"}))
+	actor_register(alice, "m3", "matrix", "example.net", "alice")
+	networks_database().exec("update actors set created=created+1 where id='m3'")
+	people := sl.NewList([]sl.Value{sl.String(r.user("bob"))})
+	create := func(chat string) string {
+		made, err := api_bridge_create(thread, fn, sl.Tuple{sl.String(chat), sl.String("Group"), people}, nil)
+		if err != nil || made == sl.None {
+			return ""
+		}
+		room, _ := decoded(t)(made, nil)["room"].(string)
+		if b := bridge_of(room); b != nil {
+			return b.standin
+		}
+		return ""
+	}
+	available := func() sl.Value {
+		answer, _ := api_bridge_available(thread, fn, nil, nil)
+		return answer
+	}
+
+	if standin := create("chat1"); !strings.HasSuffix(standin, ":example.com") {
+		t.Fatalf("CONTROL: the first relayed room's stand-in = %q, want one on example.com", standin)
+	}
+
+	if err := domain_delete("example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if standin := create("chat2"); !strings.HasSuffix(standin, ":example.net") {
+		t.Errorf("THE POINT: the relayed room made once example.com was deleted has its stand-in %q, want one on example.net", standin)
+	}
+	if available() != sl.True {
+		t.Error("THE POINT: relaying not offered with example.net served")
+	}
+
+	if err := domain_delete("example.net"); err != nil {
+		t.Fatal(err)
+	}
+	if available() != sl.False {
+		t.Error("THE POINT: relaying offered with no domain of the user's served")
+	}
+	if standin := create("chat3"); standin != "" {
+		t.Errorf("THE POINT: a room made with no domain of the user's served, its stand-in %q", standin)
 	}
 }
 

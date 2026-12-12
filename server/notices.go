@@ -45,7 +45,7 @@ func notices_sender(domain string) string {
 // account that made it (notices_origin), else in a room made from the
 // notices account on the domain of the user's oldest hosted Matrix account
 // (bridge_domain), the first time or once the kept room's domain is none of
-// theirs.
+// theirs or no longer served.
 func notices_send(user *User, account string, address string, title string, body string, link string) bool {
 	if !strings.HasPrefix(address, "@") {
 		return false
@@ -59,8 +59,9 @@ func notices_send(user *User, account string, address string, title string, body
 		room = row_string(row, "room")
 		if domain = notices_origin(user, room); domain == "" {
 			// Another server's, as an export restored here names, or made
-			// on the domain of an account the user no longer has: made
-			// again here, from one they have.
+			// on the domain of an account the user no longer has or of a
+			// domain no longer served: made again here, from one they
+			// have.
 			room = ""
 		} else {
 			switch rooms_membership(room, address) {
@@ -96,9 +97,11 @@ func notices_send(user *User, account string, address string, title string, body
 
 // notices_origin is the domain a user's notices room was made from, read
 // from the notices account that made it, as a room's id names no server from
-// version 12; "" where the room is not held here or the domain is no longer
-// that of any of the user's hosted Matrix accounts. Another account added,
-// or one a restore brings with an older creation time, moves no room.
+// version 12; "" where the room is not held here, the domain is no longer
+// that of any of the user's hosted Matrix accounts, or the server no longer
+// serves it by a row of its own (domain_hosted), as once the domain is
+// deleted. Another account added, or one a restore brings with an older
+// creation time, moves no room.
 func notices_origin(user *User, room string) string {
 	create := rooms_event(rooms_current_view(room)[rooms_key(spec.MRoomCreate, "")])
 	if create == nil {
@@ -108,7 +111,7 @@ func notices_origin(user *User, room string) string {
 	if !found {
 		return ""
 	}
-	if hosted, _ := networks_database().exists("select 1 from actors where user=? and network='matrix' and deleted=0 and domain=?", user.UID, domain); !hosted {
+	if hosted, _ := networks_database().exists("select 1 from actors where user=? and network='matrix' and deleted=0 and domain=?", user.UID, domain); !hosted || !domain_hosted(domain) {
 		return ""
 	}
 	return domain
@@ -222,9 +225,17 @@ func notices_xmpp(user *User, address string, title string, body string, link st
 // notices_domain is the domain a user's notices to an XMPP address come from:
 // that of the oldest of the user's hosted XMPP accounts whose roster holds
 // the address with a presence subscription either way, the account that
-// knows them, else of the oldest of all; "" where the user has none.
+// knows them, else of the oldest of all; "" where the user has none. Only
+// accounts on a domain the server still serves by a row of its own
+// (domain_hosted) count: deleting a domain ends none of its accounts.
 func notices_domain(user *User, to jid.JID) string {
-	accounts, _ := networks_database().rows("select id, domain from actors where user=? and network='xmpp' and deleted=0 order by created, rowid", user.UID)
+	rows, _ := networks_database().rows("select id, domain from actors where user=? and network='xmpp' and deleted=0 order by created, rowid", user.UID)
+	var accounts []map[string]any
+	for _, row := range rows {
+		if domain_hosted(row_string(row, "domain")) {
+			accounts = append(accounts, row)
+		}
+	}
 	if len(accounts) == 0 {
 		return ""
 	}

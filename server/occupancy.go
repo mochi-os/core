@@ -906,14 +906,13 @@ func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 	if err != nil || user_quiet_now(a.user.UID) {
 		return nil
 	}
-	db := db_user_brief(a.user, "networks")
-	row, _ := db.row("select created from joined where account=? and room=?", a.id, strings.ToLower(j.room))
+	row, _ := db_user_brief(a.user, "networks").row("select created from joined where account=? and room=?", a.id, strings.ToLower(j.room))
 	if row != nil && conference_made(j.room) > row_int(row, "created") {
 		if !conference_belongs(j.room, a.address.String()) {
 			xmpp_room_over(a, j.room, user_quiet_now(a.user.UID))
 			return nil
 		}
-		db.exec("update joined set created=? where account=? and room=?", now(), a.id, strings.ToLower(j.room))
+		db_user_brief(a.user, "networks").exec("update joined set created=? where account=? and room=?", now(), a.id, strings.ToLower(j.room))
 	}
 	if _, err := xmpp_room_seat(a, room, xmpp_nicks(j.nick, a.address.Localpart(), xmpp_bookmark_nick(a, j.room)), j.name, j.seen, false); err != nil {
 		debug("XMPP account %s: room %s not joined again: %v", a.address, j.room, err)

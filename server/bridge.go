@@ -74,13 +74,20 @@ func bridge_standin_of(id string) map[string]any {
 
 // bridge_domain is the domain a user's server keeps the stand-ins of a new
 // relayed room on, and sends Matrix notices from (notices_send): that of the
-// user's first hosted Matrix account, or "".
+// user's first hosted Matrix account on a domain the server still serves by
+// a row of its own (domain_hosted), or "". Deleting a domain ends none of its
+// accounts.
 // mochi.bridge.create names no account to relay as. The room's own stand-in
 // (bridge.standin) keeps the domain it was made on, which everything done
 // with the room after reads, so an account added later moves no stand-in.
 func bridge_domain(user *User) string {
-	row, _ := networks_database().row("select domain from actors where user=? and network='matrix' and deleted=0 order by created, rowid limit 1", user.UID)
-	return row_string(row, "domain")
+	rows, _ := networks_database().rows("select domain from actors where user=? and network='matrix' and deleted=0 order by created, rowid", user.UID)
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); domain_hosted(domain) {
+			return domain
+		}
+	}
+	return ""
 }
 
 // bridge_standin is a member's stand-in on a domain, made on first use with

@@ -364,6 +364,7 @@ func TestXMPPNotices(t *testing.T) {
 func TestXMPPNoticesComeFromTheAccountThatKnowsThem(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	remote := env.remote(t, "remote.test")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
 	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
 	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 2, 1)")
 	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
@@ -387,6 +388,66 @@ func TestXMPPNoticesComeFromTheAccountThatKnowsThem(t *testing.T) {
 	roster.exec("update roster set subscription='both', ask=0 where account='x3' and address='carol@remote.test'")
 	if got := send("Known to the newer account"); !strings.Contains(got, `from="notices@example.net"`) || !strings.Contains(got, `to="carol@remote.test"`) {
 		t.Errorf("THE POINT: a notice to an address on the newer account's roster = %s, want it from notices@example.net", got)
+	}
+}
+
+// TestXMPPNoticesFromServedDomains: once the domain of the user's oldest
+// hosted XMPP account is deleted, notices come from notices@ on the domain of
+// the next account, and once no domain of theirs is served, none go; deleting
+// a domain ends none of the accounts on it.
+func TestXMPPNoticesFromServedDomains(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('example.net', 1, 1, 1)")
+	db_open("db/users.db").exec("insert into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+	db_user_brief(env.alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x3', 'xmpp', '', 'alice@example.net', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.net\"}', 2, 1)")
+	actor_register(env.alice, "x3", "xmpp", "example.net", "alice")
+	networks_database().exec("update actors set created=created+1 where id='x3'")
+	to, err := xmpp_address("carol@remote.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := func(id string) bool {
+		found, _ := networks_database().exists("select 1 from actors where id=? and deleted=0", id)
+		return found
+	}
+	send := func(title string) string {
+		t.Helper()
+		if !notices_xmpp(env.alice, "carol@remote.test", title, "Hello", "") {
+			t.Fatalf("THE POINT: %s: the notice did not go", title)
+		}
+		wait(t, title+" at the linked account", func() bool { return len(remote.heard(title)) == 1 })
+		return remote.heard(title)[0]
+	}
+
+	if got := send("First"); !strings.Contains(got, `from="notices@example.com"`) {
+		t.Fatalf("CONTROL: the first notice = %s, want it from notices@example.com", got)
+	}
+
+	if err := domain_delete("example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if !live("x1") {
+		t.Error("THE POINT: deleting the domain ended the account on it")
+	}
+	if domain := notices_domain(env.alice, to); domain != "example.net" {
+		t.Errorf("THE POINT: notices_domain once example.com is deleted = %q, want example.net", domain)
+	}
+	if got := send("Second"); !strings.Contains(got, `from="notices@example.net"`) || !strings.Contains(got, `to="carol@remote.test"`) {
+		t.Errorf("THE POINT: the notice once example.com was deleted = %s, want it from notices@example.net", got)
+	}
+
+	if err := domain_delete("example.net"); err != nil {
+		t.Fatal(err)
+	}
+	if !live("x1") || !live("x3") {
+		t.Error("THE POINT: deleting the domains ended the accounts on them")
+	}
+	if domain := notices_domain(env.alice, to); domain != "" {
+		t.Errorf("THE POINT: notices_domain with no domain served = %q, want none", domain)
+	}
+	if notices_xmpp(env.alice, "carol@remote.test", "Third", "Hello", "") {
+		t.Error("THE POINT: a notice went with no domain of the user's served")
 	}
 }
 

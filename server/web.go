@@ -665,6 +665,10 @@ func web_action(c *gin.Context, a *App, name string, e *Entity, routing string) 
 		return web_serve_labels(c, av, strings.TrimPrefix(name, "-/labels"))
 	}
 
+	if routing == routing_domain && web_action_foreign(name, e) {
+		return false
+	}
+
 	accept := c.GetHeader("Accept")
 	prefer_html := strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json")
 	aa := web_action_find(av, name, e, prefer_html)
@@ -2053,6 +2057,12 @@ func web_serve_file_with_opengraph(c *gin.Context, a *App, av *AppVersion, aa *A
 	s.set("language", request_language(c, nil))
 	// A web request's, for the cache it may use (cache_request).
 	s.set("request", true)
+	// The domain the page is served on (thread_served_host), so the
+	// function's mochi.server.url() names the host the page answers on, as an
+	// action's does, rather than the public URL the owner set.
+	if host := web_served_host(c); host != "" {
+		s.set("domain", host)
+	}
 
 	// Build parameters dict for the function
 	params := sl.NewDict(len(aa.parameters))
@@ -2221,6 +2231,21 @@ func web_action_find(av *AppVersion, name string, e *Entity, prefer_html bool) *
 		}
 	}
 	return av.find_action(name)
+}
+
+// web_action_foreign reports whether an action path under a route to one
+// entity begins with another entity here, which the class's patterns
+// (":feed/:post") would take for their parameter and serve under the route:
+// the owner's other feeds' posts on a domain routed to one. The route's own
+// entity, and a segment naming no entity, such as a wiki page whose name has
+// a fingerprint's shape, are not.
+func web_action_foreign(name string, e *Entity) bool {
+	first, _, _ := strings.Cut(name, "/")
+	if e == nil || first == "" || first == e.Fingerprint || first == e.ID {
+		return false
+	}
+	other := entity_by_any(first)
+	return other != nil && other.ID != e.ID
 }
 
 // web_action_find_bare resolves a bare name on an entity's own domain, where

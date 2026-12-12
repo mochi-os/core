@@ -34,13 +34,20 @@ import (
 )
 
 // relay_domain is the domain a user's server hosts a new relayed room under:
-// that of the user's first hosted XMPP account, or "". mochi.bridge.create
-// names no account to relay as. The room's address keeps the domain it was
-// made under, which everything done with the room after reads (relay_room),
-// so an account added later moves no room.
+// that of the user's first hosted XMPP account on a domain the server still
+// serves by a row of its own (domain_hosted), or "". Deleting a domain ends
+// none of its accounts. mochi.bridge.create names no account to relay as. The
+// room's address keeps the domain it was made under, which everything done
+// with the room after reads (relay_room), so an account added later moves no
+// room.
 func relay_domain(user *User) string {
-	row, _ := networks_database().row("select domain from actors where user=? and network='xmpp' and deleted=0 order by created, rowid limit 1", user.UID)
-	return row_string(row, "domain")
+	rows, _ := networks_database().rows("select domain from actors where user=? and network='xmpp' and deleted=0 order by created, rowid", user.UID)
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); domain_hosted(domain) {
+			return domain
+		}
+	}
+	return ""
 }
 
 // relay_available reports whether a user's server can relay a group to XMPP.

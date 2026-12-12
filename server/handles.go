@@ -25,7 +25,6 @@ package main
 
 import (
 	"fmt"
-	"hash/fnv"
 	"regexp"
 	"sort"
 	"strings"
@@ -260,29 +259,58 @@ func handle_available(user *User, domain string, name string, kind string) (stri
 	return domain, name, ""
 }
 
-// handle_locks are the locks names are reserved, given and released under
-// (handle_lock): a fixed number, so the names asked for, refused ones too, do
-// not each keep one for good. Handles sharing one wait on each other, which
-// is all it costs.
-var handle_locks [64]sync.Mutex
+// handle_family is one handle's lock (handle_hold), with how many hold it or
+// wait for it.
+type handle_family struct {
+	sync.Mutex
+	holders int
+}
 
-// handle_lock is the lock a name is reserved, given and released under: the
-// handle's on a domain, for the handle and every name under it, as a name
-// under a handle is judged on the handle (handle_available) and goes with it
-// (handle_delete). A reservation under a handle and the handle's release go
-// one at a time, so none lands under a handle just released, and so do a
-// hosted account's making on a name and the name's release, so none is made
-// on a name just released. Taken after the user's own lock where both are
-// held (handle_reserve, handle_give, and account_hosted_lock where an account
-// is made), alone by a release and a deleted user's purge, and never two at
-// once, as two handles may share one.
-func handle_lock(domain string, name string) *sync.Mutex {
+// handle_families are the locks of the handles held or waited for now, by
+// domain and handle (handle_hold), under handle_families_lock. Each goes when
+// its last holder releases it, so the names asked for, refused ones too, keep
+// none for good.
+var (
+	handle_families      = map[string]*handle_family{}
+	handle_families_lock sync.Mutex
+)
+
+// handle_hold takes the lock a name is reserved, given and released under,
+// and answers its release: the handle's on a domain, for the handle and every
+// name under it, as a name under a handle is judged on the handle
+// (handle_available) and goes with it (handle_delete). A reservation under a
+// handle and the handle's release go one at a time, so none lands under a
+// handle just released, and so do a hosted account's making on a name and the
+// name's release, so none is made on a name just released. Each handle has
+// its own, so only that handle's operations wait, however long one holds it
+// (a release leaving Matrix rooms, an account made at the Bluesky directory).
+// Taken after the user's own lock where both are held (handle_reserve,
+// handle_give, and account_hosted_lock where an account is made), alone by a
+// release and a deleted user's purge, and never two at once, so no two
+// operations each hold one the other waits for.
+func handle_hold(domain string, name string) func() {
 	if parent := handle_parent(name); parent != "" {
 		name = parent
 	}
-	hash := fnv.New32a()
-	hash.Write([]byte(domain + "/" + name))
-	return &handle_locks[hash.Sum32()%uint32(len(handle_locks))]
+	key := domain + "/" + name
+	handle_families_lock.Lock()
+	family := handle_families[key]
+	if family == nil {
+		family = &handle_family{}
+		handle_families[key] = family
+	}
+	family.holders++
+	handle_families_lock.Unlock()
+	family.Lock()
+	return func() {
+		family.Unlock()
+		handle_families_lock.Lock()
+		defer handle_families_lock.Unlock()
+		family.holders--
+		if family.holders == 0 {
+			delete(handle_families, key)
+		}
+	}
 }
 
 // handle_checked runs between a reservation's or a gift's checks and its
@@ -294,14 +322,13 @@ var handle_checked = func() {}
 // name they hold: several requests at once each passed the count before any
 // inserted. A name someone else reserves between the check and the insert is
 // answered as taken, and one under a handle waits for the handle's release
-// (handle_lock), then is answered as parent.
+// (handle_hold), then is answered as parent.
 func handle_reserve(user *User, domain string, name string, kind string) (*handle, error) {
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
-	family := handle_lock(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
-	family.Lock()
-	defer family.Unlock()
+	release := handle_hold(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	defer release()
 	domain, name, reason := handle_available(user, domain, name, kind)
 	if reason != "" {
 		return nil, fmt.Errorf("%s", reason)
@@ -344,11 +371,10 @@ func handle_release(user *User, domain string, name string) error {
 // would otherwise stay on a name someone else may take next. An account that
 // could not be removed keeps every name, to be released again, and says why
 // in its user's language (account_unremoved). No name is reserved under it
-// meanwhile (handle_lock).
+// meanwhile (handle_hold).
 func handle_delete(h *handle) error {
-	family := handle_lock(h.Domain, h.Name)
-	family.Lock()
-	defer family.Unlock()
+	release := handle_hold(h.Domain, h.Name)
+	defer release()
 	db := db_open("db/users.db")
 	var rows []handle
 	if err := db.scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", h.Domain, h.Name, h.Name); err != nil {
@@ -390,15 +416,14 @@ func handles_purge(uid string) error {
 }
 
 // handle_purge frees one name of a deleted user's, under its lock
-// (handle_lock), so no name is reserved or given under a handle as it goes:
+// (handle_hold), so no name is reserved or given under a handle as it goes:
 // a handle with the names others hold under it and their accounts on them.
 // The name is read again under the lock, and left alone unless it is still
 // the user's: one released and taken by someone else since it was listed is
 // theirs, with the names under it.
 func handle_purge(h handle) error {
-	family := handle_lock(h.Domain, h.Name)
-	family.Lock()
-	defer family.Unlock()
+	release := handle_hold(h.Domain, h.Name)
+	defer release()
 	db := db_open("db/users.db")
 	var current []handle
 	if err := db.scans(&current, "select * from handles where domain=? and name=? and user=?", h.Domain, h.Name, h.User); err != nil {
@@ -690,9 +715,8 @@ func handle_give(administrator *User, user *User, domain string, name string) (*
 	held := lock("handles " + user.UID)
 	held.Lock()
 	defer held.Unlock()
-	family := handle_lock(domain, name)
-	family.Lock()
-	defer family.Unlock()
+	release := handle_hold(domain, name)
+	defer release()
 	// The user as they stand now: one deleted, suspended or closing their
 	// account since they were read is refused.
 	switch user = user_held(user.UID); {

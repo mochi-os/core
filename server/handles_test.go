@@ -420,6 +420,28 @@ func TestHandlePurgeFreesTheNamesUnderIt(t *testing.T) {
 	}
 }
 
+// TestHandlePurgeLeavesAHandleTakenSince: a handle of a deleted user's that
+// was released and reserved by someone else after the purge listed it is
+// the new holder's, and the purge leaves it and the names under it.
+func TestHandlePurgeLeavesAHandleTakenSince(t *testing.T) {
+	test_data_directory(t)
+	db_create()
+	users := db_open("db/users.db")
+	users.exec("insert into users (uid, username, methods) values ('u-gone', 'gone@example.com', 'email')")
+	users.exec("insert into users (uid, username, methods) values ('u-new', 'new@example.com', 'email')")
+	listed := handle{Domain: "example.com", Name: "alice", User: "u-gone", Kind: "handle", Created: 1}
+	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice', 'u-new', '', 'handle', 2)")
+	users.exec("insert into handles (domain, name, user, parent, kind, created) values ('example.com', 'alice_x', 'u-new', 'alice', 'handle', 2)")
+	if err := handle_purge(listed); err != nil {
+		t.Fatalf("the purge failed: %v", err)
+	}
+	for _, name := range []string{"alice", "alice_x"} {
+		if held := handle_get("example.com", name); held == nil || held.User != "u-new" {
+			t.Errorf("THE POINT: purging u-gone's alice as listed took u-new's %s: %v", name, held)
+		}
+	}
+}
+
 // TestHandleHostAnswers: a certificate under a wildcard domain is answered for
 // a handle's host only once its holder has a Bluesky account on it.
 func TestHandleHostAnswers(t *testing.T) {

@@ -23,6 +23,7 @@ package main
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/matrix-org/gomatrixserverlib/spec"
@@ -147,34 +148,51 @@ func notices_link(user *User, link string, domain string) string {
 
 // notices_click is a notification's link as it is sent outside this server,
 // for ntfy to open on a click or in a webhook's body, where a path here
-// opens nothing: made absolute on the user's domain (notices_home,
-// notices_link); "" where it cannot be.
+// opens nothing: an absolute link as it is, else made absolute on the first
+// of the user's domains (notices_homes) where it can be (notices_link); ""
+// where it cannot be on any.
 func notices_click(user *User, link string) string {
-	if link != "" && user != nil {
-		link = notices_link(user, link, notices_home(user))
+	if notices_absolute(link) {
+		return link
 	}
-	if address, err := url.Parse(link); err != nil || !address.IsAbs() {
+	if link == "" || user == nil {
 		return ""
 	}
-	return link
+	for _, domain := range notices_homes(user) {
+		if made := notices_link(user, link, domain); notices_absolute(made) {
+			return made
+		}
+	}
+	return ""
 }
 
-// notices_home is the domain the links in a user's notifications are made on
-// where they go by no account of the user's on a network (ntfy): that of the
-// user's first hosted account the server still serves by a row of its own
-// (domain_hosted), as a WebSub callback is placed (websub_base), else that
-// the public URL the owner set names; "" where neither is known.
-func notices_home(user *User) string {
+// notices_absolute reports whether a link opens outside this server as it
+// is.
+func notices_absolute(link string) bool {
+	address, err := url.Parse(link)
+	return err == nil && address.IsAbs()
+}
+
+// notices_homes are the domains the links in a user's notifications may be
+// made on where they go by no account of the user's on a network (ntfy), in
+// the order they are tried: those of the user's hosted accounts the server
+// still serves by a row of their own (domain_hosted), oldest first, as a
+// WebSub callback is placed (websub_base), then that the public URL the owner
+// set names.
+func notices_homes(user *User) []string {
+	var domains []string
 	rows, _ := networks_database().rows("select domain from actors where user=? and deleted=0 order by created, rowid", user.UID)
 	for _, row := range rows {
-		if domain := row_string(row, "domain"); domain_hosted(domain) {
-			return domain
+		if domain := row_string(row, "domain"); domain_hosted(domain) && !slices.Contains(domains, domain) {
+			domains = append(domains, domain)
 		}
 	}
 	if address, err := url.Parse(server_public_setting("")); err == nil {
-		return domain_normalise(address.Hostname())
+		if domain := domain_normalise(address.Hostname()); domain != "" && !slices.Contains(domains, domain) {
+			domains = append(domains, domain)
+		}
 	}
-	return ""
+	return domains
 }
 
 // notices_xmpp tells a user's linked XMPP account a notification, from

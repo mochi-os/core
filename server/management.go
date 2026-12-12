@@ -191,14 +191,23 @@ func xmpp_password_ended(password string) {
 // has gone out before it is told gone.
 func xmpp_quiet(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
-		r.taking.Lock()
-		r.lock.Lock()
-		r.withheld = r.withheld || r.available
-		r.keep()
-		r.lock.Unlock()
-		r.unavailable("")
-		r.taking.Unlock()
+		r.took(func() {
+			r.lock.Lock()
+			r.withheld = r.withheld || r.available
+			r.keep()
+			r.lock.Unlock()
+			r.unavailable("")
+		})
 	}
+}
+
+// took runs f under the resource's hold, released however f ends: a panic
+// in what it routes, as a failed database's must() raises, leaves the client
+// able to send.
+func (r *xmpp_resource) took(f func()) {
+	r.taking.Lock()
+	defer r.taking.Unlock()
+	f()
 }
 
 // keep holds where the client is - the rooms it is in or asks to join, and
@@ -330,8 +339,10 @@ func xmpp_directed_drop(directed map[string]bool, to jid.JID) {
 // withheld.
 func xmpp_reappear(uid string) {
 	for _, r := range xmpp_resources_user(uid) {
-		r.taking.Lock()
-		if !user_quiet_now(uid) {
+		r.took(func() {
+			if user_quiet_now(uid) {
+				return
+			}
 			r.lock.Lock()
 			withheld, inner, kept := r.withheld, r.presence, r.kept
 			r.withheld, r.kept = false, nil
@@ -343,8 +354,7 @@ func xmpp_reappear(uid string) {
 			if kept != nil {
 				r.rejoin(a, kept, inner)
 			}
-		}
-		r.taking.Unlock()
+		})
 	}
 }
 

@@ -97,16 +97,16 @@ func relay_create(user *User, chat string, name string, people []string, members
 	networks_database().exec("insert into bridges (room, user, standin, chat, created) values (?, ?, '', ?, ?) on conflict(room) do update set user=excluded.user, chat=excluded.chat", room, user.UID, chat, now())
 	c := conference_make(address, name, jid.JID{})
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.relay = user.UID
-	c.seat(user.Identity.ID, user.Identity.Name, out)
-	for _, member := range members {
-		c.seat(member[0], member[1], out)
-	}
-	for _, person := range invited {
-		c.invite_send(address, person, "", out)
-	}
-	c.lock.Unlock()
+	c.locked(func() {
+		c.relay = user.UID
+		c.seat(user.Identity.ID, user.Identity.Name, out)
+		for _, member := range members {
+			c.seat(member[0], member[1], out)
+		}
+		for _, person := range invited {
+			c.invite_send(address, person, "", out)
+		}
+	})
 	out.flush()
 	return map[string]any{"room": room, "people": found}, nil
 }
@@ -123,9 +123,7 @@ func relay_invite(user *User, room string, address string) (map[string]any, erro
 		return nil, err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.invite_send(c.address, person, "", out)
-	c.lock.Unlock()
+	c.locked(func() { c.invite_send(c.address, person, "", out) })
 	out.flush()
 	return map[string]any{"id": "xmpp:" + person.String(), "name": person.Localpart()}, nil
 }
@@ -138,9 +136,8 @@ func relay_member(user *User, room string, entity string, name string) (string, 
 		return "", err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	nick := c.seat(entity, name, out)
-	c.lock.Unlock()
+	nick := ""
+	c.locked(func() { nick = c.seat(entity, name, out) })
 	out.flush()
 	return nick, nil
 }
@@ -152,9 +149,7 @@ func relay_leave(user *User, room string, entity string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.unseat(entity, out)
-	c.lock.Unlock()
+	c.locked(func() { c.unseat(entity, out) })
 	out.flush()
 	return nil
 }
@@ -171,10 +166,10 @@ func relay_remove(user *User, room string, address string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.affiliate(person.String(), "none", "")
-	c.affiliated(person.String(), "none", out)
-	c.lock.Unlock()
+	c.locked(func() {
+		c.affiliate(person.String(), "none", "")
+		c.affiliated(person.String(), "none", out)
+	})
 	out.flush()
 	return nil
 }
@@ -186,15 +181,15 @@ func relay_rename(user *User, room string, name string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.config.name = text_cut(name, 200)
-	c.save()
-	for _, o := range c.occupants {
-		for session := range o.sessions {
-			out.add(xmpp_make("message", `<x xmlns="`+xmpp_ns_muc_user+`"><status code="104"/></x>`, "type", "groupchat", "id", uid()), c.address, session)
+	c.locked(func() {
+		c.config.name = text_cut(name, 200)
+		c.save()
+		for _, o := range c.occupants {
+			for session := range o.sessions {
+				out.add(xmpp_make("message", `<x xmlns="`+xmpp_ns_muc_user+`"><status code="104"/></x>`, "type", "groupchat", "id", uid()), c.address, session)
+			}
 		}
-	}
-	c.lock.Unlock()
+	})
 	out.flush()
 	return nil
 }
@@ -263,9 +258,8 @@ func relay_send(user *User, room string, entity string, object map[string]any, k
 		}
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	id, err := c.speak(entity, inner, out)
-	c.lock.Unlock()
+	var id string
+	c.locked(func() { id, err = c.speak(entity, inner, out) })
 	out.flush()
 	if err != nil {
 		return "", err
@@ -294,9 +288,9 @@ func relay_update(user *User, room string, entity string, id string, text string
 		return fmt.Errorf("a correction needs the new text")
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	_, err = c.speak(entity, `<body>`+xmpp_escape(text)+`</body><replace xmlns="urn:xmpp:message-correct:0" id="`+xmpp_escape(id)+`"/>`, out)
-	c.lock.Unlock()
+	c.locked(func() {
+		_, err = c.speak(entity, `<body>`+xmpp_escape(text)+`</body><replace xmlns="urn:xmpp:message-correct:0" id="`+xmpp_escape(id)+`"/>`, out)
+	})
 	out.flush()
 	return err
 }
@@ -313,9 +307,7 @@ func relay_delete(user *User, room string, entity string, id string) error {
 		inner = xmpp_reactions(message, "")
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	_, err = c.speak(entity, inner, out)
-	c.lock.Unlock()
+	c.locked(func() { _, err = c.speak(entity, inner, out) })
 	out.flush()
 	return err
 }
@@ -361,9 +353,7 @@ func relay_close(user *User, room string) error {
 		return err
 	}
 	out := &conference_outbox{}
-	c.lock.Lock()
-	c.destroy("", out)
-	c.lock.Unlock()
+	c.locked(func() { c.destroy("", out) })
 	out.flush()
 	networks_database().exec("delete from bridges where room=?", room)
 	return nil

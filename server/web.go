@@ -2983,15 +2983,14 @@ func web_route_action(c *gin.Context, segments []string) string {
 // web_base is the path an app answers at on the host a request came by, as
 // a.base and an OpenGraph function's base give it: the path a link to one of
 // the app's pages there is built on, from the host's root, escaped as it goes
-// in an address and with no trailing slash. The path of the domain route to
-// the app that served the request, none for a route over the whole host,
-// which hands the app every path there; else the app's path as the request
-// named it, or as web_path published it for an entity's own path or a route
-// to one entity, whose path takes that entity's pages alone, not
-// "/<fingerprint>/..." beneath it; else, for the root app's pages, the app's
-// first path as user has it.
+// in an address and with no trailing slash. The path of the domain route that
+// served the request, to the app or to one of its entities, none for a route
+// over the whole host: beneath either, "/<fingerprint>/..." reaches the app's
+// pages for the entity (web_action_find); else the app's path as the request
+// named it, or as web_path published it for an entity's own path; else, for
+// the root app's pages, the app's first path as user has it.
 func web_base(c *gin.Context, a *App, user *User) string {
-	if match := web_route_match(c); match != nil && match.route.Method == "app" {
+	if match := web_route_match(c); match != nil && (match.route.Method == "app" || match.route.Method == "entity") {
 		return (&url.URL{Path: strings.TrimRight(match.route.Path, "/")}).EscapedPath()
 	}
 	if path := c.GetString("mochi_app_path"); path != "" {

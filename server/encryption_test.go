@@ -709,6 +709,89 @@ func TestEncryptionPendingContainsAPanic(t *testing.T) {
 	}
 }
 
+// TestEncryptionPendingToldOnce: two readings at once of the events that
+// waited for a key now come - as a backup restore starts one for each
+// session as its key comes, and another of each as it retries every one -
+// tell each event once, and it waits no more.
+func TestEncryptionPendingToldOnce(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	// Root's device is not told the key came, which waits on its way.
+	encryption_database(root).exec("delete from devices where account='m2'")
+	members, _ := ad.rooms.GetRoomJoinedOrInvitedMembers(ctx, id.RoomID(room))
+	if err := ad.machine.ShareGroupSession(ctx, id.RoomID(room), members); err != nil {
+		t.Fatal(err)
+	}
+	db := networks_database()
+	held, _ := db.rows("select * from messages where user='@root:example.com' and device=?", rd.device)
+	if len(held) == 0 {
+		t.Fatal("no room key on its way to root's device")
+	}
+	db.exec("delete from messages where user='@root:example.com' and device=?", rd.device)
+	sent := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Late"}, "chat|p1")
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
+	waiting := func() bool {
+		found, _ := encryption_database(root).exists("select 1 from pending where account='m2' and id=?", sent["id"])
+		return found
+	}
+	if !waiting() {
+		t.Fatal("CONTROL: the message does not wait for its key")
+	}
+
+	// The key comes, and the reading it starts panics telling the apps, so
+	// the message waits still with its key held.
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var panicked atomic.Bool
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+		for _, e := range events {
+			if e["kind"] == "decrypted" {
+				panicked.Store(true)
+				panic("told")
+			}
+		}
+		saved(user, account, network, events)
+	}
+	for _, row := range held {
+		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
+	}
+	encryption_database(root).exec("insert into devices (account, device, created) values ('m2', ?, 1)", rd.device)
+	encryption_delivered("@root:example.com", rd.device)
+	wait(t, "CONTROL: the message read once its key came", panicked.Load)
+	encryption_running.Wait()
+	if !waiting() {
+		t.Fatal("CONTROL: the message no longer waits once its telling panicked")
+	}
+
+	// Each telling takes a while, so the two readings overlap.
+	var lock sync.Mutex
+	told := 0
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+		for _, e := range events {
+			if e["kind"] == "decrypted" && account == "m2" && e["id"] == sent["id"] {
+				lock.Lock()
+				told++
+				lock.Unlock()
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
+		saved(user, account, network, events)
+	}
+	var both sync.WaitGroup
+	both.Go(func() { rd.retry(ctx) })
+	both.Go(func() { rd.retry(ctx) })
+	both.Wait()
+	encryption_running.Wait()
+	lock.Lock()
+	defer lock.Unlock()
+	if told != 1 {
+		t.Errorf("THE POINT: the message told %d times, want once", told)
+	}
+	if waiting() {
+		t.Error("THE POINT: the message still waits once read and told")
+	}
+}
+
 // TestEncryptionOpenedApart: a linked account's device whose server does not
 // answer its opening holds up no other user's opening; the opening gives up
 // within its deadline, and the failure is answered from memory for a while

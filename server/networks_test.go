@@ -309,23 +309,31 @@ func TestOAuthRedirectPublicURL(t *testing.T) {
 // server's address on the domain and the app's path where no route takes the
 // path; the route's own path where a route to the app takes it, none for a
 // route over the whole domain, as there the app is handed the rest of the
-// path; nothing where a route sends the path to another app, an entity or a
-// redirect, or where the server does not serve the domain. The server's
-// address is the public URL the owner set on the domain it names.
+// path; nothing where a route sends the path to another app, a redirect or an
+// entity - even one of the app's own, whose route serves that entity's pages
+// alone, where the address is built on for a link to any of the app's - or
+// where the server does not serve the domain. The server's address is the
+// public URL the owner set on the domain it names.
 func TestAppAddress(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
-	feeds := &App{id: "feedsapp", internal: &AppVersion{Paths: []string{"feeds"}}}
-	people := &App{id: "peopleapp", internal: &AppVersion{Paths: []string{"people"}}}
+	feeds := &App{id: "feedsapp", internal: &AppVersion{Paths: []string{"feeds"}, Classes: []string{"feed"}}}
+	people := &App{id: "peopleapp", internal: &AppVersion{Paths: []string{"people"}, Classes: []string{"person"}}}
 	apps_lock.Lock()
 	apps["feedsapp"], apps["peopleapp"] = feeds, people
 	apps_lock.Unlock()
+	resolution_invalidate()
 	t.Cleanup(func() {
 		apps_lock.Lock()
 		delete(apps, "feedsapp")
 		delete(apps, "peopleapp")
 		apps_lock.Unlock()
+		resolution_invalidate()
 		setting_set("oauth_public_url", "")
 	})
+	db_open("db/users.db").exec("insert into entities (id, fingerprint, user, class, name) values ('e-feed', 'fp-feed12', 'u-alice', 'feed', 'News')")
+	if a := class_app_for(alice, "feed"); a != feeds {
+		t.Fatalf("CONTROL: alice's feed class is served by %v", a)
+	}
 	thread := create_test_thread(alice, feeds)
 	fn := sl.NewBuiltin("mochi.app.address", api_app_address)
 	address := func(domain string) string {
@@ -362,6 +370,14 @@ func TestAppAddress(t *testing.T) {
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over /feeds to another app = %q, want none", got)
 	}
+	update("/feeds", map[string]any{"method": "entity", "target": "e-feed"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over /feeds to one of the app's entities = %q, want none: a link to another of its entities would land on that one's page", got)
+	}
+	update("/feeds", map[string]any{"target": "e-alice"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over /feeds to another app's entity = %q, want none", got)
+	}
 	if err := route_delete("example.com", "/feeds"); err != nil {
 		t.Fatal(err)
 	}
@@ -375,9 +391,13 @@ func TestAppAddress(t *testing.T) {
 	if got := address("example.com"); got != "" {
 		t.Errorf("THE POINT: with a route over the whole domain to another app = %q, want none", got)
 	}
-	update("/", map[string]any{"method": "entity", "target": "e-alice"})
+	update("/", map[string]any{"method": "entity", "target": "e-feed"})
 	if got := address("example.com"); got != "" {
-		t.Errorf("THE POINT: with a route over the whole domain to an entity = %q, want none", got)
+		t.Errorf("THE POINT: with a route over the whole domain to one of the app's entities = %q, want none: a link to another of its entities would land on that one's page", got)
+	}
+	update("/", map[string]any{"target": "e-alice"})
+	if got := address("example.com"); got != "" {
+		t.Errorf("THE POINT: with a route over the whole domain to another app's entity = %q, want none", got)
 	}
 	update("/", map[string]any{"method": "redirect", "target": "https://elsewhere.example"})
 	if got := address("example.com"); got != "" {

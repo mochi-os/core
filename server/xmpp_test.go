@@ -22,6 +22,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -374,6 +375,32 @@ func TestXMPPSessionEndsWhileServed(t *testing.T) {
 		defer fake.lock.Unlock()
 		return len(fake.ended) == 1 && fake.ended[0]
 	})
+}
+
+// TestXMPPSessionPanicCloses: a linked session whose run panics, as a failed
+// database's must() raises telling the apps it began, closes its stream: it
+// is not left connected, its stanzas handled and what they bring dropped,
+// beside the session run again in its place.
+func TestXMPPSessionPanicCloses(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_xmpp_fake(t, "secret")
+	var panicked atomic.Bool
+	linked_test_set(t, &linked_inbound, func(user *User, account string, network string, events []map[string]any) {
+		for _, e := range events {
+			if e["kind"] == "session" && !panicked.Swap(true) {
+				panic("told")
+			}
+		}
+	})
+	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "secret"}))
+	linked_start(linked_get(alice, "x1"))
+	wait(t, "CONTROL: the session's run panicked", panicked.Load)
+	wait(t, "THE POINT: the stream of the session that panicked closed", func() bool {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return len(fake.ended) == 1 && fake.ended[0]
+	})
+	linked_halted(t, alice.UID, "x1")
 }
 
 // TestXMPPRetractionFallback: a withdrawal carries the text a client that

@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"maps"
 	"net/http"
@@ -108,6 +109,21 @@ type encryption_matrix struct {
 	steps   chan func(context.Context)
 	stepped sync.Mutex
 	ended   bool
+	// pending holds the events that waited for a session's key while one
+	// reading of them (received) reads, tells and lets them go, so each is
+	// told once: a restore's keys each start one, and its retry another of
+	// each session. Striped by session (encryption_pending_lock), so one
+	// session's reading, which may ask the network for a sender's device,
+	// holds up no other's.
+	pending [16]sync.Mutex
+}
+
+// pending_lock is the hold on a session's waiting events (pending), one of
+// a few the device's sessions share.
+func (d *encryption_matrix) pending_lock(session id.SessionID) *sync.Mutex {
+	hash := fnv.New32a()
+	hash.Write([]byte(session))
+	return &d.pending[hash.Sum32()%uint32(len(d.pending))]
 }
 
 var (
@@ -1307,15 +1323,20 @@ func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, sessio
 		guard("key backup", nil, func() { d.backup(context.Background(), room, session) })
 	})
 	db := encryption_database(d.user)
-	rows, _ := db.rows("select id, event from pending where account=? and room=? and session=?", d.account, room.String(), session.String())
-	if len(rows) == 0 {
+	if waiting, _ := db.exists("select 1 from pending where account=? and room=? and session=?", d.account, room.String(), session.String()); !waiting {
 		return
 	}
 	// The events read leave their wait once the apps are told of them, so a
 	// reading that panics, as a failed database's must() raises, leaves each
-	// waiting, read again the next time.
+	// waiting, read again the next time. They are read under the session's
+	// hold of them (pending_lock), so a reading beside this one finds those
+	// this one let go gone.
 	encryption_running.Go(func() {
 		guard("encryption pending", nil, func() {
+			hold := d.pending_lock(session)
+			hold.Lock()
+			defer hold.Unlock()
+			rows, _ := db.rows("select id, event from pending where account=? and room=? and session=?", d.account, room.String(), session.String())
 			var events []map[string]any
 			var taken []string
 			for _, row := range rows {

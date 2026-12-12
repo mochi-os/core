@@ -434,9 +434,30 @@ func conference_open(address string, by jid.JID) *conference {
 	conferences[c.address] = c
 	conference_entered(c)
 	conferences_lock.Unlock()
+	made := false
+	defer conference_unmade(c, &made)
 	c.save()
 	c.affiliate(by.Bare().String(), "owner", "")
+	made = true
 	return c
+}
+
+// conference_unmade takes a room out of the rooms again where making it ended
+// before it was kept and owned: a panic in its save or in giving it its
+// owner, which the goroutine's guard recovers. Left in, or its saved row left
+// to be read back, it would stand ownerless, refusing every join to its
+// address until the server restarts. The room was made only where none was
+// at the address, so the rows forget drops are its own.
+func conference_unmade(c *conference, made *bool) {
+	if *made {
+		return
+	}
+	conferences_lock.Lock()
+	if conferences[c.address] == c {
+		delete(conferences, c.address)
+	}
+	conferences_lock.Unlock()
+	c.forget()
 }
 
 // conference_entered is told of each room made here as it is entered among
@@ -457,10 +478,13 @@ func conference_make(address string, name string, owner jid.JID) *conference {
 	conferences[c.address] = c
 	conference_entered(c)
 	conferences_lock.Unlock()
+	made := false
+	defer conference_unmade(c, &made)
 	c.save()
 	if owner.Localpart() != "" {
 		c.affiliate(owner.Bare().String(), "owner", "")
 	}
+	made = true
 	return c
 }
 
@@ -472,10 +496,16 @@ func conference_invite(address string, inviter jid.JID, person jid.JID, reason s
 		return
 	}
 	var out conference_outbox
-	c.lock.Lock()
-	c.invite_send(inviter.Bare().String(), person, reason, &out)
-	c.lock.Unlock()
+	c.locked(func() { c.invite_send(inviter.Bare().String(), person, reason, &out) })
 	out.flush()
+}
+
+// locked runs f under the room's lock, released however f ends: a panic
+// under guard, as a failed database's must() raises, leaves no room held.
+func (c *conference) locked(f func()) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	f()
 }
 
 // conferences_gone takes an address that is no one's any more, a hosted
@@ -498,13 +528,13 @@ func conferences_gone(address string) {
 	}
 	conferences_lock.Unlock()
 	for _, c := range held {
-		c.lock.Lock()
-		for _, o := range c.occupants {
-			if o.bare == address {
-				rooms[c.address] = true
+		c.locked(func() {
+			for _, o := range c.occupants {
+				if o.bare == address {
+					rooms[c.address] = true
+				}
 			}
-		}
-		c.lock.Unlock()
+		})
 	}
 	for room := range rooms {
 		c := conference_of(room)
@@ -512,38 +542,39 @@ func conferences_gone(address string) {
 			continue
 		}
 		out := &conference_outbox{relay: c.relay, room: "xmpp:" + c.address}
-		c.lock.Lock()
-		for _, o := range c.sorted() {
-			if o.bare == address {
-				c.remove(o, out, "321")
-			}
-		}
-		delete(c.invited, address)
-		owner := c.affiliation(address) == "owner"
-		c.affiliate(address, "none", "")
-		ended := false
-		if owner && c.owners() == 0 {
-			var admins []string
-			for who, affiliation := range c.affiliations {
-				if affiliation == "admin" && !strings.HasPrefix(who, "mochi:") {
-					admins = append(admins, who)
+		gone := false
+		c.locked(func() {
+			for _, o := range c.sorted() {
+				if o.bare == address {
+					c.remove(o, out, "321")
 				}
 			}
-			sort.Strings(admins)
-			switch {
-			case len(admins) > 0:
-				c.affiliate(admins[0], "owner", "")
-				c.affiliated(admins[0], "owner", out)
-			case c.relay == "":
-				c.destroy("", out)
-				ended = true
+			delete(c.invited, address)
+			owner := c.affiliation(address) == "owner"
+			c.affiliate(address, "none", "")
+			ended := false
+			if owner && c.owners() == 0 {
+				var admins []string
+				for who, affiliation := range c.affiliations {
+					if affiliation == "admin" && !strings.HasPrefix(who, "mochi:") {
+						admins = append(admins, who)
+					}
+				}
+				sort.Strings(admins)
+				switch {
+				case len(admins) > 0:
+					c.affiliate(admins[0], "owner", "")
+					c.affiliated(admins[0], "owner", out)
+				case c.relay == "":
+					c.destroy("", out)
+					ended = true
+				}
 			}
-		}
-		if !ended {
-			c.keep()
-		}
-		gone := !ended && !c.config.persistent && len(c.occupants) == 0 && !c.created
-		c.lock.Unlock()
+			if !ended {
+				c.keep()
+			}
+			gone = !ended && !c.config.persistent && len(c.occupants) == 0 && !c.created
+		})
 		if gone {
 			c.forget()
 		}
@@ -793,20 +824,21 @@ func xmpp_conference_deliver(s *xmpp_stanza, from jid.JID, to jid.JID) {
 		return
 	}
 	out := &conference_outbox{relay: c.relay, room: "xmpp:" + c.address}
-	c.lock.Lock()
-	switch s.name {
-	case "presence":
-		c.presence_in(s, from, to, out)
-	case "message":
-		c.message_in(s, from, to, out)
-	case "iq":
-		c.iq_in(s, from, to, out)
-	}
-	c.keep()
-	// A room that does not persist goes once the last has left.
-	gone := !c.config.persistent && len(c.occupants) == 0 && !c.created
-	c.created = false
-	c.lock.Unlock()
+	gone := false
+	c.locked(func() {
+		switch s.name {
+		case "presence":
+			c.presence_in(s, from, to, out)
+		case "message":
+			c.message_in(s, from, to, out)
+		case "iq":
+			c.iq_in(s, from, to, out)
+		}
+		c.keep()
+		// A room that does not persist goes once the last has left.
+		gone = !c.config.persistent && len(c.occupants) == 0 && !c.created
+		c.created = false
+	})
 	if gone {
 		c.forget()
 	}
@@ -1730,6 +1762,26 @@ func conference_made(address string) int64 {
 		return 0
 	}
 	return row_int(row, "created")
+}
+
+// conference_belongs reports whether an address belongs to a room of this
+// server's by an act of its own: it owns the room, as the one who made it,
+// or is in it. An admin's or member's place counts for nothing, as anyone
+// who runs a room can give either to an address unasked, inviting it.
+func conference_belongs(room string, address string) bool {
+	c := conference_of(room)
+	if c == nil {
+		return false
+	}
+	folded := xmpp_folded(address)
+	belongs := false
+	c.locked(func() {
+		belongs = c.affiliation(folded) == "owner"
+		for _, o := range c.occupants {
+			belongs = belongs || (o.bare != "" && xmpp_folded(o.bare) == folded)
+		}
+	})
+	return belongs
 }
 
 // destroy ends the room: everyone in it is told, and it goes, from each

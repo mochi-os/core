@@ -392,11 +392,22 @@ func handles_purge(uid string) error {
 // handle_purge frees one name of a deleted user's, under its lock
 // (handle_lock), so no name is reserved or given under a handle as it goes:
 // a handle with the names others hold under it and their accounts on them.
+// The name is read again under the lock, and left alone unless it is still
+// the user's: one released and taken by someone else since it was listed is
+// theirs, with the names under it.
 func handle_purge(h handle) error {
 	family := handle_lock(h.Domain, h.Name)
 	family.Lock()
 	defer family.Unlock()
 	db := db_open("db/users.db")
+	var current []handle
+	if err := db.scans(&current, "select * from handles where domain=? and name=? and user=?", h.Domain, h.Name, h.User); err != nil {
+		return err
+	}
+	if len(current) == 0 {
+		return nil
+	}
+	h = current[0]
 	if h.Parent == "" {
 		var rows []handle
 		if err := db.scans(&rows, "select * from handles where domain=? and parent=? and user!=?", h.Domain, h.Name, h.User); err != nil {

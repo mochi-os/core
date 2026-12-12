@@ -355,6 +355,80 @@ func TestActivityPubActor(t *testing.T) {
 	}
 }
 
+// TestActivityPubGroupSendsNoBrowserToItsOwner: a browser following a
+// community's address, or the address of a post of one that names no page,
+// is never sent to the profile of the person who runs it, which would show
+// who is behind a community published under its own name: it is given the
+// document, as for a person whose profile is not on the domain. A community
+// naming a page of its own sends it there.
+func TestActivityPubGroupSendsNoBrowserToItsOwner(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	saved := activitypub_call
+	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
+		if function == "activitypub/object" {
+			return map[string]any{"type": "Note", "content": "<p>No page</p>"}, nil
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() { activitypub_call = saved })
+	apps_lock.Lock()
+	saved_apps := apps
+	apps = map[string]*App{
+		"people": {id: "people", internal: &AppVersion{Paths: []string{"people"}, Services: []string{"people"}}},
+		"feeds":  {id: "feeds", internal: &AppVersion{Paths: []string{"feeds"}, Services: []string{"feeds"}}},
+		"forums": {id: "forums", internal: &AppVersion{Paths: []string{"forums"}, Services: []string{"forums"}}},
+	}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		apps = saved_apps
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	if _, err := handle_reserve(alice, "example.com", "alice_books", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	if err := actor_register(alice, "g1", "fediverse", "example.com", "alice_books"); err != nil {
+		t.Fatal(err)
+	}
+	db := db_user(alice, "user")
+	db.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('g1', 'fediverse', 'Books', '!alice_books@example.com', '{\"hosted\":true,\"handle\":\"alice_books\",\"domain\":\"example.com\",\"kind\":\"group\"}', 1, 1)")
+	public := json_encode(map[string]any{"to": []string{activitystreams_public}, "cc": []string{}})
+	db.exec("insert into objects (id, account, app, type, addressing, created) values ('o1', 'f1', 'feeds', 'Note', ?, 900)", public)
+	db.exec("insert into objects (id, account, app, type, addressing, created) values ('p1', 'g1', 'forums', 'Note', ?, 900)", public)
+	browser := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", "https://example.com"+path, nil)
+		r.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+		return activitypub_request(t, r)
+	}
+
+	for _, path := range []string{"/~f1", "/@alice", "/~f1/o1"} {
+		if w := browser(path); w.Code != http.StatusFound || w.Header().Get("Location") != "/people/fp-alice1" {
+			t.Fatalf("CONTROL: %s for a browser: %d %s, want the person's profile, which the people app answers on the domain", path, w.Code, w.Header().Get("Location"))
+		}
+	}
+	for _, c := range []struct{ path, id string }{{"/~g1", "https://example.com/~g1"}, {"/~g1/p1", "https://example.com/~g1/p1"}} {
+		w := browser(c.path)
+		document := map[string]any{}
+		json.Unmarshal(w.Body.Bytes(), &document)
+		if w.Code != http.StatusOK || w.Header().Get("Location") != "" || document["id"] != c.id {
+			t.Errorf("THE POINT: %s for a browser: %d %s %.200s, want the document, never the profile of the person who runs the community", c.path, w.Code, w.Header().Get("Location"), w.Body.String())
+		}
+	}
+	if w := browser("/@alice_books"); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/~g1" {
+		t.Errorf("THE POINT: /@alice_books for a browser: %d %s, want the community's id", w.Code, w.Header().Get("Location"))
+	}
+
+	db.exec("update accounts set data='{\"hosted\":true,\"handle\":\"alice_books\",\"domain\":\"example.com\",\"kind\":\"group\",\"page\":\"https://example.com/forums/books\"}' where id='g1'")
+	for _, path := range []string{"/~g1", "/@alice_books"} {
+		if w := browser(path); w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/forums/books" {
+			t.Errorf("%s for a browser with the community's page set: %d %s, want its page", path, w.Code, w.Header().Get("Location"))
+		}
+	}
+}
+
 // TestActivityPubActorUpdate: a hosted account's changed document goes to its
 // followers' servers as an Update, once to each server and once for a run of
 // edits, when its name, its automated mark or its aliases change, when the

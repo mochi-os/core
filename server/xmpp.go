@@ -628,6 +628,9 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 	// What the session starts runs while it does, and ends before it does.
 	var started sync.WaitGroup
 	defer started.Wait()
+	// The stream closes as the run ends, by a panic too, which would leave
+	// it connected, its stanzas handled and what they bring dropped.
+	defer xmpp_close(session)
 	running, stop := context.WithCancel(ctx)
 	defer stop()
 	defer close(done)

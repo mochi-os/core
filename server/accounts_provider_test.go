@@ -438,9 +438,38 @@ func TestAccountAddRefusesAnAddressNoRequestCanBeMadeFrom(t *testing.T) {
 	}
 }
 
+// notices_elsewhere gives alice an account older than her others, on
+// first.example, a domain routed whole to another app, where chat's paths
+// reach that app and no link to chat can be made.
+func notices_elsewhere(t *testing.T, alice *User) {
+	t.Helper()
+	apps_lock.Lock()
+	apps["otherapp"] = &App{id: "otherapp", internal: &AppVersion{Paths: []string{"other"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "otherapp")
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('first.example', 1, 1, 1)")
+	if _, err := route_create("first.example", "", "app", "otherapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := actor_register(alice, "f0", "fediverse", "first.example", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	networks_database().exec("update actors set created=0 where id='f0'")
+	if got := app_link(alice, "first.example", "/chat/c1"); got != "" {
+		t.Fatalf("CONTROL: a link to chat on first.example = %q, want none", got)
+	}
+}
+
 // TestNtfyClickIsAbsolute: ntfy opens a notification's link when it is
 // clicked and cannot open a path here, so a path is sent made absolute on the
-// domain of the user's hosted account, an absolute link as it is, and no link
+// first of the user's domains where it can be, those of the user's hosted
+// accounts and then the public URL's, an absolute link as it is, and no link
 // at all where none can be made: a relative link that is no path, and a path
 // once the user has no hosted account the server serves and the owner has set
 // no public URL; with one set, a path is made absolute on it, where the app
@@ -491,6 +520,10 @@ func TestNtfyClickIsAbsolute(t *testing.T) {
 	if got := click("chat/c1"); got != "(none)" {
 		t.Errorf("THE POINT: a relative link that is no path = %q, want no Click header", got)
 	}
+	notices_elsewhere(t, alice)
+	if got := click("/chat/c1"); got != "https://example.com/chat/c1" {
+		t.Errorf("THE POINT: a path where the oldest account's domain sends chat's paths to another app = %q, want it on the next account's domain", got)
+	}
 	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
 	if got := click("/chat/c1"); got != "(none)" {
 		t.Errorf("THE POINT: a path with no domain to make it absolute on = %q, want no Click header", got)
@@ -507,12 +540,17 @@ func TestNtfyClickIsAbsolute(t *testing.T) {
 	if got := click("/chat/c1"); got != "https://a.example:8443/c1" {
 		t.Errorf("THE POINT: a path under a route over the whole of the public URL's domain to its app = %q, want it where the app answers there", got)
 	}
+	networks_database().exec("update actors set deleted=0 where id='f0'")
+	if got := click("/chat/c1"); got != "https://a.example:8443/c1" {
+		t.Errorf("THE POINT: a path where the only account's domain sends chat's paths to another app = %q, want it on the public URL's domain", got)
+	}
 }
 
 // TestWebhookLinkIsAbsolute: a webhook's body carries a notification's link
-// as its receiver can open it, a path made absolute on the domain of the
-// user's hosted account and an absolute link as it is, and an empty link
-// where none can be made.
+// as its receiver can open it, a path made absolute on the first of the
+// user's domains where it can be and an absolute link as it is, and the link
+// as it was given where none can be made, as receivers had it before links
+// were made absolute.
 func TestWebhookLinkIsAbsolute(t *testing.T) {
 	alice, _ := create_handles_test_env(t)
 	apps_lock.Lock()
@@ -554,9 +592,16 @@ func TestWebhookLinkIsAbsolute(t *testing.T) {
 	if got := link("https://elsewhere.example/page"); got != "https://elsewhere.example/page" {
 		t.Errorf("CONTROL: an absolute link = %v, want it as it is", got)
 	}
+	if got := link("chat/c1"); got != "chat/c1" {
+		t.Errorf("a relative link that is no path = %v, want it as it was given", got)
+	}
+	notices_elsewhere(t, alice)
+	if got := link("/chat/c1"); got != "https://example.com/chat/c1" {
+		t.Errorf("THE POINT: a path where the oldest account's domain sends chat's paths to another app = %v, want it on the next account's domain", got)
+	}
 	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
-	if got := link("/chat/c1"); got != "" {
-		t.Errorf("THE POINT: a path with no domain to make it absolute on = %v, want an empty link", got)
+	if got := link("/chat/c1"); got != "/chat/c1" {
+		t.Errorf("THE POINT: a path with no domain to make it absolute on = %v, want it as it was given", got)
 	}
 }
 

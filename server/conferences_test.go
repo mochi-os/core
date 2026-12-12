@@ -804,6 +804,84 @@ func TestXMPPRoomLogPruned(t *testing.T) {
 	}
 }
 
+// TestXMPPRoomPanicLeavesRoomFree: a stanza whose handling panics under a
+// room's lock, as a failed database's must() raises on a client's guarded
+// stream, leaves the room free: another occupant's ping to it is answered,
+// and their stream goes on. A relayed room's send that panics, as an app's
+// call recovers it, leaves its room free too.
+func TestXMPPRoomPanicLeavesRoomFree(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	bob := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	room := "lounge@rooms.example.com"
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	alice.expect(t, "the room made", `from="`+room+`/Alice"`, `code="110"`)
+	xmpp_configure(t, alice, room, "c1", "muc#roomconfig_persistentroom", "1", "muc#roomconfig_publicroom", "1")
+	bob.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	bob.expect(t, "bob joined", `from="`+room+`/Bob"`, `code="110"`)
+	made, err := relay_create(env.alice, "chat-1", "Friends", []string{"bob@example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayed := conference_of(strings.TrimPrefix(made["room"].(string), "xmpp:"))
+
+	// A room left held is let go as the test ends, so the teardown, which
+	// leaves the rooms, is not held behind it.
+	var wedged []*conference
+	t.Cleanup(func() {
+		for _, c := range wedged {
+			c.lock.Unlock()
+		}
+	})
+	free := func(what string, c *conference) bool {
+		t.Helper()
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			if c.lock.TryLock() {
+				c.lock.Unlock()
+				return true
+			}
+		}
+		wedged = append(wedged, c)
+		t.Errorf("THE POINT: %s held after a panic under its lock", what)
+		return false
+	}
+	lounge := conference_of(room)
+	if !free("CONTROL: the room", lounge) || !free("CONTROL: the relayed room", relayed) {
+		t.FailNow()
+	}
+
+	// A write that fails under the room's lock, as on a full disk: must()
+	// panics. The table is laid again as the test ends.
+	networks_database().exec("drop table chatlog")
+	t.Cleanup(func() { xmpp_tables(networks_database()) })
+	clients := xmpp_resources_of("alice@example.com")
+	if len(clients) != 1 {
+		t.Fatalf("CONTROL: alice has %d clients, want 1", len(clients))
+	}
+	alice.send(`<message xmlns="jabber:client" to="` + room + `" type="groupchat" id="g1"><body>Hello</body></message>`)
+	select {
+	case <-clients[0].done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CONTROL: alice's client not ended by the panic")
+	}
+	if free("the room", lounge) {
+		bob.send(`<iq xmlns="jabber:client" type="get" id="s1" to="` + room + `/Bob"><ping xmlns="urn:xmpp:ping"/></iq>`)
+		bob.expect(t, "THE POINT: bob's ping to the room answered", `id="s1"`, `type="result"`)
+		bob.send(`<iq xmlns="jabber:client" type="get" id="s2" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+		bob.expect(t, "THE POINT: bob's ping to the server answered", `id="s2"`, `type="result"`)
+	}
+
+	panicked := false
+	guard("relay send", func() { panicked = true }, func() {
+		relay_send(env.alice, made["room"].(string), env.alice.Identity.ID, map[string]any{"content": "Hello"}, "")
+	})
+	if !panicked {
+		t.Error("CONTROL: the relayed room's send did not panic")
+	}
+	free("the relayed room", relayed)
+}
+
 // TestXMPPRoomOpenedWhole: a room an account here makes by joining it, or
 // one made for a conversation, is held from before it is among the rooms
 // anyone finds until it is kept with its owner; one found meanwhile is
@@ -931,4 +1009,31 @@ func TestXMPPRoomTextCutWhole(t *testing.T) {
 		t.Fatal(err)
 	}
 	whole("a contact's name from people", xmpp_rows(a)["dave@remote.test"].name, 200)
+}
+
+// TestXMPPRoomOwnershipPanicLeavesNoRow: a room whose save succeeded and
+// whose ownership then panicked leaves neither its place among the rooms
+// nor its row, so the next join to the address makes it afresh rather than
+// meeting a locked room with no owner.
+func TestXMPPRoomOwnershipPanicLeavesNoRow(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	room := "lounge@rooms.example.com"
+	networks_database().exec("drop table affiliations")
+	t.Cleanup(func() { xmpp_tables(networks_database()) })
+	panicked := false
+	guard("open", func() { panicked = true }, func() { conference_open(room, mustjid("alice@example.com/phone")) })
+	if !panicked {
+		t.Fatal("CONTROL: making the room did not panic")
+	}
+	xmpp_tables(networks_database())
+	if made := conference_made(room); made != 0 {
+		t.Errorf("THE POINT: the room whose ownership failed left its row, made %d", made)
+	}
+	alice := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	alice.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	reply := alice.expect(t, "an answer to the join", `from="`+room+`/Alice"`)
+	if strings.Contains(reply, `type="error"`) {
+		t.Errorf("THE POINT: the join after the ownership panic is refused: %s", reply)
+	}
 }

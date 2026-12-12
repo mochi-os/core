@@ -400,12 +400,17 @@ func login_issue(c *gin.Context, user string) string {
 
 // login_host is the host a request came by, without its port and as
 // domain_normalise writes it: the host a session issued for the request is
-// a cookie of. Over TLS it is the name the connection was opened for, which
-// passed the certificate's host policy, not the Host header, which nothing
-// binds to the connection and a client may set to any name; "" where the
-// client named none. A plain request's is its Host header: behind a proxy
-// that ends TLS, the proxy decides which hosts reach the server. "" for a
-// name longer than any host's.
+// a cookie of, which site_signed weighs. A plain request's is its Host
+// header: plain HTTP is served only with TLS off, behind a proxy that ends
+// TLS and decides which hosts reach the server. Over TLS it is the name the
+// connection was opened for, not the Host header, which nothing binds to the
+// connection, kept only where a domain of the server's or a certificate from
+// domains.conf covers it: a resumed connection's name passed no certificate
+// policy and may be any, an engine's name under a domain (rooms.<domain>, a
+// handle's host) is no one's sign-in host, and any other name the server
+// holds a certificate for shares no registrable domain with a domain of its
+// own. A session recorded on such a name would sandbox another's whole site.
+// "" where none is kept, or for a name longer than any host's.
 func login_host(c *gin.Context) string {
 	host := c.Request.Host
 	if c.Request.TLS != nil {
@@ -416,6 +421,9 @@ func login_host(c *gin.Context) string {
 	}
 	host = domain_normalise(host)
 	if len(host) > 253 {
+		return ""
+	}
+	if c.Request.TLS != nil && host != "" && domain_lookup(host) == nil && domains_manual_cert(host) == nil {
 		return ""
 	}
 	return host

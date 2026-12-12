@@ -3137,8 +3137,9 @@ func account_deliver_pushbullet(token, title, body, link string) bool {
 }
 
 // account_deliver_ntfy sends a notification via ntfy, with its link made
-// absolute for ntfy to open on a click (notices_click). retire is an address
-// that cannot even make a request, which no retry changes.
+// absolute for ntfy to open on a click (notices_click), and none where it
+// cannot be. retire is an address that cannot even make a request, which no
+// retry changes.
 func account_deliver_ntfy(user *User, server, topic, token, title, body, link string) (success, retire bool) {
 	if topic == "" {
 		return false, false
@@ -3174,20 +3175,23 @@ func account_deliver_ntfy(user *User, server, topic, token, title, body, link st
 }
 
 // account_deliver_url sends a notification to an external URL, its link made
-// absolute (notices_click), empty where it cannot be. retire is an address
-// that cannot even make a request, which no retry changes.
+// absolute (notices_click), as it was given where it cannot be. retire is an
+// address that cannot even make a request, which no retry changes.
 func account_deliver_url(user *User, url, secret, app, category, object, title, body, link string) (success, retire bool) {
 	if url == "" || url_is_cloud_metadata(url) {
 		return false, false
 	}
 
+	if click := notices_click(user, link); click != "" {
+		link = click
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"app":      app,
 		"category": category,
 		"object":   object,
 		"title":    title,
 		"body":     body,
-		"link":     notices_click(user, link),
+		"link":     link,
 		"created":  time.Now().Unix(),
 	})
 

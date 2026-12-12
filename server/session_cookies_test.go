@@ -529,12 +529,18 @@ func TestSignInKeepsItsHost(t *testing.T) {
 
 // TestSessionHostOverTLSIsTheServerName: a session issued over TLS keeps the
 // name the connection was opened for, not a Host header naming another, so a
-// client cannot record a host the certificate's policy never let it reach;
-// one opened for no name keeps none. A plain request's session keeps its
-// Host header, as one through a proxy that ends TLS arrives.
+// client cannot record a host the certificate's policy never let it reach,
+// and only where a domain or a certificate from domains.conf covers it, as a
+// resumed connection's name passed no policy; one opened for no name keeps
+// none. A plain request's session keeps its Host header, as one through a
+// proxy that ends TLS arrives.
 func TestSessionHostOverTLSIsTheServerName(t *testing.T) {
 	test_data_directory(t)
-	db_create("sessions")
+	db_create("sessions", "domains")
+	db_open("db/domains.db").exec("insert into domains (domain, verified, tls, created, updated) values ('row.example.com', 1, 1, 1, 1)")
+	original := domains_certs
+	domains_certs = map[string]*tls.Certificate{"mochi.example.com": {}}
+	t.Cleanup(func() { domains_certs = original })
 	cases := []struct {
 		user string
 		host string
@@ -542,6 +548,8 @@ func TestSessionHostOverTLSIsTheServerName(t *testing.T) {
 		want string
 	}{
 		{"u-named", "anything.example.com", &tls.ConnectionState{ServerName: "Mochi.Example.COM"}, "mochi.example.com"},
+		{"u-row", "anything.example.com", &tls.ConnectionState{ServerName: "Row.Example.COM"}, "row.example.com"},
+		{"u-uncovered", "row.example.com", &tls.ConnectionState{ServerName: "zzz.example.com", DidResume: true}, ""},
 		{"u-unnamed", "anything.example.com", &tls.ConnectionState{}, ""},
 		{"u-plain", "Blog.Example.COM:8080", nil, "blog.example.com"},
 	}
@@ -554,6 +562,68 @@ func TestSessionHostOverTLSIsTheServerName(t *testing.T) {
 		if row == nil || row_string(row, "host") != test.want {
 			t.Errorf("THE POINT: %s's session, Host %q over %v, keeps host %v, want %q", test.user, test.host, test.tls, row, test.want)
 		}
+	}
+}
+
+// TestSessionOnAnEngineNameSandboxesNoSite: a session issued over TLS opened
+// for a name an engine answers under a domain with no row of its own - XMPP's
+// room service, rooms.<domain>, and a hosted Bluesky account's handle host -
+// or for any other name no row or certificate from domains.conf covers, as a
+// resumed connection may carry, keeps no host, so anyone with an account
+// cannot sandbox the domain owner's whole site by signing in there. One on a
+// host with no row that a certificate from domains.conf covers still
+// sandboxes it.
+func TestSessionOnAnEngineNameSandboxesNoSite(t *testing.T) {
+	create_xmpp_server_env(t)
+	domains := setup_domains_test_schema()
+	domains.exec("insert or replace into domains (domain, verified, tls, created, updated) values ('example.com', 1, 1, 1, 1)")
+	domains.exec("insert or replace into routes (domain, path, method, target, owner, created, updated) values ('example.com', '/', 'app', 'files', 'u-alice', 1, 1)")
+	db_open("db/users.db").exec("delete from handles where user!='u-alice'")
+	db_user(user_by_uid("u-alice"), "user").exec("insert or replace into accounts (id, type, label, identifier, data, created, verified) values ('b1', 'bluesky', '', 'alice.example.com', '{\"hosted\":true,\"handle\":\"alice\",\"domain\":\"example.com\"}', 1, 1)")
+	site_sessions_forget()
+	if site_signin("example.com", "u-alice") {
+		t.Fatal("CONTROL: alice's whole site is sandboxed before anyone signed in")
+	}
+	sign := func(name string) string {
+		t.Helper()
+		db_open("db/sessions.db").exec("delete from sessions where user='u-bob'")
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "/_/auth/verify", nil)
+		c.Request.Host = "example.com"
+		c.Request.TLS = &tls.ConnectionState{ServerName: name}
+		login_issue(c, "u-bob")
+		row, _ := db_open("db/sessions.db").row("select host from sessions where user='u-bob'")
+		if row == nil {
+			t.Fatalf("CONTROL: no session issued over %s", name)
+		}
+		return row_string(row, "host")
+	}
+	for _, name := range []string{"rooms.example.com", "alice.example.com"} {
+		if d := domain_certified(name); d == nil || d.Domain != "example.com" {
+			t.Fatalf("CONTROL: %s is not served a certificate under example.com: %v", name, d)
+		}
+	}
+	// An engine's names under the domain, and a name no row or certificate
+	// covers, which a resumed connection may carry past the certificate
+	// policy: none is kept, and none sandboxes alice's site.
+	for _, name := range []string{"rooms.example.com", "alice.example.com", "zzz.example.com"} {
+		if host := sign(name); host != "" {
+			t.Errorf("THE POINT: bob's session over %s keeps host %q, want none", name, host)
+		}
+		if site_signin("example.com", "u-alice") {
+			t.Errorf("THE POINT: bob's sign-in over %s sandboxes alice's whole site at example.com", name)
+		}
+	}
+	// A sign-in host with no row that a certificate from domains.conf
+	// covers still counts.
+	original := domains_certs
+	domains_certs = map[string]*tls.Certificate{"mochi.example.com": {}}
+	t.Cleanup(func() { domains_certs = original })
+	if host := sign("mochi.example.com"); host != "mochi.example.com" {
+		t.Errorf("CONTROL: bob's session over mochi.example.com keeps host %q", host)
+	}
+	if !site_signin("example.com", "u-alice") {
+		t.Error("THE POINT: a sign-in over mochi.example.com, a host with no row, does not sandbox alice's whole site")
 	}
 }
 

@@ -686,8 +686,8 @@ func activitypub_nodeinfo_document(c *gin.Context) {
 // === The handle address ===
 
 // activitypub_handle_route answers /@<handle>: a redirect to the actor's id
-// for a server, to the person's public profile for a browser, or to the id
-// where no profile is on the domain.
+// for a server, to the actor's page for a browser (activitypub_browser_url),
+// or to the id where it has none on the domain.
 func activitypub_handle_route(c *gin.Context) {
 	name := strings.TrimPrefix(c.Request.URL.Path, "/@")
 	if i := strings.IndexByte(name, '/'); i >= 0 {
@@ -807,13 +807,14 @@ func activitypub_rss(c *gin.Context, handle string) {
 }
 
 // activitypub_browser_url is where a browser is sent for an actor on the
-// domain it came by: a group's own page where it names one, else the
-// person's profile; empty where neither is on the domain.
+// domain it came by: a group's own page, a person's profile; empty where the
+// group names none or the profile is not on the domain. A group never falls
+// back to the profile of the person who runs it, which would show who is
+// behind a community published under its own name.
 func activitypub_browser_url(user *User, row map[string]any, domain string) string {
 	if account_group(row) {
-		if page, _ := account_data(row)["page"].(string); page != "" {
-			return page
-		}
+		page, _ := account_data(row)["page"].(string)
+		return page
 	}
 	return activitypub_page_url(user, domain)
 }
@@ -1151,8 +1152,9 @@ func activitypub_announce(actor_id string, object_row map[string]any) map[string
 // activitypub_object answers /~<id>/<object>: the object from its app, a
 // boost as its Announce, a tombstone where it was deleted, a redirect to its
 // page for a browser, or to the person's where it names none, and the object
-// where neither is on the domain; not found for one the request may not see
-// (activitypub_visible).
+// where neither is on the domain, or where a group's object names no page of
+// its own (activitypub_browser_url); not found for one the request may not
+// see (activitypub_visible).
 func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any, id string) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1187,7 +1189,7 @@ func activitypub_object(c *gin.Context, user *User, a *actor, row map[string]any
 	}
 	if !activitypub_wants(c) {
 		page, _ := object["url"].(string)
-		if page == "" {
+		if page == "" && !account_group(row) {
 			page = activitypub_page_url(user, activitypub_host(c))
 		}
 		if page != "" {

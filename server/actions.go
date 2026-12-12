@@ -398,8 +398,9 @@ func (a *Action) Attr(name string) (sl.Value, error) {
 	case "base":
 		// a.base -> string: The path the app answers at on the host the
 		// request came by (web_base), which a link to one of its pages there
-		// is built on after a.origin: the path of a domain route to the app,
-		// "" for one over the whole host, else the app's own path ("/feeds").
+		// is built on after a.origin: the path of a domain route to the app
+		// or to one of its entities, "" for one over the whole host, else the
+		// app's own path ("/feeds").
 		return sl.String(web_base(a.web, a.app, a.user)), nil
 	case "body":
 		return sl.String(a.body), nil

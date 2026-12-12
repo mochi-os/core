@@ -378,6 +378,9 @@ func TestAppAddress(t *testing.T) {
 	if got := address("Example.com"); got != "https://example.com/feeds" {
 		t.Errorf("with no route = %q", got)
 	}
+	if got := address("example.com:8443"); got != "https://example.com/feeds" {
+		t.Errorf("THE POINT: a served domain given with a port = %q, want the domain's address", got)
+	}
 	entities("with no route", every("https://example.com/feeds"))
 	if _, err := route_create("example.com", "/blog", "app", "peopleapp", "", alice.UID, 0); err != nil {
 		t.Fatal(err)
@@ -475,6 +478,16 @@ func TestAppAddress(t *testing.T) {
 	if got := addressed("own.example", "e-feed"); got != "http://own.example:8081/feeds" {
 		t.Errorf("THE POINT: on the public URL's host, given a feed = %q, want the public URL's", got)
 	}
+	if got := address("own.example:8081"); got != "http://own.example:8081/feeds" {
+		t.Errorf("THE POINT: on the public URL's host given with its port = %q, want the public URL's", got)
+	}
+	setting_set("oauth_public_url", "http://[2001:db8::1]:8081")
+	for _, host := range []string{"2001:db8::1", "[2001:db8::1]:8081", "[2001:db8::1]"} {
+		if got := address(host); got != "http://[2001:db8::1]:8081/feeds" {
+			t.Errorf("on the public URL's address %s, an IPv6 one = %q, want the public URL's", host, got)
+		}
+	}
+	setting_set("oauth_public_url", "http://own.example:8081")
 	if got := address("elsewhere.example"); got != "" {
 		t.Errorf("on another host with no row, a public URL set = %q, want none", got)
 	}

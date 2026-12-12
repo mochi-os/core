@@ -1036,9 +1036,9 @@ func api_websub_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 // the hub's address for the feed to name, on the topic's own domain, or on
 // the public URL the owner set where it names that domain; "" while the
 // development switch is off. The topic must be an address on a domain this
-// server serves. The hub asks the app's websub/topic function whether the
-// topic is still published before it takes a subscription, and its
-// websub/content function for the document
+// server serves, or on the host of the public URL the owner set. The hub asks
+// the app's websub/topic function whether the topic is still published before
+// it takes a subscription, and its websub/content function for the document
 func api_websub_hub(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var topic, key string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "topic", &topic, "key", &key); err != nil {
@@ -1059,7 +1059,7 @@ func api_websub_hub(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	}
 	u, _ := url.Parse(topic)
 	host := strings.ToLower(u.Hostname())
-	if !domain_served(host) {
+	if host == "" || (!domain_served(host) && server_public_setting(host) == "") {
 		return sl_error(fn, "the topic is not on this server")
 	}
 	base := server_public_url(host)

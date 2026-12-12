@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -4469,7 +4470,7 @@ func api_app_url(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple)
 // given an entity (an id or fingerprint), a route to that entity, beneath
 // which /<fingerprint>/... reaches the entity's pages; empty where a route
 // sends the path elsewhere (another app, another entity, a redirect), or the
-// server does not serve the domain
+// server does not serve the domain. A port given with the domain is set aside
 func api_app_address(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	var domain, entity string
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "domain", &domain, "entity?", &entity); err != nil {
@@ -4491,8 +4492,14 @@ func api_app_address(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // and only where it serves that entity with the app. Of the domains with no
 // row of the server's, only the host of the public URL the owner set
 // (server_public_setting) answers: a request there reaches the app's own
-// path, as mochi.server.url() names it.
+// path, as mochi.server.url() names it. A port given with the domain is
+// set aside: the address is the domain's, as the server answers it.
 func app_address(a *App, caller *User, domain string, entity string) string {
+	if host, _, err := net.SplitHostPort(domain); err == nil {
+		domain = host
+	} else if strings.HasPrefix(domain, "[") && strings.HasSuffix(domain, "]") {
+		domain = domain[1 : len(domain)-1]
+	}
 	domain = domain_normalise(domain)
 	if domain == "" || (!domain_served(domain) && server_public_setting(domain) == "") {
 		return ""

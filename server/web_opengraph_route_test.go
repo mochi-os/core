@@ -54,6 +54,9 @@ def opengraph_site(params):
     row = mochi.db.row("select title from site")
     return {"title": row["title"] if row else "Nothing here"}
 
+def opengraph_root(params):
+    return {"title": "Root of " + params.get("fingerprint", "")}
+
 def opengraph_server(params):
     return {"title": mochi.server.url() or "No address"}
 `
@@ -102,6 +105,7 @@ func opengraph_route_env(t *testing.T) (*gin.Engine, *Entity) {
 	}
 	version := &AppVersion{Version: "1.0", base: base, Execute: []string{star}, Paths: []string{"routetest"}, Classes: []string{"feed"},
 		Actions: map[string]AppAction{
+			":feed":                   {File: "index.html", Public: true, OpenGraph: "opengraph_root"},
 			":feed/:post":             {File: "index.html", Public: true, OpenGraph: "opengraph_post"},
 			"about":                   {File: "index.html", Public: true, OpenGraph: "opengraph_site"},
 			"server":                  {File: "index.html", Public: true, OpenGraph: "opengraph_server"},
@@ -375,6 +379,15 @@ func TestEntityRouteServesNoOtherEntity(t *testing.T) {
 	opengraph_route_seed(t, app, user_owning_entity(feed.ID), "insert into posts (id, feed, title, body, public) values ('elsewhere', ?, 'Elsewhere post title', 'Elsewhere post body', 1)", other)
 	opengraph_route_seed(t, app, user_owning_entity(feed.ID), "insert into posts (id, feed, title, body, public) values ('Something', ?, 'Something post title', 'Something post body', 1)", feed.ID)
 	person, _ := db_open("db/users.db").row("select fingerprint from entities where user='feed-owner' and class='person'")
+	// A feed on another server, which the directory knows and the class's
+	// patterns would take for their parameter as they would a local one.
+	remote := test_entity_id('r')
+	directory := db_open("db/directory.db")
+	directory.exec("create table if not exists entries ( entity text not null, peer text not null, name text not null, class text not null, data text not null default '', fingerprint text not null default '', version integer not null default 0, created integer not null, seen integer not null, primary key ( entity, peer ) )")
+	directory.exec("insert into entries (entity, peer, name, class, fingerprint, created, seen) values (?, 'peer-remote', 'Remote', 'feed', ?, 1, 1)", remote, fingerprint(remote))
+	if entity_by_any(remote) != nil {
+		t.Fatal("CONTROL: the remote feed is an entity here")
+	}
 	if !is_entity_segment("Something") || entity_by_any("Something") != nil {
 		t.Fatal("CONTROL: Something is not a segment of a fingerprint's shape naming no entity")
 	}
@@ -389,6 +402,9 @@ func TestEntityRouteServesNoOtherEntity(t *testing.T) {
 		{"another feed's root", "http://blog.example/" + fingerprint(other)},
 		{"another feed's action", "http://blog.example/" + fingerprint(other) + "/-/base"},
 		{"the owner's person", "http://blog.example/" + row_string(person, "fingerprint") + "/elsewhere"},
+		{"a remote feed's post by its fingerprint", "http://blog.example/" + fingerprint(remote) + "/elsewhere"},
+		{"a remote feed's post by its id", "http://blog.example/" + remote + "/elsewhere"},
+		{"a remote feed's action", "http://blog.example/" + fingerprint(remote) + "/-/base"},
 	} {
 		if page := opengraph_route_fetch(router, c.address, "text/html"); page.Code != http.StatusNotFound || strings.Contains(page.Body.String(), "Elsewhere") {
 			t.Errorf("THE POINT: %s, %s, answered %d %.300s, want not found", c.when, c.address, page.Code, page.Body.String())
@@ -406,6 +422,18 @@ func TestEntityRouteServesNoOtherEntity(t *testing.T) {
 		if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `<meta property="og:title" content="`+c.want+`" />`) {
 			t.Errorf("THE POINT: %s, %s, answered %d %.300s, want the page describing %q", c.when, c.address, page.Code, page.Body.String(), c.want)
 		}
+	}
+
+	// The routed feed's bare id is its root, as its fingerprint is, never a
+	// post the class's ":feed/:post" names by the id.
+	root := `<meta property="og:title" content="Root of ` + feed.Fingerprint + `" />`
+	by_fingerprint := opengraph_route_fetch(router, "http://blog.example/"+feed.Fingerprint, "text/html")
+	if by_fingerprint.Code != http.StatusOK || !strings.Contains(by_fingerprint.Body.String(), root) {
+		t.Fatalf("CONTROL: the routed feed by its fingerprint answered %d %.300s, want its root", by_fingerprint.Code, by_fingerprint.Body.String())
+	}
+	by_id := opengraph_route_fetch(router, "http://blog.example/"+feed.ID, "text/html")
+	if by_id.Code != http.StatusOK || !strings.Contains(by_id.Body.String(), root) {
+		t.Errorf("THE POINT: the routed feed by its id answered %d %.300s, where by its fingerprint %d %.300s", by_id.Code, by_id.Body.String(), by_fingerprint.Code, by_fingerprint.Body.String())
 	}
 }
 

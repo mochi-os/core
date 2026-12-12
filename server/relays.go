@@ -52,8 +52,18 @@ func relay_domain(user *User) string {
 
 // relay_available reports whether a user's server can relay a group to XMPP.
 func relay_available(user *User) bool {
+	return relay_rooms(user) != ""
+}
+
+// relay_rooms is the domain a user's relayed rooms are made under
+// (relay_domain) where the server can make one there, else "": read once by
+// a caller that makes a room, so the domain it checks is the one it uses.
+func relay_rooms(user *User) string {
 	domain := relay_domain(user)
-	return network_enabled("xmpp") && domain != "" && xmpp_room_base("rooms."+domain) != ""
+	if !network_enabled("xmpp") || domain == "" || xmpp_room_base("rooms."+domain) == "" {
+		return ""
+	}
+	return domain
 }
 
 // relay_room is a relayed room's conference by the name chat keeps it under,
@@ -84,7 +94,8 @@ func relay_person(address string) (jid.JID, error) {
 // address shown to all, the Mochi members given seated, and each person
 // invited. It answers the room as chat keeps it and each person as {id, name}.
 func relay_create(user *User, chat string, name string, people []string, members [][2]string) (map[string]any, error) {
-	if !relay_available(user) {
+	domain := relay_rooms(user)
+	if domain == "" {
 		return nil, fmt.Errorf("this server has no XMPP room service to relay on")
 	}
 	var found []any
@@ -99,7 +110,7 @@ func relay_create(user *User, chat string, name string, people []string, members
 			found = append(found, map[string]any{"id": "xmpp:" + person.String(), "name": person.Localpart()})
 		}
 	}
-	address := strings.ToLower(uid()) + "@rooms." + relay_domain(user)
+	address := strings.ToLower(uid()) + "@rooms." + domain
 	room := "xmpp:" + address
 	networks_database().exec("insert into bridges (room, user, standin, chat, created) values (?, ?, '', ?, ?) on conflict(room) do update set user=excluded.user, chat=excluded.chat", room, user.UID, chat, now())
 	c := conference_make(address, name, jid.JID{})

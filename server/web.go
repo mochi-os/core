@@ -2211,7 +2211,7 @@ func opengraph_links(value any) string {
 // has one; a miss on an entity's -/ path is a miss, never the class-level
 // action of the same name.
 func web_action_find(av *AppVersion, name string, e *Entity, prefer_html bool) *AppAction {
-	if e != nil && e.Class != "" && name != e.Fingerprint {
+	if e != nil && e.Class != "" && name != e.Fingerprint && name != e.ID {
 		var aa *AppAction
 		switch {
 		case name == "":
@@ -2234,18 +2234,21 @@ func web_action_find(av *AppVersion, name string, e *Entity, prefer_html bool) *
 }
 
 // web_action_foreign reports whether an action path under a route to one
-// entity begins with another entity here, which the class's patterns
-// (":feed/:post") would take for their parameter and serve under the route:
-// the owner's other feeds' posts on a domain routed to one. The route's own
-// entity, and a segment naming no entity, such as a wiki page whose name has
-// a fingerprint's shape, are not.
+// entity begins with another entity, here or one the directory knows, which
+// the class's patterns (":feed/:post") would take for their parameter and
+// serve under the route: the owner's other feeds' posts, or a remote feed's,
+// on a domain routed to one. The route's own entity, and a segment naming no
+// entity, such as a wiki page whose name has a fingerprint's shape, are not.
 func web_action_foreign(name string, e *Entity) bool {
 	first, _, _ := strings.Cut(name, "/")
-	if e == nil || first == "" || first == e.Fingerprint || first == e.ID {
+	if e == nil || first == e.Fingerprint || first == e.ID || !is_entity_segment(first) {
 		return false
 	}
-	other := entity_by_any(first)
-	return other != nil && other.ID != e.ID
+	if other := entity_by_any(first); other != nil {
+		return other.ID != e.ID
+	}
+	known, _ := db_open("db/directory.db").exists("select 1 from entries where (entity=? or fingerprint=?) and entity!=?", first, first, e.ID)
+	return known
 }
 
 // web_action_find_bare resolves a bare name on an entity's own domain, where

@@ -21,8 +21,10 @@ import (
 )
 
 // opengraph_route_source is the app's Starlark: a post is described to whoever
-// asks as a stranger sees it, so a private one is described to nobody, and a
-// page naming no entity reads the title of the site whose storage it is given.
+// asks as a stranger sees it, so a private one is described to nobody, with a
+// picture named from the host's root at the path the app answers at there,
+// and a page naming no entity reads the title of the site whose storage it is
+// given. An action answers the path the app answers at on the request's host.
 const opengraph_route_source = `
 def database_create():
     mochi.db.execute("create table posts (id text not null primary key, feed text not null, title text not null, body text not null, public integer not null)")
@@ -36,7 +38,11 @@ def opengraph_post(params):
         og["description"] = post["body"]
         og["type"] = "article"
         og["entry"] = {"content": "<p>" + post["body"] + "</p>", "author": "News"}
+        og["image"] = params["base"] + "/" + params["fingerprint"] + "/-/attachments/picture"
     return og
+
+def action_base(a):
+    a.json({"base": a.base})
 
 def opengraph_site(params):
     row = mochi.db.row("select title from site")
@@ -87,8 +93,10 @@ func opengraph_route_env(t *testing.T) (*gin.Engine, *Entity) {
 	}
 	version := &AppVersion{Version: "1.0", base: base, Execute: []string{star}, Paths: []string{"routetest"}, Classes: []string{"feed"},
 		Actions: map[string]AppAction{
-			":feed/:post": {File: "index.html", Public: true, OpenGraph: "opengraph_post"},
-			"about":       {File: "index.html", Public: true, OpenGraph: "opengraph_site"},
+			":feed/:post":  {File: "index.html", Public: true, OpenGraph: "opengraph_post"},
+			"about":        {File: "index.html", Public: true, OpenGraph: "opengraph_site"},
+			"-/base":       {Function: "action_base", Public: true, Read: true},
+			":feed/-/base": {Function: "action_base", Public: true, Read: true},
 		}}
 	version.Architecture.Engine = "starlark"
 	version.Database.File = "routetest.db"
@@ -251,5 +259,84 @@ func TestOpenGraphOnAWholeSiteRouteReadsTheRouteOwnerForAPageNamingNoEntity(t *t
 	routed := opengraph_route_get(t, router, "site.example", "/about")
 	if !strings.Contains(routed, `<meta property="og:title" content="Route owner site" />`) {
 		t.Errorf("THE POINT: the routed page naming no entity is not described from the route owner's storage:\n%s", routed)
+	}
+}
+
+// opengraph_route_more serves the app on three more domains: news.example,
+// whose route at /news hands the app the paths beneath it, paper.example,
+// whose route does so at a path an address must escape, and journal.example,
+// whose route at /journal serves the feed itself.
+func opengraph_route_more(t *testing.T, feed *Entity) {
+	t.Helper()
+	for _, more := range []struct{ domain, path, method, target string }{
+		{"news.example", "/news", "app", "routetest"},
+		{"paper.example", "/our news", "app", "routetest"},
+		{"journal.example", "/journal", "entity", feed.ID},
+	} {
+		if _, err := domain_register(more.domain); err != nil {
+			t.Fatal(err)
+		}
+		domain_update(more.domain, map[string]any{"verified": 1})
+		if _, err := route_create(more.domain, more.path, more.method, more.target, "", "site-owner", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestActionBaseIsWhereTheAppAnswers: a.base is the path the app answers at
+// on the host the request came by, which a link to one of its pages there is
+// built on: the app's own path where no route served the request, whichever
+// way the path named the app; nothing under a route over the whole host, which
+// hands the app every path there; a route's own path under a route to the
+// app beneath one, escaped as it goes in an address; and the app's own path
+// under a route to one entity, whose path takes that entity's pages alone.
+func TestActionBaseIsWhereTheAppAnswers(t *testing.T) {
+	load_core_labels()
+	router, feed := opengraph_route_env(t)
+	opengraph_route_more(t, feed)
+
+	for _, c := range []struct{ when, host, path, want string }{
+		{"the app's own path", "localhost", "/routetest/-/base", "/routetest"},
+		{"a feed on the app's own path", "localhost", "/routetest/" + feed.Fingerprint + "/-/base", "/routetest"},
+		{"a feed's own path", "localhost", "/" + feed.Fingerprint + "/-/base", "/routetest"},
+		{"a route over the whole host to the app", "site.example", "/-/base", ""},
+		{"a route at /news to the app", "news.example", "/news/-/base", "/news"},
+		{"a route at /our news to the app", "paper.example", "/our%20news/-/base", "/our%20news"},
+		{"a route at /journal to the feed", "journal.example", "/journal/-/base", "/routetest"},
+	} {
+		request := httptest.NewRequest("GET", c.path, nil)
+		request.Host = c.host
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"base":"`+c.want+`"`) {
+			t.Errorf("THE POINT: on %s, %s%s answered %d %s, want a.base %q", c.when, c.host, c.path, recorder.Code, recorder.Body.String(), c.want)
+		}
+	}
+}
+
+// TestOpenGraphImageIsRootedAtTheBase: an OpenGraph function is given the
+// path the app answers at on the page's host, as a.base, so a picture it
+// names from the host's root is the address the app serves it at there,
+// where one named relative to a post's page is joined under the post.
+func TestOpenGraphImageIsRootedAtTheBase(t *testing.T) {
+	load_core_labels()
+	router, feed := opengraph_route_env(t)
+	opengraph_route_more(t, feed)
+	scheme := "https"
+	if !web_https {
+		scheme = "http"
+	}
+
+	for _, c := range []struct{ when, host, path, want string }{
+		{"the app's own path", "localhost", "/routetest/" + feed.Fingerprint + "/open", "/routetest/" + feed.Fingerprint},
+		{"a route over the whole host to the app", "site.example", "/" + feed.Fingerprint + "/open", "/" + feed.Fingerprint},
+		{"a route at /news to the app", "news.example", "/news/" + feed.Fingerprint + "/open", "/news/" + feed.Fingerprint},
+		{"a route at /journal to the feed", "journal.example", "/journal/open", "/routetest/" + feed.Fingerprint},
+	} {
+		body := opengraph_route_get(t, router, c.host, c.path)
+		want := `<meta property="og:image" content="` + scheme + "://" + c.host + c.want + `/-/attachments/picture" />`
+		if !strings.Contains(body, want) {
+			t.Errorf("THE POINT: on %s, the post's page names its picture otherwise than\n%s\n%s", c.when, want, body)
+		}
 	}
 }

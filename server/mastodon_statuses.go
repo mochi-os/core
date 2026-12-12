@@ -80,7 +80,8 @@ func mastodon_text(text string) string {
 
 // mastodon_content is an item's text as HTML, with the mentions and
 // hashtags it names: what another server sent as it was sent, made safe;
-// markdown as the fediverse shows it; plain text as paragraphs.
+// markdown as the fediverse shows it, a hashtag as plain text, since feeds
+// has no page for one; plain text as paragraphs.
 func mastodon_content(s *mastodon_session, body string, format string, sent string) (string, []any, []any) {
 	mentions, tags := []any{}, []any{}
 	if sent != "" {
@@ -89,8 +90,7 @@ func mastodon_content(s *mastodon_session, body string, format string, sent stri
 	if format != "markdown" {
 		return mastodon_text(body), mentions, tags
 	}
-	search := mastodon_tag_address(s)
-	rendered, found, hashtags := fediverse_render(body, search)
+	rendered, found, hashtags := fediverse_render(body, "")
 	for _, m := range found {
 		handle, _ := m["handle"].(string)
 		address, _ := m["url"].(string)
@@ -98,38 +98,24 @@ func mastodon_content(s *mastodon_session, body string, format string, sent stri
 		mentions = append(mentions, map[string]any{"id": mastodon_number(s.user, "account", address, 0), "username": username, "acct": username + "@" + host, "url": address})
 	}
 	for _, tag := range hashtags {
-		tags = append(tags, map[string]any{"name": strings.ToLower(tag), "url": mastodon_tag_link(search, tag)})
+		tags = append(tags, mastodon_tag(tag))
 	}
 	return rendered, mentions, tags
 }
 
+// mastodon_tag is a hashtag as Mastodon's Tag gives it: its name in lower
+// case, and its url, which Mastodon's Tag always carries, empty, since feeds
+// has no page for a hashtag.
+func mastodon_tag(name string) map[string]any {
+	return map[string]any{"name": strings.ToLower(name), "url": ""}
+}
+
 // mastodon_feed_address is where the feeds service's app, whose posts
 // mastodon_call gives the account's apps, answers on the account's domain
-// (service_address), which a feed's page and a hashtag's are built on; empty
-// where it does not, as a route sends its paths elsewhere.
+// (service_address), which a feed's page is built on; empty where it does
+// not, as a route sends its paths elsewhere.
 func mastodon_feed_address(s *mastodon_session) string {
 	return service_address(s.user, "feeds", s.domain)
-}
-
-// mastodon_tag_address is the address a hashtag's link is built on, the feed
-// search where feeds answers on the account's domain (mastodon_feed_address);
-// empty where it does not, and a hashtag is left unlinked.
-func mastodon_tag_address(s *mastodon_session) string {
-	base := mastodon_feed_address(s)
-	if base == "" {
-		return ""
-	}
-	return base + "/search?q=%23"
-}
-
-// mastodon_tag_link is a hashtag's link under a search address
-// (mastodon_tag_address), empty where there is none: Mastodon's Tag always
-// carries a url.
-func mastodon_tag_link(search string, tag string) string {
-	if search == "" {
-		return ""
-	}
-	return search + tag
 }
 
 // mastodon_media_type is a file's kind as Mastodon names it.
@@ -381,13 +367,9 @@ func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 	if poll, ok := data["poll"].(map[string]any); ok {
 		status["poll"] = mastodon_poll(s, key, poll, created)
 	}
-	if labels := mastodon_list(post["tags"]); len(labels) > 0 {
-		search := mastodon_tag_address(s)
-		for _, label := range labels {
-			name := strings.ToLower(strings.TrimPrefix(mastodon_string(label, "label"), "#"))
-			if name != "" {
-				tags = append(tags, map[string]any{"name": name, "url": mastodon_tag_link(search, name)})
-			}
+	for _, label := range mastodon_list(post["tags"]) {
+		if name := strings.TrimPrefix(mastodon_string(label, "label"), "#"); name != "" {
+			tags = append(tags, mastodon_tag(name))
 		}
 	}
 	status["tags"] = tags
@@ -1817,7 +1799,10 @@ func mastodon_search(c *gin.Context, s *mastodon_session) {
 	}
 	if kind == "" || kind == "hashtags" {
 		if tag := strings.ToLower(strings.TrimPrefix(query, "#")); tag != "" && !strings.ContainsAny(tag, " /@:") {
-			hashtags = append(hashtags, map[string]any{"name": tag, "url": mastodon_tag_link(mastodon_tag_address(s), tag), "history": []any{}, "following": false})
+			hashtag := mastodon_tag(tag)
+			hashtag["history"] = []any{}
+			hashtag["following"] = false
+			hashtags = append(hashtags, hashtag)
 		}
 	}
 	c.JSON(http.StatusOK, map[string]any{"accounts": accounts, "statuses": statuses, "hashtags": hashtags})

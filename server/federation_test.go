@@ -4574,6 +4574,96 @@ func TestMatrixNotices(t *testing.T) {
 	}
 }
 
+// TestMatrixNoticesKeepTheirRoom: a user's notices go on in the room made for
+// the linked account, from the notices account that made it, once another
+// hosted Matrix account comes first, as one a restore brings keeps its older
+// creation time, in every room version, the room's id naming no server from
+// version 12; and once the user no longer has the account the room was made
+// from, a room is made from the one they have.
+func TestMatrixNoticesKeepTheirRoom(t *testing.T) {
+	for _, version := range []gomatrixserverlib.RoomVersion{"10", "12"} {
+		t.Run("v"+string(version), func(t *testing.T) {
+			alice, _ := create_matrix_test_env(t)
+			rooms_version_default = version
+			r := create_matrix_remote(t, version)
+			bob := r.user("bob")
+			db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('l1', 'matrix', '', ?, '{}', 1, 1, 1)", bob)
+			db_open("db/users.db").exec("insert or ignore into handles (domain, name, user, kind, created) values ('example.net', 'alice', 'u-alice', 'handle', 1)")
+			db_user_brief(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified, enabled) values ('m3', 'matrix', '', '@alice:example.net', ?, 2, 1, 1)", json_encode(map[string]any{"hosted": true, "handle": "alice", "domain": "example.net"}))
+			if err := actor_register(alice, "m3", "matrix", "example.net", "alice"); err != nil {
+				t.Fatal(err)
+			}
+			networks_database().exec("update actors set created=created+1 where id='m3'")
+			send := func(title string) bool {
+				return notices_send(alice, "l1", bob, title, "Hello", "")
+			}
+			kept := func() string {
+				row, _ := db_user_brief(alice, "networks").row("select room from notices where account='l1'")
+				return row_string(row, "room")
+			}
+			senders := func(room string) []string {
+				rows, _ := networks_database().rows("select sender from events where room=? and type='m.room.message' order by depth", room)
+				var out []string
+				for _, row := range rows {
+					out = append(out, row_string(row, "sender"))
+				}
+				return out
+			}
+			invitation := func(n int) gomatrixserverlib.PDU {
+				t.Helper()
+				wait(t, "the invitation", func() bool {
+					r.lock.Lock()
+					defer r.lock.Unlock()
+					return len(r.invited) >= n
+				})
+				r.lock.Lock()
+				defer r.lock.Unlock()
+				return r.invited[n-1]
+			}
+
+			if !send("First") {
+				t.Fatal("CONTROL: the first notice did not go")
+			}
+			room := kept()
+			if invite := invitation(1); string(invite.SenderID()) != "@notices:example.com" || invite.RoomID().String() != room || *invite.StateKey() != bob {
+				t.Fatalf("CONTROL: the first invitation = %s, want one from @notices:example.com to the kept room %s", invite.JSON(), room)
+			}
+			if version == "12" && strings.Contains(room, ":") {
+				t.Errorf("CONTROL: a version 12 room id names a server: %s", room)
+			}
+
+			networks_database().exec("update actors set created=0 where id='m3'")
+			if domain := bridge_domain(alice); domain != "example.net" {
+				t.Fatalf("CONTROL: the account first now is on %q, not example.net", domain)
+			}
+			if !send("Second") {
+				t.Error("THE POINT: the notice after an older account came did not go")
+			}
+			if got := kept(); got != room {
+				t.Errorf("THE POINT: the notices room after an older account came = %s, want the one kept, %s", got, room)
+			}
+			if got := senders(room); !slices.Equal(got, []string{"@notices:example.com", "@notices:example.com"}) {
+				t.Errorf("THE POINT: the notices in the kept room came from %v, want both from @notices:example.com", got)
+			}
+
+			actor_tombstone(alice, "m1", "")
+			if !send("Third") {
+				t.Fatal("THE POINT: the notice once the account its room was made from went did not go")
+			}
+			fresh := kept()
+			if fresh == room || fresh == "" {
+				t.Fatalf("THE POINT: the notices room once the account it was made from went = %q, want a new one", fresh)
+			}
+			if got := senders(fresh); !slices.Equal(got, []string{"@notices:example.net"}) {
+				t.Errorf("THE POINT: the notices in the new room came from %v, want @notices:example.net", got)
+			}
+			if invite := invitation(2); string(invite.SenderID()) != "@notices:example.net" || invite.RoomID().String() != fresh || *invite.StateKey() != bob {
+				t.Errorf("THE POINT: the second invitation = %s, want one from @notices:example.net to %s", invite.JSON(), fresh)
+			}
+		})
+	}
+}
+
 // TestMatrixMediaServedFromTheFile: another server fetching one of this
 // server's files is sent it from the descriptor, not from a copy of the whole
 // file in memory, twice over as the multipart answer once held it.

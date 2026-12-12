@@ -167,7 +167,7 @@ var push_deliverers = map[string]func(*Push) (success, retire bool){
 		server, _ := p.Data["server"].(string)
 		topic, _ := p.Data["topic"].(string)
 		token, _ := p.Data["token"].(string)
-		return account_deliver_ntfy(server, topic, token, p.Title, p.Body, p.Link)
+		return account_deliver_ntfy(p.User, server, topic, token, p.Title, p.Body, p.Link)
 	},
 	"unifiedpush": func(p *Push) (bool, bool) {
 		success, retire, refused := account_deliver_unifiedpush(p.User, p.Account, p.Data, p.Title, p.Body, p.Link, p.tag(), p.App, p.Event)
@@ -181,7 +181,7 @@ var push_deliverers = map[string]func(*Push) (success, retire bool){
 	},
 	"url": func(p *Push) (bool, bool) {
 		secret, _ := p.Data["secret"].(string)
-		return account_deliver_url(p.Identifier, secret, p.App, p.Category, p.Object, p.Title, p.Body, p.Link)
+		return account_deliver_url(p.User, p.Identifier, secret, p.App, p.Category, p.Object, p.Title, p.Body, p.Link)
 	},
 }
 

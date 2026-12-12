@@ -430,11 +430,133 @@ func TestAccountAddRefusesAnAddressNoRequestCanBeMadeFrom(t *testing.T) {
 		}
 	}
 
-	if success, retire := account_deliver_url("https://hooks.example/%zz", "", "app", "c", "o", "T", "B", ""); success || !retire {
+	if success, retire := account_deliver_url(user, "https://hooks.example/%zz", "", "app", "c", "o", "T", "B", ""); success || !retire {
 		t.Errorf("a stored url address no request can be made from: success %v, retire %v; want it retired", success, retire)
 	}
-	if success, retire := account_deliver_ntfy("https://ntfy.example", "%zz", "", "T", "B", ""); success || !retire {
+	if success, retire := account_deliver_ntfy(user, "https://ntfy.example", "%zz", "", "T", "B", ""); success || !retire {
 		t.Errorf("a stored ntfy address no request can be made from: success %v, retire %v; want it retired", success, retire)
+	}
+}
+
+// TestNtfyClickIsAbsolute: ntfy opens a notification's link when it is
+// clicked and cannot open a path here, so a path is sent made absolute on the
+// domain of the user's hosted account, an absolute link as it is, and no link
+// at all where none can be made: a relative link that is no path, and a path
+// once the user has no hosted account the server serves and the owner has set
+// no public URL; with one set, a path is made absolute on it, where the app
+// answers on the domain it names.
+func TestNtfyClickIsAbsolute(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	apps_lock.Lock()
+	apps["chatapp"] = &App{id: "chatapp", internal: &AppVersion{Paths: []string{"chat"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "chatapp")
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	if err := actor_register(alice, "f1", "fediverse", "example.com", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	clicks := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values := r.Header.Values("Click")
+		if len(values) == 0 {
+			values = []string{"(none)"}
+		}
+		clicks <- strings.Join(values, ",")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	click := func(link string) string {
+		t.Helper()
+		var got string
+		with_private_allowed(t, func() {
+			if success, _ := account_deliver_ntfy(alice, server.URL, "alerts", "", "New message", "Hello", link); !success {
+				t.Fatalf("CONTROL: the delivery of %q failed", link)
+			}
+			got = <-clicks
+		})
+		return got
+	}
+
+	if got := click("/chat/c1?seen=1"); got != "https://example.com/chat/c1?seen=1" {
+		t.Errorf("THE POINT: a path here = %q, want it absolute on the account's domain", got)
+	}
+	if got := click("https://elsewhere.example/page"); got != "https://elsewhere.example/page" {
+		t.Errorf("CONTROL: an absolute link = %q, want it as it is", got)
+	}
+	if got := click("chat/c1"); got != "(none)" {
+		t.Errorf("THE POINT: a relative link that is no path = %q, want no Click header", got)
+	}
+	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
+	if got := click("/chat/c1"); got != "(none)" {
+		t.Errorf("THE POINT: a path with no domain to make it absolute on = %q, want no Click header", got)
+	}
+	t.Cleanup(func() { setting_set("oauth_public_url", "") })
+	setting_set("oauth_public_url", "https://a.example:8443")
+	if got := click("/chat/c1"); got != "https://a.example:8443/chat/c1" {
+		t.Errorf("a path with no hosted account and a public URL set = %q, want it on the public URL", got)
+	}
+	db_open("db/domains.db").exec("insert into domains (domain, verified, created, updated) values ('a.example', 1, 1, 1)")
+	if _, err := route_create("a.example", "/", "app", "chatapp", "", alice.UID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := click("/chat/c1"); got != "https://a.example:8443/c1" {
+		t.Errorf("THE POINT: a path under a route over the whole of the public URL's domain to its app = %q, want it where the app answers there", got)
+	}
+}
+
+// TestWebhookLinkIsAbsolute: a webhook's body carries a notification's link
+// as its receiver can open it, a path made absolute on the domain of the
+// user's hosted account and an absolute link as it is, and an empty link
+// where none can be made.
+func TestWebhookLinkIsAbsolute(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	apps_lock.Lock()
+	apps["chatapp"] = &App{id: "chatapp", internal: &AppVersion{Paths: []string{"chat"}}}
+	apps_lock.Unlock()
+	resolution_invalidate()
+	t.Cleanup(func() {
+		apps_lock.Lock()
+		delete(apps, "chatapp")
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	if err := actor_register(alice, "f1", "fediverse", "example.com", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	links := make(chan any, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		json.NewDecoder(r.Body).Decode(&payload)
+		links <- payload["link"]
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	link := func(given string) any {
+		t.Helper()
+		var got any
+		with_private_allowed(t, func() {
+			if success, _ := account_deliver_url(alice, server.URL, "", "chat", "message", "c1", "New message", "Hello", given); !success {
+				t.Fatalf("CONTROL: the delivery of %q failed", given)
+			}
+			got = <-links
+		})
+		return got
+	}
+
+	if got := link("/chat/c1?seen=1"); got != "https://example.com/chat/c1?seen=1" {
+		t.Errorf("THE POINT: a path here = %v, want it absolute on the account's domain", got)
+	}
+	if got := link("https://elsewhere.example/page"); got != "https://elsewhere.example/page" {
+		t.Errorf("CONTROL: an absolute link = %v, want it as it is", got)
+	}
+	networks_database().exec("update actors set deleted=1 where user=?", alice.UID)
+	if got := link("/chat/c1"); got != "" {
+		t.Errorf("THE POINT: a path with no domain to make it absolute on = %v, want an empty link", got)
 	}
 }
 

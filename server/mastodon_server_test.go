@@ -878,12 +878,13 @@ func TestMastodonStatuses(t *testing.T) {
 	}
 }
 
-// TestMastodonLinksWhereTheAppAnswers: a post's hashtags, the feed it came
-// from, a hashtag a search finds and a direct message's conversation are
-// linked where the app keeping them answers on the account's domain: under
-// the app's own path with no route, at the domain's root under a route over
-// the whole of it to the app, and left out, the fields kept empty, under a
-// route to another app.
+// TestMastodonLinksWhereTheAppAnswers: the feed a post came from and a direct
+// message's conversation are linked where the app keeping them answers on the
+// account's domain: under the app's own path with no route, at the domain's
+// root under a route over the whole of it to the app, and left out, the
+// fields kept empty, under a route to another app. A hashtag, in a post's
+// content, its tags or a search, is linked nowhere, since feeds has no page
+// for one: its Tag's url is there and empty.
 func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
 	alice, _ := create_mastodon_test_env(t)
 	apps_lock.Lock()
@@ -909,21 +910,19 @@ func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
 	message := map[string]any{"id": "m1", "chat": "chat9", "member": "e-alice", "name": "Alice", "body": "Hi", "created": now(), "remote": "", "mine": true}
 	check := func(when string, feeds string, chat string) {
 		t.Helper()
-		search := ""
-		if feeds != "" {
-			search = feeds + "/search?q=%23"
-		}
 		status := mastodon_post(s, post)
 		content, _ := status["content"].(string)
-		if linked := strings.Contains(content, `href="`+search+`Mochi"`); search != "" && !linked {
-			t.Errorf("THE POINT: %s, the hashtag in the content = %s, want it linked to %sMochi", when, content, search)
-		}
-		if search == "" && strings.Contains(content, "href") {
-			t.Errorf("THE POINT: %s, the hashtag in the content = %s, want it left unlinked", when, content)
+		if !strings.Contains(content, "#Mochi") || strings.Contains(content, "href") {
+			t.Errorf("THE POINT: %s, the hashtag in the content = %s, want it as plain text", when, content)
 		}
 		tags := mastodon_items(status["tags"])
-		if len(tags) != 2 || tags[0]["name"] != "mochi" || tags[0]["url"] != mastodon_tag_link(search, "Mochi") || tags[1]["name"] != "cats" || tags[1]["url"] != mastodon_tag_link(search, "cats") {
-			t.Errorf("THE POINT: %s, the status's tags = %v, want them under %q", when, tags, search)
+		if len(tags) != 2 || tags[0]["name"] != "mochi" || tags[1]["name"] != "cats" {
+			t.Errorf("%s, the status's tags = %v, want mochi and cats", when, tags)
+		}
+		for _, tag := range tags {
+			if url, present := tag["url"]; !present || url != "" {
+				t.Errorf("THE POINT: %s, the tag %v has url %v (present %v), want it there and empty", when, tag["name"], url, present)
+			}
 		}
 		page := ""
 		if feeds != "" {
@@ -933,8 +932,12 @@ func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
 			t.Errorf("THE POINT: %s, the feed's account url = %v, want %q", when, account["url"], page)
 		}
 		_, found := mastodon_request(t, token, "GET", "/api/v2/search?q=%23cats&type=hashtags", nil)
-		if hashtags := mastodon_items(mastodon_map(found)["hashtags"]); len(hashtags) != 1 || hashtags[0]["url"] != mastodon_tag_link(search, "cats") {
-			t.Errorf("THE POINT: %s, the hashtag a search finds = %v, want it under %q", when, hashtags, search)
+		hashtags := mastodon_items(mastodon_map(found)["hashtags"])
+		if len(hashtags) != 1 || hashtags[0]["name"] != "cats" {
+			t.Fatalf("%s, the hashtags a search finds = %v, want cats", when, hashtags)
+		}
+		if url, present := hashtags[0]["url"]; !present || url != "" {
+			t.Errorf("THE POINT: %s, the hashtag a search finds has url %v (present %v), want it there and empty", when, url, present)
 		}
 		conversation := ""
 		if chat != "" {

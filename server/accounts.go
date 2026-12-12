@@ -1229,6 +1229,20 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		// No domain is the default: an account names the one its handle is on,
 		// and one naming none holds no handle.
 		domain = strings.ToLower(strings.TrimSpace(domain))
+		// The check and the making of the account - its row, keys, actor
+		// and, for Bluesky, its identity - are one step per user: two
+		// requests for one handle that overlap, a double submit, both
+		// passed the check and made two accounts on one address. They are
+		// one step with the handle's release too (handle_lock, taken after
+		// the user's lock as a reservation takes it): a release between the
+		// check that the user holds the handle and the making left an
+		// account on a name no longer held.
+		hosted := account_hosted_lock(user)
+		hosted.Lock()
+		defer hosted.Unlock()
+		family := handle_lock(domain, handle_normalise(name))
+		family.Lock()
+		defer family.Unlock()
 		h := handle_lookup(domain, name)
 		if h == nil || h.User != user.UID {
 			return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain}))
@@ -1248,13 +1262,6 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		default:
 			return sl_error(fn, "invalid kind %q", kind)
 		}
-		// The check and the making of the account - its row, keys, actor
-		// and, for Bluesky, its identity - are one step per user: two
-		// requests for one handle that overlap, a double submit, both
-		// passed the check and made two accounts on one address.
-		hosted := account_hosted_lock(user)
-		hosted.Lock()
-		defer hosted.Unlock()
 		if account_hosted(user, ptype, h.Domain, h.Name) != nil {
 			return sl_error(fn, "%v", refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display."+ptype))
 		}
@@ -1394,11 +1401,19 @@ var account_hosted_checked = func() {}
 // account_hosted_add makes a hosted account on a handle the user holds, with
 // its keys and its actor, as mochi.account.add makes one, for a caller in
 // core: a registration in development (clients.go). Not for Bluesky, whose
-// identity the directory must hold first. Answers the account's id.
+// identity the directory must hold first. The handle is read again under its
+// lock (handle_lock), as mochi.account.add reads it, so none is made on a
+// name released since the caller read it. Answers the account's id.
 func account_hosted_add(user *User, ptype string, h *handle) (string, error) {
 	hosted := account_hosted_lock(user)
 	hosted.Lock()
 	defer hosted.Unlock()
+	family := handle_lock(h.Domain, h.Name)
+	family.Lock()
+	defer family.Unlock()
+	if held := handle_get(h.Domain, h.Name); held == nil || held.User != user.UID {
+		return "", fmt.Errorf("the handle is not held")
+	}
 	if account_hosted(user, ptype, h.Domain, h.Name) != nil {
 		return "", fmt.Errorf("the handle already has an account on %s", ptype)
 	}
@@ -3121,9 +3136,10 @@ func account_deliver_pushbullet(token, title, body, link string) bool {
 	return resp.StatusCode == 200
 }
 
-// account_deliver_ntfy sends a notification via ntfy. retire is an address
+// account_deliver_ntfy sends a notification via ntfy, with its link made
+// absolute for ntfy to open on a click (notices_click). retire is an address
 // that cannot even make a request, which no retry changes.
-func account_deliver_ntfy(server, topic, token, title, body, link string) (success, retire bool) {
+func account_deliver_ntfy(user *User, server, topic, token, title, body, link string) (success, retire bool) {
 	if topic == "" {
 		return false, false
 	}
@@ -3140,8 +3156,8 @@ func account_deliver_ntfy(server, topic, token, title, body, link string) (succe
 		return false, true
 	}
 	req.Header.Set("Title", title)
-	if link != "" {
-		req.Header.Set("Click", link)
+	if click := notices_click(user, link); click != "" {
+		req.Header.Set("Click", click)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -3157,9 +3173,10 @@ func account_deliver_ntfy(server, topic, token, title, body, link string) (succe
 	return resp.StatusCode == 200, false
 }
 
-// account_deliver_url sends a notification to an external URL. retire is an
-// address that cannot even make a request, which no retry changes.
-func account_deliver_url(url, secret, app, category, object, title, body, link string) (success, retire bool) {
+// account_deliver_url sends a notification to an external URL, its link made
+// absolute (notices_click), empty where it cannot be. retire is an address
+// that cannot even make a request, which no retry changes.
+func account_deliver_url(user *User, url, secret, app, category, object, title, body, link string) (success, retire bool) {
 	if url == "" || url_is_cloud_metadata(url) {
 		return false, false
 	}
@@ -3170,7 +3187,7 @@ func account_deliver_url(url, secret, app, category, object, title, body, link s
 		"object":   object,
 		"title":    title,
 		"body":     body,
-		"link":     link,
+		"link":     notices_click(user, link),
 		"created":  time.Now().Unix(),
 	})
 

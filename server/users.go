@@ -1697,8 +1697,11 @@ func user_delete(id string) (string, error) {
 	}
 
 	// Handles live in the shared registry and are freed for anyone to reserve
-	// again; the hosted accounts on them went with the user's own database.
-	handles_purge(id)
+	// again; the hosted accounts on them went with the user's own database,
+	// and those others hold on names under them go with the names.
+	if err := handles_purge(id); err != nil {
+		return "", err
+	}
 
 	// Routes and delegations live in the shared domains database for the same
 	// reason. A route left here keeps its hostname pointed at this server with

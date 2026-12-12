@@ -219,6 +219,48 @@ func TestDomainDelete(t *testing.T) {
 	}
 }
 
+// TestDomainDeleteBySpelling: mochi.domain.delete deleted by the caller's
+// spelling while it recorded the refusal under the normalised name, so a
+// spelling other than the stored one - another case, a trailing dot - deleted
+// nothing and answered True. The stored row goes now, with its routes, and a
+// row stored in another case before names were normalised too; a name with no
+// row is answered not found, with no refusal recorded.
+func TestDomainDeleteBySpelling(t *testing.T) {
+	create_domains_test_env(t)
+	thread := domains_names_thread(t)
+	remove := sl.NewBuiltin("mochi.domain.delete", api_domain_delete)
+	domains := db_open("db/domains.db")
+	for _, c := range []struct{ stored, spelling string }{
+		{"example.com", "Example.COM"}, {"example.com", "example.com."}, {"example.com", " EXAMPLE.com. "},
+		{"Legacy.Example", "legacy.example"},
+	} {
+		domains.exec("insert into domains (domain, verified, token, tls, created, updated) values (?, 1, 'token', 1, 1, 1)", c.stored)
+		domains.exec("insert into routes (domain, path, method, target, created, updated) values (?, '/blog', 'app', 'blog', 1, 1)", c.stored)
+		value, err := api_domain_delete(thread, remove, sl.Tuple{sl.String(c.spelling)}, nil)
+		if err != nil || value != sl.True {
+			t.Errorf("deleting %q answered %v, %v", c.spelling, value, err)
+		}
+		if remaining, _ := domains.exists("select 1 from domains where domain=?", c.stored); remaining {
+			t.Errorf("THE POINT: deleting %q left the domain stored as %q", c.spelling, c.stored)
+		}
+		if remaining, _ := domains.exists("select 1 from routes where domain=?", c.stored); remaining {
+			t.Errorf("THE POINT: deleting %q left the routes of the domain stored as %q", c.spelling, c.stored)
+		}
+		domains.exec("delete from domains where domain=?", c.stored)
+	}
+
+	domains.exec("delete from refusals")
+	if value, err := api_domain_delete(thread, remove, sl.Tuple{sl.String("Missing.Example.")}, nil); err != nil || value != sl.False {
+		t.Errorf("deleting a domain with no row answered %v, %v; want False with no error, so a cleanup of an absent name goes on", value, err)
+	}
+	if refused, _ := domains.exists("select 1 from refusals"); refused {
+		t.Error("deleting a domain with no row recorded a refusal")
+	}
+	if err := domain_delete("missing.example"); err == nil || err.Error() != "domain not found" {
+		t.Errorf("domain_delete of a domain with no row answered %v; want domain not found", err)
+	}
+}
+
 // Test domain_lookup with exact match
 func TestDomainLookupExact(t *testing.T) {
 	create_domains_test_env(t)

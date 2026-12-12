@@ -1200,12 +1200,18 @@ func domain_update(name string, updates map[string]any) error {
 }
 
 // domain_delete removes a domain and its routes, and the certificates kept
-// for its names (domains_certificates_forget).
+// for its names (domains_certificates_forget). The name is found as
+// domain_register stores it, whatever its case or trailing dot, and the row
+// as domain_stored finds it; none is the not-found error.
 func domain_delete(name string) error {
+	d := domain_stored(domain_normalise(name))
+	if d == nil {
+		return fmt.Errorf("domain not found")
+	}
 	db := db_open("db/domains.db")
-	db.exec("delete from routes where domain=?", name)
-	db.exec("delete from domains where domain=?", name)
-	domains_certificates_forget(name)
+	db.exec("delete from routes where domain=?", d.Domain)
+	db.exec("delete from domains where domain=?", d.Domain)
+	domains_certificates_forget(d.Domain)
 	return nil
 }
 
@@ -1711,6 +1717,39 @@ func domain_can_manage_route(user *User, d *domain, path string) bool {
 	return false
 }
 
+// domain_readable says whether a user may read a domain's row and the
+// delegations on it: an administrator any, anyone else one they run
+// (domain_owned) or hold a delegation on. The row carries the domain's DNS
+// verification token.
+func domain_readable(user *User, name string) bool {
+	if user == nil || name == "" {
+		return false
+	}
+	if user.administrator() || domain_owned(user, name) {
+		return true
+	}
+	delegated, _ := db_open("db/domains.db").exists("select 1 from delegations where domain=? and owner=?", name, user.UID)
+	return delegated
+}
+
+// route_readable says whether a user may read a route: any on a domain they
+// read whole (an administrator's, or one they run), their own, and one at a
+// path a delegation of theirs covers, as any of the spellings given.
+func route_readable(user *User, domain_name string, owner string, paths ...string) bool {
+	if user == nil {
+		return false
+	}
+	if user.administrator() || domain_owned(user, domain_name) || (owner != "" && owner == user.UID) {
+		return true
+	}
+	for _, path := range paths {
+		if delegation_check(domain_name, path, user.UID) {
+			return true
+		}
+	}
+	return false
+}
+
 // mochi.domain.register(domain) -> dict: Register a new domain. Automatic HTTPS, which a deletion stopped setting up names under the domain's registrable domain, may set them up again. Administrators only
 func api_domain_register(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/write"); err != nil {
@@ -1751,7 +1790,7 @@ func api_domain_register(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 	return sl_encode(domain_automatic(row)), nil
 }
 
-// mochi.domain.get(domain) -> dict or None: Get domain by name, with automatic (bool): set up by automatic HTTPS, offering no handles until an administrator routes it to an owner or opens it to everyone
+// mochi.domain.get(domain) -> dict or None: Get domain by name, with automatic (bool): set up by automatic HTTPS, offering no handles until an administrator routes it to an owner or opens it to everyone. Any domain for an administrator; for anyone else one they run or hold a delegation on
 func api_domain_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1764,6 +1803,15 @@ func api_domain_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tup
 	name, ok := sl.AsString(args[0])
 	if !ok {
 		return sl_error(fn, "invalid domain name")
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	if !domain_readable(user, name) {
+		return sl_error(fn, "not administrator")
 	}
 
 	db := db_open("db/domains.db")
@@ -1899,7 +1947,7 @@ func api_domain_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl_encode(domain_automatic(row)), nil
 }
 
-// mochi.domain.delete(domain) -> bool: Delete domain and all its routes. Automatic HTTPS sets up no name under the domain's registrable domain again until one is registered by hand. Administrators only
+// mochi.domain.delete(domain) -> bool: Delete domain and all its routes, whatever the case or trailing dot of the name given; False if no such domain is registered. Automatic HTTPS sets up no name under the domain's registrable domain again until one is registered by hand. Administrators only
 func api_domain_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1923,15 +1971,24 @@ func api_domain_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl_error(fn, "not administrator")
 	}
 
+	// The row the name is stored as, whatever the caller's case or trailing
+	// dot (domain_stored). A name with no row of its own deletes nothing,
+	// answers False and records no refusal, so a cleanup of a name that may
+	// be absent need not ask first.
+	d := domain_stored(domain_normalise(name))
+	if d == nil {
+		return sl.False, nil
+	}
+
 	// A name still resolving here, or a sibling under the same registrable
 	// domain, would otherwise be set up by the next handshake naming it
 	// (domains_automatic_refused): refused before the row goes, so no
 	// handshake between the two registers it.
-	if refused := domain_normalise(name); domain_name_valid(refused) {
+	if refused := domain_normalise(d.Domain); domain_name_valid(refused) {
 		db_open("db/domains.db").exec("insert or replace into refusals (domain, created) values (?, ?)", domains_automatic_site(refused), now())
 	}
 
-	err := domain_delete(name)
+	err := domain_delete(d.Domain)
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
@@ -1981,7 +2038,7 @@ func api_domain_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl.False, nil
 }
 
-// mochi.domain.lookup(host) -> dict or None: Find domain entry for host
+// mochi.domain.lookup(host) -> dict or None: Find domain entry for host. Any host for an administrator; for anyone else a host of a domain they run or hold a delegation on
 func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1996,8 +2053,18 @@ func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 		return sl_error(fn, "invalid host")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	// Anyone but an administrator is refused alike for a host no domain
+	// answers and for one whose domain they do not manage.
 	d := domain_lookup(host)
-	if d == nil {
+	if d == nil || !domain_readable(user, d.Domain) {
+		if !user.administrator() {
+			return sl_error(fn, "not administrator")
+		}
 		return sl.None, nil
 	}
 
@@ -2006,7 +2073,7 @@ func api_domain_lookup(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 	return sl_encode(row), nil
 }
 
-// mochi.domain.route.get(domain, path) -> dict or None: Get a specific route
+// mochi.domain.route.get(domain, path) -> dict or None: Get a specific route. Any route for an administrator or on a domain the caller runs; for anyone else their own, or one at a path a delegation of theirs covers
 func api_domain_route_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -2026,15 +2093,24 @@ func api_domain_route_get(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "invalid path")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	stored := route_stored(domain_name, path)
 	db := db_open("db/domains.db")
-	row, _ := db.row("select * from routes where domain=? and path=?", domain_name, route_stored(domain_name, path))
+	row, _ := db.row("select * from routes where domain=? and path=?", domain_name, stored)
+	if !route_readable(user, domain_name, row_string(row, "owner"), path, stored) {
+		return sl_error(fn, "not administrator")
+	}
 	if row == nil {
 		return sl.None, nil
 	}
 	return sl_encode(row), nil
 }
 
-// mochi.domain.route.list(domain) -> list: List all routes for a domain
+// mochi.domain.route.list(domain) -> list: List the routes for a domain: every one for an administrator or on a domain the caller runs; for anyone else their own, and those at paths their delegations cover
 func api_domain_route_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -2049,9 +2125,33 @@ func api_domain_route_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs [
 		return sl_error(fn, "invalid domain")
 	}
 
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
 	db := db_open("db/domains.db")
 	rows, _ := db.rows("select * from routes where domain=? order by path asc, priority desc", domain_name)
-	return sl_encode(rows), nil
+	if user.administrator() || domain_owned(user, domain_name) {
+		return sl_encode(rows), nil
+	}
+
+	var delegations []delegation
+	db.scans(&delegations, "select * from delegations where domain=? and owner=?", domain_name, user.UID)
+	readable := []map[string]any{}
+	for _, row := range rows {
+		covered := row_string(row, "owner") == user.UID
+		for _, d := range delegations {
+			covered = covered || delegation_covers(d.Path, row_string(row, "path"))
+		}
+		if covered {
+			readable = append(readable, row)
+		}
+	}
+	if len(delegations) == 0 && len(readable) == 0 {
+		return sl_error(fn, "not administrator")
+	}
+	return sl_encode(readable), nil
 }
 
 // mochi.domain.route.create(domain, path, method, target, priority=0, context="") -> dict: Create route
@@ -2298,7 +2398,7 @@ func api_domain_route_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 	return sl.True, nil
 }
 
-// mochi.domain.delegation.list(domain="", owner="") -> list: List delegations
+// mochi.domain.delegation.list(domain="", owner="") -> list: List delegations: every one for an administrator; for anyone else their own and those on domains they run, any other owner's on a domain named only where they run it or hold a delegation on it
 func api_domain_delegation_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "domains/read"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -2312,6 +2412,17 @@ func api_domain_delegation_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	}
 	if len(args) > 1 {
 		owner, _ = sl.AsString(args[1])
+	}
+
+	user := principal_caller(t)
+	if user == nil {
+		return sl_error(fn, "no user")
+	}
+
+	// A caller's own delegations are theirs to list anywhere: settings asks
+	// for them on a domain before deciding whether the caller may see it.
+	if domain_name != "" && owner != user.UID && !domain_readable(user, domain_name) {
+		return sl_error(fn, "not administrator")
 	}
 
 	db := db_open("db/domains.db")
@@ -2329,7 +2440,22 @@ func api_domain_delegation_list(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwa
 	if err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	return sl_encode(rows), nil
+	if user.administrator() {
+		return sl_encode(rows), nil
+	}
+
+	owned := map[string]bool{}
+	readable := []map[string]any{}
+	for _, row := range rows {
+		name := row_string(row, "domain")
+		if _, found := owned[name]; !found {
+			owned[name] = domain_owned(user, name)
+		}
+		if row_string(row, "owner") == user.UID || owned[name] {
+			readable = append(readable, row)
+		}
+	}
+	return sl_encode(readable), nil
 }
 
 // mochi.domain.delegation.create(domain, path, owner) -> dict: Create a path delegation

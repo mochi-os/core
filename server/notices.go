@@ -9,9 +9,10 @@
 // plan, phases 24 and 25): a message from the server's notices account on the
 // domain of the user's hosted account on that network. On Matrix it is @notices, a stand-in standing for no member, which
 // speaks for the server and takes no invitations, in a room made with the
-// account the first time and kept; someone who leaves the room, or refuses it,
-// is told nothing more there. On XMPP it is notices@, a message to the
-// account's address.
+// account the first time and kept, from the domain it was made on while the
+// user has a hosted Matrix account there; someone who leaves the room, or
+// refuses it, is told nothing more there. On XMPP it is notices@, a message to
+// the account's address.
 //
 // What the user's linked sessions hear of the notices is not handed to the
 // apps: the notification is already the user's, and a chat message about it
@@ -21,6 +22,7 @@ package main
 
 import (
 	"context"
+	"net/url"
 	"strings"
 
 	"github.com/matrix-org/gomatrixserverlib/spec"
@@ -38,23 +40,26 @@ func notices_sender(domain string) string {
 }
 
 // notices_send tells a user's linked Matrix account a notification, and
-// answers whether it went.
+// answers whether it went: in the room kept for the account, from the notices
+// account that made it (notices_origin), else in a room made from the
+// notices account on the domain of the user's oldest hosted Matrix account
+// (bridge_domain), the first time or once the kept room's domain is none of
+// theirs.
 func notices_send(user *User, account string, address string, title string, body string, link string) bool {
-	domain := bridge_domain(user)
-	if domain == "" || !strings.HasPrefix(address, "@") {
+	if !strings.HasPrefix(address, "@") {
 		return false
 	}
-	sender := notices_sender(domain)
 	ctx, cancel := context.WithTimeout(context.Background(), federation_timeout)
 	defer cancel()
 	db := db_user(user, "networks")
 	defer db.close()
-	room := ""
+	room, domain := "", ""
 	if row, _ := db.row("select room from notices where account=?", account); row != nil {
 		room = row_string(row, "room")
-		if held, _ := networks_database().exists("select 1 from rooms where id=?", room); !held {
-			// Another server's, as an export restored here names: made
-			// again here.
+		if domain = notices_origin(user, room); domain == "" {
+			// Another server's, as an export restored here names, or made
+			// on the domain of an account the user no longer has: made
+			// again here, from one they have.
 			room = ""
 		} else {
 			switch rooms_membership(room, address) {
@@ -65,6 +70,13 @@ func notices_send(user *User, account string, address string, title string, body
 			}
 		}
 	}
+	if room == "" {
+		domain = bridge_domain(user)
+	}
+	if domain == "" {
+		return false
+	}
+	sender := notices_sender(domain)
 	if room == "" {
 		made, err := rooms_create(ctx, sender, []string{address}, notices_name, true)
 		if err != nil {
@@ -81,29 +93,88 @@ func notices_send(user *User, account string, address string, title string, body
 	return true
 }
 
+// notices_origin is the domain a user's notices room was made from, read
+// from the notices account that made it, as a room's id names no server from
+// version 12; "" where the room is not held here or the domain is no longer
+// that of any of the user's hosted Matrix accounts. Another account added,
+// or one a restore brings with an older creation time, moves no room.
+func notices_origin(user *User, room string) string {
+	create := rooms_event(rooms_current_view(room)[rooms_key(spec.MRoomCreate, "")])
+	if create == nil {
+		return ""
+	}
+	domain, found := strings.CutPrefix(string(create.SenderID()), "@notices:")
+	if !found {
+		return ""
+	}
+	if hosted, _ := networks_database().exists("select 1 from actors where user=? and network='matrix' and deleted=0 and domain=?", user.UID, domain); !hosted {
+		return ""
+	}
+	return domain
+}
+
 // notices_text is a notification as a message to a user: its title, its
-// body, and the link to it, a path here taken where it leads on the domain
-// the notice comes from (app_link) and made absolute there, and left out
-// where a route there sends its app's paths elsewhere.
+// body, and the link to it (notices_link) on the domain the notice comes
+// from.
 func notices_text(user *User, title string, body string, link string, domain string) string {
 	text := title
 	if body != "" {
 		text += "\n" + body
 	}
+	if link = notices_link(user, link, domain); link != "" {
+		text += "\n" + link
+	}
+	return text
+}
+
+// notices_link is a notification's link as a user is sent it from a domain:
+// a path here taken where it leads on the domain (app_link) and made absolute
+// there, "" where a route there sends its app's paths elsewhere or no address
+// on the domain is known; any other link as it is.
+func notices_link(user *User, link string, domain string) string {
 	if strings.HasPrefix(link, "/") {
 		link = app_link(user, domain, link)
 	}
 	if strings.HasPrefix(link, "/") {
-		if base := server_public_url(domain); base != "" {
-			link = base + link
-		} else {
-			link = ""
+		base := server_public_url(domain)
+		if base == "" {
+			return ""
+		}
+		return base + link
+	}
+	return link
+}
+
+// notices_click is a notification's link as it is sent outside this server,
+// for ntfy to open on a click or in a webhook's body, where a path here
+// opens nothing: made absolute on the user's domain (notices_home,
+// notices_link); "" where it cannot be.
+func notices_click(user *User, link string) string {
+	if link != "" && user != nil {
+		link = notices_link(user, link, notices_home(user))
+	}
+	if address, err := url.Parse(link); err != nil || !address.IsAbs() {
+		return ""
+	}
+	return link
+}
+
+// notices_home is the domain the links in a user's notifications are made on
+// where they go by no account of the user's on a network (ntfy): that of the
+// user's first hosted account the server still serves by a row of its own
+// (domain_hosted), as a WebSub callback is placed (websub_base), else that
+// the public URL the owner set names; "" where neither is known.
+func notices_home(user *User) string {
+	rows, _ := networks_database().rows("select domain from actors where user=? and deleted=0 order by created, rowid", user.UID)
+	for _, row := range rows {
+		if domain := row_string(row, "domain"); domain_hosted(domain) {
+			return domain
 		}
 	}
-	if link != "" {
-		text += "\n" + link
+	if address, err := url.Parse(server_public_setting("")); err == nil {
+		return domain_normalise(address.Hostname())
 	}
-	return text
+	return ""
 }
 
 // notices_xmpp tells a user's linked XMPP account a notification, from

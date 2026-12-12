@@ -270,9 +270,12 @@ var handle_locks [64]sync.Mutex
 // handle's on a domain, for the handle and every name under it, as a name
 // under a handle is judged on the handle (handle_available) and goes with it
 // (handle_delete). A reservation under a handle and the handle's release go
-// one at a time, so none lands under a handle just released. Taken after the
-// user's own lock where both are held (handle_reserve, handle_give), alone by
-// a release, and never two at once, as two handles may share one.
+// one at a time, so none lands under a handle just released, and so do a
+// hosted account's making on a name and the name's release, so none is made
+// on a name just released. Taken after the user's own lock where both are
+// held (handle_reserve, handle_give, and account_hosted_lock where an account
+// is made), alone by a release and a deleted user's purge, and never two at
+// once, as two handles may share one.
 func handle_lock(domain string, name string) *sync.Mutex {
 	if parent := handle_parent(name); parent != "" {
 		name = parent
@@ -362,15 +365,55 @@ func handle_delete(h *handle) error {
 	return nil
 }
 
-// handles_purge frees every name a deleted user held, with the accounts on
-// them. The user's own database is going too, so only the registry is touched.
-func handles_purge(uid string) {
+// handles_purge frees every name a deleted user held, and the names others
+// hold under their handles with the accounts on those, as a release does
+// (handle_delete): an administrator may add a name under anyone's handle, and
+// one left would sit under no handle, kept under whoever takes the handle
+// next. The user's own accounts went with their database
+// (user_accounts_gone), and a restore that did not finish has none here to
+// end, so for their own names only the registry is touched. An account that
+// could not be removed ends the purge with why, keeping its name and the
+// handle it is under, for the deletion to be tried again.
+func handles_purge(uid string) error {
 	db := db_open("db/users.db")
 	// db_create builds the table at startup; only a users database that never
 	// went through it - a test's, built by hand - lacks it.
-	if present, _ := db.exists("select 1 from sqlite_master where type='table' and name='handles'"); present {
-		db.exec("delete from handles where user=?", uid)
+	if present, _ := db.exists("select 1 from sqlite_master where type='table' and name='handles'"); !present {
+		return nil
 	}
+	for _, h := range handles_user(uid) {
+		if err := handle_purge(h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handle_purge frees one name of a deleted user's, under its lock
+// (handle_lock), so no name is reserved or given under a handle as it goes:
+// a handle with the names others hold under it and their accounts on them.
+func handle_purge(h handle) error {
+	family := handle_lock(h.Domain, h.Name)
+	family.Lock()
+	defer family.Unlock()
+	db := db_open("db/users.db")
+	if h.Parent == "" {
+		var rows []handle
+		if err := db.scans(&rows, "select * from handles where domain=? and parent=? and user!=?", h.Domain, h.Name, h.User); err != nil {
+			return err
+		}
+		for _, r := range rows {
+			if holder := user_held(r.User); holder != nil {
+				if err := accounts_hosted_remove(holder, r.Domain, r.Name); err != nil {
+					return account_unremoved(holder, r.Domain+"/"+r.Name, err)
+				}
+			}
+		}
+		if err := db.exec_e("delete from handles where domain=? and parent=?", h.Domain, h.Name); err != nil {
+			return err
+		}
+	}
+	return db.exec_e("delete from handles where domain=? and name=? and user=?", h.Domain, h.Name, h.User)
 }
 
 // handles_demoted frees the protected role names an administrator held when

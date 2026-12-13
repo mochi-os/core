@@ -93,7 +93,8 @@ import (
 // what was heard before, queued, or waiting for its key (user_quiet_status).
 // Answers whether the apps took the events: false for a quiet user and for a
 // call the app failed, so a caller that holds the events, as the encrypted
-// ones waiting for their keys are held (received), keeps them to tell again;
+// ones waiting for their keys are held (received) and the changes to a
+// device's verifications (announce), keeps them to tell again;
 // true where nothing was left to tell or no app keeps conversations. A
 // variable so tests can watch it.
 var linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
@@ -241,14 +242,21 @@ type matrix_hosted struct {
 // its handle makes (hosted_address), or nil, as for one on no handle its user
 // holds.
 func matrix_hosted_of(user *User, row map[string]any) *matrix_hosted {
+	h, _ := matrix_hosted_read(user, row)
+	return h
+}
+
+// matrix_hosted_read is matrix_hosted_of answering a failed read of the
+// account's handle as its error (hosted_address_read), not as no account.
+func matrix_hosted_read(user *User, row map[string]any) (*matrix_hosted, error) {
 	if row == nil || !account_hosted_flag(row) || row["type"] != "matrix" {
-		return nil
+		return nil, nil
 	}
-	address := hosted_address(user, row)
+	address, err := hosted_address_read(user, row)
 	if address == "" {
-		return nil
+		return nil, err
 	}
-	return &matrix_hosted{user: user, id: row_string(row, "id"), address: address}
+	return &matrix_hosted{user: user, id: row_string(row, "id"), address: address}, nil
 }
 
 // hosted_failed is a hosted Matrix account's failure as the app sees it: None,

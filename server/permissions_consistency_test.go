@@ -199,14 +199,16 @@ func TestEveryAppRegistryAPIIsGated(t *testing.T) {
 		t.Fatalf("read apps.go: %v", err)
 	}
 	// Need no grant: the first six read only the calling app's own namespace,
-	// app.presets is pure computation over three static density bundles, and
-	// app.language answers the caller's own language, as app.label uses it.
+	// app.presets is pure computation over three static density bundles,
+	// app.language answers the caller's own language, as app.label uses it,
+	// and app.address answers where the calling app itself answers on a
+	// domain, as any visitor finds by following its links.
 	confined := map[string]bool{
 		"api_app_package_get": true, "api_app_asset_exists": true,
 		"api_app_asset_list": true, "api_app_asset_read": true,
 		"api_app_asset_contains": true,
 		"api_app_label":          true, "api_app_url": true, "api_app_services": true,
-		"api_app_presets": true, "api_app_language": true,
+		"api_app_presets": true, "api_app_language": true, "api_app_address": true,
 	}
 	functions := regexp.MustCompile(`(?sm)^func (api_app[a-z_0-9]*)\(t \*sl\.Thread.*?\n\}$`)
 	found := 0

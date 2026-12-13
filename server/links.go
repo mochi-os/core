@@ -65,11 +65,11 @@ var xmpp_confirm_timeout = xmpp_negotiate_timeout + xmpp_query_timeout
 // which anyone fetches by their address, and the room service's rooms, their
 // affiliations, their history and who from other servers is in them. A
 // change here is also a new db_upgrade_N step; db_upgrade_18 keeps a copy of
-// this as it was.
+// this as it was, and db_upgrade_59 gives the rooms their makers.
 func xmpp_tables(db *DB) {
 	db.exec("create table if not exists secrets (name text not null primary key, value text not null)")
 	db.exec("create table if not exists uploads (id text not null primary key, user text not null, account text not null default '', domain text not null, name text not null, type text not null, size integer not null, token text not null default '', created integer not null, stored integer not null default 0)")
-	db.exec("create table if not exists conferences (address text not null primary key, name text not null default '', description text not null default '', subject text not null default '', subjector text not null default '', persistent integer not null default 0, members integer not null default 0, public integer not null default 0, moderated integer not null default 0, open integer not null default 0, invite integer not null default 0, whois text not null default 'moderators', history integer not null default 20, locked integer not null default 0, created integer not null, updated integer not null)")
+	db.exec("create table if not exists conferences (address text not null primary key, name text not null default '', description text not null default '', subject text not null default '', subjector text not null default '', persistent integer not null default 0, members integer not null default 0, public integer not null default 0, moderated integer not null default 0, open integer not null default 0, invite integer not null default 0, whois text not null default 'moderators', history integer not null default 20, locked integer not null default 0, created integer not null, updated integer not null, maker text not null default '')")
 	db.exec("create table if not exists affiliations (room text not null, address text not null, affiliation text not null, nick text not null default '', primary key (room, address))")
 	db.exec("create table if not exists chatlog (id integer primary key autoincrement, room text not null, archive text not null, nick text not null, sender text not null default '', stanza text not null, created integer not null)")
 	db.exec("create index if not exists chatlog_room on chatlog(room, id)")

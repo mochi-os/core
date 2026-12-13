@@ -1732,13 +1732,11 @@ func lemmy_message_view(s *lemmy_session, message map[string]any) map[string]any
 		recipient = self
 	}
 	// A message with no copy elsewhere names its conversation where the chat
-	// service's app answers on the account's domain, and nothing where it
-	// does not.
+	// service's app answers on the account's domain, and where it does not,
+	// the id minted there for it (mastodon_message_uri).
 	ap := mastodon_string(message, "remote")
 	if ap == "" {
-		if base := service_address(s.user, "chat", s.domain); base != "" {
-			ap = base + "/" + mastodon_string(message, "chat")
-		}
+		ap = mastodon_message_uri(s.user, s.domain, message)
 	}
 	return map[string]any{
 		"private_message": map[string]any{

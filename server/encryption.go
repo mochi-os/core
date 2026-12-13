@@ -89,8 +89,8 @@ type encryption_matrix struct {
 	taking    sync.Map
 	guard     sync.Mutex
 	// news are the changes to the verifications the apps are yet to be told,
-	// in the order they came, and heralding whether they are being told
-	// (tell).
+	// in the order they came, those they did not take among them, and
+	// heralding whether they are being told (announce).
 	herald    sync.Mutex
 	news      []encryption_verification
 	heralding bool
@@ -509,11 +509,14 @@ func encryption_miss(user *User, account string, raw []byte) {
 		} `json:"device_lists"`
 	}
 	json.Unmarshal(raw, &brought)
-	// A session that outlived its account's going keeps nothing for it.
+	// A session that outlived its account's going keeps nothing for it,
+	// what it keeps as the account goes going too (encryption_strays).
 	db := encryption_database(user)
 	if db == nil || encryption_gone_of(user.UID+"|"+account) {
 		return
 	}
+	encryption_keeping(user, account)
+	defer encryption_strays(user, account, "backlog")
 	failed := func(err error) {
 		debug("Encryption: account %s: what its closed device missed not kept: %v", account, err)
 	}
@@ -702,8 +705,9 @@ func encryption_open(ctx context.Context, user *User, account string) (*encrypti
 }
 
 // encryption_unquiet reads again, on each of a user's devices open, every
-// event that waited, as the user is shown again (user_unquiet): the apps took
-// none of those read while the user was quiet (linked_inbound). Nothing is
+// event that waited, and tells the changes to its verifications kept, as the
+// user is shown again (user_unquiet): the apps took none of those read or
+// told while the user was quiet (linked_inbound). Nothing is
 // read for a user something still keeps quiet, a closing the lifting of their
 // suspension leaves, say, and the reading is away from the caller, which
 // holds the user's closure (retry).
@@ -984,12 +988,15 @@ func encryption_recorded(user *User, account string, room string) *event.Encrypt
 }
 
 // encryption_record keeps a room of an account found encrypted, with its
-// encryption's settings as last seen.
+// encryption's settings as last seen; nothing for an account gone, a sync
+// outliving its going (encryption_strays).
 func encryption_record(user *User, account string, room string, content *event.EncryptionEventContent) {
-	if content == nil || content.Algorithm == "" {
+	if content == nil || content.Algorithm == "" || encryption_gone_of(user.UID+"|"+account) {
 		return
 	}
+	encryption_keeping(user, account)
 	encryption_database(user).exec_bg("encryption rooms", "insert into rooms (account, room, content, created) values (?, ?, ?, ?) on conflict(account, room) do update set content=excluded.content", account, room, json_encode(content), now())
+	encryption_strays(user, account, "rooms")
 }
 
 // encryption_answered is a room's encryption as its server answered the
@@ -1151,25 +1158,32 @@ func (d *encryption_matrix) sync(ctx context.Context, raw []byte, since string) 
 // decrypt reads an encrypted event of a room: the event it carries, or nil
 // where its key has not come, the event then kept until it does.
 func (d *encryption_matrix) decrypt(ctx context.Context, room string, e *matrix_event) *matrix_event {
+	out, awaited := d.decipher(ctx, room, e)
+	if awaited {
+		encryption_wait(d.user, d.account, room, e)
+	}
+	return out
+}
+
+// decipher reads an encrypted event of a room: the event it carries, or nil;
+// and whether it is nil as it waits for its key: the key not come, one come
+// from later in its session than the event, as a device that has just joined
+// is given, or the session withheld, which the whole session may yet undo.
+func (d *encryption_matrix) decipher(ctx context.Context, room string, e *matrix_event) (*matrix_event, bool) {
 	if d.hosted != nil {
 		d.poll(ctx)
 	}
 	evt := d.parse(room, e)
 	if evt == nil {
-		return nil
+		return nil, false
 	}
 	decrypted, err := d.machine.DecryptMegolmEvent(ctx, evt)
 	if err != nil {
 		if encryption_awaited(err) {
-			// It waits for its key: the key not come, one come from later in
-			// its session than the event, as a device that has just joined
-			// is given, or the session withheld, which the whole session may
-			// yet undo.
-			encryption_wait(d.user, d.account, room, e)
-		} else {
-			debug("Encryption: account %s: event %s in %s not decrypted: %v", d.account, e.ID, room, err)
+			return nil, true
 		}
-		return nil
+		debug("Encryption: account %s: event %s in %s not decrypted: %v", d.account, e.ID, room, err)
+		return nil, false
 	}
 	out := *e
 	out.Type = decrypted.Type.Type
@@ -1178,28 +1192,56 @@ func (d *encryption_matrix) decrypt(ctx context.Context, room string, e *matrix_
 		json.Unmarshal(decrypted.Content.VeryRaw, &out.Content)
 	}
 	out.Warning = encryption_warning(decrypted.Mautrix.TrustState)
-	return &out
+	return &out, false
+}
+
+// encryption_keeping runs as rows of an account's are about to be kept: an
+// event waiting (encryption_wait), what its closed device missed
+// (encryption_miss), a room found encrypted (encryption_record), a file's
+// key (encryption_remember, encryption_bound). Tests place the account's
+// going there.
+var encryption_keeping = func(user *User, account string) {}
+
+// encryption_strays lets go of an account's rows of a table kept as the
+// account went: its rows go with it (encryption_forget), which marks it gone
+// before they go, so a write made as they went finds the mark once made, and
+// what it kept goes too rather than wait for ever for a device that never
+// opens again.
+func encryption_strays(user *User, account string, table string) {
+	if encryption_gone_of(user.UID + "|" + account) {
+		encryption_database(user).exec_bg("encryption "+table, "delete from "+table+" where account=?", account)
+	}
 }
 
 // encryption_wait keeps an encrypted event of a room until its key comes,
-// once, for thirty days at most: received reads it again then. An event
-// without an id or a session is never read again, so it is not kept.
+// once, for thirty days at most from when it first came to wait: received
+// reads it again then. An event that comes to wait again keeps its first
+// time, and goes once its thirty days from then are up. An event without an
+// id or a session is never read again, so it is not kept; nor is one of an
+// account gone, whose rows go with it, one kept as they go too
+// (encryption_strays).
 func encryption_wait(user *User, account string, room string, e *matrix_event) {
 	session, _ := e.Content["session_id"].(string)
-	if e.ID == "" || session == "" {
+	if e.ID == "" || session == "" || encryption_gone_of(user.UID+"|"+account) {
 		return
 	}
 	db := encryption_database(user)
-	encryption_expire(db, account)
+	encryption_keeping(user, account)
 	db.exec_bg("encryption pending", "insert into pending (account, room, session, id, event, created) values (?, ?, ?, ?, ?, ?) on conflict(account, room, id) do nothing", account, room, session, e.ID, json_encode(e), now())
+	encryption_strays(user, account, "pending")
+	encryption_expire(db, account)
 }
+
+// encryption_wait_seconds is how long an event waits for its key at most:
+// thirty days.
+const encryption_wait_seconds = 30 * 86400
 
 // encryption_expire lets go of an account's events that have waited thirty
 // days, as one comes to wait (encryption_wait) and as they are all read again
 // (retry): one whose key never comes, or that the apps never take, is read
 // no more.
 func encryption_expire(db *DB, account string) {
-	db.exec_bg("encryption pending", "delete from pending where account=? and created<?", account, now()-30*86400)
+	db.exec_bg("encryption pending", "delete from pending where account=? and created<?", account, now()-encryption_wait_seconds)
 }
 
 // encryption_closed keeps an encrypted event of a hosted account's room that
@@ -1370,7 +1412,10 @@ var encryption_rereading = func(session id.SessionID) {}
 // take them, so a reading that panics, as a failed database's must() raises,
 // ends alone and leaves each waiting, read again the next time. They are read
 // under the session's hold of them (pending_lock), so a reading beside this
-// one finds those this one let go gone.
+// one finds those this one let go gone. Those that have waited their thirty
+// days are not read, for the next expiry to let go (encryption_expire); and
+// what is read is not kept again (conversation), so one that goes as it is
+// read, its days up or its account gone, stays gone.
 func (d *encryption_matrix) reread(room id.RoomID, session id.SessionID) {
 	encryption_rereading(session)
 	guard("encryption pending", nil, func() {
@@ -1378,7 +1423,7 @@ func (d *encryption_matrix) reread(room id.RoomID, session id.SessionID) {
 		hold := d.pending_lock(session)
 		hold.Lock()
 		defer hold.Unlock()
-		rows, _ := db.rows("select id, event from pending where account=? and room=? and session=?", d.account, room.String(), session.String())
+		rows, _ := db.rows("select id, event from pending where account=? and room=? and session=? and created>=?", d.account, room.String(), session.String(), now()-encryption_wait_seconds)
 		var events []map[string]any
 		var taken []string
 		for _, row := range rows {
@@ -1406,9 +1451,11 @@ func (d *encryption_matrix) reread(room id.RoomID, session id.SessionID) {
 	})
 }
 
-// conversation is what an event decrypted late is to the apps: a message
-// that was shown waiting is filled in, anything else comes as itself; and
-// whether it was decrypted, nothing coming where it was not.
+// conversation is what an event that waited for its key is to the apps once
+// decrypted late: a message that was shown waiting is filled in, anything
+// else comes as itself; and whether it was decrypted, nothing coming where it
+// was not. One still waiting is left as it waits, never kept again
+// (encryption_wait): its row is the caller's.
 func (d *encryption_matrix) conversation(ctx context.Context, room string, e *matrix_event) ([]map[string]any, bool) {
 	reader := &matrix_state{user: d.address, typing: map[string][]string{}, direct: map[string]bool{}, names: map[string]string{}, download: content_address}
 	if d.linked != nil {
@@ -1420,7 +1467,7 @@ func (d *encryption_matrix) conversation(ctx context.Context, room string, e *ma
 	}
 	read := false
 	reader.decrypt = func(ctx context.Context, room string, e *matrix_event) *matrix_event {
-		decrypted := d.decrypt(ctx, room, e)
+		decrypted, _ := d.decipher(ctx, room, e)
 		read = decrypted != nil
 		return decrypted
 	}
@@ -1540,18 +1587,24 @@ func (d *encryption_matrix) remember(event string, address string, file map[stri
 // message with no id binds nothing, since no fetch can name it. The first
 // message with an id keeps its key: an XMPP message's id is its sender's to
 // choose, and another sending one under an id already seen is not the
-// message the apps keep by it.
+// message the apps keep by it. Nothing is kept for an account gone, a
+// session outliving its going (encryption_strays).
 func encryption_remember(user *User, account string, event string, address string, file any) {
-	if event == encryption_unsent {
+	if event == encryption_unsent || encryption_gone_of(user.UID+"|"+account) {
 		return
 	}
+	encryption_keeping(user, account)
 	encryption_database(user).exec_bg("encryption files", "insert into files (account, url, event, file, created) values (?, ?, ?, ?, ?) on conflict(account, url, event) do nothing", account, address, event, json_encode(file), now())
+	encryption_strays(user, account, "files")
 }
 
 // encryption_bound binds the key of a file the user uploaded to the message
-// that carried it, once that is sent.
+// that carried it, once that is sent. A key kept for an account that went as
+// the file was sent goes (encryption_strays).
 func encryption_bound(user *User, account string, address string, event string) {
+	encryption_keeping(user, account)
 	encryption_database(user).exec("update files set event=? where account=? and url=? and event=?", event, account, address, encryption_unsent)
+	encryption_strays(user, account, "files")
 }
 
 // encryption_kept is the key kept for a file at an address by the event that
@@ -1757,14 +1810,27 @@ func (d *encryption_matrix) tell(v *encryption_verification) {
 	}
 	d.herald.Lock()
 	d.news = append(d.news, *v)
-	if d.heralding {
+	d.herald.Unlock()
+	d.announce()
+}
+
+// announce tells the apps the changes to the device's verifications yet to
+// be told (news), on a goroutine of its own where none is telling them
+// already. Those the apps do not take - for a user closing their account or
+// being restored, or in a call that failed (linked_inbound) - are kept, each
+// verification's latest change (encryption_latest), and told with the next
+// change or as the events that waited for their keys are read again (retry).
+// A telling that panics, as a failed database's must() raises, ends and lets
+// go of what it was telling: the next change starts another, which tells
+// what waits.
+func (d *encryption_matrix) announce() {
+	d.herald.Lock()
+	if d.heralding || len(d.news) == 0 {
 		d.herald.Unlock()
 		return
 	}
 	d.heralding = true
 	d.herald.Unlock()
-	// A telling that panics, as a failed database's must() raises, ends as
-	// a failed one: the next change starts another, which tells what waits.
 	encryption_running.Go(func() {
 		guard("verification telling", func() {
 			d.herald.Lock()
@@ -1790,10 +1856,39 @@ func (d *encryption_matrix) tell(v *encryption_verification) {
 					told["kind"] = "verification"
 					events = append(events, told)
 				}
-				linked_inbound(d.user, d.account, "matrix", events)
+				if !linked_inbound(d.user, d.account, "matrix", events) {
+					d.herald.Lock()
+					d.news = encryption_latest(append(news, d.news...))
+					d.heralding = false
+					d.herald.Unlock()
+					return
+				}
 			}
 		})
 	})
+}
+
+// encryption_verification_shown is how long a verification that ended is
+// still shown, in seconds.
+const encryption_verification_shown = 300
+
+// encryption_latest is each verification's latest change among those given,
+// in the order they came, less those of a verification that ended longer ago
+// than it is shown (verifications): a change carries the whole of its
+// verification, so one before it tells nothing the latest does not.
+func encryption_latest(news []encryption_verification) []encryption_verification {
+	latest := map[string]int{}
+	for i, v := range news {
+		latest[v.Flow] = i
+	}
+	var out []encryption_verification
+	for i, v := range news {
+		if latest[v.Flow] != i || ((v.Phase == "done" || v.Phase == "cancelled") && now()-v.Updated > encryption_verification_shown) {
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
 }
 
 func (d *encryption_matrix) VerificationRequested(ctx context.Context, flow id.VerificationTransactionID, from id.UserID, device id.DeviceID) {
@@ -1843,7 +1938,7 @@ func (d *encryption_matrix) verifications() []*encryption_verification {
 	d.guard.Lock()
 	d.verifying.Range(func(key, value any) bool {
 		v := value.(*encryption_verification)
-		if (v.Phase == "done" || v.Phase == "cancelled") && now()-v.Updated > 300 {
+		if (v.Phase == "done" || v.Phase == "cancelled") && now()-v.Updated > encryption_verification_shown {
 			d.verifying.Delete(key)
 			return true
 		}
@@ -2133,10 +2228,11 @@ func (d *encryption_matrix) count(ctx context.Context) int {
 // closure (encryption_unquiet), and one session after another on one
 // goroutine, as anyone who can send to the account can add sessions to wait.
 // Those that have waited their thirty days go first, unread
-// (encryption_expire). For a user closing or being restored it reads
-// nothing, as the apps would take none of it (linked_inbound, by
-// user_quiet_status: a suspension alone leaves it theirs): the rows wait for
-// the user to be shown again (encryption_unquiet).
+// (encryption_expire). The changes to its verifications the apps did not
+// take are told after (announce). For a user closing or being restored it
+// reads nothing, as the apps would take none of it (linked_inbound, by
+// user_quiet_status: a suspension alone leaves it theirs): the rows and the
+// changes wait for the user to be shown again (encryption_unquiet).
 func (d *encryption_matrix) retry() {
 	encryption_running.Go(func() {
 		guard("encryption retry", nil, func() {
@@ -2149,6 +2245,7 @@ func (d *encryption_matrix) retry() {
 			for _, row := range rows {
 				d.reread(id.RoomID(row_string(row, "room")), id.SessionID(row_string(row, "session")))
 			}
+			d.announce()
 		})
 	})
 }

@@ -457,12 +457,12 @@ func TestWebsubHub(t *testing.T) {
 	// domain row or none, as mochi.app.address and mochi.server.url name it.
 	setting_set("oauth_public_url", "http://own.example:8081")
 	public, err := api_websub_hub(thread, sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String("http://own.example:8081/feeds/abc/rss?token=t3"), sl.String("t3")}, nil)
-	hostless, hostless_err := api_websub_hub(thread, sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String("http://:8081/feeds/abc/rss?token=t4"), sl.String("t4")}, nil)
+	hostless, refusal := api_websub_hub(thread, sl.NewBuiltin("mochi.websub.hub", nil), sl.Tuple{sl.String("http://:8081/feeds/abc/rss?token=t4"), sl.String("t4")}, nil)
 	setting_set("oauth_public_url", "")
 	if err != nil || public != sl.String("http://own.example:8081/websub") {
 		t.Errorf("THE POINT: a topic on the public URL's host, which has no row = %v %v, want the hub there", public, err)
 	}
-	if hostless_err == nil {
+	if refusal == nil {
 		t.Errorf("THE POINT: a topic naming no host was taken, with a public URL set: %v", hostless)
 	}
 	bob := &User{UID: "u-bob"}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1565,7 +1566,8 @@ func api_user_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 var purge_remove = os.RemoveAll
 
 // user_accounts_gone forgets a user's linked accounts and ends their hosted
-// ones (account_hosted_gone) as their deletion begins. The accounts, and every
+// ones (account_hosted_gone, user_account_gone), each once, as their deletion
+// begins. The accounts, and every
 // hosted account's keys, are read before any account is ended, so a list or a
 // key that cannot be read refuses the deletion before any network is told,
 // rather than leaving accounts never ended to go with the user's database;
@@ -1598,18 +1600,39 @@ func user_accounts_gone(user *User) error {
 		if !account_hosted_flag(row) {
 			continue
 		}
-		if err := account_hosted_gone(user, row); err != nil {
-			return err
-		}
-		id := row_string(row, "id")
-		if err := db.exec_e("delete from keys where account=?", id); err != nil && !keypairs_unusable(db, user, err) {
-			return err
-		}
-		if err := db.exec_e("delete from accounts where id=?", id); err != nil {
+		if err := user_account_gone(user, db, row); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// user_account_gone ends one of a deleted user's hosted accounts and removes
+// its keys and row, once, though a release of its name removes it meanwhile:
+// the account is claimed (account_hosted_claim) and read again under the
+// claim, one gone by then is left alone, and one another removal holds is
+// refused as being removed (errors.account_removing), which refuses the
+// deletion, to be tried again once that removal has ended. The claim goes as
+// this ends, whatever ends it.
+func user_account_gone(user *User, db *DB, row map[string]any) error {
+	id := row_string(row, "id")
+	account_hosted_claiming(user, id)
+	release, claimed := account_hosted_claim(user, id)
+	if !claimed {
+		return refuse(http.StatusConflict, "errors.account_removing", nil)
+	}
+	defer release()
+	current, err := account_hosted_read(user, id)
+	if err != nil || current == nil {
+		return err
+	}
+	if err := account_hosted_gone(user, current); err != nil {
+		return err
+	}
+	if err := db.exec_e("delete from keys where account=?", id); err != nil && !keypairs_unusable(db, user, err) {
+		return err
+	}
+	return db.exec_e("delete from accounts where id=?", id)
 }
 
 // user_delete removes a user: entities, each tombstoned network-wide,

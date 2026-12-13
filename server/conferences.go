@@ -198,7 +198,12 @@ type conference struct {
 	nicks        map[string]string
 	occupants    map[string]*conference_occupant
 	relay        string
-	created      bool
+	// maker is the address that made the room, folded (xmpp_folded): the
+	// account whose join made it (conference_open), or the owner it was
+	// made for (conference_make); "" for one of a relayed group, and for
+	// every room made before the room's maker was kept.
+	maker   string
+	created bool
 	// kept is the seats saved, by session, so a stanza writes only the
 	// seats it changes.
 	kept map[string]conference_seat
@@ -279,7 +284,7 @@ func conference_of(address string) *conference {
 	if row == nil {
 		return nil
 	}
-	c := &conference{address: address, affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}}
+	c := &conference{address: address, affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, maker: row_string(row, "maker")}
 	c.config = conference_config{
 		name:        row_string(row, "name"),
 		description: row_string(row, "description"),
@@ -338,7 +343,8 @@ func conference_of(address string) *conference {
 	return c
 }
 
-// save keeps the room's configuration.
+// save keeps the room's configuration, and its maker as it was made: a
+// room's maker never changes once kept.
 func (c *conference) save() {
 	flag := func(value bool) int {
 		if value {
@@ -347,7 +353,7 @@ func (c *conference) save() {
 		return 0
 	}
 	g := c.config
-	networks_database().exec("insert into conferences (address, name, description, subject, subjector, persistent, members, public, moderated, open, invite, whois, history, locked, created, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(address) do update set name=excluded.name, description=excluded.description, subject=excluded.subject, subjector=excluded.subjector, persistent=excluded.persistent, members=excluded.members, public=excluded.public, moderated=excluded.moderated, open=excluded.open, invite=excluded.invite, whois=excluded.whois, history=excluded.history, locked=excluded.locked, updated=excluded.updated", c.address, g.name, g.description, g.subject, g.subjector, flag(g.persistent), flag(g.members), flag(g.public), flag(g.moderated), flag(g.open), flag(g.invite), g.whois, g.history, flag(g.locked), now(), now())
+	networks_database().exec("insert into conferences (address, name, description, subject, subjector, persistent, members, public, moderated, open, invite, whois, history, locked, maker, created, updated) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) on conflict(address) do update set name=excluded.name, description=excluded.description, subject=excluded.subject, subjector=excluded.subjector, persistent=excluded.persistent, members=excluded.members, public=excluded.public, moderated=excluded.moderated, open=excluded.open, invite=excluded.invite, whois=excluded.whois, history=excluded.history, locked=excluded.locked, updated=excluded.updated", c.address, g.name, g.description, g.subject, g.subjector, flag(g.persistent), flag(g.members), flag(g.public), flag(g.moderated), flag(g.open), flag(g.invite), g.whois, g.history, flag(g.locked), c.maker, now(), now())
 }
 
 // affiliate gives someone an affiliation with the room, or "none" to take it
@@ -422,7 +428,7 @@ func conference_open(address string, by jid.JID) *conference {
 	if err != nil || room.Localpart() == "" || room.Resourcepart() != "" {
 		return nil
 	}
-	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, created: true}
+	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}, maker: xmpp_folded(by.Bare().String()), created: true}
 	c.config = conference_config{name: room.Localpart(), public: true, whois: "moderators", history: conference_history, locked: true}
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -471,6 +477,9 @@ var conference_entered = func(c *conference) {}
 // rooms until it is kept and has its owner.
 func conference_make(address string, name string, owner jid.JID) *conference {
 	c := &conference{address: strings.ToLower(address), affiliations: map[string]string{}, nicks: map[string]string{}, occupants: map[string]*conference_occupant{}}
+	if owner.Localpart() != "" {
+		c.maker = xmpp_folded(owner.Bare().String())
+	}
 	c.config = conference_config{name: name, persistent: true, members: true, whois: "anyone", history: conference_history}
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -1805,9 +1814,11 @@ func conference_made(address string) int64 {
 }
 
 // conference_belongs reports whether an address belongs to a room of this
-// server's by an act of its own: it owns the room, as the one who made it,
-// or is in it. An admin's or member's place counts for nothing, as anyone
-// who runs a room can give either to an address unasked, inviting it.
+// server's by an act of its own: it made the room and owns it still, or is
+// in it. An affiliation given counts for nothing, an owner's no more than an
+// admin's or member's, as anyone who runs a room can give any of them to an
+// address unasked. A room made before its maker was kept (maker "") is
+// no one's by its ownership.
 func conference_belongs(room string, address string) bool {
 	c := conference_of(room)
 	if c == nil {
@@ -1816,7 +1827,7 @@ func conference_belongs(room string, address string) bool {
 	folded := xmpp_folded(address)
 	belongs := false
 	c.locked(func() {
-		belongs = c.affiliation(folded) == "owner"
+		belongs = c.maker != "" && c.maker == folded && c.affiliation(folded) == "owner"
 		for _, o := range c.occupants {
 			belongs = belongs || (o.bare != "" && xmpp_folded(o.bare) == folded)
 		}

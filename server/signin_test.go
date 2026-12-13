@@ -2607,3 +2607,127 @@ func TestSigninDomainsApart(t *testing.T) {
 		t.Errorf("THE POINT: a registration through the other domain after the first's limit: %d %v", w.Code, answer)
 	}
 }
+
+// TestSigninRefreshReadFailed: a refresh whose read of the refresh token, of
+// where its account is reached, of its user, of its account or of when it was
+// last used fails in the database is asked to come back rather than told its
+// refresh token is gone: the sign-in is kept, and the next refresh renews it.
+// A refresh token that is not there is refused as before. So for a client's
+// refresh token and for a password sign-in's.
+func TestSigninRefreshReadFailed(t *testing.T) {
+	alice := create_signin_test_env(t)
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("g", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:PHONE"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=g&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	_, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+	refresh, _ := token["refresh_token"].(string)
+	if refresh == "" {
+		t.Fatalf("CONTROL: the sign-in: %v", token)
+	}
+	password, err := signin_mint(alice, "", "Laptop", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("CONTROL: a password sign-in: %v", err)
+	}
+	kept := func(refresh string) bool {
+		found, _ := db_open("db/users.db").exists("select 1 from tokens where refresh=? and kind=?", token_hash(refresh), token_signin)
+		return found
+	}
+	// A panic in a refresh, as a write that fails raises, answers 500 as the
+	// server's recovery does.
+	recovered := func(w **httptest.ResponseRecorder, answer *map[string]any) {
+		if recover() != nil {
+			*w, *answer = httptest.NewRecorder(), nil
+			(*w).WriteHeader(http.StatusInternalServerError)
+		}
+	}
+	renewed := func(refresh string) (w *httptest.ResponseRecorder, answer map[string]any) {
+		defer recovered(&w, &answer)
+		return signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+refresh+"&client_id="+element, nil)
+	}
+	matrix := func(refresh string) (w *httptest.ResponseRecorder, answer map[string]any) {
+		defer recovered(&w, &answer)
+		w = httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": refresh})))
+		clients_refresh(c)
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		return w, answer
+	}
+	users, networks, sessions, own := db_open("db/users.db"), networks_database(), db_open("db/sessions.db"), db_user(alice, "user")
+	// Both sign-ins made longer ago than a refresh token lasts unused, and
+	// used since, so a rest judged from when each was made ends it.
+	users.exec("update tokens set created=? where refresh in (?, ?)", now()-signin_refresh_lifetime-86400, token_hash(refresh), token_hash(password.refresh))
+	// Each read fails as one of a table it cannot find does, the table put
+	// back once both refreshes have been asked.
+	for _, failing := range []struct {
+		what  string
+		db    *DB
+		table string
+	}{
+		{"the refresh token", users, "tokens"},
+		{"where the account is reached", networks, "actors"},
+		{"the user", users, "users"},
+		{"the account", own, "accounts"},
+		{"when it was last used", sessions, "accesses"},
+	} {
+		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		client, answer := renewed(refresh)
+		signin, reply := matrix(password.refresh)
+		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		if client.Code != 503 || answer["error"] != "temporarily_unavailable" || client.Header().Get("Retry-After") == "" {
+			t.Errorf("THE POINT: a client's refresh whose read of %s failed answered %d %v, Retry-After %q, want asked to come back", failing.what, client.Code, answer, client.Header().Get("Retry-After"))
+		}
+		if !kept(refresh) {
+			t.Errorf("THE POINT: a client's sign-in is gone after a refresh whose read of %s failed", failing.what)
+		}
+		if signin.Code != 503 || reply["errcode"] != "M_UNKNOWN" || signin.Header().Get("Retry-After") == "" {
+			t.Errorf("THE POINT: a password sign-in's refresh whose read of %s failed answered %d %v, Retry-After %q, want asked to come back", failing.what, signin.Code, reply, signin.Header().Get("Retry-After"))
+		}
+		if !kept(password.refresh) {
+			t.Errorf("THE POINT: a password sign-in is gone after a refresh whose read of %s failed", failing.what)
+		}
+	}
+	own.close()
+
+	if w, answer := renewed("mochi-" + strings.Repeat("u", 40)); w.Code != 400 || answer["error"] != "invalid_grant" {
+		t.Errorf("CONTROL: a client's refresh token that is not there answered %d %v", w.Code, answer)
+	}
+	if w, answer := matrix("mochi-" + strings.Repeat("u", 40)); w.Code != 401 || answer["errcode"] != "M_UNKNOWN_TOKEN" {
+		t.Errorf("CONTROL: a password sign-in's refresh token that is not there answered %d %v", w.Code, answer)
+	}
+	if w, answer := renewed(refresh); w.Code != 200 || answer["refresh_token"] == nil {
+		t.Errorf("THE POINT: a client's refresh once the database answers again: %d %v", w.Code, answer)
+	}
+	if w, answer := matrix(password.refresh); w.Code != 200 || answer["refresh_token"] == nil {
+		t.Errorf("THE POINT: a password sign-in's refresh once the database answers again: %d %v", w.Code, answer)
+	}
+}
+
+// TestSigninDeviceFreeReadFailed: a device whose sign-ins cannot be read, or
+// whose account's own device cannot be, is not free for a client to sign in
+// as, since one may hold it or it may be Mochi's own.
+func TestSigninDeviceFreeReadFailed(t *testing.T) {
+	alice := create_signin_test_env(t)
+	if !signin_device_free(alice, "element", "m1", "PHONE") {
+		t.Fatal("CONTROL: a device no sign-in holds is not free")
+	}
+	for _, failing := range []struct {
+		what string
+		db   *DB
+		from string
+		to   string
+	}{
+		{"whose sign-ins", db_open("db/users.db"), "tokens", "tokens_held"},
+		{"whose account's own device", encryption_database(alice), "devices", "devices_held"},
+	} {
+		failing.db.exec("alter table " + failing.from + " rename to " + failing.to)
+		free := signin_device_free(alice, "element", "m1", "PHONE")
+		failing.db.exec("alter table " + failing.to + " rename to " + failing.from)
+		if free {
+			t.Errorf("THE POINT: a device %s could not be read was free", failing.what)
+		}
+	}
+}

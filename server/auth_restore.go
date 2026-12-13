@@ -1635,15 +1635,26 @@ func restore_moving(user *User, row map[string]any, domain string, name string) 
 	// The name may have been released, or another account put on it, while
 	// the directory was asked: the account is then left as it is, its
 	// identity naming this server, for its user to move onto another name.
-	if h := handle_get(domain, name); h == nil || h.User != user.UID || h.Kind != "handle" {
-		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
-	}
-	if restore_other(user, id, domain, name) {
-		return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.bluesky")
-	}
-	if err := restore_arrived(user, id, did, domain, name, address, apex); err != nil {
-		warn("Restore %s: Bluesky account %s moved here, not recorded: %v", user.UID, did, err)
-		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+	// The name is read again, and the account put on it, under the handle's
+	// lock (handle_hold), taken after the identity's hold as a reservation
+	// takes it here, so no release frees the name between the two; and one
+	// being freed (handle_releasing), whose release let the lock go to remove
+	// the accounts its look found, takes none meanwhile.
+	if err := restore_onto(domain, name, func() error {
+		if h := handle_get(domain, name); h == nil || h.User != user.UID || h.Kind != "handle" || handle_releasing(domain, name) {
+			return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
+		}
+		if restore_other(user, id, domain, name) {
+			return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.bluesky")
+		}
+		restore_checked()
+		if err := restore_arrived(user, id, did, domain, name, address, apex); err != nil {
+			warn("Restore %s: Bluesky account %s moved here, not recorded: %v", user.UID, did, err)
+			return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := atproto_key_settle(ctx, user, id); err != nil {
 		debug("Restore %s: Bluesky account %s's pending signing key not settled: %v", user.UID, did, err)
@@ -1723,6 +1734,21 @@ func restore_other(user *User, id string, domain string, name string) bool {
 	}
 	return false
 }
+
+// restore_onto runs a restore's move's last look at the name an account
+// moves onto, and the account's arriving on it, under the handle's lock
+// (handle_hold): restore_moving's under the identity's hold (plc_hold), which
+// is taken first, and restore_fediverse's.
+func restore_onto(domain string, name string, move func() error) error {
+	release := handle_hold(strings.ToLower(strings.TrimSpace(domain)), handle_normalise(name))
+	defer release()
+	return move()
+}
+
+// restore_checked runs between a restore's move's last look at the name an
+// account moves onto and the account's arriving on it, holding the handle's
+// lock; tests hold one there.
+var restore_checked = func() {}
 
 // restore_release releases a name restore_carry reserved for a move that then
 // failed, unless an account of the user's - the one that failed to move
@@ -2062,9 +2088,6 @@ func restore_fediverse(user *User, row map[string]any, name string, domain strin
 		info("Restore %s: fediverse account %s not moved here, its old server not serving it: %v", user.UID, former, err)
 		return refuse(http.StatusConflict, "errors.account_elsewhere", nil)
 	}
-	if h := handle_get(domain, handle_normalise(name)); h == nil || h.User != user.UID || h.Kind != "handle" {
-		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
-	}
 	db := db_user(user, "user")
 	defer db.close()
 	inboxes := []string{}
@@ -2091,20 +2114,37 @@ func restore_fediverse(user *User, row map[string]any, name string, domain strin
 			aliases = append(aliases, alias)
 		}
 	}
-	// Its actor is registered before it is marked moved, so one that cannot
-	// be registered, or recorded, leaves it waiting as it was.
-	if err := actor_register(user, id, "fediverse", domain, name); err != nil {
-		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
-		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
-	}
-	if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil, "restoring": nil}); err != nil {
-		info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
-		if failed := networks_database().exec_e("delete from actors where id=? and user=?", id, user.UID); failed != nil {
-			warn("Restore %s: actor of fediverse account %s, not moved, not removed: %v", user.UID, id, failed)
+	// The name is read, and the account put on it, under the handle's lock
+	// (restore_onto), so no release frees it between the two, and none being
+	// freed (handle_releasing) takes it: the old server was asked with the
+	// lock let go, so a fediverse account of the user's made on the name
+	// meanwhile refuses it too.
+	if err := restore_onto(domain, name, func() error {
+		if h := handle_get(domain, handle_normalise(name)); h == nil || h.User != user.UID || h.Kind != "handle" || handle_releasing(domain, handle_normalise(name)) {
+			return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 		}
-		return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		if account_hosted(user, "fediverse", domain, name) != nil {
+			return refuse(http.StatusConflict, "errors.account_exists", nil).named("network", "account.display.fediverse")
+		}
+		restore_checked()
+		// Its actor is registered before it is marked moved, so one that
+		// cannot be registered, or recorded, leaves it waiting as it was.
+		if err := actor_register(user, id, "fediverse", domain, name); err != nil {
+			info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
+			return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		}
+		if err := db.account_data_set(id, map[string]any{"domain": domain, "handle": name, "former": former, "aliases": append(aliases, former), "apex": nil, "moved": nil, "restoring": nil}); err != nil {
+			info("Restore %s: fediverse account %s not moved here: %v", user.UID, former, err)
+			if failed := networks_database().exec_e("delete from actors where id=? and user=?", id, user.UID); failed != nil {
+				warn("Restore %s: actor of fediverse account %s, not moved, not removed: %v", user.UID, id, failed)
+			}
+			return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
+		}
+		db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
+		return nil
+	}); err != nil {
+		return err
 	}
-	db.account_set(id, map[string]any{"identifier": network_address("fediverse", name, domain)})
 	actor := account_url(domain, id)
 
 	// The followers follow the new address once their servers take the

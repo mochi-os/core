@@ -340,6 +340,16 @@ func mastodon_comment_uri(domain string, comment map[string]any, post map[string
 	return mastodon_permanent(domain, "comment", mastodon_string(comment, "id"))
 }
 
+// mastodon_message_uri is the permanent id of a direct message with none
+// elsewhere: its conversation where the chat service's app answers on the
+// account's domain, else the id mastodon_permanent gives it.
+func mastodon_message_uri(user *User, domain string, message map[string]any) string {
+	if base := service_address(user, "chat", domain); base != "" {
+		return base + "/" + mastodon_string(message, "chat")
+	}
+	return mastodon_permanent(domain, "message", mastodon_string(message, "id"))
+}
+
 // mastodon_post is a post of the feeds app's as a status.
 func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 	key := "post:" + mastodon_string(post, "id")
@@ -1456,12 +1466,10 @@ func mastodon_direct_status(c *gin.Context, s *mastodon_session, message map[str
 		"poll":                   nil,
 	}
 	// A message with no copy elsewhere names its conversation where the chat
-	// service's app answers on the account's domain, and nothing where it
-	// does not.
+	// service's app answers on the account's domain, and where it does not,
+	// the id mastodon_permanent gives it.
 	if status["uri"] == "" {
-		if base := service_address(s.user, "chat", s.domain); base != "" {
-			status["uri"] = base + "/" + mastodon_string(message, "chat")
-		}
+		status["uri"] = mastodon_message_uri(s.user, s.domain, message)
 	}
 	if edited := mastodon_integer(message, "edited"); edited > 0 {
 		status["edited_at"] = mastodon_time(edited)

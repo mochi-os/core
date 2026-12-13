@@ -5803,3 +5803,405 @@ func TestMatrixMainReceiptSent(t *testing.T) {
 		t.Errorf("THE POINT: the receipts sent name the threads %v, want main, none and the thread's root", threads)
 	}
 }
+
+// clients_minting_overlap runs first until it is about to mint its tokens
+// (signin_minting), then second, until it ends or waits for the hold on a
+// device (signin_device_hold), and lets first mint; it answers once both
+// have ended. second must be a closure of the test, whose name
+// signin_hold_waiting finds it by.
+func clients_minting_overlap(t *testing.T, what string, first func(), second func()) {
+	t.Helper()
+	saved := signin_minting
+	defer func() { signin_minting = saved }()
+	reached, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	signin_minting = func() {
+		arrived := false
+		once.Do(func() { arrived = true })
+		if arrived {
+			close(reached)
+			<-proceed
+		}
+	}
+	done, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		first()
+	}()
+	select {
+	case <-reached:
+	case <-done:
+		t.Fatalf("CONTROL: %s: the first ended before its minting", what)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("CONTROL: %s: the first did not reach its minting", what)
+	}
+	go func() {
+		defer close(ended)
+		second()
+	}()
+	// A second the hold does not stop ends here, before the first's tokens
+	// are minted; one it stops is seen waiting for it.
+	for limit := time.Now().Add(10 * time.Second); signin_hold_waiting(t) == 0; {
+		finished := false
+		select {
+		case <-ended:
+			finished = true
+		case <-time.After(10 * time.Millisecond):
+		}
+		if finished {
+			break
+		}
+		if time.Now().After(limit) {
+			close(proceed)
+			t.Fatalf("CONTROL: %s: the second neither ended nor waited for the hold", what)
+		}
+	}
+	close(proceed)
+	for _, waiting := range []chan struct{}{done, ended} {
+		select {
+		case <-waiting:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("CONTROL: %s: a sign-in did not end", what)
+		}
+	}
+}
+
+// TestClientsDeviceDeleteDuringRefresh: a device signed out while a refresh
+// of its sign-in has ended the old tokens and not yet minted the new ones
+// waits for the refresh, and the new tokens end too, so no token of the
+// device is left to bring it back on its next use. So for a client's refresh
+// token and for a password sign-in's.
+func TestClientsDeviceDeleteDuringRefresh(t *testing.T) {
+	alice := create_signin_test_env(t)
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("e", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:PHONE"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=e&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	_, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+	refresh, _ := token["refresh_token"].(string)
+	if refresh == "" || token["device_id"] != "PHONE" {
+		t.Fatalf("CONTROL: the sign-in: %v", token)
+	}
+	password, err := signin_mint(alice, "", "Laptop", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("CONTROL: a password sign-in: %v", err)
+	}
+	signed := func(device string) int {
+		return db_open("db/users.db").integer("select count(*) from tokens where user=? and account='m1' and kind=? and device=?", alice.UID, token_signin, device)
+	}
+
+	var renewed map[string]any
+	clients_minting_overlap(t, "a client's refresh", func() {
+		_, renewed = signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+refresh+"&client_id="+element, nil)
+	}, func() { clients_revoke(alice.UID, "m1", "PHONE") })
+	access, _ := renewed["access_token"].(string)
+	if access == "" {
+		t.Fatalf("CONTROL: the refresh: %v", renewed)
+	}
+	if n := signed("PHONE"); n != 0 {
+		t.Errorf("THE POINT: %d tokens of a device outlived its signing out during a client's refresh", n)
+	}
+	if held, _ := validate(access, "Bearer", ""); held != nil {
+		t.Error("THE POINT: the access token a client's refresh minted outlived the device's signing out")
+	}
+
+	var status int
+	var answer map[string]any
+	clients_minting_overlap(t, "a password sign-in's refresh", func() {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": password.refresh})))
+		clients_refresh(c)
+		status = w.Code
+		json.Unmarshal(w.Body.Bytes(), &answer)
+	}, func() { clients_revoke(alice.UID, "m1", "LAPTOP") })
+	access, _ = answer["access_token"].(string)
+	if status != 200 || access == "" {
+		t.Fatalf("CONTROL: the password sign-in's refresh: %d %v", status, answer)
+	}
+	if n := signed("LAPTOP"); n != 0 {
+		t.Errorf("THE POINT: %d tokens of a device outlived its signing out during a password sign-in's refresh", n)
+	}
+	if token_lookup(access) != nil {
+		t.Error("THE POINT: the access token a password sign-in's refresh minted outlived the device's signing out")
+	}
+}
+
+// TestClientsSignOutReadFailed: signing a device out whose tokens, or the
+// account's own device, cannot be read fails, leaving the device signed in
+// with its keys for the client to ask again, rather than answering it signed
+// out while its tokens still work or signing Mochi's own device out; so does
+// signing every device out where they cannot be listed. A revocation whose
+// token, where its account is reached, its user or its account cannot be
+// read asks the client to come back, keeping the token, rather than end the
+// token alone and leave the device's other tokens working.
+func TestClientsSignOutReadFailed(t *testing.T) {
+	alice := create_signin_test_env(t)
+	users, networks, encryption := db_open("db/users.db"), networks_database(), encryption_database(alice)
+	address := "@alice:example.com"
+	password, err := signin_mint(alice, "", "Phone", "matrix", "m1", clients_api_scopes[0], "", "PHONE", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("CONTROL: a password sign-in: %v", err)
+	}
+	encryption.exec("insert into devices (account, device, created) values ('m1', 'MOCHI', 1)")
+	networks.exec("insert or ignore into devices (user, device, name, created) values (?, 'MOCHI', 'Mochi', 1)", address)
+	for _, device := range []string{"PHONE", "MOCHI"} {
+		networks.exec("update devices set keys=? where user=? and device=?", `{"device_id":"`+device+`"}`, address, device)
+	}
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("s", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:TABLET"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=s&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	_, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+	access, _ := token["access_token"].(string)
+	if access == "" {
+		t.Fatalf("CONTROL: the client's sign-in: %v", token)
+	}
+	signed := func(device string) int {
+		return users.integer("select count(*) from tokens where user=? and account='m1' and kind=? and device=?", alice.UID, token_signin, device)
+	}
+	keyed := func(device string) bool {
+		held, _ := networks.exists("select 1 from devices where user=? and device=? and keys!=''", address, device)
+		return held
+	}
+	// failed says whether a sign-out failed, as a request whose read fails
+	// does, rather than answering.
+	failed := func(out func()) (failure bool) {
+		defer func() {
+			if recover() != nil {
+				failure = true
+			}
+		}()
+		out()
+		return false
+	}
+	h := matrix_hosted_of(alice, account_hosted_get(alice, "m1"))
+	if h == nil {
+		t.Fatal("CONTROL: alice's Matrix account")
+	}
+	session := &clients_session{user: alice, h: h, device: "PHONE"}
+
+	for _, failing := range []struct {
+		what   string
+		db     *DB
+		table  string
+		device string
+		out    func()
+	}{
+		{"its tokens", users, "tokens", "PHONE", func() { clients_revoke(alice.UID, "m1", "PHONE") }},
+		{"the account's own device", encryption, "devices", "MOCHI", func() { clients_revoke(alice.UID, "m1", "MOCHI") }},
+		{"the devices signed in", users, "tokens", "PHONE", func() {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			clients_logout(c, session, true)
+		}},
+	} {
+		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		refused := failed(failing.out)
+		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		if !refused {
+			t.Errorf("THE POINT: a sign-out whose read of %s failed answered", failing.what)
+		}
+		if !keyed(failing.device) {
+			t.Errorf("THE POINT: the device %s lost its keys to a sign-out whose read of %s failed", failing.device, failing.what)
+		}
+	}
+	if signed("PHONE") != 1 {
+		t.Errorf("THE POINT: the device's sign-in is %d tokens after sign-outs whose reads failed, want 1", signed("PHONE"))
+	}
+
+	own := db_user(alice, "user")
+	defer own.close()
+	for _, failing := range []struct {
+		what  string
+		db    *DB
+		table string
+	}{
+		{"the token", users, "tokens"},
+		{"where its account is reached", networks, "actors"},
+		{"its user", users, "users"},
+		{"its account", own, "accounts"},
+		{"its account's handle", users, "handles"},
+	} {
+		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		w, answer := signin_call("POST", "/oauth/revoke", "token="+access+"&client_id="+element, nil)
+		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		if w.Code != 503 || answer["error"] != "temporarily_unavailable" || w.Header().Get("Retry-After") == "" {
+			t.Errorf("THE POINT: a revocation whose read of %s failed answered %d %v, Retry-After %q, want asked to come back", failing.what, w.Code, answer, w.Header().Get("Retry-After"))
+		}
+		if held, _ := validate(access, "Bearer", ""); held == nil {
+			t.Errorf("THE POINT: a revocation whose read of %s failed ended the token alone", failing.what)
+		}
+	}
+
+	if ended, err := clients_revoke(alice.UID, "m1", "PHONE"); !ended || err != nil || signed("PHONE") != 0 || keyed("PHONE") {
+		t.Errorf("CONTROL: signing out once the database answers again left %d tokens, keyed %v", signed("PHONE"), keyed("PHONE"))
+	}
+	if w, _ := signin_call("POST", "/oauth/revoke", "token="+access+"&client_id="+element, nil); w.Code != 200 {
+		t.Errorf("CONTROL: a revocation once the database answers again answered %d", w.Code)
+	}
+	if held, _ := validate(access, "Bearer", ""); held != nil {
+		t.Error("CONTROL: the client's sign-in outlived its revocation once the database answers again")
+	}
+	if !keyed("MOCHI") {
+		t.Error("CONTROL: Mochi's own device lost its keys")
+	}
+}
+
+// TestClientsAuthenticateSignedOut: a request whose device is signed out
+// between the reading of its token and the recording of its device is
+// refused, and neither makes the device again nor keeps a record of its
+// token's use; where another sign-in names the device by then, the device's
+// row is kept for it.
+func TestClientsAuthenticateSignedOut(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	address := "@alice:example.com"
+	networks, sessions := networks_database(), db_open("db/sessions.db")
+	listed := func(device string) bool {
+		found, _ := networks.exists("select 1 from devices where user=? and device=?", address, device)
+		return found
+	}
+	used := func(cli *mautrix.Client) bool {
+		found, _ := sessions.exists("select 1 from accesses where hash=?", token_hash(cli.AccessToken))
+		return found
+	}
+	saved := clients_authenticating
+	t.Cleanup(func() { clients_authenticating = saved })
+	// between runs a request whose device is signed out, and then out runs,
+	// as it is between the reading of its token and the recording of its
+	// device; answers the request's status and body.
+	between := func(cli *mautrix.Client, out func()) (int, map[string]any) {
+		t.Helper()
+		var once sync.Once
+		clients_authenticating = func() {
+			once.Do(func() {
+				clients_revoke(alice.UID, "m1", string(cli.DeviceID))
+				out()
+			})
+		}
+		defer func() { clients_authenticating = saved }()
+		return clients_request(t, cli, "GET", "/_matrix/client/v3/account/whoami", nil)
+	}
+
+	phone := clients_client(t, alice, "m1", address, "PHONE")
+	if !listed("PHONE") {
+		t.Fatal("CONTROL: the device is not listed once signed in")
+	}
+	status, answer := between(phone, func() {})
+	if status != 401 || answer["errcode"] != "M_UNKNOWN_TOKEN" {
+		t.Errorf("THE POINT: a request whose device was signed out as it was read answered %d %v", status, answer)
+	}
+	if listed("PHONE") {
+		t.Error("THE POINT: a request whose device was signed out as it was read made the device again")
+	}
+	if used(phone) {
+		t.Error("THE POINT: a request whose device was signed out as it was read kept a record of its token's use")
+	}
+
+	// Another sign-in names the device by then, its row not yet made.
+	laptop := clients_client(t, alice, "m1", address, "LAPTOP")
+	status, _ = between(laptop, func() {
+		db_open("db/users.db").exec("insert into tokens (hash, user, app, created, kind, account, network, device) values (?, ?, '', ?, ?, 'm1', 'matrix', 'LAPTOP')", token_hash("another"), alice.UID, now(), token_signin)
+	})
+	if status != 401 {
+		t.Errorf("THE POINT: a request whose device was signed out as it was read answered %d", status)
+	}
+	if !listed("LAPTOP") {
+		t.Error("THE POINT: the row of a device another sign-in names was taken out")
+	}
+}
+
+// TestClientsLoginDeviceHeld: a password sign-in names a device only where no
+// client's sign-in holds it: one a client holds is refused, minting nothing
+// and leaving the client's sign-in as it was, and one a password sign-in
+// holds is signed in to again. Of a client's exchange and a password sign-in
+// naming one new device at once, whichever comes first mints and the other
+// is refused.
+func TestClientsLoginDeviceHeld(t *testing.T) {
+	alice := create_signin_test_env(t)
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("h", 43)
+	// A code for the client naming a device, and its exchange.
+	coded := func(device string) string {
+		scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:" + device
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=h&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+		return code
+	}
+	exchange := func(code string) (int, map[string]any) {
+		w, answer := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+		return w.Code, answer
+	}
+	password := password_mint(alice, "m1", "matrix", "Laptop")
+	login := func(device string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/login", strings.NewReader(json_encode(map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "alice"}, "password": password, "device_id": device, "refresh_token": true})))
+		clients_login(c, "example.com")
+		var answer map[string]any
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		return w.Code, answer
+	}
+	minted := func(client string, device string) int {
+		return db_open("db/users.db").integer("select count(*) from tokens where user=? and account='m1' and kind=? and client=? and device=?", alice.UID, token_signin, client, device)
+	}
+	holders := func(device string) int {
+		return db_open("db/users.db").integer("select count(distinct client) from tokens where user=? and account='m1' and kind=? and device=?", alice.UID, token_signin, device)
+	}
+
+	code, token := exchange(coded("PHONE"))
+	if code != 200 || token["device_id"] != "PHONE" {
+		t.Fatalf("CONTROL: the client's sign-in: %d %v", code, token)
+	}
+	if code, answer := login("PHONE"); code != 403 || answer["errcode"] != "M_FORBIDDEN" {
+		t.Errorf("THE POINT: a password sign-in as the device a client holds answered %d %v", code, answer)
+	}
+	if n := minted("", "PHONE"); n != 0 {
+		t.Errorf("THE POINT: the refused password sign-in minted %d tokens", n)
+	}
+	if held, _ := validate(token["access_token"].(string), "Bearer", ""); held == nil || held.Device != "PHONE" {
+		t.Error("THE POINT: the client's sign-in ended as a password sign-in was refused its device")
+	}
+
+	if code, answer := login("LAPTOP"); code != 200 || answer["device_id"] != "LAPTOP" {
+		t.Fatalf("CONTROL: a password sign-in as a new device: %d %v", code, answer)
+	}
+	if code, answer := login("LAPTOP"); code != 200 || answer["device_id"] != "LAPTOP" {
+		t.Errorf("THE POINT: a password sign-in again as a password sign-in's device answered %d %v", code, answer)
+	}
+
+	// The client's exchange first, about to mint, and a password sign-in
+	// naming its device.
+	first := coded("TABLET")
+	var status int
+	var answer map[string]any
+	clients_minting_overlap(t, "an exchange, then a password sign-in", func() { exchange(first) }, func() { status, answer = login("TABLET") })
+	if minted(element, "TABLET") == 0 {
+		t.Fatal("CONTROL: the client's exchange minted nothing")
+	}
+	if status != 403 || answer["errcode"] != "M_FORBIDDEN" {
+		t.Errorf("THE POINT: a password sign-in overlapping a client's exchange for its device answered %d %v", status, answer)
+	}
+	if n := holders("TABLET"); n != 1 {
+		t.Errorf("THE POINT: %d clients hold the device after a password sign-in overlapped a client's exchange, want 1", n)
+	}
+
+	// A password sign-in first, about to mint, and the client's exchange
+	// naming its device.
+	second := coded("DESKTOP")
+	clients_minting_overlap(t, "a password sign-in, then an exchange", func() { status, answer = login("DESKTOP") }, func() { code, token = exchange(second) })
+	if status != 200 || answer["device_id"] != "DESKTOP" {
+		t.Fatalf("CONTROL: the password sign-in: %d %v", status, answer)
+	}
+	if code != 400 || token["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: a client's exchange overlapping a password sign-in for its device answered %d %v", code, token)
+	}
+	if n := holders("DESKTOP"); n != 1 {
+		t.Errorf("THE POINT: %d clients hold the device after a client's exchange overlapped a password sign-in, want 1", n)
+	}
+}

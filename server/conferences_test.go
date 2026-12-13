@@ -162,6 +162,75 @@ func TestXMPPRoomKept(t *testing.T) {
 	}
 }
 
+// TestXMPPRoomBelongsToItsMaker: a room of this server's belongs to the
+// account that made it, by a join or made for it as its owner, while it owns
+// it, though it is not in the room; never to one given its ownership by
+// another, unasked; and a room made before its maker was kept belongs by
+// ownership to no one, only to who is in it. The maker is kept with the
+// room, whatever a later save of it holds, and read back with it.
+func TestXMPPRoomBelongsToItsMaker(t *testing.T) {
+	create_xmpp_server_env(t)
+	made := "made@rooms.example.com"
+	c := conference_open(made, mustjid("alice@example.com/phone"))
+	if c == nil {
+		t.Fatal("CONTROL: alice's join made no room")
+	}
+	if !conference_belongs(made, "alice@example.com") {
+		t.Error("THE POINT: the room alice's join made is not hers")
+	}
+	c.locked(func() { c.affiliate("bob@example.com", "owner", "") })
+	if conference_belongs(made, "bob@example.com") {
+		t.Error("THE POINT: the room alice made is bob's, given its ownership")
+	}
+	c.locked(func() { c.affiliate("alice@example.com", "admin", "") })
+	if conference_belongs(made, "alice@example.com") {
+		t.Error("THE POINT: the room alice made and no longer owns is hers")
+	}
+	hall := "hall@rooms.example.com"
+	conference_make(hall, "Hall", mustjid("bob@example.com"))
+	if !conference_belongs(hall, "bob@example.com") {
+		t.Error("THE POINT: the room made for bob as its owner is not his")
+	}
+
+	// One made before its maker was kept, alice its owner.
+	old := "old@rooms.example.com"
+	networks_database().exec("insert into conferences (address, name, persistent, created, updated) values (?, 'Old', 1, 1, 1)", old)
+	networks_database().exec("insert into affiliations (room, address, affiliation) values (?, 'alice@example.com', 'owner')", old)
+	if conference_belongs(old, "alice@example.com") {
+		t.Error("THE POINT: a room made before its maker was kept belongs to its owner")
+	}
+	o := conference_of(old)
+	o.locked(func() {
+		o.occupants["Alice"] = &conference_occupant{nick: "Alice", bare: "alice@example.com", sessions: map[string]string{"alice@example.com/phone": ""}, role: "moderator"}
+	})
+	if !conference_belongs(old, "alice@example.com") {
+		t.Error("CONTROL: a room made before its maker was kept is not its occupant's")
+	}
+
+	// Saved again as held otherwise, and read back.
+	c.locked(func() {
+		c.config.name = "Renamed"
+		c.maker = ""
+		c.save()
+	})
+	conferences_lock.Lock()
+	delete(conferences, made)
+	conferences_lock.Unlock()
+	read := conference_of(made)
+	if read == nil {
+		t.Fatal("CONTROL: the room was not read back")
+	}
+	read.lock.Lock()
+	name, maker := read.config.name, read.maker
+	read.lock.Unlock()
+	if name != "Renamed" {
+		t.Errorf("CONTROL: the room read back as %q, want its last save", name)
+	}
+	if maker != "alice@example.com" {
+		t.Errorf("THE POINT: the room's maker read back as %q, want alice@example.com", maker)
+	}
+}
+
 // TestXMPPRoomFanoutFindsEachAccountOnce: what a room sends at once finds
 // each recipient's account once, not once a copy - a message to an account in
 // the room from five sessions, and a joiner told of everyone already in it -

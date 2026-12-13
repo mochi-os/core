@@ -1032,6 +1032,8 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_57.domains", versioning_schema(domains))
 	db_upgrade_58()
 	check("db_upgrade_58.sessions", versioning_schema(sessions))
+	db_upgrade_59()
+	check("db_upgrade_59.networks", versioning_schema(db_open("db/networks.db")))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1377,6 +1379,36 @@ func TestSchema58KeepsSessionsHosts(t *testing.T) {
 	db_create("sessions")
 	if !versioning_column(db_open("db/sessions.db"), "sessions", "host") {
 		t.Error("THE POINT: a new install's sessions have no host")
+	}
+}
+
+// TestSchema59KeepsRoomsMakers: schema 59 gives networks.db's XMPP rooms
+// their makers, the rooms held before kept with an empty maker, once however
+// often it runs; a networks.db with no rooms is given none, and a new
+// install's rooms have makers.
+func TestSchema59KeepsRoomsMakers(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table conferences (address text not null primary key, name text not null default '', description text not null default '', subject text not null default '', subjector text not null default '', persistent integer not null default 0, members integer not null default 0, public integer not null default 0, moderated integer not null default 0, open integer not null default 0, invite integer not null default 0, whois text not null default 'moderators', history integer not null default 20, locked integer not null default 0, created integer not null, updated integer not null)")
+	networks.exec("insert into conferences (address, name, created, updated) values ('club@rooms.example.com', 'Club', 1, 1)")
+	for range 2 {
+		db_upgrade_59()
+		if !versioning_column(networks, "conferences", "maker") {
+			t.Fatal("THE POINT: the rooms have no maker")
+		}
+	}
+	if row, _ := networks.row("select name, maker from conferences where address='club@rooms.example.com'"); row_string(row, "name") != "Club" || row_string(row, "maker") != "" {
+		t.Errorf("THE POINT: a room held before is %v, want it kept with maker ''", row)
+	}
+	test_bare_directory(t)
+	db_upgrade_59()
+	if versioning_has(db_open("db/networks.db"), "conferences") {
+		t.Error("a networks.db with no rooms was given them")
+	}
+	test_bare_directory(t)
+	db_create("networks")
+	if !versioning_column(db_open("db/networks.db"), "conferences", "maker") {
+		t.Error("THE POINT: a new install's rooms have no maker")
 	}
 }
 

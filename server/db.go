@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 58
+	schema_version = 59
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -2521,6 +2521,8 @@ func db_upgrade() {
 			db_upgrade_57()
 		case 58:
 			db_upgrade_58()
+		case 59:
+			db_upgrade_59()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5416,6 +5418,26 @@ func db_upgrade_58() {
 	}
 	if have, _ := sessions.exists("select 1 from pragma_table_info('sessions') where name='host'"); !have {
 		sessions.exec("alter table sessions add column host text not null default ''")
+	}
+}
+
+// db_upgrade_59 gives networks.db's XMPP rooms maker, the address that made
+// each (conference_open, conference_make), whose ownership alone makes a
+// room an account's (conference_belongs): an owner's place anyone who runs
+// the room can give. The rooms held before take an empty maker, which is no
+// one's. A networks.db with no rooms has nothing to change; db_create lays
+// the same for new installs.
+func db_upgrade_59() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='conferences'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 59: conferences table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if have, _ := networks.exists("select 1 from pragma_table_info('conferences') where name='maker'"); !have {
+		networks.exec("alter table conferences add column maker text not null default ''")
 	}
 }
 

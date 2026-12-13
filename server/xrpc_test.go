@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2194,5 +2195,158 @@ func TestAccountSetColumns(t *testing.T) {
 		if key != "home" && fmt.Sprint(after[key]) != fmt.Sprint(value) {
 			t.Errorf("THE POINT: %s changed from %v to %v", key, value, after[key])
 		}
+	}
+}
+
+// xrpc_renew drives a refresh of an old-style session by its refresh token
+// at example.com, from any goroutine: a panic in it, as a write that fails
+// raises, answers 500 as the server's recovery does.
+func xrpc_renew(refresh string) (*httptest.ResponseRecorder, map[string]any) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "https://example.com/xrpc/com.atproto.server.refreshSession", nil)
+	c.Request.Host = "example.com"
+	c.Request.Header.Set("Authorization", "Bearer "+refresh)
+	panicked := func() (failed bool) {
+		defer func() {
+			if recover() != nil {
+				failed = true
+			}
+		}()
+		atproto_route(c)
+		return false
+	}()
+	if panicked {
+		w = httptest.NewRecorder()
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+	var answer map[string]any
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	return w, answer
+}
+
+// TestXrpcRefreshRedeemedOnce: an old-style session's refresh token redeemed
+// twice at once, as an app retrying a request it took for lost does, renews
+// the session once: the redeem that ends the old session first mints, the
+// other is refused, and one session is left.
+func TestXrpcRefreshRedeemedOnce(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	_, refresh := xrpc_signin(t, alice)
+	sessions := func() int {
+		return db_open("db/users.db").integer("select count(*) from tokens where user=? and account='b1' and kind=? and network='bluesky'", alice.UID, token_signin)
+	}
+	if n := sessions(); n != 1 {
+		t.Fatalf("CONTROL: %d sessions after signing in", n)
+	}
+	// Each redeem waits, once past its reading of the session, for the other
+	// to be past its own.
+	saved := xrpc_refreshing
+	t.Cleanup(func() { xrpc_refreshing = saved })
+	var lock sync.Mutex
+	arrived := 0
+	both := make(chan struct{})
+	xrpc_refreshing = func() {
+		lock.Lock()
+		arrived++
+		if arrived == 2 {
+			close(both)
+		}
+		lock.Unlock()
+		select {
+		case <-both:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	statuses := make(chan int, 2)
+	for range 2 {
+		go func() {
+			w, _ := xrpc_renew(refresh)
+			statuses <- w.Code
+		}()
+	}
+	var answered []int
+	for range 2 {
+		select {
+		case status := <-statuses:
+			answered = append(answered, status)
+		case <-time.After(20 * time.Second):
+			t.Fatal("CONTROL: a redeem did not end")
+		}
+	}
+	lock.Lock()
+	reached := arrived
+	lock.Unlock()
+	if reached != 2 {
+		t.Fatalf("CONTROL: %d redeems reached the ending of the session, want 2", reached)
+	}
+	slices.Sort(answered)
+	if !slices.Equal(answered, []int{http.StatusOK, http.StatusBadRequest}) {
+		t.Errorf("THE POINT: a refresh token redeemed twice at once answered %v, want one renewal and one refusal", answered)
+	}
+	if n := sessions(); n != 1 {
+		t.Errorf("THE POINT: %d sessions after a refresh token was redeemed twice at once, want 1", n)
+	}
+}
+
+// TestXrpcRefreshFailed: a refresh of an old-style session whose read of the
+// refresh token, of where its account is reached, of its user, of its account
+// or of when it was last used fails in the database, or whose ending of the
+// old session fails, as a write held up past its busy timeout does, is asked
+// to come back rather than told its session has expired: the session is
+// kept, and the next refresh renews it. A refresh token that is not there is
+// refused as before.
+func TestXrpcRefreshFailed(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	access, refresh := xrpc_signin(t, alice)
+	users, networks, sessions, own := db_open("db/users.db"), networks_database(), db_open("db/sessions.db"), db_user(alice, "user")
+	defer own.close()
+	// Made longer ago than a refresh token lasts unused, and used since, so a
+	// rest judged from when it was made ends it.
+	users.exec("update tokens set created=? where refresh=?", now()-xrpc_refresh_lifetime-86400, token_hash(refresh))
+	kept := func() bool {
+		found, _ := users.exists("select 1 from tokens where refresh=? and kind=?", token_hash(refresh), token_signin)
+		return found
+	}
+	asked := func(what string, w *httptest.ResponseRecorder, answer map[string]any) {
+		t.Helper()
+		if w.Code != http.StatusServiceUnavailable || answer["error"] != "NotEnoughResources" || w.Header().Get("Retry-After") == "" {
+			t.Errorf("THE POINT: a refresh whose %s failed answered %d %v, Retry-After %q, want asked to come back", what, w.Code, answer, w.Header().Get("Retry-After"))
+		}
+		if !kept() {
+			t.Errorf("THE POINT: the session is gone after a refresh whose %s failed", what)
+		}
+		if w, _ := xrpc_call(t, "GET", "com.atproto.server.getSession", access, nil, nil); w.Code != http.StatusOK {
+			t.Errorf("THE POINT: the session's access token after a refresh whose %s failed = %d", what, w.Code)
+		}
+	}
+	// Each read fails as one of a table it cannot find does, the table put
+	// back once the refresh has been asked.
+	for _, failing := range []struct {
+		what  string
+		db    *DB
+		table string
+	}{
+		{"read of the refresh token", users, "tokens"},
+		{"read of where the account is reached", networks, "actors"},
+		{"read of the user", users, "users"},
+		{"read of the account", own, "accounts"},
+		{"read of when it was last used", sessions, "accesses"},
+	} {
+		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		w, answer := xrpc_renew(refresh)
+		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		asked(failing.what, w, answer)
+	}
+	users.exec("create trigger busy before delete on tokens begin select raise(abort, 'database is locked'); end")
+	t.Cleanup(func() { users.exec("drop trigger if exists busy") })
+	w, answer := xrpc_renew(refresh)
+	asked("ending of the session", w, answer)
+	users.exec("drop trigger busy")
+
+	if w, answer := xrpc_renew("mochi-" + uid()); w.Code != http.StatusBadRequest || answer["error"] != "ExpiredToken" {
+		t.Errorf("CONTROL: a refresh token that is not there answered %d %v", w.Code, answer)
+	}
+	if w, answer := xrpc_renew(refresh); w.Code != http.StatusOK || answer["refreshJwt"] == nil {
+		t.Errorf("THE POINT: a refresh once the database answers again: %d %v", w.Code, answer)
 	}
 }

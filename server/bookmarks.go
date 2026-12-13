@@ -36,12 +36,12 @@ const (
 	xmpp_pep_size  = 65536
 )
 
-// xmpp_pep_private are the nodes the account alone reads, whatever access
-// they were made or set with (xmpp_node_access), and that keep as many items
-// as any node may, unless a publish asks otherwise, as their specifications
-// have them: its bookmarks, as XEP-0402 keeps them and as XEP-0048 keeps them
-// through PEP (XEP-0223), and what it has displayed of each conversation
-// (XEP-0490), an item for each room or conversation.
+// xmpp_pep_private are the nodes the account alone reads, and that keep as
+// many items as any node may, whatever access and number of items they were
+// made or set with (xmpp_node_access, xmpp_node_maximum), as their
+// specifications have them: its bookmarks, as XEP-0402 keeps them and as
+// XEP-0048 keeps them through PEP (XEP-0223), and what it has displayed of
+// each conversation (XEP-0490), an item for each room or conversation.
 var xmpp_pep_private = []string{xmpp_ns_bookmarks, "storage:bookmarks", "urn:xmpp:mds:displayed:0"}
 
 // An xmpp_node is how a node is set up: who may read it, and how many items
@@ -76,6 +76,19 @@ func xmpp_node_access(node string, config *xmpp_node_config) string {
 	return config.access
 }
 
+// xmpp_node_maximum is how many items a node of the account's keeps as its
+// configuration has it. A node kept private (xmpp_pep_private) keeps as many
+// as any node may whatever its configuration says - one made before such
+// nodes kept that many by default, which keeps one, or set otherwise by a
+// publish or a configuring - as one that keeps fewer loses the account's
+// other bookmarks with each publish.
+func xmpp_node_maximum(node string, config *xmpp_node_config) int {
+	if slices.Contains(xmpp_pep_private, node) {
+		return xmpp_pep_items
+	}
+	return config.maximum
+}
+
 // xmpp_pep_options reads what a publish asks of its node: who may read it
 // and how many items it keeps.
 func xmpp_pep_options(fields map[string]string, config *xmpp_node_config) {
@@ -93,7 +106,8 @@ func xmpp_pep_options(fields map[string]string, config *xmpp_node_config) {
 // options given, and tells the account's clients. A node made with no
 // options asked for is read by the account's contacts and keeps one item,
 // unless it is one the account alone reads, which keeps as many as any node
-// may (xmpp_pep_private). Only the newest items the node keeps stay.
+// may (xmpp_pep_private). Only the newest items the node keeps stay
+// (xmpp_node_maximum).
 func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string, fields map[string]string) {
 	config := xmpp_node_of(a, node)
 	db := db_user(a.user, "networks")
@@ -110,7 +124,7 @@ func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string,
 		db.exec("update nodes set access=?, maximum=? where account=? and node=?", config.access, config.maximum, a.id, node)
 	}
 	db.exec("insert into items (account, node, item, payload, updated) values (?, ?, ?, ?, ?) on conflict(account, node, item) do update set payload=excluded.payload, updated=excluded.updated", a.id, node, item, payload, now())
-	db.exec("delete from items where account=? and node=? and rowid not in (select rowid from items where account=? and node=? order by updated desc, rowid desc limit ?)", a.id, node, a.id, node, config.maximum)
+	db.exec("delete from items where account=? and node=? and rowid not in (select rowid from items where account=? and node=? order by updated desc, rowid desc limit ?)", a.id, node, a.id, node, xmpp_node_maximum(node, config))
 	inner := `<items node="` + xmpp_escape(node) + `"><item id="` + xmpp_escape(item) + `">` + payload + `</item></items>`
 	xmpp_pep_notify(a, inner)
 	xmpp_pep_tell(a, node, config, inner)
@@ -303,7 +317,7 @@ func xmpp_pep_iq(a *xmpp_account, s *xmpp_stanza) *xmpp_stanza {
 			return xmpp_failure(s, "item-not-found", "cancel", "")
 		}
 		if kind == "get" {
-			maximum := strconv.Itoa(config.maximum)
+			maximum := strconv.Itoa(xmpp_node_maximum(c.Node, config))
 			return xmpp_result(s, `<pubsub xmlns="`+xmpp_ns_pubsub_owner+`"><configure node="`+xmpp_escape(c.Node)+`"><x xmlns="`+xmpp_ns_forms+`" type="form"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var="pubsub#access_model" type="list-single"><value>`+xmpp_node_access(c.Node, config)+`</value></field><field var="pubsub#max_items" type="text-single"><value>`+maximum+`</value></field></x></configure></pubsub>`)
 		}
 		fields := map[string]string{}

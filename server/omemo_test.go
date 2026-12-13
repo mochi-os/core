@@ -441,6 +441,35 @@ func TestOmemoRoom(t *testing.T) {
 	}
 }
 
+// TestOmemoFileUploadedForgotten: the key of a file uploaded encrypted by an
+// account that went as it was uploaded is not kept, bound to no message, for
+// a message that will never be sent.
+func TestOmemoFileUploadedForgotten(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.both()
+	omemo_published(t, env.alice, "x1")
+	omemo_published(t, env.bob, "x2")
+	key := env.bob.UID + "|x2"
+	encryption_lock.Lock()
+	encryption_forgotten[key] = true
+	encryption_lock.Unlock()
+	t.Cleanup(func() {
+		encryption_lock.Lock()
+		delete(encryption_forgotten, key)
+		encryption_lock.Unlock()
+	})
+	fn := sl.NewBuiltin("test", nil)
+	uploaded := decoded(t)(api_account_upload(linked_thread(env.bob), fn, sl.Tuple{sl.String("x2"), sl.Bytes("a picture"), sl.String("image/png")}, []sl.Tuple{{sl.String("name"), sl.String("p.png")}, {sl.String("conversation"), sl.String("xmpp:alice@example.com")}}))
+	row, _ := networks_database().row("select id from uploads where user='u-bob' order by created desc limit 1")
+	stored, _ := os.ReadFile(media_path(env.bob, row_string(row, "id")))
+	if uploaded["url"] == nil || len(stored) == 0 || bytes.Contains(stored, []byte("a picture")) {
+		t.Fatalf("CONTROL: the file uploaded encrypted: %v %q", uploaded, stored)
+	}
+	if kept, _ := encryption_database(env.bob).exists("select 1 from files where account='x2'"); kept {
+		t.Error("THE POINT: the key of a file uploaded by an account that went as it was uploaded is kept")
+	}
+}
+
 // TestOmemoFilesHosted: a file for an encrypted conversation is uploaded
 // encrypted and shared by its aesgcm address inside the encrypted message;
 // the other side's apps are given its https address, whose key their device

@@ -1990,11 +1990,16 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	}
 	// A hosted account's followers are told it is gone, and its id answers
 	// gone from now on (activitypub.go); a Bluesky account's identity is
-	// tombstoned and its repository dropped (atproto.go).
+	// tombstoned and its repository dropped (atproto.go). It is removed once,
+	// though a release of its name removes it meanwhile (account_hosted_end):
+	// one being removed by another is refused as being removed, and one gone
+	// by the time it is claimed answers as no such account.
 	if account_hosted_flag(row) {
-		if err := account_hosted_gone(user, row); err != nil {
+		removed, err := account_hosted_end(user, id, nil)
+		if err != nil {
 			return sl_error(fn, "%v", account_unremoved(user, id, err))
 		}
+		return sl.Bool(removed), nil
 	}
 	// Its encryption device goes with it (encryption.go).
 	if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {

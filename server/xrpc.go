@@ -464,39 +464,86 @@ func xrpc_create_session(c *gin.Context) {
 	c.JSON(http.StatusOK, answer)
 }
 
+// xrpc_refreshing runs as a refresh of an old-style session is about to end
+// the session it renews; tests overlap refreshes there.
+var xrpc_refreshing = func() {}
+
 // xrpc_refresh_session renews an old-style session by its refresh token:
 // the old tokens end. An account taken down renews none, and its sessions
 // wait for it to be restored; so do a quiet user's, closing, being restored
 // or suspended, refused as one never given, until they are not quiet. The
 // refresh token lasts so long unused (token_idle), the time a suspension
-// holds it not counted (tokens_restart).
+// holds it not counted (tokens_restart). Of two redeems of one refresh token
+// at once, only the one that ended the old session mints (signin_spend). A
+// read or an ending that fails in the database keeps the session and asks
+// the app to come back (signin_busy), rather than telling it the session is
+// gone.
 func xrpc_refresh_session(c *gin.Context) {
+	busy := func() {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		xrpc_fail(c, http.StatusServiceUnavailable, "NotEnoughResources", "The session could not be renewed now")
+	}
 	_, raw := xrpc_bearer(c)
-	// A session of an account reached elsewhere is refused as one never
-	// given, and not ended (signin_token_arrived).
-	var t Token
-	if raw == "" || !db_open("db/users.db").scan(&t, "select hash, user, name, account, created, password from tokens where refresh=? and kind=? and network='bluesky' and client=''", token_hash(raw), token_signin) || !signin_token_arrived(c, t.User, t.Account) {
+	if raw == "" {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
-	// user_by_uid answers no one for a suspended user, who is kept as a
-	// user gone is not.
-	user := user_by_uid(t.User)
-	if user_quiet(user) || user == nil && user_suspended(t.User) {
+	t, err := signin_token_find("select hash, user, name, account, created, password from tokens where refresh=? and kind=? and network='bluesky' and client=''", token_hash(raw), token_signin)
+	if err != nil {
+		busy()
+		return
+	}
+	// A session of an account reached elsewhere is refused as one never
+	// given, and not ended (signin_token_arrived).
+	arrived := false
+	if t != nil {
+		if arrived, err = signin_token_arrived_read(c, t.User, t.Account); err != nil {
+			busy()
+			return
+		}
+	}
+	if !arrived {
+		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
+		return
+	}
+	// A suspended user is kept as a user gone is not.
+	user, err := signin_user(t.User)
+	if err != nil {
+		busy()
+		return
+	}
+	if user_quiet(user) || user != nil && user.Suspended {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}
 	var row map[string]any
 	if user != nil {
-		row = account_hosted_get(user, t.Account)
+		if row, err = account_hosted_read(user, t.Account); err != nil {
+			busy()
+			return
+		}
 	}
 	if row != nil && atproto_down(row) {
 		xrpc_fail(c, http.StatusUnauthorized, "AccountTakedown", "The account has been taken down")
 		return
 	}
-	idle := token_idle(t.Hash, t.Created)
-	token_delete(t.Hash)
+	idle, err := token_idle(t.Hash, t.Created)
+	if err != nil {
+		busy()
+		return
+	}
 	if row == nil || idle > xrpc_refresh_lifetime {
+		token_delete(t.Hash)
+		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
+		return
+	}
+	xrpc_refreshing()
+	spent, err := signin_spend(t.Hash)
+	if err != nil {
+		busy()
+		return
+	}
+	if !spent {
 		xrpc_fail(c, http.StatusBadRequest, "ExpiredToken", "Token has expired")
 		return
 	}

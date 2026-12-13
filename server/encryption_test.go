@@ -2256,3 +2256,285 @@ func TestEncryptionOpenedTogether(t *testing.T) {
 		t.Errorf("THE POINT: one device made in the key store: %v", made["n"])
 	}
 }
+
+// TestEncryptionVerificationsToldAgain: a change to a verification the apps
+// did not take - a call to them that failed, its user closing their account -
+// is kept, and told as the events that waited for their keys are read again
+// (retry), or with the next change: each verification's latest change, in
+// the order they came.
+func TestEncryptionVerificationsToldAgain(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var lock sync.Mutex
+	refusing := true
+	var refused int
+	var told []string
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+		lock.Lock()
+		defer lock.Unlock()
+		var changes []string
+		for _, e := range events {
+			if e["kind"] == "verification" && account == "m1" && network == "matrix" {
+				changes = append(changes, fmt.Sprint(e["flow"], " ", e["phase"]))
+			}
+		}
+		if len(changes) == 0 {
+			return true
+		}
+		if refusing {
+			refused++
+			return false
+		}
+		told = append(told, changes...)
+		return true
+	}
+	refuse := func(on bool) {
+		lock.Lock()
+		defer lock.Unlock()
+		refusing = on
+	}
+	heard := func() ([]string, int) {
+		lock.Lock()
+		defer lock.Unlock()
+		return slices.Clone(told), refused
+	}
+	d := &encryption_matrix{user: alice, account: "m1"}
+
+	d.verification("f1", func(v *encryption_verification) { v.Phase = "requested" })
+	d.verification("f1", func(v *encryption_verification) { v.Phase = "ready" })
+	encryption_settle()
+	if changes, n := heard(); len(changes) != 0 || n == 0 {
+		t.Fatalf("CONTROL: the changes the apps did not take: told %v, refused %d times", changes, n)
+	}
+	refuse(false)
+	d.retry()
+	encryption_settle()
+	if changes, _ := heard(); !slices.Equal(changes, []string{"f1 ready"}) {
+		t.Errorf("THE POINT: the changes the apps did not take, told as the events that waited were read again: %v, want the latest", changes)
+	}
+
+	refuse(true)
+	d.verification("f2", func(v *encryption_verification) { v.Phase = "requested" })
+	encryption_settle()
+	refuse(false)
+	d.verification("f3", func(v *encryption_verification) { v.Phase = "requested" })
+	encryption_settle()
+	if changes, _ := heard(); !slices.Equal(changes, []string{"f1 ready", "f2 requested", "f3 requested"}) {
+		t.Errorf("THE POINT: a change the apps did not take, told with the next: %v", changes)
+	}
+}
+
+// TestEncryptionWaitForgotten: an account that goes as one of its encrypted
+// events comes to wait for its key, or as what its closed device missed is
+// kept - a session or a reading outliving the account's going - keeps
+// neither: its rows went with it, and what was kept as they went goes too,
+// rather than wait for ever for a device that never opens again.
+func TestEncryptionWaitForgotten(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db := encryption_database(alice)
+	saved := encryption_keeping
+	t.Cleanup(func() { encryption_keeping = saved })
+	var placed atomic.Int32
+	encryption_keeping = func(user *User, account string) {
+		placed.Add(1)
+		row, _ := db_user(user, "user").row("select * from accounts where id=?", account)
+		if row == nil {
+			row = map[string]any{"id": account}
+		}
+		encryption_forget(user, row)
+	}
+	e := matrix_event{ID: "$late", Type: "m.room.encrypted", Sender: "@stranger:remote.example", Content: map[string]any{"algorithm": "m.megolm.v1.aes-sha2", "sender_key": "key", "device_id": "STRANGER", "session_id": "s1", "ciphertext": "text"}}
+	encryption_wait(alice, "m1", "!room:example.com", &e)
+	if placed.Load() != 1 || !encryption_gone_of(alice.UID+"|m1") {
+		t.Fatalf("CONTROL: the account's going placed %d times, gone %v", placed.Load(), encryption_gone_of(alice.UID+"|m1"))
+	}
+	if kept, _ := db.exists("select 1 from pending where account='m1'"); kept {
+		t.Error("THE POINT: an event of an account that went as it came to wait is kept")
+	}
+
+	encryption_miss(alice, "m4", []byte(`{"to_device":{"events":[{"type":"m.dummy","content":{}}]},"device_lists":{"changed":["@root:example.com"]}}`))
+	if placed.Load() != 2 || !encryption_gone_of(alice.UID+"|m4") {
+		t.Fatalf("CONTROL: the account's going placed %d times, gone %v", placed.Load(), encryption_gone_of(alice.UID+"|m4"))
+	}
+	if kept, _ := db.exists("select 1 from backlog where account='m4'"); kept {
+		t.Error("THE POINT: what the closed device of an account that went as it was kept missed is kept")
+	}
+}
+
+// TestEncryptionKeptForgotten: an account that goes as a room it found
+// encrypted is kept, as a key of a file a message carried is, or as the key
+// of a file uploaded is bound to the message sent - a sync or a send
+// outliving the account's going - keeps none of them.
+func TestEncryptionKeptForgotten(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db := encryption_database(alice)
+	saved := encryption_keeping
+	t.Cleanup(func() { encryption_keeping = saved })
+	encryption_keeping = func(user *User, account string) {
+		encryption_forget(user, map[string]any{"id": account})
+		// The upload's key, kept as the account went, unbound until its
+		// message is sent.
+		if account == "m7" {
+			db.exec("insert into files (account, url, event, file, created) values ('m7', 'mxc://example.com/upload', ?, '{}', 1)", encryption_unsent)
+		}
+	}
+	encryption_record(alice, "m5", "!room:example.com", &event.EncryptionEventContent{Algorithm: id.AlgorithmMegolmV1})
+	encryption_remember(alice, "m6", "$message", "mxc://example.com/file", map[string]any{"key": "k"})
+	encryption_bound(alice, "m7", "mxc://example.com/upload", "$sent")
+	for _, account := range []string{"m5", "m6", "m7"} {
+		if !encryption_gone_of(alice.UID + "|" + account) {
+			t.Fatalf("CONTROL: account %s not gone as it was kept", account)
+		}
+	}
+	if kept, _ := db.exists("select 1 from rooms where account='m5'"); kept {
+		t.Error("THE POINT: a room found encrypted by an account that went as it was kept is kept")
+	}
+	if kept, _ := db.exists("select 1 from files where account='m6'"); kept {
+		t.Error("THE POINT: the key of a file a message carried, of an account that went as it was kept, is kept")
+	}
+	if kept, _ := db.exists("select 1 from files where account='m7'"); kept {
+		t.Error("THE POINT: the key of a file uploaded, of an account that went as it was bound to its message, is kept")
+	}
+}
+
+// TestEncryptionWaitKeepsItsTime: an event that comes to wait again for its
+// key - read again as a key came, one from later in its session - keeps the
+// time it first came to wait, and goes once its thirty days from then are
+// up, rather than wait thirty days more.
+func TestEncryptionWaitKeepsItsTime(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db := encryption_database(alice)
+	room := "!room:example.com"
+	created := func(e matrix_event) int64 {
+		row, _ := db.row("select created from pending where account='m1' and id=?", e.ID)
+		if row == nil {
+			return -1
+		}
+		return row_int(row, "created")
+	}
+	made := func(identifier string) matrix_event {
+		return matrix_event{ID: identifier, Type: "m.room.encrypted", Sender: "@stranger:remote.example", Content: map[string]any{"algorithm": "m.megolm.v1.aes-sha2", "sender_key": "key", "device_id": "STRANGER", "session_id": "s1", "ciphertext": "text"}}
+	}
+	past, within := made("$past"), made("$within")
+	for e, when := range map[string]int64{past.ID: now() - 31*86400, within.ID: now() - 29*86400} {
+		event := made(e)
+		db.exec("insert into pending (account, room, session, id, event, created) values ('m1', ?, 's1', ?, ?, ?)", room, e, json_encode(event), when)
+	}
+	first := created(within)
+	encryption_wait(alice, "m1", room, &past)
+	if n := created(past); n != -1 {
+		t.Errorf("THE POINT: an event past its thirty days waits again from %d", n)
+	}
+	encryption_wait(alice, "m1", room, &within)
+	if n := created(within); n != first {
+		t.Errorf("CONTROL: an event within its thirty days waits again from %d, want %d as it first waited", n, first)
+	}
+}
+
+// TestEncryptionRereadKeepsItsTime: a reading of an event that waited, its
+// key still not come, leaves it waiting as it was, from the time it first
+// waited: should it go as it is read, its days up, it is not kept again. One
+// past its thirty days, its key held, is not read again as a key comes, and
+// the next reading of every event lets it go unread (retry).
+func TestEncryptionRereadKeepsItsTime(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	// Root's device is not told the key came, which waits on its way.
+	encryption_database(root).exec("delete from devices where account='m2'")
+	members, _ := ad.rooms.GetRoomJoinedOrInvitedMembers(ctx, id.RoomID(room))
+	if err := ad.machine.ShareGroupSession(ctx, id.RoomID(room), members); err != nil {
+		t.Fatal(err)
+	}
+	db := networks_database()
+	held, _ := db.rows("select * from messages where user='@root:example.com' and device=?", rd.device)
+	if len(held) == 0 {
+		t.Fatal("no room key on its way to root's device")
+	}
+	db.exec("delete from messages where user='@root:example.com' and device=?", rd.device)
+	sent := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Late"}, "chat|p1")
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
+	store := encryption_database(root)
+	kept, _ := store.row("select * from pending where account='m2' and id=?", sent["id"])
+	if kept == nil {
+		t.Fatal("CONTROL: the message does not wait for its key")
+	}
+	session := id.SessionID(row_string(kept, "session"))
+	created := func() int64 {
+		row, _ := store.row("select created from pending where account='m2' and id=?", sent["id"])
+		if row == nil {
+			return -1
+		}
+		return row_int(row, "created")
+	}
+	told := func() int {
+		log.lock.Lock()
+		defer log.lock.Unlock()
+		n := 0
+		for _, e := range log.events {
+			if e["kind"] == "decrypted" && e["account"] == "m2" && e["id"] == sent["id"] {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Read again, its key not come, as its days end: the row goes as an event
+	// is kept, were the event kept again.
+	encryption_settle()
+	old := now() - 29*86400
+	store.exec("update pending set created=? where account='m2' and id=?", old, sent["id"])
+	keeping := encryption_keeping
+	t.Cleanup(func() { encryption_keeping = keeping })
+	encryption_keeping = func(user *User, account string) {
+		if account == "m2" {
+			store.exec("delete from pending where account='m2'")
+		}
+	}
+	rd.reread(id.RoomID(room), session)
+	encryption_keeping = keeping
+	if n := created(); n != old {
+		t.Errorf("THE POINT: the message read again, its key not come, waits from %d, want %d as it first waited", n, old)
+	}
+
+	// The key comes and the apps do not take the message, which waits on,
+	// its key held.
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var refused atomic.Int32
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+		for _, e := range events {
+			if e["kind"] == "decrypted" && account == "m2" && e["id"] == sent["id"] {
+				refused.Add(1)
+				return false
+			}
+		}
+		return saved(user, account, network, events)
+	}
+	for _, row := range held {
+		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
+	}
+	store.exec("insert or replace into pending (account, room, session, id, event, created) values (?, ?, ?, ?, ?, ?)", kept["account"], kept["room"], kept["session"], kept["id"], kept["event"], old)
+	store.exec("insert into devices (account, device, created) values ('m2', ?, 1)", rd.device)
+	encryption_delivered("@root:example.com", rd.device)
+	wait(t, "CONTROL: the message read once its key came", func() bool { return refused.Load() > 0 })
+	encryption_settle()
+	if created() != old || told() != 0 {
+		t.Fatalf("CONTROL: the message the apps did not take: waits from %d, told %d", created(), told())
+	}
+
+	// Its thirty days are up: a key coming reads it no more, and the next
+	// reading of every event lets it go.
+	linked_inbound = saved
+	store.exec("update pending set created=? where account='m2' and id=?", now()-31*86400, sent["id"])
+	rd.reread(id.RoomID(room), session)
+	encryption_settle()
+	if n := told(); n != 0 {
+		t.Errorf("THE POINT: the message past its thirty days read again and told %d times", n)
+	}
+	rd.retry()
+	encryption_settle()
+	if n, m := created(), told(); n != -1 || m != 0 {
+		t.Errorf("THE POINT: the message past its thirty days not let go unread: waits from %d, told %d", n, m)
+	}
+}

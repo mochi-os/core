@@ -330,7 +330,8 @@ func handle_releasing(domain string, name string) bool {
 // (an account made at the Bluesky directory). Taken after the user's own lock
 // where both are held (handle_reserve, handle_give, and account_hosted_lock
 // where an account is made), and after an identity's hold (plc_hold) where a
-// restore's move reserves or releases a name (restore_moving); alone by a
+// restore's move reserves or releases a name, or puts the account on it
+// (restore_moving, restore_onto); alone by a
 // release and a deleted user's purge, which let it go before removing the
 // accounts on their names, marking the name as being freed meanwhile
 // (handle_free, handle_releasing); and never two at once, so no two
@@ -474,7 +475,12 @@ var handle_vacating = func() {}
 // name only once no mark stands, and leaves this one's mark for this one to
 // remove. An account that could not be removed, or that is found on its name
 // again once removed, keeps every name, to be freed again, and says why in
-// its user's language (account_unremoved).
+// its user's language (account_unremoved). So does one another removal is
+// removing now - a release or purge beside this one, or mochi.account.remove
+// - which removes each account once (account_hosted_end): this freeing
+// neither waits for that removal nor removes the account again, and, the
+// name still carrying it, frees nothing; it ends refused as being removed
+// (errors.account_removing), to be asked again once that removal has ended.
 func handle_free(domain string, name string, read func(db *DB) ([]handle, bool, error), free func(db *DB) error) error {
 	freer := &handle_freer{name: domain + "/" + name}
 	marked := false

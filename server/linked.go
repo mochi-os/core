@@ -1827,9 +1827,11 @@ func api_account_upload(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	kept := func(result map[string]any) map[string]any {
 		if sealed != nil {
 			// Bound to no event until the message naming it is sent
-			// (encryption_bound).
+			// (encryption_bound). One kept for an account that went as
+			// the file was uploaded goes (encryption_strays).
 			if address, _ := result["url"].(string); address != "" {
 				encryption_database(user).exec("insert or replace into files (account, url, event, file, created) values (?, ?, ?, ?, ?)", account, address, encryption_unsent, json_encode(sealed), now())
+				encryption_strays(user, account, "files")
 			}
 			result["type"], result["size"] = given, len(plain)
 		}

@@ -677,7 +677,7 @@ func TestXMPPRoomSeen(t *testing.T) {
 	if seen := as_int64(xmpp_rooms(c.l)[room]["seen"]); seen > now() {
 		t.Errorf("THE POINT: a time kept from the future gives way: %d", seen)
 	}
-	c.join(context.Background(), room, "alice", now()+86400*365*70)
+	c.join(context.Background(), room, "alice", now()+86400*365*70, false)
 	joins := fake.heard(`to="club@rooms.example.org/alice"`, "<history ")
 	if len(joins) == 0 || strings.Contains(joins[0], "2096") || strings.Contains(joins[0], "2095") || !strings.Contains(joins[0], time.Now().UTC().Format("2006-01-02")) {
 		t.Errorf("THE POINT: the room's history asked for since no later than now: %v", joins)

@@ -216,20 +216,32 @@ func network_address(network string, name string, domain string) string {
 // data and the identifier column, and either may name another's address.
 // Empty for a row on no handle its user holds.
 func hosted_address(user *User, row map[string]any) string {
+	address, _ := hosted_address_read(user, row)
+	return address
+}
+
+// hosted_address_read is hosted_address answering a failed read of the
+// registry as its error, for a caller that must not take the read for a
+// handle gone: an ending that would otherwise end less than it was asked to.
+func hosted_address_read(user *User, row map[string]any) (string, error) {
 	if user == nil {
-		return ""
+		return "", nil
 	}
 	data := account_data(row)
 	name, _ := data["handle"].(string)
 	domain, _ := data["domain"].(string)
 	if name == "" || domain == "" {
-		return ""
+		return "", nil
 	}
-	h := handle_lookup(domain, name)
-	if h == nil || h.User != user.UID || h.Kind != "handle" {
-		return ""
+	h, err := db_open("db/users.db").row("select user, kind, name, domain from handles where domain=? and name=?", strings.ToLower(domain), handle_normalise(name))
+	if err != nil {
+		warn("Handle %q on %q not read: %v", name, domain, err)
+		return "", err
 	}
-	return network_address(row_string(row, "type"), h.Name, h.Domain)
+	if h == nil || row_string(h, "user") != user.UID || row_string(h, "kind") != "handle" {
+		return "", nil
+	}
+	return network_address(row_string(row, "type"), row_string(h, "name"), row_string(h, "domain")), nil
 }
 
 // hosted_identifier is the address a user's account is shown and known by:
@@ -477,28 +489,100 @@ func account_network_get(user *User, id string) map[string]any {
 }
 
 // accounts_hosted_remove deletes a user's hosted accounts on a handle, on
-// every network: the handle is being released or freed. The error is an
-// account whose network could not be told it is gone (account_hosted_gone),
-// which stays, with those after it.
+// every network: the handle is being released or freed. Each is removed as
+// account_hosted_end removes it, once whatever else removes it meanwhile,
+// and only while it is still on the handle. The error is an account whose
+// network could not be told it is gone (account_hosted_gone), or that another
+// removal is removing now (errors.account_removing), which stays, with those
+// after it.
 func accounts_hosted_remove(user *User, domain string, name string) error {
-	db := db_user(user, "user")
-	defer db.close()
+	on := func(row map[string]any) bool {
+		data := account_data(row)
+		return data["domain"] == domain && data["handle"] == name
+	}
 	for _, row := range accounts_hosted(user, "") {
-		data, _ := row["data"].(map[string]any)
-		if data["domain"] == domain && data["handle"] == name {
-			id, _ := row["id"].(string)
-			if err := account_hosted_gone(user, row); err != nil {
-				return err
-			}
-			if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {
-				encryption_forget(user, row)
-			}
-			keypairs_delete(db, id)
-			db.row_remove(reg_accounts, map[string]any{"id": id})
-			account_removed(user, id)
+		if !on(row) {
+			continue
+		}
+		if _, err := account_hosted_end(user, row_string(row, "id"), on); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// account_removals are the hosted accounts being removed now, each by user
+// and account (account_hosted_claim), under account_removals_lock.
+var (
+	account_removals      = map[string]bool{}
+	account_removals_lock sync.Mutex
+)
+
+// account_hosted_claim claims a hosted account's removal for the caller,
+// answering the claim's release, or false where another removal holds it
+// now. The caller never waits for another's claim: removing an account may
+// call an app that removes accounts in turn, on the same goroutine
+// (account_removed).
+func account_hosted_claim(user *User, id string) (func(), bool) {
+	key := user.UID + "/" + id
+	account_removals_lock.Lock()
+	defer account_removals_lock.Unlock()
+	if account_removals[key] {
+		return nil, false
+	}
+	account_removals[key] = true
+	return func() {
+		account_removals_lock.Lock()
+		delete(account_removals, key)
+		account_removals_lock.Unlock()
+	}, true
+}
+
+// account_hosted_claiming runs between a removal's listing of a hosted account
+// and its claim (account_hosted_end, user_account_gone); tests end or move
+// the account there.
+var account_hosted_claiming = func(user *User, id string) {}
+
+// account_hosted_end removes a user's hosted account by its id: its network
+// is told it is gone (account_hosted_gone), its encryption device, keys and
+// row go, and the notifications app is told (account_removed). It is
+// removed once, whatever else removes it meanwhile - a release of its name,
+// another beside it, a purge, mochi.account.remove: the removal claims it
+// (account_hosted_claim) and reads it again under the claim, and one that
+// finds it claimed leaves it to the removal under way, refused as being
+// removed (errors.account_removing), and one that finds it gone, or no longer
+// as on says it must be, leaves it alone. Answers whether it removed the
+// account; the error is one whose network could not be told, or that could
+// not be read, which is left as it was. The claim goes as the removal ends,
+// whatever ends it, before the notifications app is told.
+func account_hosted_end(user *User, id string, on func(map[string]any) bool) (bool, error) {
+	account_hosted_claiming(user, id)
+	removed, err := func() (bool, error) {
+		release, claimed := account_hosted_claim(user, id)
+		if !claimed {
+			return false, refuse(http.StatusConflict, "errors.account_removing", nil)
+		}
+		defer release()
+		row, err := account_hosted_read(user, id)
+		if err != nil || row == nil || (on != nil && !on(row)) {
+			return false, err
+		}
+		if err := account_hosted_gone(user, row); err != nil {
+			return false, err
+		}
+		if ptype := row_string(row, "type"); ptype == "matrix" || ptype == "xmpp" {
+			encryption_forget(user, row)
+		}
+		db := db_user(user, "user")
+		defer db.close()
+		keypairs_delete(db, id)
+		db.row_remove(reg_accounts, map[string]any{"id": id})
+		return true, nil
+	}()
+	if removed {
+		account_removed(user, id)
+	}
+	return removed, err
 }
 
 // account_unremoved is why a hosted account could not be removed, as its user
@@ -514,6 +598,10 @@ func account_unremoved(user *User, id string, err error) error {
 	return refuse(http.StatusInternalServerError, "errors.account_unreadable", nil)
 }
 
+// account_hosted_going runs as a hosted account's network is about to be told
+// it is gone (account_hosted_gone); tests count and hold the tellings there.
+var account_hosted_going = func(user *User, id string) {}
+
 // account_hosted_gone tells a hosted account's network it is gone, which
 // cannot be taken back: the fediverse by a Delete of the actor to its
 // followers' servers, Bluesky by tombstoning its identity, Matrix by its
@@ -526,6 +614,7 @@ func account_unremoved(user *User, id string, err error) error {
 // releasing its handle and deleting its user each come here.
 func account_hosted_gone(user *User, row map[string]any) error {
 	id := row_string(row, "id")
+	account_hosted_going(user, id)
 	// What can fail goes first, so a failure leaves the account whole. Only a
 	// fediverse account is an actor of the fediverse's to end.
 	if row_string(row, "type") == "fediverse" {

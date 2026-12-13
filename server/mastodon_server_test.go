@@ -882,7 +882,9 @@ func TestMastodonStatuses(t *testing.T) {
 // message's conversation are linked where the app keeping them answers on the
 // account's domain: under the app's own path with no route, at the domain's
 // root under a route over the whole of it to the app, and left out, the
-// fields kept empty, under a route to another app. A hashtag, in a post's
+// fields kept empty, under a route to another app, where a direct message's
+// uri and a Lemmy private message's ap_id, which a client keys messages on,
+// are the tag URI minted on the domain for the message. A hashtag, in a post's
 // content, its tags or a search, is linked nowhere, since feeds has no page
 // for one: its Tag's url is there and empty.
 func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
@@ -939,7 +941,9 @@ func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
 		if url, present := hashtags[0]["url"]; !present || url != "" {
 			t.Errorf("THE POINT: %s, the hashtag a search finds has url %v (present %v), want it there and empty", when, url, present)
 		}
-		conversation := ""
+		// A message with no page on the domain has the tag URI minted there
+		// for its own id, as a post with none has (mastodon_permanent).
+		conversation := "tag:example.com,2026:message:m1"
 		if chat != "" {
 			conversation = chat + "/chat9"
 		}

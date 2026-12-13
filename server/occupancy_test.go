@@ -560,6 +560,52 @@ func TestXMPPHostedRoomRemadeOwn(t *testing.T) {
 	}
 }
 
+// TestXMPPHostedRoomRemadeGrantedOwner: a room someone else made at the
+// address of a room alice's own sessions kept, its owner giving alice its
+// ownership unasked, is not hers: joining her rooms again lets her go of the
+// address rather than take that room for the one she kept.
+func TestXMPPHostedRoomRemadeGrantedOwner(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	alice := db_user_brief(env.alice, "networks")
+	club := "club@rooms.example.com"
+	lefts := func() int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+club && e["left"] == true {
+				n++
+			}
+		}
+		return n
+	}
+	owner.send(`<presence xmlns="jabber:client" to="` + club + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	owner.expect(t, "the room made", `from="`+club+`/Bob"`, `code="201"`)
+	xmpp_configure(t, owner, club, "c1", "muc#roomconfig_persistentroom", "1")
+	xmpp_affiliate(t, owner, club, "a1", `<item affiliation="owner" jid="alice@example.com"/>`)
+	// Alice's own sessions kept the address from before the room was made.
+	alice.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x1', 'alice@example.com', ?, 'alice', '', 0, ?)", club, conference_made(club)-60)
+	granted := ""
+	room := conference_of(club)
+	room.locked(func() { granted = room.affiliation("alice@example.com") })
+	if granted != "owner" {
+		t.Fatalf("CONTROL: alice made the room's %s, want owner", granted)
+	}
+
+	xmpp_rooms_enter(a)
+	wait(t, "THE POINT: chat told the room alice was given was left", func() bool { return lefts() > 0 })
+	c := conference_of(club)
+	c.lock.Lock()
+	_, in := c.occupants["alice"]
+	c.lock.Unlock()
+	if in || xmpp_joined_of(a, club) != nil || lefts() != 1 {
+		t.Errorf("THE POINT: the room someone else made and gave alice: joined %v, kept %v, chat told it was left %d times, want once", in, xmpp_joined_of(a, club) != nil, lefts())
+	}
+}
+
 // TestXMPPHostedRoomRemadeBookmarked: a room Mochi's own sessions kept from
 // before the room of this server's now at its address was made, which the
 // account does not belong to, is let go of as it is joined again, with its
@@ -2285,6 +2331,124 @@ func TestXMPPBookmarksPrivate(t *testing.T) {
 	a.send(t, `<iq xmlns="jabber:client" type="get" id="p11"><pubsub xmlns="http://jabber.org/protocol/pubsub#owner"><configure node="urn:xmpp:bookmarks:1"/></pubsub></iq>`)
 	if got := a.expect(t, "the old bookmarks' configuration answered", `id="p11"`); !strings.Contains(got, `>whitelist</value>`) {
 		t.Errorf("THE POINT: bookmarks made to be read by contacts answered as configured for them: %s", got)
+	}
+}
+
+// TestXMPPBookmarksKeptOld: bookmarks made before such nodes kept as many
+// items as any node may by default, which keep one, keep each of those a
+// client publishes with no options, and their configuration answers as
+// many; a node no specification keeps private keeps the one it was made
+// with.
+func TestXMPPBookmarksKeptOld(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	a := xmpp_account_of(mustjid("alice@example.com"))
+	alice := db_user_brief(env.alice, "networks")
+	alice.exec("insert into nodes (account, node, access, maximum, created) values ('x1', ?, 'presence', 1, 1)", xmpp_ns_bookmarks)
+	club, den := "club@rooms.example.com", "den@rooms.example.com"
+	for _, room := range []string{club, den} {
+		xmpp_pep_publish(a, xmpp_ns_bookmarks, room, `<conference xmlns="urn:xmpp:bookmarks:1" name="Room" autojoin="false"/>`, nil)
+	}
+	if n := len(xmpp_bookmarked(a, club)) + len(xmpp_bookmarked(a, den)); n != 2 {
+		t.Errorf("THE POINT: of two bookmarks published with no options to bookmarks made to keep one, %d kept", n)
+	}
+	asked, err := xmpp_parse(`<iq xmlns="jabber:client" type="get" id="c1"><pubsub xmlns="` + xmpp_ns_pubsub_owner + `"><configure node="` + xmpp_ns_bookmarks + `"/></pubsub></iq>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := xmpp_pep_iq(a, asked)
+	if reply == nil {
+		t.Fatal("CONTROL: the configuration asked for not answered")
+	}
+	if text := reply.text(xmpp_ns_client); !strings.Contains(text, `<value>`+strconv.Itoa(xmpp_pep_items)+`</value>`) {
+		t.Errorf("THE POINT: bookmarks made to keep one answered as configured: %s", text)
+	}
+	for _, item := range []string{"v1", "v2"} {
+		xmpp_pep_publish(a, "urn:xmpp:avatar:metadata", item, `<metadata xmlns="urn:xmpp:avatar:metadata"/>`, nil)
+	}
+	if n := alice.integer("select count(*) from items where account='x1' and node='urn:xmpp:avatar:metadata'"); n != 1 {
+		t.Errorf("CONTROL: a node made with no options keeps %d items, want one", n)
+	}
+}
+
+// TestXMPPHostedRoomsEndedInOnePass: rooms ended while the accounts here are
+// being let go of others are let go of together, in one pass over the
+// accounts: each account is judged of every one of them before the next is,
+// rather than every account gone over once for each room.
+func TestXMPPHostedRoomsEndedInOnePass(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	rooms := []string{"club@rooms.example.com", "den@rooms.example.com", "hall@rooms.example.com"}
+	for _, who := range []struct {
+		user    *User
+		account string
+		address string
+	}{{env.alice, "x1", "alice@example.com"}, {env.bob, "x2", "bob@example.com"}} {
+		for _, room := range rooms {
+			db_user_brief(who.user, "networks").exec("insert into joined (account, address, room, nick, name, seen, created) values (?, ?, ?, 'nick', '', 0, 1)", who.account, who.address, room)
+		}
+	}
+	var lock sync.Mutex
+	var judged []string
+	saved := xmpp_room_judged
+	t.Cleanup(func() { xmpp_room_judged = saved })
+	xmpp_room_judged = func(a *xmpp_account, room string) {
+		lock.Lock()
+		defer lock.Unlock()
+		judged = append(judged, a.id)
+	}
+	ending := func() *conference_end {
+		return &conference_end{addresses: map[string]bool{"alice@example.com": true, "bob@example.com": true}, periods: []conference_period{{start: 1, end: 999}}}
+	}
+
+	// The rooms end while others are being let go of, and wait their turn.
+	conference_ended_lock.Lock()
+	conference_ending = true
+	conference_ended_lock.Unlock()
+	released := false
+	t.Cleanup(func() {
+		if !released {
+			conference_ended_lock.Lock()
+			conference_ending = false
+			conference_ended_lock.Unlock()
+			conference_release(rooms[len(rooms)-1], ending())
+			conference_endings.Wait()
+		}
+	})
+	for _, room := range rooms[:len(rooms)-1] {
+		conference_release(room, ending())
+	}
+	conference_ended_lock.Lock()
+	conference_ending = false
+	conference_ended_lock.Unlock()
+	conference_release(rooms[len(rooms)-1], ending())
+	released = true
+	conference_endings.Wait()
+	for _, user := range []*User{env.alice, env.bob} {
+		told := make(chan struct{})
+		xmpp_queue(user, func() { close(told) })
+		select {
+		case <-told:
+		case <-time.After(5 * time.Second):
+			t.Fatal("CONTROL: the tellings queued as the rooms ended not done")
+		}
+	}
+
+	lock.Lock()
+	defer lock.Unlock()
+	if len(judged) != 2*len(rooms) {
+		t.Fatalf("CONTROL: %d judgements of the accounts, want each of the two of each of the %d rooms: %v", len(judged), len(rooms), judged)
+	}
+	// Each account's judgements one run: an account judged, then another,
+	// then the first again, was gone over more than once.
+	runs := 1
+	for i := 1; i < len(judged); i++ {
+		if judged[i] != judged[i-1] {
+			runs++
+		}
+	}
+	if runs != 2 {
+		t.Errorf("THE POINT: the rooms ended together let go of with the accounts judged in %d runs, want one an account: %v", runs, judged)
 	}
 }
 

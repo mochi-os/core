@@ -338,11 +338,64 @@ func signin_issued(issuer string, row map[string]any) bool {
 // (actor_register), not from the user's files, which a restore may be
 // replacing.
 func signin_token_arrived(c *gin.Context, uid string, account string) bool {
-	row, _ := networks_database().row("select network, domain from actors where id=? and user=? and deleted=0", account, uid)
+	arrived, _ := signin_token_arrived_read(c, uid, account)
+	return arrived
+}
+
+// signin_token_arrived_read is signin_token_arrived telling a read that failed
+// from an account not reached where the request arrived, for a refresh or a
+// revocation, which a read that fails asks to come back (signin_busy) rather
+// than refuses or answers done.
+func signin_token_arrived_read(c *gin.Context, uid string, account string) (bool, error) {
+	row, err := networks_database().row("select network, domain from actors where id=? and user=? and deleted=0", account, uid)
 	if row == nil {
-		return false
+		return false, err
 	}
-	return signin_here(c, signin_reached(row_string(row, "network"), row_string(row, "domain")))
+	return signin_here(c, signin_reached(row_string(row, "network"), row_string(row, "domain"))), nil
+}
+
+// signin_token_find reads the sign-in a query of users.db's tokens names,
+// telling a read that failed from a token that is not there: the token, nil
+// for none, or the error that kept it from being read.
+func signin_token_find(query string, values ...any) (*Token, error) {
+	var found []Token
+	if err := db_open("db/users.db").scans(&found, query, values...); err != nil {
+		return nil, err
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+	return &found[0], nil
+}
+
+// signin_user is user_by_uid for a refresh or a revocation, telling a read
+// that failed from a user who is not there: the user, nil for none or one
+// with no identity, or the error that kept them from being read. A suspended
+// user is answered with Suspended set, and nothing more read of them: a
+// refresh keeps their sign-in, which it renews once the suspension is
+// lifted, and a revocation signs their device out (clients_revoke).
+func signin_user(uid string) (*User, error) {
+	var found []User
+	if err := db_open("db/users.db").scans(&found, "select uid, username, role, methods, disabled, status, suspended from users where uid=?", uid); err != nil {
+		return nil, err
+	}
+	if len(found) == 0 {
+		return nil, nil
+	}
+	u := &found[0]
+	if u.Suspended {
+		return u, nil
+	}
+	identity, err := u.identity_read()
+	if err != nil {
+		return nil, err
+	}
+	if identity == nil {
+		return nil, nil
+	}
+	u.Identity = identity
+	u.Preferences = user_preferences_load(u)
+	return u, nil
 }
 
 // signin_metadata answers the authorization server's document.
@@ -1813,13 +1866,14 @@ func signin_device(scope string) string {
 // signin_device_free reports whether a client may sign in to an account as
 // the device it names: not Mochi's own device for the account, and not one a
 // live sign-in of any other client holds (a password sign-in's included). A
-// client signing in again as a device of its own keeps it.
+// client signing in again as a device of its own keeps it. One whose sign-ins
+// cannot be read, or whose account's own device cannot be, is not free.
 func signin_device_free(user *User, client string, account string, device string) bool {
-	if device == encryption_device_of(user, account) {
+	if mine, err := encryption_device_read(user, account); err != nil || device == mine {
 		return false
 	}
-	held, _ := db_open("db/users.db").exists("select 1 from tokens where user=? and account=? and kind=? and device=? and client!=?", user.UID, account, token_signin, device, client)
-	return !held
+	held, err := db_open("db/users.db").exists("select 1 from tokens where user=? and account=? and kind=? and device=? and client!=?", user.UID, account, token_signin, device, client)
+	return err == nil && !held
 }
 
 // signin_devices hold a device of an account's sign-ins from the check that
@@ -1977,11 +2031,25 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "a refresh token is required")
 		return
 	}
-	db := db_open("db/users.db")
-	var t Token
+	// A read that fails, of the token, the user, the account or when the
+	// token was last used, keeps the sign-in and asks the client to come
+	// back, as a failed ending does (signin_busy), rather than telling it the
+	// token is gone.
+	t, err := signin_token_find("select hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device from tokens where refresh=? and kind=?", token_hash(c.PostForm("refresh_token")), token_signin)
+	if err != nil {
+		signin_unavailable(c, signin_busy, "the refresh token could not be renewed now")
+		return
+	}
 	// One for an account reached elsewhere is refused before anything else
 	// of it is told or ended (signin_arrived).
-	if !db.scan(&t, "select hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device from tokens where refresh=? and kind=?", token_hash(c.PostForm("refresh_token")), token_signin) || t.Client != cl.ID || !signin_token_arrived(c, t.User, t.Account) {
+	arrived := false
+	if t != nil && t.Client == cl.ID {
+		if arrived, err = signin_token_arrived_read(c, t.User, t.Account); err != nil {
+			signin_unavailable(c, signin_busy, "the refresh token could not be renewed now")
+			return
+		}
+	}
+	if !arrived {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token is unknown or another client's")
 		return
 	}
@@ -1990,18 +2058,30 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 		signin_fail(c, http.StatusBadRequest, "invalid_dpop_proof", "the proof is not by the token's key")
 		return
 	}
-	if signin_held(c, &t) {
+	user, err := signin_user(t.User)
+	if err != nil {
+		signin_unavailable(c, signin_busy, "the refresh token could not be renewed now")
 		return
 	}
-	if token_idle(t.Hash, t.Created) > signin_refresh_lifetime {
+	if signin_held(c, t, user) {
+		return
+	}
+	idle, err := token_idle(t.Hash, t.Created)
+	if err != nil {
+		signin_unavailable(c, signin_busy, "the refresh token could not be renewed now")
+		return
+	}
+	if idle > signin_refresh_lifetime {
 		token_delete(t.Hash)
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token has expired")
 		return
 	}
-	user := user_by_uid(t.User)
 	var row map[string]any
 	if user != nil {
-		row = account_hosted_get(user, t.Account)
+		if row, err = account_hosted_read(user, t.Account); err != nil {
+			signin_unavailable(c, signin_busy, "the refresh token could not be renewed now")
+			return
+		}
 	}
 	if row == nil {
 		token_delete(t.Hash)
@@ -2050,14 +2130,14 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 // Matrix client renews, as the client interface keeps a closing user signed
 // in (clients_closing_allowed), and a Bluesky app is refused as the app of an
 // account taken down is (signin_down), as nothing of a closing user goes out
-// to the network (xrpc_authorize).
-func signin_held(c *gin.Context, t *Token) bool {
-	var u User
-	if !db_open("db/users.db").scan(&u, "select status, suspended from users where uid=?", t.User) {
+// to the network (xrpc_authorize). The user is the token's as read for the
+// refresh (signin_user), nil where there is none.
+func signin_held(c *gin.Context, t *Token, u *User) bool {
+	if u == nil {
 		return false
 	}
 	switch {
-	case u.Suspended || user_pending(&u):
+	case u.Suspended || user_pending(u):
 		signin_unavailable(c, signin_waiting, "the account is suspended or being restored")
 	case u.Status == "closing" && t.Network != "matrix":
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the account is closing")
@@ -2097,16 +2177,31 @@ func signin_token_client(c *gin.Context, cl *signin_client) {
 // for an account reached where the request arrived (signin_arrived). A
 // Matrix client's sign-in is its device's session, which ends whole, as
 // signing out ends it (clients_revoke). Answers 200 whatever happened, as the
-// protocol asks.
+// protocol asks, but where the token cannot be read now (signin_busy).
 func signin_revoke(c *gin.Context) {
 	cl := client_authenticate(c)
 	if cl == nil {
 		return
 	}
 	hash := token_hash(c.PostForm("token"))
-	db := db_open("db/users.db")
-	if row, _ := db.row("select hash, user, account, device from tokens where (hash=? or refresh=?) and kind=? and client=?", hash, hash, token_signin, cl.ID); row != nil && signin_token_arrived(c, row_string(row, "user"), row_string(row, "account")) {
-		if !clients_revoke(row_string(row, "user"), row_string(row, "account"), row_string(row, "device")) {
+	// A read that fails asks the client to come back, as the protocol has a
+	// server that cannot revoke now answer, rather than answer it revoked.
+	row, err := db_open("db/users.db").row("select hash, user, account, device from tokens where (hash=? or refresh=?) and kind=? and client=?", hash, hash, token_signin, cl.ID)
+	arrived := false
+	if err == nil && row != nil {
+		arrived, err = signin_token_arrived_read(c, row_string(row, "user"), row_string(row, "account"))
+	}
+	if err != nil {
+		signin_unavailable(c, signin_busy, "the token could not be revoked now")
+		return
+	}
+	if arrived {
+		ended, err := clients_revoke(row_string(row, "user"), row_string(row, "account"), row_string(row, "device"))
+		if err != nil {
+			signin_unavailable(c, signin_busy, "the token could not be revoked now")
+			return
+		}
+		if !ended {
 			token_delete(row_string(row, "hash"))
 		}
 	}

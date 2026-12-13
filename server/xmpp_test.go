@@ -547,6 +547,49 @@ func TestXMPPEmitEnded(t *testing.T) {
 	}
 }
 
+// TestXMPPLeftRoomSetAside: what a room the session left or gave up joining
+// says after - the answer to a join that timed out, its word on the leave -
+// is set aside rather than taken for a contact's presence, for a while; a
+// contact's presence is told as ever, and so is the room's once that while
+// has passed.
+func TestXMPPLeftRoomSetAside(t *testing.T) {
+	c := &xmpp_client{address: jid.MustParse("alice@example.org"), rooms: map[string]string{}, joins: map[string]*xmpp_attempt{}, queue: make(chan []map[string]any, 8), done: make(chan struct{})}
+	told := func() int {
+		n := 0
+		for {
+			select {
+			case <-c.queue:
+				n++
+			default:
+				return n
+			}
+		}
+	}
+	// A join given up for want of an answer.
+	j := &xmpp_attempt{nick: "alice", done: make(chan struct{})}
+	c.joins["late@rooms.example.org"], c.rooms["late@rooms.example.org"] = j, "alice"
+	c.unjoin("late@rooms.example.org", j, errors.New("the room did not answer"))
+	c.presence(&xmpp_presence{From: "late@rooms.example.org/alice"})
+	// A room left.
+	c.rooms["club@rooms.example.org"] = "alice"
+	c.forget("club@rooms.example.org")
+	c.presence(&xmpp_presence{From: "club@rooms.example.org/alice", Type: "unavailable"})
+	if n := told(); n != 0 {
+		t.Errorf("THE POINT: what rooms left or given up said after was told as %d presences", n)
+	}
+	c.presence(&xmpp_presence{From: "bob@example.org/phone"})
+	if n := told(); n != 1 {
+		t.Errorf("CONTROL: a contact's presence was told %d times", n)
+	}
+	c.lock.Lock()
+	c.left["club@rooms.example.org"] = now() - xmpp_left_seconds
+	c.lock.Unlock()
+	c.presence(&xmpp_presence{From: "club@rooms.example.org/alice"})
+	if n := told(); n != 1 {
+		t.Errorf("THE POINT: a room left longer ago than the while was told %d times", n)
+	}
+}
+
 // TestXMPPEventsEncrypted: a correction, a withdrawal and a reaction say
 // whether the account's device read them encrypted.
 func TestXMPPEventsEncrypted(t *testing.T) {

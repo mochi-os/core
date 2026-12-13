@@ -341,11 +341,13 @@ func mastodon_comment_uri(domain string, comment map[string]any, post map[string
 }
 
 // mastodon_message_uri is the permanent id of a direct message with none
-// elsewhere: its conversation where the chat service's app answers on the
-// account's domain, else the id mastodon_permanent gives it.
+// elsewhere, one for each message: its place in its conversation where the
+// chat service's app answers on the account's domain, as a comment's is
+// in its post's page (mastodon_comment_uri), else the id mastodon_permanent
+// gives it.
 func mastodon_message_uri(user *User, domain string, message map[string]any) string {
 	if base := service_address(user, "chat", domain); base != "" {
-		return base + "/" + mastodon_string(message, "chat")
+		return base + "/" + mastodon_string(message, "chat") + "#" + mastodon_string(message, "id")
 	}
 	return mastodon_permanent(domain, "message", mastodon_string(message, "id"))
 }

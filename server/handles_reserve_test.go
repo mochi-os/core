@@ -1595,6 +1595,32 @@ func TestRestoreFediverseMoveRefusedOntoAnAccount(t *testing.T) {
 // tried again once the release has ended; where the deletion is ending it,
 // the release is refused. Either way the network is told once and the user
 // goes.
+// TestUserDeleteRefusalKeepsItsStatus: mochi.user.delete hands the app the
+// refusal user_delete gave - an account of the user's already being removed -
+// with its status and label, not as bare English text.
+func TestUserDeleteRefusalKeepsItsStatus(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	release, claimed := account_hosted_claim(alice, "f1")
+	if !claimed {
+		t.Fatal("CONTROL: the account could not be claimed")
+	}
+	defer release()
+	app := create_external_app("app2")
+	if err := permission_grant(root, app.id, "users/write"); err != nil {
+		t.Fatal(err)
+	}
+	thread := create_test_thread(root, app)
+	thread.SetLocal("context", context.Background())
+	_, err := api_user_delete(thread, sl.NewBuiltin("mochi.user.delete", nil), sl.Tuple{sl.String(alice.UID)}, nil)
+	if !refused(err, "errors.account_removing", "") {
+		t.Errorf("THE POINT: a deletion refused as an account is being removed answered %v, want the refusal errors.account_removing", err)
+	}
+	if user_by_uid(alice.UID) == nil {
+		t.Error("CONTROL: the user was deleted though the deletion was refused")
+	}
+}
+
 func TestUserDeleteBesideARelease(t *testing.T) {
 	for _, c := range []struct {
 		what  string

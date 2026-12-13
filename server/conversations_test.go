@@ -1084,6 +1084,99 @@ func TestXMPPLinkedJoinWaitsOutAnotherCaller(t *testing.T) {
 	}
 }
 
+// TestXMPPLinkedLeaveBeforeJoinSent: a leave of a room whose join has begun
+// but not yet sent its presence gives the join up, and the join sends
+// nothing after the leave's unavailable, so the server does not put the
+// account back in a room the session has let go of.
+func TestXMPPLinkedLeaveBeforeJoinSent(t *testing.T) {
+	alice := create_linked_test_env(t)
+	room := "club@rooms.example.org"
+	var lock sync.Mutex
+	var told []string
+	sent := func() []string {
+		lock.Lock()
+		defer lock.Unlock()
+		return slices.Clone(told)
+	}
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		switch {
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		case strings.HasPrefix(text, "<presence") && strings.Contains(text, `to="`+room+`/alice"`):
+			lock.Lock()
+			if strings.Contains(text, `type="unavailable"`) {
+				told = append(told, "leave")
+			} else {
+				told = append(told, "join")
+			}
+			lock.Unlock()
+		}
+		return nil
+	}
+	sending := xmpp_join_sending
+	t.Cleanup(func() { xmpp_join_sending = sending })
+	hold := xmpp_rejoin_test_held(t)
+	xmpp_join_sending = func(r string) {
+		if r == room {
+			hold.hold()
+		}
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	xmpp_rejoin_test_ended(t, alice, id, hold)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	c, err := linked_client(&linked{user: alice, id: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := make(chan error, 1)
+	go func() {
+		_, err := c.join(context.Background(), room, "alice", 0, false)
+		joined <- err
+	}()
+	hold.wait(t, "the join about to send its presence")
+	c.room_leave(context.Background(), room)
+	hold.release()
+	select {
+	case err := <-joined:
+		if err == nil {
+			t.Error("THE POINT: the join given up by the leave answered joined")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the join did not return")
+	}
+	wait(t, "CONTROL: the leave's unavailable", func() bool { return slices.Contains(sent(), "leave") })
+	time.Sleep(200 * time.Millisecond)
+	if told := sent(); told[len(told)-1] != "leave" || slices.Contains(told, "join") {
+		t.Errorf("THE POINT: the room was told %v, want the leave and no join after it", told)
+	}
+
+	// A leave waits for a join sending its presence, as one holding order
+	// does (join), so its unavailable comes after that presence.
+	c.lock.Lock()
+	c.rooms[room] = "alice"
+	c.lock.Unlock()
+	c.order.Lock()
+	before := len(sent())
+	left := make(chan struct{})
+	go func() {
+		c.room_leave(context.Background(), room)
+		close(left)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	waited := len(sent()) == before
+	c.order.Unlock()
+	select {
+	case <-left:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the leave did not return")
+	}
+	if !waited {
+		t.Error("THE POINT: a leave sent its unavailable while a join was sending its presence")
+	}
+}
+
 // TestXMPPLinkedRoomNickTaken: a linked account joins a room where someone
 // already goes by its name under its name with a number after it, and a room
 // that will not have it answers chat {refused}, asking no other name.

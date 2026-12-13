@@ -1554,7 +1554,7 @@ func api_user_delete(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 
 	target, err := user_delete(id)
 	if err != nil {
-		return sl_error(fn, err.Error())
+		return sl_error(fn, "%v", err)
 	}
 
 	audit_user_deleted(user.Username, target)

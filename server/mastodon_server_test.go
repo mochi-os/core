@@ -942,10 +942,11 @@ func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
 			t.Errorf("THE POINT: %s, the hashtag a search finds has url %v (present %v), want it there and empty", when, url, present)
 		}
 		// A message with no page on the domain has the tag URI minted there
-		// for its own id, as a post with none has (mastodon_permanent).
+		// for its own id, as a post with none has (mastodon_permanent); one
+		// with a page has its place in its conversation, its own as well.
 		conversation := "tag:example.com,2026:message:m1"
 		if chat != "" {
-			conversation = chat + "/chat9"
+			conversation = chat + "/chat9#m1"
 		}
 		if direct := mastodon_direct_status(nil, s, message); direct["uri"] != conversation {
 			t.Errorf("THE POINT: %s, the direct status's uri = %v, want %q", when, direct["uri"], conversation)

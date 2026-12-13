@@ -1138,9 +1138,12 @@ func TestLinkedSaveKeepsOthers(t *testing.T) {
 // service resolves to, as one call with the account, the network and the
 // events; another app declaring linked/receive hears nothing of it. What
 // comes for a suspended user goes to it too; for a closing one, nothing.
+// Each answers whether the app took the events: not where the call failed,
+// nor for a closing user, so a caller holding them keeps them.
 func TestLinkedInbound(t *testing.T) {
 	alice := create_linked_test_env(t)
 	var calls []Map
+	var failing bool
 	saved_call, saved_apps := activitypub_call, apps
 	activitypub_call = func(user *User, a *App, function string, args Map) (any, error) {
 		if a.id != "chat" {
@@ -1148,6 +1151,9 @@ func TestLinkedInbound(t *testing.T) {
 		}
 		if function == "linked/receive" && user.UID == alice.UID {
 			calls = append(calls, args)
+		}
+		if failing {
+			return nil, errors.New("the app failed")
 		}
 		return nil, nil
 	}
@@ -1164,11 +1170,22 @@ func TestLinkedInbound(t *testing.T) {
 	inbound := linked_inbound
 	t.Cleanup(func() { linked_inbound = inbound })
 	linked_inbound = saved_inbound_dispatch
-	linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "hi"}, {"kind": "typing"}})
+	if !linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "hi"}, {"kind": "typing"}}) {
+		t.Error("THE POINT: events the app took answered as not taken")
+	}
 	linked_inbound(alice, "x1", "xmpp", nil)
 	if len(calls) != 1 || calls[0]["account"] != "x1" || calls[0]["network"] != "xmpp" || len(calls[0]["events"].([]any)) != 2 {
 		t.Errorf("calls = %v", calls)
 	}
+	// A call the app failed took nothing.
+	failing = true
+	if linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "failed"}}) {
+		t.Error("THE POINT: events whose call failed answered as taken")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("CONTROL: the failing call was not made: %v", calls)
+	}
+	failing = false
 	// A suspended user is handed what was heard for them before the
 	// suspension ended their sessions, queued or waiting for its key.
 	users := db_open("db/users.db")
@@ -1176,17 +1193,19 @@ func TestLinkedInbound(t *testing.T) {
 	if !user_quiet_now(alice.UID) {
 		t.Fatal("CONTROL: a suspended user is not quiet")
 	}
-	linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "queued"}})
-	if len(calls) != 2 {
-		t.Errorf("THE POINT: what was heard for a user before their suspension was dropped: %v", calls)
+	if taken := linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "queued"}}); len(calls) != 3 || !taken {
+		t.Errorf("THE POINT: what was heard for a user before their suspension was dropped: %v %v", taken, calls)
 	}
 	// A user closing their account is handed nothing, though the session
 	// hearing it holds the user as active, as it was when it began.
 	users.exec("update users set suspended=0, status='closing' where uid=?", alice.UID)
 	handed := len(calls)
-	linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "after"}})
+	taken := linked_inbound(alice, "x1", "xmpp", []map[string]any{{"kind": "message", "body": "after"}})
 	if len(calls) != handed {
 		t.Errorf("THE POINT: a closing user held as active by a session was handed what it heard: %v", calls[handed:])
+	}
+	if taken {
+		t.Error("THE POINT: what a closing user was not handed answered as taken")
 	}
 }
 

@@ -525,7 +525,7 @@ func TestEncryptionVerificationsTold(t *testing.T) {
 	release := make(chan struct{})
 	var lock sync.Mutex
 	var told []string
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		<-release
 		lock.Lock()
 		defer lock.Unlock()
@@ -534,6 +534,7 @@ func TestEncryptionVerificationsTold(t *testing.T) {
 				told = append(told, fmt.Sprint(e["flow"], " ", e["phase"]))
 			}
 		}
+		return true
 	}
 	d := &encryption_matrix{user: &User{UID: "u-told"}, account: "m9"}
 	done := make(chan struct{})
@@ -587,7 +588,7 @@ func TestEncryptionWorkContainsAPanic(t *testing.T) {
 	t.Cleanup(func() { linked_inbound = saved })
 	var lock sync.Mutex
 	var told []string
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		for _, e := range events {
 			if e["kind"] == "verification" && e["flow"] == "f1" {
 				panic("told")
@@ -600,6 +601,7 @@ func TestEncryptionWorkContainsAPanic(t *testing.T) {
 				told = append(told, fmt.Sprint(e["flow"]))
 			}
 		}
+		return true
 	}
 	d := &encryption_matrix{user: &User{UID: "u-told"}, account: "m9"}
 	d.verification("f1", func(v *encryption_verification) { v.Phase = "requested" })
@@ -648,7 +650,9 @@ func TestEncryptionWorkContainsAPanic(t *testing.T) {
 // TestEncryptionPendingContainsAPanic: a reading of the events that waited
 // for a key now come, which panics as it tells the apps - as a failed
 // database's must() raises - ends and not the server; the events wait still,
-// and the next reading tells them and lets them go.
+// as they do when the apps do not take them - a user closing their account,
+// an app's call that failed - and the next reading tells them and lets them
+// go.
 func TestEncryptionPendingContainsAPanic(t *testing.T) {
 	_, root, log, room, ad, rd := encryption_pair(t)
 	ctx := context.Background()
@@ -677,14 +681,14 @@ func TestEncryptionPendingContainsAPanic(t *testing.T) {
 	saved := linked_inbound
 	t.Cleanup(func() { linked_inbound = saved })
 	var panicked atomic.Bool
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		for _, e := range events {
 			if e["kind"] == "decrypted" {
 				panicked.Store(true)
 				panic("told")
 			}
 		}
-		saved(user, account, network, events)
+		return saved(user, account, network, events)
 	}
 	for _, row := range held {
 		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
@@ -695,6 +699,27 @@ func TestEncryptionPendingContainsAPanic(t *testing.T) {
 	encryption_running.Wait()
 	if !waiting() {
 		t.Error("THE POINT: the message no longer waits once its telling panicked")
+	}
+
+	// The apps do not take it, as they take nothing of a user closing their
+	// account and nothing a call that failed brought (linked_inbound).
+	var refused atomic.Bool
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+		for _, e := range events {
+			if e["kind"] == "decrypted" && account == "m2" && e["id"] == sent["id"] {
+				refused.Store(true)
+				return false
+			}
+		}
+		return saved(user, account, network, events)
+	}
+	rd.retry(ctx)
+	encryption_running.Wait()
+	if !refused.Load() {
+		t.Fatal("CONTROL: the message was not read again")
+	}
+	if !waiting() {
+		t.Error("THE POINT: the message no longer waits once the apps did not take it")
 	}
 
 	linked_inbound = saved
@@ -743,14 +768,14 @@ func TestEncryptionPendingToldOnce(t *testing.T) {
 	saved := linked_inbound
 	t.Cleanup(func() { linked_inbound = saved })
 	var panicked atomic.Bool
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		for _, e := range events {
 			if e["kind"] == "decrypted" {
 				panicked.Store(true)
 				panic("told")
 			}
 		}
-		saved(user, account, network, events)
+		return saved(user, account, network, events)
 	}
 	for _, row := range held {
 		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
@@ -766,7 +791,7 @@ func TestEncryptionPendingToldOnce(t *testing.T) {
 	// Each telling takes a while, so the two readings overlap.
 	var lock sync.Mutex
 	told := 0
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		for _, e := range events {
 			if e["kind"] == "decrypted" && account == "m2" && e["id"] == sent["id"] {
 				lock.Lock()
@@ -775,7 +800,7 @@ func TestEncryptionPendingToldOnce(t *testing.T) {
 				time.Sleep(300 * time.Millisecond)
 			}
 		}
-		saved(user, account, network, events)
+		return saved(user, account, network, events)
 	}
 	var both sync.WaitGroup
 	both.Go(func() { rd.retry(ctx) })
@@ -789,6 +814,120 @@ func TestEncryptionPendingToldOnce(t *testing.T) {
 	}
 	if waiting() {
 		t.Error("THE POINT: the message still waits once read and told")
+	}
+}
+
+// TestEncryptionPendingToldAgain: an event the apps did not take once its key
+// came - a call to them that failed, its user closing their account - waits,
+// and is read and told again as the user is shown again, the closing
+// cancelled, and as the account's device next opens, as at a restart.
+func TestEncryptionPendingToldAgain(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	// Root's device is not told the key came, which waits on its way.
+	encryption_database(root).exec("delete from devices where account='m2'")
+	members, _ := ad.rooms.GetRoomJoinedOrInvitedMembers(ctx, id.RoomID(room))
+	if err := ad.machine.ShareGroupSession(ctx, id.RoomID(room), members); err != nil {
+		t.Fatal(err)
+	}
+	db := networks_database()
+	held, _ := db.rows("select * from messages where user='@root:example.com' and device=?", rd.device)
+	if len(held) == 0 {
+		t.Fatal("no room key on its way to root's device")
+	}
+	db.exec("delete from messages where user='@root:example.com' and device=?", rd.device)
+	sent := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Late"}, "chat|p1")
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
+	waiting := func() bool {
+		found, _ := encryption_database(root).exists("select 1 from pending where account='m2' and id=?", sent["id"])
+		return found
+	}
+	kept, _ := encryption_database(root).row("select * from pending where account='m2' and id=?", sent["id"])
+	if kept == nil {
+		t.Fatal("CONTROL: the message does not wait for its key")
+	}
+	told := func() int {
+		log.lock.Lock()
+		defer log.lock.Unlock()
+		n := 0
+		for _, e := range log.events {
+			if e["kind"] == "decrypted" && e["account"] == "m2" && e["id"] == sent["id"] {
+				n++
+			}
+		}
+		return n
+	}
+
+	// The key comes, and the call to the apps fails; then root closes their
+	// account, and the apps take nothing of a quiet user (linked_inbound).
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var failing atomic.Bool
+	failing.Store(true)
+	var refused atomic.Int32
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+		for _, e := range events {
+			if e["kind"] == "decrypted" && account == "m2" && e["id"] == sent["id"] && (failing.Load() || user_quiet_status(user.UID)) {
+				refused.Add(1)
+				return false
+			}
+		}
+		return saved(user, account, network, events)
+	}
+	for _, row := range held {
+		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
+	}
+	encryption_database(root).exec("insert into devices (account, device, created) values ('m2', ?, 1)", rd.device)
+	encryption_delivered("@root:example.com", rd.device)
+	wait(t, "CONTROL: the message read once its key came", func() bool { return refused.Load() > 0 })
+	encryption_running.Wait()
+	if !waiting() || told() != 0 {
+		t.Fatalf("CONTROL: the message the apps did not take: waiting %v, told %d", waiting(), told())
+	}
+	users := db_open("db/users.db")
+	if lacks, _ := users.lacks("users", "purge"); lacks {
+		users.exec("alter table users add column purge integer not null default 0")
+	}
+	users.exec("update users set status='closing', purge=? where uid=?", now()+86400, root.UID)
+	failing.Store(false)
+	before := refused.Load()
+	rd.retry(ctx)
+	encryption_running.Wait()
+	if refused.Load() == before || !waiting() || told() != 0 {
+		t.Fatalf("CONTROL: the message read while root closes: refused %d, waiting %v, told %d", refused.Load()-before, waiting(), told())
+	}
+
+	// The closing is cancelled.
+	if refusal := closure_cancel(root.UID); refusal != nil {
+		t.Fatalf("CONTROL: the closing was not cancelled: %v", refusal)
+	}
+	encryption_running.Wait()
+	if n := told(); n != 1 {
+		t.Errorf("THE POINT: the message the apps did not take was told %d times once the closing was cancelled, want once", n)
+	}
+	if waiting() {
+		t.Error("THE POINT: the message still waits once told after the closing was cancelled")
+	}
+
+	// Kept again, as a call to the apps that failed keeps it, it is told as
+	// the device next opens.
+	encryption_database(root).exec("insert or ignore into pending (account, room, session, id, event, created) values (?, ?, ?, ?, ?, ?)", kept["account"], kept["room"], kept["session"], kept["id"], kept["event"], kept["created"])
+	if !waiting() {
+		t.Fatal("CONTROL: the message does not wait again")
+	}
+	encryption_lock.Lock()
+	encryption_matrices[root.UID+"|m2"].end()
+	delete(encryption_matrices, root.UID+"|m2")
+	encryption_lock.Unlock()
+	if _, err := encryption_matrix_of(root, "m2"); err != nil {
+		t.Fatalf("CONTROL: root's device did not open again: %v", err)
+	}
+	encryption_running.Wait()
+	if n := told(); n != 2 {
+		t.Errorf("THE POINT: the message kept was told %d times in all once the device opened again, want twice", n)
+	}
+	if waiting() {
+		t.Error("THE POINT: the message still waits once told as the device opened again")
 	}
 }
 

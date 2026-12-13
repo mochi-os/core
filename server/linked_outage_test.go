@@ -212,10 +212,11 @@ func TestLinkedSessionsAfterClosureCancelled(t *testing.T) {
 	// which the apps are not handed (linked_inbound).
 	var lock sync.Mutex
 	var quiet []bool
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		lock.Lock()
 		defer lock.Unlock()
 		quiet = append(quiet, user_quiet(user))
+		return true
 	}
 	session := func() *linked_session {
 		linked_lock.Lock()

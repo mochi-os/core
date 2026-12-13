@@ -36,11 +36,12 @@ const (
 	xmpp_pep_size  = 65536
 )
 
-// xmpp_pep_private are the nodes the account alone reads, and that keep as
-// many items as any node may, unless a publish asks otherwise, as their
-// specifications have them: its bookmarks, as XEP-0402 keeps them and as
-// XEP-0048 keeps them through PEP (XEP-0223), and what it has displayed of
-// each conversation (XEP-0490), an item for each room or conversation.
+// xmpp_pep_private are the nodes the account alone reads, whatever access
+// they were made or set with (xmpp_node_access), and that keep as many items
+// as any node may, unless a publish asks otherwise, as their specifications
+// have them: its bookmarks, as XEP-0402 keeps them and as XEP-0048 keeps them
+// through PEP (XEP-0223), and what it has displayed of each conversation
+// (XEP-0490), an item for each room or conversation.
 var xmpp_pep_private = []string{xmpp_ns_bookmarks, "storage:bookmarks", "urn:xmpp:mds:displayed:0"}
 
 // An xmpp_node is how a node is set up: who may read it, and how many items
@@ -57,6 +58,22 @@ func xmpp_node_of(a *xmpp_account, node string) *xmpp_node_config {
 		return nil
 	}
 	return &xmpp_node_config{access: row_string(row, "access"), maximum: int(row_int(row, "maximum"))}
+}
+
+// xmpp_node_access is who may read a node of the account's as its
+// configuration has it, or "" where it has none. A node kept private
+// (xmpp_pep_private) is read by the account alone whatever its configuration
+// says - one made before such nodes were made private by default, or set
+// otherwise by a publish or a configuring - as one its contacts read gives
+// them its bookmarks, room passwords among them.
+func xmpp_node_access(node string, config *xmpp_node_config) string {
+	switch {
+	case config == nil:
+		return ""
+	case slices.Contains(xmpp_pep_private, node):
+		return "whitelist"
+	}
+	return config.access
 }
 
 // xmpp_pep_options reads what a publish asks of its node: who may read it
@@ -96,7 +113,7 @@ func xmpp_pep_publish(a *xmpp_account, node string, item string, payload string,
 	db.exec("delete from items where account=? and node=? and rowid not in (select rowid from items where account=? and node=? order by updated desc, rowid desc limit ?)", a.id, node, a.id, node, config.maximum)
 	inner := `<items node="` + xmpp_escape(node) + `"><item id="` + xmpp_escape(item) + `">` + payload + `</item></items>`
 	xmpp_pep_notify(a, inner)
-	xmpp_pep_tell(a, config, inner)
+	xmpp_pep_tell(a, node, config, inner)
 	if node == xmpp_ns_bookmarks {
 		xmpp_bookmark_published(a, item, payload)
 	}
@@ -127,7 +144,7 @@ func xmpp_pep_remove(a *xmpp_account, node string, item string) bool {
 	db.exec("delete from items where account=? and node=? and item=?", a.id, node, item)
 	inner := `<items node="` + xmpp_escape(node) + `"><retract id="` + xmpp_escape(item) + `"/></items>`
 	xmpp_pep_notify(a, inner)
-	xmpp_pep_tell(a, xmpp_node_of(a, node), inner)
+	xmpp_pep_tell(a, node, xmpp_node_of(a, node), inner)
 	return true
 }
 
@@ -147,9 +164,9 @@ func xmpp_pep_notify(a *xmpp_account, inner string) {
 // read - an OMEMO device list or bundle above all, which their clients
 // follow - as the account's own clients are told: each contact who sees the
 // account's presence, at their address, which their server gives each of
-// their clients.
-func xmpp_pep_tell(a *xmpp_account, config *xmpp_node_config, inner string) {
-	if config == nil || (config.access != "open" && config.access != "presence" && config.access != "roster") {
+// their clients. Who may read it is as xmpp_node_access has it.
+func xmpp_pep_tell(a *xmpp_account, node string, config *xmpp_node_config, inner string) {
+	if access := xmpp_node_access(node, config); access != "open" && access != "presence" && access != "roster" {
 		return
 	}
 	for _, item := range xmpp_roster(a) {
@@ -281,7 +298,7 @@ func xmpp_pep_iq(a *xmpp_account, s *xmpp_stanza) *xmpp_stanza {
 		}
 		if kind == "get" {
 			maximum := strconv.Itoa(config.maximum)
-			return xmpp_result(s, `<pubsub xmlns="`+xmpp_ns_pubsub_owner+`"><configure node="`+xmpp_escape(c.Node)+`"><x xmlns="`+xmpp_ns_forms+`" type="form"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var="pubsub#access_model" type="list-single"><value>`+config.access+`</value></field><field var="pubsub#max_items" type="text-single"><value>`+maximum+`</value></field></x></configure></pubsub>`)
+			return xmpp_result(s, `<pubsub xmlns="`+xmpp_ns_pubsub_owner+`"><configure node="`+xmpp_escape(c.Node)+`"><x xmlns="`+xmpp_ns_forms+`" type="form"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var="pubsub#access_model" type="list-single"><value>`+xmpp_node_access(c.Node, config)+`</value></field><field var="pubsub#max_items" type="text-single"><value>`+maximum+`</value></field></x></configure></pubsub>`)
 		}
 		fields := map[string]string{}
 		for _, f := range c.Fields {
@@ -328,8 +345,8 @@ func xmpp_pep_items_answer(a *xmpp_account, s *xmpp_stanza, node string, maximum
 }
 
 // xmpp_pep_iq_from answers someone else reading one of the account's nodes,
-// where its access lets them: anyone, or a contact who may see the account's
-// presence. A node they may not read is not found.
+// where its access (xmpp_node_access) lets them: anyone, or a contact who may
+// see the account's presence. A node they may not read is not found.
 func xmpp_pep_iq_from(a *xmpp_account, s *xmpp_stanza, from jid.JID) *xmpp_stanza {
 	if from.Bare().Equal(a.address) {
 		return xmpp_pep_iq(a, s)
@@ -339,16 +356,13 @@ func xmpp_pep_iq_from(a *xmpp_account, s *xmpp_stanza, from jid.JID) *xmpp_stanz
 		return xmpp_failure(s, "forbidden", "auth", "")
 	}
 	node := request.Pubsub.Items.Node
-	config := xmpp_node_of(a, node)
 	allowed := false
-	if config != nil {
-		switch config.access {
-		case "open":
-			allowed = true
-		case "presence", "roster":
-			item := xmpp_roster_item(a, from.Bare().String())
-			allowed = item != nil && (item.subscription == "from" || item.subscription == "both")
-		}
+	switch xmpp_node_access(node, xmpp_node_of(a, node)) {
+	case "open":
+		allowed = true
+	case "presence", "roster":
+		item := xmpp_roster_item(a, from.Bare().String())
+		allowed = item != nil && (item.subscription == "from" || item.subscription == "both")
 	}
 	if !allowed {
 		return xmpp_failure(s, "item-not-found", "cancel", "")

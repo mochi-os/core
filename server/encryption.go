@@ -446,6 +446,10 @@ func encryption_matrix_of(user *User, account string) (*encryption_matrix, error
 		d.poll(ctx)
 		d.missed(ctx, "")
 	}
+	// Every event that waited is read again: its key may have been held all
+	// along or come among what was missed, or the apps not have taken it
+	// when it was read (received).
+	d.retry(ctx)
 	return d, nil
 }
 
@@ -554,10 +558,10 @@ func encryption_miss(user *User, account string, raw []byte) {
 }
 
 // missed hands the device what its account's backlog holds, as the syncs
-// brought it while the device could not be opened, and reads again every
-// event that waited for a key: the key may have been held all along, or come
-// among what was missed. The backlog goes once handed over, so a server
-// stopped part way through hands it over again.
+// brought it while the device could not be opened; its opening then reads
+// again every event that waited (encryption_matrix_of). The backlog goes
+// once handed over, so a server stopped part way through hands it over
+// again.
 func (d *encryption_matrix) missed(ctx context.Context, since string) {
 	db := encryption_database(d.user)
 	if db == nil {
@@ -580,7 +584,6 @@ func (d *encryption_matrix) missed(ctx context.Context, since string) {
 		d.sync(ctx, []byte(json_encode(map[string]any{"to_device": map[string]any{"events": events}, "device_lists": map[string]any{"changed": changed}})), since)
 	}
 	db.exec_bg("encryption backlog", "delete from backlog where account=? and rowid<=?", d.account, row_int(rows[len(rows)-1], "rowid"))
-	d.retry(ctx)
 }
 
 // encryption_held is a device already open, or the failure of its opening
@@ -696,6 +699,23 @@ func encryption_open(ctx context.Context, user *User, account string) (*encrypti
 	}
 	d.restore(ctx)
 	return d, nil
+}
+
+// encryption_unquiet reads again, on each of a user's devices open, every
+// event that waited, as the user is shown again (user_unquiet): the apps took
+// none of those read while the user was quiet (linked_inbound).
+func encryption_unquiet(uid string) {
+	encryption_lock.Lock()
+	var devices []*encryption_matrix
+	for key, d := range encryption_matrices {
+		if strings.HasPrefix(key, uid+"|") {
+			devices = append(devices, d)
+		}
+	}
+	encryption_lock.Unlock()
+	for _, d := range devices {
+		d.retry(context.Background())
+	}
 }
 
 // encryption_drop_user forgets the devices held for a user, as the user
@@ -1313,9 +1333,10 @@ func (d *encryption_matrix) end() {
 }
 
 // received reads again the events of a room that waited for a key now come,
-// and hands them to the apps. An event leaves its wait only once read: the
-// key that came may be from later in its session than the event, and an
-// earlier one, from the key backup say, is still to come. Every event of the
+// and hands them to the apps. An event leaves its wait only once read and
+// taken by the apps: the key that came may be from later in its session than
+// the event, and an earlier one, from the key backup say, is still to come;
+// and an app not told is told at the next reading. Every event of the
 // session is tried whatever index the key begins at, since the store may
 // hold an earlier copy than the one that came.
 func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, session id.SessionID, first uint32) {
@@ -1326,7 +1347,7 @@ func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, sessio
 	if waiting, _ := db.exists("select 1 from pending where account=? and room=? and session=?", d.account, room.String(), session.String()); !waiting {
 		return
 	}
-	// The events read leave their wait once the apps are told of them, so a
+	// The events read leave their wait once the apps take them, so a
 	// reading that panics, as a failed database's must() raises, leaves each
 	// waiting, read again the next time. They are read under the session's
 	// hold of them (pending_lock), so a reading beside this one finds those
@@ -1352,8 +1373,12 @@ func (d *encryption_matrix) received(ctx context.Context, room id.RoomID, sessio
 				taken = append(taken, row_string(row, "id"))
 				events = append(events, message...)
 			}
-			if len(events) > 0 {
-				linked_inbound(d.user, d.account, "matrix", events)
+			// Those the apps did not take, as for a user closing their
+			// account or being restored, or in a call that failed, wait
+			// still, until the next reading or their thirty days are up
+			// (encryption_wait).
+			if len(events) > 0 && !linked_inbound(d.user, d.account, "matrix", events) {
+				return
 			}
 			for _, identifier := range taken {
 				db.exec_bg("encryption pending", "delete from pending where account=? and room=? and id=?", d.account, room.String(), identifier)

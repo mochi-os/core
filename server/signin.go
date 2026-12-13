@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/fnv"
 	"math/big"
 	"net"
 	"net/http"
@@ -1816,6 +1817,44 @@ func signin_device_free(user *User, client string, account string, device string
 	return !held
 }
 
+// signin_devices hold a device of an account's sign-ins from the check that
+// no other client holds it (signin_device_free), or from the end of the
+// sign-in a refresh renews, to the minting of the device's new tokens, so two
+// sign-ins naming one device at once do not each find it free. Striped by
+// user, account and device (signin_device_hold).
+var signin_devices [16]sync.Mutex
+
+// signin_device_hold takes the hold on a device of a user's account and
+// answers the function that lets it go; nothing is held for no device. A
+// holder never takes a second hold, which may be the stripe it holds.
+func signin_device_hold(user string, account string, device string) func() {
+	if device == "" {
+		return func() {}
+	}
+	digest := fnv.New32a()
+	digest.Write([]byte(user + "\x00" + account + "\x00" + device))
+	hold := &signin_devices[digest.Sum32()%uint32(len(signin_devices))]
+	hold.Lock()
+	return hold.Unlock
+}
+
+// signin_minting runs as a sign-in's tokens are about to be minted, with the
+// hold on its device taken where it has one; tests overlap sign-ins there.
+var signin_minting = func() {}
+
+// signin_spend ends the sign-in a refresh token renews and says whether this
+// redeem ended it. Its row goes in one statement, as a request is taken
+// (request_take), so of two redeems of one refresh token at once only the
+// one that removed the row mints; the rest of what ending a token ends
+// follows (token_delete).
+func signin_spend(hash string) bool {
+	if spent, _ := db_open("db/users.db").row("delete from tokens where hash=? and kind=? returning hash", hash, token_signin); spent == nil {
+		return false
+	}
+	token_delete(hash)
+	return true
+}
+
 // signin_mint mints the tokens for a sign-in: an access token that expires
 // when expiring is set, with a refresh token then, bound to the client, the
 // account, the key and the device - the one named, else the one the scope
@@ -1841,6 +1880,7 @@ func signin_mint(user *User, client string, name string, network string, account
 	if m.refresh != "" {
 		refresh = token_hash(m.refresh)
 	}
+	signin_minting()
 	db_open("db/users.db").exec("insert into tokens (hash, user, app, name, scopes, action, entity, created, expires, kind, client, account, network, jkt, refresh, device, password) values (?, ?, '', ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		token_hash(m.token), user.UID, name, json_encode(strings.Fields(scope)), now(), m.expires, token_signin, client, account, network, key, refresh, m.device, password)
 	db_open("db/sessions.db").exec("insert into accesses (hash, user, used) values (?, ?, ?)", token_hash(m.token), user.UID, now())
@@ -1863,11 +1903,18 @@ func signin_mint(user *User, client string, name string, network string, account
 func signin_issue(c *gin.Context, cl *signin_client, user *User, account string, scope string, key string, device string) {
 	// A Matrix client names its device in the scope; one that is Mochi's own,
 	// or another client's on the account, is not its to sign in as, since the
-	// token would read that device's messages and could sign it out.
+	// token would read that device's messages and could sign it out. The
+	// device is held from the check to the minting (signin_device_hold). A
+	// device named by the caller, a refresh's own, is held by the caller,
+	// and a new one is random, which no other sign-in holds.
 	if device == "" && cl.Network == "matrix" {
-		if named := signin_device(scope); named != "" && !signin_device_free(user, cl.ID, account, named) {
-			signin_fail(c, http.StatusBadRequest, "invalid_scope", "the device is not this client's")
-			return
+		if named := signin_device(scope); named != "" {
+			release := signin_device_hold(user.UID, account, named)
+			defer release()
+			if !signin_device_free(user, cl.ID, account, named) {
+				signin_fail(c, http.StatusBadRequest, "invalid_scope", "the device is not this client's")
+				return
+			}
 		}
 	}
 	m, _ := signin_mint(user, cl.ID, cl.Name, cl.Network, account, scope, key, device, cl.Network != "fediverse", "")
@@ -1960,7 +2007,16 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 			kept = append(kept, scope)
 		}
 	}
-	token_delete(t.Hash)
+	// The device is held from the old tokens' end to the new ones' minting,
+	// so no other client's sign-in finds it free between (signin_issue). A
+	// redeem of the same refresh token that ended them first leaves this
+	// one nothing to renew (signin_spend).
+	release := signin_device_hold(t.User, t.Account, t.Device)
+	defer release()
+	if !signin_spend(t.Hash) {
+		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token is unknown or another client's")
+		return
+	}
 	if len(t.Scopes) > 0 && len(kept) == 0 {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "none of the sign-in's scopes is one the client may ask for")
 		return

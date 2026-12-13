@@ -193,7 +193,7 @@ type inbound_log struct {
 
 func (log *inbound_log) install(t *testing.T) {
 	t.Helper()
-	linked_inbound = func(user *User, account string, network string, events []map[string]any) {
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
 		log.lock.Lock()
 		for _, event := range events {
 			event["account"] = account
@@ -201,6 +201,7 @@ func (log *inbound_log) install(t *testing.T) {
 			log.events = append(log.events, event)
 		}
 		log.lock.Unlock()
+		return true
 	}
 }
 

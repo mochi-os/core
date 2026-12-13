@@ -91,10 +91,17 @@ import (
 // afresh, as a long-running session holds the user as it was when it began. A
 // suspended user's is: suspending them ends their sessions, so what comes is
 // what was heard before, queued, or waiting for its key (user_quiet_status).
-// A variable so tests can watch it.
-var linked_inbound = func(user *User, account string, network string, events []map[string]any) {
-	if user == nil || len(events) == 0 || user_quiet_status(user.UID) {
-		return
+// Answers whether the apps took the events: false for a quiet user and for a
+// call the app failed, so a caller that holds the events, as the encrypted
+// ones waiting for their keys are held (received), keeps them to tell again;
+// true where nothing was left to tell or no app keeps conversations. A
+// variable so tests can watch it.
+var linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+	if user == nil || len(events) == 0 {
+		return true
+	}
+	if user_quiet_status(user.UID) {
+		return false
 	}
 	list := make([]any, 0, len(events))
 	for _, event := range events {
@@ -103,16 +110,18 @@ var linked_inbound = func(user *User, account string, network string, events []m
 		}
 	}
 	if len(list) == 0 {
-		return
+		return true
 	}
 	// Only the app the user keeps their conversations in hears them.
 	a := app_for_function(user, "linked/receive")
 	if a == nil {
-		return
+		return true
 	}
 	if _, err := activitypub_call(user, a, "linked/receive", Map{"account": account, "network": network, "events": list}); err != nil {
 		info("Linked %s account %s: %s did not take %d events: %v", network, account, a.id, len(events), err)
+		return false
 	}
+	return true
 }
 
 // === Presence ===

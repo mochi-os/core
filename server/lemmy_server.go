@@ -966,9 +966,14 @@ func lemmy_post_of(s *lemmy_session, post map[string]any) map[string]any {
 	key := mastodon_string(post, "id")
 	community, _ := post["community"].(map[string]any)
 	creator, _ := post["creator"].(map[string]any)
+	// Its id elsewhere, else its page, else, with no page on the account's
+	// domain, the permanent id minted there for it (mastodon_permanent).
 	ap := mastodon_string(post, "remote")
 	if ap == "" {
 		ap = mastodon_string(post, "link")
+	}
+	if ap == "" {
+		ap = mastodon_permanent(s.domain, "post", key)
 	}
 	return map[string]any{
 		"id":                 lemmy_number(s, "post", key),
@@ -1122,7 +1127,7 @@ func lemmy_comment_of(s *lemmy_session, comment map[string]any) map[string]any {
 	path = append(path, strconv.FormatInt(number, 10))
 	ap := mastodon_string(comment, "remote")
 	if ap == "" {
-		ap = mastodon_string(post, "link") + "#" + key
+		ap = mastodon_comment_uri(s.domain, comment, post)
 	}
 	community, _ := post["community"].(map[string]any)
 	return map[string]any{

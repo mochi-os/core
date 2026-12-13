@@ -734,9 +734,10 @@ func TestXMPPHostedRoomEnded(t *testing.T) {
 // closing user's client was in it - taken out of it as they went quiet, and
 // kept to be put back - is not put back as the closing is cancelled, so it is
 // not made anew; nor is the client pulled into a room made at the address
-// since by someone else. A room that did not end is put back as ever. The
-// quiet user's bookmark of the room goes untold to their contacts, as an
-// active user's is told.
+// since by someone else. A room that did not end is put back as ever. Neither
+// the quiet user's bookmark of the room nor an active user's goes to their
+// contacts as it is withdrawn, though their bookmarks were made before such
+// nodes were private by default, said to be read by them.
 func TestXMPPHostedRoomEndedClientKept(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	env.apps(t)
@@ -773,7 +774,8 @@ func TestXMPPHostedRoomEndedClientKept(t *testing.T) {
 		owner.expect(t, "the room ended", `id="d-`+room+`"`, `type="result"`)
 		conference_endings.Wait()
 	}
-	// Alice's bookmarks are read by her contacts, carol among them.
+	// Alice's bookmarks were made to be read by her contacts, carol among
+	// them.
 	alice := db_user_brief(env.alice, "networks")
 	alice.exec("insert into roster (account, address, subscription, listed, created, updated) values ('x1', 'carol@remote.test', 'both', 1, 1, 1)")
 	alice.exec("insert into nodes (account, node, access, maximum, created) values ('x1', ?, 'presence', 1000, 1)", xmpp_ns_bookmarks)
@@ -812,10 +814,19 @@ func TestXMPPHostedRoomEndedClientKept(t *testing.T) {
 		t.Error("THE POINT: putting alice's client back pulled it into a room someone else made where the one that ended was")
 	}
 
-	// Active again, her bookmark of a room that ends is told to carol, after
-	// the one that ended while she was closing would have been.
+	// Active again, her bookmark of a room that ends goes untold to carol
+	// too, who is told of a node she may read after it.
 	end(hall)
-	wait(t, "CONTROL: an active user's bookmark withdrawn told to her contacts", func() bool { return retracted(hall) == 1 })
+	if found, _ := alice.exists("select 1 from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, hall); found {
+		t.Error("CONTROL: the active user's bookmark of the room that ended kept")
+	}
+	xmpp_pep_publish(xmpp_account_of(mustjid("alice@example.com")), "urn:xmpp:avatar:metadata", "v1", `<metadata xmlns="urn:xmpp:avatar:metadata"/>`, nil)
+	wait(t, "CONTROL: carol told of a node she may read", func() bool {
+		return len(remote.heard(`to="carol@remote.test"`, "urn:xmpp:avatar:metadata")) > 0
+	})
+	if n := retracted(hall); n != 0 {
+		t.Errorf("THE POINT: an active user's bookmark withdrawn was told to her contacts %d times", n)
+	}
 	if n := retracted(club); n != 0 {
 		t.Errorf("THE POINT: a closing user's bookmark withdrawn was told to her contacts %d times", n)
 	}
@@ -1041,6 +1052,174 @@ func TestXMPPHostedRoomEndedUnconfigured(t *testing.T) {
 	}
 }
 
+// TestXMPPHostedRoomEndedJoinedAnew: an account whose own sessions were in a
+// room of this server's as it ended, and joined a room made at the address
+// since, before the accounts here are let go of the one that ended, keeps the
+// room it joined and its bookmark, chat told once that the room that ended
+// was left - though the ending's second is the second it joined, as the time
+// is kept in seconds. One kept since after the room ended, with no room at
+// the address now, keeps it too. An account whose client was in a room as it
+// ended, and bookmarked it again, not to be joined, once a room was made at
+// the address, keeps that bookmark; one bookmarked while the room that ended
+// was there goes. The rooms ended meanwhile are let go of together, an
+// account kept in one since its making let go of it.
+func TestXMPPHostedRoomEndedJoinedAnew(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	phone := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	phone.send(`<presence xmlns="jabber:client"/>`)
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	b := &xmpp_account{user: env.bob, id: "x2", address: mustjid("bob@example.com")}
+	club, lounge, den := "club@rooms.example.com", "lounge@rooms.example.com", "den@rooms.example.com"
+	bookmarked := func(user *User, account string, room string) bool {
+		found, _ := db_user_brief(user, "networks").exists("select 1 from items where account=? and node=? and item=?", account, xmpp_ns_bookmarks, room)
+		return found
+	}
+	lefts := func() int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+club && e["left"] == true {
+				n++
+			}
+		}
+		return n
+	}
+	in := func() bool {
+		c := conference_of(club)
+		if c == nil {
+			return false
+		}
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants["alice"]
+		return in
+	}
+	// The owner makes the room, and alice's own sessions join it.
+	create := func(id string) {
+		t.Helper()
+		owner.forget()
+		owner.send(`<presence xmlns="jabber:client" to="` + club + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		owner.expect(t, "the room made", `from="`+club+`/Bob"`, `code="201"`)
+		xmpp_configure(t, owner, club, id, "muc#roomconfig_roomname", "Club", "muc#roomconfig_persistentroom", "1")
+		xmpp_call(t, env.alice, api_account_room_join, sl.Tuple{sl.String("x1"), sl.String(club)})
+		if !in() || !bookmarked(env.alice, "x1", club) || xmpp_joined_of(a, club) == nil {
+			t.Fatalf("CONTROL: joined %v, bookmarked %v, kept %v", in(), bookmarked(env.alice, "x1", club), xmpp_joined_of(a, club) != nil)
+		}
+	}
+
+	// The rooms ended before them are still being let go of.
+	released := false
+	release := func() {
+		released = true
+		conference_ended_lock.Lock()
+		conference_ending = false
+		conference_ended_lock.Unlock()
+		conference_release(den, &conference_end{addresses: map[string]bool{}, periods: []conference_period{{start: 1, end: 999}}})
+		conference_endings.Wait()
+	}
+	t.Cleanup(func() {
+		if !released {
+			release()
+		}
+	})
+	conference_ended_lock.Lock()
+	conference_ending = true
+	conference_ended_lock.Unlock()
+
+	create("c1")
+	owner.send(`<iq xmlns="jabber:client" type="set" id="d1" to="` + club + `"><query xmlns="http://jabber.org/protocol/muc#owner"><destroy/></query></iq>`)
+	owner.expect(t, "the room ended", `id="d1"`, `type="result"`)
+	wait(t, "CONTROL: alice's own sessions hear the end", func() bool { return lefts() == 1 && xmpp_joined_of(a, club) == nil })
+	create("c2")
+	row, _ := db_user_brief(env.alice, "networks").row("select created from joined where account='x1' and room=?", club)
+	created := row_int(row, "created")
+	if made := conference_made(club); made == 0 || created < made {
+		t.Fatalf("CONTROL: the room made again at %d, joined at %d", made, created)
+	}
+	// The room ended in the second alice joined the one made again.
+	conference_ended_lock.Lock()
+	ending := conference_ended[club]
+	if ending != nil {
+		ending.periods[len(ending.periods)-1].end = created
+	}
+	conference_ended_lock.Unlock()
+	if ending == nil {
+		t.Fatal("CONTROL: the room's accounts let go of before the release")
+	}
+
+	// Alice's client is in another room, made a while ago, which bob
+	// bookmarked meanwhile; it ends, someone makes a room at its address, and
+	// her client bookmarks it again, not to be joined.
+	alice, bob := db_user_brief(env.alice, "networks"), db_user_brief(env.bob, "networks")
+	hall := "hall@rooms.example.com"
+	open := func(id string) {
+		t.Helper()
+		owner.forget()
+		owner.send(`<presence xmlns="jabber:client" to="` + hall + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+		owner.expect(t, "the room made", `from="`+hall+`/Bob"`, `code="201"`)
+		xmpp_configure(t, owner, hall, id, "muc#roomconfig_roomname", "Hall", "muc#roomconfig_persistentroom", "1")
+	}
+	bookmark := func(id string) {
+		t.Helper()
+		phone.send(`<iq xmlns="jabber:client" type="set" id="` + id + `"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:bookmarks:1"><item id="` + hall + `"><conference xmlns="urn:xmpp:bookmarks:1" name="Hall" autojoin="false"/></item></publish></pubsub></iq>`)
+		phone.expect(t, "the bookmark kept", `id="`+id+`"`, `type="result"`)
+	}
+	open("h1")
+	networks_database().exec("update conferences set created=created-100 where address=?", hall)
+	phone.send(`<presence xmlns="jabber:client" to="` + hall + `/Phone"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	wait(t, "CONTROL: alice's client in the room", func() bool {
+		c := conference_of(hall)
+		if c == nil {
+			return false
+		}
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.occupants["Phone"]
+		return in
+	})
+	bookmark("b1")
+	bob.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"false\"/>', ?)", xmpp_ns_bookmarks, hall, conference_made(hall)+50)
+	owner.send(`<iq xmlns="jabber:client" type="set" id="d2" to="` + hall + `"><query xmlns="http://jabber.org/protocol/muc#owner"><destroy/></query></iq>`)
+	owner.expect(t, "the room ended", `id="d2"`, `type="result"`)
+	open("h2")
+	bookmark("b2")
+	if xmpp_joined_of(a, hall) != nil {
+		t.Fatal("CONTROL: alice's own sessions joined the room bookmarked not to be joined")
+	}
+
+	// Alice's own sessions kept a room at an address since after the room
+	// there ended, none there now, and bob one since a room's making.
+	alice.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x1', 'alice@example.com', ?, 'alice', '', 0, 1000)", lounge)
+	alice.exec("insert into items (account, node, item, payload, updated) values ('x1', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", xmpp_ns_bookmarks, lounge)
+	conference_release(lounge, &conference_end{addresses: map[string]bool{"alice@example.com": true}, periods: []conference_period{{start: 1, end: 999}}})
+	bob.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x2', 'bob@example.com', ?, 'bob', '', 0, 500)", den)
+	bob.exec("insert into items (account, node, item, payload, updated) values ('x2', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"true\"/>', 1)", xmpp_ns_bookmarks, den)
+
+	release()
+	if xmpp_joined_of(a, club) == nil || !bookmarked(env.alice, "x1", club) {
+		t.Errorf("THE POINT: the room alice joined where the one that ended was let go of: kept %v, bookmarked %v", xmpp_joined_of(a, club) != nil, bookmarked(env.alice, "x1", club))
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := lefts(); n != 1 {
+		t.Errorf("THE POINT: chat told the room was left %d times, want once", n)
+	}
+	if xmpp_joined_of(a, lounge) == nil || !bookmarked(env.alice, "x1", lounge) {
+		t.Errorf("THE POINT: a room kept since after the room there ended let go of: kept %v, bookmarked %v", xmpp_joined_of(a, lounge) != nil, bookmarked(env.alice, "x1", lounge))
+	}
+	if xmpp_joined_of(b, den) != nil || bookmarked(env.bob, "x2", den) {
+		t.Errorf("CONTROL: a room kept since its making not let go of as it ended: kept %v, bookmarked %v", xmpp_joined_of(b, den) != nil, bookmarked(env.bob, "x2", den))
+	}
+	if !bookmarked(env.alice, "x1", hall) {
+		t.Error("THE POINT: alice's bookmark of the room made where the one that ended was let go of")
+	}
+	if bookmarked(env.bob, "x2", hall) {
+		t.Error("CONTROL: bob's bookmark made while the room that ended was there not let go of")
+	}
+}
+
 // TestXMPPHostedRoomKeptAnew: a room Mochi's own sessions kept since before
 // the room of this server's now at its address was made is kept as joined
 // when they join it again, so its end counts them among those of it; one
@@ -1228,7 +1407,7 @@ func TestXMPPWorkContainsAPanic(t *testing.T) {
 	}
 
 	saved_inbound := linked_inbound
-	linked_inbound = func(*User, string, string, []map[string]any) { panic("told") }
+	linked_inbound = func(*User, string, string, []map[string]any) bool { panic("told") }
 	(&omemo_device{user: env.alice, account: "x1"}).tell([]map[string]any{{"kind": "session"}})
 	settled("a device's telling", &encryption_running)
 	linked_inbound = saved_inbound
@@ -1813,9 +1992,11 @@ func TestXMPPRejoinBookmarkNickAsSpelt(t *testing.T) {
 // TestXMPPBookmarksPrivate: bookmarks a client publishes with no options
 // (XEP-0402) make a node the account alone reads, which keeps each of them:
 // a contact who sees its presence is neither told of them nor given them on
-// asking. A node no
-// specification keeps private is told to them as ever, and an access a
-// publish asks for is taken.
+// asking. A node no specification keeps private is told to them as ever, and
+// an access a publish asks for is kept; a node kept private is read by the
+// account alone all the same, as is one of bookmarks made before such nodes
+// were private by default, which said its contacts read it, its configuration
+// answered as read by the account alone.
 func TestXMPPBookmarksPrivate(t *testing.T) {
 	env := create_xmpp_server_env(t)
 	fake := env.apps(t)
@@ -1844,11 +2025,37 @@ func TestXMPPBookmarksPrivate(t *testing.T) {
 		t.Errorf("THE POINT: a contact given the account's bookmarks: %s", got)
 	}
 
-	// An access the publish asks for is taken, for a node kept private too.
+	// An access the publish asks for is kept, for a node kept private too,
+	// which its contacts read no more for it.
 	a.send(t, `<iq xmlns="jabber:client" type="set" id="p4"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="storage:bookmarks"><item id="current"><storage xmlns="storage:bookmarks"/></item></publish><publish-options><x xmlns="jabber:x:data" type="submit"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var="pubsub#access_model"><value>presence</value></field></x></publish-options></pubsub></iq>`)
 	a.expect(t, "the storage kept", `id="p4"`, `type="result"`)
 	if config := xmpp_node_of(alice, "storage:bookmarks"); config == nil || config.access != "presence" {
-		t.Errorf("THE POINT: an access a publish asked for not taken: %+v", config)
+		t.Errorf("THE POINT: an access a publish asked for not kept: %+v", config)
+	}
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p6"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:avatar:metadata"><item id="v2"><metadata xmlns="urn:xmpp:avatar:metadata"/></item></publish></pubsub></iq>`)
+	b.expect(t, "CONTROL: a contact told of a node it may read, published after the storage", "urn:xmpp:avatar:metadata", `id="v2"`)
+	b.silent(t, "THE POINT: a contact told of storage kept private, published for contacts to read", `node="storage:bookmarks"`)
+	b.send(t, `<iq xmlns="jabber:client" type="get" id="p7" to="alice@example.com"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="storage:bookmarks"/></pubsub></iq>`)
+	if got := b.expect(t, "the storage asked for answered", `id="p7"`); !strings.Contains(got, `type="error"`) || strings.Contains(got, "<storage") {
+		t.Errorf("THE POINT: a contact given storage kept private, published for contacts to read: %s", got)
+	}
+
+	// Bookmarks made before such nodes were private by default, said to be
+	// read by the account's contacts.
+	db_user_brief(env.alice, "networks").exec("update nodes set access='presence' where account='x1' and node=?", xmpp_ns_bookmarks)
+	hall := "hall@rooms.example.com"
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p8"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:bookmarks:1"><item id="`+hall+`"><conference xmlns="urn:xmpp:bookmarks:1" name="Hall" autojoin="false"><password>secret</password></conference></item></publish></pubsub></iq>`)
+	a.expect(t, "the bookmark kept", `id="p8"`, `type="result"`)
+	a.send(t, `<iq xmlns="jabber:client" type="set" id="p9"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:avatar:metadata"><item id="v3"><metadata xmlns="urn:xmpp:avatar:metadata"/></item></publish></pubsub></iq>`)
+	b.expect(t, "CONTROL: a contact told of a node it may read, published after the old bookmarks", "urn:xmpp:avatar:metadata", `id="v3"`)
+	b.silent(t, "THE POINT: a contact told of a bookmark, its room's password among it, of bookmarks made to be read by contacts", hall)
+	b.send(t, `<iq xmlns="jabber:client" type="get" id="p10" to="alice@example.com"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:bookmarks:1"/></pubsub></iq>`)
+	if got := b.expect(t, "the old bookmarks asked for answered", `id="p10"`); !strings.Contains(got, `type="error"`) || strings.Contains(got, hall) {
+		t.Errorf("THE POINT: a contact given bookmarks made to be read by contacts: %s", got)
+	}
+	a.send(t, `<iq xmlns="jabber:client" type="get" id="p11"><pubsub xmlns="http://jabber.org/protocol/pubsub#owner"><configure node="urn:xmpp:bookmarks:1"/></pubsub></iq>`)
+	if got := a.expect(t, "the old bookmarks' configuration answered", `id="p11"`); !strings.Contains(got, `>whitelist</value>`) {
+		t.Errorf("THE POINT: bookmarks made to be read by contacts answered as configured for them: %s", got)
 	}
 }
 

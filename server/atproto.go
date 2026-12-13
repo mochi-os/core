@@ -1585,6 +1585,12 @@ func atproto_subscribe(c *gin.Context) {
 		}
 		rows := stream_after(host, position, 100)
 		for _, row := range rows {
+			// The switch is read again before each frame, after the rows were:
+			// an event kept after Bluesky was switched off, read on a pass that
+			// began before, would otherwise go out.
+			if !network_enabled("bluesky") {
+				return
+			}
 			if err := ws.Write(ctx, websocket.MessageBinary, repository_bytes(row["body"])); err != nil {
 				return
 			}

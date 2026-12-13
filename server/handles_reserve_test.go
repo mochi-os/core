@@ -274,6 +274,97 @@ func TestHostedAccountUnderARelease(t *testing.T) {
 	}
 }
 
+// A handle released while a restored Bluesky account on it moves onto it: the
+// move holds the identity's hold (plc_hold) from its checks to its end, and
+// when the directory fails it releases the name it reserved, under the
+// handle's lock; the release held the handle's lock while it waited for that
+// hold to remove the account, so each waited for the other for good. The
+// release lets the handle's lock go before removing the accounts on its names
+// now (handle_free), and both end: the move refused, the account and the name
+// gone with the release.
+func TestHandleReleaseUnderARestoreMove(t *testing.T) {
+	alice, _, plc := create_appview_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	// The identity names this server on example.com with the account's key,
+	// under another address, so the move sends the directory an operation.
+	if err := plc_update(context.Background(), alice, "b1", did, func(op map[string]any) {
+		op["alsoKnownAs"] = []any{"at://alice.old.example"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Restored and waiting, its handle not held again here: its user chooses
+	// where it goes.
+	if err := restore_deactivate(alice.UID); err != nil {
+		t.Fatal(err)
+	}
+	db_open("db/users.db").exec("delete from handles where user=?", alice.UID)
+	// The move waits at the directory once it has reserved the name, and the
+	// directory then fails it.
+	reached, proceed := make(chan struct{}), make(chan struct{})
+	var paused sync.Once
+	plc.set(func(f *plc_fake) {
+		f.hook = func(string) {
+			if handle_get("example.com", "alice") == nil {
+				return
+			}
+			paused.Do(func() {
+				close(reached)
+				<-proceed
+				f.down = true
+			})
+		}
+	})
+	t.Cleanup(func() { plc.set(func(f *plc_fake) { f.hook, f.down = nil, false }) })
+	saved := handle_vacating
+	t.Cleanup(func() { handle_vacating = saved })
+	vacating := make(chan struct{})
+	var once sync.Once
+	handle_vacating = func() { once.Do(func() { close(vacating) }) }
+
+	moved := make(chan error, 1)
+	go func() { moved <- restore_ask(alice, "b1", "alice", "example.com") }()
+	select {
+	case <-reached:
+	case err := <-moved:
+		t.Fatalf("CONTROL: the move ended before asking the directory with the name reserved: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("CONTROL: the move never asked the directory")
+	}
+	released := make(chan error, 1)
+	go func() { released <- handle_release(alice, "example.com", "alice") }()
+	select {
+	case <-vacating:
+	case err := <-released:
+		t.Fatalf("CONTROL: the release ended before removing the accounts on the name: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("CONTROL: the release never came to the accounts on the name")
+	}
+	close(proceed)
+	deadline := time.After(20 * time.Second)
+	select {
+	case err := <-moved:
+		if err == nil {
+			t.Error("CONTROL: the move the directory failed was made")
+		}
+	case <-deadline:
+		t.Fatal("THE POINT: the move never ended, waiting for the release that waits for it")
+	}
+	select {
+	case err := <-released:
+		if err != nil {
+			t.Fatalf("the release failed: %v", err)
+		}
+	case <-deadline:
+		t.Fatal("THE POINT: the release never ended, waiting for the move that waits for it")
+	}
+	if h := handle_get("example.com", "alice"); h != nil {
+		t.Errorf("the name is still held once released: %+v", *h)
+	}
+	if account_hosted_get(alice, "b1") != nil {
+		t.Error("the account on the released name was kept")
+	}
+}
+
 // handle_holding answers how many hold or wait for a handle's lock
 // (handle_hold), and whether it is kept at all.
 func handle_holding(domain string, name string) (int, bool) {

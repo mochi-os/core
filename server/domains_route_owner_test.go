@@ -326,6 +326,117 @@ func TestOwnerAndAdministratorCanStillManageTheRoute(t *testing.T) {
 	}
 }
 
+// TestRouteEntityIsTheOwners. An entity route serves the entity it names on
+// the route owner's domain, so one a user could point at anyone's entity
+// published that entity on their domain unasked. A route's own entity is
+// taken by id or by fingerprint; another user's, or one that does not exist,
+// is refused, on creation and on an update that makes a route an entity route
+// or changes the entity it names. An administrator still routes to anyone's,
+// as the route's owner or naming another, and an update leaving the entity as
+// it is goes through.
+func TestRouteEntityIsTheOwners(t *testing.T) {
+	route_owner_env(t)
+	owner := route_owner_user(t, "owner", "user", "active")
+	admin := route_owner_user(t, "aadmin", "administrator", "active")
+	route_owner_user(t, "other", "user", "active")
+	route_owner_identity(t, "owner")
+	route_owner_identity(t, "other")
+	route_owner_domain(t, "entities.invalid")
+	db_open("db/domains.db").exec("insert into delegations (domain, path, owner, created, updated) values (?, ?, ?, ?, ?)",
+		"entities.invalid", "", owner.UID, now(), now())
+
+	create := sl.NewBuiltin("mochi.domain.route.create", api_domain_route_create)
+	update := sl.NewBuiltin("mochi.domain.route.update", api_domain_route_update)
+	created := func(thread *sl.Thread, path string, method string, target string, kwargs []sl.Tuple) error {
+		_, err := api_domain_route_create(thread, create, sl.Tuple{sl.String("entities.invalid"), sl.String(path), sl.String(method), sl.String(target)}, kwargs)
+		return err
+	}
+	updated := func(thread *sl.Thread, path string, kwargs []sl.Tuple) error {
+		_, err := api_domain_route_update(thread, update, sl.Tuple{sl.String("entities.invalid"), sl.String(path)}, kwargs)
+		return err
+	}
+	set := func(pairs ...string) []sl.Tuple {
+		var kwargs []sl.Tuple
+		for i := 0; i < len(pairs); i += 2 {
+			kwargs = append(kwargs, sl.Tuple{sl.String(pairs[i]), sl.String(pairs[i+1])})
+		}
+		return kwargs
+	}
+	target := func(path string) string {
+		if r := route_get("entities.invalid", path); r != nil {
+			return r.Method + " " + r.Target
+		}
+		return ""
+	}
+
+	thread, _ := route_owner_thread(t, owner)
+	for _, c := range []struct{ what, path, target string }{
+		{"another user's entity by id", "/other", "entity-other"},
+		{"another user's entity by fingerprint", "/print", "fp-other"},
+		{"an entity that does not exist", "/none", "entity-none"},
+	} {
+		if err := created(thread, c.path, "entity", c.target, nil); err == nil || err.Error() != "mochi.domain.route.create() entity not owned" {
+			t.Errorf("THE POINT: a route to %s was not refused as not owned: %v", c.what, err)
+		}
+		if got := target(c.path); got != "" {
+			t.Errorf("THE POINT: a refused route to %s was stored: %s", c.what, got)
+		}
+	}
+	for _, c := range []struct{ path, target string }{{"/mine", "entity-owner"}, {"/fingerprint", "fp-owner"}} {
+		if err := created(thread, c.path, "entity", c.target, nil); err != nil {
+			t.Errorf("CONTROL: a route to the owner's own entity %s was refused: %v", c.target, err)
+		}
+	}
+	// Another method's target is not an entity.
+	if err := created(thread, "/app", "app", "entity-other", nil); err != nil {
+		t.Errorf("CONTROL: an app route was refused: %v", err)
+	}
+
+	// Made an entity route, or its entity changed, by its own owner.
+	refused := func(err error) bool {
+		return err != nil && err.Error() == "mochi.domain.route.update() entity not owned"
+	}
+	if err := updated(thread, "/app", set("method", "entity")); !refused(err) {
+		t.Errorf("THE POINT: an app route naming another user's entity was made an entity route: %v", err)
+	}
+	if err := updated(thread, "/mine", set("target", "fp-other")); !refused(err) {
+		t.Errorf("THE POINT: an entity route was pointed at another user's entity: %v", err)
+	}
+	if err := updated(thread, "/mine", set("method", "entity", "target", "entity-none")); !refused(err) {
+		t.Errorf("THE POINT: an entity route was pointed at an entity that does not exist: %v", err)
+	}
+	if got := target("/app"); got != "app entity-other" {
+		t.Errorf("THE POINT: a refused update changed the app route: %s", got)
+	}
+	if got := target("/mine"); got != "entity entity-owner" {
+		t.Errorf("THE POINT: a refused update changed the entity route: %s", got)
+	}
+	if err := updated(thread, "/app", set("method", "entity", "target", "fp-owner")); err != nil {
+		t.Errorf("CONTROL: an app route made an entity route to the owner's entity was refused: %v", err)
+	}
+	if err := updated(thread, "/mine", set("method", "app", "target", "entity-other")); err != nil {
+		t.Errorf("CONTROL: an entity route made an app route was refused: %v", err)
+	}
+
+	// An administrator routes to anyone's entity, for themselves or naming
+	// the route's owner.
+	thread, _ = route_owner_thread(t, admin)
+	if err := created(thread, "/administrator", "entity", "entity-other", nil); err != nil {
+		t.Errorf("CONTROL: an administrator's route to another user's entity was refused: %v", err)
+	}
+	if err := created(thread, "/given", "entity", "fp-other", set("owner", owner.UID)); err != nil {
+		t.Errorf("CONTROL: an administrator's route to another user's entity, owned by a third, was refused: %v", err)
+	}
+	if err := updated(thread, "/fingerprint", set("target", "entity-other")); err != nil {
+		t.Errorf("CONTROL: an administrator's change of an entity route to another user's entity was refused: %v", err)
+	}
+	// The route's owner may still change what is not its entity.
+	thread, _ = route_owner_thread(t, owner)
+	if err := updated(thread, "/given", []sl.Tuple{{sl.String("priority"), sl.MakeInt(5)}}); err != nil {
+		t.Errorf("CONTROL: an update of an entity route's priority, its entity left as it is, was refused: %v", err)
+	}
+}
+
 // TestRouteUpdateRefusesAMissingRoute. route_update ran its UPDATE against no
 // rows and reported success; the owner lookup makes the absence visible.
 func TestRouteUpdateRefusesAMissingRoute(t *testing.T) {

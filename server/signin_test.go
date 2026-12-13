@@ -18,10 +18,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	sl "go.starlark.net/starlark"
@@ -463,6 +466,232 @@ func TestSigninMatrixDeviceHeld(t *testing.T) {
 	}
 	if n := minted(element, "MOCHI"); n != 0 {
 		t.Errorf("THE POINT: the refused sign-in as Mochi's device minted %d tokens", n)
+	}
+}
+
+// TestSigninRefreshRedeemedOnce: a refresh token redeemed twice at once, as a
+// client retrying a request it took for lost does, renews its sign-in once:
+// the redeem that ends the old tokens first mints, the other is refused, and
+// one sign-in holds the device. So for a client's refresh token and for a
+// password sign-in's.
+func TestSigninRefreshRedeemedOnce(t *testing.T) {
+	alice := create_signin_test_env(t)
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("r", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:PHONE"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=r&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	_, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+	refresh, _ := token["refresh_token"].(string)
+	if refresh == "" || token["device_id"] != "PHONE" {
+		t.Fatalf("CONTROL: the sign-in: %v", token)
+	}
+	password, err := signin_mint(alice, "", "Laptop", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("CONTROL: a password sign-in: %v", err)
+	}
+	signins := func(client string, device string) int {
+		return db_open("db/users.db").integer("select count(*) from tokens where user=? and account='m1' and kind=? and client=? and device=?", alice.UID, token_signin, client, device)
+	}
+	// waiting is how many goroutines of this test wait for the hold on a
+	// device.
+	waiting := func() int {
+		buffer := make([]byte, 1<<22)
+		for {
+			n := runtime.Stack(buffer, true)
+			if n < len(buffer) {
+				count := 0
+				for _, routine := range strings.Split(string(buffer[:n]), "\n\n") {
+					if strings.Contains(routine, "Mutex") && strings.Contains(routine, ".signin_device_hold(") && strings.Contains(routine, t.Name()) {
+						count++
+					}
+				}
+				return count
+			}
+			buffer = make([]byte, 2*len(buffer))
+		}
+	}
+	// twice redeems a refresh token twice, both redeems past their reading
+	// of the token before either ends it: each waits for the hold on the
+	// device, which the test holds until both do. Answers their statuses,
+	// in order.
+	twice := func(what string, device string, redeem func() int) []int {
+		t.Helper()
+		release := signin_device_hold(alice.UID, "m1", device)
+		statuses := make(chan int, 2)
+		for range 2 {
+			go func() { statuses <- redeem() }()
+		}
+		for limit := time.Now().Add(3 * time.Second); waiting() < 2; {
+			if time.Now().After(limit) {
+				release()
+				t.Fatalf("CONTROL: %s: the redeems did not both reach the hold", what)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		release()
+		answered := []int{<-statuses, <-statuses}
+		slices.Sort(answered)
+		return answered
+	}
+
+	if statuses := twice("a client's refresh token", "PHONE", func() int {
+		w, _ := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+refresh+"&client_id="+element, nil)
+		return w.Code
+	}); !slices.Equal(statuses, []int{200, 400}) {
+		t.Errorf("THE POINT: a client's refresh token redeemed twice at once answered %v, want one renewal and one refusal", statuses)
+	}
+	if n := signins(element, "PHONE"); n != 1 {
+		t.Errorf("THE POINT: the client holds %d sign-ins after its refresh token was redeemed twice, want 1", n)
+	}
+
+	if statuses := twice("a password sign-in's refresh token", "LAPTOP", func() int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": password.refresh})))
+		clients_refresh(c)
+		return w.Code
+	}); !slices.Equal(statuses, []int{200, 401}) {
+		t.Errorf("THE POINT: a password sign-in's refresh token redeemed twice at once answered %v, want one renewal and one refusal", statuses)
+	}
+	if n := signins("", "LAPTOP"); n != 1 {
+		t.Errorf("THE POINT: the password sign-in is %d sign-ins after its refresh token was redeemed twice, want 1", n)
+	}
+}
+
+// TestSigninMatrixDeviceOverlap: a device is held from the check that no other
+// client holds it to the minting of a sign-in's tokens, and from a refresh's
+// end of the old tokens to the minting of the new, so another client's
+// exchange naming the device at that moment is refused rather than minted
+// beside it: as it overlaps another client's exchange, a client's refresh,
+// and a password sign-in's refresh.
+func TestSigninMatrixDeviceOverlap(t *testing.T) {
+	alice := create_signin_test_env(t)
+	register := func(name string) string {
+		_, registered := signin_call("POST", "/oauth/register", `{"client_name":"`+name+`","redirect_uris":["https://`+name+`.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+		return registered["client_id"].(string)
+	}
+	verifier := strings.Repeat("o", 43)
+	// A code for a client naming a device, and its exchange.
+	coded := func(client string, name string, device string) string {
+		scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:" + device
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+client+"&redirect_uri="+url.QueryEscape("https://"+name+".example/cb")+"&response_type=code&state=o&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+		return code
+	}
+	exchange := func(client string, name string, code string) (int, map[string]any) {
+		w, answer := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://"+name+".example/cb")+"&client_id="+client+"&code_verifier="+verifier, nil)
+		return w.Code, answer
+	}
+	holders := func(device string) int {
+		return db_open("db/users.db").integer("select count(distinct client) from tokens where user=? and account='m1' and kind=? and device=?", alice.UID, token_signin, device)
+	}
+	saved := signin_minting
+	t.Cleanup(func() { signin_minting = saved })
+	// overlap runs first until it is about to mint its tokens, then second,
+	// waiting a while for it to end, and lets first mint; answers what
+	// second answered.
+	overlap := func(what string, first func(), second func() (int, map[string]any)) (int, map[string]any) {
+		t.Helper()
+		reached, proceed := make(chan struct{}), make(chan struct{})
+		var arrived atomic.Bool
+		signin_minting = func() {
+			if arrived.CompareAndSwap(false, true) {
+				close(reached)
+				<-proceed
+			}
+		}
+		defer func() { signin_minting = saved }()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			first()
+		}()
+		select {
+		case <-reached:
+		case <-done:
+			t.Fatalf("CONTROL: %s: the first sign-in ended before its minting", what)
+		}
+		type result struct {
+			code   int
+			answer map[string]any
+		}
+		answered := make(chan result, 1)
+		go func() {
+			code, answer := second()
+			answered <- result{code, answer}
+		}()
+		// A second sign-in the hold does not stop ends here, before the
+		// first's tokens are minted.
+		var r result
+		select {
+		case r = <-answered:
+		case <-time.After(500 * time.Millisecond):
+		}
+		close(proceed)
+		<-done
+		if r.code == 0 {
+			r = <-answered
+		}
+		return r.code, r.answer
+	}
+	element, other := register("element"), register("other")
+
+	// Two clients' exchanges naming one new device.
+	first, second := coded(element, "element", "PHONE"), coded(other, "other", "PHONE")
+	var token map[string]any
+	code, answer := overlap("two exchanges", func() { _, token = exchange(element, "element", first) }, func() (int, map[string]any) { return exchange(other, "other", second) })
+	if token["device_id"] != "PHONE" {
+		t.Fatalf("CONTROL: the first exchange: %v", token)
+	}
+	if code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: an exchange overlapping another client's was minted the device it was minting: %d %v", code, answer)
+	}
+	if n := holders("PHONE"); n != 1 {
+		t.Errorf("THE POINT: %d clients hold the device after two overlapping exchanges, want 1", n)
+	}
+
+	// A client's refresh, its old tokens ended and its new ones not yet
+	// minted.
+	refresh, _ := token["refresh_token"].(string)
+	third := coded(other, "other", "PHONE")
+	var renewed map[string]any
+	code, answer = overlap("a refresh", func() {
+		_, renewed = signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+refresh+"&client_id="+element, nil)
+	}, func() (int, map[string]any) { return exchange(other, "other", third) })
+	if renewed["device_id"] != "PHONE" {
+		t.Fatalf("CONTROL: the refresh: %v", renewed)
+	}
+	if code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: an exchange overlapping another client's refresh was minted its device: %d %v", code, answer)
+	}
+	if n := holders("PHONE"); n != 1 {
+		t.Errorf("THE POINT: %d clients hold the device after an exchange overlapped a refresh, want 1", n)
+	}
+
+	// A password sign-in's refresh.
+	password, err := signin_mint(alice, "", "Laptop", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("a password sign-in: %v", err)
+	}
+	fourth := coded(other, "other", "LAPTOP")
+	var status int
+	code, answer = overlap("a password sign-in's refresh", func() {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": password.refresh})))
+		clients_refresh(c)
+		status = w.Code
+	}, func() (int, map[string]any) { return exchange(other, "other", fourth) })
+	if status != 200 {
+		t.Fatalf("CONTROL: the password sign-in's refresh: %d", status)
+	}
+	if code != 400 || answer["error"] != "invalid_scope" {
+		t.Errorf("THE POINT: an exchange overlapping a password sign-in's refresh was minted its device: %d %v", code, answer)
+	}
+	if n := holders("LAPTOP"); n != 1 {
+		t.Errorf("THE POINT: %d clients hold the device after an exchange overlapped a password sign-in's refresh, want 1", n)
 	}
 }
 

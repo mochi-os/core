@@ -385,12 +385,13 @@ func TestXMPPSessionPanicCloses(t *testing.T) {
 	alice := create_linked_test_env(t)
 	fake := create_xmpp_fake(t, "secret")
 	var panicked atomic.Bool
-	linked_test_set(t, &linked_inbound, func(user *User, account string, network string, events []map[string]any) {
+	linked_test_set(t, &linked_inbound, func(user *User, account string, network string, events []map[string]any) bool {
 		for _, e := range events {
 			if e["kind"] == "session" && !panicked.Swap(true) {
 				panic("told")
 			}
 		}
+		return true
 	})
 	db_user(alice, "user").exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('x1', 'xmpp', 'alice', 'alice@example.org', ?, 1, 1)", json_encode(map[string]any{"id": "xmpp:alice@example.org", "address": "alice@example.org", "server": "example.org", "password": "secret"}))
 	linked_start(linked_get(alice, "x1"))

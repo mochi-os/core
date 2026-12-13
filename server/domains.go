@@ -1454,6 +1454,13 @@ func route_create(domain_name, path, method, target, context string, owner strin
 	return route_get(domain_name, path), nil
 }
 
+// route_entity_owned says whether an entity route's target, an entity's id or
+// fingerprint, names an entity the user owner holds here.
+func route_entity_owned(target string, owner string) bool {
+	e := entity_by_any(target)
+	return e != nil && owner != "" && e.User == owner
+}
+
 // Valid routing methods, matching the switch domains_middleware dispatches on.
 // A value outside this set stores a route that answers every request to its
 // path with unknown_route_method, so it is refused at write time.
@@ -2231,6 +2238,14 @@ func api_domain_route_create(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 		owner = owner_override
 	}
 
+	// An entity route serves the entity it names on the route owner's
+	// domain: one naming someone else's entity would publish it there
+	// unasked, so only an administrator routes to an entity the route's
+	// owner does not hold.
+	if method == "entity" && !user.administrator() && !route_entity_owned(target, owner) {
+		return sl_error(fn, "entity not owned")
+	}
+
 	_, err := route_create(domain, path, method, target, context, owner, priority)
 	if err != nil {
 		return sl_error(fn, "%v", err)
@@ -2323,6 +2338,23 @@ func api_domain_route_update(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs
 					updates["enabled"] = 0
 				}
 			}
+		}
+	}
+
+	// As on creation, an entity route names an entity its owner holds, but
+	// for an administrator's: checked where the update makes the route an
+	// entity route or changes the entity it names.
+	if !user.administrator() {
+		method, remethod := updates["method"].(string)
+		if !remethod {
+			method = existing.Method
+		}
+		target, retarget := updates["target"].(string)
+		if !retarget {
+			target = existing.Target
+		}
+		if method == "entity" && (remethod || retarget) && !route_entity_owned(target, existing.Owner) {
+			return sl_error(fn, "entity not owned")
 		}
 	}
 

@@ -965,6 +965,54 @@ func TestMastodonLinksWhereTheAppAnswers(t *testing.T) {
 	check("under a route over the whole domain to another app", "", "")
 }
 
+// TestMastodonPermanentIdWithNoPage: a post the feeds app links no page for on
+// the account's domain - one of another feed, where a route gives the domain
+// to the account's home feed alone - and with no id elsewhere had an empty
+// uri, its comments "#" and their ids, and the Lemmy post an empty ap_id:
+// clients key statuses on the uri, so every such post was one status. Each
+// has a tag URI minted on the account's domain for its own id now, the same
+// on each showing; one with a page keeps its page.
+func TestMastodonPermanentIdWithNoPage(t *testing.T) {
+	alice, _ := create_mastodon_test_env(t)
+	row, _ := db_user(alice, "user").row("select * from accounts where id='f1'")
+	s := mastodon_session_for(alice, row)
+	if s == nil {
+		t.Fatal("no session for the account")
+	}
+	lemmy := &lemmy_session{user: alice, row: row, account: "f1", handle: "alice", domain: "example.com", actor: s.actor}
+	item := func(id string, link string) map[string]any {
+		return map[string]any{"id": id, "feed": "feed2", "feed_name": "Other", "fingerprint": "fpfeed2", "created": now(), "body": "Hello", "format": "markdown",
+			"data": map[string]any{}, "tags": []any{}, "copies": []any{}, "attachments": []any{}, "remote": "", "link": link}
+	}
+	comment := func(id string, post map[string]any) map[string]any {
+		return map[string]any{"id": id, "post": post, "name": "Bob", "body": "Hi", "format": "markdown", "created": now(), "remote": ""}
+	}
+	check := func(when string, post map[string]any, uri string, reply string) {
+		t.Helper()
+		said := comment("c1", post)
+		for range 2 {
+			if got := mastodon_post(s, post)["uri"]; got != uri {
+				t.Errorf("THE POINT: %s, the status's uri = %v, want %q", when, got, uri)
+			}
+			if got := mastodon_comment(s, said, post, nil)["uri"]; got != reply {
+				t.Errorf("THE POINT: %s, the comment's uri = %v, want %q", when, got, reply)
+			}
+			if got := lemmy_post_of(lemmy, post)["ap_id"]; got != uri {
+				t.Errorf("THE POINT: %s, the Lemmy post's ap_id = %v, want %q", when, got, uri)
+			}
+			if got := lemmy_comment_of(lemmy, said)["ap_id"]; got != reply {
+				t.Errorf("THE POINT: %s, the Lemmy comment's ap_id = %v, want %q", when, got, reply)
+			}
+		}
+	}
+	check("with a page", item("p1", "https://example.com/feeds/fpfeed2/p1"), "https://example.com/feeds/fpfeed2/p1", "https://example.com/feeds/fpfeed2/p1#c1")
+	check("with no page on the domain", item("p2", ""), "tag:example.com,2026:post:p2", "tag:example.com,2026:comment:c1")
+	// Two posts with no page are two statuses.
+	if first, second := mastodon_post(s, item("p3", ""))["uri"], mastodon_post(s, item("p4", ""))["uri"]; first == second {
+		t.Errorf("THE POINT: two posts with no page share the uri %v", first)
+	}
+}
+
 // TestMastodonNotifications: the notifications the feeds app accounts for -
 // a reply, a favourite, a follow - are the account's, newest first, of the
 // kinds asked, grouped for newer clients; one dismissed is gone, and a

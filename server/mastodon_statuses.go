@@ -21,6 +21,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -301,8 +302,10 @@ func mastodon_slug(name string) string {
 }
 
 // mastodon_uri is an item's permanent id: its id elsewhere where it came
-// from there, else its copy on the account's network, else its page.
-func mastodon_uri(s *mastodon_session, item map[string]any) string {
+// from there, else its copy on the account's network, else its page, else,
+// for one with no page on the account's domain, the id mastodon_permanent
+// gives it as kind.
+func mastodon_uri(s *mastodon_session, kind string, item map[string]any) string {
 	if remote := mastodon_string(item, "remote"); strings.HasPrefix(remote, "https://") {
 		return remote
 	}
@@ -311,7 +314,30 @@ func mastodon_uri(s *mastodon_session, item map[string]any) string {
 			return mastodon_string(copy, "remote")
 		}
 	}
-	return mastodon_string(item, "link")
+	if link := mastodon_string(item, "link"); link != "" {
+		return link
+	}
+	return mastodon_permanent(s.domain, kind, mastodon_string(item, "id"))
+}
+
+// mastodon_permanent is the permanent id of an item of a kind with no
+// address of its own - a post of another feed, whose app links no page for it
+// on the account's domain where a route gives the domain to the account's
+// home feed alone - as a tag URI (RFC 4151) minted on the account's domain
+// for the item's own key: the same each time the item is shown, and naming no
+// page that is not there.
+func mastodon_permanent(domain string, kind string, key string) string {
+	return "tag:" + url_host(domain) + ",2026:" + kind + ":" + url.PathEscape(key)
+}
+
+// mastodon_comment_uri is the permanent id of a comment with none elsewhere:
+// its place on its post's page, or, for a post with no page on the account's
+// domain, the id mastodon_permanent gives it.
+func mastodon_comment_uri(domain string, comment map[string]any, post map[string]any) string {
+	if link := mastodon_string(post, "link"); link != "" {
+		return link + "#" + mastodon_string(comment, "id")
+	}
+	return mastodon_permanent(domain, "comment", mastodon_string(comment, "id"))
 }
 
 // mastodon_post is a post of the feeds app's as a status.
@@ -334,7 +360,7 @@ func mastodon_post(s *mastodon_session, post map[string]any) map[string]any {
 		"spoiler_text":           warning,
 		"visibility":             mastodon_visibility(mastodon_string(post, "visibility")),
 		"language":               nil,
-		"uri":                    mastodon_uri(s, post),
+		"uri":                    mastodon_uri(s, "post", post),
 		"url":                    mastodon_string(post, "link"),
 		"replies_count":          mastodon_integer(post, "comments"),
 		"reblogs_count":          mastodon_integer(post, "boosts"),
@@ -441,7 +467,7 @@ func mastodon_comment(s *mastodon_session, comment map[string]any, post map[stri
 		"poll":                   nil,
 	}
 	if status["uri"] == "" {
-		status["uri"] = mastodon_string(post, "link") + "#" + mastodon_string(comment, "id")
+		status["uri"] = mastodon_comment_uri(s.domain, comment, post)
 	}
 	if edited := mastodon_integer(comment, "edited"); edited > 0 {
 		status["edited_at"] = mastodon_time(edited)

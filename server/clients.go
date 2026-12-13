@@ -1198,7 +1198,16 @@ func clients_refresh(c *gin.Context) {
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "The refresh token has expired")
 		return
 	}
-	token_delete(t.Hash)
+	// The device is held from the old tokens' end to the new ones' minting,
+	// so no client's sign-in finds it free between (signin_issue). A redeem
+	// of the same refresh token that ended them first leaves this one
+	// nothing to renew (signin_spend).
+	release := signin_device_hold(t.User, t.Account, t.Device)
+	defer release()
+	if !signin_spend(t.Hash) {
+		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
+		return
+	}
 	json.Unmarshal([]byte(t.ScopesDB), &t.Scopes)
 	m, err := signin_mint(user, "", t.Name, "matrix", t.Account, strings.Join(t.Scopes, " "), "", t.Device, true, t.Password)
 	if err == signin_revoked {

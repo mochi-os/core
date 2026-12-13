@@ -99,11 +99,14 @@ func user_quiet_status(uid string) bool {
 // closing cancelled, a suspension ended - unless something else still does
 // (user_quiet): other networks are told their presence, and their XMPP
 // clients still connected, which a suspension leaves none of (user_suspend),
-// are shown again and put back in the rooms they were in (xmpp_reappear). It
-// is called with the user's closure held (closure_holding).
+// are shown again and put back in the rooms they were in (xmpp_reappear),
+// and the encrypted events the apps were not handed meanwhile are read again
+// (encryption_unquiet). It is called with the user's closure held
+// (closure_holding).
 func user_unquiet(uid string) {
 	presence_notify(uid)
 	xmpp_reappear(uid)
+	encryption_unquiet(uid)
 }
 
 // user_quiet_statuses are the statuses user_quiet answers true for, for a

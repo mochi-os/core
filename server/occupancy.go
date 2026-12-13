@@ -898,8 +898,10 @@ func xmpp_room_heard(a *xmpp_account, s *xmpp_stanza, from jid.JID) bool {
 // account belongs to it (conference_belongs), as to one its own client made
 // again: that one is kept as joined now, as a join of it keeps it
 // (xmpp_room_keep), and joined again. From someone else's the account is let
-// go as the room's end lets it go (xmpp_room_over), joining nothing. One kept
-// since the room there now was made is joined again; a room on another
+// go as the room's end lets it go (xmpp_room_over), joining nothing, its
+// bookmarks of the room made before the room there now going: one made since
+// is of that room, as a client that joined it bookmarks it, and stays. One
+// kept since the room there now was made is joined again; a room on another
 // server has no making here.
 func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 	room, err := jid.Parse(j.room)
@@ -907,9 +909,15 @@ func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 		return nil
 	}
 	row, _ := db_user_brief(a.user, "networks").row("select created from joined where account=? and room=?", a.id, strings.ToLower(j.room))
-	if row != nil && conference_made(j.room) > row_int(row, "created") {
+	if made := conference_made(j.room); row != nil && made > row_int(row, "created") {
 		if !conference_belongs(j.room, a.address.String()) {
-			xmpp_room_over(a, j.room, user_quiet_now(a.user.UID), xmpp_bookmarked(a, j.room))
+			var bookmarks []xmpp_published
+			for _, b := range xmpp_bookmarks(a, j.room) {
+				if b.updated < made {
+					bookmarks = append(bookmarks, b)
+				}
+			}
+			xmpp_room_over(a, j.room, user_quiet_now(a.user.UID), xmpp_room_unkeep(a, j.room, row_int(row, "created")), bookmarks)
 			return nil
 		}
 		db_user_brief(a.user, "networks").exec("update joined set created=? where account=? and room=?", now(), a.id, strings.ToLower(j.room))
@@ -940,7 +948,7 @@ func xmpp_room_rejoin(a *xmpp_account, j *xmpp_joined) error {
 
 // xmpp_room_drop stops keeping a room for an account, and reports whether it
 // was kept. A room goes in more than one way at once - the room putting the
-// account out (xmpp_room_heard), its end here (xmpp_rooms_ended), a refusal
+// account out (xmpp_room_heard), its end here (xmpp_room_unkeep), a refusal
 // (xmpp_room_rejoin), a client's bookmark withdrawn (xmpp_bookmark_withdrawn)
 // - and the one that took it tells the apps the room was left, once.
 func xmpp_room_drop(a *xmpp_account, room string) bool {
@@ -952,17 +960,47 @@ func xmpp_room_drop(a *xmpp_account, room string) bool {
 	return taken > 0
 }
 
+// xmpp_room_unkeep stops keeping a room for an account as its end here goes
+// (xmpp_rooms_ended, xmpp_room_rejoin), only as Mochi's own sessions kept it
+// when it was judged to go: since the moment then read. One a join has kept
+// anew since (xmpp_room_keep) is of a room made at the address after, and
+// stays, as does one kept from the second a room there now was made on,
+// which the end takes for that room's (conference_end.later). It reports
+// whether it was kept so, as xmpp_room_drop does.
+func xmpp_room_unkeep(a *xmpp_account, room string, created int64) bool {
+	query := "delete from joined where account=? and room=? and created=?"
+	args := []any{a.id, strings.ToLower(room), created}
+	if made := conference_made(room); made > 0 {
+		query += " and created<?"
+		args = append(args, made)
+	}
+	result, err := db_user_brief(a.user, "networks").internal.Exec(query, args...)
+	if err != nil {
+		return false
+	}
+	taken, _ := result.RowsAffected()
+	return taken > 0
+}
+
+// xmpp_room_judged runs as a room's end has judged what of an account goes
+// with it, before it goes (xmpp_rooms_ended); tests change what is kept
+// there.
+var xmpp_room_judged = func(a *xmpp_account, room string) {}
+
 // xmpp_rooms_ended lets rooms of this server's that have ended, by address,
 // go from each hosted XMPP account here that was of them (conference_end),
 // in one pass over the users, as the room putting an account out does
 // (xmpp_room_heard): its bookmarks go, and its keeping, the apps told it was
 // left where it was kept. An account that was not of it keeps what it kept of
 // the address, and one that was keeps a bookmark made since a room was made
-// there after it ended (conference_end.bookmarks). A user whose letting go panics, as a failed database's must()
-// does, is passed over, the others let go still. Mochi's own sessions hear the
-// end only where they are in the room; where they were not - their user
-// quiet, the room having forgotten them - and for an account whose clients
-// alone bookmarked it, the room would be joined again, and made anew. A
+// there after it ended (conference_end.bookmarks). What goes goes as it was
+// when judged: a keeping a join renewed, or a bookmark a client published
+// again, since it was read stays (xmpp_room_unkeep, xmpp_room_over). A user
+// whose letting go panics, as a failed database's must() does, is passed
+// over, the others let go still. Mochi's own sessions hear the end only
+// where they are in the room; where they were not - their user quiet, the
+// room having forgotten them - and for an account whose clients alone
+// bookmarked it, the room would be joined again, and made anew. A
 // bookmark withdrawn is told only to clients available (xmpp_pep_notify),
 // which a quiet user (user_quiet, or suspended) has none of. A quiet user's
 // room goes too, so that a room someone makes at the address meanwhile is
@@ -990,9 +1028,13 @@ func xmpp_rooms_ended(ended map[string]*conference_end) {
 				kept := xmpp_kept_since(a)
 				for address, ending := range ended {
 					room := strings.ToLower(address)
-					if ending.includes(a, room, kept) {
-						xmpp_room_over(a, room, quiet, ending.bookmarks(a, room))
+					if !ending.includes(a, room, kept) {
+						continue
 					}
+					bookmarks := ending.bookmarks(a, room)
+					xmpp_room_judged(a, room)
+					created, keeps := kept[room]
+					xmpp_room_over(a, room, quiet, keeps && xmpp_room_unkeep(a, room, created), bookmarks)
 				}
 			}
 		})
@@ -1011,17 +1053,28 @@ func xmpp_kept_since(a *xmpp_account) map[string]int64 {
 }
 
 // xmpp_room_over lets an account go of a room of this server's that ended
-// (xmpp_rooms_ended): the bookmarks of it given go (xmpp_bookmarked, or those
-// of them of the room that ended), and its keeping, the apps told it was
-// left where it was kept, or, for a user quiet (user_quiet) as read by the
-// caller, once they return (xmpp_room_owe), their bookmark going untold.
-func xmpp_room_over(a *xmpp_account, room string, quiet bool, bookmarks []string) {
-	kept := xmpp_room_drop(a, room)
-	for _, item := range bookmarks {
-		if quiet {
-			db_user_brief(a.user, "networks").exec("delete from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, item)
-		} else {
-			xmpp_pep_remove(a, xmpp_ns_bookmarks, item)
+// (xmpp_rooms_ended, xmpp_room_rejoin), its keeping taken by the caller
+// (xmpp_room_unkeep) where kept: the bookmarks of it given go, each only as
+// it was read (xmpp_published), one a client published again since staying,
+// as does one published from the second a room there now was made on
+// (conference_end.later), and the apps are told it was left where it was
+// kept, or, for a user quiet (user_quiet) as read by the caller, once they
+// return (xmpp_room_owe), their bookmark going untold.
+func xmpp_room_over(a *xmpp_account, room string, quiet bool, kept bool, bookmarks []xmpp_published) {
+	made := conference_made(room)
+	for _, b := range bookmarks {
+		query := "delete from items where account=? and node=? and item=? and updated<=?"
+		args := []any{a.id, xmpp_ns_bookmarks, b.item, b.updated}
+		if made > 0 {
+			query += " and updated<?"
+			args = append(args, made)
+		}
+		result, err := db_user_brief(a.user, "networks").internal.Exec(query, args...)
+		if err != nil {
+			continue
+		}
+		if taken, _ := result.RowsAffected(); taken > 0 && !quiet {
+			xmpp_pep_removed(a, xmpp_ns_bookmarks, b.item)
 		}
 	}
 	switch {

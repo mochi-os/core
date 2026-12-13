@@ -1682,18 +1682,18 @@ func (e *conference_end) includes(a *xmpp_account, room string, kept map[string]
 }
 
 // bookmarks are an account's bookmarks of the room that ended
-// (xmpp_bookmarked), to go with it: not one made since a room was made at
-// the address after it ended (later), which is of that room, as a client
-// that joined it bookmarks it, whatever Mochi's own sessions keep.
-func (e *conference_end) bookmarks(a *xmpp_account, room string) []string {
-	var items []string
-	for _, item := range xmpp_bookmarked(a, room) {
-		row, _ := db_user_brief(a.user, "networks").row("select updated from items where account=? and node=? and item=?", a.id, xmpp_ns_bookmarks, item)
-		if row != nil && !e.later(room, row_int(row, "updated")) {
-			items = append(items, item)
+// (xmpp_bookmarks), to go with it, each as it was read: not one made since a
+// room was made at the address after it ended (later), which is of that
+// room, as a client that joined it bookmarks it, whatever Mochi's own
+// sessions keep.
+func (e *conference_end) bookmarks(a *xmpp_account, room string) []xmpp_published {
+	var bookmarks []xmpp_published
+	for _, b := range xmpp_bookmarks(a, room) {
+		if !e.later(room, b.updated) {
+			bookmarks = append(bookmarks, b)
 		}
 	}
-	return items
+	return bookmarks
 }
 
 // later reports whether a keeping of a room's address since a moment - Mochi's

@@ -1242,8 +1242,10 @@ func api_account_add(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 		defer hosted.Unlock()
 		release := handle_hold(domain, handle_normalise(name))
 		defer release()
+		// A name being freed, or under a handle being freed, takes no
+		// account until it has gone (handle_releasing).
 		h := handle_lookup(domain, name)
-		if h == nil || h.User != user.UID {
+		if h == nil || h.User != user.UID || handle_releasing(h.Domain, h.Name) {
 			return sl_error(fn, "%v", refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain}))
 		}
 		// A group (a forum's community, phase 20) is a fediverse account on a
@@ -1402,14 +1404,15 @@ var account_hosted_checked = func() {}
 // core: a registration in development (clients.go). Not for Bluesky, whose
 // identity the directory must hold first. The handle is read again under its
 // lock (handle_hold), as mochi.account.add reads it, so none is made on a
-// name released since the caller read it. Answers the account's id.
+// name released since the caller read it, or on one being freed
+// (handle_releasing). Answers the account's id.
 func account_hosted_add(user *User, ptype string, h *handle) (string, error) {
 	hosted := account_hosted_lock(user)
 	hosted.Lock()
 	defer hosted.Unlock()
 	release := handle_hold(h.Domain, h.Name)
 	defer release()
-	if held := handle_get(h.Domain, h.Name); held == nil || held.User != user.UID {
+	if held := handle_get(h.Domain, h.Name); held == nil || held.User != user.UID || handle_releasing(h.Domain, h.Name) {
 		return "", fmt.Errorf("the handle is not held")
 	}
 	if account_hosted(user, ptype, h.Domain, h.Name) != nil {

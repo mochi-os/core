@@ -394,6 +394,11 @@ func signin_unavailable(c *gin.Context, retry int64, description string) {
 // client interface asks a restored user's client to (clients_authenticate).
 const signin_waiting = 60
 
+// signin_busy is how long a client is asked to wait before it refreshes
+// again a sign-in whose ending failed in the database (signin_spend): its
+// refresh token is kept, for the next refresh to renew.
+const signin_busy = 5
+
 // === Clients ===
 
 // client_registered reads a client registered through an issuer by id: one
@@ -1846,13 +1851,21 @@ var signin_minting = func() {}
 // redeem ended it. Its row goes in one statement, as a request is taken
 // (request_take), so of two redeems of one refresh token at once only the
 // one that removed the row mints; the rest of what ending a token ends
-// follows (token_delete).
-func signin_spend(hash string) bool {
-	if spent, _ := db_open("db/users.db").row("delete from tokens where hash=? and kind=? returning hash", hash, token_signin); spent == nil {
-		return false
+// follows (token_delete). The error is a statement that failed, a write held
+// up past its busy timeout say, which leaves the sign-in as it was: not one
+// already ended, so the client is asked to come back (signin_busy) rather
+// than told its refresh token is gone.
+func signin_spend(hash string) (bool, error) {
+	spent, err := db_open("db/users.db").row("delete from tokens where hash=? and kind=? returning hash", hash, token_signin)
+	if err != nil {
+		warn("Sign-in not ended for its refresh: %v", err)
+		return false, err
+	}
+	if spent == nil {
+		return false, nil
 	}
 	token_delete(hash)
-	return true
+	return true, nil
 }
 
 // signin_mint mints the tokens for a sign-in: an access token that expires
@@ -2013,7 +2026,12 @@ func signin_token_refresh(c *gin.Context, cl *signin_client, key string) {
 	// one nothing to renew (signin_spend).
 	release := signin_device_hold(t.User, t.Account, t.Device)
 	defer release()
-	if !signin_spend(t.Hash) {
+	spent, err := signin_spend(t.Hash)
+	if err != nil {
+		signin_unavailable(c, signin_busy, "the refresh token could not be renewed now")
+		return
+	}
+	if !spent {
 		signin_fail(c, http.StatusBadRequest, "invalid_grant", "the refresh token is unknown or another client's")
 		return
 	}

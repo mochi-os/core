@@ -142,10 +142,16 @@ func xmpp_pep_remove(a *xmpp_account, node string, item string) bool {
 		return false
 	}
 	db.exec("delete from items where account=? and node=? and item=?", a.id, node, item)
+	xmpp_pep_removed(a, node, item)
+	return true
+}
+
+// xmpp_pep_removed tells the account's clients, and the contacts who may
+// read the node, that an item of it was withdrawn (xmpp_pep_remove).
+func xmpp_pep_removed(a *xmpp_account, node string, item string) {
 	inner := `<items node="` + xmpp_escape(node) + `"><retract id="` + xmpp_escape(item) + `"/></items>`
 	xmpp_pep_notify(a, inner)
 	xmpp_pep_tell(a, node, xmpp_node_of(a, node), inner)
-	return true
 }
 
 // xmpp_pep_notify tells each of the account's clients of a change to a node.
@@ -392,15 +398,33 @@ func xmpp_bookmark_drop(a *xmpp_account, room string) {
 // address is the same in any case, its letters folded as its rules fold them
 // (xmpp_folded), beyond ASCII too.
 func xmpp_bookmarked(a *xmpp_account, room string) []string {
-	folded := xmpp_folded(room)
-	rows, _ := db_user_brief(a.user, "networks").rows("select item from items where account=? and node=? order by updated desc, rowid desc", a.id, xmpp_ns_bookmarks)
 	var items []string
-	for _, row := range rows {
-		if item := row_string(row, "item"); xmpp_folded(item) == folded {
-			items = append(items, item)
-		}
+	for _, b := range xmpp_bookmarks(a, room) {
+		items = append(items, b.item)
 	}
 	return items
+}
+
+// An xmpp_published is an item of a node as read, with when it was last
+// published, so that it goes only as it was then (xmpp_room_over): one
+// published again since stays.
+type xmpp_published struct {
+	item    string
+	updated int64
+}
+
+// xmpp_bookmarks is the account's bookmarks of a room as xmpp_bookmarked has
+// them, each with when it was last published.
+func xmpp_bookmarks(a *xmpp_account, room string) []xmpp_published {
+	folded := xmpp_folded(room)
+	rows, _ := db_user_brief(a.user, "networks").rows("select item, updated from items where account=? and node=? order by updated desc, rowid desc", a.id, xmpp_ns_bookmarks)
+	var bookmarks []xmpp_published
+	for _, row := range rows {
+		if item := row_string(row, "item"); xmpp_folded(item) == folded {
+			bookmarks = append(bookmarks, xmpp_published{item: item, updated: row_int(row, "updated")})
+		}
+	}
+	return bookmarks
 }
 
 // xmpp_folded is an address as its rules have it (jid.Parse), its case

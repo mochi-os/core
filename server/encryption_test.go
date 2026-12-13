@@ -713,7 +713,7 @@ func TestEncryptionPendingContainsAPanic(t *testing.T) {
 		}
 		return saved(user, account, network, events)
 	}
-	rd.retry(ctx)
+	rd.retry()
 	encryption_running.Wait()
 	if !refused.Load() {
 		t.Fatal("CONTROL: the message was not read again")
@@ -723,7 +723,7 @@ func TestEncryptionPendingContainsAPanic(t *testing.T) {
 	}
 
 	linked_inbound = saved
-	rd.retry(ctx)
+	rd.retry()
 	read := log.find(t, "decrypted", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
 	if read["body"] != "Late" {
 		t.Errorf("THE POINT: the message read by the next reading: %v", read)
@@ -803,8 +803,8 @@ func TestEncryptionPendingToldOnce(t *testing.T) {
 		return saved(user, account, network, events)
 	}
 	var both sync.WaitGroup
-	both.Go(func() { rd.retry(ctx) })
-	both.Go(func() { rd.retry(ctx) })
+	both.Go(func() { rd.retry() })
+	both.Go(func() { rd.retry() })
 	both.Wait()
 	encryption_running.Wait()
 	lock.Lock()
@@ -820,7 +820,9 @@ func TestEncryptionPendingToldOnce(t *testing.T) {
 // TestEncryptionPendingToldAgain: an event the apps did not take once its key
 // came - a call to them that failed, its user closing their account - waits,
 // and is read and told again as the user is shown again, the closing
-// cancelled, and as the account's device next opens, as at a restart.
+// cancelled, and as the account's device next opens, as at a restart; not as
+// a suspension is lifted that leaves the user closing, and not once it has
+// waited thirty days, when the next reading lets it go.
 func TestEncryptionPendingToldAgain(t *testing.T) {
 	_, root, log, room, ad, rd := encryption_pair(t)
 	ctx := context.Background()
@@ -890,11 +892,27 @@ func TestEncryptionPendingToldAgain(t *testing.T) {
 	}
 	users.exec("update users set status='closing', purge=? where uid=?", now()+86400, root.UID)
 	failing.Store(false)
+
+	// The device reads again what waited, as an opening does, while root
+	// closes: nothing is read for the apps to refuse, and the message waits.
 	before := refused.Load()
-	rd.retry(ctx)
+	rd.retry()
 	encryption_running.Wait()
-	if refused.Load() == before || !waiting() || told() != 0 {
-		t.Fatalf("CONTROL: the message read while root closes: refused %d, waiting %v, told %d", refused.Load()-before, waiting(), told())
+	if n := refused.Load() - before; n != 0 || !waiting() || told() != 0 {
+		t.Errorf("THE POINT: the message was read again while root closes: refused %d, waiting %v, told %d", n, waiting(), told())
+	}
+
+	// Root is suspended as they close, and the suspension lifted: root is
+	// quiet still, closing, so nothing is read again for the apps to refuse.
+	users.exec("update users set suspended=1 where uid=?", root.UID)
+	before = refused.Load()
+	user_activate(root.UID)
+	encryption_running.Wait()
+	if row, _ := users.row("select status, suspended from users where uid=?", root.UID); row_string(row, "status") != "closing" || row_int(row, "suspended") != 0 {
+		t.Fatalf("CONTROL: root once the suspension was lifted: %v", row)
+	}
+	if n := refused.Load() - before; n != 0 || !waiting() || told() != 0 {
+		t.Errorf("THE POINT: the message was read again as the suspension of a user still closing was lifted: refused %d, waiting %v, told %d", n, waiting(), told())
 	}
 
 	// The closing is cancelled.
@@ -919,7 +937,8 @@ func TestEncryptionPendingToldAgain(t *testing.T) {
 	encryption_matrices[root.UID+"|m2"].end()
 	delete(encryption_matrices, root.UID+"|m2")
 	encryption_lock.Unlock()
-	if _, err := encryption_matrix_of(root, "m2"); err != nil {
+	reopened, err := encryption_matrix_of(root, "m2")
+	if err != nil {
 		t.Fatalf("CONTROL: root's device did not open again: %v", err)
 	}
 	encryption_running.Wait()
@@ -928,6 +947,150 @@ func TestEncryptionPendingToldAgain(t *testing.T) {
 	}
 	if waiting() {
 		t.Error("THE POINT: the message still waits once told as the device opened again")
+	}
+
+	// Kept again past its thirty days, the apps failing still: the next
+	// reading lets it go unread.
+	encryption_database(root).exec("insert or ignore into pending (account, room, session, id, event, created) values (?, ?, ?, ?, ?, ?)", kept["account"], kept["room"], kept["session"], kept["id"], kept["event"], now()-31*86400)
+	if !waiting() {
+		t.Fatal("CONTROL: the message does not wait a third time")
+	}
+	failing.Store(true)
+	before = refused.Load()
+	reopened.retry()
+	encryption_running.Wait()
+	if n := refused.Load() - before; n != 0 || waiting() {
+		t.Errorf("THE POINT: the message past its thirty days was read again %d times, waiting %v, want let go unread", n, waiting())
+	}
+}
+
+// TestEncryptionRetrySuspended: an event that waited, the apps not having
+// taken it, is read again as the device opens while its user is suspended
+// but not closing: a suspension alone leaves what is taken in theirs
+// (linked_inbound), so the event is told rather than left to wait out the
+// suspension, or its thirty days.
+func TestEncryptionRetrySuspended(t *testing.T) {
+	_, root, log, room, ad, rd := encryption_pair(t)
+	ctx := context.Background()
+	encryption_database(root).exec("delete from devices where account='m2'")
+	members, _ := ad.rooms.GetRoomJoinedOrInvitedMembers(ctx, id.RoomID(room))
+	if err := ad.machine.ShareGroupSession(ctx, id.RoomID(room), members); err != nil {
+		t.Fatal(err)
+	}
+	db := networks_database()
+	held, _ := db.rows("select * from messages where user='@root:example.com' and device=?", rd.device)
+	db.exec("delete from messages where user='@root:example.com' and device=?", rd.device)
+	sent := encryption_sent(t, ad.user, "m1", map[string]any{"conversation": room, "content": "Late"}, "chat|p1")
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == sent["id"] })
+	told := func() int {
+		log.lock.Lock()
+		defer log.lock.Unlock()
+		n := 0
+		for _, e := range log.events {
+			if e["kind"] == "decrypted" && e["account"] == "m2" && e["id"] == sent["id"] {
+				n++
+			}
+		}
+		return n
+	}
+	waiting := func() bool {
+		found, _ := encryption_database(root).exists("select 1 from pending where account='m2' and id=?", sent["id"])
+		return found
+	}
+	saved := linked_inbound
+	t.Cleanup(func() { linked_inbound = saved })
+	var failing atomic.Bool
+	failing.Store(true)
+	var refused atomic.Int32
+	linked_inbound = func(user *User, account string, network string, events []map[string]any) bool {
+		for _, e := range events {
+			if e["kind"] == "decrypted" && account == "m2" && e["id"] == sent["id"] && failing.Load() {
+				refused.Add(1)
+				return false
+			}
+		}
+		return saved(user, account, network, events)
+	}
+	for _, row := range held {
+		db.exec("insert into messages (user, device, sender, type, content, created) values (?, ?, ?, ?, ?, ?)", row["user"], row["device"], row["sender"], row["type"], row["content"], row["created"])
+	}
+	encryption_database(root).exec("insert into devices (account, device, created) values ('m2', ?, 1)", rd.device)
+	encryption_delivered("@root:example.com", rd.device)
+	wait(t, "CONTROL: the message read once its key came", func() bool { return refused.Load() > 0 })
+	encryption_running.Wait()
+	if !waiting() || told() != 0 {
+		t.Fatalf("CONTROL: the message the apps did not take: waiting %v, told %d", waiting(), told())
+	}
+
+	failing.Store(false)
+	db_open("db/users.db").exec("update users set suspended=1 where uid=?", root.UID)
+	if !user_quiet_now(root.UID) || user_quiet_status(root.UID) {
+		t.Fatalf("CONTROL: root suspended, not closing: quiet now %v, quiet by status %v", user_quiet_now(root.UID), user_quiet_status(root.UID))
+	}
+	rd.retry()
+	encryption_running.Wait()
+	if n := told(); n != 1 || waiting() {
+		t.Errorf("THE POINT: the message read again as the device opened while root was suspended was told %d times, waiting %v, want told once", n, waiting())
+	}
+}
+
+// TestEncryptionRetryOneSessionAtATime: the events that waited are read again
+// as a user is shown again away from the caller, which holds the user's
+// closure, and one session after another: sessions anyone who can send to
+// the account can make up start no reading each at once.
+func TestEncryptionRetryOneSessionAtATime(t *testing.T) {
+	_, root, _, room, _, _ := encryption_pair(t)
+	encryption_running.Wait()
+	db := encryption_database(root)
+	sessions := 6
+	for i := range sessions {
+		session := fmt.Sprintf("made-up-%d", i)
+		e := matrix_event{ID: fmt.Sprintf("$made-up-%d", i), Type: "m.room.encrypted", Sender: "@stranger:remote.example", Content: map[string]any{"algorithm": "m.megolm.v1.aes-sha2", "sender_key": "key", "device_id": "STRANGER", "session_id": session, "ciphertext": "text"}}
+		db.exec("insert into pending (account, room, session, id, event, created) values ('m2', ?, ?, ?, ?, ?)", room, session, e.ID, json_encode(e), now())
+	}
+	saved := encryption_rereading
+	t.Cleanup(func() { encryption_rereading = saved })
+	// The first reading waits for the test, and each a while, so readings
+	// begun at once overlap.
+	release := make(chan struct{})
+	var first atomic.Bool
+	var active, most, read atomic.Int32
+	encryption_rereading = func(session id.SessionID) {
+		if !strings.HasPrefix(string(session), "made-up-") {
+			return
+		}
+		n := active.Add(1)
+		for {
+			if m := most.Load(); n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		read.Add(1)
+		if first.CompareAndSwap(false, true) {
+			<-release
+		}
+		time.Sleep(50 * time.Millisecond)
+		active.Add(-1)
+	}
+	returned := make(chan struct{})
+	go func() {
+		encryption_unquiet(root.UID)
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("THE POINT: root was shown again only once the events that waited were read")
+	}
+	wait(t, "CONTROL: a reading begun as root was shown again", func() bool { return read.Load() > 0 })
+	close(release)
+	encryption_running.Wait()
+	if n := read.Load(); n != int32(sessions) {
+		t.Fatalf("CONTROL: %d of the %d sessions read again as root was shown again", n, sessions)
+	}
+	if n := most.Load(); n != 1 {
+		t.Errorf("THE POINT: %d sessions read again at once, want one at a time", n)
 	}
 }
 
@@ -1423,9 +1586,12 @@ func TestEncryptionLinkedRestarted(t *testing.T) {
 	linked_start(linked_get(c.root, "m3"))
 	wait(t, "CONTROL: the device opened as the next session began", func() bool { return c.held() != nil })
 	c.read(t)
-	if left, _ := db.exists("select 1 from backlog where account='m3'"); left {
-		t.Error("THE POINT: the backlog kept once handed to the device")
-	}
+	// The messages may be read before the backlog that brought the key goes:
+	// the key is read as it is handed over, and the backlog goes after.
+	wait(t, "THE POINT: the backlog to go once handed to the device", func() bool {
+		left, _ := db.exists("select 1 from backlog where account='m3'")
+		return !left
+	})
 }
 
 // TestEncryptionMissKept: what a closed device's syncs brought it is kept in

@@ -469,6 +469,25 @@ func TestSigninMatrixDeviceHeld(t *testing.T) {
 	}
 }
 
+// signin_hold_waiting is how many goroutines of a test wait for the hold on a
+// device (signin_device_hold).
+func signin_hold_waiting(t *testing.T) int {
+	buffer := make([]byte, 1<<22)
+	for {
+		n := runtime.Stack(buffer, true)
+		if n < len(buffer) {
+			count := 0
+			for _, routine := range strings.Split(string(buffer[:n]), "\n\n") {
+				if strings.Contains(routine, "Mutex") && strings.Contains(routine, ".signin_device_hold(") && strings.Contains(routine, t.Name()) {
+					count++
+				}
+			}
+			return count
+		}
+		buffer = make([]byte, 2*len(buffer))
+	}
+}
+
 // TestSigninRefreshRedeemedOnce: a refresh token redeemed twice at once, as a
 // client retrying a request it took for lost does, renews its sign-in once:
 // the redeem that ends the old tokens first mints, the other is refused, and
@@ -494,24 +513,6 @@ func TestSigninRefreshRedeemedOnce(t *testing.T) {
 	signins := func(client string, device string) int {
 		return db_open("db/users.db").integer("select count(*) from tokens where user=? and account='m1' and kind=? and client=? and device=?", alice.UID, token_signin, client, device)
 	}
-	// waiting is how many goroutines of this test wait for the hold on a
-	// device.
-	waiting := func() int {
-		buffer := make([]byte, 1<<22)
-		for {
-			n := runtime.Stack(buffer, true)
-			if n < len(buffer) {
-				count := 0
-				for _, routine := range strings.Split(string(buffer[:n]), "\n\n") {
-					if strings.Contains(routine, "Mutex") && strings.Contains(routine, ".signin_device_hold(") && strings.Contains(routine, t.Name()) {
-						count++
-					}
-				}
-				return count
-			}
-			buffer = make([]byte, 2*len(buffer))
-		}
-	}
 	// twice redeems a refresh token twice, both redeems past their reading
 	// of the token before either ends it: each waits for the hold on the
 	// device, which the test holds until both do. Answers their statuses,
@@ -523,7 +524,7 @@ func TestSigninRefreshRedeemedOnce(t *testing.T) {
 		for range 2 {
 			go func() { statuses <- redeem() }()
 		}
-		for limit := time.Now().Add(3 * time.Second); waiting() < 2; {
+		for limit := time.Now().Add(3 * time.Second); signin_hold_waiting(t) < 2; {
 			if time.Now().After(limit) {
 				release()
 				t.Fatalf("CONTROL: %s: the redeems did not both reach the hold", what)
@@ -590,8 +591,8 @@ func TestSigninMatrixDeviceOverlap(t *testing.T) {
 	saved := signin_minting
 	t.Cleanup(func() { signin_minting = saved })
 	// overlap runs first until it is about to mint its tokens, then second,
-	// waiting a while for it to end, and lets first mint; answers what
-	// second answered.
+	// until it ends or waits for the hold on the device, and lets first mint;
+	// answers what second answered.
 	overlap := func(what string, first func(), second func() (int, map[string]any)) (int, map[string]any) {
 		t.Helper()
 		reached, proceed := make(chan struct{}), make(chan struct{})
@@ -623,11 +624,17 @@ func TestSigninMatrixDeviceOverlap(t *testing.T) {
 			answered <- result{code, answer}
 		}()
 		// A second sign-in the hold does not stop ends here, before the
-		// first's tokens are minted.
+		// first's tokens are minted; one it stops is seen waiting for it.
 		var r result
-		select {
-		case r = <-answered:
-		case <-time.After(500 * time.Millisecond):
+		for limit := time.Now().Add(10 * time.Second); r.code == 0 && signin_hold_waiting(t) == 0; {
+			if time.Now().After(limit) {
+				close(proceed)
+				t.Fatalf("CONTROL: %s: the second sign-in neither ended nor waited for the hold", what)
+			}
+			select {
+			case r = <-answered:
+			case <-time.After(10 * time.Millisecond):
+			}
 		}
 		close(proceed)
 		<-done
@@ -692,6 +699,70 @@ func TestSigninMatrixDeviceOverlap(t *testing.T) {
 	}
 	if n := holders("LAPTOP"); n != 1 {
 		t.Errorf("THE POINT: %d clients hold the device after an exchange overlapped a password sign-in's refresh, want 1", n)
+	}
+}
+
+// TestSigninRefreshSpendFailed: a refresh whose ending of the old sign-in
+// fails in the database, as a write held up past its busy timeout does, is
+// asked to come back rather than told its refresh token is gone: the
+// sign-in is kept, and the next refresh renews it. So for a client's refresh
+// token and for a password sign-in's.
+func TestSigninRefreshSpendFailed(t *testing.T) {
+	alice := create_signin_test_env(t)
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("f", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:PHONE"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=f&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	_, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+	refresh, _ := token["refresh_token"].(string)
+	if refresh == "" {
+		t.Fatalf("CONTROL: the sign-in: %v", token)
+	}
+	password, err := signin_mint(alice, "", "Laptop", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("CONTROL: a password sign-in: %v", err)
+	}
+	kept := func(refresh string) bool {
+		found, _ := db_open("db/users.db").exists("select 1 from tokens where refresh=? and kind=?", token_hash(refresh), token_signin)
+		return found
+	}
+	renewed := func(refresh string) (*httptest.ResponseRecorder, map[string]any) {
+		return signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+refresh+"&client_id="+element, nil)
+	}
+	matrix := func(refresh string) (*httptest.ResponseRecorder, map[string]any) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": refresh})))
+		clients_refresh(c)
+		var answer map[string]any
+		json.Unmarshal(w.Body.Bytes(), &answer)
+		return w, answer
+	}
+
+	users := db_open("db/users.db")
+	users.exec("create trigger busy before delete on tokens begin select raise(abort, 'database is locked'); end")
+	t.Cleanup(func() { users.exec("drop trigger if exists busy") })
+	if w, answer := renewed(refresh); w.Code != 503 || answer["error"] != "temporarily_unavailable" || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a client's refresh whose ending failed answered %d %v, Retry-After %q, want asked to come back", w.Code, answer, w.Header().Get("Retry-After"))
+	}
+	if !kept(refresh) {
+		t.Error("THE POINT: a client's sign-in is gone after a refresh whose ending failed")
+	}
+	if w, answer := matrix(password.refresh); w.Code != 503 || answer["errcode"] != "M_UNKNOWN" || w.Header().Get("Retry-After") == "" {
+		t.Errorf("THE POINT: a password sign-in's refresh whose ending failed answered %d %v, Retry-After %q, want asked to come back", w.Code, answer, w.Header().Get("Retry-After"))
+	}
+	if !kept(password.refresh) {
+		t.Error("THE POINT: a password sign-in is gone after a refresh whose ending failed")
+	}
+
+	users.exec("drop trigger busy")
+	if w, answer := renewed(refresh); w.Code != 200 || answer["refresh_token"] == nil {
+		t.Errorf("THE POINT: a client's refresh once the database answers again: %d %v", w.Code, answer)
+	}
+	if w, answer := matrix(password.refresh); w.Code != 200 || answer["refresh_token"] == nil {
+		t.Errorf("THE POINT: a password sign-in's refresh once the database answers again: %d %v", w.Code, answer)
 	}
 }
 

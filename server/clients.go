@@ -1204,7 +1204,13 @@ func clients_refresh(c *gin.Context) {
 	// nothing to renew (signin_spend).
 	release := signin_device_hold(t.User, t.Account, t.Device)
 	defer release()
-	if !signin_spend(t.Hash) {
+	spent, err := signin_spend(t.Hash)
+	if err != nil {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The refresh token could not be renewed now")
+		return
+	}
+	if !spent {
 		clients_error(c, http.StatusUnauthorized, "M_UNKNOWN_TOKEN", "Unknown refresh token")
 		return
 	}

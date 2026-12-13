@@ -365,6 +365,457 @@ func TestHandleReleaseUnderARestoreMove(t *testing.T) {
 	}
 }
 
+// handle_gate answers a channel a test holds a goroutine at, and the function
+// that opens it, which may be called again once it is open.
+func handle_gate() (chan struct{}, func()) {
+	gate := make(chan struct{})
+	var once sync.Once
+	return gate, func() { once.Do(func() { close(gate) }) }
+}
+
+// handle_goroutines are the goroutines a test runs, each waited for as the
+// test ends, once the gates the test may still hold them at are opened, so
+// none outlives the test's data.
+type handle_goroutines struct {
+	group sync.WaitGroup
+}
+
+func (g *handle_goroutines) run(f func()) {
+	g.group.Add(1)
+	go func() {
+		defer g.group.Done()
+		f()
+	}()
+}
+
+func (g *handle_goroutines) cleanup(t *testing.T, opens ...func()) {
+	t.Cleanup(func() {
+		for _, open := range opens {
+			open()
+		}
+		ended := make(chan struct{})
+		go func() {
+			g.group.Wait()
+			close(ended)
+		}()
+		select {
+		case <-ended:
+		case <-time.After(20 * time.Second):
+			t.Error("a goroutine of the test never ended")
+		}
+	})
+}
+
+// handle_marks answers the names marked as being freed now (handle_free).
+func handle_marks() []string {
+	handle_families_lock.Lock()
+	defer handle_families_lock.Unlock()
+	marks := []string{}
+	for name := range handle_freeing {
+		marks = append(marks, name)
+	}
+	return marks
+}
+
+// handle_hook answers a hook that holds its first caller at a gate, closing
+// reached as it arrives, and lets every later caller through at once.
+func handle_hook(reached chan struct{}, gate chan struct{}) func() {
+	var mutex sync.Mutex
+	first := true
+	return func() {
+		mutex.Lock()
+		holding := first
+		first = false
+		mutex.Unlock()
+		if holding {
+			close(reached)
+			<-gate
+		}
+	}
+}
+
+// Releases of one name that overlap, as a double submit or an administrator's
+// release beside its holder's makes them, and someone else then taking the
+// name. The first lets the handle's lock go to remove the account on the name
+// (handle_free), marking the name as being freed; the second goes on beside
+// it, never waiting for it, frees the name, and leaves the first's mark,
+// which refuses the name to anyone until the first ends. Once it has, alice
+// reserves the name, with a name under it, and makes an account on it. A
+// third release whose row was read before all this then frees with that row:
+// the request that read it before the others ended (handle_release reads the
+// row, then frees it), or a demotion that listed the name (handles_demoted).
+// No mark stands by then, so what protects alice is that the freeing reads
+// the row it was asked to release, by its holder and when it was reserved:
+// it read by domain and name alone, and removed alice's account and names.
+// There is no hook between that read and the freeing, so the test frees with
+// the row directly (handle_delete).
+func TestHandleReleaseSparesTheNextHoldersName(t *testing.T) {
+	alice, _ := create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	setting_set("handles", "5")
+	h, err := handle_reserve(root, "example.com", "rooty", "handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := account_hosted_add(root, "fediverse", h); err != nil {
+		t.Fatal(err)
+	}
+	stale := handle_get("example.com", "rooty")
+	if stale == nil {
+		t.Fatal("CONTROL: the name was not reserved")
+	}
+	saved := handle_vacating
+	t.Cleanup(func() { handle_vacating = saved })
+	vacating := make(chan struct{})
+	proceed, unblock := handle_gate()
+	handle_vacating = handle_hook(vacating, proceed)
+	var goroutines handle_goroutines
+	goroutines.cleanup(t, unblock)
+	first, second := make(chan error, 1), make(chan error, 1)
+	goroutines.run(func() { first <- handle_release(root, "example.com", "rooty") })
+	select {
+	case <-vacating:
+	case err := <-first:
+		t.Fatalf("CONTROL: the first release ended before removing the account on the name: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("CONTROL: the first release never came to the account on the name")
+	}
+	goroutines.run(func() { second <- handle_release(root, "example.com", "rooty") })
+	select {
+	case err := <-second:
+		if err != nil {
+			t.Fatalf("the second release failed: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the second release never ended while the first was freeing the name")
+	}
+	if handle_get("example.com", "rooty") != nil {
+		t.Fatal("CONTROL: the second release did not free the name")
+	}
+	if !handle_releasing("example.com", "rooty") {
+		t.Error("the second release took the first's mark away")
+	}
+	if _, err := handle_reserve(alice, "example.com", "rooty", "handle"); err == nil || err.Error() != "taken" {
+		t.Errorf("alice's reservation of a name still being freed was answered %v, want taken", err)
+	}
+	unblock()
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("the first release failed: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the first release never ended")
+	}
+	if marks := handle_marks(); len(marks) > 0 {
+		t.Errorf("names are still marked as being freed once every release ended: %v", marks)
+	}
+	taken, err := handle_reserve(alice, "example.com", "rooty", "handle")
+	if err != nil {
+		t.Fatalf("CONTROL: alice could not reserve the freed name: %v", err)
+	}
+	if _, err := handle_reserve(alice, "example.com", "rooty_news", "handle"); err != nil {
+		t.Fatalf("CONTROL: alice could not reserve a name under it: %v", err)
+	}
+	if _, err := account_hosted_add(alice, "fediverse", taken); err != nil {
+		t.Fatalf("CONTROL: alice could not make an account on it: %v", err)
+	}
+	if err := handle_delete(stale); err != nil {
+		t.Errorf("the release with the row read before, its name gone, failed: %v", err)
+	}
+	if h := handle_get("example.com", "rooty"); h == nil || h.User != alice.UID {
+		t.Errorf("THE POINT: alice's name, reserved once the release she had nothing to do with had freed it, is gone: %+v", h)
+	}
+	if h := handle_get("example.com", "rooty_news"); h == nil || h.User != alice.UID {
+		t.Errorf("THE POINT: the name under alice's handle went with an earlier holder's release: %+v", h)
+	}
+	if account_hosted(alice, "fediverse", "example.com", "rooty") == nil {
+		t.Error("THE POINT: alice's account on the name she now holds was removed by an earlier holder's release")
+	}
+}
+
+// A handle released while its holder makes an account on a name under it,
+// alternating names, each time the release lets the handle's lock go to
+// remove the accounts it found (handle_free): the release looked again, found
+// the new account, and went round once more, for as long as the holder kept
+// at it, so an administrator's release, a demotion or a deletion's purge
+// never ended. The handle is marked as being freed now (handle_releasing): no
+// account is made on a name under it, by mochi.account.add or a caller in
+// core, and no name reserved or given under it, until the release ends, and
+// the release ends at its second look.
+func TestHandleReleaseEndsWhileAccountsKeepComing(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	app := create_external_app("app2")
+	if err := permission_grant(root, app.id, "accounts/write"); err != nil {
+		t.Fatal(err)
+	}
+	var names []*handle
+	for _, name := range []string{"rooty", "rooty_news", "rooty_blog"} {
+		h, err := handle_reserve(root, "example.com", name, "handle")
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, h)
+	}
+	if _, err := account_hosted_add(root, "fediverse", names[0]); err != nil {
+		t.Fatal(err)
+	}
+	add := func(name string) error {
+		thread := create_test_thread(root, app)
+		thread.SetLocal("context", context.Background())
+		_, err := api_account_add(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String("fediverse")}, []sl.Tuple{{sl.String("handle"), sl.String(name)}, {sl.String("domain"), sl.String("example.com")}})
+		return err
+	}
+	// The next of the names with no account on it now, or nil for none.
+	empty := func() *handle {
+		for _, h := range names {
+			if account_hosted(root, "fediverse", h.Domain, h.Name) == nil {
+				return h
+			}
+		}
+		return nil
+	}
+	saved := handle_vacating
+	t.Cleanup(func() { handle_vacating = saved })
+	// The holder keeps at it until the release ends or the test gives up.
+	stop, halt := handle_gate()
+	var goroutines handle_goroutines
+	goroutines.cleanup(t, halt)
+	var mutex sync.Mutex
+	rounds := 0
+	var made []string
+	handle_vacating = func() {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		mutex.Lock()
+		defer mutex.Unlock()
+		rounds++
+		// An account on a name the last look found none on, each way one
+		// is made, while the accounts it found are still there.
+		if h := empty(); h != nil {
+			if err := add(h.Name); err == nil {
+				made = append(made, fmt.Sprintf("round %d: an account on %s by mochi.account.add", rounds, h.Name))
+			} else if !refused(err, "errors.handle_not_held", "") {
+				t.Errorf("round %d: the account by mochi.account.add on %s was refused as %v, want errors.handle_not_held", rounds, h.Name, err)
+			}
+		}
+		if h := empty(); h != nil {
+			if _, err := account_hosted_add(root, "fediverse", h); err == nil {
+				made = append(made, fmt.Sprintf("round %d: an account on %s by a caller in core", rounds, h.Name))
+			} else if err.Error() != "the handle is not held" {
+				t.Errorf("round %d: the account by a caller in core on %s was refused as %v, want the handle not held", rounds, h.Name, err)
+			}
+		}
+		name := fmt.Sprintf("rooty_r%d", rounds)
+		if _, err := handle_reserve(root, "example.com", name, "handle"); err == nil {
+			made = append(made, fmt.Sprintf("round %d: the name %s reserved", rounds, name))
+		} else if err.Error() != "parent" {
+			t.Errorf("round %d: the reservation of %s was refused as %v, want parent", rounds, name, err)
+		}
+		name = fmt.Sprintf("rooty_g%d", rounds)
+		if _, reason, err := handle_give(root, root, "example.com", name); err == nil && reason == "" {
+			made = append(made, fmt.Sprintf("round %d: the name %s given", rounds, name))
+		} else if reason != "parent" {
+			t.Errorf("round %d: the gift of %s was refused as %q (%v), want parent", rounds, name, reason, err)
+		}
+	}
+	released := make(chan error, 1)
+	goroutines.run(func() { released <- handle_release(root, "example.com", "rooty") })
+	select {
+	case err := <-released:
+		if err != nil {
+			t.Errorf("the release failed: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		mutex.Lock()
+		t.Errorf("THE POINT: the release went round %d times in 20s and was still going while accounts kept coming: %v", rounds, made[:min(len(made), 4)])
+		mutex.Unlock()
+		return
+	}
+	mutex.Lock()
+	defer mutex.Unlock()
+	if len(made) > 0 {
+		t.Errorf("THE POINT: made under a handle being released: %v", made)
+	}
+	if rounds != 1 {
+		t.Errorf("the release went round %d times, want 1", rounds)
+	}
+	for _, r := range handles_all() {
+		if r.Domain == "example.com" && (r.Name == "rooty" || r.Parent == "rooty") {
+			t.Errorf("the name %s is still held once its handle was released", r.Name)
+		}
+	}
+	for _, account := range accounts_hosted(root, "") {
+		data := account_data(account)
+		name := fmt.Sprint(data["handle"])
+		if data["domain"] == "example.com" && (name == "rooty" || handle_parent(name) == "rooty") {
+			t.Errorf("an account is still on %s once its handle was released", name)
+		}
+	}
+	if marks := handle_marks(); len(marks) > 0 {
+		t.Errorf("names are still marked as being freed once the release ended: %v", marks)
+	}
+}
+
+// Releases made from inside a freeing, on its goroutine: removing an account
+// tells the notifications app (account_removed), and app code a removal
+// reaches may release names in turn, here the name under the handle being
+// freed and the handle itself. Such a release found the freeing's mark and
+// waited for it to go, which only the freeing it was called from would
+// remove, so it waited for good: the mark stood until a restart, refusing
+// every account and name under the handle, and every later release of the
+// handle, a deletion's purge among them, hung too. It goes on beside the
+// freeing now, setting no mark while that one stands: every release ends,
+// both names are freed, and no mark is left.
+func TestHandleReleaseFromARemovalEnds(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	h, err := handle_reserve(root, "example.com", "rooty", "handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := handle_reserve(root, "example.com", "rooty_x", "handle"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := account_hosted_add(root, "fediverse", h); err != nil {
+		t.Fatal(err)
+	}
+	version := &AppVersion{Version: "1.0", Services: []string{"notifications"}, Functions: map[string]AppFunction{account_removal_function: {Function: "function_accounts_removed"}}}
+	notifications := &App{id: "notifications-releasing", internal: version}
+	version.app = notifications
+	apps_lock.Lock()
+	apps[notifications.id] = notifications
+	apps_lock.Unlock()
+	resolution_invalidate()
+	var mutex sync.Mutex
+	var nested []string
+	saved := account_removed_call
+	account_removed_call = func(user *User, a *App, function string, args Map) (any, error) {
+		for _, name := range []string{"rooty_x", "rooty"} {
+			err := handle_release(user, "example.com", name)
+			mutex.Lock()
+			nested = append(nested, fmt.Sprintf("%s: %v", name, err))
+			mutex.Unlock()
+		}
+		return nil, nil
+	}
+	t.Cleanup(func() {
+		account_removed_call = saved
+		apps_lock.Lock()
+		delete(apps, notifications.id)
+		apps_lock.Unlock()
+		resolution_invalidate()
+	})
+	var goroutines handle_goroutines
+	goroutines.cleanup(t)
+	released := make(chan error, 1)
+	goroutines.run(func() { released <- handle_release(root, "example.com", "rooty") })
+	select {
+	case err := <-released:
+		if err != nil {
+			t.Errorf("the release failed: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		mutex.Lock()
+		defer mutex.Unlock()
+		t.Fatalf("THE POINT: the release never ended, a release made from inside it waiting for it; those that ended: %v", nested)
+	}
+	mutex.Lock()
+	defer mutex.Unlock()
+	if want := []string{"rooty_x: <nil>", "rooty: <nil>"}; fmt.Sprint(nested) != fmt.Sprint(want) {
+		t.Errorf("the releases made from inside the freeing answered %v, want %v", nested, want)
+	}
+	for _, name := range []string{"rooty", "rooty_x"} {
+		if h := handle_get("example.com", name); h != nil {
+			t.Errorf("the name %s is still held once released: %+v", name, *h)
+		}
+		if handle_releasing("example.com", name) {
+			t.Errorf("THE POINT: %s is still marked as being freed once every release ended", name)
+		}
+	}
+	if marks := handle_marks(); len(marks) > 0 {
+		t.Errorf("THE POINT: names are still marked as being freed once every release ended: %v", marks)
+	}
+}
+
+// A name under a handle released while its holder goes on using the handle:
+// the release marked the whole handle as being freed, so while it removed
+// the accounts on the name the holder was refused an account on the handle
+// itself, shown as a handle not theirs, and any new name under it, though
+// the release reads and frees that one name only and cannot go round on the
+// others. It marks the name it frees now (handle_releasing): an account on
+// the handle and a new name beside the one going are made meanwhile and
+// kept, and only the name being freed refuses an account.
+func TestHandleChildReleaseLeavesItsHandle(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	parent, err := handle_reserve(root, "example.com", "rooty", "handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := handle_reserve(root, "example.com", "rooty_news", "handle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := account_hosted_add(root, "fediverse", child); err != nil {
+		t.Fatal(err)
+	}
+	saved := handle_vacating
+	t.Cleanup(func() { handle_vacating = saved })
+	// What the holder tries while the release removes the account on the
+	// name: an account on the handle, a new name beside the one going, and
+	// an account on another network on the one going.
+	var account, sibling, going error
+	reached := false
+	handle_vacating = func() {
+		if reached {
+			return
+		}
+		reached = true
+		_, account = account_hosted_add(root, "fediverse", parent)
+		_, sibling = handle_reserve(root, "example.com", "rooty_blog", "handle")
+		_, going = account_hosted_add(root, "matrix", child)
+	}
+	if err := handle_release(root, "example.com", "rooty_news"); err != nil {
+		t.Fatalf("the release failed: %v", err)
+	}
+	if !reached {
+		t.Fatal("CONTROL: the release never let the handle's lock go to remove the account on the name")
+	}
+	if account != nil {
+		t.Errorf("THE POINT: an account on the handle was refused while a name under it was released: %v", account)
+	}
+	if sibling != nil {
+		t.Errorf("THE POINT: a name beside the one released was refused meanwhile: %v", sibling)
+	}
+	if going == nil || going.Error() != "the handle is not held" {
+		t.Errorf("an account on the name being released was answered %v, want the handle not held", going)
+	}
+	if h := handle_get("example.com", "rooty_news"); h != nil {
+		t.Errorf("the released name is still held: %+v", *h)
+	}
+	for _, name := range []string{"rooty", "rooty_blog"} {
+		if h := handle_get("example.com", name); h == nil || h.User != root.UID {
+			t.Errorf("%s went with the release of a name under the handle: %+v", name, h)
+		}
+	}
+	if account_hosted(root, "fediverse", "example.com", "rooty") == nil {
+		t.Error("the account made on the handle meanwhile went with the release of a name under it")
+	}
+	for _, network := range []string{"fediverse", "matrix"} {
+		if account_hosted(root, network, "example.com", "rooty_news") != nil {
+			t.Errorf("a %s account is still on the released name", network)
+		}
+	}
+	if marks := handle_marks(); len(marks) > 0 {
+		t.Errorf("names are still marked as being freed once the release ended: %v", marks)
+	}
+}
+
 // handle_holding answers how many hold or wait for a handle's lock
 // (handle_hold), and whether it is kept at all.
 func handle_holding(domain string, name string) (int, bool) {

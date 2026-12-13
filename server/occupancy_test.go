@@ -408,12 +408,13 @@ func TestXMPPHostedRoomRemade(t *testing.T) {
 	}
 
 	// The club goes while the server is down, a minute after alice's account
-	// joined it, and bob makes a room at its address again.
+	// joined and bookmarked it, and bob makes a room at its address again.
 	club := "club@rooms.example.com"
 	create(club, "c1")
 	join(club)
 	conference_of(club).forget()
 	alice.exec("update joined set created=created-60 where account='x1' and room=?", club)
+	alice.exec("update items set updated=updated-60 where account='x1' and node=? and item=?", xmpp_ns_bookmarks, club)
 	create(club, "c2")
 	if made, row := conference_made(club), xmpp_joined_of(a, club); made == 0 || row == nil {
 		t.Fatalf("CONTROL: the room made again at %d, the one that went still kept %v", made, row != nil)
@@ -505,8 +506,8 @@ func TestXMPPHostedRoomRemadeOwn(t *testing.T) {
 		client.expect(t, "the room made", `from="`+room+`/`+nick+`"`, `code="201"`)
 		xmpp_configure(t, client, room, id, "muc#roomconfig_persistentroom", "1")
 	}
-	// Mochi's own sessions join the room, kept as from before it was made,
-	// and, as after a restart, are not among its occupants.
+	// Mochi's own sessions join the room, kept and bookmarked as from before
+	// it was made, and, as after a restart, are not among its occupants.
 	stale := func(room string) {
 		t.Helper()
 		xmpp_call(t, env.alice, api_account_room_join, sl.Tuple{sl.String("x1"), sl.String(room)})
@@ -514,6 +515,7 @@ func TestXMPPHostedRoomRemadeOwn(t *testing.T) {
 			t.Fatalf("CONTROL: %s joined %v, bookmarked %v, kept %v", room, in(room), bookmarked(room), xmpp_joined_of(a, room) != nil)
 		}
 		alice.exec("update joined set created=? where account='x1' and room=?", conference_made(room)-60, room)
+		alice.exec("update items set updated=? where account='x1' and node=? and item=?", conference_made(room)-60, xmpp_ns_bookmarks, room)
 		c := conference_of(room)
 		c.lock.Lock()
 		delete(c.occupants, "alice")
@@ -555,6 +557,60 @@ func TestXMPPHostedRoomRemadeOwn(t *testing.T) {
 	}
 	if conference_of(club) == nil {
 		t.Error("THE POINT: the room someone else made was ended")
+	}
+}
+
+// TestXMPPHostedRoomRemadeBookmarked: a room Mochi's own sessions kept from
+// before the room of this server's now at its address was made, which the
+// account does not belong to, is let go of as it is joined again, with its
+// bookmark made before that room was made; one a client made since is of the
+// room there now, as the room's end has it (conference_end.bookmarks), and
+// stays.
+func TestXMPPHostedRoomRemadeBookmarked(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	alice := db_user_brief(env.alice, "networks")
+	club, den := "club@rooms.example.com", "den@rooms.example.com"
+	bookmarked := func(room string) bool {
+		found, _ := alice.exists("select 1 from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, room)
+		return found
+	}
+
+	// Bob made both rooms since alice's own sessions kept their addresses;
+	// her client bookmarked the club since, and the den before.
+	alice.exec("insert into nodes (account, node, access, maximum, created) values ('x1', ?, 'whitelist', 1000, 1)", xmpp_ns_bookmarks)
+	for _, room := range []string{club, den} {
+		conference_make(room, "Club", mustjid("bob@example.com"))
+		made := conference_made(room)
+		if made == 0 {
+			t.Fatalf("CONTROL: %s not made", room)
+		}
+		updated := made - 5
+		if room == club {
+			updated = made + 5
+		}
+		alice.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x1', 'alice@example.com', ?, 'alice', 'Club', 0, 1)", room)
+		alice.exec("insert into items (account, node, item, payload, updated) values ('x1', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" name=\"Club\" autojoin=\"false\"/>', ?)", xmpp_ns_bookmarks, room, updated)
+	}
+
+	for _, room := range []string{club, den} {
+		j := xmpp_joined_of(a, room)
+		if j == nil {
+			t.Fatalf("CONTROL: %s not kept", room)
+		}
+		if err := xmpp_room_rejoin(a, j); err != nil {
+			t.Fatalf("CONTROL: %s joined again: %v", room, err)
+		}
+		if xmpp_joined_of(a, room) != nil {
+			t.Errorf("CONTROL: %s, which someone else made since it was kept, still kept", room)
+		}
+	}
+	if !bookmarked(club) {
+		t.Error("THE POINT: a bookmark made since the room there now was made let go of")
+	}
+	if bookmarked(den) {
+		t.Error("CONTROL: a bookmark made before the room there now was made kept")
 	}
 }
 
@@ -1217,6 +1273,179 @@ func TestXMPPHostedRoomEndedJoinedAnew(t *testing.T) {
 	}
 	if bookmarked(env.bob, "x2", hall) {
 		t.Error("CONTROL: bob's bookmark made while the room that ended was there not let go of")
+	}
+}
+
+// TestXMPPHostedRoomEndedKeptMeanwhile: an account of a room of this server's
+// that ended is let go of it only as it was when judged to be of it. Where,
+// between that judgement and its letting go, someone makes a room at the
+// address, Mochi's own sessions join it, keeping the room anew
+// (xmpp_room_keep), and a client bookmarks it again, the room stays kept and
+// its bookmark stays, chat told nothing. A room ended in the same pass and
+// left as it was is let go of, from the bookmarks too, chat told once.
+func TestXMPPHostedRoomEndedKeptMeanwhile(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	alice := db_user_brief(env.alice, "networks")
+	club, den := "club@rooms.example.com", "den@rooms.example.com"
+	bookmarked := func(room string) int64 {
+		row, _ := alice.row("select updated from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, room)
+		return row_int(row, "updated")
+	}
+	created := func(room string) int64 {
+		row, _ := alice.row("select created from joined where account='x1' and room=?", room)
+		return row_int(row, "created")
+	}
+	lefts := func(room string) int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] == true {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Alice's own sessions kept both rooms, and her client bookmarked them,
+	// while the rooms that ended were there.
+	alice.exec("insert into nodes (account, node, access, maximum, created) values ('x1', ?, 'whitelist', 1000, 1)", xmpp_ns_bookmarks)
+	for _, room := range []string{club, den} {
+		alice.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x1', 'alice@example.com', ?, 'alice', '', 0, 1)", room)
+		alice.exec("insert into items (account, node, item, payload, updated) values ('x1', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"false\"/>', 1)", xmpp_ns_bookmarks, room)
+	}
+
+	// Once the club is judged, bob makes a room at its address, alice's own
+	// sessions join it and her client bookmarks it again.
+	judged := map[string]bool{}
+	var renewed, republished int64
+	saved := xmpp_room_judged
+	t.Cleanup(func() { xmpp_room_judged = saved })
+	xmpp_room_judged = func(account *xmpp_account, room string) {
+		judged[account.id+" "+room] = true
+		if account.id != "x1" || room != club {
+			return
+		}
+		conference_make(club, "Club", mustjid("bob@example.com"))
+		xmpp_room_keep(a, mustjid(club), "alice", "Club", 0)
+		xmpp_pep_publish(a, xmpp_ns_bookmarks, club, `<conference xmlns="urn:xmpp:bookmarks:1" name="Club" autojoin="false"/>`, nil)
+		renewed, republished = created(club), bookmarked(club)
+	}
+	ending := func() *conference_end {
+		return &conference_end{addresses: map[string]bool{"alice@example.com": true}, periods: []conference_period{{start: 1, end: 999}}}
+	}
+	xmpp_rooms_ended(map[string]*conference_end{club: ending(), den: ending()})
+	told := make(chan struct{})
+	xmpp_queue(env.alice, func() { close(told) })
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the tellings queued as the rooms ended not done")
+	}
+
+	if !judged["x1 "+club] || !judged["x1 "+den] {
+		t.Fatalf("CONTROL: alice's account not judged of the club %v, the den %v", judged["x1 "+club], judged["x1 "+den])
+	}
+	made := conference_made(club)
+	if made == 0 {
+		t.Fatal("CONTROL: no room made at the club's address")
+	}
+	if renewed < made || republished <= 1 {
+		t.Fatalf("CONTROL: the club kept anew at %d, the room there now made at %d, bookmarked again at %d", renewed, made, republished)
+	}
+	if xmpp_joined_of(a, club) == nil {
+		t.Error("THE POINT: the room alice's own sessions joined since the one that ended was judged let go of")
+	}
+	if n := bookmarked(club); n <= 1 {
+		t.Errorf("THE POINT: alice's bookmark made since the room that ended was judged let go of (updated %d)", n)
+	}
+	if n := lefts(club); n != 0 {
+		t.Errorf("THE POINT: chat told %d times that the room alice's own sessions joined was left", n)
+	}
+	if xmpp_joined_of(a, den) != nil || bookmarked(den) != 0 || lefts(den) != 1 {
+		t.Errorf("CONTROL: the den left as it was: kept %v, bookmarked %v, chat told it was left %d times, want once", xmpp_joined_of(a, den) != nil, bookmarked(den) != 0, lefts(den))
+	}
+}
+
+// TestXMPPHostedRoomEndedRemadeThatSecond: a room is made at an ended
+// room's address, after the end judged what of an account goes, in the same
+// second the account's own sessions kept the address and its client
+// bookmarked it. The end takes what was kept or bookmarked from the second a
+// room there now was made on for that room's (conference_end.later), so
+// neither goes, and chat is told nothing; another room that ended, with none
+// made at its address, goes as before.
+func TestXMPPHostedRoomEndedRemadeThatSecond(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	env.apps(t)
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	alice := db_user_brief(env.alice, "networks")
+	club, den := "club@rooms.example.com", "den@rooms.example.com"
+	bookmarked := func(room string) bool {
+		found, _ := alice.exists("select 1 from items where account='x1' and node=? and item=?", xmpp_ns_bookmarks, room)
+		return found
+	}
+	lefts := func(room string) int {
+		env.log.lock.Lock()
+		defer env.log.lock.Unlock()
+		n := 0
+		for _, e := range env.log.events {
+			if e["account"] == "x1" && e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] == true {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Alice's own sessions kept both addresses, and her client bookmarked
+	// them, in the second 500.
+	const second = 500
+	alice.exec("insert into nodes (account, node, access, maximum, created) values ('x1', ?, 'whitelist', 1000, 1)", xmpp_ns_bookmarks)
+	for _, room := range []string{club, den} {
+		alice.exec("insert into joined (account, address, room, nick, name, seen, created) values ('x1', 'alice@example.com', ?, 'alice', '', 0, ?)", room, second)
+		alice.exec("insert into items (account, node, item, payload, updated) values ('x1', ?, ?, '<conference xmlns=\"urn:xmpp:bookmarks:1\" autojoin=\"false\"/>', ?)", xmpp_ns_bookmarks, room, second)
+	}
+
+	// Once the club is judged, bob makes a room at its address, in that same
+	// second.
+	judged := false
+	saved := xmpp_room_judged
+	t.Cleanup(func() { xmpp_room_judged = saved })
+	xmpp_room_judged = func(account *xmpp_account, room string) {
+		if account.id != "x1" || room != club {
+			return
+		}
+		judged = true
+		conference_make(club, "Club", mustjid("bob@example.com"))
+		networks_database().exec("update conferences set created=? where address=?", second, club)
+	}
+	ending := func() *conference_end {
+		return &conference_end{addresses: map[string]bool{"alice@example.com": true}, periods: []conference_period{{start: 1, end: 999}}}
+	}
+	xmpp_rooms_ended(map[string]*conference_end{club: ending(), den: ending()})
+	told := make(chan struct{})
+	xmpp_queue(env.alice, func() { close(told) })
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the tellings queued as the rooms ended not done")
+	}
+
+	if !judged || conference_made(club) != second {
+		t.Fatalf("CONTROL: the club judged %v, the room there now made at %d, want %d", judged, conference_made(club), second)
+	}
+	if xmpp_joined_of(a, club) == nil {
+		t.Error("THE POINT: the address alice's own sessions kept from the second the room there now was made on was let go of")
+	}
+	if !bookmarked(club) {
+		t.Error("THE POINT: alice's bookmark from the second the room there now was made on was let go of")
+	}
+	if n := lefts(club); n != 0 {
+		t.Errorf("THE POINT: chat told %d times that the club was left", n)
+	}
+	if xmpp_joined_of(a, den) != nil || bookmarked(den) || lefts(den) != 1 {
+		t.Errorf("CONTROL: the den left as it was: kept %v, bookmarked %v, chat told it was left %d times, want once", xmpp_joined_of(a, den) != nil, bookmarked(den), lefts(den))
 	}
 }
 

@@ -2398,6 +2398,30 @@ func TestEncryptionKeptForgotten(t *testing.T) {
 	}
 }
 
+// TestEncryptionStraysTriedAgain: what an account that went as it was kept
+// kept goes though the first delete of it fails, as one finding the file
+// locked by the account's own going does: the delete is tried again.
+func TestEncryptionStraysTriedAgain(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	db := encryption_database(alice)
+	// The first delete of the account's rooms fails, the next goes through.
+	db.exec("create table failing (n integer not null)")
+	db.exec("insert into failing (n) values (1)")
+	db.exec("create trigger failing_once before delete on rooms when (select n from failing)>0 begin update failing set n=n-1; select raise(fail, 'database is locked'); end")
+	saved := encryption_keeping
+	t.Cleanup(func() { encryption_keeping = saved })
+	encryption_keeping = func(user *User, account string) {
+		encryption_forget(user, map[string]any{"id": account})
+	}
+	encryption_record(alice, "m5", "!room:example.com", &event.EncryptionEventContent{Algorithm: id.AlgorithmMegolmV1})
+	if n := db.integer("select n from failing"); n != 0 || !encryption_gone_of(alice.UID+"|m5") {
+		t.Fatalf("CONTROL: the failing delete left %d to fail, the account gone %v", n, encryption_gone_of(alice.UID+"|m5"))
+	}
+	if kept, _ := db.exists("select 1 from rooms where account='m5'"); kept {
+		t.Error("THE POINT: a room kept as its account went is kept once the first delete of it failed")
+	}
+}
+
 // TestEncryptionWaitKeepsItsTime: an event that comes to wait again for its
 // key - read again as a key came, one from later in its session - keeps the
 // time it first came to wait, and goes once its thirty days from then are

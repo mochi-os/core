@@ -1993,8 +1993,10 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	// tombstoned and its repository dropped (atproto.go). It is removed once,
 	// though a release of its name removes it meanwhile (account_hosted_end):
 	// one being removed by another is refused as being removed, and one gone
-	// by the time it is claimed answers as no such account.
-	if account_hosted_flag(row) {
+	// by the time it is claimed answers as no such account. A row flagged
+	// hosted of a type no network has, as a restored bundle may carry, has
+	// nothing to end there and goes as any other.
+	if ptype, _ := row["type"].(string); provider_network(ptype) && account_hosted_flag(row) {
 		removed, err := account_hosted_end(user, id, nil)
 		if err != nil {
 			return sl_error(fn, "%v", account_unremoved(user, id, err))

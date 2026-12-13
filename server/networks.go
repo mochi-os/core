@@ -723,6 +723,13 @@ func account_hosted_read(user *User, id string) (map[string]any, error) {
 	}
 	row, err := db.row("select id, type, label, identifier, data, created, verified, enabled from accounts where id=?", id)
 	if err != nil {
+		// An accounts table missing or short of a column, as a restored
+		// bundle may bring, holds no account, as accounts_network_read
+		// reads it: a caller asked to come back would come back forever.
+		if lacking, problem := db.lacks("accounts", "id", "type", "label", "identifier", "data", "created", "verified", "enabled"); problem == nil && lacking {
+			info("User %s: accounts table not usable, read as holding none: %v", user.UID, err)
+			return nil, nil
+		}
 		return nil, err
 	}
 	if row == nil || !provider_network(row_string(row, "type")) || !account_hosted_flag(row) {

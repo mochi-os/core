@@ -1599,7 +1599,7 @@ func restore_moving(user *User, row map[string]any, domain string, name string) 
 	}
 	name = handle_normalise(name)
 	h := handle_get(domain, name)
-	if h != nil && (h.User != user.UID || h.Kind != "handle") {
+	if (h != nil && (h.User != user.UID || h.Kind != "handle")) || handle_releasing(domain, name) {
 		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 	}
 	if restore_other(user, id, domain, name) {
@@ -2025,7 +2025,7 @@ func restore_fediverse_ask(user *User, row map[string]any, name string, domain s
 		return refuse(http.StatusBadRequest, "errors.domain_unavailable", map[string]any{"domain": domain})
 	}
 	h := handle_get(domain, name)
-	if h != nil && (h.User != user.UID || h.Kind != "handle") {
+	if (h != nil && (h.User != user.UID || h.Kind != "handle")) || handle_releasing(domain, name) {
 		return refuse(http.StatusForbidden, "errors.handle_not_held", map[string]any{"handle": name, "domain": domain})
 	}
 	if account_hosted(user, "fediverse", domain, name) != nil {

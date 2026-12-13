@@ -756,6 +756,21 @@ func (h *xmpp_rejoin_test_hold) hold() {
 
 func (h *xmpp_rejoin_test_hold) release() { h.once.Do(func() { close(h.gate) }) }
 
+// xmpp_rejoin_test_ended ends an account's session as the test ends, before
+// the hooks the test set are put back, which the session's joins read: a
+// cleanup registered after theirs runs before them. The holds the session
+// may be waiting at are released first.
+func xmpp_rejoin_test_ended(t *testing.T, user *User, id string, holds ...*xmpp_rejoin_test_hold) {
+	t.Cleanup(func() {
+		for _, h := range holds {
+			h.release()
+		}
+		if !linked_halt(user.UID, id) {
+			t.Errorf("the session of account %s did not end", id)
+		}
+	})
+}
+
 func (h *xmpp_rejoin_test_hold) wait(t *testing.T, what string) {
 	t.Helper()
 	select {
@@ -795,6 +810,7 @@ func TestXMPPLinkedRejoinRefusedThenJoined(t *testing.T) {
 	fn := sl.NewBuiltin("test", nil)
 	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
 	id := account["id"].(string)
+	xmpp_rejoin_test_ended(t, alice, id, held)
 	held.wait(t, "the room's refusal at sign-in")
 	decoded(t)(api_account_room_join(thread, fn, sl.Tuple{sl.String(id), sl.String(busy)}, nil))
 	if n := count(busy); n != 2 {
@@ -849,6 +865,7 @@ func TestXMPPLinkedRejoinJoinedAtItsTurn(t *testing.T) {
 	fn := sl.NewBuiltin("test", nil)
 	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
 	id := account["id"].(string)
+	xmpp_rejoin_test_ended(t, alice, id, held)
 	held.wait(t, "the room's turn to be tried again")
 	if n := count(busy); n != 1 {
 		t.Fatalf("CONTROL: the room asked %d times before its turn, want once", n)
@@ -896,6 +913,7 @@ func TestXMPPLinkedRejoinJoinedWhileTried(t *testing.T) {
 	fn := sl.NewBuiltin("test", nil)
 	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
 	id := account["id"].(string)
+	xmpp_rejoin_test_ended(t, alice, id)
 	wait(t, "CONTROL: the room tried again", func() bool { return count(busy) == 2 })
 	joined := make(chan map[string]any, 1)
 	go func() {
@@ -930,6 +948,139 @@ func TestXMPPLinkedRejoinJoinedWhileTried(t *testing.T) {
 	c.lock.Unlock()
 	if nick != "alice" {
 		t.Errorf("CONTROL: the room joined held by the session as %q, want alice", nick)
+	}
+}
+
+// TestXMPPLinkedRejoinUserJoinRefused: a bookmarked room the user is joining
+// as the session's pass over its rooms at sign-in comes to it is answered
+// for the pass as the user's join is: refused for a passing reason, it is
+// tried again, not passed over for the rest of the session.
+func TestXMPPLinkedRejoinUserJoinRefused(t *testing.T) {
+	saved := xmpp_retries
+	xmpp_retries = []time.Duration{50 * time.Millisecond}
+	t.Cleanup(func() { xmpp_retries = saved })
+	alice := create_linked_test_env(t)
+	busy := "busy@rooms.example.org"
+	// The room answers no join; the test answers the user's.
+	fake, count := xmpp_rejoin_test_fake(t, func(room string, n int) string { return "" }, busy)
+	held := xmpp_rejoin_test_held(t)
+	entering := xmpp_entering
+	t.Cleanup(func() { xmpp_entering = entering })
+	xmpp_entering = func(room string) {
+		if room == busy {
+			held.hold()
+		}
+	}
+	waiting := xmpp_join_waiting
+	t.Cleanup(func() { xmpp_join_waiting = waiting })
+	var waited atomic.Bool
+	xmpp_join_waiting = func(room string) {
+		if room == busy {
+			waited.Store(true)
+		}
+	}
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	account := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	xmpp_rejoin_test_ended(t, alice, id, held)
+	held.wait(t, "the sign-in pass coming to the room")
+	joined := make(chan error, 1)
+	go func() {
+		_, err := api_account_room_join(thread, fn, sl.Tuple{sl.String(id), sl.String(busy)}, nil)
+		joined <- err
+	}()
+	wait(t, "CONTROL: the user's join asked", func() bool { return count(busy) == 1 })
+	held.release()
+	wait(t, "THE POINT: the sign-in pass waiting for the user's join", waited.Load)
+	fake.push(t, `<presence xmlns="jabber:client" from="`+busy+`/alice" type="error"><error type="wait"><remote-server-timeout xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`)
+	select {
+	case <-joined:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the user's join did not return")
+	}
+	wait(t, "THE POINT: the room refused for a passing reason tried again", func() bool { return count(busy) >= 2 })
+}
+
+// TestXMPPLinkedJoinWaitsOutAnotherCaller: a join of a room that waits for
+// another join of it, whose caller then goes, asks the room itself rather
+// than answer with that caller's going, its own caller still there.
+func TestXMPPLinkedJoinWaitsOutAnotherCaller(t *testing.T) {
+	alice := create_linked_test_env(t)
+	room := "club@rooms.example.org"
+	var lock sync.Mutex
+	asked := 0
+	count := func() int {
+		lock.Lock()
+		defer lock.Unlock()
+		return asked
+	}
+	fake := create_xmpp_fake(t, "secret")
+	// The room answers the second join alone.
+	fake.answer = func(text string) []string {
+		switch {
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		case strings.HasPrefix(text, "<presence") && strings.Contains(text, `to="`+room+`/alice"`):
+			lock.Lock()
+			asked++
+			n := asked
+			lock.Unlock()
+			if n == 2 {
+				return []string{`<presence xmlns="jabber:client" from="` + room + `/alice"><x xmlns="http://jabber.org/protocol/muc#user"><status code="110"/></x></presence>`}
+			}
+		}
+		return nil
+	}
+	waiting := xmpp_join_waiting
+	t.Cleanup(func() { xmpp_join_waiting = waiting })
+	waited := make(chan struct{}, 1)
+	xmpp_join_waiting = func(r string) {
+		if r == room {
+			select {
+			case waited <- struct{}{}:
+			default:
+			}
+		}
+	}
+	account := decoded(t)(api_account_link(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("xmpp")}, linked_kwargs("address", "alice@example.org", "password", "secret")))
+	id := account["id"].(string)
+	xmpp_rejoin_test_ended(t, alice, id)
+	wait(t, "the connection", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+	c, err := linked_client(&linked{user: alice, id: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.join(gone, room, "alice", 0, false)
+		first <- err
+	}()
+	wait(t, "CONTROL: the first join asked", func() bool { return count() == 1 })
+	second := make(chan error, 1)
+	go func() {
+		_, err := c.join(context.Background(), room, "alice", 0, false)
+		second <- err
+	}()
+	select {
+	case <-waited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the second join did not wait for the first")
+	}
+	cancel()
+	var err2 error
+	select {
+	case err2 = <-second:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the second join did not return")
+	}
+	if err1 := <-first; !errors.Is(err1, context.Canceled) {
+		t.Errorf("CONTROL: the first join, its caller gone, answered %v", err1)
+	}
+	if err2 != nil || count() != 2 {
+		t.Errorf("THE POINT: the join whose caller is there answered %v, the room asked %d times, want joined by a second asking", err2, count())
 	}
 }
 

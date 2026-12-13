@@ -2332,9 +2332,9 @@ func TestXrpcRefreshFailed(t *testing.T) {
 		{"read of the account", own, "accounts"},
 		{"read of when it was last used", sessions, "accesses"},
 	} {
-		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		restore := signin_test_failing(failing.db, failing.table)
 		w, answer := xrpc_renew(refresh)
-		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		restore()
 		asked(failing.what, w, answer)
 	}
 	users.exec("create trigger busy before delete on tokens begin select raise(abort, 'database is locked'); end")

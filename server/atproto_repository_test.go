@@ -487,9 +487,9 @@ func TestRepositoryWaitingUnread(t *testing.T) {
 		{"the repository", "networks", "repositories"},
 	} {
 		db := db_user(alice, c.database)
-		db.exec("alter table " + c.table + " rename to unread")
+		restore := signin_test_failing(db, c.table)
 		atproto_drain_account(ctx, waits, map[string]bool{})
-		db.exec("alter table unread rename to " + c.table)
+		restore()
 		db.close()
 		if n := repository_test_waiting(alice, "b1"); n != 1 {
 			t.Errorf("THE POINT: with %s unreadable the drain left %d of the 1 wait", c.name, n)

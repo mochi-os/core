@@ -2608,6 +2608,70 @@ func TestSigninDomainsApart(t *testing.T) {
 	}
 }
 
+// signin_test_failing makes every read of a table fail, as a database that
+// cannot be read answers, and answers the function that puts it back. An
+// accounts table is kept by a view whose rows raise an integer overflow,
+// since one missing is read as holding no account.
+func signin_test_failing(db *DB, table string) func() {
+	db.exec("alter table " + table + " rename to " + table + "_held")
+	if table != "accounts" {
+		return func() { db.exec("alter table " + table + "_held rename to " + table) }
+	}
+	db.exec("create view accounts as select id, type, label, identifier, data, created, verified, abs(-9223372036854775807-1) as enabled from accounts_held")
+	return func() {
+		db.exec("drop view accounts")
+		db.exec("alter table accounts_held rename to accounts")
+	}
+}
+
+// TestSigninRefreshAccountsAbsent: a user whose accounts table is missing,
+// as a restored bundle may leave it, holds no account, so a refresh of a
+// sign-in to one is told its sign-in is gone and a revocation ends the token,
+// rather than either being asked to come back for as long as the table stays
+// missing.
+func TestSigninRefreshAccountsAbsent(t *testing.T) {
+	alice := create_signin_test_env(t)
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("a", 43)
+	signed := func(device string) map[string]any {
+		scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:" + device
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=a&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+		_, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+		if token["refresh_token"] == nil {
+			t.Fatalf("CONTROL: the sign-in: %v", token)
+		}
+		return token
+	}
+	phone, tablet := signed("PHONE"), signed("TABLET")
+	password, err := signin_mint(alice, "", "Laptop", "matrix", "m1", clients_api_scopes[0], "", "LAPTOP", true, "")
+	if err != nil || password == nil {
+		t.Fatalf("CONTROL: a password sign-in: %v", err)
+	}
+	own := db_user(alice, "user")
+	defer own.close()
+	own.exec("alter table accounts rename to accounts_gone")
+	defer own.exec("alter table accounts_gone rename to accounts")
+
+	if w, answer := signin_call("POST", "/oauth/token", "grant_type=refresh_token&refresh_token="+phone["refresh_token"].(string)+"&client_id="+element, nil); w.Code == 503 {
+		t.Errorf("THE POINT: a client's refresh of a sign-in to an account its user's missing accounts table cannot hold answered %d %v, asked to come back", w.Code, answer)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_matrix/client/v3/refresh", strings.NewReader(json_encode(map[string]any{"refresh_token": password.refresh})))
+	clients_refresh(c)
+	if w.Code == 503 {
+		t.Errorf("THE POINT: a password sign-in's refresh of an account its user's missing accounts table cannot hold answered %d %s, asked to come back", w.Code, w.Body.String())
+	}
+	if w, answer := signin_call("POST", "/oauth/revoke", "token="+tablet["access_token"].(string)+"&client_id="+element, nil); w.Code != 200 {
+		t.Errorf("THE POINT: a revocation of a sign-in to an account its user's missing accounts table cannot hold answered %d %v", w.Code, answer)
+	}
+	if held, _ := validate(tablet["access_token"].(string), "Bearer", ""); held != nil {
+		t.Error("THE POINT: the revoked token outlived its revocation")
+	}
+}
+
 // TestSigninRefreshReadFailed: a refresh whose read of the refresh token, of
 // where its account is reached, of its user, of its account or of when it was
 // last used fails in the database is asked to come back rather than told its
@@ -2673,10 +2737,10 @@ func TestSigninRefreshReadFailed(t *testing.T) {
 		{"the account", own, "accounts"},
 		{"when it was last used", sessions, "accesses"},
 	} {
-		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		restore := signin_test_failing(failing.db, failing.table)
 		client, answer := renewed(refresh)
 		signin, reply := matrix(password.refresh)
-		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		restore()
 		if client.Code != 503 || answer["error"] != "temporarily_unavailable" || client.Header().Get("Retry-After") == "" {
 			t.Errorf("THE POINT: a client's refresh whose read of %s failed answered %d %v, Retry-After %q, want asked to come back", failing.what, client.Code, answer, client.Header().Get("Retry-After"))
 		}

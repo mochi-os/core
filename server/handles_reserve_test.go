@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -977,6 +978,30 @@ func handle_test_unclaimed(user *User, id string) bool {
 	return claimed
 }
 
+// A row flagged hosted whose type is no network's, as a restored bundle may
+// carry, has nothing on a network to end: mochi.account.remove removes it as
+// any other row, rather than answering it as no such account and leaving it.
+func TestHostedAccountOfNoNetworkRemoved(t *testing.T) {
+	create_activitypub_test_env(t)
+	root := user_by_uid("u-root")
+	app := create_external_app("app2")
+	if err := permission_grant(root, app.id, "accounts/write"); err != nil {
+		t.Fatal(err)
+	}
+	own := db_user(root, "user")
+	defer own.close()
+	own.exec("insert into accounts (id, type, label, identifier, data, created, verified) values ('e9', 'email', '', 'a@example.com', '{\"hosted\":true}', 1, 1)")
+	thread := create_test_thread(root, app)
+	thread.SetLocal("context", context.Background())
+	removed, err := api_account_remove(thread, sl.NewBuiltin("mochi.account.remove", nil), sl.Tuple{sl.String("e9")}, nil)
+	if err != nil || removed != sl.True {
+		t.Errorf("THE POINT: removing a hosted-flagged row of no network answered %v %v, want True", removed, err)
+	}
+	if left, _ := own.exists("select 1 from accounts where id='e9'"); left {
+		t.Error("THE POINT: the row stays after its removal")
+	}
+}
+
 // Removals of one hosted account that overlap - a second release of its
 // name, as a double submit or an administrator's beside its holder's makes
 // one, and mochi.account.remove beside a release - each told the account's
@@ -1485,11 +1510,30 @@ func TestRestoreMoveRefusedUnderARelease(t *testing.T) {
 			case <-time.After(20 * time.Second):
 				t.Fatal("CONTROL: the release never came to the accounts on the name")
 			}
-			if err := restore_ask(alice, c.account, "alice", "example.com"); !refused(err, "errors.handle_not_held", "") {
+			// Refused before it asks anything elsewhere: the old fediverse
+			// server for its key, or the directory to name the address here.
+			fetch := resolve_fetch
+			asked := 0
+			resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+				asked++
+				return fetch(ctx, address, accept)
+			}
+			err := restore_ask(alice, c.account, "alice", "example.com")
+			resolve_fetch = fetch
+			if !refused(err, "errors.handle_not_held", "") {
 				t.Errorf("THE POINT: the move onto a name being released = %v, want errors.handle_not_held", err)
 			}
 			if row := account_hosted_get(alice, c.account); row == nil || !atproto_restoring(row) || account_data(row)["domain"] != "old.example" {
 				t.Errorf("THE POINT: the move refused changed the account: %v", row)
+			}
+			if c.network == "fediverse" && asked != 0 {
+				t.Errorf("THE POINT: the move onto a name being released asked the old server %d times first", asked)
+			}
+			if c.network == "bluesky" {
+				did := atproto_did(account_hosted_get(alice, c.account))
+				if op, _, err := plc_fresh(context.Background(), did); err != nil || slices.Contains(object_strings(op["alsoKnownAs"]), "at://alice.example.com") {
+					t.Errorf("THE POINT: the move onto a name being released had the directory name it first: %v %v", op["alsoKnownAs"], err)
+				}
 			}
 			open()
 			select {

@@ -509,9 +509,9 @@ func TestDeliverySuspendedUserWaits(t *testing.T) {
 
 	// Her accounts not read while she is suspended.
 	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`))
-	db.exec("alter table accounts rename to unread")
+	restore := signin_test_failing(db, "accounts")
 	delivery_process()
-	db.exec("alter table unread rename to accounts")
+	restore()
 	if rows := delivery_rows(t); box.count() != 1 || len(rows) != 1 || row_int(rows[0], "attempts") != 0 || row_int(rows[0], "next") <= now() {
 		t.Errorf("THE POINT: a suspended user's row tried while her accounts could not be read was sent, dropped or counted: %d requests, rows %v", box.count(), rows)
 	}
@@ -611,9 +611,9 @@ func TestDeliveryAccountNotLiveDropped(t *testing.T) {
 
 	// The user's accounts not read: put off.
 	deliver(alice, "f1", "fediverse", []string{box.server.URL + "/inbox"}, []byte(`{"type":"Create"}`))
-	db.exec("alter table accounts rename to unread")
+	restore := signin_test_failing(db, "accounts")
 	delivery_process()
-	db.exec("alter table unread rename to accounts")
+	restore()
 	if rows := delivery_rows(t); box.count() != 0 || len(rows) != 1 || row_int(rows[0], "attempts") != 0 || row_int(rows[0], "next") <= now() {
 		t.Errorf("THE POINT: a row tried while the user's accounts could not be read was sent, dropped or counted: %d requests, rows %v", box.count(), rows)
 	}

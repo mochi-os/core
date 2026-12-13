@@ -1427,11 +1427,13 @@ func (c *xmpp_client) presence(p *xmpp_presence) {
 // room's answer: the nick it asked for, and the answer once it comes, done
 // closing then. A join of the room begun meanwhile waits for this one's
 // answer (join). It is settled once, by whatever takes it from the session's
-// joins.
+// joins; abandoned where it ended for a reason of its own (unjoin) rather
+// than the room's answer.
 type xmpp_attempt struct {
-	nick string
-	done chan struct{}
-	err  error
+	nick      string
+	done      chan struct{}
+	err       error
+	abandoned bool
 }
 
 // settle gives a join its answer.
@@ -1470,6 +1472,7 @@ func (c *xmpp_client) unjoin(room string, j *xmpp_attempt, err error) error {
 	}
 	c.lock.Unlock()
 	if waiting {
+		j.abandoned = true
 		j.settle(err)
 	}
 	<-j.done
@@ -1710,9 +1713,10 @@ var xmpp_entering = func(room string) {}
 
 // enter joins the rooms the account keeps or has bookmarked to join, or those
 // of them given, answering those not joined for a passing reason. A room the
-// session is in or joining already - the user joined it meanwhile - is left
-// as it is, which the join itself judges (again), so a join begun elsewhere
-// between the judging and the joining cannot be joined twice.
+// session is in already - the user joined it meanwhile - is left as it is,
+// and one the user is joining is answered as that join is, which the join
+// itself judges (again), so a join begun elsewhere between the judging and
+// the joining cannot be joined twice, nor a passing refusal of it go untried.
 func (c *xmpp_client) enter(ctx context.Context, only map[string]bool) map[string]bool {
 	kept := xmpp_rooms(c.l)
 	names := map[string]string{}
@@ -1779,7 +1783,7 @@ func (c *xmpp_client) keep(room string, nick string, name string) {
 }
 
 // xmpp_present is a join tried again (join's again) of a room the session
-// is in, or joining, already: it asks nothing.
+// is in already, with no join of it under way: it asks nothing.
 var xmpp_present = errors.New("the room is joined already")
 
 // xmpp_join_waiting runs as a join finds another of the room under way and
@@ -1795,9 +1799,13 @@ var (
 // messages the first time, and answers the nick the room was joined under. A
 // join of a room another join of which is under way asks nothing: it waits
 // for that one's answer, which is its own, unless that one's nick was taken
-// and its own is another, which it then asks for. One tried again (again) is
-// not made where the session is in the room or joining it already, the
-// judging and the join's beginning under one hold, and answers xmpp_present.
+// and its own is another, or that one ended with no answer for a reason of
+// its own (abandoned) - its caller gone, no answer in time - when this one
+// asks for itself. One tried again (again) asks nothing of a room the session
+// is in with no join of it under way, the judging and the join's beginning
+// under one hold, and answers xmpp_present; a join under way it waits for as
+// any join does, so a passing refusal of that one is its own, to be tried
+// again.
 func (c *xmpp_client) join(ctx context.Context, room string, nick string, since int64, again bool) (string, error) {
 	history := `<history maxstanzas="20"/>`
 	since = min(since, now())
@@ -1807,11 +1815,11 @@ func (c *xmpp_client) join(ctx context.Context, room string, nick string, since 
 	var j *xmpp_attempt
 	for j == nil {
 		c.lock.Lock()
-		if _, present := c.rooms[room]; again && present {
+		under := c.joins[room]
+		if _, present := c.rooms[room]; again && present && under == nil {
 			c.lock.Unlock()
 			return "", xmpp_present
 		}
-		under := c.joins[room]
 		if under == nil {
 			j = &xmpp_attempt{nick: nick, done: make(chan struct{})}
 			c.joins[room] = j
@@ -1825,6 +1833,12 @@ func (c *xmpp_client) join(ctx context.Context, room string, nick string, since 
 		case <-under.done:
 		case <-ctx.Done():
 			return "", ctx.Err()
+		}
+		if under.abandoned {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			continue
 		}
 		if !xmpp_taken(under.err) || under.nick == nick {
 			if under.err != nil {
@@ -1997,7 +2011,7 @@ func (c *xmpp_client) room_join(ctx context.Context, address string) (string, st
 // seat joins a room under the first of the nicknames given that no one there
 // already goes by (xmpp_nicks), and answers the one it took: another join's,
 // where it waited for one under way (join). One tried again (again) asks
-// nothing of a room the session is in or joining already.
+// nothing of a room the session is in already.
 func (c *xmpp_client) seat(ctx context.Context, room string, nicks []string, since int64, again bool) (string, error) {
 	var err error
 	for _, candidate := range nicks {

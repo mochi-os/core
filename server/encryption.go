@@ -1206,12 +1206,36 @@ var encryption_keeping = func(user *User, account string) {}
 // account went: its rows go with it (encryption_forget), which marks it gone
 // before they go, so a write made as they went finds the mark once made, and
 // what it kept goes too rather than wait for ever for a device that never
-// opens again.
+// opens again. The account's going deletes its rows from the same file
+// meanwhile, which may find the file locked to this delete: it is tried
+// encryption_stray_attempts times, encryption_stray_pause apart, before what
+// failed is logged.
 func encryption_strays(user *User, account string, table string) {
-	if encryption_gone_of(user.UID + "|" + account) {
-		encryption_database(user).exec_bg("encryption "+table, "delete from "+table+" where account=?", account)
+	if !encryption_gone_of(user.UID + "|" + account) {
+		return
 	}
+	db := encryption_database(user)
+	if db == nil || db.absent || db_quarantined(db.path) {
+		return
+	}
+	var err error
+	for attempt := range encryption_stray_attempts {
+		if attempt > 0 {
+			time.Sleep(encryption_stray_pause)
+		}
+		if err = db.exec_e("delete from "+table+" where account=?", account); err == nil {
+			return
+		}
+	}
+	warn("Encryption: account %s: its rows of %s kept as it went not let go: %v", account, table, err)
 }
+
+// The tries at letting go of an account's rows kept as it went
+// (encryption_strays), and the pause between them.
+const (
+	encryption_stray_attempts = 5
+	encryption_stray_pause    = 100 * time.Millisecond
+)
 
 // encryption_wait keeps an encrypted event of a room until its key comes,
 // once, for thirty days at most from when it first came to wait: received

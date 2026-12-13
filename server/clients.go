@@ -426,8 +426,13 @@ func clients_authenticate(c *gin.Context) *clients_session {
 	// the row this request made goes, with its record of use, unless another
 	// sign-in names the device, and the request is refused, its token gone. A
 	// row it did not make is the sign-out's to take, and is left to it. A
-	// read that fails leaves the request as it was.
+	// read that fails leaves the request as it was. The device is held
+	// (signin_device_hold) across the look and the delete, so a sign-in
+	// naming it, or a refresh between ending its old token and minting its
+	// new one, does not lose the row it found made.
 	if made {
+		release := signin_device_hold(t.User, t.Account, t.Device)
+		defer release()
 		users := db_open("db/users.db")
 		if live, err := users.exists("select 1 from tokens where hash=?", t.Hash); err == nil && !live {
 			if named, err := users.exists("select 1 from tokens where user=? and account=? and kind=? and device=?", t.User, t.Account, token_signin, t.Device); err == nil && !named {
@@ -1446,34 +1451,50 @@ func encryption_device_read(user *User, account string) (string, error) {
 // never left waiting for an activation that has been. The device is held
 // throughout (signin_device_hold), so a refresh that has ended the device's
 // old tokens and not yet minted its new ones finishes first and its new ones
-// end too, and no sign-in naming the device lands while its keys go; the
-// closure is taken with the device held, and no holder of a closure takes a
-// device's hold. A read that fails, of Mochi's own device or of the device's
-// tokens, fails the request, as a write that fails does, rather than sign
-// out Mochi's device or answer a device signed out whose tokens still work.
+// end too, and no sign-in naming the device lands while its keys go. The
+// closure is taken first and the device's hold under it, so a sign-out
+// waiting on a closure holds none of the holds other users' devices share;
+// no holder of a closure takes a device's hold. A read that fails, of
+// Mochi's own device or of the device's tokens, fails the request, as a
+// write that fails does, rather than sign out Mochi's device or answer a
+// device signed out whose tokens still work.
 func clients_device_delete(s *clients_session, device string) bool {
+	return must(clients_device_end(s, device))
+}
+
+// clients_device_end ends a device as clients_device_delete does, answering
+// a read that failed as its error, for a caller that answers it as a failure
+// to come back from (clients_revoke).
+func clients_device_end(s *clients_session, device string) (bool, error) {
 	if device == "" {
-		return true
+		return true, nil
 	}
-	if device == must(encryption_device_read(s.user, s.h.id)) {
-		return false
+	own, err := encryption_device_read(s.user, s.h.id)
+	if err != nil {
+		return false, err
 	}
+	if device == own {
+		return false, nil
+	}
+	unlock := closure_holding(s.user.UID)
+	defer unlock()
 	release := signin_device_hold(s.user.UID, s.h.id, device)
 	defer release()
-	rows := must(db_open("db/users.db").rows("select hash from tokens where user=? and account=? and kind=? and device=?", s.user.UID, s.h.id, token_signin, device))
+	rows, err := db_open("db/users.db").rows("select hash from tokens where user=? and account=? and kind=? and device=?", s.user.UID, s.h.id, token_signin, device)
+	if err != nil {
+		return false, err
+	}
 	for _, row := range rows {
 		token_delete(row_string(row, "hash"))
 	}
 	pushers_device_forget(s, device)
-	unlock := closure_holding(s.user.UID)
-	defer unlock()
 	if user_suspended(s.user.UID) {
 		clients_departing(s, device)
-		return true
+		return true, nil
 	}
 	must(keyring_delete(s.h.address, device))
 	clients_wake()
-	return true
+	return true, nil
 }
 
 // clients_revoke ends the device of a sign-in to a hosted Matrix account its
@@ -1505,7 +1526,7 @@ func clients_revoke(uid string, account string, device string) (bool, error) {
 	if err != nil || h == nil {
 		return false, err
 	}
-	return clients_device_delete(&clients_session{user: user, h: h, device: device}, device), nil
+	return clients_device_end(&clients_session{user: user, h: h, device: device}, device)
 }
 
 // clients_departing records a device a suspended user signed out, whose keys

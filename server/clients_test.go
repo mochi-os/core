@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"maps"
 	"net/http"
@@ -5992,8 +5993,8 @@ func TestClientsSignOutReadFailed(t *testing.T) {
 		device string
 		out    func()
 	}{
-		{"its tokens", users, "tokens", "PHONE", func() { clients_revoke(alice.UID, "m1", "PHONE") }},
-		{"the account's own device", encryption, "devices", "MOCHI", func() { clients_revoke(alice.UID, "m1", "MOCHI") }},
+		{"its tokens", users, "tokens", "PHONE", func() { clients_device_delete(session, "PHONE") }},
+		{"the account's own device", encryption, "devices", "MOCHI", func() { clients_device_delete(&clients_session{user: alice, h: h, device: "MOCHI"}, "MOCHI") }},
 		{"the devices signed in", users, "tokens", "PHONE", func() {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
@@ -6026,10 +6027,11 @@ func TestClientsSignOutReadFailed(t *testing.T) {
 		{"its user", users, "users"},
 		{"its account", own, "accounts"},
 		{"its account's handle", users, "handles"},
+		{"its account's own device", encryption, "devices"},
 	} {
-		failing.db.exec("alter table " + failing.table + " rename to " + failing.table + "_held")
+		restore := signin_test_failing(failing.db, failing.table)
 		w, answer := signin_call("POST", "/oauth/revoke", "token="+access+"&client_id="+element, nil)
-		failing.db.exec("alter table " + failing.table + "_held rename to " + failing.table)
+		restore()
 		if w.Code != 503 || answer["error"] != "temporarily_unavailable" || w.Header().Get("Retry-After") == "" {
 			t.Errorf("THE POINT: a revocation whose read of %s failed answered %d %v, Retry-After %q, want asked to come back", failing.what, w.Code, answer, w.Header().Get("Retry-After"))
 		}
@@ -6113,6 +6115,83 @@ func TestClientsAuthenticateSignedOut(t *testing.T) {
 	if !listed("LAPTOP") {
 		t.Error("THE POINT: the row of a device another sign-in names was taken out")
 	}
+
+	// A sign-in naming the device holds it as it lands
+	// (signin_device_hold): the look and the delete wait for it, and keep
+	// the row it names.
+	tablet := clients_client(t, alice, "m1", address, "TABLET")
+	landed := make(chan struct{})
+	status, _ = between(tablet, func() {
+		release := signin_device_hold(alice.UID, "m1", "TABLET")
+		go func() {
+			defer close(landed)
+			time.Sleep(200 * time.Millisecond)
+			db_open("db/users.db").exec("insert into tokens (hash, user, app, created, kind, account, network, device) values (?, ?, '', ?, ?, 'm1', 'matrix', 'TABLET')", token_hash("landed"), alice.UID, now(), token_signin)
+			release()
+		}()
+	})
+	<-landed
+	if status != 401 {
+		t.Errorf("CONTROL: a request whose device was signed out as it was read answered %d", status)
+	}
+	if !listed("TABLET") {
+		t.Error("THE POINT: the row of a device a sign-in named as it landed, holding the device, was taken out")
+	}
+}
+
+// TestClientsSignOutHoldsNoDeviceAcrossClosure: a sign-out waiting on its
+// user's closure holds none of the device holds other devices share, so a
+// sign-in or refresh of another user's device on the same stripe goes on.
+func TestClientsSignOutHoldsNoDeviceAcrossClosure(t *testing.T) {
+	alice := create_signin_test_env(t)
+	if _, err := signin_mint(alice, "", "Phone", "matrix", "m1", clients_api_scopes[0], "", "PHONE", true, ""); err != nil {
+		t.Fatalf("CONTROL: the sign-in: %v", err)
+	}
+	stripe := func(user, account, device string) uint32 {
+		digest := fnv.New32a()
+		digest.Write([]byte(user + "\x00" + account + "\x00" + device))
+		return digest.Sum32() % uint32(len(signin_devices))
+	}
+	other := ""
+	for i := 0; other == ""; i++ {
+		if name := fmt.Sprintf("BOB%d", i); stripe("u-bob", "m9", name) == stripe(alice.UID, "m1", "PHONE") {
+			other = name
+		}
+	}
+	unlock := closure_holding(alice.UID)
+	out := make(chan struct{})
+	go func() {
+		defer close(out)
+		clients_revoke(alice.UID, "m1", "PHONE")
+	}()
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case <-out:
+		unlock()
+		t.Fatal("CONTROL: the sign-out did not wait for its user's closure")
+	default:
+	}
+	held := make(chan struct{})
+	go func() {
+		release := signin_device_hold("u-bob", "m9", other)
+		release()
+		close(held)
+	}()
+	select {
+	case <-held:
+	case <-time.After(2 * time.Second):
+		t.Error("THE POINT: a hold of another user's device on the sign-out's stripe waited on the sign-out's closure")
+	}
+	unlock()
+	select {
+	case <-out:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the sign-out did not end once the closure was let go")
+	}
+	if found, _ := db_open("db/users.db").exists("select 1 from tokens where user=? and device='PHONE'", alice.UID); found {
+		t.Error("CONTROL: the device's sign-in outlived its sign-out")
+	}
+	<-held
 }
 
 // TestClientsLoginDeviceHeld: a password sign-in names a device only where no

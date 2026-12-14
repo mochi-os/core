@@ -326,8 +326,10 @@ func auth_establish_session(c *gin.Context, user *User) {
 	network_login_apply(c, user)
 }
 
-// auth_complete_login creates a full session and returns session info as JSON.
-// Used by XHR-based login endpoints (email code, passkey, TOTP, MFA).
+// auth_complete_login creates a full session and returns session info as JSON,
+// with whether a pending network identity the login carried joined the user
+// (network_login_answer). Used by XHR-based login endpoints (email code,
+// passkey, TOTP, MFA).
 func auth_complete_login(c *gin.Context, user *User) {
 	auth_establish_session(c, user)
 
@@ -338,6 +340,7 @@ func auth_complete_login(c *gin.Context, user *User) {
 	if user.Identity != nil && user.Identity.Name != "" {
 		response["name"] = user.Identity.Name
 	}
+	network_login_answer(c, response)
 
 	c.JSON(http.StatusOK, response)
 }

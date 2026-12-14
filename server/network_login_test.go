@@ -1794,3 +1794,139 @@ func TestNetworkLoginProofCarriedByPasskey(t *testing.T) {
 		t.Error("THE POINT: the passkey sign-in did not join the bound token beside its proof")
 	}
 }
+
+// TestNetworkLoginAnswersJoined: a login carrying a pending network identity
+// that joins nobody - past its lifetime, already spent, or held by another
+// user - still signs the user in, and its answer says joined false, so a
+// native app can tell them the account was not added; one that joins answers
+// joined true and the account is linked; one carrying none answers no joined
+// at all. An emailed code's login and the exchange answer alike, and so does
+// a browser's login by its cookie.
+func TestNetworkLoginAnswersJoined(t *testing.T) {
+	alice := network_login_env(t)
+	load_core_labels()
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	signed := func() int {
+		rows, _ := sessions.rows("select 1 from sessions where user=?", alice.UID)
+		return len(rows)
+	}
+	holder := func(subject string) string {
+		row, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject)
+		return row_string(row, "user")
+	}
+	linked := func(subject string) bool {
+		for _, row := range accounts_network(alice, "bluesky") {
+			if data, _ := row["data"].(map[string]any); data["id"] == subject {
+				return true
+			}
+		}
+		return false
+	}
+	// answer fails the test unless w signed alice in, one session more than
+	// before, and answers its joined key and whether it has one.
+	answer := func(t *testing.T, w *httptest.ResponseRecorder, before int) (any, bool) {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK || body["has_identity"] != true || signed() != before+1 {
+			t.Fatalf("THE POINT: the login did not sign alice in: %d %s, %d sessions after %d", w.Code, w.Body.String(), signed(), before)
+		}
+		joined, present := body["joined"]
+		return joined, present
+	}
+
+	for _, login := range []struct {
+		name string
+		run  func(body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder
+	}{
+		{"emailed code", func(body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+			code := random_alphanumeric(16)
+			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+			body["code"] = code
+			return network_login_post(web_login_verify, "/_/auth/verify", body, cookies...)
+		}},
+		{"exchange", func(body map[string]any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+			verifier := random_alphanumeric(64)
+			code, _ := oauth_mobile_store(oauth_challenge(verifier), map[string]any{"login": alice.UID})
+			body["code"] = code
+			body["verifier"] = verifier
+			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", body, cookies...)
+		}},
+	} {
+		t.Run(login.name, func(t *testing.T) {
+			name := strings.ReplaceAll(login.name, " ", "")
+			verifier := random_alphanumeric(64)
+			carrying := func(token string) map[string]any {
+				return map[string]any{"network": token, "proof": verifier}
+			}
+
+			// None carried: no joined.
+			before := signed()
+			if joined, present := answer(t, login.run(map[string]any{}), before); present {
+				t.Errorf("THE POINT: the login by %s carrying no identity answered joined %v", login.name, joined)
+			}
+
+			// Past its lifetime: signed in, not joined.
+			expired := "did:plc:expired" + name
+			token := network_login_bound_keep(expired, verifier)
+			sessions.exec("update ceremonies set expires=? where id=?", now()-1, token)
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != false {
+				t.Errorf("THE POINT: the login by %s carrying an expired identity answered joined %v (present %v), want false", login.name, joined, present)
+			}
+			if holder(expired) != "" || linked(expired) {
+				t.Errorf("the login by %s joined an expired identity", login.name)
+			}
+
+			// Waiting: joined, and the account linked.
+			live := "did:plc:live" + name
+			token = network_login_bound_keep(live, verifier)
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != true {
+				t.Errorf("THE POINT: the login by %s carrying a waiting identity answered joined %v (present %v), want true", login.name, joined, present)
+			}
+			if holder(live) != alice.UID || !linked(live) {
+				t.Errorf("THE POINT: the login by %s did not join the waiting identity: held by %q, linked %v", login.name, holder(live), linked(live))
+			}
+
+			// Spent by that login: signed in, not joined.
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != false {
+				t.Errorf("THE POINT: the login by %s carrying a spent identity answered joined %v (present %v), want false", login.name, joined, present)
+			}
+
+			// Held by another user: signed in, not joined, and left theirs.
+			held := "did:plc:held" + name
+			users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', ?, 'root@example.com', 1, 'Root', 1)", held)
+			token = network_login_bound_keep(held, verifier)
+			before = signed()
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != false {
+				t.Errorf("THE POINT: the login by %s carrying another user's identity answered joined %v (present %v), want false", login.name, joined, present)
+			}
+			if holder(held) != "u-root" || linked(held) {
+				t.Errorf("the login by %s took another user's identity: held by %q, linked %v", login.name, holder(held), linked(held))
+			}
+		})
+	}
+
+	// A browser's login, its pending identity named by its cookie.
+	browser := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "browser.example", Name: "Browser"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	code := func() map[string]any {
+		code := random_alphanumeric(16)
+		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+		return map[string]any{"code": code}
+	}
+	before := signed()
+	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), browser("did:plc:browserlive")), before); !present || joined != true || holder("did:plc:browserlive") != alice.UID {
+		t.Errorf("THE POINT: a browser's login by its cookie answered joined %v (present %v), want true", joined, present)
+	}
+	cookie := browser("did:plc:browserexpired")
+	sessions.exec("update ceremonies set expires=? where id=?", now()-1, cookie.Value)
+	before = signed()
+	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), cookie), before); !present || joined != false || holder("did:plc:browserexpired") != "" {
+		t.Errorf("THE POINT: a browser's login by an expired cookie answered joined %v (present %v), want false", joined, present)
+	}
+}

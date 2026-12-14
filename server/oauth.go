@@ -2291,9 +2291,10 @@ func identity_name_or_empty(user *User) string {
 // supplied at /begin, and the token of a pending network identity its sign-in
 // joins, if it holds one, with proof, the verifier of the challenge that token
 // is bound to. Returns the same JSON shape as /code/verify (session via
-// Set-Cookie + body metadata, or {mfa, partial, remaining} for incomplete
-// logins), or {pending, network, token} for a network identity nobody holds,
-// bound to this exchange's challenge (network_login_exchange).
+// Set-Cookie + body metadata, with joined where a pending identity was
+// carried, or {mfa, partial, remaining} for incomplete logins), or
+// {pending, network, token} for a network identity nobody holds, bound to
+// this exchange's challenge (network_login_exchange).
 func web_oauth_exchange(c *gin.Context) {
 	var body struct {
 		Code     string `json:"code"`
@@ -2383,6 +2384,7 @@ func web_oauth_exchange(c *gin.Context) {
 	if profile, ok := data["profile"].(map[string]any); ok {
 		resp["profile"] = profile
 	}
+	network_login_answer(c, resp)
 	c.JSON(http.StatusOK, resp)
 }
 

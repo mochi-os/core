@@ -1584,8 +1584,9 @@ func clients_departing(s *clients_session, device string, created int64) {
 // session could never put up its own beside them. A device whose account has
 // gone since went with it (clients_forget), and its address may be another
 // account's now, so it is left alone. One whose deletion fails stays
-// recorded, for the next activation or a sign-in naming the device
-// (clients_reclaim), and so does one whose record cannot be dropped.
+// recorded, for the next activation or the account's next sign-in
+// (clients_reclaim), and so does one whose record cannot be dropped. A
+// restoring user's wait for their restore's settling (restore_complete).
 func clients_departed(user *User) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1616,29 +1617,52 @@ var clients_retiring = func() {}
 // out, which the new session could never replace (keyring_upload). It takes
 // no closure, as no holder of a device's hold does. A record that cannot be
 // read or settled is answered, and the sign-in asked to come back rather
-// than minted over the keys it was to take.
+// than minted over the keys it was to take. The account's other records,
+// whose settling failed or waited on a restore and whose devices a client
+// choosing a new id each time never names again, are settled too, as far as
+// they can be, for any sign-in to the account, device given or not: each
+// takes only its device as it was signed out (keyring_retire), so a later
+// session of that id, whose own sign-in settles its record first, keeps its
+// keys, and needs no hold of that device's.
 func clients_reclaim(user *User, account string, device string) error {
-	if device == "" {
-		return nil
-	}
 	db := db_user(user, "user")
 	defer db.close()
 	if db == nil {
+		if device == "" {
+			return nil
+		}
 		return fmt.Errorf("the user's database could not be opened")
 	}
 	key := "logout/" + account + "/" + device
-	row, err := db.row("select text from settings where key=?", key)
-	if err != nil {
-		return err
+	deleted := false
+	if device != "" {
+		row, err := db.row("select text from settings where key=?", key)
+		if err != nil {
+			return err
+		}
+		if row != nil {
+			gone, err := clients_settle(user, db, key, row_string(row, "text"))
+			if gone {
+				clients_wake()
+			}
+			if err != nil {
+				return err
+			}
+		}
 	}
-	if row == nil {
-		return nil
+	rows, _ := db.rows("select key, text from settings where key like 'logout/%'")
+	for _, row := range rows {
+		other := row_string(row, "key")
+		if other == key || !strings.HasPrefix(other, "logout/"+account+"/") {
+			continue
+		}
+		gone, _ := clients_settle(user, db, other, row_string(row, "text"))
+		deleted = gone || deleted
 	}
-	deleted, err := clients_settle(user, db, key, row_string(row, "text"))
 	if deleted {
 		clients_wake()
 	}
-	return err
+	return nil
 }
 
 // clients_settle deletes the device one record of clients_departing names

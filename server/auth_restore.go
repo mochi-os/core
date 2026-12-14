@@ -866,6 +866,13 @@ func restore_complete(user *User) {
 		}
 		restore_unmark(user.UID)
 	}()
+	// The devices signed out while the user was suspended mid-restore, which
+	// an activation leaves for the settling (user_activate), go now their
+	// accounts are settled; a user suspended again keeps them for the next
+	// activation.
+	if !user_suspended(user.UID) {
+		guard("restore departed devices", nil, func() { clients_departed(user) })
+	}
 	guard("restore linked accounts", nil, func() { linked_resume_user(user) })
 }
 

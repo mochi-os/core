@@ -1009,6 +1009,125 @@ func TestClientsDepartureReadFailure(t *testing.T) {
 	}
 }
 
+// TestClientsDepartureSweptAtSignIn: the record of a device signed out while
+// its user was suspended, left by an activation whose settling failed, is
+// settled by the account's next sign-in whatever device that names, since a
+// client choosing a new device id each time never names the old one again;
+// one whose device was made again since keeps that later session's keys.
+func TestClientsDepartureSweptAtSignIn(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	departed, keyed, waiting := clients_departure_records(alice)
+	// OLD as it was signed out; LATER signed out too, then made again by a
+	// later session, whose keys are its own.
+	departed("OLD", 100)
+	departed("LATER", 200)
+	if !keyed("OLD") || !keyed("LATER") || waiting() != 2 {
+		t.Fatalf("CONTROL: OLD keyed %v, LATER keyed %v, %d records", keyed("OLD"), keyed("LATER"), waiting())
+	}
+	password := password_mint(alice, "m1", "matrix", "Desk")
+	if status, _ := clients_departure_login(t, password, "NEW"); status != 200 {
+		t.Fatalf("CONTROL: signing in as NEW = %d", status)
+	}
+	if keyed("OLD") || waiting() != 0 {
+		t.Errorf("THE POINT: a sign-in as another device left OLD keyed %v, %d records", keyed("OLD"), waiting())
+	}
+	if !keyed("LATER") {
+		t.Error("THE POINT: the sign-in took the keys of LATER's later session")
+	}
+}
+
+// clients_departure_records stands in the records of devices of alice's m1
+// signed out while she was suspended, each made at 100 and kept with the
+// created given (a later session's where it differs), with checks of a
+// device's keys and of the records waiting.
+func clients_departure_records(alice *User) (func(string, int64), func(string) bool, func() int) {
+	networks := networks_database()
+	address := "@alice:example.com"
+	departed := func(device string, created int64) {
+		networks.exec("insert or ignore into devices (user, device, name, created) values (?, ?, ?, ?)", address, device, device, created)
+		networks.exec("update devices set keys=?, created=? where user=? and device=?", `{"device_id":"`+device+`"}`, created, address, device)
+		db_user_brief(alice, "user").exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/m1/"+device, json_encode(map[string]any{"account": "m1", "address": address, "device": device, "created": 100}), now())
+	}
+	keyed := func(device string) bool {
+		held, _ := networks.exists("select 1 from devices where user=? and device=? and keys!=''", address, device)
+		return held
+	}
+	waiting := func() int {
+		return db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'")
+	}
+	return departed, keyed, waiting
+}
+
+// TestClientsDepartureSweptByClient: a client's sign-in naming no device
+// settles the account's records as a password sign-in does.
+func TestClientsDepartureSweptByClient(t *testing.T) {
+	alice := create_signin_test_env(t)
+	departed, keyed, waiting := clients_departure_records(alice)
+	departed("OLDER", 100)
+	if !keyed("OLDER") || waiting() != 1 {
+		t.Fatalf("CONTROL: OLDER keyed %v, %d records", keyed("OLDER"), waiting())
+	}
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("s", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:*"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=s&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	if w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil); w.Code != 200 || token["access_token"] == nil {
+		t.Fatalf("CONTROL: the client's sign-in = %d %v", w.Code, token)
+	}
+	if keyed("OLDER") || waiting() != 0 {
+		t.Errorf("THE POINT: a client's sign-in naming no device left OLDER keyed %v, %d records", keyed("OLDER"), waiting())
+	}
+}
+
+// TestClientsDepartureRestoring: an activation leaves the records of a user
+// mid-restore for the restore's settling, which takes the devices as they
+// were signed out once the accounts are settled.
+func TestClientsDepartureRestoring(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	password := password_mint(alice, "m1", "matrix", "Desk")
+	holds := func(key *olm_key) bool {
+		kept, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys like ?", address, "%"+key.public+"%")
+		return kept
+	}
+	waiting := func() int {
+		return db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'")
+	}
+	status, desk := clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK = %d", status)
+	}
+	old := create_olm_key(t)
+	if status, _ := clients_departure_upload(t, desk, old, "AAAA"); status != 200 {
+		t.Fatalf("CONTROL: DESK putting up its keys = %d", status)
+	}
+	networks.exec("update devices set created=created-100 where user=? and device='DESK'", address)
+	user_suspend(alice.UID)
+	if status, _ := clients_request(t, desk, "POST", "/_matrix/client/v3/logout", nil); status != 200 {
+		t.Fatalf("CONTROL: DESK signing out while suspended = %d", status)
+	}
+
+	// Mid-restore, the activation leaves the record and the keys.
+	db_open("db/users.db").exec("update users set status='pending-restore' where uid=?", alice.UID)
+	user_activate(alice.UID)
+	if waiting() != 1 || !holds(old) {
+		t.Fatalf("CONTROL: the activation of a restoring user left %d records and DESK's keys %v", waiting(), holds(old))
+	}
+
+	db_open("db/users.db").exec("update users set status='active' where uid=?", alice.UID)
+	user := user_by_uid(alice.UID)
+	if user == nil {
+		t.Fatal("CONTROL: the restored user not loaded")
+	}
+	restore_complete(user)
+	if waiting() != 0 || holds(old) {
+		t.Errorf("THE POINT: the restore's settling left %d records and DESK's keys %v", waiting(), holds(old))
+	}
+}
+
 // TestClientsDepartureNamedAsCrossSigning: a device's id is its client's to
 // choose, so one may share a cross-signing key's key id. Its deletion takes
 // neither the signatures that key made on the account's other devices nor

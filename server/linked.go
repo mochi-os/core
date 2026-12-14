@@ -1009,17 +1009,38 @@ func network_login_unset(c *gin.Context) {
 // the account a linked account, and the ceremony is spent. The identity is the
 // one the browser's cookie names, or the one whose token a native app's login
 // carried (network_login_carry), with the proof it carried beside it; without
-// either nothing happens.
+// either nothing happens. Where the login carried one, whether it joined is
+// kept on the request for the login's answer (network_login_answer): one that
+// did not, having expired or been spent, or being another user's, leaves the
+// login made all the same, and the answer says so.
 func network_login_apply(c *gin.Context, user *User) {
 	if user == nil {
 		return
 	}
+	carried, joined := false, true
 	if id := web_cookie_get(c, network_login_cookie, ""); id != "" {
 		network_login_unset(c)
-		network_login_join(user, id, "")
+		carried = true
+		joined = network_login_join(user, id, "") && joined
 	}
 	if token := c.GetString("network_login"); token != "" {
-		network_login_join(user, token, c.GetString("network_login_proof"))
+		carried = true
+		joined = network_login_join(user, token, c.GetString("network_login_proof")) && joined
+	}
+	if carried {
+		c.Set("network_login_joined", joined)
+	}
+}
+
+// network_login_answer adds to a login's JSON answer whether the pending
+// identity it carried joined the user it proved (network_login_apply): joined
+// true or false, and no key where it carried none. A native app holding the
+// identity tells the user, once signed in, that an account the login did not
+// add was not added. A browser's redirect (auth_redirect_login) has no answer
+// to carry it; the browser's cookie lapses with the identity it names.
+func network_login_answer(c *gin.Context, answer gin.H) {
+	if joined, carried := c.Get("network_login_joined"); carried {
+		answer["joined"] = joined
 	}
 }
 
@@ -1062,23 +1083,26 @@ func (p *network_login_pending) proves(proof string) bool {
 // identity waits on for the app that holds it. A browser's cookie carries no
 // proof, so an app's token set as the cookie joins nothing either; a
 // browser's own identity, kept with no challenge, joins by its cookie alone.
-func network_login_join(user *User, id string, proof string) {
+// It answers whether the identity joined user: not for one past its lifetime
+// or spent, one whose proof is wanting, or one another user holds.
+func network_login_join(user *User, id string, proof string) bool {
 	pending := network_login_waiting(id)
 	if pending == nil || !pending.proves(proof) {
-		return
+		return false
 	}
 	// Spent by the login that takes it: of two racing, only one goes on.
 	if taken, _ := ceremony_take("id", "id=? and type='network_login'", id); taken == nil {
-		return
+		return false
 	}
 	// As the user signed in with the identity, it becomes a way to sign in,
 	// claimed before anything else so that of two sign-ins racing for it one
 	// has it; one another user holds joins nobody, and only its holder has the
 	// account linked.
 	if !linked_signin(user, pending.Kind, &pending.Profile) {
-		return
+		return false
 	}
 	linked_store(user, pending.Kind, &pending.Profile, pending.Data)
+	return true
 }
 
 // === Requests ===

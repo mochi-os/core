@@ -1978,21 +1978,23 @@ func signin_issue(c *gin.Context, cl *signin_client, user *User, account string,
 	// device named by the caller, a refresh's own, is held by the caller,
 	// and a new one is random, which no other sign-in holds.
 	if device == "" && cl.Network == "matrix" {
-		if named := signin_device(scope); named != "" {
+		named := signin_device(scope)
+		if named != "" {
 			release := signin_device_hold(user.UID, account, named)
 			defer release()
 			if !signin_device_free(user, cl.ID, account, named) {
 				signin_fail(c, http.StatusBadRequest, "invalid_scope", "the device is not this client's")
 				return
 			}
-			// A device signed out while its user was suspended, whose keys
-			// outlived the activation meant to take them, has them taken now,
-			// or the client is asked to come back rather than given a session
-			// whose keys could never go up beside them.
-			if err := clients_reclaim(user, account, named); err != nil {
-				signin_unavailable(c, signin_busy, "the device could not be signed in now")
-				return
-			}
+		}
+		// A device signed out while its user was suspended, whose keys
+		// outlived the activation meant to take them, has them taken now, or
+		// the client is asked to come back rather than given a session whose
+		// keys could never go up beside them; the account's other such
+		// devices go too, whatever device the client names.
+		if err := clients_reclaim(user, account, named); err != nil {
+			signin_unavailable(c, signin_busy, "the device could not be signed in now")
+			return
 		}
 	}
 	m, _ := signin_mint(user, cl.ID, cl.Name, cl.Network, account, scope, key, device, cl.Network != "fediverse", "")

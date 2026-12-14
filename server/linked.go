@@ -534,6 +534,11 @@ func linked_oauth_begin(t *sl.Thread, fn *sl.Builtin, user *User, kind string, f
 	ctx, cancel := context.WithTimeout(thread_context(t), linked_timeout)
 	defer cancel()
 	state, st := oauth_ceremony_prepare(action.web, kind, user.UID, target, mode, scheme, challenge, "")
+	// A network provider has no callback on a host the server does not answer
+	// for (oauth_redirect), and nothing is registered or pushed for one.
+	if st.Redirect == "" {
+		return sl_error(fn, "%v", refuse(http.StatusNotFound, "errors.unknown_provider", nil))
+	}
 	var err error
 	switch kind {
 	case "mastodon":
@@ -689,16 +694,17 @@ const network_login_lifetime = 600
 
 // network_login_offered reports whether a network's accounts may sign users
 // in here: while the server offers networks and sign-in through other
-// providers, and for Bluesky only where its client document is published for
-// the request (bluesky_offered; with no request, on some domain), since its
-// consent is by OAuth as a link's is.
+// providers; for Mastodon on a host with a callback (oauth_redirect; with no
+// request, anywhere), and for Bluesky only where its client document is
+// published for the request (bluesky_offered; with no request, on some
+// domain), since its consent is by OAuth as a link's is.
 func network_login_offered(name string, c *gin.Context) bool {
 	if !oauth_enabled(name) || !auth_method_allowed("oauth") {
 		return false
 	}
 	switch name {
 	case "mastodon":
-		return true
+		return c == nil || oauth_redirect(c, name) != ""
 	case "bluesky":
 		return bluesky_offered(c)
 	}

@@ -359,16 +359,18 @@ func xmpp_bosh_read(text string) (*xmpp_bosh_body, error) {
 				return nil, fmt.Errorf("not a body")
 			}
 			if !opened {
-				if scope, err = xmpp_declare(nil, t.Attr); err != nil {
+				declared := &xmpp_scope{}
+				if err := declared.declare(t.Attr); err != nil {
 					return nil, err
 				}
-				if space, err := xmpp_resolve(scope, t.Name, true); err != nil || space != xmpp_ns_bosh || t.Name.Local != "body" {
+				if space, err := xmpp_resolve(declared, t.Name, true); err != nil || space != xmpp_ns_bosh || t.Name.Local != "body" {
 					return nil, fmt.Errorf("not a body")
 				}
-				attrs, err := xmpp_attributes(scope, t.Attr)
+				attrs, err := xmpp_attributes(declared, t.Attr)
 				if err != nil {
 					return nil, err
 				}
+				scope = declared.flat()
 				for _, a := range attrs {
 					switch a.Name.Space {
 					case "":

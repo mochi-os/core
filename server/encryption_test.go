@@ -134,6 +134,56 @@ func TestEncryptionMatrixHosted(t *testing.T) {
 	log.lock.Unlock()
 }
 
+// TestEncryptionRedactionRefused: a redaction that came encrypted is nothing,
+// to a hosted account's apps and a linked one's alike: the room's rules never
+// judged its sender, and no server applied it. One in the clear is the room's
+// moderation.
+func TestEncryptionRedactionRefused(t *testing.T) {
+	alice, root, log, room, _, rd := encryption_pair(t)
+	ctx := context.Background()
+	victim := encryption_sent(t, alice, "m1", map[string]any{"conversation": room, "content": "Mine"}, "chat|v1")
+	encryption_heard(t, log, "m2", room, "Mine")
+	sealed, err := rd.encrypt(ctx, room, "m.room.redaction", map[string]any{"redacts": victim["id"]})
+	if err != nil || sealed == nil {
+		t.Fatalf("CONTROL: the redaction encrypted = %v %v", sealed, err)
+	}
+	if _, err := rooms_send(ctx, room, "@root:example.com", "m.room.encrypted", nil, sealed); err != nil {
+		t.Fatal(err)
+	}
+	encryption_sent(t, root, "m2", map[string]any{"conversation": room, "content": "After"}, "chat|v2")
+	encryption_heard(t, log, "m1", room, "After")
+	if rooms_event(victim["id"].(string)).Redacted() {
+		t.Fatal("CONTROL: the server applied a redaction it cannot read")
+	}
+	if told := log.matching(func(e map[string]any) bool { return e["kind"] == "delete" && e["id"] == victim["id"] }); len(told) > 0 {
+		t.Errorf("THE POINT: alice's apps were told of a redaction that came encrypted: %v", told)
+	}
+
+	// A linked account's sync, its encrypted event read as a redaction.
+	var sync matrix_sync
+	json.Unmarshal([]byte(`{"rooms":{"join":{"!r:example.org":{"timeline":{"events":[
+		{"type":"m.room.encrypted","sender":"@mallory:example.org","event_id":"$sealed","content":{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"x","session_id":"s"}},
+		{"type":"m.room.redaction","sender":"@mod:example.org","event_id":"$clear","redacts":"$spam","content":{}}]}}}}}`), &sync)
+	state := &matrix_state{user: "@me:example.org", typing: map[string][]string{}, direct: map[string]bool{}, names: map[string]string{}, download: content_address}
+	state.decrypt = func(ctx context.Context, room string, e *matrix_event) *matrix_event {
+		out := *e
+		out.Type, out.Content = "m.room.redaction", map[string]any{"redacts": "$mine"}
+		return &out
+	}
+	var deleted []any
+	for _, e := range state.read(&sync) {
+		if e["kind"] == "delete" {
+			deleted = append(deleted, e["id"])
+		}
+	}
+	if !slices.Contains(deleted, any("$spam")) {
+		t.Errorf("CONTROL: the redaction in the clear not read as one: %v", deleted)
+	}
+	if slices.Contains(deleted, any("$mine")) {
+		t.Errorf("THE POINT: a linked account's redaction that came encrypted read as one: %v", deleted)
+	}
+}
+
 // TestEncryptionMatrixLate: a message whose room key has not come is handed
 // to chat as encrypted with no text, and once the key comes it is handed on
 // again, read.

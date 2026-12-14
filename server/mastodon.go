@@ -57,13 +57,16 @@ func mastodon_host(server string) (string, error) {
 	return server, nil
 }
 
-// mastodon_client is Mochi's registration on a server, made on first use and
-// kept in networks.db for every user; a registration whose redirect no longer
-// matches is made afresh, since the server checks the redirect against it.
+// mastodon_client is Mochi's registration on a server for a redirect, made on
+// first use and kept in networks.db for every user. The server checks the
+// redirect against the registration, so each redirect - the public URL and
+// each domain the server serves (oauth_redirect) - has its own, and a
+// ceremony begun on one domain never replaces the registration a ceremony
+// under way on another is to complete with.
 func mastodon_client(ctx context.Context, user *User, host string, redirect string) (string, string, error) {
 	db := db_open("db/networks.db")
-	row, _ := db.row("select id, secret, redirect from clients where host=? and network='mastodon'", host)
-	if row != nil && row_string(row, "redirect") == redirect {
+	row, _ := db.row("select id, secret from clients where host=? and network='mastodon' and redirect=?", host, redirect)
+	if row != nil {
 		return row_string(row, "id"), row_string(row, "secret"), nil
 	}
 	l := &linked{user: user, id: "", kind: "", data: map[string]any{}}
@@ -83,7 +86,7 @@ func mastodon_client(ctx context.Context, user *User, host string, redirect stri
 	if status < 200 || status > 299 || answer.ID == "" || answer.Secret == "" {
 		return "", "", fmt.Errorf("the server did not register Mochi: %v", linked_failure(status, body))
 	}
-	db.exec("insert into clients (host, network, id, secret, redirect, created) values (?, 'mastodon', ?, ?, ?, ?) on conflict(host, network) do update set id=excluded.id, secret=excluded.secret, redirect=excluded.redirect, created=excluded.created", host, answer.ID, answer.Secret, redirect, now())
+	db.exec("insert into clients (host, network, redirect, id, secret, created) values (?, 'mastodon', ?, ?, ?, ?) on conflict(host, network, redirect) do update set id=excluded.id, secret=excluded.secret, created=excluded.created", host, redirect, answer.ID, answer.Secret, now())
 	return answer.ID, answer.Secret, nil
 }
 
@@ -120,7 +123,7 @@ func mastodon_prepare(ctx context.Context, user *User, st *oauth_state, server s
 // answered.
 func mastodon_callback(ctx context.Context, user *User, st *oauth_state, code string) (*linked_profile, map[string]any, error) {
 	host := st.Server
-	row, _ := db_open("db/networks.db").row("select id, secret from clients where host=? and network='mastodon'", host)
+	row, _ := db_open("db/networks.db").row("select id, secret from clients where host=? and network='mastodon' and redirect=?", host, st.Redirect)
 	if row == nil || row_string(row, "id") != st.Client {
 		return nil, nil, fmt.Errorf("no registration on %s", host)
 	}
@@ -161,8 +164,8 @@ func mastodon_revoke(ctx context.Context, user *User, host string, client string
 	if host == "" || token == "" {
 		return
 	}
-	row, _ := db_open("db/networks.db").row("select id, secret from clients where host=? and network='mastodon'", host)
-	if row == nil || row_string(row, "id") != client {
+	row, _ := db_open("db/networks.db").row("select id, secret from clients where host=? and network='mastodon' and id=?", host, client)
+	if row == nil {
 		return
 	}
 	l := &linked{user: user, kind: "mastodon", data: map[string]any{"server": host}}

@@ -1730,7 +1730,7 @@ func TestMatrixGapHeld(t *testing.T) {
 		return slices.Contains(r.asked, "GET /_matrix/federation/v1/event/"+later.EventID())
 	})
 	point := rooms_current_id(room)
-	rooms_keep(later, point, false, true)
+	rooms_keep(later, point, false, true, nil)
 	before := snapshots()
 	release()
 	if err := <-done; err != nil {
@@ -2270,6 +2270,42 @@ func TestMatrixHistory(t *testing.T) {
 	}
 	if shown("long after my ban") || !rooms_rejected(forged.EventID()) {
 		t.Error("THE POINT: a banned member's message was shown in a history beginning after the ban")
+	}
+}
+
+// TestMatrixHistoryRedactions: a redaction in the history fetched on joining
+// a room is applied as one of the timeline is, where its sender may redact
+// the event it names in the state before it, and told and given to clients
+// only then: the message it redacts is told to no one, and one naming an
+// event not held is told to no app and given to no client.
+func TestMatrixHistoryRedactions(t *testing.T) {
+	alice, log := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	bob, carol := r.user("bob"), r.user("carol")
+	room := r.room("History redactions", "invite")
+	r.event(room, bob, spec.MRoomMember, &carol, map[string]any{"membership": "invite"})
+	r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	gone := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "soon gone"})
+	applied := r.redaction(room, bob, gone.EventID())
+	nowhere := "$nowhere:" + string(r.name)
+	waiting := r.redaction(room, carol, nowhere)
+	r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "after"})
+	matrix_join(t, r, alice, room)
+	log.find(t, "message", func(e map[string]any) bool { return e["body"] == "after" })
+	told := func(kind string, id string) bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == kind && e["id"] == id })) > 0
+	}
+	if !rooms_known(applied.EventID()) && !rooms_outlier(applied.EventID()) {
+		t.Fatal("CONTROL: the history's redactions were not kept")
+	}
+	if stored := rooms_event(gone.EventID()); stored == nil || !stored.Redacted() || told("message", gone.EventID()) {
+		t.Errorf("THE POINT: the message a redaction of the history redacts is held redacted %v, told %v", stored != nil && stored.Redacted(), told("message", gone.EventID()))
+	}
+	if !told("delete", gone.EventID()) || clients_visible(room, "@alice:example.com", applied.EventID()) == nil {
+		t.Error("THE POINT: a redaction of the history applied is not told, or not given to clients")
+	}
+	if told("delete", nowhere) || clients_visible(room, "@alice:example.com", waiting.EventID()) != nil {
+		t.Error("THE POINT: a redaction of the history naming an event not held is told, or given to clients")
 	}
 }
 

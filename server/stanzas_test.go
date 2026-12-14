@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1119,6 +1120,164 @@ func TestXMPPStanzaChecked(t *testing.T) {
 	if _, err := large.next(); xmpp_condition_of(err) != "policy-violation" {
 		t.Errorf("THE POINT: a stanza written out too large: %v", err)
 	}
+}
+
+// TestXMPPStanzaScope: a namespace an element declares is in scope inside it
+// and nowhere after its end, where the one it hid, declared around it or on
+// the stream's header, is in scope again.
+func TestXMPPStanzaScope(t *testing.T) {
+	if _, err := xmpp_parse(`<message xmlns="jabber:client"><a xmlns:p="urn:p"><p:b/></a><p:c/></message>`); xmpp_condition_of(err) != "bad-namespace-prefix" {
+		t.Errorf("THE POINT: a prefix used after the end of the element declaring it: %v", err)
+	}
+	s, err := xmpp_parse(`<message xmlns="jabber:client" xmlns:p="urn:outer"><a xmlns:p="urn:inner"><p:b p:d="1"/><e xmlns="urn:e"><f/></e><g/></a><p:c/><h/></message>`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `<a><b xmlns="urn:inner" xmlns:p="urn:inner" p:d="1"/><e xmlns="urn:e"><f/></e><g/></a><c xmlns="urn:outer"/><h/>`; s.inner != want {
+		t.Errorf("THE POINT: the namespaces hidden inside an element, in scope again after it:\n%s\nnot\n%s", s.inner, want)
+	}
+	x := xmpp_stream_over(`<stream:stream xmlns="jabber:client" xmlns:stream="`+xmpp_ns_stream+`" xmlns:p="urn:header" to="example.com"><message xmlns:p="urn:stanza"><p:a/></message><message><p:b/></message></stream:stream>`, 1<<20)
+	if _, err := x.header(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := x.next(); err != nil || s.inner != `<a xmlns="urn:stanza"/>` {
+		t.Errorf("the stanza's own declaration over the header's: %v %+v", err, s)
+	}
+	if s, err := x.next(); err != nil || s.inner != `<b xmlns="urn:header"/>` {
+		t.Errorf("THE POINT: the header's declaration in the next stanza: %v %+v", err, s)
+	}
+}
+
+// TestXMPPStanzaDepth: an element nested deeper than xmpp_depth is refused
+// with policy-violation, by a stream on the client or server port, a
+// WebSocket's message and a BOSH request alike, and one at the depth is
+// taken. What reading an element holds grows with the declarations it
+// carries, not with their depth times their number: a client's largest
+// stanza, every level to the depth declaring prefixes of its own and naming
+// itself by the outermost's, is read in a few megabytes and well within a
+// second, where a scope copied at each level held tens of millions of
+// bindings in one element.
+func TestXMPPStanzaDepth(t *testing.T) {
+	nested := func(levels int) string {
+		return `<message xmlns="jabber:client">` + strings.Repeat(`<a>`, levels-1) + strings.Repeat(`</a>`, levels-1) + `</message>`
+	}
+	if _, err := xmpp_parse(nested(xmpp_depth)); err != nil {
+		t.Errorf("a stanza nested to the depth: %v", err)
+	}
+	if _, err := xmpp_parse(nested(xmpp_depth + 1)); xmpp_condition_of(err) != "policy-violation" {
+		t.Errorf("THE POINT: a WebSocket's stanza nested past the depth: %v", err)
+	}
+	header := `<stream:stream xmlns="jabber:client" xmlns:stream="` + xmpp_ns_stream + `" to="example.com">`
+	x := xmpp_stream_over(header+nested(xmpp_depth)+nested(xmpp_depth+1), xmpp_stanza_client)
+	if _, err := x.header(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.next(); err != nil {
+		t.Errorf("a stream's stanza nested to the depth: %v", err)
+	}
+	if _, err := x.next(); xmpp_condition_of(err) != "policy-violation" {
+		t.Errorf("THE POINT: a stream's stanza nested past the depth: %v", err)
+	}
+	if _, err := xmpp_bosh_read(`<body xmlns="` + xmpp_ns_bosh + `" rid="5">` + nested(xmpp_depth+1) + `</body>`); xmpp_condition_of(err) != "policy-violation" {
+		t.Errorf("THE POINT: a BOSH request's stanza nested past the depth: %v", err)
+	}
+
+	// The largest stanza a client may send, each level declaring prefixes no
+	// other level has, as many as fit.
+	prefix := func(i int) string {
+		return string([]byte{'a' + byte(i/17576%26), 'a' + byte(i/676%26), 'a' + byte(i/26%26), 'a' + byte(i%26)})
+	}
+	var b strings.Builder
+	b.WriteString(`<message xmlns="jabber:client">`)
+	budget := (xmpp_stanza_client - 8192) / (xmpp_depth - 1)
+	declared := 0
+	for level := 1; level < xmpp_depth; level++ {
+		first := declared
+		start := `<` + prefix(0) + `:a`
+		if level == 1 {
+			start = `<a`
+		}
+		var opening strings.Builder
+		opening.WriteString(start)
+		for opening.Len()+len(` xmlns:aaaa="c">`)+len(`</aaaa:a>`) < budget {
+			opening.WriteString(` xmlns:` + prefix(declared) + `="c"`)
+			declared++
+		}
+		if level == 1 && declared == first {
+			t.Fatal("the outermost level declares nothing")
+		}
+		b.WriteString(opening.String() + `>`)
+	}
+	for level := xmpp_depth - 1; level > 1; level-- {
+		b.WriteString(`</` + prefix(0) + `:a>`)
+	}
+	b.WriteString(`</a></message>`)
+	text := b.String()
+	if len(text) > xmpp_stanza_client-4096 || declared < 10000 {
+		t.Fatalf("the stanza is %d bytes with %d declarations", len(text), declared)
+	}
+	x = xmpp_stream_over(header+text, xmpp_stanza_client)
+	if _, err := x.header(); err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	began := time.Now()
+	s, err := x.next()
+	took := time.Since(began)
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("the largest stanza nested to the depth: %v", err)
+	}
+	if !strings.HasPrefix(s.inner, `<a><a xmlns="c">`) {
+		t.Errorf("the largest stanza written out as %.60s...", s.inner)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 32<<20 {
+		t.Errorf("THE POINT: reading a stanza of %d bytes with %d declarations nested %d deep allocated %d bytes", len(text), declared, xmpp_depth, allocated)
+	}
+	if took > 5*time.Second {
+		t.Errorf("THE POINT: reading a stanza of %d bytes with %d declarations nested %d deep took %v", len(text), declared, xmpp_depth, took)
+	}
+	t.Logf("%d bytes, %d declarations, %d deep: %d bytes allocated in %v", len(text), declared, xmpp_depth, after.TotalAlloc-before.TotalAlloc, took)
+
+	// Half a client's largest stanza declarations and half elements, each
+	// resolving its name, is read about as fast as the same elements with no
+	// declarations: no name is found by passing over every declaration made
+	// before it, which took tens of times as long. The fastest of a few reads
+	// of each is compared, so a busy machine slows both alike.
+	timed := func(text string) time.Duration {
+		t.Helper()
+		var fastest time.Duration
+		for i := range 3 {
+			x := xmpp_stream_over(header+text, xmpp_stanza_client)
+			if _, err := x.header(); err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			if _, err := x.next(); err != nil {
+				t.Fatalf("a stanza of %d bytes: %v", len(text), err)
+			}
+			if took := time.Since(began); i == 0 || took < fastest {
+				fastest = took
+			}
+		}
+		return fastest
+	}
+	b.Reset()
+	b.WriteString(`<message xmlns="jabber:client"`)
+	for i := 0; b.Len() < (xmpp_stanza_client-8192)/2; i++ {
+		b.WriteString(` xmlns:` + prefix(i) + `="c"`)
+	}
+	b.WriteString(`>`)
+	elements := (xmpp_stanza_client - 8192 - b.Len()) / len(`<b/>`)
+	b.WriteString(strings.Repeat(`<b/>`, elements) + `</message>`)
+	wide := timed(b.String())
+	plain := timed(`<message xmlns="jabber:client">` + strings.Repeat(`<b/>`, elements) + `</message>`)
+	if wide > 3*plain+30*time.Millisecond {
+		t.Errorf("THE POINT: %d elements under %d bytes of declarations read in %v, the same elements alone in %v", elements, b.Len()-elements*len(`<b/>`), wide, plain)
+	}
+	t.Logf("%d elements under declarations in %v, alone in %v", elements, wide, plain)
 }
 
 // TestXMPPStanzaCheckedEndsStreams: a client's stanza with a prefix declared

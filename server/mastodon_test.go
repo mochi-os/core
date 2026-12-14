@@ -20,10 +20,13 @@ import (
 
 // A mastodon_fake is a Mastodon server: registration, the token exchange, the
 // account and instance documents, statuses, timelines, notifications and media.
+// It keeps every registration made, as a Mastodon server does, and client,
+// secret and redirect are the latest's.
 type mastodon_fake struct {
 	server        *httptest.Server
 	lock          sync.Mutex
 	registrations int
+	clients       map[string]mastodon_fake_registration
 	client        string
 	secret        string
 	redirect      string
@@ -35,9 +38,23 @@ type mastodon_fake struct {
 	address       string // the account address verify_credentials answers, when not its own
 }
 
+// mastodon_fake_registration is a registration a mastodon_fake holds: the
+// client's secret and the redirect it was registered with.
+type mastodon_fake_registration struct {
+	secret   string
+	redirect string
+}
+
+// registered reports whether a client, its secret and a redirect are those of
+// a registration the fake holds. The caller holds the lock.
+func (f *mastodon_fake) registered(client string, secret string, redirect string) bool {
+	r, found := f.clients[client]
+	return found && r.secret == secret && r.redirect == redirect
+}
+
 func create_mastodon_fake(t *testing.T) *mastodon_fake {
 	t.Helper()
-	f := &mastodon_fake{}
+	f := &mastodon_fake{clients: map[string]mastodon_fake_registration{}}
 	authorized := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Header.Get("Authorization") != "Bearer mtok" {
 			answer(w, 401, map[string]any{"error": "The access token is invalid"})
@@ -57,6 +74,7 @@ func create_mastodon_fake(t *testing.T) *mastodon_fake {
 		f.client = "cid-" + strings.Repeat("x", f.registrations)
 		f.secret = "sec-" + f.client
 		f.redirect = r.Form.Get("redirect_uris")
+		f.clients[f.client] = mastodon_fake_registration{secret: f.secret, redirect: f.redirect}
 		f.lock.Unlock()
 		answer(w, 200, map[string]any{"id": "1", "client_id": f.client, "client_secret": f.secret})
 	})
@@ -64,7 +82,7 @@ func create_mastodon_fake(t *testing.T) *mastodon_fake {
 		r.ParseForm()
 		f.lock.Lock()
 		defer f.lock.Unlock()
-		if r.Form.Get("token") == "mtok" && r.Form.Get("client_id") == f.client && r.Form.Get("client_secret") == f.secret {
+		if registration, found := f.clients[r.Form.Get("client_id")]; found && r.Form.Get("token") == "mtok" && r.Form.Get("client_secret") == registration.secret {
 			f.revokes++
 		}
 		answer(w, 200, map[string]any{})
@@ -74,7 +92,7 @@ func create_mastodon_fake(t *testing.T) *mastodon_fake {
 		f.lock.Lock()
 		defer f.lock.Unlock()
 		f.exchanges++
-		if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "code-1" || r.Form.Get("client_id") != f.client || r.Form.Get("client_secret") != f.secret || r.Form.Get("redirect_uri") != f.redirect || oauth_challenge(r.Form.Get("code_verifier")) != f.challenge {
+		if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "code-1" || !f.registered(r.Form.Get("client_id"), r.Form.Get("client_secret"), r.Form.Get("redirect_uri")) || oauth_challenge(r.Form.Get("code_verifier")) != f.challenge {
 			answer(w, 400, map[string]any{"error": "invalid_grant", "error_description": "the code or the verifier is wrong"})
 			return
 		}
@@ -409,6 +427,69 @@ func TestMastodonLink(t *testing.T) {
 	}
 	if tested := decoded(t)(api_account_test(thread, fn, sl.Tuple{sl.String(id)}, nil)); tested["success"] != true {
 		t.Errorf("test = %v", tested)
+	}
+}
+
+// TestMastodonRegistrationEachDomain: each domain the server serves has a
+// registration of its own on a Mastodon server, since the server checks the
+// redirect against it: a link begun on a second domain registers anew and
+// leaves the first domain's registration, so a link under way there still
+// completes, and a later link on either domain registers nothing more.
+func TestMastodonRegistrationEachDomain(t *testing.T) {
+	alice := create_linked_test_env(t)
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	session := login_create(alice.UID, "", "", "")
+	oauth_served_domain("social.example")
+	thread := linked_thread(alice)
+	fn := sl.NewBuiltin("test", nil)
+	link := func(address string) url.Values {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", address, nil)
+		thread.SetLocal("action", &Action{web: c})
+		begun := decoded(t)(api_account_link(thread, fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")))
+		return oauth_hop(t, "mastodon", begun["url"].(string), session).Query()
+	}
+	registrations := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.registrations
+	}
+
+	first := link("http://example.com/settings/-/networks/link")
+	second := link("http://social.example/settings/-/networks/link")
+	if first.Get("redirect_uri") != "http://example.com/_/auth/oauth/mastodon/callback" || second.Get("redirect_uri") != "http://social.example/_/auth/oauth/mastodon/callback" {
+		t.Fatalf("redirects = %q and %q, want each domain's own", first.Get("redirect_uri"), second.Get("redirect_uri"))
+	}
+	if first.Get("client_id") == second.Get("client_id") || registrations() != 2 {
+		t.Errorf("clients %q and %q after %d registrations, want one for each domain", first.Get("client_id"), second.Get("client_id"), registrations())
+	}
+	rows, _ := db_open("db/networks.db").rows("select id, redirect from clients where host=? and network='mastodon'", host)
+	if len(rows) != 2 {
+		t.Errorf("THE POINT: %d registrations kept for two domains, want 2: %v", len(rows), rows)
+	}
+
+	for _, begun := range []struct {
+		name  string
+		query url.Values
+	}{{"first", first}, {"second", second}} {
+		fake.lock.Lock()
+		fake.challenge = begun.query.Get("code_challenge")
+		fake.lock.Unlock()
+		if code, location := link_return("mastodon", "state="+begun.query.Get("state")+"&code=code-1", session); code != http.StatusFound || !strings.HasPrefix(location, "/settings/networks?linked=") {
+			t.Errorf("THE POINT: the link begun on the %s domain, with both begun: %d %q", begun.name, code, location)
+		}
+	}
+
+	if again := link("http://example.com/settings/-/networks/link"); again.Get("client_id") != first.Get("client_id") {
+		t.Errorf("a later link on the first domain names client %q, want its registration's %q", again.Get("client_id"), first.Get("client_id"))
+	}
+	if again := link("http://social.example/settings/-/networks/link"); again.Get("client_id") != second.Get("client_id") {
+		t.Errorf("a later link on the second domain names client %q, want its registration's %q", again.Get("client_id"), second.Get("client_id"))
+	}
+	if n := registrations(); n != 2 {
+		t.Errorf("%d registrations after later links on both domains, want 2", n)
 	}
 }
 

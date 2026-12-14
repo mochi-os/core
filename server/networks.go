@@ -1337,7 +1337,9 @@ func networks_create(db *DB) {
 	db.exec("create index if not exists deliveries_host on deliveries(host)")
 	db.exec("create table if not exists hosts (host text not null primary key, failures integer not null default 0, success integer not null default 0, failure integer not null default 0, next integer not null default 0, error text not null default '')")
 	db.exec("create table if not exists blocks (domain text not null primary key, created integer not null)")
-	db.exec("create table if not exists clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network))")
+	// One registration a redirect: each domain the server serves has its own
+	// on a server (mastodon_client).
+	db.exec("create table if not exists clients (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network, redirect))")
 	db.exec("create table if not exists keys (name text not null primary key, algorithm text not null, public text not null, private text not null, created integer not null)")
 	// The clients registered to sign users in, and the tokens of their own
 	// (signin.go).

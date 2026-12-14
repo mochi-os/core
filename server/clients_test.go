@@ -3273,6 +3273,198 @@ func TestClientsRedactedBecause(t *testing.T) {
 	}
 }
 
+// TestClientsRedactionsTold: a redaction is told to the apps of the accounts
+// in its room, and given to their clients, only where the server applied it,
+// as the room versions from 3 have it: one whose sender may not redact the
+// event it names is kept in the timeline, told to no app and given to no
+// client; one naming an event not yet held waits for it, told and given once
+// the event comes and it is applied, and never where its sender may not
+// redact the event that came.
+func TestClientsRedactionsTold(t *testing.T) {
+	alice, root := create_clients_test_env(t)
+	log := &inbound_log{}
+	log.install(t)
+	ctx := t.Context()
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	elsewhere := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	a := clients_client(t, alice, "m1", "@alice:example.com", "ALICE")
+	o := clients_client(t, root, "m2", "@root:example.com", "ROOT")
+	made, err := a.CreateRoom(ctx, &mautrix.ReqCreateRoom{Preset: "public_chat", Name: "Told"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := string(made.RoomID)
+	if _, err := o.JoinRoomByID(ctx, made.RoomID); err != nil {
+		t.Fatal(err)
+	}
+	bob, carol, dave := r.user("bob"), r.user("carol"), elsewhere.user("dave")
+	matrix_remote_join(t, r, room, bob)
+	matrix_remote_join(t, r, room, carol)
+	matrix_remote_join(t, elsewhere, room, dave)
+	sent, err := a.SendText(ctx, id.RoomID(room), "from alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alices := string(sent.EventID)
+	message := func(sender string, body string) gomatrixserverlib.PDU {
+		t.Helper()
+		event := r.event(room, sender, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": body})
+		r.push(t, "message-"+event.EventID(), event)
+		return event
+	}
+	carols := message(carol, "from carol").EventID()
+	// A redaction of an event not sent yet, built on the events and state
+	// given, so it can come first.
+	early := func(sender string, target string, prevs []string, state map[string]string) gomatrixserverlib.PDU {
+		t.Helper()
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		proto := gomatrixserverlib.ProtoEvent{SenderID: sender, RoomID: room, Type: spec.MRoomRedaction, Redacts: target, PrevEvents: prevs}
+		proto.SetContent(map[string]any{})
+		for _, prev := range prevs {
+			proto.Depth = max(proto.Depth, r.events[prev].Depth()+1)
+		}
+		needed, _ := gomatrixserverlib.StateNeededForProtoEvent(&proto)
+		var auth []gomatrixserverlib.PDU
+		for _, tuple := range needed.Tuples() {
+			if found := state[rooms_key(tuple.EventType, tuple.StateKey)]; found != "" {
+				auth = append(auth, r.events[found])
+			}
+		}
+		provider, _ := gomatrixserverlib.NewAuthEvents(auth)
+		builder := r.version.NewEventBuilderFromProtoEvent(&proto)
+		if err := builder.AddAuthEvents(provider); err != nil {
+			t.Fatal(err)
+		}
+		event, err := builder.Build(time.Now(), r.name, r.key, r.private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.events[event.EventID()] = event
+		return event
+	}
+	deleted := func(target string) bool {
+		return len(log.matching(func(e map[string]any) bool {
+			return e["account"] == "m1" && e["kind"] == "delete" && e["id"] == target
+		})) > 0
+	}
+	given := func() map[string]bool {
+		t.Helper()
+		filter := url.QueryEscape(`{"room":{"timeline":{"limit":100}}}`)
+		status, body := clients_request(t, a, "GET", "/_matrix/client/v3/sync?timeout=0&filter="+filter, nil)
+		if status != 200 {
+			t.Fatalf("sync = %d %v", status, body)
+		}
+		out := map[string]bool{}
+		rooms, _ := body["rooms"].(map[string]any)
+		joined, _ := rooms["join"].(map[string]any)
+		entry, _ := joined[room].(map[string]any)
+		timeline, _ := entry["timeline"].(map[string]any)
+		events, _ := timeline["events"].([]any)
+		for _, e := range events {
+			if event, _ := e.(map[string]any); event != nil {
+				out[fmt.Sprint(event["event_id"])] = true
+			}
+		}
+		status, body = clients_request(t, a, "GET", "/_matrix/client/v3/rooms/"+url.PathEscape(room)+"/messages?dir=b&limit=100", nil)
+		if status != 200 {
+			t.Fatalf("messages = %d %v", status, body)
+		}
+		chunk, _ := body["chunk"].([]any)
+		for _, e := range chunk {
+			if event, _ := e.(map[string]any); event != nil && !out[fmt.Sprint(event["event_id"])] {
+				t.Errorf("the room's history gives %v, its sync not", event["event_id"])
+			}
+		}
+		return out
+	}
+	readable := func(event string) bool {
+		status, _ := clients_request(t, a, "GET", "/_matrix/client/v3/rooms/"+url.PathEscape(room)+"/event/"+url.PathEscape(event), nil)
+		return status == 200
+	}
+
+	// Bob, with no power, redacts alice's message, which is not applied;
+	// then carol's, on his own server, which is.
+	refused := r.redaction(room, bob, alices)
+	r.push(t, "refused", refused)
+	allowed := r.redaction(room, bob, carols)
+	r.push(t, "allowed", allowed)
+	log.find(t, "delete", func(e map[string]any) bool { return e["account"] == "m1" && e["id"] == carols })
+	if !rooms_known(refused.EventID()) || rooms_event(alices).Redacted() || !rooms_event(carols).Redacted() {
+		t.Fatal("CONTROL: bob's redactions were not taken as the room's rules have them")
+	}
+	if deleted(alices) {
+		t.Error("THE POINT: alice's apps were told of a redaction its sender may not make")
+	}
+	if seen := given(); seen[refused.EventID()] || !seen[allowed.EventID()] || readable(refused.EventID()) || !readable(allowed.EventID()) {
+		t.Errorf("THE POINT: alice's client given the redaction refused %v, the one applied %v", seen[refused.EventID()] || readable(refused.EventID()), seen[allowed.EventID()] && readable(allowed.EventID()))
+	}
+
+	// Two redactions come before the events they name: bob's of his own,
+	// and bob's of dave's, from another server.
+	r.lock.Lock()
+	prevs, state := slices.Clone(r.edge[room]), maps.Clone(r.state[room])
+	late := r.build(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "soon gone"}, prevs, state)
+	r.events[late.EventID()] = late
+	r.lock.Unlock()
+	elsewhere.lock.Lock()
+	daves := elsewhere.build(room, dave, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "from dave"}, elsewhere.edge[room], elsewhere.state[room])
+	elsewhere.take(daves)
+	elsewhere.lock.Unlock()
+	waiting := early(bob, late.EventID(), prevs, state)
+	unallowed := early(bob, daves.EventID(), prevs, state)
+	r.push(t, "waiting", waiting, unallowed)
+	marker := message(carol, "marker").EventID()
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m1" && e["id"] == marker })
+	if !rooms_known(waiting.EventID()) || !rooms_known(unallowed.EventID()) || rooms_event(late.EventID()) != nil {
+		t.Fatal("CONTROL: the redactions sent first were not taken before the events they name")
+	}
+	if deleted(late.EventID()) || deleted(daves.EventID()) {
+		t.Error("THE POINT: alice's apps were told of a redaction naming an event not held")
+	}
+	if seen := given(); seen[waiting.EventID()] || seen[unallowed.EventID()] {
+		t.Error("THE POINT: alice's client given a redaction naming an event not held")
+	}
+
+	// Bob's message comes: his redaction of it is applied and told.
+	r.push(t, "late", late)
+	log.find(t, "delete", func(e map[string]any) bool { return e["account"] == "m1" && e["id"] == late.EventID() })
+	if stored := rooms_event(late.EventID()); stored == nil || !stored.Redacted() {
+		t.Fatalf("CONTROL: bob's message is held as %v", stored)
+	}
+	// Dave's comes: bob may not redact it, so his redaction is not applied,
+	// and told to no one.
+	elsewhere.push(t, "daves", daves)
+	log.find(t, "message", func(e map[string]any) bool { return e["account"] == "m1" && e["id"] == daves.EventID() })
+	if stored := rooms_event(daves.EventID()); stored == nil || stored.Redacted() {
+		t.Fatalf("CONTROL: dave's message is held as %v", stored)
+	}
+	if deleted(daves.EventID()) {
+		t.Error("THE POINT: alice's apps were told of a redaction its sender may not make, once the event it names came")
+	}
+	seen := given()
+	if !seen[waiting.EventID()] || !readable(waiting.EventID()) {
+		t.Error("THE POINT: alice's client not given a redaction applied once the event it names came")
+	}
+	if seen[unallowed.EventID()] || readable(unallowed.EventID()) {
+		t.Error("THE POINT: alice's client given a redaction its sender may not make, once the event it names came")
+	}
+
+	// Alice, with the room's redact power, redacts an event not held, which
+	// root's apps are not told of, then dave's, which they are.
+	unknown := "$unknown:example.com"
+	if _, err := a.RedactEvent(ctx, id.RoomID(room), id.EventID(unknown)); err != nil {
+		t.Fatalf("CONTROL: alice's redaction of an event not held = %v", err)
+	}
+	if _, err := a.RedactEvent(ctx, id.RoomID(room), id.EventID(daves.EventID())); err != nil || !rooms_event(daves.EventID()).Redacted() {
+		t.Fatalf("CONTROL: alice's redaction of dave's message = %v", err)
+	}
+	log.find(t, "delete", func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == daves.EventID() })
+	if told := log.matching(func(e map[string]any) bool { return e["account"] == "m2" && e["id"] == unknown }); len(told) > 0 {
+		t.Errorf("THE POINT: root's apps were told of alice's redaction of an event not held: %v", told)
+	}
+}
+
 // clients_left_with says whether a sync gives a room among its left rooms with
 // the user's leave in its timeline.
 func clients_left_with(answer *mautrix.RespSync, room string, user string) bool {

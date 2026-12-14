@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -267,26 +268,66 @@ func oauth_oidc_provider(issuer string, tenanted bool) (*oidc.Provider, error) {
 	return p, nil
 }
 
-// oauth_redirect returns the absolute callback URL for a provider: on the
-// public URL the owner set where the request came by its host, or with no
-// request at hand (server_public_setting), otherwise on the host the request
-// came by. A ceremony begun on another domain comes back to it, where its
-// browser's binding cookie is.
+// oauth_redirect returns the absolute callback URL for a provider: the public
+// URL the owner set where the request came by its host, or with no request at
+// hand (server_public_setting), and empty with neither, since no provider
+// takes a bare path. Otherwise, for an ordinary provider, the host the request
+// came by, whatever it is, as the setting promises where it is left empty: the
+// provider refuses a redirect not registered with it, so a Host header naming
+// another host takes no code there, and a ceremony begun on another domain
+// comes back to it, where its browser's binding cookie is. A network provider
+// is different: the server itself registers or publishes the redirect it
+// builds - Mastodon's app registration, Bluesky's client document - so a
+// callback on whatever host a client named would hand the code to that host.
+// Its callback is only ever on a host the server answers for: a domain it
+// serves (web_served_host), or plain HTTP on a loopback name (oauth_loopback)
+// for a development instance reached from the machine itself; empty for any
+// other, where no ceremony begins.
 func oauth_redirect(c *gin.Context, provider string) string {
 	path := "/_/auth/oauth/" + provider + "/callback"
 	if c == nil || c.Request == nil {
-		return server_public_setting("") + path
+		if base := server_public_setting(""); base != "" {
+			return base + path
+		}
+		return ""
 	}
 	if base := server_public_setting((&url.URL{Host: c.Request.Host}).Hostname()); base != "" {
 		return base + path
 	}
-	// A Bluesky ceremony's redirect is the one its client document names, on
-	// the host the request came by, which bluesky_prepare sets.
 	scheme := "http"
 	if web_https && !web_is_localhost(c) {
 		scheme = "https"
 	}
-	return scheme + "://" + c.Request.Host + path
+	if p, ok := oauth_providers()[provider]; ok && p.network == "" {
+		return scheme + "://" + c.Request.Host + path
+	}
+	// A Bluesky ceremony's redirect is the one its client document names, on
+	// the host the request came by, which bluesky_prepare sets.
+	if web_served_host(c) != "" {
+		return scheme + "://" + c.Request.Host + path
+	}
+	if web_is_localhost(c) && oauth_loopback(c.Request.Host) {
+		return "http://" + c.Request.Host + path
+	}
+	return ""
+}
+
+// oauth_loopback reports whether a request's host names this machine's own
+// loopback interface: localhost, a name under it, or a loopback address, with
+// any port. A request from the machine itself (web_is_localhost) is not
+// enough on its own: behind a proxy on the same machine every request comes
+// from there, carrying whatever Host its client wrote, while a callback on a
+// loopback name can only ever reach the browser's own machine.
+func oauth_loopback(host string) bool {
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // oauth_pkce generates a 64-character code verifier and its S256 challenge.
@@ -325,7 +366,9 @@ func web_oauth_begin(c *gin.Context) {
 	name := c.Param("provider")
 	reg := oauth_providers()
 	provider, ok := reg[name]
-	if !ok || !oauth_enabled(name) {
+	// A network provider has no callback on a host the server does not answer
+	// for (oauth_redirect), so it begins nothing there.
+	if !ok || !oauth_enabled(name) || oauth_redirect(c, name) == "" {
 		respond_error(c, http.StatusNotFound, "unknown_provider", "errors.unknown_provider", nil)
 		return
 	}
@@ -479,8 +522,14 @@ func oauth_ceremony_prepare(c *gin.Context, name, user_id, target, mode, scheme,
 }
 
 // oauth_ceremony_begin stores a prepared ceremony, bound to the user when one
-// began it, and returns the URL the browser visits and the return nonce.
+// began it, and returns the URL the browser visits and the return nonce. A
+// ceremony with no callback (oauth_redirect) - a network provider's prepared
+// on a host the server does not answer for, or any prepared with no request
+// and no public URL - is refused.
 func oauth_ceremony_begin(c *gin.Context, provider *oauth_provider, name string, user_id string, state string, st *oauth_state) (string, string, error) {
+	if st.Redirect == "" {
+		return "", "", refuse(http.StatusNotFound, "errors.unknown_provider", nil)
+	}
 	consent, err := oauth_consent_url(provider, name, state, st)
 	if err != nil {
 		return "", "", err

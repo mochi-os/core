@@ -239,6 +239,123 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	}
 }
 
+// TestNetworkLoginRefusesAHostTheServerDoesNotServe: a Mastodon server
+// registers whatever redirect it is handed, so a sign-in begun anonymously
+// with a forged Host would send the code of whoever approved its consent to
+// the host named, and replace the server's registration that sign-ins under
+// way complete with. On a host the server does not serve the methods list
+// offers no Mastodon sign-in, and the begin is refused with nothing
+// registered, no ceremony stored and the registration left as it was; a link
+// and a step-up begun from such a host are refused too, and no ceremony with
+// no callback is stored.
+func TestNetworkLoginRefusesAHostTheServerDoesNotServe(t *testing.T) {
+	alice := network_login_env(t)
+	fake := create_mastodon_fake(t)
+	host := fake_host(fake.server)
+	clients := func() []map[string]any {
+		rows, _ := db_open("db/networks.db").rows("select id, redirect from clients where host=? and network='mastodon'", host)
+		return rows
+	}
+	ceremonies := func() int {
+		rows, _ := db_open("db/sessions.db").rows("select 1 from ceremonies where type='oauth'")
+		return len(rows)
+	}
+	registrations := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		return fake.registrations
+	}
+
+	// A sign-in under way on a domain the server serves.
+	if w := network_login_begin_request("mastodon", `{"server":"`+host+`"}`); w.Code != http.StatusOK {
+		t.Fatalf("begin on a served domain: %d %s", w.Code, w.Body.String())
+	}
+	before := clients()
+	if len(before) != 1 || row_string(before[0], "redirect") != "http://example.com/_/auth/oauth/mastodon/callback" {
+		t.Fatalf("registration = %v", before)
+	}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://evil.example/_/auth/oauth/mastodon/begin", strings.NewReader(`{"server":"`+host+`"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Params = gin.Params{{Key: "provider", Value: "mastodon"}}
+	web_oauth_begin(c)
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "unknown_provider") {
+		t.Errorf("THE POINT: a sign-in begun with a forged Host: %d %s, want 404 unknown_provider", w.Code, w.Body.String())
+	}
+	if n := registrations(); n != 1 {
+		t.Errorf("THE POINT: %d registrations after a begin with a forged Host, want the 1 before it", n)
+	}
+	if after := clients(); len(after) != 1 || row_string(after[0], "id") != row_string(before[0], "id") || row_string(after[0], "redirect") != row_string(before[0], "redirect") {
+		t.Errorf("THE POINT: the registration after a begin with a forged Host = %v, want %v", after, before)
+	}
+	if n := ceremonies(); n != 1 {
+		t.Errorf("%d ceremonies after a begin with a forged Host, want the 1 before it", n)
+	}
+
+	offered := func(address string) bool {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", address, nil)
+		web_auth_methods(c)
+		var methods struct {
+			OAuth map[string]bool `json:"oauth"`
+		}
+		json.Unmarshal(w.Body.Bytes(), &methods)
+		return methods.OAuth["mastodon"]
+	}
+	if offered("http://evil.example/_/auth/methods") {
+		t.Error("THE POINT: the methods list offers a Mastodon sign-in on a host the server does not serve")
+	}
+	if !offered("http://example.com/_/auth/methods") {
+		t.Error("the methods list offers no Mastodon sign-in on a served domain")
+	}
+
+	fn := sl.NewBuiltin("test", nil)
+	if _, err := api_account_link(linked_thread_at(alice, "https://evil.example/settings/-/networks/link"), fn, sl.Tuple{sl.String("mastodon")}, linked_kwargs("server", host, "target", "/settings/networks")); !refused(err, "errors.unknown_provider", "") {
+		t.Errorf("THE POINT: a link begun from a host the server does not serve: %v, want unknown_provider", err)
+	}
+	if n := registrations(); n != 1 {
+		t.Errorf("THE POINT: %d registrations after a link from a host the server does not serve, want 1", n)
+	}
+
+	// A step-up through a linked Mastodon sign-in, asked from such a host.
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', ?)", alice.UID, fake.server.URL+"/@alice", alice.Username, now())
+	evil := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("POST", "http://evil.example/settings/-/user/account/oauth/verify/begin", nil)
+		return c
+	}
+	thread := &sl.Thread{}
+	thread.SetLocal("app", &App{id: "internal", internal: &AppVersion{}})
+	thread.SetLocal("user", alice)
+	thread.SetLocal("session", session_hash(login_create(alice.UID, "", "", "")))
+	thread.SetLocal("action", &Action{web: evil()})
+	verify := sl.NewBuiltin("mochi.user.oauth.verify.begin", api_user_oauth_verify_begin)
+	if _, err := api_user_oauth_verify_begin(thread, verify, sl.Tuple{sl.String("mastodon"), sl.String(oauth_challenge(random_alphanumeric(64)))}, nil); !refused(err, "errors.unknown_provider", "") {
+		t.Errorf("THE POINT: a step-up begun from a host the server does not serve: %v, want unknown_provider", err)
+	}
+	if n := registrations(); n != 1 {
+		t.Errorf("THE POINT: %d registrations after a step-up from a host the server does not serve, want 1", n)
+	}
+
+	// Every builtin refuses a network provider on such a host before it
+	// stores a ceremony, so the last guard, on storing one with no callback,
+	// is asked directly.
+	state, st := oauth_ceremony_prepare(evil(), "mastodon", alice.UID, "/settings/networks", "account", "", "", "")
+	if st.Redirect != "" {
+		t.Fatalf("a Mastodon ceremony prepared on a host the server does not serve returns to %q", st.Redirect)
+	}
+	st.Consent = "http://" + host + "/oauth/authorize"
+	if _, _, err := oauth_ceremony_begin(evil(), oauth_providers()["mastodon"], "mastodon", alice.UID, state, st); !refused(err, "errors.unknown_provider", "") {
+		t.Errorf("THE POINT: a ceremony with no callback began: %v, want unknown_provider", err)
+	}
+	if n := ceremonies(); n != 1 {
+		t.Errorf("THE POINT: %d ceremonies after the refusals on a host the server does not serve, want the 1 before them", n)
+	}
+}
+
 // TestNetworkLinkIsNoSignIn: a Mastodon or Bluesky account linked in Settings
 // lets Mochi act on it and is no way to sign in: the link's consent is not the
 // user's consent for the remote account, its server's operator or whoever
@@ -729,6 +846,10 @@ func TestNetworkStepUpMastodon(t *testing.T) {
 		t.Error("a step-up through an unlinked Mastodon account began")
 	}
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values (?, 'mastodon', ?, ?, 1, 'Alice', ?)", alice.UID, fake.server.URL+"/@alice", alice.Username, now())
+	// Another domain's registration on the server, read before the one the
+	// step-up makes (its redirect sorts first): the token is revoked with the
+	// registration it was issued to.
+	db_open("db/networks.db").exec("insert into clients (host, network, redirect, id, secret, created) values (?, 'mastodon', 'http://another.example/_/auth/oauth/mastodon/callback', 'cid-other', 'sec-other', 1)", host)
 
 	// The linked account consents on its own server, and its consent, finished
 	// in the browser whose session began the step-up, proves the user there.

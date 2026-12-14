@@ -159,6 +159,48 @@ func TestMatrixRelayKeepsItsDomain(t *testing.T) {
 	}
 }
 
+// TestMatrixRelayRedactions: a relayed room's redaction comes to the relaying
+// user only where the server applied it: one by a person of another server
+// with no power over the message it names is kept unapplied and not passed
+// on, and its sender's own is.
+func TestMatrixRelayRedactions(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	elsewhere := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	thread, log := matrix_bridge_env(t, alice)
+	fn := sl.NewBuiltin("test", nil)
+	bob, carol := r.user("bob"), elsewhere.user("carol")
+	made := decoded(t)(api_bridge_create(thread, fn, sl.Tuple{sl.String("chat1"), sl.String("Group"), sl.NewList([]sl.Value{sl.String(bob), sl.String(carol)})}, nil))
+	room, _ := made["room"].(string)
+	if room == "" {
+		t.Fatalf("CONTROL: create = %v", made)
+	}
+	matrix_remote_join(t, r, room, bob)
+	matrix_remote_join(t, elsewhere, room, carol)
+	hello := r.event(room, bob, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "hello group"})
+	r.push(t, "hello", hello)
+	log.find(t, "message", func(e map[string]any) bool { return e["id"] == hello.EventID() })
+	deleted := func() bool {
+		return len(log.matching(func(e map[string]any) bool { return e["kind"] == "delete" && e["id"] == hello.EventID() })) > 0
+	}
+
+	refused := elsewhere.redaction(room, carol, hello.EventID())
+	elsewhere.push(t, "refused", refused)
+	marker := elsewhere.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "marker"})
+	elsewhere.push(t, "marker", marker)
+	log.find(t, "message", func(e map[string]any) bool { return e["id"] == marker.EventID() })
+	if !rooms_known(refused.EventID()) || rooms_event(hello.EventID()).Redacted() {
+		t.Fatal("CONTROL: carol's redaction was not taken unapplied")
+	}
+	if deleted() {
+		t.Error("THE POINT: the relaying user was passed a redaction its sender may not make")
+	}
+
+	own := r.redaction(room, bob, hello.EventID())
+	r.push(t, "own", own)
+	wait(t, "THE POINT: bob's redaction of his own message passed on", deleted)
+}
+
 // TestMatrixRelayOnServedDomains: once the domain of the user's first hosted
 // Matrix account is deleted, a new relayed room is made on the domain of the
 // next account, and once no domain of theirs is served, relaying is offered

@@ -276,31 +276,89 @@ func TestServerPublicURL(t *testing.T) {
 
 // TestOAuthRedirectPublicURL: a sign-in ceremony's callback is on the public
 // URL the owner set where the request came by that URL's host, or with no
-// request at hand, and on the host the request came by otherwise: one begun
-// on another domain comes back to that domain, not to the setting's host.
+// request at hand, and is none with neither. Otherwise an ordinary provider's
+// is on the host the request came by, whatever it is, so one begun on another
+// domain comes back to that domain, not to the setting's host: the provider
+// refuses a redirect not registered with it. A network provider's - one whose
+// redirect the server itself registers or publishes - is only ever on a host
+// the server answers for: a domain it serves, or plain HTTP on a loopback name
+// asked from the machine itself, as a development instance is reached. Any
+// other host has none: the client writes the Host header, and Mastodon would
+// register a callback on it and hand the code to whoever wrote it - behind a
+// proxy on the same machine too, where every request comes from the machine
+// itself.
 func TestOAuthRedirectPublicURL(t *testing.T) {
 	create_handles_test_env(t)
 	saved := web_https
 	web_https = true
 	t.Cleanup(func() { web_https = saved })
-	at := func(host string) *gin.Context {
+	from := func(host string, peer string) *gin.Context {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("GET", "http://"+host+"/_/auth/oauth/github/begin", nil)
+		if peer != "" {
+			c.Request.RemoteAddr = peer
+		}
 		return c
 	}
+	at := func(host string) *gin.Context { return from(host, "") }
+	for _, provider := range []string{"github", "mastodon"} {
+		if got := oauth_redirect(at("example.com"), provider); got != "https://example.com/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("THE POINT: %s begun on a served domain with no public URL = %q, want that domain", provider, got)
+		}
+		if got := oauth_redirect(nil, provider); got != "" {
+			t.Errorf("%s with no request at hand and no public URL = %q, want none", provider, got)
+		}
+	}
 	if got := oauth_redirect(at("b.example"), "github"); got != "https://b.example/_/auth/oauth/github/callback" {
-		t.Errorf("with no public URL = %q", got)
+		t.Errorf("THE POINT: an ordinary provider begun on a host the server does not serve = %q, want that host", got)
+	}
+	if got := oauth_redirect(at("b.example"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider begun on a host the server does not serve = %q, want none", got)
 	}
 	setting_set("oauth_public_url", "https://a.example:8443/")
 	t.Cleanup(func() { setting_set("oauth_public_url", "") })
-	if got := oauth_redirect(at("a.example"), "github"); got != "https://a.example:8443/_/auth/oauth/github/callback" {
-		t.Errorf("THE POINT: begun on the public URL's host = %q, want the public URL", got)
+	for _, provider := range []string{"github", "mastodon"} {
+		if got := oauth_redirect(at("a.example"), provider); got != "https://a.example:8443/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("THE POINT: %s begun on the public URL's host = %q, want the public URL", provider, got)
+		}
+		if got := oauth_redirect(at("example.com:80"), provider); got != "https://example.com:80/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("THE POINT: %s begun on another domain the server serves = %q, want that domain", provider, got)
+		}
+		if got := oauth_redirect(nil, provider); got != "https://a.example:8443/_/auth/oauth/"+provider+"/callback" {
+			t.Errorf("%s with no request at hand = %q, want the public URL", provider, got)
+		}
 	}
 	if got := oauth_redirect(at("b.example:80"), "github"); got != "https://b.example:80/_/auth/oauth/github/callback" {
-		t.Errorf("THE POINT: begun on another domain = %q, want that domain", got)
+		t.Errorf("THE POINT: an ordinary provider begun on another domain = %q, want that domain", got)
 	}
-	if got := oauth_redirect(nil, "github"); got != "https://a.example:8443/_/auth/oauth/github/callback" {
-		t.Errorf("with no request at hand = %q, want the public URL", got)
+	if got := oauth_redirect(at("b.example:80"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider begun on another domain the server does not serve = %q, want none", got)
+	}
+
+	// A development instance reached from the machine itself, over plain
+	// HTTP on a loopback name.
+	setting_set("oauth_public_url", "")
+	for host, want := range map[string]string{
+		"localhost:8081":       "http://localhost:8081/_/auth/oauth/mastodon/callback",
+		"127.0.0.1:8081":       "http://127.0.0.1:8081/_/auth/oauth/mastodon/callback",
+		"[::1]:8081":           "http://[::1]:8081/_/auth/oauth/mastodon/callback",
+		"mochi.localhost:8081": "http://mochi.localhost:8081/_/auth/oauth/mastodon/callback",
+	} {
+		if got := oauth_redirect(from(host, "127.0.0.1:50000"), "mastodon"); got != want {
+			t.Errorf("THE POINT: a network provider begun from the machine itself on %s = %q, want %q", host, got, want)
+		}
+	}
+	if got := oauth_redirect(from("localhost:8081", "[::1]:50000"), "mastodon"); got != "http://localhost:8081/_/auth/oauth/mastodon/callback" {
+		t.Errorf("begun from the machine itself by IPv6 = %q", got)
+	}
+	if got := oauth_redirect(from("localhost:8081", "127.0.0.1:50000"), "github"); got != "http://localhost:8081/_/auth/oauth/github/callback" {
+		t.Errorf("an ordinary provider begun from the machine itself = %q", got)
+	}
+	if got := oauth_redirect(from("evil.example", "127.0.0.1:50000"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider on a host the server does not serve, through a proxy on the machine itself = %q, want none", got)
+	}
+	if got := oauth_redirect(from("localhost:8081", "192.0.2.1:50000"), "mastodon"); got != "" {
+		t.Errorf("THE POINT: a network provider on a loopback name asked from elsewhere = %q, want none", got)
 	}
 }
 

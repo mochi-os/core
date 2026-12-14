@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 59
+	schema_version = 61
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -2523,6 +2523,10 @@ func db_upgrade() {
 			db_upgrade_58()
 		case 59:
 			db_upgrade_59()
+		case 60:
+			db_upgrade_60()
+		case 61:
+			db_upgrade_61()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5438,6 +5442,73 @@ func db_upgrade_59() {
 	}
 	if have, _ := networks.exists("select 1 from pragma_table_info('conferences') where name='maker'"); !have {
 		networks.exec("alter table conferences add column maker text not null default ''")
+	}
+}
+
+// db_upgrade_60 keys networks.db's registrations as a client on other servers
+// by their redirect too, primary key (host, network, redirect): a Mastodon
+// server checks the redirect against the registration, and with one row a
+// server, a ceremony begun on one domain the server serves replaced the
+// registration a ceremony under way on another was to complete with
+// (mastodon_client). SQLite changes no primary key in place, so the table is
+// rebuilt, keeping every row. A networks.db with no clients table has nothing
+// to change, and one already keyed so is left as it is; db_create lays the
+// same for new installs.
+func db_upgrade_60() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='clients'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 60: clients table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	keyed, err := networks.exists("select 1 from pragma_table_info('clients') where name='redirect' and pk>0")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 60: clients key lookup: %v", err))
+	}
+	if keyed {
+		return
+	}
+	// One transaction, so a start cut short finds the table as it was and
+	// the step runs again.
+	tx, err := networks.internal.Begin()
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 60: %v", err))
+	}
+	defer tx.Rollback()
+	step := func(query string) {
+		if _, err := tx.Exec(query); err != nil {
+			panic(fmt.Sprintf("Schema upgrade 60: %v", err))
+		}
+	}
+	step("create table rebuilt (host text not null, network text not null, id text not null, secret text not null, redirect text not null default '', created integer not null, primary key (host, network, redirect))")
+	step("insert into rebuilt (host, network, id, secret, redirect, created) select host, network, id, secret, redirect, created from clients")
+	step("drop table clients")
+	step("alter table rebuilt rename to clients")
+	if err := tx.Commit(); err != nil {
+		panic(fmt.Sprintf("Schema upgrade 60: %v", err))
+	}
+	networks.stmts_close()
+}
+
+// db_upgrade_61 marks among networks.db's Matrix events each redaction the
+// server would not apply (rooms_redact): one naming an event not held, or
+// one whose sender may not redact the event it names, which no client is
+// given. The redactions held before take 0, given as they were. A
+// networks.db with no events has nothing to change; rooms_tables lays the
+// same for new installs.
+func db_upgrade_61() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='events'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 61: events table lookup: %v", err))
+	}
+	if !found {
+		return
+	}
+	if have, _ := networks.exists("select 1 from pragma_table_info('events') where name='withheld'"); !have {
+		networks.exec("alter table events add column withheld integer not null default 0")
 	}
 }
 

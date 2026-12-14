@@ -987,7 +987,11 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "That device is another client's")
 		return
 	}
-	clients_reclaim(user, h.id, body.Device)
+	if err := clients_reclaim(user, h.id, body.Device); err != nil {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The device could not be signed in now")
+		return
+	}
 	m, err := signin_mint(user, "", label, "matrix", h.id, clients_api_scopes[0], "", body.Device, body.Refresh, password.Hash)
 	if err == signin_revoked {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
@@ -1592,7 +1596,8 @@ func clients_departed(user *User) {
 	deleted := false
 	for _, row := range rows {
 		clients_retiring()
-		deleted = clients_settle(user, db, row_string(row, "key"), row_string(row, "text")) || deleted
+		gone, _ := clients_settle(user, db, row_string(row, "key"), row_string(row, "text"))
+		deleted = gone || deleted
 	}
 	if deleted {
 		clients_wake()
@@ -1610,33 +1615,40 @@ var clients_retiring = func() {}
 // waited on a restore, would otherwise leave the keys of the session signed
 // out, which the new session could never replace (keyring_upload). It takes
 // no closure, as no holder of a device's hold does. A record that cannot be
-// read is left for the next activation (clients_departed).
-func clients_reclaim(user *User, account string, device string) {
+// read or settled is answered, and the sign-in asked to come back rather
+// than minted over the keys it was to take.
+func clients_reclaim(user *User, account string, device string) error {
 	if device == "" {
-		return
+		return nil
 	}
 	db := db_user(user, "user")
 	defer db.close()
 	if db == nil {
-		return
+		return fmt.Errorf("the user's database could not be opened")
 	}
 	key := "logout/" + account + "/" + device
 	row, err := db.row("select text from settings where key=?", key)
-	if err != nil || row == nil {
-		return
+	if err != nil {
+		return err
 	}
-	if clients_settle(user, db, key, row_string(row, "text")) {
+	if row == nil {
+		return nil
+	}
+	deleted, err := clients_settle(user, db, key, row_string(row, "text"))
+	if deleted {
 		clients_wake()
 	}
+	return err
 }
 
 // clients_settle deletes the device one record of clients_departing names
 // as it was signed out (keyring_retire), and drops the record, answering
 // whether the device was deleted. A record whose account has gone, or whose
 // address is another account's now, is dropped with the device left alone
-// (clients_departed). A deletion that fails keeps the record, as does a
-// failed drop, which the next settling drops, finding the device gone.
-func clients_settle(user *User, db *DB, key string, text string) bool {
+// (clients_departed). A read of the account or a deletion that fails keeps
+// the record and is answered, as is a failed drop, which the next settling
+// drops, finding the device gone.
+func clients_settle(user *User, db *DB, key string, text string) (bool, error) {
 	var departed struct {
 		Account string `json:"account"`
 		Address string `json:"address"`
@@ -1644,19 +1656,30 @@ func clients_settle(user *User, db *DB, key string, text string) bool {
 		Created int64  `json:"created"`
 	}
 	json.Unmarshal([]byte(text), &departed)
+	row, err := account_hosted_read(user, departed.Account)
+	if err != nil {
+		info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, departed.Address, err)
+		return false, err
+	}
+	h, err := matrix_hosted_read(user, row)
+	if err != nil {
+		info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, departed.Address, err)
+		return false, err
+	}
 	deleted := false
-	if h := matrix_hosted_of(user, account_hosted_get(user, departed.Account)); h != nil && h.address == departed.Address && departed.Device != "" {
+	if h != nil && h.address == departed.Address && departed.Device != "" {
 		gone, err := keyring_retire(h.address, departed.Device, departed.Created)
 		if err != nil {
 			info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
-			return false
+			return false, err
 		}
 		deleted = gone
 	}
 	if err := db.exec_e("delete from settings where key=?", key); err != nil {
 		warn("Matrix device %s of %s, signed out while suspended, kept its record: %v", departed.Device, departed.Address, err)
+		return deleted, err
 	}
-	return deleted
+	return deleted, nil
 }
 
 // clients_key_changes answers whose devices changed between two of sync's

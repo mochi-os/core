@@ -51,6 +51,9 @@ func create_linked_test_env(t *testing.T) *User {
 		// devices' work, which reads the sessions and hands the apps what it
 		// heard, before what they read is put back.
 		linked_test_end()
+		// A presence telling still going (presence_tell) hands the app what
+		// the rooms heard through linked_inbound, which is put back below.
+		presence_pending.Wait()
 		encryption_reset()
 		linked_lock.Lock()
 		linked_sessions = saved_sessions

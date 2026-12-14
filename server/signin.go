@@ -1983,8 +1983,13 @@ func signin_issue(c *gin.Context, cl *signin_client, user *User, account string,
 				return
 			}
 			// A device signed out while its user was suspended, whose keys
-			// outlived the activation meant to take them, has them taken now.
-			clients_reclaim(user, account, named)
+			// outlived the activation meant to take them, has them taken now,
+			// or the client is asked to come back rather than given a session
+			// whose keys could never go up beside them.
+			if err := clients_reclaim(user, account, named); err != nil {
+				signin_unavailable(c, signin_busy, "the device could not be signed in now")
+				return
+			}
 		}
 	}
 	m, _ := signin_mint(user, cl.ID, cl.Name, cl.Network, account, scope, key, device, cl.Network != "fediverse", "")

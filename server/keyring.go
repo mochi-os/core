@@ -143,9 +143,10 @@ func keyring_retire(user string, device string, created int64) (bool, error) {
 // given finds it. The deletion and the change that tells of it are one
 // transaction, so a deletion that fails part way leaves the device as it
 // was, for a retry to find, delete and tell of, rather than gone with no one
-// told. The signatures the device made, on the account's master key, go
-// with it, or they would be served as a later device's of the same id; the
-// servers sharing a room are told the master key changed.
+// told. The signatures the device made on the account's master key, kept
+// beside it or inside it as uploaded, go with it, or they would be served
+// as a later device's of the same id; the servers sharing a room are told
+// the master key changed.
 func keyring_forget(user string, device string, query string, values ...any) (bool, error) {
 	tx, err := networks_database().internal.BeginTx(context.Background(), db_transaction_options)
 	if err != nil {
@@ -163,16 +164,56 @@ func keyring_forget(user string, device string, query string, values ...any) (bo
 			return false, err
 		}
 	}
-	if _, err := tx.Exec("delete from signatures where user=? and target=?", user, device); err != nil {
-		return false, err
-	}
-	made, err := tx.Exec("delete from signatures where user=? and signer=? and id=?", user, user, "ed25519:"+device)
+	// The account's cross-signing keys, by public key. A device whose id is
+	// one of them (ids are the client's to choose) shares that key's key id,
+	// so neither the signatures on it nor those made by its id are the
+	// device's: they are the cross-signing key's, on the account's devices
+	// and on its master key, and stay.
+	var master string
+	crossing := map[string]bool{}
+	held := map[string]string{}
+	rows, err := tx.Query("select purpose, key from signing where user=?", user)
 	if err != nil {
 		return false, err
 	}
-	signed, err := made.RowsAffected()
-	if err != nil {
+	for rows.Next() {
+		var purpose, key string
+		if err := rows.Scan(&purpose, &key); err != nil {
+			rows.Close()
+			return false, err
+		}
+		held[purpose] = key
+		public := keyring_public(key)
+		crossing[public] = true
+		if purpose == "master" {
+			master = public
+		}
+	}
+	if err := rows.Close(); err != nil {
 		return false, err
+	}
+	var signed int64
+	if !crossing[device] {
+		if _, err := tx.Exec("delete from signatures where user=? and target=?", user, device); err != nil {
+			return false, err
+		}
+		made, err := tx.Exec("delete from signatures where user=? and target=? and signer=? and id=?", user, master, user, "ed25519:"+device)
+		if err != nil {
+			return false, err
+		}
+		if signed, err = made.RowsAffected(); err != nil {
+			return false, err
+		}
+		// A client may upload the master key with its device's signature
+		// inside, which is kept with the key (keyring_strip).
+		for purpose, key := range held {
+			if stripped, found := keyring_unsigned(key, user, "ed25519:"+device); found {
+				if _, err := tx.Exec("update signing set key=? where user=? and purpose=?", stripped, user, purpose); err != nil {
+					return false, err
+				}
+				signed++
+			}
+		}
 	}
 	var previous int64
 	if err := tx.QueryRow("select coalesce(max(id), 0) from changes where user=? and viewer=''", user).Scan(&previous); err != nil {
@@ -491,6 +532,32 @@ func keyring_strip(raw json.RawMessage) json.RawMessage {
 		delete(object, "signatures")
 	}
 	return json.RawMessage(json_encode(object))
+}
+
+// keyring_unsigned is a key object as kept, without the signature of the
+// user's by key id, and whether it carried one.
+func keyring_unsigned(raw string, user string, id string) (string, bool) {
+	var object map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &object) != nil {
+		return raw, false
+	}
+	var signed map[string]map[string]string
+	if json.Unmarshal(object["signatures"], &signed) != nil {
+		return raw, false
+	}
+	if _, found := signed[user][id]; !found {
+		return raw, false
+	}
+	delete(signed[user], id)
+	if len(signed[user]) == 0 {
+		delete(signed, user)
+	}
+	if len(signed) == 0 {
+		delete(object, "signatures")
+	} else {
+		object["signatures"] = json.RawMessage(json_encode(signed))
+	}
+	return json_encode(object), true
 }
 
 // keyring_stripped is a key object without any signatures, to compare two

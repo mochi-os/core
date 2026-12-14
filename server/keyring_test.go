@@ -195,6 +195,43 @@ func TestKeyringDeleteWhole(t *testing.T) {
 	wait(t, "THE POINT: the servers sharing a room told the master key changed", func() bool { return len(r.edus_of("m.signing_key_update")) > updates })
 }
 
+// TestKeyringDeleteInlineSignature: a client setting up cross-signing may
+// upload the master key with its device's signature inside, as mautrix does,
+// which is kept with the key. The device's deletion takes that signature
+// from the key served too, keeping the key's own, and tells the servers
+// sharing a room that the master key changed.
+func TestKeyringDeleteInlineSignature(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	matrix_join(t, r, alice, r.room("keys", "invite"))
+	user := "@alice:example.com"
+	device := must(keyring_device(user, "Phone"))
+	key := create_olm_key(t)
+	if status, body := keys_request(t, "m1", user, device, "POST", "keys/upload", map[string]any{"device_keys": key.device_keys(t, user, device)}); status != 200 {
+		t.Fatalf("CONTROL: the device putting up its keys = %d %v", status, body)
+	}
+	master := create_olm_key(t)
+	signed := key.sign(t, master.signing_key(user, "master"), user, "ed25519:"+device)
+	if answer := keyring_signing_upload(user, mustjson(map[string]any{"master_key": signed}), true); answer.status != 200 {
+		t.Fatalf("CONTROL: the master key's upload = %d %v", answer.status, answer.body)
+	}
+	if served := string(keyring_signing_key(user, "master")); !strings.Contains(served, "ed25519:"+device) || !strings.Contains(served, "ed25519:"+master.public) {
+		t.Fatalf("CONTROL: the master key is served as %s", served)
+	}
+	updates := len(r.edus_of("m.signing_key_update"))
+	if err := keyring_delete(user, device); err != nil {
+		t.Fatal(err)
+	}
+	served := string(keyring_signing_key(user, "master"))
+	if strings.Contains(served, "ed25519:"+device) {
+		t.Errorf("THE POINT: the master key is served signed by the deleted device: %s", served)
+	}
+	if !strings.Contains(served, "ed25519:"+master.public) {
+		t.Errorf("THE POINT: the master key lost its own signature: %s", served)
+	}
+	wait(t, "THE POINT: the servers sharing a room told the master key changed", func() bool { return len(r.edus_of("m.signing_key_update")) > updates })
+}
+
 func TestKeyringDeviceLists(t *testing.T) {
 	alice, _ := create_matrix_test_env(t)
 	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)

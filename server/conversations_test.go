@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -2388,6 +2389,494 @@ func TestXMPPLinkedJoinedServiceDown(t *testing.T) {
 	if n := count(den); n != 1 {
 		t.Errorf("THE POINT: the room the user left after its service went down was joined again: asked %d times, want once", n)
 	}
+}
+
+// xmpp_oust_test_session is the running session of alice's account, by
+// which a test watches it end.
+func xmpp_oust_test_session(t *testing.T, alice *User, id string) *linked_session {
+	t.Helper()
+	linked_lock.Lock()
+	s := linked_sessions[linked_session_key(alice.UID, id)]
+	linked_lock.Unlock()
+	if s == nil {
+		t.Fatal("CONTROL: no session")
+	}
+	return s
+}
+
+// TestXMPPLinkedOustAfterEndEnds: a session whose context has ended reads on
+// until its stream closes, and the rooms that put the account out meanwhile -
+// more than its work waits for at once - do not hold its reader up, so the
+// session ends.
+func TestXMPPLinkedOustAfterEndEnds(t *testing.T) {
+	alice := create_linked_test_env(t)
+	var rooms []string
+	for i := range 18 {
+		rooms = append(rooms, fmt.Sprintf("r%d@rooms.example.org", i))
+	}
+	fake, _ := xmpp_rejoin_test_fake(t, func(room string, n int) string { return "joined" }, rooms...)
+	log := &inbound_log{}
+	log.install(t)
+	// The reader is held at the first room's message, so the rooms' words
+	// putting the account out are read after the session's context ends.
+	var armed atomic.Bool
+	hold := xmpp_rejoin_test_held(t)
+	writing := xmpp_rooms_writing
+	t.Cleanup(func() { xmpp_rooms_writing = writing })
+	xmpp_rooms_writing = func(room string) {
+		if armed.Load() && room == rooms[0] {
+			hold.hold()
+		}
+	}
+	id, c := xmpp_departure_test_link(t, alice, hold)
+	xmpp_departure_test_passed(t, c)
+	c.lock.Lock()
+	joined := len(c.rooms)
+	c.lock.Unlock()
+	if joined != len(rooms) {
+		t.Fatalf("CONTROL: %d rooms joined, want %d", joined, len(rooms))
+	}
+	s := xmpp_oust_test_session(t, alice, id)
+	armed.Store(true)
+	fake.push(t, `<message xmlns="jabber:client" from="`+rooms[0]+`/bob" to="alice@example.org/fake" type="groupchat" id="m1"><body>hi</body></message>`)
+	hold.wait(t, "the reader at the room's message")
+	for _, room := range rooms[1:] {
+		fake.push(t, xmpp_ejection_test_self(room+"/alice", "unavailable", `<status code="307"/>`))
+	}
+	ended := func() int {
+		fake.lock.Lock()
+		defer fake.lock.Unlock()
+		n := 0
+		for _, gone := range fake.ended {
+			if gone {
+				n++
+			}
+		}
+		return n
+	}
+	before := ended()
+	halted := make(chan bool, 1)
+	go func() { halted <- linked_halt(alice.UID, id) }()
+	wait(t, "CONTROL: the session's context ended, its stream closing", func() bool { return ended() > before })
+	armed.Store(false)
+	hold.release()
+	select {
+	case <-s.ended:
+	case <-time.After(15 * time.Second):
+		t.Errorf("THE POINT: the session never ended after its context did, its work holding %d of %d", len(c.work), cap(c.work))
+		// What is stuck is let go, so the test can end.
+		go func() {
+			for {
+				select {
+				case <-c.work:
+				case <-time.After(3 * time.Second):
+					return
+				}
+			}
+		}()
+	}
+	select {
+	case <-halted:
+	case <-time.After(15 * time.Second):
+		t.Error("CONTROL: the halt never answered")
+	}
+}
+
+// TestXMPPLinkedPutOutWithdrawnLater: the bookmark of a room that put the
+// account out for good, whose withdrawal the account's server has not
+// answered by the time the session ends, is held to be withdrawn: the next
+// sign-in withdraws it before joining anything, joining none of the rooms
+// held so meanwhile, and once the withdrawal is answered holds it no more.
+func TestXMPPLinkedPutOutWithdrawnLater(t *testing.T) {
+	alice := create_linked_test_env(t)
+	club := "club@rooms.example.org"
+	var lock sync.Mutex
+	marked := map[string]bool{club: true}
+	refuse := true
+	joins := 0
+	fake := create_xmpp_fake(t, "secret")
+	// The bookmarks keep the club until a withdrawal of it is taken; while
+	// refusing, the server answers each withdrawal with an error.
+	fake.answer = func(text string) []string {
+		id := xml_attribute(text, "id")
+		to := xml_attribute(text, "to")
+		lock.Lock()
+		defer lock.Unlock()
+		switch {
+		case strings.HasPrefix(text, "<iq") && strings.Contains(text, "urn:xmpp:bookmarks:1") && strings.Contains(text, `type="get"`):
+			items := ""
+			for room := range marked {
+				items += `<item id="` + room + `"><conference xmlns="urn:xmpp:bookmarks:1" autojoin="true"><nick>alice</nick></conference></item>`
+			}
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:bookmarks:1">` + items + `</items></pubsub></iq>`}
+		case strings.HasPrefix(text, "<iq") && strings.Contains(text, "<retract"):
+			if refuse {
+				return []string{`<iq xmlns="jabber:client" type="error" id="` + id + `"><error type="wait"><resource-constraint xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></iq>`}
+			}
+			delete(marked, club)
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+		case strings.HasPrefix(text, "<presence") && to == club+"/alice" && strings.Contains(text, `xmlns="http://jabber.org/protocol/muc"`):
+			joins++
+			return []string{xmpp_ejection_test_self(to, "", "")}
+		}
+		return nil
+	}
+	counted := func() (int, bool) {
+		lock.Lock()
+		defer lock.Unlock()
+		return joins, marked[club]
+	}
+	log := &inbound_log{}
+	log.install(t)
+	id, c := xmpp_departure_test_link(t, alice)
+	xmpp_departure_test_passed(t, c)
+	if n, _ := counted(); n != 1 {
+		t.Fatalf("CONTROL: the bookmarked room joined %d times at sign-in, want once", n)
+	}
+	retracts := func() int { return len(fake.heard("<retract", `id="`+club+`"`)) }
+	fake.push(t, xmpp_ejection_test_self(club+"/alice", "unavailable", `<status code="301"/>`))
+	wait(t, "CONTROL: the app told the account left the room", func() bool {
+		return len(log.matching(func(e map[string]any) bool {
+			return e["kind"] == "room" && e["conversation"] == "xmpp:"+club && e["left"] == true
+		})) > 0
+	})
+	if !xmpp_withdrawals(c.l)[club] {
+		t.Error("THE POINT: the withdrawal of the bookmark of the room that put the account out is not held to be done")
+	}
+	wait(t, "CONTROL: the withdrawal asked", func() bool { return retracts() == 1 })
+	if !xmpp_withdrawals(c.l)[club] {
+		t.Error("THE POINT: the withdrawal the server refused is not held to be done")
+	}
+	restart := func() *xmpp_client {
+		t.Helper()
+		if !linked_halt(alice.UID, id) {
+			t.Fatal("CONTROL: the session did not end")
+		}
+		linked_start(linked_get(alice, id))
+		wait(t, "CONTROL: the account connected again", func() bool { connected, _ := linked_connected(alice.UID, id); return connected })
+		next, err := linked_client(&linked{user: alice, id: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		xmpp_departure_test_passed(t, next)
+		return next
+	}
+
+	// Signed in again while the server still refuses: the withdrawal is
+	// asked again, the room not joined, the withdrawal held still.
+	c = restart()
+	if n := retracts(); n != 2 {
+		t.Errorf("THE POINT: the sign-in asked the withdrawal held %d times in all, want twice", n)
+	}
+	if n, _ := counted(); n != 1 {
+		t.Errorf("THE POINT: the room whose bookmark is held to be withdrawn was joined at sign-in: %d joins", n)
+	}
+	if !xmpp_withdrawals(c.l)[club] {
+		t.Error("THE POINT: the withdrawal refused again is not held to be done")
+	}
+
+	// Signed in again once the server takes it: withdrawn, held no more.
+	lock.Lock()
+	refuse = false
+	lock.Unlock()
+	c = restart()
+	if n, still := counted(); n != 1 || still {
+		t.Errorf("THE POINT: after the sign-in the room was joined %d times in all and still bookmarked %v, want once and not", n, still)
+	}
+	if held := xmpp_withdrawals(c.l); len(held) > 0 {
+		t.Errorf("THE POINT: the withdrawal answered is still held: %v", held)
+	}
+}
+
+// TestXMPPLinkedPutOutJoinedAgain: a room that put the account out for good,
+// which the user joins again as the withdrawal of its bookmark is about to
+// go, is no longer held to be withdrawn, and is bookmarked again once the
+// withdrawal has gone after the user's bookmark.
+func TestXMPPLinkedPutOutJoinedAgain(t *testing.T) {
+	alice := create_linked_test_env(t)
+	club := "club@rooms.example.org"
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		if disco := xmpp_ejection_test_disco(text, club); disco != "" {
+			return []string{disco}
+		}
+		to := xml_attribute(text, "to")
+		switch {
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		case strings.HasPrefix(text, "<presence") && to == club+"/alice" && strings.Contains(text, `xmlns="http://jabber.org/protocol/muc"`):
+			return []string{xmpp_ejection_test_self(to, "", "")}
+		}
+		return nil
+	}
+	log := &inbound_log{}
+	log.install(t)
+	hold := xmpp_rejoin_test_held(t)
+	withdrawing := xmpp_withdrawing
+	t.Cleanup(func() { xmpp_withdrawing = withdrawing })
+	xmpp_withdrawing = func(room string) {
+		if room == club {
+			hold.hold()
+		}
+	}
+	id, c := xmpp_departure_test_link(t, alice, hold)
+	thread, fn := linked_thread(alice), sl.NewBuiltin("test", nil)
+	if result := decoded(t)(api_account_room_join(thread, fn, sl.Tuple{sl.String(id), sl.String(club)}, nil)); result["conversation"] != "xmpp:"+club {
+		t.Fatalf("CONTROL: the join answered %v", result)
+	}
+	fake.push(t, xmpp_ejection_test_self(club+"/alice", "unavailable", `<status code="307"/>`))
+	hold.wait(t, "the withdrawal of the bookmark about to be asked")
+	if result := decoded(t)(api_account_room_join(thread, fn, sl.Tuple{sl.String(id), sl.String(club)}, nil)); result["conversation"] != "xmpp:"+club {
+		t.Fatalf("CONTROL: the join again answered %v", result)
+	}
+	if held := xmpp_withdrawals(c.l); held[club] {
+		t.Error("THE POINT: the room joined again is still held to have its bookmark withdrawn")
+	}
+	hold.release()
+	last := func() string {
+		op := ""
+		for _, text := range fake.heard("urn:xmpp:bookmarks:1", `id="`+club+`"`) {
+			switch {
+			case strings.Contains(text, "<publish"):
+				op = "bookmark"
+			case strings.Contains(text, "<retract"):
+				op = "withdrawal"
+			}
+		}
+		return op
+	}
+	wait(t, "CONTROL: the withdrawal asked", func() bool { return len(fake.heard("<retract", `id="`+club+`"`)) > 0 })
+	wait(t, "THE POINT: the room joined again bookmarked again after the withdrawal", func() bool { return last() == "bookmark" })
+	if !xmpp_kept_test_kept(c, club) {
+		t.Error("CONTROL: the room joined again is not kept")
+	}
+}
+
+// TestXMPPLinkedServiceDownDuringBookmark: a room the user joins whose service
+// goes down (332) as its bookmark is about to go stays bookmarked: put out
+// for now, it is kept still, and joined again by the retry.
+func TestXMPPLinkedServiceDownDuringBookmark(t *testing.T) {
+	saved := xmpp_retries
+	xmpp_retries = []time.Duration{300 * time.Millisecond}
+	t.Cleanup(func() { xmpp_retries = saved })
+	alice := create_linked_test_env(t)
+	room := "club@rooms.example.org"
+	var joins atomic.Int32
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		if disco := xmpp_ejection_test_disco(text, room); disco != "" {
+			return []string{disco}
+		}
+		to := xml_attribute(text, "to")
+		switch {
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + xml_attribute(text, "id") + `"/>`}
+		case strings.HasPrefix(text, "<presence") && to == room+"/alice" && strings.Contains(text, `xmlns="http://jabber.org/protocol/muc"`):
+			joins.Add(1)
+			return []string{xmpp_ejection_test_self(to, "", "")}
+		}
+		return nil
+	}
+	log := &inbound_log{}
+	log.install(t)
+	var armed atomic.Bool
+	hold := xmpp_rejoin_test_held(t)
+	bookmarking := xmpp_bookmarking
+	t.Cleanup(func() { xmpp_bookmarking = bookmarking })
+	xmpp_bookmarking = func(r string) {
+		if armed.Load() && r == room {
+			hold.hold()
+		}
+	}
+	_, c := xmpp_departure_test_link(t, alice, hold)
+	xmpp_departure_test_passed(t, c)
+	armed.Store(true)
+	joined := make(chan error, 1)
+	go func() {
+		_, _, err := c.room_join(context.Background(), room)
+		joined <- err
+	}()
+	hold.wait(t, "the room joined about to be bookmarked")
+	present := func() bool {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		_, in := c.rooms[room]
+		return in
+	}
+	fake.push(t, xmpp_ejection_test_self(room+"/alice", "unavailable", `<status code="332"/>`))
+	wait(t, "CONTROL: the room taken from the session", func() bool { return !present() })
+	armed.Store(false)
+	hold.release()
+	select {
+	case err := <-joined:
+		if err != nil {
+			t.Errorf("CONTROL: the join answered %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the join did not return")
+	}
+	if told := fake.heard("<retract", `id="`+room+`"`); len(told) > 0 {
+		t.Errorf("THE POINT: the bookmark of the room put out for now, kept still, was withdrawn: %v", told)
+	}
+	if len(fake.heard("<publish", `id="`+room+`"`)) != 1 {
+		t.Error("CONTROL: the room joined was not bookmarked")
+	}
+	if !xmpp_kept_test_kept(c, room) {
+		t.Error("CONTROL: the room put out for now is no longer kept")
+	}
+	wait(t, "CONTROL: the room tried again and joined", func() bool { return present() && joins.Load() >= 2 })
+}
+
+// TestXMPPLinkedBanBeforeNickChange: a ban read as no join of the room
+// waits, whose taking effect waits for order while a join changing the
+// session's nick there begins, takes the room from the session and refuses
+// that join, rather than passing over it: the room is neither held nor kept
+// under the prior nick, and the app is told the account left it.
+func TestXMPPLinkedBanBeforeNickChange(t *testing.T) {
+	alice := create_linked_test_env(t)
+	room := "club@rooms.example.org"
+	log := &inbound_log{}
+	log.install(t)
+	ousting := xmpp_ousting
+	t.Cleanup(func() { xmpp_ousting = ousting })
+	reached := make(chan struct{}, 1)
+	xmpp_ousting = func(r string) {
+		if r == room {
+			select {
+			case reached <- struct{}{}:
+			default:
+			}
+		}
+	}
+	fake, c := xmpp_rename_test_link(t, alice, room, func() []string {
+		return []string{`<presence xmlns="jabber:client" from="` + room + `/alice" type="error"><error type="auth"><forbidden xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/></error></presence>`}
+	})
+	c.order.Lock()
+	fake.push(t, xmpp_ejection_test_self(room+"/alice2", "unavailable", `<status code="301"/>`))
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		c.order.Unlock()
+		t.Fatal("CONTROL: the ban never came to take effect")
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := c.join(context.Background(), room, "alice", 0, false)
+		result <- err
+	}()
+	wait(t, "CONTROL: the change of nick begun", func() bool {
+		c.lock.Lock()
+		defer c.lock.Unlock()
+		return c.joins[room] != nil
+	})
+	c.order.Unlock()
+	var err error
+	select {
+	case err = <-result:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CONTROL: the change of nick never answered")
+	}
+	var refused xmpp_denial
+	if !errors.As(err, &refused) || refused.condition != "forbidden" {
+		t.Errorf("CONTROL: the change of nick answered %v, want refused as forbidden", err)
+	}
+	wait(t, "THE POINT: the app told the account left the room it was banned from", func() bool {
+		return len(log.matching(func(e map[string]any) bool {
+			return e["kind"] == "room" && e["conversation"] == "xmpp:"+room && e["left"] == true
+		})) > 0
+	})
+	c.lock.Lock()
+	nick, present := c.rooms[room]
+	c.lock.Unlock()
+	if present {
+		t.Errorf("THE POINT: the session holds the room it was banned from, under %q", nick)
+	}
+	if xmpp_kept_test_kept(c, room) {
+		t.Error("THE POINT: the room the account was banned from is kept")
+	}
+}
+
+// TestXMPPLinkedServiceDownBacksOff: a room that takes the session in and puts
+// it out for now (332) again and again is tried again less and less often:
+// each time from a step of the waits further on, rather than from the first,
+// and at the longest wait once that is reached, rather than from the first
+// again.
+func TestXMPPLinkedServiceDownBacksOff(t *testing.T) {
+	saved := xmpp_retries
+	xmpp_retries = []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond}
+	t.Cleanup(func() { xmpp_retries = saved })
+	alice := create_linked_test_env(t)
+	room := "flap@rooms.example.org"
+	var lock sync.Mutex
+	var times []time.Time
+	fake := create_xmpp_fake(t, "secret")
+	fake.answer = func(text string) []string {
+		id := xml_attribute(text, "id")
+		to := xml_attribute(text, "to")
+		switch {
+		case strings.HasPrefix(text, "<iq") && strings.Contains(text, "urn:xmpp:bookmarks:1") && strings.Contains(text, `type="get"`):
+			items := `<item id="` + room + `"><conference xmlns="urn:xmpp:bookmarks:1" autojoin="true"><nick>alice</nick></conference></item>`
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"><pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:bookmarks:1">` + items + `</items></pubsub></iq>`}
+		case strings.HasPrefix(text, "<iq"):
+			return []string{`<iq xmlns="jabber:client" type="result" id="` + id + `"/>`}
+		case strings.HasPrefix(text, "<presence") && strings.HasPrefix(to, room+"/") && strings.Contains(text, `xmlns="http://jabber.org/protocol/muc"`):
+			lock.Lock()
+			times = append(times, time.Now())
+			lock.Unlock()
+			return []string{xmpp_ejection_test_self(to, "", ""), xmpp_ejection_test_self(to, "unavailable", `<status code="332"/>`)}
+		}
+		return nil
+	}
+	log := &inbound_log{}
+	log.install(t)
+	xmpp_departure_test_link(t, alice)
+	asked := func() []time.Time {
+		lock.Lock()
+		defer lock.Unlock()
+		return slices.Clone(times)
+	}
+	for deadline := time.Now().Add(15 * time.Second); len(asked()) < 6 && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	joins := asked()
+	if len(joins) < 6 {
+		t.Fatalf("CONTROL: the room was asked %d times, want 6", len(joins))
+	}
+	var gaps []time.Duration
+	for i := 1; i < 6; i++ {
+		gaps = append(gaps, joins[i].Sub(joins[i-1]))
+	}
+	if gaps[1] < 300*time.Millisecond || gaps[2] < 600*time.Millisecond {
+		t.Errorf("THE POINT: the room putting the session out again and again was asked again after %v, want the waits growing (100ms, 400ms, 800ms)", gaps)
+	}
+	if gaps[3] < 600*time.Millisecond || gaps[4] < 600*time.Millisecond {
+		t.Errorf("THE POINT: the room putting the session out again and again was asked again after %v, want the longest wait (800ms) once reached", gaps)
+	}
+}
+
+// TestXMPPLinkedNickChangeToldMoved: a change of the session's nick in a room
+// it is in that the room answers with its word that the prior nick moved to
+// the new one (303) is made, though the room's word on the new nick has not
+// come: the session holds the room under the new nick, and that word, coming
+// late, changes nothing.
+func TestXMPPLinkedNickChangeToldMoved(t *testing.T) {
+	saved := xmpp_query_timeout
+	xmpp_query_timeout = time.Second
+	t.Cleanup(func() { xmpp_query_timeout = saved })
+	alice := create_linked_test_env(t)
+	room := "club@rooms.example.org"
+	log := &inbound_log{}
+	log.install(t)
+	fake, c := xmpp_rename_test_link(t, alice, room, func() []string {
+		return []string{`<presence xmlns="jabber:client" from="` + room + `/alice2" type="unavailable"><x xmlns="http://jabber.org/protocol/muc#user"><item affiliation="none" role="participant" nick="alice"/><status code="303"/><status code="110"/></x></presence>`}
+	})
+	if _, err := c.join(context.Background(), room, "alice", 0, false); err != nil {
+		t.Errorf("THE POINT: the change of nick the room said it made answered %v", err)
+	}
+	fake.push(t, xmpp_ejection_test_self(room+"/alice", "", ""))
+	xmpp_rename_test_in(t, fake, c, log, room, "alice", "bob")
 }
 
 // An xmpp_kept_test_holds holds the session's work at a hook, by room: a room

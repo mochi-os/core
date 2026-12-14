@@ -933,6 +933,127 @@ func TestClientsDepartureBeforeLift(t *testing.T) {
 // session puts up are taken; where the keys went and the record stayed, a
 // later session's device of the same id keeps the keys it put up, whether an
 // activation or a sign-in finds the record.
+// TestClientsDepartureReadFailure: a read of the user's accounts that fails
+// as an activation settles a device signed out while suspended keeps the
+// record and the keys, rather than dropping the record as for an account
+// gone. A sign-in naming the device while the record cannot be settled is
+// asked to come back, rather than minted a session whose keys could never go
+// up beside the old ones; once it can be, the sign-in takes the old keys and
+// the new session puts up its own.
+func TestClientsDepartureReadFailure(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	password := password_mint(alice, "m1", "matrix", "Desk")
+	holds := func(key *olm_key) bool {
+		kept, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys like ?", address, "%"+key.public+"%")
+		return kept
+	}
+	waiting := func() int {
+		return db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'")
+	}
+	status, desk := clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK = %d", status)
+	}
+	old := create_olm_key(t)
+	if status, _ := clients_departure_upload(t, desk, old, "AAAA"); status != 200 {
+		t.Fatalf("CONTROL: DESK putting up its keys = %d", status)
+	}
+	networks.exec("update devices set created=created-100 where user=? and device='DESK'", address)
+	user_suspend(alice.UID)
+	if status, _ := clients_request(t, desk, "POST", "/_matrix/client/v3/logout", nil); status != 200 {
+		t.Fatalf("CONTROL: DESK signing out while suspended = %d", status)
+	}
+	if waiting() != 1 {
+		t.Fatalf("CONTROL: %d records of DESK", waiting())
+	}
+
+	// The accounts read fails as the record is settled.
+	saved := clients_retiring
+	t.Cleanup(func() { clients_retiring = saved })
+	var restore func()
+	clients_retiring = func() {
+		if restore == nil {
+			restore = signin_test_failing(db_user_brief(alice, "user"), "accounts")
+		}
+	}
+	user_activate(alice.UID)
+	clients_retiring = saved
+	if restore == nil {
+		t.Fatal("CONTROL: the activation settled no record")
+	}
+	restore()
+	if user_suspended(alice.UID) {
+		t.Fatal("CONTROL: the suspension was not lifted")
+	}
+	if waiting() != 1 || !holds(old) {
+		t.Errorf("THE POINT: a failed read of the accounts left %d records and DESK's keys %v, want the record kept", waiting(), holds(old))
+	}
+
+	// The record cannot be read as DESK signs in again: come back.
+	allow := signin_test_failing(db_user_brief(alice, "user"), "settings")
+	status, _ = clients_departure_login(t, password, "DESK")
+	allow()
+	if status != http.StatusServiceUnavailable {
+		t.Errorf("THE POINT: signing in as DESK while its record could not be read = %d, want 503", status)
+	}
+
+	status, desk = clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK once it could be read = %d", status)
+	}
+	later := create_olm_key(t)
+	if status, _ := clients_departure_upload(t, desk, later, "BBBB"); status != 200 || !holds(later) || holds(old) || waiting() != 0 {
+		t.Errorf("THE POINT: the later session putting up its keys = %d, its keys held %v, the old %v, %d records", status, holds(later), holds(old), waiting())
+	}
+}
+
+// TestClientsDepartureNamedAsCrossSigning: a device's id is its client's to
+// choose, so one may share a cross-signing key's key id. Its deletion takes
+// neither the signatures that key made on the account's other devices nor
+// those on the master key, which are the key's and not the device's.
+func TestClientsDepartureNamedAsCrossSigning(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	clients_client(t, alice, "m1", address, "LAPTOP")
+	plain := func() *olm_key {
+		for {
+			if k := create_olm_key(t); !strings.ContainsAny(k.public, "/ ") {
+				return k
+			}
+		}
+	}
+	master, self := plain(), plain()
+	networks.exec("insert into signing (user, purpose, key) values (?, 'master', ?)", address, json_encode(master.signing_key(address, "master")))
+	networks.exec("insert into signing (user, purpose, key) values (?, 'self_signing', ?)", address, json_encode(self.signing_key(address, "self_signing")))
+	networks.exec("insert into signatures (user, target, signer, id, value) values (?, 'LAPTOP', ?, ?, 'the self-signing key on LAPTOP')", address, address, "ed25519:"+self.public)
+	networks.exec("insert into signatures (user, target, signer, id, value) values (?, ?, '@bob:elsewhere.test', 'ed25519:BOBUSK', 'bob on the master key')", address, master.public)
+	signatures := func() int {
+		return networks.integer("select count(*) from signatures where user=?", address)
+	}
+	if signatures() != 2 {
+		t.Fatalf("CONTROL: %d signatures", signatures())
+	}
+	for _, named := range []*olm_key{self, master} {
+		password := password_mint(alice, "m1", "matrix", "Named")
+		status, cli := clients_departure_login(t, password, named.public)
+		if status != 200 {
+			t.Fatalf("CONTROL: signing in as device %s = %d", named.public, status)
+		}
+		if status, _ := clients_request(t, cli, "POST", "/_matrix/client/v3/logout", nil); status != 200 {
+			t.Fatalf("CONTROL: signing out = %d", status)
+		}
+		if known, _ := networks.exists("select 1 from devices where user=? and device=?", address, named.public); known {
+			t.Fatalf("CONTROL: device %s kept after signing out", named.public)
+		}
+		if signatures() != 2 {
+			t.Errorf("THE POINT: a device named as a cross-signing key signing out left %d of the 2 signatures", signatures())
+		}
+	}
+}
+
 func TestClientsDepartureOutlived(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	networks := networks_database()
@@ -6740,8 +6861,26 @@ func TestClientsDepartureReclaimedByClient(t *testing.T) {
 	element := registered["client_id"].(string)
 	verifier := strings.Repeat("r", 43)
 	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:TABLET"
-	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=r&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
-	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	coded := func() string {
+		w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=r&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+		code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+		return code
+	}
+
+	// The record cannot be read: the client is asked to come back, given no
+	// session whose keys could never go up beside the old ones.
+	code := coded()
+	allow := signin_test_failing(db_user_brief(alice, "user"), "settings")
+	w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil)
+	allow()
+	if w.Code != http.StatusServiceUnavailable || token["access_token"] != nil {
+		t.Errorf("THE POINT: the client's sign-in as TABLET while its record could not be read = %d %v, want 503 with no token", w.Code, token)
+	}
+	if !keyed() || waiting() != 1 {
+		t.Fatalf("CONTROL: the refused sign-in left TABLET keyed %v, %d records", keyed(), waiting())
+	}
+
+	code = coded()
 	if w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil); w.Code != 200 || token["access_token"] == nil {
 		t.Fatalf("CONTROL: the client's sign-in as TABLET = %d %v", w.Code, token)
 	}

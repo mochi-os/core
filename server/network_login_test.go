@@ -908,8 +908,9 @@ func network_login_mobile_return(t *testing.T, w *httptest.ResponseRecorder) url
 
 // network_login_mobile_token runs a native app's sign-in with the fake's
 // account through its callback, page and exchange, and answers the exchange's
-// body for an identity nobody holds.
-func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string, string) {
+// body for an identity nobody holds, and the app's verifier, which the token
+// is bound to.
+func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string, string, string) {
 	t.Helper()
 	verifier := random_alphanumeric(64)
 	state, _ := network_login_mobile_begin(t, fake, verifier)
@@ -924,7 +925,7 @@ func network_login_mobile_token(t *testing.T, fake *mastodon_fake) (int, string,
 	if !answer.Pending {
 		answer.Network = ""
 	}
-	return w.Code, answer.Network, answer.Token
+	return w.Code, answer.Network, answer.Token, verifier
 }
 
 // network_login_post drives a login completion handler with a JSON body, as
@@ -943,11 +944,11 @@ func network_login_post(handler gin.HandlerFunc, path string, body map[string]an
 }
 
 // network_login_verify signs username in by an emailed code, the login
-// carrying network as a native app's does.
-func network_login_verify(username string, network string) *httptest.ResponseRecorder {
+// carrying network and its proof as a native app's does.
+func network_login_verify(username string, network string, proof string) *httptest.ResponseRecorder {
 	code := random_alphanumeric(16)
 	db_open("db/sessions.db").exec("insert into codes (code, username, expires) values (?, ?, ?)", code, username, now()+600)
-	return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": network})
+	return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": network, "proof": proof})
 }
 
 // TestNetworkLoginMobileNewIdentity: a native app signs in with a Mastodon
@@ -1021,15 +1022,16 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 	}
 
 	// CONTROL: a login without the token joins nothing.
-	if w := network_login_verify(alice.Username, ""); w.Code != http.StatusOK {
+	if w := network_login_verify(alice.Username, "", ""); w.Code != http.StatusOK {
 		t.Fatalf("a login without the token: %d %s", w.Code, w.Body.String())
 	}
 	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has || waiting() != 1 {
 		t.Fatal("a login without the token joined the identity")
 	}
 
-	// The login carrying it joins the identity to the user it proves.
-	if w := network_login_verify(alice.Username, answer.Token); w.Code != http.StatusOK {
+	// The login carrying it, with the app's verifier, joins the identity to
+	// the user it proves.
+	if w := network_login_verify(alice.Username, answer.Token, verifier); w.Code != http.StatusOK {
 		t.Fatalf("the login carrying the token: %d %s", w.Code, w.Body.String())
 	}
 	row, _ := users.row("select user, subject, email, verified from oauth where provider='mastodon'")
@@ -1048,7 +1050,7 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 	// even once alice no longer holds the identity.
 	users.exec("delete from oauth")
 	root := user_by_uid("u-root")
-	if w := network_login_verify(root.Username, answer.Token); w.Code != http.StatusOK {
+	if w := network_login_verify(root.Username, answer.Token, verifier); w.Code != http.StatusOK {
 		t.Fatalf("root's login: %d %s", w.Code, w.Body.String())
 	}
 	if has, _ := users.exists("select 1 from oauth"); has || len(accounts_network(root, "mastodon")) != 0 {
@@ -1057,12 +1059,12 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 
 	// A token past its lifetime joins nothing.
 	users.exec("delete from oauth")
-	status, network, token := network_login_mobile_token(t, fake)
+	status, network, token, proof := network_login_mobile_token(t, fake)
 	if status != http.StatusOK || network != "mastodon" {
 		t.Fatalf("a second new identity's exchange: %d %q", status, network)
 	}
 	sessions.exec("update ceremonies set expires=? where id=?", now()-1, token)
-	network_login_verify(alice.Username, token)
+	network_login_verify(alice.Username, token, proof)
 	if has, _ := users.exists("select 1 from oauth where provider='mastodon'"); has {
 		t.Error("THE POINT: a token past its lifetime joined the identity")
 	}
@@ -1109,10 +1111,11 @@ func TestNetworkLoginMobileKnownIdentity(t *testing.T) {
 	// With nothing else required the exchange signs her in, and a pending
 	// Bluesky identity the app carries joins her.
 	users.exec("update users set methods='oauth' where uid=?", alice.UID)
-	carried := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:carried", "profile": linked_profile{ID: "did:plc:carried", Address: "carried.example", Name: "Carried"}, "data": map[string]any{"token": "t"}})
+	earlier := random_alphanumeric(64)
+	carried := network_login_bound_keep("did:plc:carried", earlier)
 	state, _ = network_login_mobile_begin(t, fake, verifier)
 	code := oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
-	w = network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": carried})
+	w = network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": carried, "proof": earlier})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"has_identity":true`) || signed() != 1 {
 		t.Fatalf("THE POINT: the exchange for a known identity: %d %s, %d sessions", w.Code, w.Body.String(), signed())
 	}
@@ -1289,11 +1292,11 @@ func TestNetworkLoginMobileSignupClosed(t *testing.T) {
 	users := db_open("db/users.db")
 	setting_set("signup_enabled", "false")
 
-	status, network, token := network_login_mobile_token(t, fake)
+	status, network, token, proof := network_login_mobile_token(t, fake)
 	if status != http.StatusOK || network != "mastodon" || token == "" {
 		t.Fatalf("the exchange with sign-up closed: %d %q", status, network)
 	}
-	w := network_login_verify("new@example.com", token)
+	w := network_login_verify("new@example.com", token, proof)
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "signup_disabled") {
 		t.Fatalf("THE POINT: a new user's login with sign-up closed: %d %s", w.Code, w.Body.String())
 	}
@@ -1304,7 +1307,7 @@ func TestNetworkLoginMobileSignupClosed(t *testing.T) {
 		t.Fatal("THE POINT: the refused login joined the identity")
 	}
 	// The identity still waits, and an existing user's login adds it.
-	if w := network_login_verify(alice.Username, token); w.Code != http.StatusOK {
+	if w := network_login_verify(alice.Username, token, proof); w.Code != http.StatusOK {
 		t.Fatalf("alice's login: %d %s", w.Code, w.Body.String())
 	}
 	if holder, _ := users.row("select user from oauth where provider='mastodon'"); row_string(holder, "user") != alice.UID {
@@ -1312,11 +1315,106 @@ func TestNetworkLoginMobileSignupClosed(t *testing.T) {
 	}
 }
 
-// TestNetworkLoginCarriedByEveryLogin: the token a native app holds joins its
-// identity whichever factor the login that follows completes with - an emailed
-// code, the authenticator, a recovery code, the factor a partial login still
-// asked for, or another provider's exchange - as the browser's cookie does.
-func TestNetworkLoginCarriedByEveryLogin(t *testing.T) {
+// network_login_bound_keep keeps a pending Bluesky identity for subject bound
+// to the challenge of verifier, as a native app's exchange keeps it, and
+// answers its token.
+func network_login_bound_keep(subject string, verifier string) string {
+	return network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "bound.example", Name: "Bound"}, "data": map[string]any{"token": "t"}, "challenge": oauth_challenge(verifier)})
+}
+
+// TestNetworkLoginMobileBoundToken: a native app's exchange, which names
+// nothing but its code and verifier, is answered a token bound to the
+// challenge the verifier proved. The token presented alone, or beside another
+// verifier, or set as a browser's cookie, joins nothing and leaves the
+// identity waiting; beside the verifier it joins the user the login proves. A
+// browser's own pending identity, which has no verifier, joins by its cookie.
+func TestNetworkLoginMobileBoundToken(t *testing.T) {
+	alice := network_login_env(t)
+	fake := create_mastodon_fake(t)
+	users := db_open("db/users.db")
+	waiting := func(token string) bool {
+		held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and id=?", token)
+		return held
+	}
+	joined := func() bool {
+		holder, _ := users.row("select user from oauth where provider='mastodon'")
+		return row_string(holder, "user") == alice.UID
+	}
+	login := func(token string, proof string, cookies ...*http.Cookie) {
+		t.Helper()
+		code := random_alphanumeric(16)
+		db_open("db/sessions.db").exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+		body := map[string]any{"code": code}
+		if token != "" {
+			body["network"] = token
+			body["proof"] = proof
+		}
+		if w := network_login_post(web_login_verify, "/_/auth/verify", body, cookies...); w.Code != http.StatusOK {
+			t.Fatalf("CONTROL: the login: %d %s", w.Code, w.Body.String())
+		}
+	}
+
+	verifier := random_alphanumeric(64)
+	state, _ := network_login_mobile_begin(t, fake, verifier)
+	code := oauth_confirm_code(t, oauth_confirm_request(oauth_confirm_page(t, network_login_callback("mastodon", "state="+state+"&code=code-1"))))
+	w := oauth_exchange_request(code, verifier, "")
+	var answer struct {
+		Pending bool   `json:"pending"`
+		Network string `json:"network"`
+		Token   string `json:"token"`
+	}
+	json.Unmarshal(w.Body.Bytes(), &answer)
+	if w.Code != http.StatusOK || !answer.Pending || answer.Network != "mastodon" || answer.Token == "" {
+		t.Fatalf("the exchange: %d %s", w.Code, w.Body.String())
+	}
+
+	login(answer.Token, "")
+	if joined() || !waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token presented alone: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+	login(answer.Token, random_alphanumeric(64))
+	if joined() || !waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token beside another verifier: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+	login("", "", &http.Cookie{Name: network_login_cookie, Value: answer.Token})
+	if joined() || !waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token set as a browser's cookie: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+	login(answer.Token, verifier)
+	if !joined() || waiting(answer.Token) {
+		t.Fatalf("THE POINT: the bound token beside its verifier: joined %v, waiting %v", joined(), waiting(answer.Token))
+	}
+
+	// CONTROL: a browser's own pending identity, kept as the callback keeps
+	// it, with no challenge, joins by its cookie alone.
+	users.exec("delete from oauth")
+	browser := network_login_keep(map[string]any{"kind": "mastodon", "subject": fake.server.URL + "/@alice", "profile": linked_profile{ID: fake.server.URL + "/@alice", Address: "@alice@" + fake_host(fake.server), Name: "Alice"}, "data": map[string]any{"token": "mtok"}, "target": ""})
+	login("", "", &http.Cookie{Name: network_login_cookie, Value: browser})
+	if !joined() || waiting(browser) {
+		t.Errorf("THE POINT: a browser's pending identity by its cookie: joined %v, waiting %v", joined(), waiting(browser))
+	}
+}
+
+// TestNetworkLoginExchangeKeepsNoUnboundToken: an exchange with no challenge
+// to bind the identity to keeps nothing, rather than a token good alone.
+func TestNetworkLoginExchangeKeepsNoUnboundToken(t *testing.T) {
+	network_login_env(t)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/oauth/exchange", nil)
+	network_login_exchange(c, map[string]any{"kind": "bluesky", "subject": "did:plc:unbound", "profile": linked_profile{ID: "did:plc:unbound"}, "data": map[string]any{"token": "t"}}, "")
+	kept, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login'")
+	if w.Code != http.StatusInternalServerError || kept || strings.Contains(w.Body.String(), "token") {
+		t.Errorf("THE POINT: an exchange with no challenge: %d %s, kept %v", w.Code, w.Body.String(), kept)
+	}
+}
+
+// TestNetworkLoginProofCarriedByEveryLogin: whichever factor the login that
+// follows completes with - an emailed code, the authenticator, a recovery
+// code, the factor a partial login still asked for, or another provider's
+// exchange - a bound token joins only with the proof the login carries beside
+// it.
+func TestNetworkLoginProofCarriedByEveryLogin(t *testing.T) {
 	alice := network_login_env(t)
 	users := db_open("db/users.db")
 	sessions := db_open("db/sessions.db")
@@ -1324,50 +1422,111 @@ func TestNetworkLoginCarriedByEveryLogin(t *testing.T) {
 	users.exec("create table if not exists recovery (id integer primary key, user text not null, hash text not null, created integer not null default 0)")
 	users.exec("update users set methods='' where uid=?", alice.UID)
 	users.exec("insert into totp (user, secret, verified, created) values (?, 'JBSWY3DPEHPK3PXP', 1, 1)", alice.UID)
-	pending := func(subject string) string {
-		return network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "carried.example", Name: "Carried"}, "data": map[string]any{"token": "t"}})
-	}
 
 	for _, login := range []struct {
 		name string
-		run  func(token string) *httptest.ResponseRecorder
+		run  func(token string, proof string) *httptest.ResponseRecorder
 	}{
-		{"emailed code", func(token string) *httptest.ResponseRecorder {
-			return network_login_verify(alice.Username, token)
+		{"emailed code", func(token string, proof string) *httptest.ResponseRecorder {
+			code := random_alphanumeric(16)
+			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+			return network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code, "network": token, "proof": proof})
 		}},
-		{"authenticator", func(token string) *httptest.ResponseRecorder {
+		{"authenticator", func(token string, proof string) *httptest.ResponseRecorder {
 			users.exec("update totp set used=0 where user=?", alice.UID)
 			code, _ := totp.GenerateCode("JBSWY3DPEHPK3PXP", time.Unix(now(), 0))
-			return network_login_post(web_auth_totp, "/_/auth/totp", map[string]any{"email": alice.Username, "code": code, "network": token})
+			return network_login_post(web_auth_totp, "/_/auth/totp", map[string]any{"email": alice.Username, "code": code, "network": token, "proof": proof})
 		}},
-		{"recovery code", func(token string) *httptest.ResponseRecorder {
+		{"recovery code", func(token string, proof string) *httptest.ResponseRecorder {
 			hash, _ := bcrypt.GenerateFromPassword([]byte("RECOVERY1"), bcrypt.DefaultCost)
 			users.exec("insert into recovery (user, hash, created) values (?, ?, 1)", alice.UID, string(hash))
-			return network_login_post(web_recovery_login, "/_/auth/recovery", map[string]any{"username": alice.Username, "code": "RECOVERY1", "network": token})
+			return network_login_post(web_recovery_login, "/_/auth/recovery", map[string]any{"username": alice.Username, "code": "RECOVERY1", "network": token, "proof": proof})
 		}},
-		{"partial login", func(token string) *httptest.ResponseRecorder {
+		{"partial login", func(token string, proof string) *httptest.ResponseRecorder {
 			partial := random_alphanumeric(32)
 			partial_create(sessions, partial, alice.UID, "passkey", "email", now()+300)
 			code := random_alphanumeric(16)
 			sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
-			return network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code, "network": token})
+			return network_login_post(web_auth_mfa, "/_/auth/methods", map[string]any{"partial": partial, "email_code": code, "network": token, "proof": proof})
 		}},
-		{"exchange", func(token string) *httptest.ResponseRecorder {
+		{"exchange", func(token string, proof string) *httptest.ResponseRecorder {
 			verifier := random_alphanumeric(64)
 			code, _ := oauth_mobile_store(oauth_challenge(verifier), map[string]any{"login": alice.UID})
-			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": token})
+			return network_login_post(web_oauth_exchange, "/_/auth/oauth/exchange", map[string]any{"code": code, "verifier": verifier, "network": token, "proof": proof})
 		}},
 	} {
 		t.Run(login.name, func(t *testing.T) {
-			subject := "did:plc:" + strings.ReplaceAll(login.name, " ", "")
-			token := pending(subject)
-			w := login.run(token)
-			if w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"mfa"`) {
-				t.Fatalf("CONTROL: the login by %s: %d %s", login.name, w.Code, w.Body.String())
+			subject := "did:plc:bound" + strings.ReplaceAll(login.name, " ", "")
+			verifier := random_alphanumeric(64)
+			token := network_login_bound_keep(subject, verifier)
+			holder := func() string {
+				row, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject)
+				return row_string(row, "user")
 			}
-			if holder, _ := users.row("select user from oauth where provider='bluesky' and subject=?", subject); row_string(holder, "user") != alice.UID {
-				t.Errorf("THE POINT: the login by %s did not join the identity its token names: %v", login.name, holder)
+			if w := login.run(token, ""); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"mfa"`) {
+				t.Fatalf("CONTROL: the login by %s without the proof: %d %s", login.name, w.Code, w.Body.String())
+			}
+			if holder() != "" {
+				t.Fatalf("THE POINT: the login by %s joined the bound token without its proof", login.name)
+			}
+			if w := login.run(token, verifier); w.Code != http.StatusOK || strings.Contains(w.Body.String(), `"mfa"`) {
+				t.Fatalf("CONTROL: the login by %s with the proof: %d %s", login.name, w.Code, w.Body.String())
+			}
+			if holder() != alice.UID {
+				t.Errorf("THE POINT: the login by %s did not join the bound token beside its proof", login.name)
 			}
 		})
+	}
+}
+
+// TestNetworkLoginProofCarriedByPasskey: a passkey sign-in joins a bound
+// token beside its proof, as every other login does, and not without it.
+func TestNetworkLoginProofCarriedByPasskey(t *testing.T) {
+	load_core_labels()
+	thread := passkey_test_thread(t)
+	passkey := passkey_test_kept(t, thread)
+	users := db_open("db/users.db")
+	users.exec("update users set methods='passkey' where uid='u-passkey'")
+	signin := func(token string, proof string) *httptest.ResponseRecorder {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/begin", nil)
+		web_passkey_login_begin(c)
+		var begun struct {
+			Ceremony string `json:"ceremony"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &begun); err != nil || begun.Ceremony == "" {
+			t.Fatalf("sign-in did not begin: %d %s", recorder.Code, recorder.Body.String())
+		}
+		assertion := passkey_test_assertion(t, passkey, passkey_test_challenge(t, begun.Ceremony), passkey_test_android, "mochi.example", "u-passkey")
+		assertion["ceremony"] = begun.Ceremony
+		assertion["network"] = token
+		assertion["proof"] = proof
+		body, _ := json.Marshal(assertion)
+		recorder = httptest.NewRecorder()
+		c, _ = gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest("POST", passkey_test_site+"/_/auth/passkey/finish", strings.NewReader(string(body)))
+		web_passkey_login_finish(c)
+		return recorder
+	}
+	holder := func() string {
+		row, _ := users.row("select user from oauth where provider='bluesky' and subject='did:plc:boundpasskey'")
+		return row_string(row, "user")
+	}
+
+	verifier := random_alphanumeric(64)
+	token := network_login_bound_keep("did:plc:boundpasskey", verifier)
+	if w := signin(token, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "has_identity") {
+		t.Fatalf("CONTROL: the passkey sign-in without the proof: %d %s", w.Code, w.Body.String())
+	}
+	if holder() != "" {
+		t.Fatal("THE POINT: the passkey sign-in joined the bound token without its proof")
+	}
+	if w := signin(token, verifier); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "has_identity") {
+		t.Fatalf("CONTROL: the passkey sign-in with the proof: %d %s", w.Code, w.Body.String())
+	}
+	if holder() != "u-passkey" {
+		t.Error("THE POINT: the passkey sign-in did not join the bound token beside its proof")
 	}
 }

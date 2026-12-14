@@ -23,6 +23,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -678,6 +679,10 @@ func linked_exchange(c *gin.Context, data map[string]any) {
 // only now that the app's verifier has proved the app that began the sign-in,
 // and answers {pending, network, token}. The app holds no cookie, so its login
 // carries the token in the body in the cookie's place (network_login_carry).
+// The token is bound to the PKCE challenge the exchange proved: it joins only
+// beside that challenge's verifier, so whoever reads the token alone gains
+// nothing. A browser's pending identity, named by its cookie, has no verifier
+// to be bound to.
 
 const network_login_cookie = "mochi_network"
 const network_login_lifetime = 600
@@ -937,25 +942,30 @@ func network_login_keep(pending map[string]any) string {
 // network_login_exchange keeps the pending identity a native app's sign-in
 // reached, now that the PKCE verifier (checked by the caller) has proved the
 // app that began it, and hands the app the token its login then carries in
-// place of the browser's cookie. Answers {pending, network, token}; no session
-// is made.
-func network_login_exchange(c *gin.Context, pending map[string]any) {
+// place of the browser's cookie. The identity is kept bound to challenge, the
+// one the exchange's verifier proved, and joins only a login carrying that
+// verifier as well (network_login_join). Answers {pending, network, token};
+// no session is made.
+func network_login_exchange(c *gin.Context, pending map[string]any, challenge string) {
 	kind, _ := pending["kind"].(string)
 	subject, _ := pending["subject"].(string)
-	if !linked_signs_in(kind) || subject == "" {
+	if !linked_signs_in(kind) || subject == "" || challenge == "" {
 		respond_error(c, http.StatusInternalServerError, "server_error", "errors.server_error", nil)
 		return
 	}
+	pending["challenge"] = challenge
 	c.JSON(http.StatusOK, gin.H{"pending": true, "network": kind, "token": network_login_keep(pending)})
 }
 
 // network_login_carry holds, for the session the request may establish, the
-// pending identity's token a native app's login sent in its body: the app has
-// no cookie to keep it in (network_login_exchange). Every login completion
-// that establishes a session calls it with its body's network field.
-func network_login_carry(c *gin.Context, token string) {
+// pending identity's token a native app's login sent in its body, and proof,
+// the verifier of the challenge the token is bound to: the app has no cookie
+// to keep them in (network_login_exchange). Every login completion that
+// establishes a session calls it with its body's network and proof fields.
+func network_login_carry(c *gin.Context, token string, proof string) {
 	if token != "" {
 		c.Set("network_login", token)
+		c.Set("network_login_proof", proof)
 	}
 }
 
@@ -977,34 +987,48 @@ func network_login_unset(c *gin.Context) {
 // proved (auth_establish_session): the identity becomes a way to sign in and
 // the account a linked account, and the ceremony is spent. The identity is the
 // one the browser's cookie names, or the one whose token a native app's login
-// carried (network_login_carry); without either nothing happens.
+// carried (network_login_carry), with the proof it carried beside it; without
+// either nothing happens.
 func network_login_apply(c *gin.Context, user *User) {
 	if user == nil {
 		return
 	}
 	if id := web_cookie_get(c, network_login_cookie, ""); id != "" {
 		network_login_unset(c)
-		network_login_join(user, id)
+		network_login_join(user, id, "")
 	}
 	if token := c.GetString("network_login"); token != "" {
-		network_login_join(user, token)
+		network_login_join(user, token, c.GetString("network_login_proof"))
 	}
 }
 
 // network_login_join joins the pending identity id names, if it is still
-// waiting, to user, spending it.
-func network_login_join(user *User, id string) {
-	row, _ := ceremony_take("data", "id=? and type='network_login'", id)
+// waiting, to user, spending it. A native app's, kept bound to the challenge
+// its exchange proved (network_login_exchange), joins only with proof, the
+// challenge's verifier: without it, or with another, nothing happens and the
+// identity waits on for the app that holds it. A browser's cookie carries no
+// proof, so an app's token set as the cookie joins nothing either; a
+// browser's own identity, kept with no challenge, joins by its cookie alone.
+func network_login_join(user *User, id string, proof string) {
+	row, _ := db_open("db/sessions.db").row("select data from ceremonies where id=? and type='network_login' and expires>?", id, now())
 	if row == nil {
 		return
 	}
 	var pending struct {
-		Kind    string         `json:"kind"`
-		Subject string         `json:"subject"`
-		Profile linked_profile `json:"profile"`
-		Data    map[string]any `json:"data"`
+		Kind      string         `json:"kind"`
+		Subject   string         `json:"subject"`
+		Profile   linked_profile `json:"profile"`
+		Data      map[string]any `json:"data"`
+		Challenge string         `json:"challenge"`
 	}
 	if err := json.Unmarshal([]byte(row_string(row, "data")), &pending); err != nil || !linked_kind(pending.Kind) || pending.Subject == "" || pending.Profile.ID == "" || pending.Data == nil {
+		return
+	}
+	if pending.Challenge != "" && subtle.ConstantTimeCompare([]byte(oauth_challenge(proof)), []byte(pending.Challenge)) != 1 {
+		return
+	}
+	// Spent by the login that takes it: of two racing, only one goes on.
+	if taken, _ := ceremony_take("id", "id=? and type='network_login'", id); taken == nil {
 		return
 	}
 	// As the user signed in with the identity, it becomes a way to sign in,

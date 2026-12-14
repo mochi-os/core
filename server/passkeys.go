@@ -412,12 +412,13 @@ func web_passkey_login_finish(c *gin.Context) {
 	var input struct {
 		Ceremony string `json:"ceremony"`
 		Network  string `json:"network"`
+		Proof    string `json:"proof"`
 	}
 	if err := json.Unmarshal(body, &input); err != nil || input.Ceremony == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network)
+	network_login_carry(c, input.Network, input.Proof)
 
 	// Take the ceremony session, used once
 	row, err := ceremony_take("data", "id=? and type='login'", input.Ceremony)

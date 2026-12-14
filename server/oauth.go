@@ -2223,23 +2223,26 @@ func identity_name_or_empty(user *User) string {
 }
 
 // POST /_/auth/oauth/exchange
-// Body: {code, verifier, network}. The app posts the exchange code it received
-// in the deep link, plus the PKCE verifier matching the challenge supplied at
-// /begin, and the token of a pending network identity its sign-in joins, if it
-// holds one. Returns the same JSON shape as /code/verify (session via
+// Body: {code, verifier, network, proof}. The app posts the exchange code it
+// received in the deep link, plus the PKCE verifier matching the challenge
+// supplied at /begin, and the token of a pending network identity its sign-in
+// joins, if it holds one, with proof, the verifier of the challenge that token
+// is bound to. Returns the same JSON shape as /code/verify (session via
 // Set-Cookie + body metadata, or {mfa, partial, remaining} for incomplete
-// logins), or {pending, network, token} for a network identity nobody holds.
+// logins), or {pending, network, token} for a network identity nobody holds,
+// bound to this exchange's challenge (network_login_exchange).
 func web_oauth_exchange(c *gin.Context) {
 	var body struct {
 		Code     string `json:"code"`
 		Verifier string `json:"verifier"`
 		Network  string `json:"network"`
+		Proof    string `json:"proof"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Code == "" || body.Verifier == "" {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, body.Network)
+	network_login_carry(c, body.Network, body.Proof)
 
 	// Single-use: consume the row whether or not the verifier matches, so a
 	// brute-force search of verifiers can't try multiple times.
@@ -2281,7 +2284,7 @@ func web_oauth_exchange(c *gin.Context) {
 		return
 	}
 	if pending, ok := data["pending"].(map[string]any); ok {
-		network_login_exchange(c, pending)
+		network_login_exchange(c, pending, stored_challenge)
 		return
 	}
 

@@ -673,48 +673,31 @@ func TestClientsSuspendedLogout(t *testing.T) {
 		t.Errorf("THE POINT: the devices signed out while suspended lost their keys or were told of: %v %v, %d changes, was %d", keyed("PHONE"), keyed("DESK"), changes(), told)
 	}
 
-	// A sign-in naming DESK lands as the suspension is lifted: the device
-	// is that sign-in's now, and keeps its keys.
-	users.exec("insert into tokens (hash, user, app, created, kind, account, network, device) values (?, ?, '', ?, ?, 'm1', 'matrix', 'DESK')", token_hash("landed"), alice.UID, now(), token_signin)
+	// A sign-in naming DESK lands as the suspension is lifted: the keys of
+	// the session signed out go all the same, since a device's stored keys
+	// never change and the new sign-in could not put up its own beside
+	// them; its next request makes the device again, with none.
+	landed, err := signin_mint(alice, "", "Desk", "matrix", "m1", clients_api_scopes[0], "", "DESK", true, "")
+	if err != nil {
+		t.Fatalf("CONTROL: the sign-in naming DESK: %v", err)
+	}
 	user_activate(alice.UID)
-	for _, name := range []string{"TABLET", "PHONE"} {
+	for _, name := range []string{"TABLET", "PHONE", "DESK"} {
 		if keyed(name) {
 			t.Errorf("THE POINT: %s, signed out while suspended, kept its keys once the suspension was lifted", name)
 		}
 	}
-	if !keyed("DESK") {
-		t.Error("THE POINT: DESK, signed in to again as the suspension was lifted, lost its keys to its earlier sign-out")
+	if changes() != told+3 {
+		t.Errorf("THE POINT: the devices signed out while suspended were told of %d times once it was lifted, want 3", changes()-told)
 	}
-	if changes() != told+2 {
-		t.Errorf("THE POINT: the devices signed out while suspended were told of %d times once it was lifted, want 2", changes()-told)
+	if status, body := clients_request(t, &mautrix.Client{AccessToken: landed.token}, "GET", "/_matrix/client/v3/account/whoami", nil); status != 200 {
+		t.Errorf("CONTROL: the sign-in that landed as the suspension was lifted = %d %v", status, body)
 	}
-	users.exec("delete from tokens where hash=?", token_hash("landed"))
+	if listed, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys=''", address); !listed {
+		t.Error("THE POINT: DESK, signed in to again, does not stand with no keys for its new session to put up")
+	}
+	users.exec("delete from tokens where user=? and device='DESK'", alice.UID)
 
-	// A device a sign-in holds as the suspension is lifted waits for it,
-	// and is that sign-in's once it lands.
-	pane := device("PANE")
-	user_suspend(alice.UID)
-	if status := logout(pane, "logout"); status != 200 {
-		t.Fatalf("CONTROL: the suspended user's sign-out of PANE = %d", status)
-	}
-	release := signin_device_hold(alice.UID, "m1", "PANE")
-	activated := make(chan struct{})
-	go func() {
-		user_activate(alice.UID)
-		close(activated)
-	}()
-	time.Sleep(200 * time.Millisecond)
-	users.exec("insert into tokens (hash, user, app, created, kind, account, network, device) values (?, ?, '', ?, ?, 'm1', 'matrix', 'PANE')", token_hash("pane"), alice.UID, now(), token_signin)
-	release()
-	select {
-	case <-activated:
-	case <-time.After(10 * time.Second):
-		t.Fatal("CONTROL: the activation did not end")
-	}
-	if !keyed("PANE") {
-		t.Error("THE POINT: PANE, held by a sign-in landing as the suspension was lifted, lost its keys to its earlier sign-out")
-	}
-	users.exec("delete from tokens where hash=?", token_hash("pane"))
 	if n := db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'"); n != 0 {
 		t.Errorf("THE POINT: %d devices still wait once the suspension is lifted", n)
 	}

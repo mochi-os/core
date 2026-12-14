@@ -1548,10 +1548,10 @@ func clients_departing(s *clients_session, device string) {
 // who share a room with them as signing out tells them. A device whose
 // account has gone since went with it (clients_forget), and its address may
 // be another account's now, so it is left alone. One whose deletion fails
-// stays recorded, for the next activation. Each device is held
-// (signin_device_hold) under the closure its caller holds, the order a
-// sign-out takes them in, and one a sign-in names again by then is that
-// sign-in's, its keys kept; one whose sign-ins cannot be read stays recorded.
+// stays recorded, for the next activation. A device a sign-in names again
+// by then loses them too: they are the session signed out's, and a device's
+// stored keys never change (keyring_upload), so the new sign-in could never
+// put up its own beside them; its next request makes the device again.
 func clients_departed(user *User) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1568,17 +1568,11 @@ func clients_departed(user *User) {
 		}
 		json.Unmarshal([]byte(row_string(row, "text")), &departed)
 		if h := matrix_hosted_of(user, account_hosted_get(user, departed.Account)); h != nil && h.address == departed.Address && departed.Device != "" {
-			release := signin_device_hold(user.UID, departed.Account, departed.Device)
-			live, err := db_open("db/users.db").exists("select 1 from tokens where user=? and account=? and kind=? and device=?", user.UID, departed.Account, token_signin, departed.Device)
-			if err == nil && !live {
-				err = keyring_delete(h.address, departed.Device)
-				deleted = deleted || err == nil
-			}
-			release()
-			if err != nil {
+			if err := keyring_delete(h.address, departed.Device); err != nil {
 				info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
 				continue
 			}
+			deleted = true
 		}
 		db.exec("delete from settings where key=?", row_string(row, "key"))
 	}

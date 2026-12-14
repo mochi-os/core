@@ -532,7 +532,7 @@ func TestXMPPInvitationNamingGivesUp(t *testing.T) {
 // TestXMPPEmitEnded: a session that has ended takes no more events, rather
 // than holding whatever hands them on for ever.
 func TestXMPPEmitEnded(t *testing.T) {
-	c := &xmpp_client{queue: make(chan []map[string]any, 1), done: make(chan struct{})}
+	c := &xmpp_client{queue: make(chan xmpp_delivery, 1), done: make(chan struct{})}
 	c.emit([]map[string]any{{"kind": "typing"}})
 	close(c.done)
 	returned := make(chan struct{})
@@ -553,7 +553,7 @@ func TestXMPPEmitEnded(t *testing.T) {
 // contact's presence is told as ever, and so is the room's once that while
 // has passed.
 func TestXMPPLeftRoomSetAside(t *testing.T) {
-	c := &xmpp_client{address: jid.MustParse("alice@example.org"), rooms: map[string]string{}, joins: map[string]*xmpp_attempt{}, queue: make(chan []map[string]any, 8), done: make(chan struct{})}
+	c := &xmpp_client{address: jid.MustParse("alice@example.org"), rooms: map[string]string{}, joins: map[string]*xmpp_attempt{}, queue: make(chan xmpp_delivery, 8), done: make(chan struct{})}
 	told := func() int {
 		n := 0
 		for {
@@ -582,7 +582,7 @@ func TestXMPPLeftRoomSetAside(t *testing.T) {
 		t.Errorf("CONTROL: a contact's presence was told %d times", n)
 	}
 	c.lock.Lock()
-	c.left["club@rooms.example.org"] = now() - xmpp_left_seconds
+	c.left["club@rooms.example.org"] = xmpp_departure{at: now() - xmpp_left_seconds}
 	c.lock.Unlock()
 	c.presence(&xmpp_presence{From: "club@rooms.example.org/alice"})
 	if n := told(); n != 1 {

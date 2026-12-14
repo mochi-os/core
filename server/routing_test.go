@@ -890,6 +890,46 @@ func TestXMPPProbesQuiet(t *testing.T) {
 	}
 }
 
+// TestXMPPArrivalOneAtATime: a client coming online again and again while
+// what it should know waits for it to take what it was sent is given it one
+// arrival at a time: carol's server is asked for her presence once for the
+// arrival under way and once more for all those meanwhile, not once for
+// each; and once the arrival ends, the next is given it.
+func TestXMPPArrivalOneAtATime(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	xmpp_roster_save(a, &xmpp_item{address: "carol@remote.test", subscription: "to", listed: true})
+	probes := func() int { return len(remote.heard(`type="probe"`, `to="carol@remote.test"`)) }
+	r := xmpp_resource_new(env.alice, "x1", a.address, mustjid("alice@example.com/phone"))
+	// The client has left as many stanzas unacknowledged as it may.
+	r.lock.Lock()
+	r.available = true
+	r.unacked = make([]xmpp_queued, xmpp_backlog_maximum)
+	r.lock.Unlock()
+	for range 50 {
+		xmpp_arrived(a, r)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := probes(); n != 0 {
+		t.Fatalf("CONTROL: carol asked %d times while the client took nothing", n)
+	}
+	r.lock.Lock()
+	r.unacked = nil
+	r.lock.Unlock()
+	for range 100 {
+		r.drain()
+		time.Sleep(5 * time.Millisecond)
+	}
+	wait(t, "THE POINT: carol asked once more, for the arrivals while one waited", func() bool { return probes() >= 2 })
+	time.Sleep(300 * time.Millisecond)
+	if n := probes(); n != 2 {
+		t.Errorf("THE POINT: fifty arrivals while one waited asked carol %d times, want twice", n)
+	}
+	xmpp_arrived(a, r)
+	wait(t, "THE POINT: an arrival after the last ended asks carol again", func() bool { return probes() == 3 })
+}
+
 // TestXMPPShareInTurn: a hosted XMPP account's showing of the user's
 // presence, changed by an app, is told in turn with the other tellings of
 // the user's presence to XMPP, so the last to run reads what the state came

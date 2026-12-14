@@ -30,7 +30,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1193,9 +1192,13 @@ func xrpc_account_status(c *gin.Context) {
 	if r != nil {
 		head, rev = r.head, r.rev
 	}
+	if err := repository_citations(s.user, s.id); err != nil {
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be read")
+		return
+	}
 	records := count("select count(*) as n from records where account=?")
 	blobs := count("select count(*) as n from blobs where account=?")
-	expected := int64(len(xrpc_referenced(s)))
+	expected := count("select count(distinct blob) as n from citations where account=?")
 	c.JSON(http.StatusOK, map[string]any{
 		"activated":          !atproto_deactivated(s.row),
 		"validDid":           strings.HasPrefix(s.did, "did:plc:"),
@@ -1207,23 +1210,6 @@ func xrpc_account_status(c *gin.Context) {
 		"expectedBlobs":      max(expected, blobs),
 		"importedBlobs":      blobs,
 	})
-}
-
-// xrpc_referenced is every blob the account's records name.
-func xrpc_referenced(s *xrpc_session) map[string]string {
-	db := repository_database(s.user)
-	defer db.close()
-	rows, _ := db.rows("select r.collection, r.rkey, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid where r.account=?", s.id)
-	out := map[string]string{}
-	for _, row := range rows {
-		uri := "at://" + s.did + "/" + row_string(row, "collection") + "/" + row_string(row, "rkey")
-		record, err := atdata.UnmarshalCBOR(repository_bytes(row["data"]))
-		if err != nil {
-			continue
-		}
-		xrpc_blobs_in(xrpc_plain(record), func(id string) { out[id] = uri })
-	}
-	return out
 }
 
 // xrpc_plain is a record read from the repository in the form a client
@@ -1264,36 +1250,26 @@ func xrpc_blobs_in(v any, found func(string)) {
 }
 
 // xrpc_missing_blobs answers the blobs the account's records name that it
-// does not hold, as a client moving it uploads them.
+// does not hold, as a client moving it uploads them, a page at a time in the
+// order of their ids, each with a record naming it.
 func xrpc_missing_blobs(c *gin.Context) {
 	s := xrpc_authorize(c, xrpc_level_none, "")
 	if s == nil {
+		return
+	}
+	if err := repository_citations(s.user, s.id); err != nil {
+		xrpc_fail(c, http.StatusInternalServerError, "InternalError", "The repository could not be read")
 		return
 	}
 	db := repository_database(s.user)
 	defer db.close()
 	blobs := []any{}
 	limit := atproto_limit(c, 500, 1000)
-	cursor := c.Query("cursor")
-	referenced := xrpc_referenced(s)
-	var ids []string
-	for id := range referenced {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
+	rows, _ := db.rows("select c.blob, min(c.path) as path from citations c where c.account=? and c.blob>? and not exists (select 1 from blobs b where b.account=c.account and b.cid=c.blob) group by c.blob order by c.blob limit ?", s.id, c.Query("cursor"), limit)
 	last := ""
-	for _, id := range ids {
-		if cursor != "" && id <= cursor {
-			continue
-		}
-		if held, _ := db.exists("select 1 from blobs where account=? and cid=?", s.id, id); held {
-			continue
-		}
-		blobs = append(blobs, map[string]any{"cid": id, "recordUri": referenced[id]})
-		last = id
-		if len(blobs) == limit {
-			break
-		}
+	for _, row := range rows {
+		last = row_string(row, "blob")
+		blobs = append(blobs, map[string]any{"cid": last, "recordUri": "at://" + s.did + "/" + row_string(row, "path")})
 	}
 	answer := map[string]any{"blobs": blobs}
 	if len(blobs) == limit {

@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	sl "go.starlark.net/starlark"
 )
@@ -80,6 +81,34 @@ func TestQuoteObjectHostMustMatch(t *testing.T) {
 	}
 	if _, err := quote_fetch(context.Background(), alice, "https://evil.example/2"); err == nil {
 		t.Error("a chain of claimed ids was followed past the first")
+	}
+}
+
+// TestQuoteDeadline: mochi.url.quote gives up on a host that does not answer
+// once quote_deadline has passed, answering None, rather than holding its
+// caller for as long as each request's own timeout allows.
+func TestQuoteDeadline(t *testing.T) {
+	alice, _ := create_handles_test_env(t)
+	resolve_test_install(t, nil)
+	saved := quote_deadline
+	quote_deadline = 100 * time.Millisecond
+	t.Cleanup(func() { quote_deadline = saved })
+	resolve_fetch = func(ctx context.Context, address string, accept string) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return []byte(`{"id":"https://slow.example/1","type":"Note","content":"<p>Late</p>"}`), nil
+		}
+	}
+	thread := create_test_thread(alice, create_external_app("app1"))
+	begun := time.Now()
+	value, err := api_url_quote(thread, sl.NewBuiltin("mochi.url.quote", api_url_quote), sl.Tuple{sl.String("https://slow.example/1")}, nil)
+	if err != nil || value != sl.None {
+		t.Errorf("THE POINT: a host that does not answer quotes nothing: %v, %v", value, err)
+	}
+	if took := time.Since(begun); took > 2*time.Second {
+		t.Errorf("THE POINT: the caller held %v by a host that does not answer, past the deadline", took)
 	}
 }
 

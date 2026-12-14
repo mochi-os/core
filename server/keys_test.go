@@ -301,6 +301,75 @@ func TestSignatureSignVerify(t *testing.T) {
 	}
 }
 
+// TestSignatureHostIsTheRequestAuthority: on HTTP/2 a client sends a host
+// field apart from :authority, Go leaves it in the headers, and both forms
+// read the signed host from it before Request.Host, so a GET another server
+// signed for a host of the attacker's verified on a request routed here.
+func TestSignatureHostIsTheRequestAuthority(t *testing.T) {
+	public, private, err := key_generate(key_rsa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key_id := "https://third.example/users/bob#main-key"
+	fetch := func(ctx context.Context, id string, fresh bool) (string, error) {
+		if id == key_id {
+			return public, nil
+		}
+		return "", fmt.Errorf("unknown key")
+	}
+	ctx := context.Background()
+	// arrived is a GET routed here, at mochi.example, carrying the host field
+	// given beside its authority.
+	arrived := func(host string) *http.Request {
+		r := httptest.NewRequest("GET", "https://mochi.example/~abc/featured", nil)
+		r.Host = "mochi.example"
+		if host != "" {
+			r.Header["Host"] = []string{host}
+		}
+		r.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+		return r
+	}
+	cavage := func(r *http.Request, signed string) *http.Request {
+		text := "(request-target): get /~abc/featured\nhost: " + signed + "\ndate: " + r.Header.Get("Date")
+		signature, err := key_sign_rsa(private, []byte(text))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Signature", fmt.Sprintf(`keyId="%s",algorithm="rsa-sha256",headers="(request-target) host date",signature="%s"`, key_id, base64.StdEncoding.EncodeToString(signature)))
+		return r
+	}
+	message := func(r *http.Request, signed string) *http.Request {
+		signature_message_test_sign(r, "sig1", [][2]string{{"@method", "GET"}, {"host", signed}, {"@path", "/~abc/featured"}}, fmt.Sprintf(`;created=%d;keyid="%s"`, time.Now().Unix(), key_id), func(base []byte) []byte {
+			signature, err := key_sign_rsa(private, base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return signature
+		})
+		return r
+	}
+
+	for name, sign := range map[string]func(*http.Request, string) *http.Request{"draft-cavage": cavage, "RFC 9421": message} {
+		if _, err := signature_verify(ctx, sign(arrived("evil.example"), "evil.example"), nil, fetch); err == nil || !strings.Contains(err.Error(), "differs from the request's authority") {
+			t.Errorf("THE POINT: %s: a signature for another host, its Host header beside this authority, was not refused for the header: %v", name, err)
+		}
+		if _, err := signature_verify(ctx, sign(arrived(""), "mochi.example"), nil, fetch); err != nil {
+			t.Errorf("CONTROL: %s: a signature for this authority with no Host header: %v", name, err)
+		}
+		if _, err := signature_verify(ctx, sign(arrived("mochi.example"), "mochi.example"), nil, fetch); err != nil {
+			t.Errorf("CONTROL: %s: a signature for this authority with its Host header: %v", name, err)
+		}
+	}
+
+	// The signed host itself is the authority, whatever the header says.
+	if got := signature_string(arrived("evil.example"), []string{"host"}); got != "host: mochi.example" {
+		t.Errorf("THE POINT: draft-cavage signs the host as %q", got)
+	}
+	if got, err := signature_component(arrived("evil.example"), "host"); err != nil || got != "mochi.example" {
+		t.Errorf("THE POINT: RFC 9421's host component is %q, %v", got, err)
+	}
+}
+
 // signature_message_test_request is a POST of a body to
 // https://remote.example/inbox, with its Content-Digest.
 func signature_message_test_request(body []byte) *http.Request {

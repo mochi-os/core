@@ -1644,7 +1644,7 @@ func TestXMPPBackgroundContainsAPanic(t *testing.T) {
 		return !xmpp_rejoining["x-broken "+room]
 	})
 	xmpp_rooms_return(broken)
-	xmpp_arrived(broken, nil)
+	xmpp_arrived(broken, xmpp_resource_new(nil, broken.id, broken.address, mustjid("broken@example.com/phone")))
 	done := make(chan struct{})
 	go func() {
 		xmpp_running.Wait()

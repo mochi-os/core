@@ -491,8 +491,9 @@ func TestEncryptionMatrixLaterKey(t *testing.T) {
 }
 
 // TestEncryptionMatrixWarning: a message from a device the user distrusted,
-// or from one whose keys are not those the message was sent with, is shown
-// with a warning naming which; one from any other device has none.
+// from one whose keys are not those the message was sent with, or from no
+// device known to be its sender's, is shown with a warning naming which; one
+// from any other device has none.
 func TestEncryptionMatrixWarning(t *testing.T) {
 	_, root, log, room, ad, rd := encryption_pair(t)
 	ctx := context.Background()
@@ -526,8 +527,22 @@ func TestEncryptionMatrixWarning(t *testing.T) {
 	if heard := encryption_heard(t, log, "m1", room, "Mismatched"); heard["warning"] != "mismatched" {
 		t.Errorf("THE POINT: the message from a device whose keys do not match, warned of: %v", heard)
 	}
-	if encryption_warning(id.TrustStateBackup) != "" || encryption_warning(id.TrustStateUnknownDevice) != "" {
-		t.Error("THE POINT: a key from the backup, or an unknown device, warned of")
+	// A session made by no device alice knows of root to have, as one a
+	// homeserver's own device would make under root's name: its device was
+	// looked up once already, so it is not fetched again.
+	encryption_database(ad.user).exec("delete from crypto_device where user_id='@root:example.com' and device_id=?", rd.device)
+	if device, err := ad.machine.CryptoStore.GetDevice(ctx, "@root:example.com", id.DeviceID(rd.device)); err != nil || device != nil {
+		t.Fatalf("CONTROL: root's device gone from alice's: %+v %v", device, err)
+	}
+	encryption_sent(t, root, "m2", map[string]any{"conversation": room, "content": "Unknown"}, "chat|w3")
+	if heard := encryption_heard(t, log, "m1", room, "Unknown"); heard["warning"] != "unknown" {
+		t.Errorf("THE POINT: the message from a device not known to be its sender's, warned of: %v", heard)
+	}
+	if encryption_warning(id.TrustStateForwarded) != "forwarded" {
+		t.Error("THE POINT: a key passed on by a device not known to be its sender's, not warned of")
+	}
+	if encryption_warning(id.TrustStateBackup) != "" || encryption_warning(id.TrustStateCrossSignedTOFU) != "" || encryption_warning(id.TrustStateUnset) != "" {
+		t.Error("THE POINT: a key from the backup, or a device not distrusted, warned of")
 	}
 }
 
@@ -2155,7 +2170,7 @@ func TestEncryptionForget(t *testing.T) {
 	if kept, _ := db.exists("select 1 from backlog where account='m1'"); !kept {
 		t.Fatal("CONTROL: no backlog kept to forget")
 	}
-	if _, err := api_account_remove(linked_thread(alice), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil); err != nil {
+	if _, err := api_account_remove(reauthenticated_thread(linked_thread(alice)), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("m1")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, query := range []string{"select 1 from crypto_megolm_inbound_session where account_id='m1'", "select 1 from crypto_account where account_id='m1'", "select 1 from devices where account='m1'", "select 1 from backlog where account='m1'"} {

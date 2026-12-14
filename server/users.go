@@ -326,8 +326,10 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 		return sl_error(fn, "%v", err)
 	}
 	// A factor the user or the operator has turned off proves nothing for a
-	// step-up either, and is refused before the code is spent.
-	if !user_method_allowed(user, "email") {
+	// step-up either, and is refused before the code is spent: but for the
+	// opener of a tripped account, which completes nothing itself
+	// (auth_tripped_opener).
+	if !user_method_allowed(user, "email") && !auth_tripped_opener(user) {
 		return sl.None, nil
 	}
 
@@ -347,8 +349,9 @@ func api_user_code_verify(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 }
 
 // api_user_session_reauthenticate is mochi.user.session.reauthenticate(token):
-// spend a step-up proof, returning True if valid (and consuming it). The proof
-// is earned through mochi.user.code.verify / totp.verify / passkey.verify.
+// spend a step-up proof, returning True if valid (and consuming it), and mark
+// the request as having passed one (reauthentication_mark). The proof is
+// earned through mochi.user.code.verify / totp.verify / passkey.verify.
 func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "user/sessions/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -361,7 +364,11 @@ func api_user_session_reauthenticate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple
 	if err := sl.UnpackArgs(fn.Name(), args, kwargs, "token", &token); err != nil {
 		return sl_error(fn, "%v", err)
 	}
-	return sl.Bool(reauthentication_consume(user, reauthentication_session(t), token)), nil
+	if !reauthentication_consume(user, reauthentication_session(t), token) {
+		return sl.False, nil
+	}
+	reauthentication_mark(t)
+	return sl.True, nil
 }
 
 // session_hash is the form a session's cookie is stored and named in past the

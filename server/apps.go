@@ -737,6 +737,13 @@ var (
 			{"interests/read", ""},
 			{"interests/write", ""},
 			{"tokens/create", ""},
+			// The step-up withdrawing a forum's community or deleting the
+			// forum asks before its hosted group account goes: which factors
+			// to check, checking each, and spending the proof.
+			{"user/authentication/read", ""},
+			{"user/authentication/sign", ""},
+			{"user/sessions/write", ""},
+			{"user/verification/write", ""},
 		}},
 		{"12NgqPUqEPpSvh3aNCbn1r5wxHRRzTb8mjb3p4LdYFWoXM6qvJG", "Go", []struct{ Permission, Object string }{
 			{"friends/read", ""},

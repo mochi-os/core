@@ -115,7 +115,7 @@ type DB struct {
 }
 
 const (
-	schema_version = 61
+	schema_version = 62
 )
 
 // withdrawals_schema is the current shape of directory.db's withdrawals
@@ -443,6 +443,11 @@ func db_create(names ...string) {
 		directory.exec(tombstones_schema)
 		directory.exec("create index if not exists tombstones_time on tombstones( time )")
 		directory.exec("create index if not exists tombstones_received on tombstones( received, entity, peer )")
+		// A peer's withdrawals counted against its bound (entry_withdrawn).
+		directory.exec("create index if not exists tombstones_peer on tombstones( peer )")
+		// The withdrawals of rows this node never listed, counted against
+		// their bound and given up oldest first (entry_withdrawn).
+		directory.exec("create index if not exists tombstones_unlisted on tombstones( received ) where listed=0")
 		// How far this node has read each peer's sync answers.
 		directory.exec(cursors_schema)
 	}
@@ -634,7 +639,7 @@ var db_user_steps = map[string][]func(*DB) error{
 
 // networks_steps are the per-user networks.db's, named apart for
 // user_upgrade_3, which opens that file.
-var networks_steps = []func(*DB) error{networks_upgrade_1, networks_upgrade_2, networks_upgrade_3, networks_upgrade_4}
+var networks_steps = []func(*DB) error{networks_upgrade_1, networks_upgrade_2, networks_upgrade_3, networks_upgrade_4, networks_upgrade_5}
 
 // user_upgrade_1 lays user.db as it was when it gained a version, and makes
 // once the changes it used to make on every open: the column additions, the
@@ -1203,6 +1208,39 @@ func networks_upgrade_4(db *DB) error {
 	return nil
 }
 
+// networks_upgrade_5 lays the blobs each record of the user's hosted Bluesky
+// repositories names (citations), by the record's path, which the record's
+// writing keeps (repository_index), so that an account's blobs are counted
+// and the missing ones paged without reading its records; and marks each
+// repository whose citations are whole (cited). It fills them from the
+// records held, read one at a time, and marks those repositories; one that
+// comes later without them (moved from user.db by user_upgrade_6, which
+// brings this file to its last step before it moves them, or restored) is
+// filled as it is first asked of (repository_citations).
+func networks_upgrade_5(db *DB) error {
+	for _, statement := range []string{
+		"create table if not exists citations (account text not null, path text not null, blob text not null, primary key (account, path, blob))",
+		"create index if not exists citations_blob on citations(account, blob, path)",
+	} {
+		if err := db.exec_e(statement); err != nil {
+			return err
+		}
+	}
+	found, err := db.exists("select 1 from pragma_table_info('repositories') where name='cited'")
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := db.exec_e("alter table repositories add column cited integer not null default 0"); err != nil {
+			return err
+		}
+	}
+	if err := repository_cite_held(db, ""); err != nil {
+		return err
+	}
+	return db.exec_e("update repositories set cited=1")
+}
+
 // notifications_upgrade_1 lays the per-user notification-delivery dedup (email
 // and web push) as it was when the file gained a version.
 func notifications_upgrade_1(db *DB) error {
@@ -1534,7 +1572,7 @@ func db_app_system(u *User, app *App) *DB {
 }
 
 // db_system_steps are app.db's versioned steps.
-var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4, system_upgrade_5}
+var db_system_steps = []func(*DB) error{system_upgrade_1, system_upgrade_2, system_upgrade_3, system_upgrade_4, system_upgrade_5, system_upgrade_6}
 
 // system_upgrade_4 takes out of an app.db laid by a 0.4.181-0.4.195 core, as
 // a backup exported by one brings it back, what those cores kept to version
@@ -2527,6 +2565,8 @@ func db_upgrade() {
 			db_upgrade_60()
 		case 61:
 			db_upgrade_61()
+		case 62:
+			db_upgrade_62()
 		default:
 			panic(fmt.Sprintf("No upgrade path for schema version %d", next))
 		}
@@ -5509,6 +5549,42 @@ func db_upgrade_61() {
 	}
 	if have, _ := networks.exists("select 1 from pragma_table_info('events') where name='withheld'"); !have {
 		networks.exec("alter table events add column withheld integer not null default 0")
+	}
+}
+
+// db_upgrade_62 gives networks.db's mentions address, the address a received
+// mention's sender sent it from, whose share of the requests strangers cause
+// the fetch of its source is charged to (webmention_check); the mentions held
+// before take an empty address, charged to the host's budget for strangers
+// alone. It indexes directory.db's received withdrawals by peer,
+// tombstones_peer, which entry_withdrawn counts against the peer's bound, and
+// gives each withdrawal listed, 1 where this node listed the row it removed;
+// those held before take 0 and count against the bound on unlisted ones
+// (tombstones_unlisted, directory_unlisted_maximum) until they age out. A
+// networks.db with no mentions, or a directory.db with no withdrawals, has
+// nothing to change there; db_create lays the same for new installs.
+func db_upgrade_62() {
+	networks := db_open("db/networks.db")
+	found, err := networks.exists("select 1 from sqlite_master where type='table' and name='webmentions'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 62: webmentions table lookup: %v", err))
+	}
+	if found {
+		if have, _ := networks.exists("select 1 from pragma_table_info('webmentions') where name='address'"); !have {
+			networks.exec("alter table webmentions add column address text not null default ''")
+		}
+	}
+	directory := db_open("db/directory.db")
+	found, err = directory.exists("select 1 from sqlite_master where type='table' and name='tombstones'")
+	if err != nil {
+		panic(fmt.Sprintf("Schema upgrade 62: tombstones table lookup: %v", err))
+	}
+	if found {
+		directory.exec("create index if not exists tombstones_peer on tombstones( peer )")
+		if have, _ := directory.exists("select 1 from pragma_table_info('tombstones') where name='listed'"); !have {
+			directory.exec("alter table tombstones add column listed integer not null default 0")
+		}
+		directory.exec("create index if not exists tombstones_unlisted on tombstones( received ) where listed=0")
 	}
 }
 

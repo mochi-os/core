@@ -782,7 +782,7 @@ func store_stage(t *testing.T, path string) string {
 // git_receive to ready.
 func store_spool(t *testing.T, staging string, data []byte) *os.File {
 	t.Helper()
-	file, err := git_spool(bytes.NewReader(data), staging, "", 0)
+	file, _, err := git_spool(bytes.NewReader(data), staging, "", 0)
 	if err != nil {
 		t.Fatalf("git_spool: %v", err)
 	}
@@ -1076,7 +1076,7 @@ func store_sliver(t *testing.T) (string, *git.Repository, []byte, plumbing.Hash,
 // pack is not kept; its objects are stored one by one, needing no base.
 func TestPushBasesAreCharged(t *testing.T) {
 	path, repo, data, hash, _ := store_sliver(t)
-	store_push(t, path, data, 1000)
+	store_push(t, path, data, git_entry_cost+1000)
 	if packs := store_packs(t, path); len(packs) != 0 {
 		t.Errorf("THE POINT: a push whose bases do not fit what the account may store was kept as packs %v", packs)
 	}
@@ -1207,12 +1207,13 @@ func store_pair(t *testing.T) []byte {
 
 // A delta's size is known only once it is resolved, and it is charged then:
 // the push of two 1000-byte objects, one a delta of the other, needs 2000
-// bytes of an account's storage, not the 1000 its whole object declares.
+// bytes of an account's storage, not the 1000 its whole object declares, on
+// top of what each entry costs.
 func TestPushDeltaChargedWhenResolved(t *testing.T) {
 	data := store_pair(t)
 	path, _ := repack_test_empty(t)
 	staging := store_stage(t, path)
-	_, err := git_receive(store_spool(t, staging, data), staging, path, 1999)
+	_, err := git_receive(store_spool(t, staging, data), staging, path, 2*git_entry_cost+1999)
 	var refusal *git_refusal
 	if !errors.As(err, &refusal) {
 		t.Errorf("THE POINT: a push of 2000 bytes against a budget of 1999 gave %v, want a refusal", err)
@@ -1220,7 +1221,7 @@ func TestPushDeltaChargedWhenResolved(t *testing.T) {
 
 	// Control: exactly the room it needs.
 	path, _ = repack_test_empty(t)
-	store_push(t, path, data, 2000)
+	store_push(t, path, data, 2*git_entry_cost+2000)
 	if packs := store_packs(t, path); len(packs) != 1 {
 		t.Errorf("a push exactly filling the budget left packs %v, want the one it came in", packs)
 	}

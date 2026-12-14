@@ -716,9 +716,11 @@ func network_login_offered(name string, c *gin.Context) bool {
 // challenge, the mode being "" or "mobile" (web_oauth_begin checks which); the
 // protocol registers or pushes what it must with no user yet, and the browser
 // is sent to the server's consent. A native app is answered the return nonce
-// beside it.
+// beside it. The server or handle is the visitor's choice, with no user
+// signed in, so the protocol's requests are a stranger's (network_stranger),
+// charged to the visitor's address's share.
 func network_login_begin(c *gin.Context, provider *oauth_provider, target string, mode string, scheme string, challenge string, server string, handle string) {
-	ctx, cancel := context.WithTimeout(context.Background(), linked_timeout)
+	ctx, cancel := context.WithTimeout(network_stranger(context.Background(), rate_limit_client_ip(c)), linked_timeout)
 	defer cancel()
 	state, st := oauth_ceremony_prepare(c, provider.name, "", target, mode, scheme, challenge, "")
 	var err error

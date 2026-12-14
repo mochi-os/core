@@ -359,6 +359,131 @@ func TestBlobGetReadsNoWholeFile(t *testing.T) {
 	}
 }
 
+// read_copy is a delta's copy of size bytes from offset of its base, as git
+// writes it: only the bytes of each that are not zero, a size of 0x10000
+// written as none.
+func read_copy(offset, size uint32) []byte {
+	command := byte(0x80)
+	var operands []byte
+	for i := range 4 {
+		if b := byte(offset >> (8 * i)); b != 0 {
+			command |= 1 << i
+			operands = append(operands, b)
+		}
+	}
+	if size != 0x10000 {
+		for i := range 3 {
+			if b := byte(size >> (8 * i)); b != 0 {
+				command |= 0x10 << i
+				operands = append(operands, b)
+			}
+		}
+	}
+	return append([]byte{command}, operands...)
+}
+
+// TestBlobReadsADeltaThroughItsBase is #88: a file over git_held_maximum that
+// a pushed pack holds as a delta was read by go-git's stream, which went back
+// to the start of its base at every copy from before where the last ended,
+// holding the base whole meanwhile: a delta of one-byte copies alternating
+// between the two ends of its base cost a core minutes for blob.get's 8 KB and
+// hours for the file. It is read with its base in a temporary file, at the
+// offsets each copy names, and the read stops when its call does.
+func TestBlobReadsADeltaThroughItsBase(t *testing.T) {
+	id, owner, repo, thread := read_env(t, "patched")
+	base := make([]byte, 2<<20)
+	base[0], base[len(base)-1] = 'a', 'z'
+	result := append([]byte("hello"), base[1:1+0x10000]...)
+	instructions := append([]byte{5}, "hello"...)
+	instructions = append(instructions, read_copy(1, 0x10000)...)
+	for len(result) < 3<<19 {
+		result = append(result, 'z', 'a')
+		instructions = append(instructions, read_copy(uint32(len(base)-1), 1)...)
+		instructions = append(instructions, read_copy(0, 1)...)
+	}
+	delta := append(append(push_delta_size(uint64(len(base))), push_delta_size(uint64(len(result)))...), instructions...)
+	store_push(t, git_repo_path(owner, test_app, id), push_delta_pack(t, base, delta), 0)
+
+	// A tree naming the delta's result, which is stored nowhere else.
+	hash := plumbing.ComputeHash(plumbing.BlobObject, result)
+	tree := repo.Storer.NewEncodedObject()
+	if err := (&object.Tree{Entries: []object.TreeEntry{{Name: "large.bin", Mode: filemode.Regular, Hash: hash}}}).Encode(tree); err != nil {
+		t.Fatalf("encode tree: %v", err)
+	}
+	root, err := repo.Storer.SetEncodedObject(tree)
+	if err != nil {
+		t.Fatalf("store tree: %v", err)
+	}
+	read_branch(t, repo, "main", read_commit(t, repo, nil, root, "delta"))
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	value, err := read_call(t, thread, api_git_blob_get, sl.String(id), sl.String("main"), sl.String("large.bin"))
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatalf("blob.get: %v", err)
+	}
+	if got := read_dict(t, value); got["size"] != len(result) {
+		t.Fatalf("blob.get answered %v", got)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(len(base)/2) {
+		t.Fatalf("THE POINT: blob.get of a %d byte file stored as a delta onto a %d byte base allocated %d bytes: the base was held whole", len(result), len(base), allocated)
+	}
+
+	// The call's end ends the read.
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	thread.SetLocal("context", ended)
+	if _, err := read_call(t, thread, api_git_blob_content, sl.String(id), sl.String("main"), sl.String("large.bin")); err == nil {
+		t.Error("THE POINT: blob.content of a delta-stored file read on past the end of its call")
+	}
+	thread.SetLocal("context", context.Background())
+
+	// Read whole, it is the delta's result.
+	value, err = read_call(t, thread, api_git_blob_content, sl.String(id), sl.String("main"), sl.String("large.bin"))
+	if err != nil {
+		t.Fatalf("blob.content: %v", err)
+	}
+	if content, _ := sl.AsString(value); content != string(result) {
+		t.Errorf("a delta-stored file read back %d bytes that are not its %d", len(content), len(result))
+	}
+
+	// A kept store reads its packs' entries once, however many of its
+	// objects are read, and a loose object, which is whole, goes to go-git.
+	loose := read_blob(t, repo, make([]byte, 2<<20))
+	store := git_kept(git_repo_path(owner, test_app, id))
+	read := func(hash plumbing.Hash) plumbing.EncodedObject {
+		t.Helper()
+		object, err := store.EncodedObject(plumbing.BlobObject, hash)
+		if err != nil {
+			t.Fatalf("lookup of %s: %v", hash, err)
+		}
+		reader, err := object.Reader()
+		if err != nil {
+			t.Fatalf("reader of %s: %v", hash, err)
+		}
+		io.Copy(io.Discard, reader)
+		reader.Close()
+		return object
+	}
+	if _, patched := read(loose).(*git_patched); patched {
+		t.Error("a loose object over git_held_maximum was read through the packs")
+	}
+	if _, patched := read(hash).(*git_patched); !patched {
+		t.Fatal("CONTROL: the delta-stored object was not read through the packs")
+	}
+	first := store.stored
+	read(hash)
+	if first == nil || store.stored != first {
+		t.Error("a kept store read its packs' entries again for a second object")
+	}
+	store.Close()
+	if store.stored != nil {
+		t.Error("closing a kept store left its packs' entries open")
+	}
+}
+
 // read_short is a writer with room for so many bytes, failing the write that
 // would take it past them: a disk filling, a peer gone.
 type read_short struct {
@@ -495,6 +620,174 @@ func TestTreeWalksReportAnUnreadableDirectory(t *testing.T) {
 	}
 	if !action.broken.Load() {
 		t.Error("THE POINT: an archive over HTTP that failed part way left its response to end as though whole")
+	}
+}
+
+// read_archive_env is a repository holding one file on main, the cache in a
+// directory of the test's own, and anyone allowed to read it. It answers the
+// repository, its owner, the file's blob and a thread calling as the owner.
+func read_archive_env(t *testing.T, label string) (string, *User, plumbing.Hash, *sl.Thread) {
+	t.Helper()
+	saved := cache_dir
+	cache_dir = t.TempDir()
+	t.Cleanup(func() { cache_dir = saved })
+	id, owner, repo, thread := read_env(t, label)
+	blob := read_blob(t, repo, []byte("archived content\n"))
+	tree := repo.Storer.NewEncodedObject()
+	if err := (&object.Tree{Entries: []object.TreeEntry{{Name: "file.txt", Mode: filemode.Regular, Hash: blob}}}).Encode(tree); err != nil {
+		t.Fatalf("encode tree: %v", err)
+	}
+	root, err := repo.Storer.SetEncodedObject(tree)
+	if err != nil {
+		t.Fatalf("store tree: %v", err)
+	}
+	read_branch(t, repo, "main", read_commit(t, repo, nil, root, "archived"))
+	db := db_app_system(owner, test_app)
+	defer db.close()
+	db.exec("insert into access ( subject, resource, operation, grant, granter, created ) values ( '*', ?, 'read', 1, ?, ? )", "repository/"+id, read_identity, now())
+	return id, owner, blob, thread
+}
+
+// read_archive asks for main's zip archive over HTTP on thread, from address,
+// and answers the bytes served.
+func read_archive(t *testing.T, thread *sl.Thread, id, address string) ([]byte, error) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest("GET", "/repositories/archive", nil)
+	c.Request.RemoteAddr = address + ":4000"
+	thread.SetLocal("action", &Action{web: c})
+	_, err := read_call(t, thread, api_git_archive, sl.String(id), sl.String("main"), sl.String("zip"))
+	return recorder.Body.Bytes(), err
+}
+
+// TestArchiveIsKept is #454 and #455: every request built a whole archive
+// afresh, so the app metered them, by a clock a signed-out visitor or a peer's
+// new identity could hold or step around. An archive built is kept by its
+// commit, format and prefix, and a request for it again reads what was kept.
+func TestArchiveIsKept(t *testing.T) {
+	id, owner, blob, thread := read_archive_env(t, "kept")
+	first, err := read_archive(t, thread, id, "192.0.2.1")
+	if err != nil || len(first) == 0 {
+		t.Fatalf("CONTROL: the first archive answered %d bytes, %v", len(first), err)
+	}
+	// Built again, the archive would fail: its file is gone.
+	name := blob.String()
+	if err := os.Remove(filepath.Join(git_repo_path(owner, test_app, id), "objects", name[:2], name[2:])); err != nil {
+		t.Fatalf("removing the file's blob: %v", err)
+	}
+	second, err := read_archive(t, thread, id, "192.0.2.1")
+	if err != nil || !bytes.Equal(first, second) {
+		t.Errorf("THE POINT: the archive asked for again was built again (%d bytes, %v), not read from what was kept", len(second), err)
+	}
+}
+
+// TestArchiveBuildsWaitForASlot is #455: nothing bounded how many archives
+// were built at once, each compressing a whole tree. A build waits for one of
+// git_archive_builds' slots, for as long as its call lasts.
+func TestArchiveBuildsWaitForASlot(t *testing.T) {
+	id, _, _, thread := read_archive_env(t, "slots")
+	saved := git_archive_builds
+	git_archive_builds = make(chan struct{}, 1)
+	t.Cleanup(func() { git_archive_builds = saved })
+	git_archive_builds <- struct{}{}
+
+	ending, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	thread.SetLocal("context", ending)
+	if served, err := read_archive(t, thread, id, "192.0.2.1"); err == nil || len(served) != 0 {
+		t.Errorf("THE POINT: an archive was built with every slot held (%d bytes, %v)", len(served), err)
+	}
+	<-git_archive_builds
+	thread.SetLocal("context", context.Background())
+	if served, err := read_archive(t, thread, id, "192.0.2.1"); err != nil || len(served) == 0 {
+		t.Errorf("CONTROL: with a slot free the archive answered %d bytes, %v", len(served), err)
+	}
+}
+
+// TestArchiveBuiltOnceAtATime is #455: a request for an archive being built
+// waits for that build and is served what it kept, rather than building it
+// beside it.
+func TestArchiveBuiltOnceAtATime(t *testing.T) {
+	id, owner, _, thread := read_archive_env(t, "once")
+	tip, err := git_open(owner, test_app, id)
+	if err != nil {
+		t.Fatalf("git_open: %v", err)
+	}
+	hash := read_resolve(t, tip, "main")
+	git_close(tip.Storer)
+	path := git_archive_path(owner, test_app, id, *hash, "zip", "")
+	building := make(chan struct{})
+	git_archive_lock.Lock()
+	git_archive_building[path] = building
+	git_archive_lock.Unlock()
+
+	type answer struct {
+		served []byte
+		err    error
+	}
+	answered := make(chan answer, 1)
+	go func() {
+		served, err := read_archive(t, thread, id, "192.0.2.1")
+		answered <- answer{served, err}
+	}()
+	select {
+	case got := <-answered:
+		t.Fatalf("THE POINT: a request for an archive being built was answered beside the build (%d bytes, %v)", len(got.served), got.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("as the build kept it"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git_archive_lock.Lock()
+	delete(git_archive_building, path)
+	git_archive_lock.Unlock()
+	close(building)
+	select {
+	case got := <-answered:
+		if got.err != nil || string(got.served) != "as the build kept it" {
+			t.Errorf("THE POINT: the waiting request was served %q, %v, not what the build kept", got.served, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting request was not answered once the build ended")
+	}
+}
+
+// TestArchiveSignedOutMeteredByAddress is #454: the repositories app metered
+// every signed-out caller of a repository on one clock, since an app is not
+// told a caller's address, so one request every ten seconds kept every other
+// signed-out visitor from downloading. Core meters them by address.
+func TestArchiveSignedOutMeteredByAddress(t *testing.T) {
+	id, owner, _, _ := read_archive_env(t, "address")
+	anonymous := &sl.Thread{}
+	anonymous.SetLocal("app", test_app)
+	anonymous.SetLocal("owner", owner)
+	signed := &sl.Thread{}
+	signed.SetLocal("app", test_app)
+	signed.SetLocal("owner", owner)
+	signed.SetLocal("user", owner)
+	for _, address := range []string{"192.0.2.7", "192.0.2.8"} {
+		rate_limit_git_archive.reset(address)
+		t.Cleanup(func() { rate_limit_git_archive.reset(address) })
+	}
+
+	for i := range rate_limit_git_archive.limit {
+		if _, err := read_archive(t, anonymous, id, "192.0.2.7"); err != nil {
+			t.Fatalf("CONTROL: signed-out request %d from one address was refused: %v", i+1, err)
+		}
+	}
+	var limited *RateLimitError
+	if _, err := read_archive(t, anonymous, id, "192.0.2.7"); !errors.As(err, &limited) {
+		t.Errorf("THE POINT: signed-out request %d a minute from one address gave %v, want it limited", rate_limit_git_archive.limit+1, err)
+	}
+	if _, err := read_archive(t, anonymous, id, "192.0.2.8"); err != nil {
+		t.Errorf("THE POINT: a signed-out caller at another address was refused: %v", err)
+	}
+	if _, err := read_archive(t, signed, id, "192.0.2.7"); err != nil {
+		t.Errorf("a signed-in caller at a limited address was refused: %v", err)
 	}
 }
 

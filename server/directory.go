@@ -68,8 +68,17 @@ const (
 	// rows for many peers would multiply every sender's queue.
 	entry_peers_maximum = 4
 	// directory_peer_rows_maximum bounds the rows naming one peer, which only
-	// that peer can bring (directory_publish_event, directory_push_event).
+	// that peer can bring (directory_publish_event, directory_push_event), and
+	// the withdrawals of one peer kept, which only its host key signs
+	// (entry_withdrawn).
 	directory_peer_rows_maximum = 100000
+	// directory_unlisted_maximum bounds the withdrawals kept, from all peers
+	// together, of rows this node never listed (tombstones.listed 0). A host
+	// key costs nothing to make, so the bound per peer alone would let one
+	// sender fill directory.db under many keys; past this one the oldest such
+	// withdrawal gives way (entry_withdrawn). A withdrawal of a row this node
+	// listed is kept whatever this count, bounded by the rows themselves.
+	directory_unlisted_maximum = 100000
 	// directory_data_maximum bounds a row's data in bytes. Apps keep a short
 	// description there; a public entity whose data is longer is listed with
 	// it cut (directory_data).
@@ -82,9 +91,10 @@ const (
 // tombstones_schema is the current shape of directory.db's tombstones: the
 // withdrawals this node received, each kept for directory_retention so a copy
 // of the row it withdrew is refused (entry_store) and served by sync to nodes
-// that missed it. Shared by db_create and the tests; a released step lays its
-// own copy.
-const tombstones_schema = "create table if not exists tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, received integer not null default 0, primary key ( entity, peer ) )"
+// that missed it. Listed is 1 where this node listed the row the withdrawal
+// removed (directory_unlisted_maximum). Shared by db_create and the tests; a
+// released step lays its own copy.
+const tombstones_schema = "create table if not exists tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, received integer not null default 0, listed integer not null default 0, primary key ( entity, peer ) )"
 
 // entries_schema is the current shape of directory.db's entries, shared by
 // db_create and the tests as withdrawals_schema is.
@@ -291,8 +301,11 @@ func entry_keep(en *Entry, source string, first int64) bool {
 // later, and keeps the withdrawal for directory_retention so a copy of the row
 // is refused (entry_store) and a sync serves it on. A time further ahead than a
 // row may be (entry_seen_ahead) is refused as such a row is: kept, it would
-// outlive the sweep and refuse the host's rows long after. Reports whether the
-// withdrawal was applied.
+// outlive the sweep and refuse the host's rows long after. A peer's withdrawals
+// are kept up to directory_peer_rows_maximum, as its rows are: its host key
+// signs one for any entity id, held here or not, so one past the bound for an
+// entity it holds none for is refused, and the row it names stays to the
+// sweep. Reports whether the withdrawal was applied.
 func entry_withdrawn(entity, peer string, when int64, attestation string, source string) bool {
 	if !valid(entity, "entity") || !valid(peer, "peer") || when <= 0 || attestation == "" || len(attestation) > entry_signature_maximum {
 		return false
@@ -313,13 +326,38 @@ func entry_withdrawn(entity, peer string, when int64, attestation string, source
 		return false
 	}
 	db := db_open("db/directory.db")
+	held, err := db.exists("select 1 from tombstones where entity=? and peer=?", entity, peer)
+	if err != nil {
+		info("Directory unable to read the withdrawals of %q: %v", entity, err)
+		return false
+	}
+	if !held && db.integer("select count(*) from tombstones where peer=?", peer) >= directory_peer_rows_maximum {
+		debug("Directory dropping delete from %s for %q: peer %q already holds %d withdrawals", source, entity, peer, directory_peer_rows_maximum)
+		return false
+	}
+	listed, err := db.exists("select 1 from entries where entity=? and peer=? and seen<=?", entity, peer, when)
+	if err != nil {
+		info("Directory unable to read the row withdrawn for %q by %q: %v", entity, peer, err)
+		return false
+	}
+	// A withdrawal of a row never listed here gives way to newer ones past
+	// directory_unlisted_maximum: the oldest one goes, counted no further than
+	// the bound (tombstones_unlisted).
+	if !held && !listed {
+		if full, _ := db.exists("select 1 from tombstones where listed=0 order by received limit 1 offset ?", directory_unlisted_maximum-1); full {
+			if err := db.exec_e("delete from tombstones where rowid=(select rowid from tombstones where listed=0 order by received limit 1)"); err != nil {
+				info("Directory unable to give up the oldest unlisted withdrawal: %v", err)
+				return false
+			}
+		}
+	}
 	if err := db.exec_e("delete from entries where entity=? and peer=? and seen<=?", entity, peer, when); err != nil {
 		info("Directory unable to remove the row withdrawn for %q by %q: %v", entity, peer, err)
 		return true
 	}
 	// Received is stamped as a row's is (entry_received), and again whenever a
 	// later withdrawal replaces the time, so a sync serves the change on.
-	if err := db.exec_e("insert into tombstones (entity, peer, time, attestation, received) values (?, ?, ?, ?, "+entry_received("tombstones")+") on conflict (entity, peer) do update set time=excluded.time, attestation=excluded.attestation, received=excluded.received where excluded.time>tombstones.time", entity, peer, when, attestation, now()); err != nil {
+	if err := db.exec_e("insert into tombstones (entity, peer, time, attestation, received, listed) values (?, ?, ?, ?, "+entry_received("tombstones")+", ?) on conflict (entity, peer) do update set time=excluded.time, attestation=excluded.attestation, received=excluded.received, listed=max(tombstones.listed, excluded.listed) where excluded.time>tombstones.time", entity, peer, when, attestation, now(), listed); err != nil {
 		info("Directory unable to keep the withdrawal of %q by %q: %v", entity, peer, err)
 	}
 	debug("Directory removed row entity=%q peer=%q (withdrawal from %s)", entity, peer, source)
@@ -1149,7 +1187,16 @@ func directory_publish_event(e *Event) {
 // row. Only rows naming the signing peer can be affected, so the worst any
 // sender can do is withdraw its own listings.
 func directory_delete_event(e *Event) {
-	entry_withdrawn(e.get("entity", ""), e.get("peer", ""), atoi(e.get("time", ""), 0), e.get("attestation", ""), "delete")
+	// A host floods only its own withdrawals (directory_withdraw), so one is
+	// taken only from the peer it names, as a row is (directory_publish_event):
+	// no one else floods a host's withdrawals as their own, and a direct
+	// message, which carries no originator, is taken from no one.
+	peer := e.get("peer", "")
+	if peer != e.origin {
+		debug("Directory dropping delete of %q naming peer %q from originator %q", e.get("entity", ""), peer, e.origin)
+		return
+	}
+	entry_withdrawn(e.get("entity", ""), peer, atoi(e.get("time", ""), 0), e.get("attestation", ""), "delete")
 }
 
 // Reply to a directory request if we hold the requested public entity, once

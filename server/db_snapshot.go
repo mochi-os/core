@@ -272,7 +272,21 @@ func database_sql_bare(text string) string {
 // corruption. A malformed DB makes quick_check itself error; that error text is
 // the verdict, so it maps to ran=true.
 func db_quick_check(path string) (result string, ran bool) {
-	d, err := sql.Open("sqlite3", db_source_read(path)+"&_pragma=busy_timeout(5000)")
+	return db_quick_check_source(db_source_read(path) + "&_pragma=busy_timeout(5000)")
+}
+
+// db_quick_check_foreign is db_quick_check for a database from outside the
+// server (a restore bundle's), run so that nothing its schema wrote executes:
+// no CHECK constraint is evaluated on its rows (a read-only open does not
+// parse them either), and no function its schema names runs unless SQLite
+// holds it harmless.
+func db_quick_check_foreign(path string) (result string, ran bool) {
+	return db_quick_check_source(db_source_read(path) + "&_pragma=busy_timeout(5000)&_pragma=ignore_check_constraints(1)&_pragma=trusted_schema(0)")
+}
+
+// db_quick_check_source is db_quick_check over the database source names.
+func db_quick_check_source(source string) (result string, ran bool) {
+	d, err := sql.Open("sqlite3", source)
 	if err != nil {
 		return "", false
 	}
@@ -286,14 +300,6 @@ func db_quick_check(path string) (result string, ran bool) {
 		return "", false
 	}
 	return r, true
-}
-
-// snapshot_integrity_ok reports whether the database at path is provably clean;
-// it gates a fetched bootstrap snapshot before landing. A check that could not
-// run counts as not-ok: an unverifiable snapshot must not be landed.
-func snapshot_integrity_ok(path string) bool {
-	result, ran := db_quick_check(path)
-	return ran && result == "ok"
 }
 
 // snapshot_copy_db copies source to destination using SQLite's online

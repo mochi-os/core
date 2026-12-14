@@ -784,7 +784,13 @@ var url_transport = &http.Transport{
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: 1 * time.Second,
+	// A response's headers are read whole before the body's own limits
+	// apply; Go's default lets the far side send 10 MiB of them.
+	MaxResponseHeaderBytes: url_header_maximum,
 }
+
+// url_header_maximum bounds the response headers url_transport reads.
+const url_header_maximum = 64 << 10
 
 // url_timeout_maximum caps an app-supplied request timeout. A Starlark call is
 // already bounded by the compute timeout through the context below, so this

@@ -826,7 +826,9 @@ func client_document_keep(cl *signin_client) {
 }
 
 // client_fetch reads an AT Protocol client's document from the URL that is
-// its id: the redirects, the name, how it authenticates and its keys.
+// its id: the redirects, the name, how it authenticates and its keys. The id
+// is the caller's choice, anyone's, so the fetch is a stranger's request
+// (network_stranger), charged to the caller's address's share.
 func client_fetch(c *gin.Context, id string) (*signin_client, error) {
 	u, err := url.Parse(id)
 	if err != nil || u.Scheme+"://" != network_scheme || u.Host == "" || u.Fragment != "" || u.RawQuery != "" {
@@ -835,7 +837,7 @@ func client_fetch(c *gin.Context, id string) (*signin_client, error) {
 	if cached := client_document_cached(id); cached != nil {
 		return cached, nil
 	}
-	request, err := http.NewRequestWithContext(c.Request.Context(), "GET", id, nil)
+	request, err := http.NewRequestWithContext(network_stranger(c.Request.Context(), rate_limit_client_ip(c)), "GET", id, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,7 +1010,8 @@ func client_assertion_check(c *gin.Context, cl *signin_client, assertion string)
 	return nil
 }
 
-// client_keys reads a client's JWK set, from its document or where it names.
+// client_keys reads a client's JWK set, from its document or where it names,
+// a stranger's request as the document's fetch is (client_fetch).
 func client_keys(c *gin.Context, cl *signin_client) ([]map[string]any, error) {
 	var set struct {
 		Keys []map[string]any `json:"keys"`
@@ -1016,7 +1019,7 @@ func client_keys(c *gin.Context, cl *signin_client) ([]map[string]any, error) {
 	if cl.Keys != nil {
 		json.Unmarshal([]byte(json_encode(cl.Keys)), &set)
 	} else if cl.KeysURL != "" {
-		request, err := http.NewRequestWithContext(c.Request.Context(), "GET", cl.KeysURL, nil)
+		request, err := http.NewRequestWithContext(network_stranger(c.Request.Context(), rate_limit_client_ip(c)), "GET", cl.KeysURL, nil)
 		if err != nil {
 			return nil, err
 		}

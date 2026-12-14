@@ -109,6 +109,11 @@ type xmpp_resource struct {
 	expiry     *time.Timer
 	inactive   bool
 	held       []xmpp_held
+	// arriving records that what a client coming online should know is being
+	// given it (xmpp_arrived), and again that it came online once more
+	// meanwhile, so the giving goes round once more rather than beside it.
+	arriving bool
+	again    bool
 }
 
 // An xmpp_queued is text waiting for a client: a stanza, which stream

@@ -2216,10 +2216,30 @@ func restore_handles(uid string, bundle string) {
 // counts, so the entry cap is what bounds those.
 const restore_entries_maximum = 100_000
 
+// restore_metadata_maximum bounds each metadata file at a bundle's root (its
+// *.json and *.age), which restore reads whole into memory (restore_read_json,
+// restore_decrypt): an export's are kilobytes. The manifest names every file
+// in the bundle, up to restore_entries_maximum of them, so it has
+// restore_manifest_maximum, room for over 300 bytes a file.
+const (
+	restore_metadata_maximum int64 = 8 << 20
+	restore_manifest_maximum int64 = 32 << 20
+)
+
+// restore_metadata_limit is the most a metadata file at a bundle's root,
+// named name, may hold.
+func restore_metadata_limit(name string) int64 {
+	if name == "manifest.json" {
+		return restore_manifest_maximum
+	}
+	return restore_metadata_maximum
+}
+
 // restore_unzip extracts zip_path into dest and returns the bundle root
 // (the single top-level directory inside the archive). Guards against path
 // traversal in entry names and against decompression-bomb exhaustion (total
-// decompressed bytes capped at maximum_bytes, entry count at restore_entries_maximum).
+// decompressed bytes capped at maximum_bytes, entry count at restore_entries_maximum,
+// each metadata file at restore_metadata_limit).
 func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
 	r, err := zip.OpenReader(zip_path)
 	if err != nil {
@@ -2265,11 +2285,24 @@ func restore_unzip(zip_path, dest string, maximum_bytes int64) (string, error) {
 		// Cap each copy at the remaining budget (+1 to detect overflow): a
 		// zip-bomb declaring a small compressed size can still decompress to
 		// petabytes, so bound the running total rather than trust the header.
-		n, copy_error := io.Copy(out, io.LimitReader(in, maximum_bytes-total+1))
+		// A metadata file at a root is read whole later, so it is held to its
+		// own maximum here and never written past it.
+		budget := maximum_bytes - total
+		relative, _ := filepath.Rel(dest, target)
+		parts := strings.Split(filepath.ToSlash(relative), "/")
+		metadata := int64(-1)
+		if extension := strings.ToLower(filepath.Ext(target)); len(parts) == 2 && (extension == ".json" || extension == ".age") {
+			metadata = restore_metadata_limit(parts[1])
+			budget = min(budget, metadata)
+		}
+		n, copy_error := io.Copy(out, io.LimitReader(in, budget+1))
 		in.Close()
 		out.Close()
 		if copy_error != nil {
 			return "", copy_error
+		}
+		if metadata >= 0 && n > metadata {
+			return "", fmt.Errorf("bundle's %s exceeds %d bytes", f.Name, metadata)
 		}
 		total += n
 		if total > maximum_bytes {
@@ -2305,7 +2338,14 @@ func restore_decrypt(path, passphrase string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(reader)
+	plain, err := io.ReadAll(io.LimitReader(reader, restore_metadata_maximum+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(plain)) > restore_metadata_maximum {
+		return nil, fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), restore_metadata_maximum)
+	}
+	return plain, nil
 }
 
 // restore_decrypt_keys decrypts keys.age with the passphrase and returns
@@ -2560,8 +2600,8 @@ func restore_schema_guard(bundle string) (string, error) {
 }
 
 // restore_integrity_guard returns the name of the first database in the bundle
-// that fails quick_check or holds a schema object beyond tables and indexes
-// (database_schema_plain), or "". The manifest file-hash is self-attested, so
+// that holds a schema object beyond tables and indexes (database_schema_plain)
+// or fails quick_check (restore_database_refused), or "". The manifest file-hash is self-attested, so
 // it cannot prove a DB is sound. A database is any *.db, or any file that is
 // SQLite by its header, where databases live (database_user_directory: the
 // bundle's root, an app's directory, an app's db/); a file anywhere else is a
@@ -2590,11 +2630,7 @@ func restore_integrity_guard(bundle string) (string, error) {
 		if filepath.Ext(d.Name()) != ".db" && !database_magic(path) {
 			return nil
 		}
-		if !snapshot_integrity_ok(path) {
-			bad = d.Name()
-			return io.EOF
-		}
-		if err := database_schema_plain(path); err != nil {
+		if err := restore_database_refused(path); err != nil {
 			warn("Restore refusing %s: %v", d.Name(), err)
 			bad = d.Name()
 			return io.EOF
@@ -2605,6 +2641,21 @@ func restore_integrity_guard(bundle string) (string, error) {
 		err = nil
 	}
 	return bad, err
+}
+
+// restore_database_refused answers why restore_integrity_guard refuses one
+// bundled database, or nil. The schema is judged first, from its SQL text
+// (database_schema_plain); only a file it passed is quick-checked, which reads
+// every row and would compute whatever the schema has it compute, and then
+// as a file from outside (db_quick_check_foreign).
+func restore_database_refused(path string) error {
+	if err := database_schema_plain(path); err != nil {
+		return err
+	}
+	if result, ran := db_quick_check_foreign(path); !ran || result != "ok" {
+		return fmt.Errorf("quick_check failed: %q", result)
+	}
+	return nil
 }
 
 // A restore_column is a column of a table restore_shape holds a restored
@@ -2746,10 +2797,21 @@ func restore_db_version(path string) (int, error) {
 	return version, nil
 }
 
+// restore_read_json decodes a metadata file at a bundle's root into value. It
+// is read whole, so one past its restore_metadata_limit is refused unread.
 func restore_read_json(path string, value any) error {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return err
+	}
+	defer file.Close()
+	maximum := restore_metadata_limit(filepath.Base(path))
+	data, err := io.ReadAll(io.LimitReader(file, maximum+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maximum {
+		return fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), maximum)
 	}
 	return json.Unmarshal(data, value)
 }

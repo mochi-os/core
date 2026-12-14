@@ -800,6 +800,58 @@ func TestOauthBeginTreatsAnUnknownModeAsWebLogin(t *testing.T) {
 	}
 }
 
+// TestOauthBeginChargesTheSignInLimit: a begin's success stores a ceremony
+// for anyone who asks, so the sign-in limit kept no count of them once it gave
+// back every success; and the row kept the target and the address as sent, a
+// megabyte each.
+func TestOauthBeginChargesTheSignInLimit(t *testing.T) {
+	oauth_binding_setup(t)
+	gin.SetMode(gin.TestMode)
+	saved := rate_limit_login
+	rate_limit_login = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 3, window: 300}
+	t.Cleanup(func() { rate_limit_login = saved })
+	router := gin.New()
+	web_system_routes(router)
+	begin := func() int {
+		request := httptest.NewRequest("POST", "/_/auth/oauth/github/begin", strings.NewReader(`{}`))
+		request.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, request)
+		return w.Code
+	}
+	for i := 0; i < 3; i++ {
+		if code := begin(); code != http.StatusOK {
+			t.Fatalf("CONTROL: begin %d within the limit: %d", i, code)
+		}
+	}
+	if code := begin(); code != http.StatusTooManyRequests {
+		t.Errorf("THE POINT: begins past the sign-in limit were not refused: %d", code)
+	}
+
+	db_open("db/sessions.db").exec("delete from ceremonies")
+	for _, c := range []struct {
+		name    string
+		target  string
+		email   string
+		refused bool
+	}{
+		{"a target and an address at their maximums", "/" + strings.Repeat("a", oauth_target_maximum-1), strings.Repeat("a", oauth_email_maximum-len("@example.com")) + "@example.com", false},
+		{"a target past its maximum", "/" + strings.Repeat("a", oauth_target_maximum), "", true},
+		{"an address past its maximum", "", strings.Repeat("a", oauth_email_maximum+1-len("@example.com")) + "@example.com", true},
+	} {
+		body, _ := json.Marshal(map[string]string{"target": c.target, "email": c.email})
+		w := oauth_begin_request("", string(body))
+		rows, _ := db_open("db/sessions.db").rows("select 1 from ceremonies")
+		if c.refused && (w.Code != http.StatusBadRequest || len(rows) != 0) {
+			t.Errorf("THE POINT: %s began a ceremony: %d, %d rows", c.name, w.Code, len(rows))
+		}
+		if !c.refused && (w.Code != http.StatusOK || len(rows) != 1) {
+			t.Errorf("CONTROL: %s was refused: %d %s", c.name, w.Code, w.Body.String())
+		}
+		db_open("db/sessions.db").exec("delete from ceremonies")
+	}
+}
+
 // The step-up mode is still exempt where it belongs: minted by the builtin,
 // with the user on the ceremony row. Guarding the callback on link_user must
 // not break the flow it exists for.

@@ -498,16 +498,24 @@ func signature_string(r *http.Request, names []string) string {
 		case "(request-target)":
 			value = strings.ToLower(r.Method) + " " + request_target(r)
 		case "host":
-			value = r.Header.Get("Host")
-			if value == "" {
-				value = r.Host
-			}
+			value = signature_host(r)
 		default:
 			value = r.Header.Get(name)
 		}
 		lines = append(lines, name+": "+value)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// signature_host is the host a request is signed for: the authority it
+// arrived on (Request.Host, which is HTTP/2's :authority), never a Host header
+// a client can send apart from it; or, for a request this server builds with
+// no Host of its own, the host it is sent to.
+func signature_host(r *http.Request) string {
+	if r.Host != "" {
+		return r.Host
+	}
+	return r.URL.Host
 }
 
 // signature_parameters reads the Signature header's quoted parameters.
@@ -535,6 +543,13 @@ type signature_fetcher func(ctx context.Context, key_id string, fresh bool) (str
 // checked by signature_message_verify. Returns the keyId, which identifies the
 // actor.
 func signature_verify(ctx context.Context, r *http.Request, body []byte, fetch signature_fetcher) (string, error) {
+	// A signature is checked against the authority the request arrived on,
+	// which routing answered for. On HTTP/2 a client can send a host field
+	// apart from :authority, and it stays in the headers: one that differs
+	// is refused, in either form.
+	if hosts := r.Header.Values("Host"); len(hosts) > 1 || (len(hosts) == 1 && hosts[0] != r.Host) {
+		return "", fmt.Errorf("the Host header differs from the request's authority")
+	}
 	if len(r.Header.Values("Signature-Input")) > 0 {
 		return signature_message_verify(ctx, r, body, fetch)
 	}
@@ -786,8 +801,8 @@ func signature_component(r *http.Request, name string) (string, error) {
 		return "", fmt.Errorf("unsupported component %s", name)
 	}
 	values := r.Header.Values(name)
-	if len(values) == 0 && name == "host" {
-		values = []string{r.Host}
+	if name == "host" {
+		values = []string{signature_host(r)}
 	}
 	if len(values) == 0 {
 		return "", fmt.Errorf("request carries no %s", name)

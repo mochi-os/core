@@ -956,7 +956,10 @@ func ical_text(comp *ical.Component, name string) string {
 // ten thousand occurrences was a copy each. An override also names the
 // occurrence it replaces, its RECURRENCE-ID read in loc as a start is, since
 // it is listed at its own start: a moved occurrence is otherwise found only by
-// where it now falls.
+// where it now falls. It names itself too (override, the same RECURRENCE-ID),
+// which each later occurrence a RANGE=THISANDFUTURE override governs carries
+// beside the series occurrence it stands for, so a client opens and rewrites
+// that occurrence from the override in force rather than from the master.
 type ical_shared struct {
 	fields map[string]any
 	zone   map[string]any // each end's zone (ical_zone), for a timed occurrence
@@ -979,6 +982,7 @@ func ical_share(comp *ical.Component, loc *time.Location, alarms bool) *ical_sha
 		fields["exception"] = true
 		if replaced, err := rid.DateTime(loc); err == nil {
 			fields["occurrence"] = replaced.Unix()
+			fields["override"] = replaced.Unix()
 		}
 	}
 	if ical_alarmed(comp) {
@@ -1947,6 +1951,11 @@ func (q *ical_query) freebusy(comp *ical.Component, b ical_bounds) bool {
 	return false
 }
 
+// ical_repeats_maximum holds the times an alarm goes off again: a reminder
+// sounding every minute for a year does it half a million times, and a count
+// of billions only walks its repeats past every date.
+const ical_repeats_maximum = 1000000
+
 // alarm: one of its triggers lies in the range. A trigger is a fixed time, or
 // a distance from the start, or the end, of each occurrence of the event or
 // to-do holding the alarm, its days by the clock of that time's zone, as the
@@ -1965,31 +1974,43 @@ func (q *ical_query) alarm(comp *ical.Component, b ical_bounds) bool {
 		count, err := strconv.ParseInt(strings.TrimSpace(repeat.Value), 10, 64)
 		if duration := comp.Props.Get(ical.PropDuration); err == nil && count > 0 && duration != nil {
 			if apart, err := ical_nominal(duration); err == nil && apart.length() > 0 {
-				repeats, interval = count, apart
+				repeats, interval = min(count, ical_repeats_maximum), apart
 			}
 		}
 	}
-	step := interval.length()
+	// The repeats are counted in whole seconds, where a count of them times
+	// their interval cannot overflow as a time.Duration's nanoseconds do
+	// past 292 years.
+	seconds, nanoseconds := int64(interval.exact/time.Second), int64(interval.exact%time.Second)
+	step := max(int64(interval.days)*86400+seconds, 1)
 	// fires says one of the triggers that begin at first lies in the range:
 	// the first of them at or after the range's start does, before its end.
 	// Counted in days of 24 hours, the repeats are a daylight-saving change
-	// from where they fall, so the count is put right by a step or two.
+	// from where they fall, so the count is put right by a step or two, each
+	// spent from the allowance; one the allowance does not settle is a match.
 	fires := func(first, reading time.Time) bool {
 		at := func(n int64) time.Time {
-			return ical_duration{days: int(n) * interval.days, exact: time.Duration(n) * interval.exact}.after(first, reading)
+			t := ical_duration{days: int(n) * interval.days}.after(first, reading)
+			return time.Unix(t.Unix()+n*seconds, int64(t.Nanosecond())+n*nanoseconds).In(t.Location())
 		}
 		next := int64(0)
 		if !b.from.IsZero() && first.Before(b.from) {
 			if repeats == 0 {
 				return false
 			}
-			next = min(int64(b.from.Sub(first)/step), repeats)
+			next = min((b.from.Unix()-first.Unix())/step, repeats)
 			for next > 0 && !at(next-1).Before(b.from) {
+				if !q.spend(1) {
+					return true
+				}
 				next--
 			}
 			for at(next).Before(b.from) {
 				if next == repeats {
 					return false
+				}
+				if !q.spend(1) {
+					return true
 				}
 				next++
 			}
@@ -2427,7 +2448,7 @@ func api_ical_format(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // Expand the events in iCalendar text into the occurrences overlapping
 // [start, finish), Unix seconds, sorted by start. Each is {uid, component,
 // summary, location, description, status, start, finish, allday, date?,
-// zone?, reading?, recurring, exception?, occurrence?, alarms?}; zone is
+// zone?, reading?, recurring, exception?, occurrence?, override?, alarms?}; zone is
 // {start, finish}, the TZID each end of a timed occurrence was written in,
 // "UTC" for a value in UTC form, "" for a floating value. reading is the clock
 // reading, YYYYMMDDTHHMMSS, a timed occurrence's start is written at when its
@@ -2440,7 +2461,11 @@ func api_ical_format(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tu
 // and future occurrences moves each later one from its reading. An override,
 // exception, is listed at its own start, and occurrence is the start of the
 // occurrence it replaces, read as a start is: for a whole-day one, the
-// midnight of its date. With alarms=True, alarms is
+// midnight of its date. override names the override that governs an
+// occurrence, by its RECURRENCE-ID read as occurrence is: an override's own,
+// and for each later occurrence an override for this and future occurrences
+// takes, that override's, where occurrence is the series occurrence it stands
+// for. With alarms=True, alarms is
 // the occurrence's own: its override's when it has one, else the event's, the
 // first twenty an event carries, each {related, offset, due} for a trigger
 // relative to the start or end, or {at} for a fixed time. offset is the

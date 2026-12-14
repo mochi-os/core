@@ -75,7 +75,7 @@ func TestWebsubHubBounds(t *testing.T) {
 	if code := ask(third); code != http.StatusForbidden {
 		t.Errorf("THE POINT: a third subscription at a host holding two = %d", code)
 	}
-	websub_intent(nil, "subscribe", topic, third, "s", 3600)
+	websub_intent(nil, "subscribe", topic, third, "s", 3600, "")
 	if held(third) {
 		t.Error("THE POINT: a subscription checked past the hub's refusal passed the host's maximum")
 	}
@@ -89,13 +89,13 @@ func TestWebsubHubBounds(t *testing.T) {
 	if code := ask(other); code != http.StatusForbidden {
 		t.Errorf("THE POINT: a subscription to a topic holding its maximum = %d", code)
 	}
-	websub_intent(nil, "subscribe", topic, other, "s", 3600)
+	websub_intent(nil, "subscribe", topic, other, "s", 3600, "")
 	if held(other) {
 		t.Error("THE POINT: a subscription checked past the hub's refusal passed the topic's maximum")
 	}
 	before, _ := db.row("select expires from subscribers where callback=?", second)
 	db.exec("update subscribers set expires=? where callback=?", now()+60, second)
-	websub_intent(nil, "subscribe", topic, second, "renewed", 7200)
+	websub_intent(nil, "subscribe", topic, second, "renewed", 7200, "")
 	after, _ := db.row("select secret, expires from subscribers where callback=?", second)
 	if row_string(after, "secret") != "renewed" || row_int(after, "expires") < now()+7000 {
 		t.Errorf("THE POINT: a renewal at a full topic was not kept: %v (was %v)", after, before)
@@ -119,10 +119,60 @@ func TestWebsubIntentWriteFails(t *testing.T) {
 			t.Errorf("THE POINT: a confirmed subscription whose write failed panicked: %v", r)
 		}
 	}()
-	websub_intent(nil, "subscribe", topic, reader.server.URL+"/1", "s", 3600)
-	websub_intent(nil, "unsubscribe", topic, reader.server.URL+"/1", "", 0)
+	websub_intent(nil, "subscribe", topic, reader.server.URL+"/1", "s", 3600, "")
+	websub_intent(nil, "unsubscribe", topic, reader.server.URL+"/1", "", 0, "")
 	if len(reader.checks) != 2 {
 		t.Errorf("CONTROL: the subscriber was asked %d times, want 2", len(reader.checks))
+	}
+}
+
+// TestWebsubIntentIsAStrangers is #31: the callback a subscription request
+// names is its asker's choice, so the check with the subscriber is a
+// stranger's request, on the budget for the requests strangers cause and the
+// share of the address that asked, never on the budget the server's own
+// requests to the host draw on.
+func TestWebsubIntentIsAStrangers(t *testing.T) {
+	_, topic := create_websub_hub_topic(t)
+	reader := create_websub_reader(t)
+	saved_host, saved_provoked, saved_share := rate_limit_host, rate_limit_provoked, network_share
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	network_share = 1
+	t.Cleanup(func() { rate_limit_host, rate_limit_provoked, network_share = saved_host, saved_provoked, saved_share })
+	address, _ := url.Parse(reader.server.URL)
+	if !rate_limit_host.allow(url_host(address.Hostname())) {
+		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
+	}
+	ask := func(from string, callback string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/websub", strings.NewReader(url.Values{"hub.mode": {"subscribe"}, "hub.topic": {topic}, "hub.callback": {callback}, "hub.secret": {"s"}}.Encode()))
+		c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		c.Request.Host = "example.com"
+		c.Request.RemoteAddr = from + ":1234"
+		websub_route(c)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("CONTROL: the subscription of %s from %s = %d", callback, from, w.Code)
+		}
+		websub_settle(t)
+	}
+	held := func(callback string) bool {
+		found, _ := networks_database().exists("select 1 from subscribers where topic=? and callback=?", topic, callback)
+		return found
+	}
+	first, second := reader.server.URL+"/1", reader.server.URL+"/2"
+	ask("192.0.2.1", first)
+	if !held(first) {
+		t.Error("THE POINT: a subscription checked with the server's own budget for its host spent was not kept")
+	}
+	ask("192.0.2.1", second)
+	if held(second) {
+		t.Error("THE POINT: a subscription past its asker's share was checked")
+	}
+	ask("192.0.2.2", second)
+	if !held(second) {
+		t.Error("THE POINT: another address's subscription was not checked once the first's share was spent")
 	}
 }
 

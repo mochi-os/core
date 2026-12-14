@@ -188,9 +188,10 @@ func websub_declares(user *User, a *App, functions ...string) bool {
 }
 
 // websub_send makes one request on the protocol's behalf, through the host
-// policy, within a time, and answers its status and the start of its body.
-func websub_send(user *User, timeout time.Duration, method string, target string, kind string, body []byte, headers map[string]string) (int, string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+// policy, within a time, in the context given (whose doing the request is),
+// and answers its status and the start of its body.
+func websub_send(base context.Context, user *User, timeout time.Duration, method string, target string, kind string, body []byte, headers map[string]string) (int, string, error) {
+	ctx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
 	var reader io.Reader
 	if body != nil {
@@ -252,7 +253,7 @@ func websub_ask(row map[string]any, mode string) error {
 		form.Set("hub.secret", row_string(row, "secret"))
 		form.Set("hub.lease_seconds", strconv.Itoa(websub_lease))
 	}
-	status, answer, err := websub_send(user, websub_timeout, http.MethodPost, row_string(row, "hub"), "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
+	status, answer, err := websub_send(context.Background(), user, websub_timeout, http.MethodPost, row_string(row, "hub"), "application/x-www-form-urlencoded", []byte(form.Encode()), nil)
 	if err != nil {
 		return err
 	}
@@ -505,10 +506,11 @@ func websub_intake(c *gin.Context) {
 		}
 	}
 	c.AbortWithStatus(http.StatusAccepted)
+	address := rate_limit_client_ip(c)
 	websub_pending.Add(1)
 	go func() {
 		defer websub_pending.Done()
-		guard("websub intent", nil, func() { websub_intent(user, mode, topic, callback, secret, lease) })
+		guard("websub intent", nil, func() { websub_intent(user, mode, topic, callback, secret, lease, address) })
 	}()
 }
 
@@ -516,8 +518,11 @@ func websub_intake(c *gin.Context) {
 // asked, by the challenge it must echo, and only then keeps or ends its
 // subscription. A new one is kept only while the topic has room for it
 // (websub_room), which the insert itself asks, so subscriptions checked at
-// once cannot pass the maximum together.
-func websub_intent(user *User, mode string, topic string, callback string, secret string, lease int64) {
+// once cannot pass the maximum together. The callback is the asker's choice,
+// so the check is a stranger's request (network_stranger), charged to the
+// share of the address that asked, never to the budget the server's own
+// requests to its host draw on.
+func websub_intent(user *User, mode string, topic string, callback string, secret string, lease int64, address string) {
 	challenge := random_alphanumeric(32)
 	u, err := url.Parse(callback)
 	if err != nil {
@@ -531,7 +536,7 @@ func websub_intent(user *User, mode string, topic string, callback string, secre
 		query.Set("hub.lease_seconds", strconv.FormatInt(lease, 10))
 	}
 	u.RawQuery = query.Encode()
-	status, answer, err := websub_send(user, websub_timeout, http.MethodGet, u.String(), "", nil, nil)
+	status, answer, err := websub_send(network_stranger(context.Background(), address), user, websub_timeout, http.MethodGet, u.String(), "", nil, nil)
 	if err != nil || status < 200 || status >= 300 || answer != challenge {
 		debug("WebSub subscriber %s did not confirm %s of %s", callback, mode, topic)
 		return
@@ -820,7 +825,7 @@ func websub_deliver(d *websub_dispatch) {
 		mac.Write(body)
 		headers["X-Hub-Signature"] = "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	}
-	status, _, err := websub_send(user, websub_delivery_timeout, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
+	status, _, err := websub_send(context.Background(), user, websub_delivery_timeout, http.MethodPost, d.callback, row_string(edition, "type"), body, headers)
 	var limited *RateLimitError
 	var refusal *host_refusal
 	switch {

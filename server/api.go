@@ -466,6 +466,13 @@ func api_service_call(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.T
 		s.set("language", language)
 	}
 	s.set("depth", depth+1)
+	// A step-up the caller passed in this request holds in the function it
+	// calls, so an app that removes a hosted account through another app's
+	// function, as settings does through the notifications', may
+	// (reauthentication_mark).
+	if reauthenticated(t) {
+		s.set("reauthenticated", true)
+	}
 	// A credential that travelled in a URL may not mint or revoke tokens
 	// (token_carried), and a service call must not shed that limit.
 	if token_carried(t) {

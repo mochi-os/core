@@ -636,6 +636,39 @@ func TestBlueskyCachesBounded(t *testing.T) {
 	}
 }
 
+// TestBlueskyNonceBoundedInLengthAndTime: a nonce of any length a server's
+// header held was kept, and one past its time stayed until the map was full,
+// so each anonymous sign-in through a new host pinned what that host sent.
+func TestBlueskyNonceBoundedInLengthAndTime(t *testing.T) {
+	saved := bluesky_nonces
+	bluesky_nonces = map[string]bluesky_nonce_entry{}
+	t.Cleanup(func() { bluesky_nonces = saved })
+
+	bluesky_nonce_set("long.example", strings.Repeat("n", bluesky_nonce_maximum+1))
+	if bluesky_nonce("long.example") != "" {
+		t.Error("THE POINT: a nonce past its maximum was kept")
+	}
+	bluesky_nonce_set("short.example", strings.Repeat("n", bluesky_nonce_maximum))
+	if bluesky_nonce("short.example") == "" {
+		t.Error("CONTROL: a nonce at its maximum was not kept")
+	}
+
+	bluesky_lock.Lock()
+	bluesky_nonces["aged.example"] = bluesky_nonce_entry{nonce: "n", expires: time.Now().Add(-time.Second)}
+	bluesky_lock.Unlock()
+	bluesky_nonce_set("other.example", "fresh")
+	bluesky_lock.Lock()
+	_, aged := bluesky_nonces["aged.example"]
+	_, short := bluesky_nonces["short.example"]
+	bluesky_lock.Unlock()
+	if aged {
+		t.Error("THE POINT: a nonce past its time stayed in a map far from full")
+	}
+	if !short {
+		t.Error("CONTROL: a nonce within its time went")
+	}
+}
+
 // TestBlueskyOAuth: with a configured domain a Bluesky account links by the
 // protocol's OAuth - the request pushed with the client assertion and a DPoP
 // proof, taking up the nonce the server demands, the consent at the

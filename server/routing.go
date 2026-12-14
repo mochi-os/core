@@ -1425,8 +1425,19 @@ func xmpp_broadcast(a *xmpp_account, from jid.JID, inner string, kind string) {
 // the presence of its contacts, asked for; that of the account's other
 // clients and Mochi's own; the subscription requests waiting; and the
 // messages kept for it. It is given them off its stream's goroutine, which
-// reads its acknowledgements meanwhile, and no faster than it takes them.
+// reads its acknowledgements meanwhile, and no faster than it takes them;
+// one giving at a time, which a client coming online again meanwhile has go
+// round once more as it ends, while the client is still online, so what was
+// kept meanwhile is given too.
 func xmpp_arrived(a *xmpp_account, r *xmpp_resource) {
+	r.lock.Lock()
+	if r.arriving {
+		r.again = true
+		r.lock.Unlock()
+		return
+	}
+	r.arriving = true
+	r.lock.Unlock()
 	xmpp_running.Add(1)
 	go func() {
 		defer xmpp_running.Done()
@@ -1467,6 +1478,13 @@ func xmpp_arrived(a *xmpp_account, r *xmpp_resource) {
 			}
 			xmpp_offline_send(a, r)
 		})
+		r.lock.Lock()
+		again := r.again && r.available && !r.ended
+		r.arriving, r.again = false, false
+		r.lock.Unlock()
+		if again {
+			xmpp_arrived(a, r)
+		}
 	}()
 }
 

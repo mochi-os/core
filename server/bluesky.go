@@ -445,9 +445,15 @@ type bluesky_server struct {
 // nonce each host last demanded, kept bluesky_nonce_time: both are filled from
 // addresses a handle's owner chooses, and a sign-in needs no account here, so
 // each is bounded by count as the resolve cache is. When one is full the
-// entries past their time go, and if that frees nothing the whole map does,
-// which costs a fetch or a demanded nonce again and nothing else.
+// entries past their time go (the nonces' go on every insert), and if that
+// frees nothing the whole map does, which costs a fetch or a demanded nonce
+// again and nothing else.
 const bluesky_nonce_time = 10 * time.Minute
+
+// bluesky_nonce_maximum bounds a DPoP nonce kept: servers send tens of
+// characters, and the header could otherwise be as long as the transport
+// takes one.
+const bluesky_nonce_maximum = 512
 
 type bluesky_nonce_entry struct {
 	nonce   string
@@ -506,19 +512,23 @@ func bluesky_authorization(ctx context.Context, user *User, pds string) (*bluesk
 }
 
 // bluesky_nonce_set keeps the nonce a server demanded for its DPoP proofs.
+// One longer than bluesky_nonce_maximum is not kept, so a proof goes without
+// it and the server, demanding it still, fails the request. The entries past
+// their time go on every insert, so a host that never asks again holds none.
 func bluesky_nonce_set(host string, nonce string) {
+	if len(nonce) > bluesky_nonce_maximum {
+		return
+	}
 	bluesky_lock.Lock()
 	defer bluesky_lock.Unlock()
 	now := time.Now()
+	for key, entry := range bluesky_nonces {
+		if !now.Before(entry.expires) {
+			delete(bluesky_nonces, key)
+		}
+	}
 	if _, held := bluesky_nonces[host]; !held && len(bluesky_nonces) >= resolve_cache_maximum {
-		for key, entry := range bluesky_nonces {
-			if !now.Before(entry.expires) {
-				delete(bluesky_nonces, key)
-			}
-		}
-		if len(bluesky_nonces) >= resolve_cache_maximum {
-			bluesky_nonces = map[string]bluesky_nonce_entry{}
-		}
+		bluesky_nonces = map[string]bluesky_nonce_entry{}
 	}
 	bluesky_nonces[host] = bluesky_nonce_entry{nonce: nonce, expires: now.Add(bluesky_nonce_time)}
 }

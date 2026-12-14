@@ -114,6 +114,22 @@ func TestResyncReplaysToSubscribersOnly(t *testing.T) {
 	}
 }
 
+// TestResyncRefusesAStrangerOnAStreamSentToNoOne is #66: a private entity's
+// stream, sent while nobody had subscribed, was replayed from its first event
+// to any entity that named its key.
+func TestResyncRefusesAStrangerOnAStreamSentToNoOne(t *testing.T) {
+	user, a, db := resync_origin(t, "u-resync-empty")
+	for range 3 {
+		sequence := broadcast_append(t, db, "k1", net_id, "post/create", []byte(`{"body":"x"}`))
+		broadcast_subscribed_record(db, "k1", net_id, nil, sequence)
+	}
+
+	resync_ask(t, db, user, a, "stranger", "k1", 0, true)
+	if replays, floors := resync_queued(t, "stranger"); len(replays) != 0 || len(floors) != 0 {
+		t.Errorf("THE POINT: a stranger was replayed %v and sent %d floor(s) of a stream sent to no one", replays, len(floors))
+	}
+}
+
 // TestResyncRepeatedQueuesNothingMore: a request repeated, by a subscriber
 // whose own throttle is no bound when it is hostile, replaces what the first
 // queued rather than adding to it, and past a few a minute is not answered.
@@ -443,7 +459,7 @@ func TestBroadcastPendingGCTakesTheSharedPosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := test_system_database(rel)
-	db.exec("insert into received (sender, entity, key, last) values ('peer1', 'chat-1', 'chat-1', 40)")
+	db.exec("insert into received (sender, entity, key, last, seen) values ('peer1', 'chat-1', 'chat-1', 40, ?)", now()-11*86400)
 	for _, sequence := range []int64{45, 47} {
 		db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values ('peer1', 'chat-1', ?, 'member', 'receiver', '', '', x'01', ?)", sequence, now()-10*86400)
 	}

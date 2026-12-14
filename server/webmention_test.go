@@ -386,6 +386,63 @@ func TestWebmentionResent(t *testing.T) {
 	}
 }
 
+// TestWebmentionSourceIsAStrangers is #30: a received mention's source is its
+// sender's choice, so it is fetched as a stranger's request, on the budget
+// for the requests strangers cause and the share of the address the mention
+// came from, never on the budget the server's own requests to the host draw
+// on; one the sender's share holds back waits to be tried again, while
+// another address's is fetched.
+func TestWebmentionSourceIsAStrangers(t *testing.T) {
+	_, _, calls := create_webmention_test_env(t)
+	blog := create_webmention_pages(t)
+	target := "https://example.com/feeds/wmfp00001/post1"
+	for _, path := range []string{"/one", "/two", "/three"} {
+		blog.set(path, webmention_page{body: `<p>See <a href="` + target + `">this</a>.</p>`})
+	}
+	saved_host, saved_provoked, saved_share := rate_limit_host, rate_limit_provoked, network_share
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	network_share = 1
+	t.Cleanup(func() { rate_limit_host, rate_limit_provoked, network_share = saved_host, saved_provoked, saved_share })
+	address, _ := url.Parse(blog.server.URL)
+	if !rate_limit_host.allow(url_host(address.Hostname())) {
+		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
+	}
+	mention := func(from string, path string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("POST", "/webmention/wmfeed1", strings.NewReader(url.Values{"source": {blog.server.URL + path}, "target": {target}}.Encode()))
+		c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		c.Request.Host = "example.com"
+		c.Request.RemoteAddr = from + ":1234"
+		webmention_route(c)
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("CONTROL: the mention of %s from %s = %d", path, from, w.Code)
+		}
+	}
+	mention("192.0.2.1", "/one")
+	mention("192.0.2.1", "/two")
+	mention("192.0.2.2", "/three")
+	webmention_work()
+
+	sources := map[string]bool{}
+	calls.lock.Lock()
+	for i, function := range calls.calls {
+		if source, _ := calls.args[i]["source"].(string); function == "webmention/receive" {
+			sources[strings.TrimPrefix(source, blog.server.URL)] = true
+		}
+	}
+	calls.lock.Unlock()
+	if !sources["/three"] || (sources["/one"] == sources["/two"]) {
+		t.Errorf("THE POINT: the sources checked with the server's own budget for their host spent were %v, want one of the first address's and the second's", sources)
+	}
+	waiting, _ := networks_database().rows("select source, address, attempts from webmentions")
+	if len(waiting) != 1 || row_string(waiting[0], "address") != "192.0.2.1" || row_int(waiting[0], "attempts") != 1 {
+		t.Errorf("THE POINT: the mention past its sender's share was kept as %v, want one of the first address's waiting to be tried again", waiting)
+	}
+}
+
 // TestWebmentionDomainIsTheEntitys: a received mention is handed to the app
 // for the entity's own domain, one the server serves with a route serving
 // the entity - the target's where it is one of them - whichever served

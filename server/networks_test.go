@@ -692,6 +692,7 @@ func TestAccountProfileChat(t *testing.T) {
 	set("m1", "profile", sl.True)
 	expect("showing the Matrix account again", true)
 	remove := sl.NewBuiltin("mochi.account.remove", api_account_remove)
+	reauthentication_mark(thread)
 	if _, err := api_account_remove(thread, remove, sl.Tuple{sl.String("n1")}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -875,7 +876,7 @@ func TestXMPPAccountGoneTakesItsState(t *testing.T) {
 			case "removed":
 				app := create_external_app("remover")
 				permission_grant(env.bob, app.id, "accounts/write")
-				if _, err := api_account_remove(create_test_thread(env.bob, app), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x2")}, nil); err != nil {
+				if _, err := api_account_remove(reauthenticated_thread(create_test_thread(env.bob, app)), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x2")}, nil); err != nil {
 					t.Fatal(err)
 				}
 			case "released":

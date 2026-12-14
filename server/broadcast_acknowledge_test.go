@@ -49,6 +49,7 @@ func TestAcknowledgeClampsAboveHead(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
 	}
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"subscriber1"}, 1)
 
 	e := &Event{db: db, from: "subscriber1", content: map[string]any{
 		"key": "k1", "peer": "peerA", "sequence": int64(999999),
@@ -71,6 +72,7 @@ func TestAcknowledgeHonoursHonestWatermark(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
 	}
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"subscriber1"}, 1)
 
 	e := &Event{db: db, from: "subscriber1", content: map[string]any{
 		"key": "k1", "peer": "peerA", "sequence": int64(2),
@@ -116,6 +118,7 @@ func TestAcknowledgeStaysMonotonic(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		broadcast_append(t, db, "k1", "peerA", "event/a", []byte(`{}`))
 	}
+	broadcast_subscribed_record(db, "k1", "peerA", []string{"subscriber1"}, 1)
 
 	high := &Event{db: db, from: "subscriber1", content: map[string]any{
 		"key": "k1", "peer": "peerA", "sequence": int64(3),

@@ -1552,9 +1552,15 @@ func TestDbCreateIdempotentOverPreservedDB(t *testing.T) {
 	db_create()
 }
 
-// Mochi server: bootstrap integrity-gate regression (#6).
-//
-// Application Interface Exception - see license.txt and license-exception.md.
+// snapshot_integrity_ok reports whether db_quick_check ran on the database at
+// path and found it clean; a check that could not run counts as not clean.
+func snapshot_integrity_ok(path string) bool {
+	result, ran := db_quick_check(path)
+	return ran && result == "ok"
+}
+
+// TestSnapshotIntegrityGate pins db_quick_check: a clean database passes and
+// one with a corrupted page fails.
 func TestSnapshotIntegrityGate(t *testing.T) {
 	setup_replication_test(t)
 

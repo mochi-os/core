@@ -2996,7 +2996,14 @@ func web_core_path(address *url.URL) bool {
 // request only for beginning them (route_segments_begin).
 func web_route_action(c *gin.Context, segments []string) string {
 	value, _ := c.Get("domain_route")
-	if r, ok := value.(*route); ok && r != nil {
+	r, _ := value.(*route)
+	return route_action(r, segments)
+}
+
+// route_action is web_route_action for the route r, nil where none serves
+// the request.
+func route_action(r *route, segments []string) string {
+	if r != nil {
 		if path := strings.Trim(r.Path, "/"); path != "" {
 			depth := len(strings.Split(path, "/"))
 			if depth > len(segments) {
@@ -3452,12 +3459,12 @@ func web_system_routes(r *gin.Engine) {
 	r.POST("/_/auth/verify", rate_limit_login_middleware, web_samesite_middleware, web_login_verify)
 	r.POST("/_/auth/totp", rate_limit_login_middleware, web_samesite_middleware, web_auth_totp)
 	r.POST("/_/auth/methods", rate_limit_login_middleware, web_samesite_middleware, web_auth_mfa)
-	r.POST("/_/auth/passkey/begin", rate_limit_login_middleware, web_samesite_middleware, web_passkey_login_begin)
+	r.POST("/_/auth/passkey/begin", rate_limit_login_charge, web_samesite_middleware, web_passkey_login_begin)
 	r.POST("/_/auth/passkey/finish", rate_limit_login_middleware, web_samesite_middleware, web_passkey_login_finish)
 	r.POST("/_/auth/recovery", rate_limit_login_middleware, web_samesite_middleware, web_recovery_login)
 	r.POST("/_/auth/restore", rate_limit_login_middleware, web_samesite_middleware, web_auth_restore)
 	r.GET("/_/auth/restore/progress", web_auth_restore_progress)
-	r.POST("/_/auth/oauth/:provider/begin", rate_limit_login_middleware, web_samesite_middleware, web_oauth_begin)
+	r.POST("/_/auth/oauth/:provider/begin", rate_limit_login_charge, web_samesite_middleware, web_oauth_begin)
 	r.GET("/_/auth/oauth/:provider/start", rate_limit_login_middleware, web_oauth_start)
 	r.GET("/_/auth/oauth/:provider/callback", rate_limit_login_middleware, web_oauth_callback)
 	r.POST("/_/auth/oauth/exchange", rate_limit_login_middleware, web_samesite_middleware, web_oauth_exchange)

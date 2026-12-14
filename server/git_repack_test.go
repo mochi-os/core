@@ -1306,7 +1306,7 @@ func TestRepackRetiredPackServesNothingNew(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reachable, _, err := git_reachable(store.(*git_storage).Storer.(*filesystem.Storage))
+	reachable, _, err := git_reachable(git_unwrap(store))
 	if err != nil {
 		t.Fatalf("THE POINT: a fetch's store read the retired pack: %v", err)
 	}

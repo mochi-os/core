@@ -360,6 +360,14 @@ func oauth_error_redirect(c *gin.Context, code string, extras map[string]string)
 // HTTP handlers
 // ============================================================================
 
+// oauth_target_maximum and oauth_email_maximum bound the page to return to and
+// the typed address web_oauth_begin keeps in a ceremony row for an anonymous
+// caller: a path on this server, and a mailbox, which is never longer than 254.
+const (
+	oauth_target_maximum = 2048
+	oauth_email_maximum  = 254
+)
+
 // POST /_/auth/oauth/:provider/begin
 // Body: {target, link}. Returns {url} to redirect the browser to.
 func web_oauth_begin(c *gin.Context) {
@@ -388,6 +396,12 @@ func web_oauth_begin(c *gin.Context) {
 	// is not an error here; anything else is a malformed body that would
 	// otherwise start a ceremony with every field zeroed.
 	if err := c.ShouldBindJSON(&body); err != nil && err != io.EOF {
+		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
+		return
+	}
+	// The ceremony row keeps the target and the address as sent, for anyone
+	// who asks; a path and an address have lengths no real one passes.
+	if len(body.Target) > oauth_target_maximum || len(body.Email) > oauth_email_maximum {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
@@ -1596,7 +1610,7 @@ func api_user_oauth_link(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []s
 // ours, so the callback hands the app a code through its deep link instead,
 // with the nonce returned here, and the app redeems it with verify.finish.
 func api_user_oauth_verify_begin(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
+	if err := reauthentication_permission(t, fn); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	user := principal_caller(t)
@@ -1672,7 +1686,7 @@ func oauth_reauthentication_begun(url string, nonce string, scheme string) map[s
 // another session, or the authenticated provider account was not linked to
 // this user.
 func api_user_oauth_verify_finish(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
-	if err := require_permission(t, fn, "user/authentication/write"); err != nil {
+	if err := reauthentication_permission(t, fn); err != nil {
 		return sl_error(fn, "%v", err)
 	}
 	user := principal_caller(t)

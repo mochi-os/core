@@ -124,10 +124,15 @@ func create_websub_test_env(t *testing.T) (*User, *App, *websub_calls) {
 	websub_quiet, websub_gather, websub_retries = 300*time.Millisecond, 50*time.Millisecond, []time.Duration{10 * time.Millisecond}
 	rate_limit_websub = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
 	rate_limit_webmention = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}
+	// The checks of subscribers and of mentions' sources are strangers'
+	// requests, every test's from one address to one host.
+	saved_provoked, saved_share := rate_limit_provoked, network_share
+	rate_limit_provoked, network_share = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1000, window: 60}, 1000
 	t.Cleanup(func() {
 		// The subscriptions asked at the hub are checked on goroutines of
 		// their own, whose writes must land before the databases go.
 		websub_settle(t)
+		rate_limit_provoked, network_share = saved_provoked, saved_share
 		websub_caller, webmention_caller = saved_websub, saved_webmention
 		websub_quiet, websub_gather, websub_retries, webmention_delay = saved_quiet, saved_gather, saved_retries, saved_delay
 		apps_lock.Lock()

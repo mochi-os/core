@@ -35,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/matrix-org/gomatrixserverlib"
@@ -882,10 +883,10 @@ func keyring_colliding(raw json.RawMessage) bool {
 	if json.Unmarshal(raw, &object) == nil {
 		folded := map[string]bool{}
 		for key := range object {
-			if folded[strings.ToLower(key)] {
+			if folded[keyring_fold(key)] {
 				return true
 			}
-			folded[strings.ToLower(key)] = true
+			folded[keyring_fold(key)] = true
 		}
 		for _, value := range object {
 			if keyring_colliding(value) {
@@ -903,6 +904,27 @@ func keyring_colliding(raw json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// keyring_fold folds a key by the rule Go's JSON decoder matches a key to a
+// struct's field with (encoding/json's foldName): each rune becomes the
+// least of its simple case folding, so "keyſ" folds as "keys" does, which
+// strings.ToLower leaves apart. Two keys fold alike when strings.EqualFold
+// holds between them.
+func keyring_fold(key string) string {
+	var out strings.Builder
+	for _, r := range key {
+		for {
+			folded := unicode.SimpleFold(r)
+			if folded <= r {
+				r = folded
+				break
+			}
+			r = folded
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
 }
 
 // keyring_signing_upload keeps the account's cross-signing keys: its master

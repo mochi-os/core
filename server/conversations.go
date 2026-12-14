@@ -17,8 +17,10 @@
 //	          a conversation, and a hosted XMPP account's encrypted message
 //	          carries its content as it came (payload), which the app keeps
 //	          for the account's archive; a Matrix message decrypted from a
-//	          device the user distrusted, or one whose keys are not those it
-//	          was sent with, carries warning: distrusted or mismatched; an
+//	          device the user distrusted, one whose keys are not those it
+//	          was sent with, one from no device known as its sender's, or
+//	          one decrypted with a key another device forwarded, carries
+//	          warning: distrusted, mismatched, unknown or forwarded; an
 //	          XMPP message that could not be read says why (unreadable):
 //	          before or excluded where it was not encrypted for the
 //	          account's device, distrusted or changed where the user's word

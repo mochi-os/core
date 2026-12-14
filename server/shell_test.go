@@ -1390,3 +1390,76 @@ func TestShellNotServedWhereTheDomainRedirects(t *testing.T) {
 		t.Errorf("THE POINT: a signed-in visit to a redirecting host answered %d %q, want the redirect itself", recorder.Code, recorder.Header().Get("Location"))
 	}
 }
+
+// TestShellNeitherWrapsNorTokensASite: a page a "site" action serves is the
+// route owner's, script and all. Wrapped in the shell, its frame's handshake
+// handed that script the visitor's token for the app, their identity and the
+// shell's services; so it is served at the top, and a shell asked for its
+// frame's token answers none.
+func TestShellNeitherWrapsNorTokensASite(t *testing.T) {
+	session := shell_routed(t)
+	version := &AppVersion{Version: "1.0", Paths: []string{"siteapp"}, Actions: map[string]AppAction{
+		"": {Function: "action_serve", Public: true, Site: true, Read: true},
+	}}
+	site := &App{id: "siteapp", internal: version}
+	version.app = site
+	apps_lock.Lock()
+	apps[site.id] = site
+	apps_lock.Unlock()
+	resolution_invalidate()
+	if _, err := route_create("site.test", "/docs", "app", site.id, "", "", 0); err != nil {
+		t.Fatalf("route site.test/docs: %v", err)
+	}
+	gin.SetMode(gin.TestMode)
+
+	wrapped := gin.New()
+	wrapped.Use(domains_middleware())
+	wrapped.NoRoute(func(c *gin.Context) {
+		if web_should_serve_shell(c) {
+			c.String(http.StatusOK, "shell")
+			return
+		}
+		c.String(http.StatusOK, "page")
+	})
+	navigate := func(path string) string {
+		request := httptest.NewRequest("GET", path, nil)
+		request.Host = "site.test"
+		request.Header.Set("Accept", "text/html")
+		request.Header.Set("Sec-Fetch-Dest", "document")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		wrapped.ServeHTTP(recorder, request)
+		return recorder.Body.String()
+	}
+	if got := navigate("/feeds/"); got != "shell" {
+		t.Fatalf("CONTROL: an app's page on the routed host was not wrapped: %q", got)
+	}
+	for _, path := range []string{"/docs/", "/docs/index.html"} {
+		if got := navigate(path); got != "page" {
+			t.Errorf("THE POINT: the site's page at %s was wrapped in the shell", path)
+		}
+	}
+
+	tokens := gin.New()
+	tokens.Use(domains_middleware())
+	tokens.POST("/_/token", web_shell_token)
+	token := func(body string) (int, map[string]any) {
+		request := httptest.NewRequest("POST", "/_/token", strings.NewReader(body))
+		request.Host = "site.test"
+		request.Header.Set("Content-Type", "application/json")
+		request.AddCookie(&http.Cookie{Name: "session", Value: session})
+		recorder := httptest.NewRecorder()
+		tokens.ServeHTTP(recorder, request)
+		answer := map[string]any{}
+		_ = json.Unmarshal(recorder.Body.Bytes(), &answer)
+		return recorder.Code, answer
+	}
+	if code, answer := token(`{"app":"feeds","address":"/feeds/"}`); code != http.StatusOK || answer["app"] != "bearertest" {
+		t.Fatalf("CONTROL: a token for an app's frame on the routed host: %d %v", code, answer)
+	}
+	for _, body := range []string{`{"app":"docs","address":"/docs/index.html"}`, `{"app":"docs"}`} {
+		if code, answer := token(body); code != http.StatusNotFound || answer["token"] != nil {
+			t.Errorf("THE POINT: a token for the site's frame, asked as %s: %d %v", body, code, answer)
+		}
+	}
+}

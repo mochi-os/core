@@ -1552,7 +1552,11 @@ func rooms_auth_held(version gomatrixserverlib.IRoomVersion, event gomatrixserve
 
 // rooms_outliers stores events fetched to check others by: each with good
 // signatures, in auth order, rejected where its own auth events do not allow
-// it.
+// it. One whose auth events are not all held, which the answering server
+// chose to leave out, is not judged, and so not stored: rejecting it would
+// let any server have a room's own state rejected with every event citing
+// it. An outlier stored rejected is judged again as it comes, as one may
+// have been rejected for want of an auth event before that was so.
 func rooms_outliers(ctx context.Context, version gomatrixserverlib.IRoomVersion, events []gomatrixserverlib.PDU) map[string]bool {
 	failures := gomatrixserverlib.VerifyAllEventSignatures(ctx, events, federation_keyring(), federation_sender)
 	good := make([]gomatrixserverlib.PDU, 0, len(events))
@@ -1577,21 +1581,32 @@ func rooms_outliers(ctx context.Context, version gomatrixserverlib.IRoomVersion,
 		good = append(good, create)
 	}
 	for _, event := range gomatrixserverlib.ReverseTopologicalOrdering(good, gomatrixserverlib.TopologicalOrderByAuthEvents) {
-		if stored := rooms_event(event.EventID()); stored != nil {
-			kept[event.EventID()] = !rooms_rejected(event.EventID())
+		held, _ := networks_database().row("select outlier, rejected from events where id=?", event.EventID())
+		stored := held != nil
+		if stored && (row_int(held, "outlier") == 0 || row_int(held, "rejected") == 0) {
+			kept[event.EventID()] = row_int(held, "rejected") == 0
 			continue
 		}
 		ids := rooms_auth_ids(version, event)
 		auth := rooms_events(ids)
-		rejected := len(auth) < len(ids)
-		if !rejected {
-			list := make([]gomatrixserverlib.PDU, 0, len(ids))
-			for _, id := range ids {
-				list = append(list, auth[id])
+		if len(auth) < len(ids) {
+			if stored {
+				kept[event.EventID()] = false
 			}
-			rejected = rooms_authorised(event, list) != nil
+			continue
 		}
-		rooms_keep(event, 0, rejected, true, nil)
+		list := make([]gomatrixserverlib.PDU, 0, len(ids))
+		for _, id := range ids {
+			list = append(list, auth[id])
+		}
+		rejected := rooms_authorised(event, list) != nil
+		if stored {
+			if !rejected {
+				networks_database().exec("update events set rejected=0 where id=? and outlier=1 and rejected=1", event.EventID())
+			}
+		} else {
+			rooms_keep(event, 0, rejected, true, nil)
+		}
 		kept[event.EventID()] = !rejected
 	}
 	return kept

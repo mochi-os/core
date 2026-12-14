@@ -1927,6 +1927,68 @@ func TestMatrixGapJudgedByAuthEvents(t *testing.T) {
 	}
 }
 
+// TestMatrixOutliersLackingAuthNotJudged: an event fetched to check others
+// by whose auth events the answer left out, and this server does not hold,
+// is not stored, rejected or otherwise: carol's rename, answered without her
+// join, which this server missed, is left out, and once both are answered
+// it is held good and her messages citing it are allowed. One stored
+// rejected that way before is judged again once its auth events are held,
+// and one its auth events do not allow stays rejected.
+func TestMatrixOutliersLackingAuthNotJudged(t *testing.T) {
+	alice, _ := create_matrix_test_env(t)
+	r := create_matrix_remote(t, gomatrixserverlib.RoomVersionV10)
+	room := r.room("Outliers", "public")
+	matrix_join(t, r, alice, room)
+	carol, dave := r.user("carol"), r.user("dave")
+	join := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join"})
+	rename := r.event(room, carol, spec.MRoomMember, &carol, map[string]any{"membership": "join", "displayname": "Carol"})
+	if rooms_event(join.EventID()) != nil || !slices.Contains(rename.AuthEventIDs(), join.EventID()) {
+		t.Fatal("CONTROL: carol's join is held, or her rename does not cite it")
+	}
+
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{rename})
+	if rooms_event(rename.EventID()) != nil {
+		t.Errorf("THE POINT: carol's rename, answered without her join, was stored (rejected %v)", rooms_rejected(rename.EventID()))
+	}
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{join, rename})
+	if rooms_event(rename.EventID()) == nil || rooms_rejected(rename.EventID()) {
+		t.Fatal("CONTROL: carol's rename, answered with her join, is not held good")
+	}
+	message := r.event(room, carol, "m.room.message", nil, map[string]any{"msgtype": "m.text", "body": "renamed"})
+	auth, err := rooms_auth_held(r.version, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rooms_authorised(message, auth); err != nil {
+		t.Errorf("THE POINT: a message citing carol's rename is refused: %v", err)
+	}
+
+	// Dave's rename, stored rejected for want of his join before this was
+	// so, is judged again once his join comes with it.
+	arrived := r.event(room, dave, spec.MRoomMember, &dave, map[string]any{"membership": "join"})
+	renamed := r.event(room, dave, spec.MRoomMember, &dave, map[string]any{"membership": "join", "displayname": "Dave"})
+	rooms_keep(renamed, 0, true, true, nil)
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{renamed})
+	if !rooms_rejected(renamed.EventID()) {
+		t.Fatal("CONTROL: dave's rename, still lacking his join, lost its verdict")
+	}
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{arrived, renamed})
+	if rooms_rejected(renamed.EventID()) {
+		t.Error("THE POINT: dave's rename, stored rejected for want of his join, stays rejected once his join is held")
+	}
+	// Dave may not name the room, and his naming it stays rejected.
+	empty := ""
+	r.lock.Lock()
+	naming := r.build(room, dave, "m.room.name", &empty, map[string]any{"name": "Dave's"}, r.edge[room], r.state[room])
+	r.events[naming.EventID()] = naming
+	r.lock.Unlock()
+	rooms_keep(naming, 0, true, true, nil)
+	rooms_outliers(t.Context(), r.version, []gomatrixserverlib.PDU{naming})
+	if !rooms_rejected(naming.EventID()) {
+		t.Error("THE POINT: dave's naming of the room, which his power does not allow, was taken when judged again")
+	}
+}
+
 // TestMatrixGatheredNotTaken: an event fetched to be taken before others
 // that then fails to be taken leaves those after it that relied on it to
 // fetch what it would have given, as though it had not been fetched: one

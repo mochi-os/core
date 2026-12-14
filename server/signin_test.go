@@ -2277,6 +2277,55 @@ func TestClientDocumentsExpire(t *testing.T) {
 	}
 }
 
+// TestClientDocumentIsAStrangers is #7: a document client's id, and the keys
+// its document names, are any caller's choice, so their fetches are a
+// stranger's requests, on the budget for the requests strangers cause and the
+// share of the asking address, never on the budget the server's own requests
+// to the host draw on.
+func TestClientDocumentIsAStrangers(t *testing.T) {
+	create_signin_test_env(t)
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/client.json":
+			json.NewEncoder(w).Encode(map[string]any{"client_id": server.URL + "/client.json", "redirect_uris": []string{server.URL + "/cb"}, "dpop_bound_access_tokens": true, "token_endpoint_auth_method": "private_key_jwt", "jwks_uri": server.URL + "/keys.json"})
+		case "/keys.json":
+			fmt.Fprint(w, `{"keys":[{"kty":"EC","crv":"P-256","x":"AA","y":"AA"}]}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	saved_host, saved_provoked, saved_share, saved_documents := rate_limit_host, rate_limit_provoked, network_share, client_documents
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	network_share, client_documents = 1, map[string]*client_document{}
+	t.Cleanup(func() {
+		rate_limit_host, rate_limit_provoked, network_share, client_documents = saved_host, saved_provoked, saved_share, saved_documents
+	})
+	address, _ := url.Parse(server.URL)
+	if !rate_limit_host.allow(url_host(address.Hostname())) {
+		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
+	}
+	from := func(ip string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest("GET", "http://example.com/oauth/authorize", nil)
+		c.Request.RemoteAddr = ip + ":1234"
+		return c
+	}
+	cl, err := client_resolve(from("192.0.2.1"), server.URL+"/client.json")
+	if err != nil {
+		t.Fatalf("THE POINT: a client's document fetched with the server's own budget for its host spent: %v", err)
+	}
+	if _, err := client_keys(from("192.0.2.2"), cl); err != nil {
+		t.Errorf("THE POINT: a client's keys fetched with the server's own budget for their host spent: %v", err)
+	}
+	if _, err := client_keys(from("192.0.2.2"), cl); err == nil {
+		t.Error("THE POINT: a client's keys were fetched past the asking address's share")
+	}
+	if _, err := client_keys(from("192.0.2.3"), cl); err != nil {
+		t.Errorf("CONTROL: another address's fetch of the keys: %v", err)
+	}
+}
+
 // TestSigninProofRemembered: a proof's id is refused again through its own
 // window and the next, its nonce's life, and forgotten after; a window that
 // has taken its most refuses new proofs and still refuses those it holds,

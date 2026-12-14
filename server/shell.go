@@ -150,7 +150,48 @@ func web_should_serve_shell(c *gin.Context) bool {
 
 	// User must be authenticated, and have an identity
 	user := web_auth(c)
-	return user != nil && user.Identity != nil
+	if user == nil || user.Identity == nil {
+		return false
+	}
+
+	// A page a site action serves is served at the top, as any visitor gets
+	// it (shell_route_site).
+	accept := c.GetHeader("Accept")
+	return !shell_route_site(user, web_route_match(c), c.Request.URL, strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json"))
+}
+
+// shell_route_site reports whether a hosted domain's route, as match gives
+// it, serves the page at address with a "site" action: a page its route's
+// owner wrote, whose script runs as they wrote it. The shell never wraps one
+// (web_should_serve_shell), nor mints a token for its frame (web_shell_token):
+// the frame's handshake would hand that script the visitor's token, identity
+// and the shell's services in the app's name. The action is found as web_path
+// finds it, html saying whether the request prefers a page.
+func shell_route_site(user *User, match *route_match, address *url.URL, html bool) bool {
+	if match == nil {
+		return false
+	}
+	var a *App
+	var e *Entity
+	switch match.route.Method {
+	case "app":
+		a = app_by_any(user, match.route.Target)
+	case "entity":
+		if e = entity_by_any(match.route.Target); e != nil {
+			if owner := user_owning_entity(e.ID); owner != nil {
+				a = class_app_for(owner, e.Class)
+			}
+		}
+	}
+	if a == nil {
+		return false
+	}
+	av := a.active(user)
+	if av == nil {
+		return false
+	}
+	aa := web_action_find(av, route_action(match.route, web_segments(address)), e, html)
+	return aa != nil && aa.Site
 }
 
 // web_serve_shell renders the shell page with the menu app and a sandboxed iframe
@@ -378,6 +419,12 @@ func web_shell_token(c *gin.Context) {
 		route := address
 		if route == nil {
 			route = &url.URL{Path: "/" + input.App}
+		}
+		// A page a site action serves is its route owner's, not an app's: its
+		// frame is given nothing (shell_route_site).
+		if shell_route_site(user, domain_serving(c.Request.Host, route), route, true) {
+			respond_error(c, http.StatusNotFound, "app_not_found", "errors.app_not_found", nil)
+			return
 		}
 		var routed bool
 		a, routed = shell_route_app(user, c.Request.Host, route)

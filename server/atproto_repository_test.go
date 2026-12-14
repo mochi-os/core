@@ -2177,7 +2177,21 @@ func TestUserUpgradeSixMovesRepositories(t *testing.T) {
 	networks_tables(users)
 	counts := map[string]int{}
 	for to, from := range moves {
-		rows, err := networks.internal.Query("select * from " + to)
+		// Only the columns the old table had: a later step's (repositories.cited)
+		// is not there to copy into.
+		old := map[string]bool{}
+		infos, _ := users.rows("select name from pragma_table_info(?)", from)
+		for _, info := range infos {
+			old[row_string(info, "name")] = true
+		}
+		var kept []string
+		infos, _ = networks.rows("select name from pragma_table_info(?)", to)
+		for _, info := range infos {
+			if name := row_string(info, "name"); old[name] {
+				kept = append(kept, name)
+			}
+		}
+		rows, err := networks.internal.Query("select " + strings.Join(kept, ", ") + " from " + to)
 		if err != nil {
 			t.Fatal(err)
 		}

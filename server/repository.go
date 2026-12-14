@@ -239,7 +239,7 @@ func repository_create(user *User, account string, did string) *repository {
 	defer release()
 	db := repository_database(user)
 	defer db.close()
-	db.exec("insert or ignore into repositories (account, did, created) values (?, ?, ?)", account, did, now())
+	db.exec("insert or ignore into repositories (account, did, created, cited) values (?, ?, ?, 1)", account, did, now())
 	return repository_get(user, account)
 }
 
@@ -255,8 +255,9 @@ func repository_get(user *User, account string) *repository {
 }
 
 // repository_delete removes an account's repository with its blocks, records,
-// blobs and waiting operations. A blob's file goes once no account of the user
-// names it, and what it held is given back to the user's storage.
+// the blobs they name, its blobs and waiting operations. A blob's file goes
+// once no account of the user names it, and what it held is given back to the
+// user's storage.
 func repository_delete(user *User, account string) {
 	release := repository_lock(user, account)
 	defer release()
@@ -270,7 +271,7 @@ func repository_delete(user *User, account string) {
 	}
 	rows, _ := db.rows("select cid from blobs where account=?", account)
 	err := repository_transaction(context.Background(), db, func(tx *sql.Tx) error {
-		for _, table := range []string{"repositories", "blocks", "records", "blobs", "waiting", "imports"} {
+		for _, table := range []string{"repositories", "blocks", "records", "citations", "blobs", "waiting", "imports"} {
 			if _, err := tx.Exec("delete from "+table+" where account=?", account); err != nil {
 				return err
 			}
@@ -789,8 +790,9 @@ func repository_hold(ctx context.Context, r *repository, ops []repository_operat
 }
 
 // repository_index makes an operation's change to the index of records: a
-// record written takes its path, a deletion drops it. Answers the content id
-// the path named before, when the change replaced it.
+// record written takes its path, a deletion drops it, and the blobs the path
+// names (citations) change with it. Answers the content id the path named
+// before, when the change replaced it.
 func repository_index(ctx context.Context, tx *sql.Tx, account string, op repository_operation) ([]cid.Cid, error) {
 	collection, rkey, _ := strings.Cut(op.path, "/")
 	var replaced []cid.Cid
@@ -809,7 +811,137 @@ func repository_index(ctx context.Context, tx *sql.Tx, account string, op reposi
 	} else {
 		_, err = tx.ExecContext(ctx, "insert into records (account, collection, rkey, cid, created, updated) values (?, ?, ?, ?, ?, 0) on conflict(account, collection, rkey) do update set cid=excluded.cid, updated=? where cid!=excluded.cid", account, collection, rkey, op.cid.String(), now(), now())
 	}
-	return replaced, err
+	if err != nil || (op.cid != nil && held == op.cid.String()) {
+		return replaced, err
+	}
+	return replaced, repository_cite(ctx, tx, account, op)
+}
+
+// repository_cite keeps the blobs a record written names (citations) in
+// place of those its path named before; a deletion's path names none.
+func repository_cite(ctx context.Context, tx *sql.Tx, account string, op repository_operation) error {
+	if _, err := tx.ExecContext(ctx, "delete from citations where account=? and path=?", account, op.path); err != nil {
+		return err
+	}
+	if op.cid == nil {
+		return nil
+	}
+	data := op.data
+	if data == nil {
+		var err error
+		if data, err = repository_block(ctx, tx, account, op.cid.String()); err != nil {
+			return err
+		}
+	}
+	for _, blob := range repository_cited(data) {
+		if _, err := tx.ExecContext(ctx, "insert or ignore into citations (account, path, blob) values (?, ?, ?)", account, op.path, blob); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// repository_cited are the blobs a record's block names, however deep, each
+// once.
+func repository_cited(data []byte) []string {
+	record, err := atdata.UnmarshalCBOR(data)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	xrpc_blobs_in(xrpc_plain(record), func(id string) {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	})
+	return out
+}
+
+// repository_cite_held keeps the blobs the records held name (citations),
+// reading the records one at a time: an account's, or every account's where
+// account is "".
+func repository_cite_held(db *DB, account string) error {
+	query := "select r.account, r.collection, r.rkey, n.data from records r join blocks n on n.account=r.account and n.cid=r.cid"
+	var values []any
+	if account != "" {
+		query += " where r.account=?"
+		values = append(values, account)
+	}
+	rows, err := db.internal.Query(query, values...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var tx *sql.Tx
+	pending := 0
+	defer func() {
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
+	for rows.Next() {
+		var holder, collection, rkey string
+		var data []byte
+		if err := rows.Scan(&holder, &collection, &rkey, &data); err != nil {
+			return err
+		}
+		for _, blob := range repository_cited(data) {
+			if tx == nil {
+				if tx, err = db.internal.BeginTx(context.Background(), db_transaction_options); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec("insert or ignore into citations (account, path, blob) values (?, ?, ?)", holder, collection+"/"+rkey, blob); err != nil {
+				return err
+			}
+			if pending++; pending == 1000 {
+				err := tx.Commit()
+				tx, pending = nil, 0
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if tx == nil {
+		return nil
+	}
+	err = tx.Commit()
+	tx = nil
+	return err
+}
+
+// repository_citations makes sure an account's citations are whole before
+// they are read: a repository that came without them, after
+// networks_upgrade_5 filled the rest, has them filled from its records under
+// its writer, so no record changes while they are read, and is marked cited.
+func repository_citations(user *User, account string) error {
+	db := repository_database(user)
+	defer db.close()
+	if db == nil {
+		return fmt.Errorf("the user's networks.db could not be opened")
+	}
+	cited := func() bool {
+		uncited, _ := db.exists("select 1 from repositories where account=? and cited=0", account)
+		return !uncited
+	}
+	if cited() {
+		return nil
+	}
+	release := repository_lock(user, account)
+	defer release()
+	if cited() {
+		return nil
+	}
+	if err := repository_cite_held(db, account); err != nil {
+		return err
+	}
+	return db.exec_e("update repositories set cited=1 where account=?", account)
 }
 
 // repository_unreferenced drops the record blocks among candidates that

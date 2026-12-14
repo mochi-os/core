@@ -80,6 +80,28 @@ func TestBroadcastStreamsKeyedOnTheirSender(t *testing.T) {
 	}
 }
 
+// TestBroadcastWrapperRefusesAnOverlongKey is #67: the receive wrapper keeps a
+// position under the key of every stream it is sent, so an event whose key is
+// over broadcast_key_maximum is refused before its handler or any position.
+func TestBroadcastWrapperRefusesAnOverlongKey(t *testing.T) {
+	user, applied := broadcast_entity_receiver(t, "longkeys")
+	long := strings.Repeat("k", broadcast_key_maximum+1)
+	e := &Event{id: event_id(), from: "sender", to: "receiver", user: user, service: "longkeys", event: "message", peer: "peer-x",
+		content: map[string]any{broadcast_content_key: long, broadcast_content_sequence: int64(1)}}
+	if err := e.route(); err == nil {
+		t.Error("THE POINT: an event with an over-long broadcast key was taken")
+	}
+	db := db_app_system(user, app_by_id("longkeys"))
+	defer db.close()
+	if len(*applied) != 0 || db.integer("select count(*) from received") != 0 {
+		t.Errorf("an event with an over-long key ran (%v) or left a position", *applied)
+	}
+	broadcast_entity_deliver(t, user, "longkeys", "peer-x", "sender", long[:broadcast_key_maximum], 1)
+	if len(*applied) != 1 || broadcast_received_get(db, "peer-x", "sender", long[:broadcast_key_maximum]) != 1 {
+		t.Errorf("an event with a key at the bound was not applied: %v", *applied)
+	}
+}
+
 // TestBroadcastCoTenantCannotMoveAnotherStream: an entity on the same server
 // as a stream's owner, sending an event under the owner's key at the owner's
 // next sequence, advances only its own stream. The owner's own event at that
@@ -205,7 +227,7 @@ func TestSystemUpgrade3CarriesBroadcastState(t *testing.T) {
 	db.exec("pragma user_version=2")
 	db.exec("insert into received (sender, key, last, seen) values ('peer', 'feed-1', 7, 100), ('', 'feed-1', 0, 200)")
 	db.exec("insert into pending (peer, key, sequence, source, target, service, event, content, received) values ('peer', 'chat-1', 5, 'member-a', 'me', 's', 'e', x'0102', 1), ('peer', 'chat-1', 6, 'member-a', 'me', 's', 'e', x'03', 1)")
-	db.exec("insert into subscribed (key, peer, subscriber, updated) values ('feed-1', 'self', 'reader', 5)")
+	db.exec("insert into subscribed (key, peer, subscriber, updated) values ('feed-1', 'self', '', 5), ('feed-1', 'self', 'reader', 5)")
 
 	db_upgrade_file(db, "db/legacy.db", db_system_steps[:3])
 	if version := db.integer("pragma user_version"); version != 3 {
@@ -265,6 +287,39 @@ func TestSystemUpgrade5ForgetsUnknownStarts(t *testing.T) {
 	}
 	if !broadcast_subscribed_allowed(db, "chat", "self", "veteran") {
 		t.Error("the step took a subscriber's access")
+	}
+}
+
+// TestSystemUpgrade6MarksStreamsSentBefore is #66: a stream sent before its
+// first log row wrote its marker, only to empty lists, has none, and the gate
+// now refuses a stream without one. The step marks every stream the file has
+// sent, so a joiner recorded on one is admitted and a stranger is not.
+func TestSystemUpgrade6MarksStreamsSentBefore(t *testing.T) {
+	test_data_directory(t)
+	db := db_open("db/marks.db")
+	db_upgrade_file(db, "db/marks.db", db_system_steps[:5])
+	db.exec("insert into sequence (key, peer, last) values ('trimmed', 'self', 9), ('project', 'self', 2)")
+	db.exec("insert into log (key, peer, sequence, event, data, created) values ('project', 'self', 1, 'e', '{}', 1), ('project', 'self', 2, 'e', '{}', 1)")
+	db.exec("insert into subscribed (key, peer, subscriber, updated, since) values ('project', 'self', 'joiner', 5, 2), ('trimmed', 'self', 'joiner', 5, 9)")
+	db.versioned.Store(false)
+
+	db_upgrade_file(db, "db/marks.db", db_system_steps)
+	if version := db.integer("pragma user_version"); version != len(db_system_steps) {
+		t.Fatalf("the file is at version %d, want %d", version, len(db_system_steps))
+	}
+	for _, key := range []string{"project", "trimmed"} {
+		if !broadcast_subscribed_allowed(db, key, "self", "joiner") {
+			t.Errorf("THE POINT: a joiner of %q, sent before the step, was refused: the stream was not marked", key)
+		}
+		if broadcast_subscribed_allowed(db, key, "self", "stranger") {
+			t.Errorf("a stranger was admitted to %q", key)
+		}
+	}
+	if err := system_upgrade_6(db); err != nil {
+		t.Errorf("the step run again: %v", err)
+	}
+	if n := db.integer("select count(*) from subscribed where subscriber=''"); n != 2 {
+		t.Errorf("%d markers after the step ran twice, want 2", n)
 	}
 }
 

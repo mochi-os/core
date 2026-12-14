@@ -25,6 +25,7 @@ package main
 
 import (
 	"fmt"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -412,6 +413,18 @@ func handle_release(user *User, domain string, name string) error {
 		return fmt.Errorf("not holder")
 	}
 	return handle_delete(h)
+}
+
+// handle_occupied reports whether a name or a name under it carries a hosted
+// account, which releasing the name removes (handle_free): true where that
+// cannot be read.
+func handle_occupied(domain string, name string) bool {
+	name = handle_normalise(name)
+	var rows []handle
+	if err := db_open("db/users.db").scans(&rows, "select * from handles where domain=? and (name=? or parent=?)", strings.ToLower(strings.TrimSpace(domain)), name, name); err != nil {
+		return true
+	}
+	return len(handle_occupants(rows)) > 0
 }
 
 // handle_delete removes a row, the rows under it, and the hosted accounts on
@@ -1067,8 +1080,9 @@ func api_handle_reserve(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 
 // mochi.handle.release(name, domain="") -> bool: Release a name the caller
 // holds on a domain (an administrator may release any), deleting the hosted
-// accounts on it and the names under it. There is no default domain: an empty
-// one is refused.
+// accounts on it and the names under it, which needs a step-up passed in the
+// same request where any is on it (mochi.user.session.reauthenticate). There
+// is no default domain: an empty one is refused.
 func api_handle_release(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if err := require_permission(t, fn, "accounts/write"); err != nil {
 		return sl_error(fn, "%v", err)
@@ -1080,6 +1094,11 @@ func api_handle_release(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	name, domain, _, err := handle_arguments(fn, args, kwargs)
 	if err != nil {
 		return sl_error(fn, "%v", err)
+	}
+	// The hosted accounts on it go with it, so it needs the step-up removing
+	// one does (api_account_remove).
+	if !reauthenticated(t) && handle_occupied(domain, name) {
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
 	if err := handle_release(user, domain, name); err != nil {
 		return sl_error(fn, "cannot release handle: %v", err)

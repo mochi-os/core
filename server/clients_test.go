@@ -3259,6 +3259,20 @@ func TestClientsSigningReplacedAsUploaded(t *testing.T) {
 	if status, answer := attempt("/_matrix/client/v3/keys/device_signing/upload", json.RawMessage(`{"master_key":`+twice+`}`)); status != 400 || stored() != held {
 		t.Errorf("THE POINT: a master key holding its keys in two cases was taken: %d %v %s", status, answer, stored())
 	}
+	// Go folds the long s (U+017F) with s and the Kelvin sign (U+212A) with
+	// k, which lowering a key does not all do, so each field doubled so is
+	// refused too.
+	long, kelvin := string(rune(0x017f)), string(rune(0x212a))
+	for _, doubled := range []string{
+		`{"user_id":"@alice:example.com","usage":["master"],"keys":{"ed25519:` + second.public + `":"` + second.public + `"},"Key` + long + `":{"ed25519:` + second.public + `":"` + first.public + `"}}`,
+		`{"user_id":"@alice:example.com","usage":["master"],"keys":{"ed25519:` + second.public + `":"` + second.public + `"},"` + kelvin + `eys":{"ed25519:` + second.public + `":"` + first.public + `"}}`,
+		`{"user_id":"@mallory:example.com","u` + long + `er_id":"@alice:example.com","usage":["master"],"keys":{"ed25519:` + second.public + `":"` + second.public + `"}}`,
+		`{"user_id":"@alice:example.com","usage":["self_signing"],"u` + long + `age":["master"],"keys":{"ed25519:` + second.public + `":"` + second.public + `"}}`,
+	} {
+		if status, answer := attempt("/_matrix/client/v3/keys/device_signing/upload", json.RawMessage(`{"master_key":`+doubled+`}`)); status != 400 || stored() != held {
+			t.Errorf("THE POINT: a master key holding a field twice under Go's folding was taken: %s: %d %v %s", doubled, status, answer, stored())
+		}
+	}
 	// The key store decides, whatever path a request came by.
 	networks_database().exec("update signing set key=? where user='@alice:example.com' and purpose='master'", held)
 	if answer := keyring_request(t.Context(), "m1", "@alice:example.com", string(a.DeviceID), "POST", "keys/device_signing/upload", json.RawMessage(`{"master_key":`+string(key(second))+`}`), false); !answer.interactive || answer.status != 401 || stored() != held {
@@ -6053,12 +6067,49 @@ func TestRulesBounded(t *testing.T) {
 		{"conditions at the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(rules_conditions_maximum, "x")}, 200},
 		{"conditions past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(rules_conditions_maximum+1, "x")}, 400},
 		{"a condition's pattern past the bound", "override", map[string]any{"actions": []any{}, "conditions": conditions(1, strings.Repeat("*a", rules_pattern_maximum))}, 400},
+		{"actions within the size", "override", map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum/2)}, "conditions": conditions(1, "x")}, 200},
+		{"actions past the size", "override", map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum)}, "conditions": conditions(1, "x")}, 400},
+		{"a condition's value past the size", "override", map[string]any{"actions": []any{}, "conditions": []any{map[string]any{"kind": "event_property_is", "key": "content.body", "value": strings.Repeat("a", rules_body_maximum)}}}, 400},
 	} {
 		if status := put(c.kind, strings.ReplaceAll(c.name, " ", "-"), c.body); status != c.status {
 			t.Errorf("THE POINT: a rule with %s = %d, want %d", c.name, status, c.status)
 		}
 	}
+	// A rule's actions, a default rule's too, are bounded the same way.
+	for _, rule := range []string{"override/.m.rule.master", "override/actions-within-the-size"} {
+		path := "/_matrix/client/v3/pushrules/global/" + rule + "/actions"
+		if status, body := clients_request(t, o, "PUT", path, map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum)}}); status != 400 {
+			t.Errorf("THE POINT: the actions of %s past the size = %d %v", rule, status, body)
+		}
+		if status, body := clients_request(t, o, "PUT", path, map[string]any{"actions": []any{"notify"}}); status != 200 {
+			t.Errorf("the actions of %s within the size = %d %v", rule, status, body)
+		}
+	}
+	// A rule kept past the size before rules were sized is left out, a
+	// default rule's change with it, and one kept as null is read as none.
 	db := db_user_brief(root, "networks")
+	large := json_encode(map[string]any{"actions": []any{strings.Repeat("a", rules_body_maximum)}, "conditions": []any{}})
+	db.exec("insert into rules (user, kind, id, priority, body, enabled) values ('@root:example.com', 'override', 'kept-large', 0, ?, 1)", large)
+	db.exec("update rules set body=? where user='@root:example.com' and kind='override' and id='.m.rule.master'", large)
+	db.exec("insert into rules (user, kind, id, priority, body, enabled) values ('@root:example.com', 'override', '.m.rule.suppress_notices', 0, 'null', 0)")
+	for _, rule := range rules_rules("@root:example.com")["override"] {
+		switch rule.ID {
+		case "kept-large":
+			t.Errorf("THE POINT: a rule kept past the size was read")
+		case ".m.rule.master":
+			if len(rule.Actions) != 0 {
+				t.Errorf("THE POINT: a default rule's change kept past the size was read: %d actions", len(rule.Actions))
+			}
+		case ".m.rule.suppress_notices":
+			if rule.Enabled || len(rule.Actions) != 0 {
+				t.Errorf("a default rule's change kept as null = %+v", rule)
+			}
+		}
+	}
+	if status, body := clients_request(t, o, "PUT", "/_matrix/client/v3/pushrules/global/override/.m.rule.suppress_notices/actions", map[string]any{"actions": []any{"notify"}}); status != 200 {
+		t.Errorf("THE POINT: the actions of a rule kept as null = %d %v", status, body)
+	}
+	db.exec("delete from rules where user='@root:example.com' and id in ('kept-large', '.m.rule.master', '.m.rule.suppress_notices')")
 	for i := db.integer("select count(*) from rules where user='@root:example.com' and id not like '.%'"); i < rules_maximum; i++ {
 		db.exec("insert into rules (user, kind, id, priority, body, enabled) values ('@root:example.com', 'room', ?, 0, '{}', 1)", fmt.Sprintf("!filler%d:example.com", i))
 	}

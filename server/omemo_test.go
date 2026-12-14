@@ -1074,6 +1074,10 @@ func TestOmemoWritesRefused(t *testing.T) {
 	}
 	mine.exec("update signed set created=? where account='x1'", now())
 
+	// Bob's list kept, so that a change told of it is heeded.
+	if _, err := alice.listed(ctx, person, omemo_current, true); err != nil {
+		t.Fatal(err)
+	}
 	allow = encryption_refusing(t, mine, "lists")
 	unpanicked(t, "keeping a device list read", func() {
 		if listed, err := alice.listed(ctx, person, omemo_current, true); err != nil || len(listed) != 1 || listed[0] != bob.id {
@@ -1807,6 +1811,83 @@ func TestOmemoListsOrdered(t *testing.T) {
 	encryption_running.Wait()
 	if published := fake.heard("<publish ", `node="urn:xmpp:omemo:2:devices"`, `id="99"`); len(published) != 0 {
 		t.Errorf("THE POINT: a withdrawn device not published again: %v", published)
+	}
+}
+
+// TestOmemoListsHeeded: a change told of a device list is heeded only for a
+// list the account keeps or is reading, its own among them: a stranger's,
+// with the list or without it, is neither kept nor read; and the changes
+// told without the list while it is read have it read once more after, not
+// once each.
+func TestOmemoListsHeeded(t *testing.T) {
+	env := create_xmpp_server_env(t)
+	remote := env.remote(t, "remote.test")
+	d := omemo_published(t, env.alice, "x1")
+	encryption_running.Wait()
+	ctx := context.Background()
+	// The reads asked of someone's list, which the remote answers only when
+	// the test answers for it.
+	asked := func(person string) []string {
+		return remote.heard("<items ", `to="`+person+`"`, `node="urn:xmpp:omemo:2:devices"`)
+	}
+	answer := func(read string, device string) {
+		xmpp_answered(xmpp_make("iq", `<pubsub xmlns="http://jabber.org/protocol/pubsub"><items node="urn:xmpp:omemo:2:devices"><item id="current"><devices xmlns="urn:xmpp:omemo:2"><device id="`+device+`"/></devices></item></items></pubsub>`, "type", "result", "id", xml_attribute(read, "id")))
+	}
+
+	// A stranger tells alice of their list, with it and without it.
+	mallory := jid.MustParse("mallory@remote.test")
+	d.heard(ctx, mallory, omemo_current_list, `<devices xmlns="urn:xmpp:omemo:2"><device id="5"/></devices>`)
+	for range 20 {
+		d.heard(ctx, mallory, omemo_current_list, "")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if kept := omemo_database(env.alice).integer("select count(*) from lists where account='x1' and person='mallory@remote.test'"); kept != 0 {
+		t.Errorf("THE POINT: a stranger's list told of was kept: %d", kept)
+	}
+	if n := len(asked("mallory@remote.test")); n != 0 {
+		t.Errorf("THE POINT: a stranger's changes told of had their list read %d times", n)
+	}
+
+	// Dave, whose presence alice sees, tells her of his list, which is kept;
+	// erin, who sees alice's but not the other way, is passed over as a
+	// stranger is.
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	xmpp_roster_save(a, &xmpp_item{address: "dave@remote.test", subscription: "to", listed: true})
+	xmpp_roster_save(a, &xmpp_item{address: "erin@remote.test", subscription: "from", listed: true})
+	dave, erin := jid.MustParse("dave@remote.test"), jid.MustParse("erin@remote.test")
+	d.heard(ctx, dave, omemo_current_list, `<devices xmlns="urn:xmpp:omemo:2"><device id="6"/></devices>`)
+	d.heard(ctx, erin, omemo_current_list, `<devices xmlns="urn:xmpp:omemo:2"><device id="7"/></devices>`)
+	if kept := d.list_kept(dave, omemo_current); len(kept) != 1 || kept[0] != 6 {
+		t.Errorf("THE POINT: a contact's list told of was not kept: %v", kept)
+	}
+	if kept := d.list_kept(erin, omemo_current); kept != nil {
+		t.Errorf("THE POINT: the list of a contact whose presence alice does not see was kept: %v", kept)
+	}
+
+	// Carol's list, which alice keeps, changes twenty times more while it is
+	// read.
+	carol := jid.MustParse("carol@remote.test")
+	omemo_database(env.alice).exec("insert into lists (account, person, version, devices, fetched) values ('x1', 'carol@remote.test', ?, '[77]', ?)", omemo_current, now())
+	d.heard(ctx, carol, omemo_current_list, "")
+	wait(t, "carol's list read", func() bool { return len(asked("carol@remote.test")) == 1 })
+	for range 20 {
+		d.heard(ctx, carol, omemo_current_list, "")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := len(asked("carol@remote.test")); n != 1 {
+		t.Errorf("THE POINT: changes told while carol's list was read asked beside it: %d reads, want 1", n)
+	}
+	for _, read := range asked("carol@remote.test") {
+		answer(read, "77")
+	}
+	wait(t, "THE POINT: the changes told meanwhile have carol's list read once more after", func() bool { return len(asked("carol@remote.test")) >= 2 })
+	answer(asked("carol@remote.test")[1], "9")
+	encryption_running.Wait()
+	if n := len(asked("carol@remote.test")); n != 2 {
+		t.Errorf("THE POINT: carol's list read %d times, want twice", n)
+	}
+	if kept := d.list_kept(carol, omemo_current); len(kept) != 1 || kept[0] != 9 {
+		t.Errorf("THE POINT: the list kept is the one read after the changes: %v", kept)
 	}
 }
 

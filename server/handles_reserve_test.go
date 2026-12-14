@@ -1019,7 +1019,7 @@ func TestHostedAccountRemovedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	remove := func() error {
-		thread := create_test_thread(root, app)
+		thread := reauthenticated_thread(create_test_thread(root, app))
 		thread.SetLocal("context", context.Background())
 		_, err := api_account_remove(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String(id)}, nil)
 		return err
@@ -1817,7 +1817,7 @@ func TestHandleReleaseSkipsAnAccountChangedMeanwhile(t *testing.T) {
 					}
 					return
 				}
-				thread := create_test_thread(root, app)
+				thread := reauthenticated_thread(create_test_thread(root, app))
 				thread.SetLocal("context", context.Background())
 				if _, err := api_account_remove(thread, sl.NewBuiltin("test", nil), sl.Tuple{sl.String(id)}, nil); err != nil {
 					t.Errorf("CONTROL: mochi.account.remove between the release's listing and its claim failed: %v", err)

@@ -53,6 +53,34 @@ func network_login_begin_request(provider string, body string) *httptest.Respons
 	return w
 }
 
+// TestNetworkLoginBeginIsAStrangers: the server a sign-in names is the
+// visitor's choice, with no user signed in, so what the protocol asks of it
+// is a stranger's request, on the budget for the requests strangers cause,
+// never on the budget the server's own requests to the host draw on.
+func TestNetworkLoginBeginIsAStrangers(t *testing.T) {
+	network_login_env(t)
+	fake := create_mastodon_fake(t)
+	saved_host, saved_provoked := rate_limit_host, rate_limit_provoked
+	rate_limit_host = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 1, window: 60}
+	rate_limit_provoked = &rate_limiter{entries: make(map[string]*rate_limit_entry), limit: 100, window: 60}
+	t.Cleanup(func() { rate_limit_host, rate_limit_provoked = saved_host, saved_provoked })
+	// A registration is made with no account, under the host's key alone
+	// (linked.request).
+	address, _ := url.Parse(fake.server.URL)
+	if !rate_limit_host.allow(strings.ToLower(address.Hostname()) + "|") {
+		t.Fatal("CONTROL: the server's own budget for the host was spent before the test spent it")
+	}
+	if w := network_login_begin_request("mastodon", `{"server":"`+fake_host(fake.server)+`"}`); w.Code != http.StatusOK {
+		t.Errorf("THE POINT: a sign-in begun with the server's own budget for the host spent = %d %s", w.Code, w.Body.String())
+	}
+	fake.lock.Lock()
+	registrations := fake.registrations
+	fake.lock.Unlock()
+	if registrations != 1 {
+		t.Errorf("CONTROL: the sign-in registered %d times at the server, want once", registrations)
+	}
+}
+
 // network_login_callback drives the callback with the cookies the browser
 // holds and returns the recorder.
 func network_login_callback(provider string, query string, cookies ...*http.Cookie) *httptest.ResponseRecorder {

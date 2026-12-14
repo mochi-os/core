@@ -1038,6 +1038,9 @@ func TestVersionedStepsKeepTheirSchema(t *testing.T) {
 	check("db_upgrade_60.networks", versioning_schema(db_open("db/networks.db")))
 	db_upgrade_61()
 	check("db_upgrade_61.networks", versioning_schema(db_open("db/networks.db")))
+	db_upgrade_62()
+	check("db_upgrade_62.networks", versioning_schema(db_open("db/networks.db")))
+	check("db_upgrade_62.directory", versioning_schema(directory))
 
 	for name, steps := range map[string][]func(*DB) error{
 		"user":          db_user_steps["user"],
@@ -1482,6 +1485,56 @@ func TestSchema61MarksRedactionsWithheld(t *testing.T) {
 	db_create("networks")
 	if !versioning_column(db_open("db/networks.db"), "events", "withheld") {
 		t.Error("THE POINT: a new install's events have no mark of a redaction withheld")
+	}
+}
+
+// TestSchema62KeepsMentionAddressesAndIndexesWithdrawals: schema 62 gives
+// networks.db's mentions the address each came from, the mentions held before
+// kept with none, and indexes directory.db's received withdrawals by peer, so
+// a peer's are counted from that index alone, once however often it runs;
+// databases with neither are given neither, and a new install has both.
+func TestSchema62KeepsMentionAddressesAndIndexesWithdrawals(t *testing.T) {
+	test_bare_directory(t)
+	networks := db_open("db/networks.db")
+	networks.exec("create table webmentions (id integer primary key autoincrement, direction text not null, source text not null, target text not null, user text not null default '', app text not null default '', entity text not null default '', attempts integer not null default 0, next integer not null, created integer not null, unique (direction, source, target))")
+	networks.exec("insert into webmentions (direction, source, target, next, created) values ('received', 'https://a.example/p', 'https://b.example/q', 1, 1)")
+	directory := db_open("db/directory.db")
+	directory.exec("create table tombstones ( entity text not null, peer text not null, time integer not null, attestation text not null, received integer not null default 0, primary key ( entity, peer ) )")
+	for range 2 {
+		db_upgrade_62()
+		if !versioning_column(networks, "webmentions", "address") {
+			t.Fatal("THE POINT: the mentions have no address")
+		}
+		if !versioning_has(directory, "tombstones_peer") {
+			t.Fatal("THE POINT: the withdrawals are not indexed by peer")
+		}
+		if !versioning_column(directory, "tombstones", "listed") || !versioning_has(directory, "tombstones_unlisted") {
+			t.Fatal("THE POINT: the withdrawals do not say whether their row was listed, or the unlisted ones are not indexed")
+		}
+	}
+	if row, _ := networks.row("select source, address from webmentions"); row_string(row, "source") != "https://a.example/p" || row_string(row, "address") != "" {
+		t.Errorf("THE POINT: a mention held before is %v, want it kept with address ''", row)
+	}
+	rows, err := directory.rows("explain query plan select count(*) from tombstones where peer=?", "p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := ""
+	for _, row := range rows {
+		plan += row_string(row, "detail") + "\n"
+	}
+	if !strings.Contains(plan, "COVERING INDEX tombstones_peer") {
+		t.Errorf("THE POINT: a peer's withdrawals are counted by %q, not the index by peer alone", plan)
+	}
+	test_bare_directory(t)
+	db_upgrade_62()
+	if versioning_has(db_open("db/networks.db"), "webmentions") || versioning_has(db_open("db/directory.db"), "tombstones") {
+		t.Error("databases with no mentions and no withdrawals were given them")
+	}
+	test_bare_directory(t)
+	db_create("networks", "directory")
+	if !versioning_column(db_open("db/networks.db"), "webmentions", "address") || !versioning_has(db_open("db/directory.db"), "tombstones_peer") || !versioning_column(db_open("db/directory.db"), "tombstones", "listed") || !versioning_has(db_open("db/directory.db"), "tombstones_unlisted") {
+		t.Error("THE POINT: a new install's mentions have no address, or its withdrawals no index by peer, no listed or no index of the unlisted")
 	}
 }
 

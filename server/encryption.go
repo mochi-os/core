@@ -1301,15 +1301,22 @@ func encryption_awaited(err error) bool {
 // encryption_warning is what the apps are told of the device a message was
 // decrypted from, where it is one to warn of: "distrusted" for a device the
 // user distrusted, "mismatched" for one whose keys are not those the message
-// was sent with. Either is shown with the warning, not hidden; any other is
-// shown as normal, a key restored from the key backup among them, which
-// every message read through recovery has.
+// was sent with, "unknown" for a session made by no device of the message's
+// sender, and "forwarded" for one passed on by no device of theirs. A
+// device the lookup failed to find for a passing reason, its server not
+// answering, reads as unknown too. Each is shown with the warning, not
+// hidden; any other is shown as normal, a key restored from the key backup
+// among them, which every message read through recovery has.
 func encryption_warning(trust id.TrustState) string {
 	switch trust {
 	case id.TrustStateBlacklisted:
 		return "distrusted"
 	case id.TrustStateDeviceKeyMismatch:
 		return "mismatched"
+	case id.TrustStateUnknownDevice:
+		return "unknown"
+	case id.TrustStateForwarded:
+		return "forwarded"
 	}
 	return ""
 }

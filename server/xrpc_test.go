@@ -692,6 +692,135 @@ func TestXrpcUpload(t *testing.T) {
 	}
 }
 
+// TestXrpcBlobsCited: the blobs an account's records name are kept as each
+// record is written, replaced and deleted, and checkAccountStatus counts them
+// and listMissingBlobs pages the ones not held from that alone, so their
+// answers stand with the records' blocks gone. networks_upgrade_5 keeps them
+// for the records held before it; a repository that came without them has
+// them filled as it is first asked of; and they go with the repository.
+func TestXrpcBlobsCited(t *testing.T) {
+	alice, _, _, _ := create_xrpc_test_env(t)
+	did := atproto_did(account_hosted_get(alice, "b1"))
+	access, _ := xrpc_signin(t, alice)
+	blob := func(name string) (string, map[string]any) {
+		id := repository_cid(cid_raw, []byte(name)).String()
+		return id, map[string]any{"$type": "blob", "ref": map[string]any{"$link": id}, "mimeType": "image/png", "size": 10}
+	}
+	a, first := blob("first")
+	b, second := blob("second")
+	_, third := blob("third")
+	_, fourth := blob("fourth")
+	post := func(text string, blobs ...map[string]any) map[string]any {
+		record := map[string]any{"$type": "app.bsky.feed.post", "text": text, "createdAt": "2026-12-14T00:00:00Z"}
+		var images []any
+		for _, blob := range blobs {
+			images = append(images, map[string]any{"alt": text, "image": blob})
+		}
+		if len(images) > 0 {
+			record["embed"] = map[string]any{"$type": "app.bsky.embed.images", "images": images}
+		}
+		return record
+	}
+	put := func(rkey string, record map[string]any) {
+		t.Helper()
+		if w, _ := xrpc_call(t, "POST", "com.atproto.repo.putRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": rkey, "record": record}, nil); w.Code != http.StatusOK {
+			t.Fatalf("putRecord %s = %d %s", rkey, w.Code, w.Body.String())
+		}
+	}
+	put("3one", post("one", first, second))
+	put("3two", post("two", second))
+	put("3three", post("three", third))
+	put("3three", post("three, the picture taken out"))
+	put("3four", post("four", fourth))
+	if w, _ := xrpc_call(t, "POST", "com.atproto.repo.deleteRecord", access, map[string]any{"repo": did, "collection": "app.bsky.feed.post", "rkey": "3four"}, nil); w.Code != http.StatusOK {
+		t.Fatalf("deleteRecord = %d %s", w.Code, w.Body.String())
+	}
+	expected := func() any {
+		t.Helper()
+		w, status := xrpc_call(t, "GET", "com.atproto.server.checkAccountStatus", access, nil, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("checkAccountStatus = %d %s", w.Code, w.Body.String())
+		}
+		return status["expectedBlobs"]
+	}
+	// The missing blobs a page of one at a time, each as its id and the
+	// path of the record naming it.
+	missing := func() []string {
+		t.Helper()
+		var out []string
+		cursor := ""
+		for range 10 {
+			w, answer := xrpc_call(t, "GET", "com.atproto.repo.listMissingBlobs?limit=1&cursor="+url.QueryEscape(cursor), access, nil, nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("listMissingBlobs = %d %s", w.Code, w.Body.String())
+			}
+			blobs, _ := answer["blobs"].([]any)
+			for _, item := range blobs {
+				entry := item.(map[string]any)
+				out = append(out, fmt.Sprint(entry["cid"])+" "+strings.TrimPrefix(fmt.Sprint(entry["recordUri"]), "at://"+did+"/"))
+			}
+			next, _ := answer["cursor"].(string)
+			if next == "" {
+				return out
+			}
+			cursor = next
+		}
+		t.Fatal("listMissingBlobs did not end")
+		return nil
+	}
+	sorted := []string{a + " app.bsky.feed.post/3one", b + " app.bsky.feed.post/3one"}
+	if b < a {
+		sorted[0], sorted[1] = sorted[1], sorted[0]
+	}
+	if n := expected(); n != float64(2) {
+		t.Errorf("THE POINT: the blobs the records name now = %v, want 2", n)
+	}
+	if got := missing(); !slices.Equal(got, sorted) {
+		t.Errorf("THE POINT: the missing blobs = %v, want %v", got, sorted)
+	}
+	db := repository_database(alice)
+	defer db.close()
+	db.exec("insert into blobs (account, cid, created) values ('b1', ?, ?)", a, now())
+	if got := missing(); len(got) != 1 || got[0] != b+" app.bsky.feed.post/3one" {
+		t.Errorf("THE POINT: the missing blobs once one is held = %v", got)
+	}
+	db.exec("delete from blobs where account='b1' and cid=?", a)
+
+	// The records held before the step have their blobs kept by it.
+	db.exec("delete from citations where account='b1'")
+	db.exec("update repositories set cited=0")
+	if err := networks_upgrade_5(db); err != nil {
+		t.Fatal(err)
+	}
+	if n := db.integer("select count(distinct blob) from citations where account='b1'"); n != 2 || db.integer("select count(*) from repositories where cited=0") != 0 {
+		t.Errorf("THE POINT: networks_upgrade_5 kept %d blobs, want 2, or left a repository uncited", n)
+	}
+
+	// A repository that came without them has them filled as it is asked.
+	db.exec("delete from citations where account='b1'")
+	db.exec("update repositories set cited=0 where account='b1'")
+	if n := expected(); n != float64(2) {
+		t.Errorf("THE POINT: a repository without its blobs kept counted %v, want 2", n)
+	}
+	if db.integer("select cited from repositories where account='b1'") != 1 {
+		t.Error("THE POINT: a repository filled is not marked cited")
+	}
+
+	// The records themselves are not read to answer.
+	db.exec("delete from blocks where account='b1' and cid in (select cid from records where account='b1')")
+	if n := expected(); n != float64(2) {
+		t.Errorf("THE POINT: with the records' blocks gone the blobs counted = %v, want 2", n)
+	}
+	if got := missing(); !slices.Equal(got, sorted) {
+		t.Errorf("THE POINT: with the records' blocks gone the missing blobs = %v, want %v", got, sorted)
+	}
+
+	repository_delete(alice, "b1")
+	if n := db.integer("select count(*) from citations where account='b1'"); n != 0 {
+		t.Errorf("THE POINT: %d blobs kept for a repository removed", n)
+	}
+}
+
 // TestXrpcForward: the methods of the network an app asks for go to the
 // index, or the service the app names, with a token signed by the account's
 // key for the service and the method, and the answer comes back; an unknown

@@ -11,15 +11,48 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
+
+// TestUrlTransportBoundsResponseHeaders: the shared outbound transport read a
+// response's headers up to Go's default of 10 MiB, which a server anyone
+// names can fill, and a header such as a DPoP nonce is then kept.
+func TestUrlTransportBoundsResponseHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+		w.Header().Set("DPoP-Nonce", strings.Repeat("n", size))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	// The test server is on loopback, which url_transport's dialler refuses;
+	// a copy dialling it plainly keeps every other setting.
+	transport := url_transport.Clone()
+	transport.DialContext = (&net.Dialer{}).DialContext
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	fetch := func(size int) error {
+		response, err := client.Get(server.URL + "/?size=" + strconv.Itoa(size))
+		if err == nil {
+			response.Body.Close()
+		}
+		return err
+	}
+	if err := fetch(url_header_maximum / 2); err != nil {
+		t.Errorf("CONTROL: headers within the bound were refused: %v", err)
+	}
+	if err := fetch(url_header_maximum * 2); err == nil {
+		t.Error("THE POINT: headers past the bound were read")
+	}
+}
 
 // TestBase58DecodeLogsNoValue: a value that did not decode was written to the
 // log whole, a damaged private key among them, and a peer's signature at any

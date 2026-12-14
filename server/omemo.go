@@ -146,6 +146,11 @@ type omemo_device struct {
 	listing sync.Mutex
 	writes  map[string]uint64
 	reading map[string]*omemo_reading
+	// relisting are the lists being read again for a change told of without
+	// the list (heard), one read at a time each: true where another such
+	// change came meanwhile, which has the list read once more. It is held
+	// under listing.
+	relisting map[string]bool
 }
 
 // An omemo_reading is a read of someone's device list from their server,
@@ -698,7 +703,9 @@ func (d *omemo_device) ask(ctx context.Context, person jid.JID, version string, 
 // heard keeps a device list someone's server told of as it changed: the
 // account's own, published again where it no longer holds this device. An
 // event that does not carry the list says only that it changed, and has
-// the list read again.
+// the list read again: once, however many such events come while it is
+// read, and once more after. A list the account does not keep is passed
+// over (heeds).
 func (d *omemo_device) heard(ctx context.Context, person jid.JID, node string, payload string) {
 	version := omemo_legacy
 	switch node {
@@ -714,19 +721,48 @@ func (d *omemo_device) heard(ctx context.Context, person jid.JID, node string, p
 	if person.String() == "" {
 		person = d.address
 	}
+	if !d.heeds(person, version) {
+		return
+	}
 	devices, held := omemo_list_parse(payload)
 	if !held {
+		key := omemo_list_key(person, version)
 		d.listing.Lock()
+		if _, running := d.relisting[key]; running {
+			d.relisting[key] = true
+			d.listing.Unlock()
+			return
+		}
+		if d.relisting == nil {
+			d.relisting = map[string]bool{}
+		}
+		d.relisting[key] = false
 		d.list_touch(person, version)
 		d.listing.Unlock()
 		encryption_running.Go(func() {
-			guard("OMEMO list", nil, func() {
-				ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
-				defer cancel()
-				if devices, err := d.listed(ctx, person, version, true); err == nil {
-					d.relist(ctx, person, version, devices)
+			for {
+				guard("OMEMO list", nil, func() {
+					ctx, cancel := context.WithTimeout(context.Background(), xmpp_query_timeout)
+					defer cancel()
+					if devices, err := d.listed(ctx, person, version, true); err == nil {
+						d.relist(ctx, person, version, devices)
+					}
+				})
+				d.listing.Lock()
+				again := d.relisting[key]
+				if again {
+					// What a read under way answers may be from before the
+					// change: the list is asked for anew.
+					d.relisting[key] = false
+					d.list_touch(person, version)
+				} else {
+					delete(d.relisting, key)
 				}
-			})
+				d.listing.Unlock()
+				if !again {
+					return
+				}
+			}
 		})
 		return
 	}
@@ -738,6 +774,36 @@ func (d *omemo_device) heard(ctx context.Context, person jid.JID, node string, p
 			d.relist(ctx, person, version, devices)
 		})
 	})
+}
+
+// heeds says whether a change someone's server tells of to their device list
+// in a version is the account's to heed: the account's own list, one being
+// read, one it keeps, or a hosted account's contact's whose presence it
+// sees, as their server tells it of their list. Anyone may tell the account
+// of a list, before the acceptance rule is asked: anyone else's is passed
+// over before anything is kept or asked, so that no one has lists read or
+// kept here only by telling of them.
+func (d *omemo_device) heeds(person jid.JID, version string) bool {
+	if person.Equal(d.address) {
+		return true
+	}
+	key := omemo_list_key(person, version)
+	d.listing.Lock()
+	_, relisting := d.relisting[key]
+	reading := d.reading[key] != nil || relisting
+	d.listing.Unlock()
+	if reading {
+		return true
+	}
+	if kept, _ := omemo_database(d.user).exists("select 1 from lists where account=? and person=?", d.account, person.String()); kept {
+		return true
+	}
+	if d.hosted != nil {
+		if item := xmpp_roster_item(d.hosted, person.String()); item != nil && (item.subscription == "to" || item.subscription == "both") {
+			return true
+		}
+	}
+	return false
 }
 
 // relist publishes the account's own list in a version again where it no

@@ -1933,7 +1933,8 @@ func api_account_featured(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []
 	return sl.None, nil
 }
 
-// mochi.account.remove(id) -> bool: Remove an account
+// mochi.account.remove(id) -> bool: Remove an account; a hosted one only in a
+// request that has passed a step-up (mochi.user.session.reauthenticate)
 func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.Tuple) (sl.Value, error) {
 	if len(args) != 1 {
 		return sl_error(fn, "syntax: <id: integer>")
@@ -1961,6 +1962,13 @@ func api_account_remove(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl
 	row, _ := db.row("select id, type, identifier, data, enabled from accounts where id=?", id)
 	if row == nil {
 		return sl.False, nil
+	}
+	// A hosted account goes with what it published and its followers, which
+	// signing in again does not bring back, so its removal needs a step-up
+	// passed in this request, whichever app or action asks
+	// (reauthentication_mark).
+	if ptype, _ := row["type"].(string); provider_network(ptype) && account_hosted_flag(row) && !reauthenticated(t) {
+		return sl_error(fn, "%v", refuse(http.StatusBadRequest, "errors.reauthentication_required", nil))
 	}
 	// An account shown on the profile leaves it either way below.
 	if on, _ := account_data(row)["profile"].(bool); on && row_int(row, "enabled") == 1 {

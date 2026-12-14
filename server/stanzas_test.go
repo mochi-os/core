@@ -686,7 +686,7 @@ func TestXMPPAccountRemoved(t *testing.T) {
 	other := env.mint(t, env.bob, "x2", "Phone")
 	desk := env.raw(t, "alice@example.com", phone, "desk")
 	kept := env.raw(t, "bob@example.com", other, "desk")
-	if value, err := api_account_remove(create_test_thread(env.alice, app), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x1")}, nil); err != nil || value != sl.True {
+	if value, err := api_account_remove(reauthenticated_thread(create_test_thread(env.alice, app)), sl.NewBuiltin("test", nil), sl.Tuple{sl.String("x1")}, nil); err != nil || value != sl.True {
 		t.Fatalf("remove = %v %v", value, err)
 	}
 	if n := listed(env.alice); n != 0 {

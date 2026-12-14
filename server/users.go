@@ -2113,8 +2113,10 @@ func api_user_activate(t *sl.Thread, fn *sl.Builtin, args sl.Tuple, kwargs []sl.
 // refresh tokens their other networks' clients kept through the suspension
 // have their rest go on from where it held it before it is lifted
 // (tokens_restart), and the devices they signed out of meanwhile lose their
-// keys (clients_departed). An account whose purge has come, or that the purge
-// has claimed (closure_claim), is being deleted, as a cancel finds it
+// keys before it too, while no sign-in can name one (clients_departed); a
+// restoring user's, whose files are being replaced, wait for the next
+// activation. An account whose purge has come, or that the purge has
+// claimed (closure_claim), is being deleted, as a cancel finds it
 // (closure_cancel): its suspension is lifted, its tokens' rest going on, and
 // nothing of it shown or resumed. All of it but the restore's settling is done
 // with the user's closure held, so the purge cannot claim the account between
@@ -2127,6 +2129,9 @@ func user_activate(id string) {
 		tokens_restart(id)
 		db.exec("update users set suspended=0 where uid=?", id)
 		return
+	}
+	if held := user_held(id); held != nil && !user_pending(held) {
+		clients_departed(held)
 	}
 	if suspended, _ := db.exists("select 1 from users where uid=? and suspended=1", id); suspended {
 		tokens_restart(id)
@@ -2141,7 +2146,6 @@ func user_activate(id string) {
 	if user == nil || user_pending(user) {
 		return
 	}
-	clients_departed(user)
 	if !file_exists(restore_mark(id)) {
 		user_resume(user)
 		return

@@ -23,8 +23,10 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -121,23 +123,77 @@ func keyring_known(user string, device string) bool {
 }
 
 // keyring_delete forgets a device of a user's with its keys and what waited
-// for it, and tells those who share a room with the user. A failed write is
-// answered, as a device's opening that fails on a background goroutine
-// deletes the device it made; a request's caller raises it.
+// for it, the signatures on its keys and those it made, and tells those who
+// share a room with the user. A failed write is answered, as a device's
+// opening that fails on a background goroutine deletes the device it made; a
+// request's caller raises it.
 func keyring_delete(user string, device string) error {
-	db := networks_database()
-	if !keyring_known(user, device) {
-		return nil
+	_, err := keyring_forget(user, device, "select 1 from devices where user=? and device=?", user, device)
+	return err
+}
+
+// keyring_retire is keyring_delete for the device as it was made at created:
+// one deleted and made again since is a later session's, and keeps its keys.
+// Answers whether it deleted the device.
+func keyring_retire(user string, device string, created int64) (bool, error) {
+	return keyring_forget(user, device, "select 1 from devices where user=? and device=? and created=?", user, device, created)
+}
+
+// keyring_forget deletes a device as keyring_delete does where the query
+// given finds it. The deletion and the change that tells of it are one
+// transaction, so a deletion that fails part way leaves the device as it
+// was, for a retry to find, delete and tell of, rather than gone with no one
+// told. The signatures the device made, on the account's master key, go
+// with it, or they would be served as a later device's of the same id; the
+// servers sharing a room are told the master key changed.
+func keyring_forget(user string, device string, query string, values ...any) (bool, error) {
+	tx, err := networks_database().internal.BeginTx(context.Background(), db_transaction_options)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var found int
+	if err := tx.QueryRow(query, values...).Scan(&found); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
 	}
 	for _, table := range []string{"devices", "onetime", "fallbacks", "messages"} {
-		if err := db.exec_e("delete from "+table+" where user=? and device=?", user, device); err != nil {
-			return err
+		if _, err := tx.Exec("delete from "+table+" where user=? and device=?", user, device); err != nil {
+			return false, err
 		}
 	}
-	if err := db.exec_e("delete from signatures where user=? and target=?", user, device); err != nil {
-		return err
+	if _, err := tx.Exec("delete from signatures where user=? and target=?", user, device); err != nil {
+		return false, err
 	}
-	return keyring_changed(user, device, nil, true)
+	made, err := tx.Exec("delete from signatures where user=? and signer=? and id=?", user, user, "ed25519:"+device)
+	if err != nil {
+		return false, err
+	}
+	signed, err := made.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	var previous int64
+	if err := tx.QueryRow("select coalesce(max(id), 0) from changes where user=? and viewer=''", user).Scan(&previous); err != nil {
+		return false, err
+	}
+	change, err := tx.Exec("insert into changes (user, created) values (?, ?)", user, now())
+	if err != nil {
+		return false, err
+	}
+	id, err := change.LastInsertId()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	keyring_announce(user, device, nil, true, previous, id)
+	if signed > 0 {
+		keyring_signing_tell(user)
+	}
+	return true, nil
 }
 
 // keyring_changed records that a user's devices changed and tells the other
@@ -150,9 +206,17 @@ func keyring_changed(user string, device string, keys json.RawMessage, deleted b
 		return err
 	}
 	row, _ := db.row("select max(id) as id from changes where user=?", user)
-	content := map[string]any{"user_id": user, "device_id": device, "stream_id": row_int(row, "id"), "deleted": deleted}
-	if id := row_int(previous, "id"); id > 0 {
-		content["prev_id"] = []int64{id}
+	keyring_announce(user, device, keys, deleted, row_int(previous, "id"), row_int(row, "id"))
+	return nil
+}
+
+// keyring_announce tells the other servers a user shares a room with of a
+// change to one of their devices recorded at id, the one before it at
+// previous, and wakes the syncs of those sharing a room with them.
+func keyring_announce(user string, device string, keys json.RawMessage, deleted bool, previous int64, id int64) {
+	content := map[string]any{"user_id": user, "device_id": device, "stream_id": id, "deleted": deleted}
+	if previous > 0 {
+		content["prev_id"] = []int64{previous}
 	} else {
 		content["prev_id"] = []int64{}
 	}
@@ -164,14 +228,19 @@ func keyring_changed(user string, device string, keys json.RawMessage, deleted b
 	}
 	keyring_tell(user, "m.device_list_update", content)
 	clients_wake_sharing(user)
-	return nil
 }
 
 // keyring_signing_changed records that a user's cross-signing keys changed
 // and tells the other servers they share a room with.
 func keyring_signing_changed(user string) {
-	db := networks_database()
-	db.exec("insert into changes (user, created) values (?, ?)", user, now())
+	networks_database().exec("insert into changes (user, created) values (?, ?)", user, now())
+	keyring_signing_tell(user)
+}
+
+// keyring_signing_tell tells the other servers a user shares a room with of
+// their cross-signing keys as they stand, and wakes the syncs of those
+// sharing a room with them.
+func keyring_signing_tell(user string) {
 	content := map[string]any{"user_id": user}
 	if master := keyring_signing_key(user, "master"); master != nil {
 		content["master_key"] = master

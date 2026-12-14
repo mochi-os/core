@@ -554,18 +554,29 @@ func (p *xmpp_presence) codes() map[string]bool {
 	return out
 }
 
-// ejection is the condition a room that puts the account out as it joins
-// refuses the join under, none of them passing (xmpp_passing): forbidden for
-// a ban (301), item-not-found for the room destroyed, not-allowed for a kick
-// (307) or anything else.
+// ejection is the condition under which a room's word that the account is
+// gone puts it out of the room: for good (xmpp_passing) as forbidden for a
+// ban (301), not-allowed for a kick (307), its membership taken (321) or the
+// room become for members (322), and item-not-found for the room destroyed;
+// for now as service-unavailable for the room's service shutting down (332)
+// and internal-server-error for a fault (333). None for a word with no reason,
+// the room's answer to an unavailable of the session's own, nor for a nick
+// changed (303): neither puts the account out of anything.
 func (p *xmpp_presence) ejection() string {
+	codes := p.codes()
 	switch {
-	case p.codes()["301"]:
+	case codes["301"]:
 		return "forbidden"
+	case codes["307"], codes["321"], codes["322"]:
+		return "not-allowed"
 	case p.User != nil && p.User.Destroy != nil:
 		return "item-not-found"
+	case codes["332"]:
+		return "service-unavailable"
+	case codes["333"]:
+		return "internal-server-error"
 	}
-	return "not-allowed"
+	return ""
 }
 
 // item is what a room's presence says of the occupant, or nil.
@@ -622,10 +633,15 @@ type xmpp_client struct {
 	joins    map[string]*xmpp_attempt
 	// left holds when each room was left or given up (depart).
 	left map[string]xmpp_departure
-	// dropped holds the rooms the user has left since the session began,
-	// until its passes over the rooms the account keeps are done (rejoin),
-	// which join from lists read before the leave and so join none of them.
-	dropped  map[string]bool
+	// dropped holds the rooms the user has left while any of the session's
+	// passes over the rooms the account keeps runs (rejoin), which join from
+	// lists read before the leave and so join none of them; passes counts
+	// those running, dropped going once none does.
+	dropped map[string]bool
+	passes  int
+	// work takes what follows the session being put out of a room (oust),
+	// done while the session runs (working).
+	work     chan func(context.Context)
 	services map[string]string
 	queue    chan xmpp_delivery
 	// sequence counts the batches queued and the rooms departed, ordering
@@ -675,7 +691,7 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 		return err
 	}
 	done := make(chan struct{})
-	c := &xmpp_client{l: l, session: session, address: address, rooms: map[string]string{}, sent: map[string]int64{}, markable: map[string]string{}, typing: map[string]*time.Timer{}, queries: map[string]*xmpp_query{}, answers: map[string]chan []byte{}, joins: map[string]*xmpp_attempt{}, left: map[string]xmpp_departure{}, dropped: map[string]bool{}, services: map[string]string{}, queue: make(chan xmpp_delivery, 256), done: done}
+	c := &xmpp_client{l: l, session: session, address: address, rooms: map[string]string{}, sent: map[string]int64{}, markable: map[string]string{}, typing: map[string]*time.Timer{}, queries: map[string]*xmpp_query{}, answers: map[string]chan []byte{}, joins: map[string]*xmpp_attempt{}, left: map[string]xmpp_departure{}, dropped: map[string]bool{}, passes: 1, work: make(chan func(context.Context), 16), services: map[string]string{}, queue: make(chan xmpp_delivery, 256), done: done}
 	// What the session starts runs while it does, and ends before it does.
 	var started sync.WaitGroup
 	defer started.Wait()
@@ -719,6 +735,9 @@ func xmpp_run(ctx context.Context, l *linked, s *linked_session) error {
 	s.outage.Store(nil)
 	started.Go(func() {
 		guard("XMPP session start", func() { xmpp_close(session) }, func() { c.begin(running) })
+	})
+	started.Go(func() {
+		guard("XMPP session work", func() { xmpp_close(session) }, func() { c.working(running) })
 	})
 	for {
 		select {
@@ -823,7 +842,7 @@ func (c *xmpp_client) begin(ctx context.Context) {
 		debug("XMPP account %s: carbons not enabled: %v", c.l.id, err)
 	}
 	c.catchup(ctx)
-	c.rejoin(ctx)
+	c.rejoin(ctx, nil)
 }
 
 // send writes a stanza from outside the handler. mellium is given a context
@@ -1492,10 +1511,29 @@ func (c *xmpp_client) presence(p *xmpp_presence) {
 			}
 			condition, _ := xmpp_conditions(names)
 			c.joined(bare, xmpp_denial{condition})
-		case self && waiting != nil && p.Type == "unavailable":
-			// The room put the account out as it came - a kick, a ban, the
-			// room destroyed - which refuses the join for good.
-			c.joined(bare, xmpp_denial{p.ejection()})
+		case self && p.Type == "unavailable":
+			// The room's word that the account is gone. Put out - a kick, a
+			// ban, its membership taken, the room become for members or
+			// destroyed - for good, or for now by its service going down or
+			// failing: a join of a room the session was not in is refused,
+			// and a room it was in - joined, or under another nick as a
+			// join waits - is taken from it (oust), refusing that join.
+			// Its answer to an unavailable the session sent before the join
+			// began - a leave, or a late answer told the account goes
+			// (vacate) - and a nick changed (303) put the account out of
+			// nothing: a join waits for its own answer, which for a nick
+			// changed is the room's word on the new nick, and a room joined
+			// takes the new nick (renamed).
+			condition := p.ejection()
+			switch {
+			case condition == "" && waiting == nil && p.codes()["303"] && p.item() != nil && p.item().Nick != "":
+				c.renamed(bare, from.Resourcepart(), p.item().Nick)
+			case condition == "":
+			case waiting != nil && waiting.prior == "":
+				c.joined(bare, xmpp_denial{condition})
+			default:
+				c.oust(bare, condition, waiting)
+			}
 		case self && waiting != nil:
 			c.joined(bare, nil)
 		case !self && from.Resourcepart() != "" && p.Type != "error":
@@ -1541,6 +1579,9 @@ type xmpp_attempt struct {
 	// sent says whether its presence has gone, set and read with order held
 	// (join, announce).
 	sent bool
+	// prior is the nick the session was in the room under as the join
+	// began, which the join asks to change, or "" for a room it was not in.
+	prior string
 }
 
 // settle gives a join its answer.
@@ -1551,13 +1592,18 @@ func (j *xmpp_attempt) settle(err error) {
 
 // joined settles a join waiting for the room's answer. A refusal takes the
 // room from the session with it, at once and in the order the room's
-// stanzas came, so a join of the room begun after keeps what it set.
+// stanzas came, so a join of the room begun after keeps what it set; and
+// departs it (depart), so what the room says after is set aside, and the
+// word queued before that the room is the account's - a leave's, which the
+// join's beginning forgot, above all - is not told (current). A refused
+// change of the nick of a room the session is in leaves it there under its
+// prior nick, as the room does.
 func (c *xmpp_client) joined(room string, err error) {
 	c.lock.Lock()
 	j := c.joins[room]
 	delete(c.joins, room)
 	if j != nil && err != nil {
-		delete(c.rooms, room)
+		c.undo(room, j)
 	}
 	c.lock.Unlock()
 	if j != nil {
@@ -1567,16 +1613,17 @@ func (c *xmpp_client) joined(room string, err error) {
 
 // unjoin gives up a join of a room that waits still, for a reason of its
 // own - its presence not sent, no answer in time, its session ending: the
-// room goes from the session, and the join is settled with the reason, for
-// the joins waiting for it too. One the room answered meanwhile keeps its
-// answer. Answers the join's answer.
+// room goes from the session, or stays under its prior nick where the join
+// asked to change it, taken not to have changed, as the room most likely
+// has it still; and the join is settled with the reason, for the joins
+// waiting for it too. One the room answered meanwhile keeps its answer.
+// Answers the join's answer.
 func (c *xmpp_client) unjoin(room string, j *xmpp_attempt, err error) error {
 	c.lock.Lock()
 	waiting := c.joins[room] == j
 	if waiting {
 		delete(c.joins, room)
-		delete(c.rooms, room)
-		c.depart(room)
+		c.undo(room, j)
 	}
 	c.lock.Unlock()
 	if waiting {
@@ -1587,6 +1634,19 @@ func (c *xmpp_client) unjoin(room string, j *xmpp_attempt, err error) error {
 	return j.err
 }
 
+// undo takes back what a join that ended with no room joined set: the room
+// goes from the session, departed; or, for a join asking to change the nick
+// of a room the session is in, the room stays under its prior nick, with no
+// departure, the session in it still. Called with c.lock held.
+func (c *xmpp_client) undo(room string, j *xmpp_attempt) {
+	if j.prior != "" {
+		c.rooms[room] = j.prior
+		return
+	}
+	delete(c.rooms, room)
+	c.depart(room)
+}
+
 // vacate tells a room the session left or gave up joining, which says after
 // that the account is in it - the answer to a join that timed out or whose
 // caller went - that the account goes, so the server does not keep it there
@@ -1595,6 +1655,7 @@ func (c *xmpp_client) unjoin(room string, j *xmpp_attempt, err error) error {
 // follow the presence of a join of the room begun since (join).
 func (c *xmpp_client) vacate(occupant jid.JID) {
 	room := occupant.Bare().String()
+	xmpp_vacating(room)
 	c.order.Lock()
 	defer c.order.Unlock()
 	c.lock.Lock()
@@ -1606,6 +1667,93 @@ func (c *xmpp_client) vacate(occupant jid.JID) {
 		return
 	}
 	c.send(context.Background(), `<presence xmlns="jabber:client" type="unavailable" to="`+xmpp_escape(occupant.String())+`"/>`)
+}
+
+// xmpp_vacating runs as vacate is about to wait for order; tests hold one
+// there.
+var xmpp_vacating = func(room string) {}
+
+// oust takes a room the session is in from it as the room puts the account
+// out, under the condition given (ejection): a room joined, with no join of
+// it under way (j nil), or one whose join under another nick (j, with a
+// prior nick) waits, which the room's word refuses. The room is departed.
+// Put out for good - a kick, a ban, its membership taken, the room become
+// for members or destroyed - it is no longer kept, nor tried again by the
+// passes over the rooms the account keeps (dropped), nor kept in the
+// bookmarks the account's clients join by, and the app is told the account
+// left it. Put out for now - its service going down or failing - it stays
+// kept and bookmarked, and is tried again as the sign-in pass tries a room
+// not joined for a passing reason (rejoin), a pass running from now so that
+// a leave meanwhile stands (dropped). It goes with order held, as a leave
+// does (room_leave), and only while the session is in the room still with
+// no join of it under way but the one refused, whose own answer the room's
+// word cannot be otherwise. The bookmark's withdrawal and the trying again
+// are the session's work (working), away from the reader, which a request's
+// answer comes through.
+func (c *xmpp_client) oust(room string, condition string, j *xmpp_attempt) {
+	good := !xmpp_passing(xmpp_denial{condition})
+	c.order.Lock()
+	c.lock.Lock()
+	_, present := c.rooms[room]
+	out := present && c.joins[room] == j
+	if out {
+		delete(c.rooms, room)
+		delete(c.joins, room)
+		c.depart(room)
+		switch {
+		case good && c.dropped != nil:
+			c.dropped[room] = true
+		case !good:
+			if c.dropped == nil {
+				c.dropped = map[string]bool{}
+			}
+			delete(c.dropped, room)
+			c.passes++
+		}
+	}
+	c.lock.Unlock()
+	if out && good {
+		c.unkeep(room)
+	}
+	c.order.Unlock()
+	if !out {
+		return
+	}
+	if j != nil {
+		j.settle(xmpp_denial{condition})
+	}
+	work := func(ctx context.Context) { c.rejoin(ctx, map[string]bool{room: true}) }
+	if good {
+		c.emit([]map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "left": true}})
+		work = func(ctx context.Context) { c.unbookmark(ctx, room) }
+	}
+	select {
+	case c.work <- work:
+	case <-c.done:
+	}
+}
+
+// renamed follows the session's nick in a room it is in changing, as the
+// room's word on the old nick going says (XEP-0045 7.6): the late answer to
+// a join under another nick given up (unjoin), or the room's own doing. The
+// new nick is held and kept, with order held (keep).
+func (c *xmpp_client) renamed(room string, old string, nick string) {
+	c.order.Lock()
+	defer c.order.Unlock()
+	c.lock.Lock()
+	held := c.rooms[room] == old && c.joins[room] == nil
+	if held {
+		c.rooms[room] = nick
+	}
+	c.lock.Unlock()
+	if !held {
+		return
+	}
+	rooms := xmpp_rooms(c.l)
+	if entry := rooms[room]; entry != nil {
+		entry["nick"] = nick
+		c.l.store("rooms", rooms)
+	}
 }
 
 // === Presence ===
@@ -1795,8 +1943,25 @@ func (c *xmpp_client) bookmarks(ctx context.Context) []xmpp_bookmark {
 	return out
 }
 
-// bookmark keeps a room for the account's clients to join.
+// xmpp_bookmarking runs as a room joined is about to be bookmarked; tests
+// hold one there.
+var xmpp_bookmarking = func(room string) {}
+
+// bookmark keeps a room the session has joined and kept for the account's
+// clients to join, and withdraws it again where the session has let the room
+// go meanwhile: the leave's withdrawal (room_leave) may have gone before the
+// bookmark did. A leave after the session is seen in the room withdraws it
+// after the bookmark has gone.
 func (c *xmpp_client) bookmark(ctx context.Context, room string, name string, nick string) {
+	xmpp_bookmarking(room)
+	defer func() {
+		c.lock.Lock()
+		_, present := c.rooms[room]
+		c.lock.Unlock()
+		if !present {
+			c.unbookmark(ctx, room)
+		}
+	}()
 	options := `<publish-options><x xmlns="jabber:x:data" type="submit"><field var="FORM_TYPE" type="hidden"><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var="pubsub#persist_items"><value>true</value></field><field var="pubsub#max_items"><value>max</value></field><field var="pubsub#send_last_published_item"><value>never</value></field><field var="pubsub#access_model"><value>whitelist</value></field></x></publish-options>`
 	item := `<item id="` + xmpp_escape(room) + `"><conference xmlns="urn:xmpp:bookmarks:1" name="` + xmpp_escape(name) + `" autojoin="true"><nick>` + xmpp_escape(nick) + `</nick></conference></item>`
 	if err := c.query(ctx, `<iq xmlns="jabber:client" type="set"><pubsub xmlns="http://jabber.org/protocol/pubsub"><publish node="urn:xmpp:bookmarks:1">`+item+`</publish>`+options+`</pubsub></iq>`, &xmpp_head{}); err != nil {
@@ -1823,8 +1988,12 @@ func xmpp_rooms(l *linked) map[string]map[string]any {
 // seen keeps when a room's latest message came, from which the next join
 // asks for history: a live message's time is when it came, a message of the
 // room's history the time the room stamped it with (xmpp_events), never
-// later than now. One kept from the future is no time at all.
+// later than now. One kept from the future is no time at all. It goes with
+// order held, as every change to the rooms kept does (keep), so a room let
+// go of meanwhile is kept no more and changes nothing.
 func (c *xmpp_client) seen(room string, created int64) {
+	c.order.Lock()
+	defer c.order.Unlock()
 	rooms := xmpp_rooms(c.l)
 	entry := rooms[room]
 	if entry == nil {
@@ -1835,21 +2004,33 @@ func (c *xmpp_client) seen(room string, created int64) {
 		return
 	}
 	entry["seen"] = created
+	xmpp_rooms_writing(room)
 	c.l.store("rooms", rooms)
 }
+
+// xmpp_rooms_writing runs as a change to the rooms kept, having read them,
+// is about to write them back (seen, keep); tests hold one there.
+var xmpp_rooms_writing = func(room string) {}
 
 // rejoin joins the rooms the account keeps, and those it has bookmarked to
 // join, at sign-in, trying again those not joined for a passing reason - a
 // room on a server that has just started refuses whoever reaches it first -
-// for as long as the session runs. A room the user leaves meanwhile is
-// neither joined nor tried again (dropped).
-func (c *xmpp_client) rejoin(ctx context.Context) {
+// for as long as the session runs; or, given rooms the session was put out
+// of for now (oust), tries those again in the same way, after the first
+// wait. A room the user leaves meanwhile is neither joined nor tried again
+// (dropped). It is a pass, counted as running from its start (passes).
+func (c *xmpp_client) rejoin(ctx context.Context, failed map[string]bool) {
 	defer func() {
 		c.lock.Lock()
-		c.dropped = nil
+		c.passes--
+		if c.passes == 0 {
+			c.dropped = nil
+		}
 		c.lock.Unlock()
 	}()
-	failed := c.enter(ctx, nil)
+	if failed == nil {
+		failed = c.enter(ctx, nil)
+	}
 	for n := 0; len(failed) > 0; n++ {
 		select {
 		case <-ctx.Done():
@@ -1857,6 +2038,25 @@ func (c *xmpp_client) rejoin(ctx context.Context) {
 		case <-time.After(xmpp_retry(n)):
 		}
 		failed = c.enter(ctx, failed)
+	}
+}
+
+// working does what follows the session being put out of a room (oust) -
+// its bookmark withdrawn, or the room tried again - each away from the
+// reader and the rest, for as long as the session runs; each ends before it
+// does.
+func (c *xmpp_client) working(ctx context.Context) {
+	var running sync.WaitGroup
+	defer running.Wait()
+	for {
+		select {
+		case f := <-c.work:
+			running.Go(func() {
+				guard("XMPP room work", nil, func() { f(ctx) })
+			})
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
@@ -1920,22 +2120,21 @@ func (c *xmpp_client) enter(ctx context.Context, only map[string]bool) map[strin
 		if name == "" {
 			name = c.room_name(ctx, room)
 		}
-		// A room the user left as its join was answered is neither kept
-		// again nor told of: the keeping goes with order held, as the
-		// leave's going does (room_leave), and the telling carries the
-		// session's sequence as it was decided on, so a leave after sets it
-		// aside however long it waits in the queue (current).
+		// A room the user left, or the room put the account out of, as its
+		// join was answered is neither kept again nor told of: the keeping
+		// goes with order held, as the leave's going does (room_leave), and
+		// the telling carries the session's sequence as it was decided on,
+		// so a leave after sets it aside however long it waits in the queue
+		// (current).
 		c.order.Lock()
 		c.lock.Lock()
 		dropped := c.dropped[room]
 		c.sequence++
 		sequence := c.sequence
 		c.lock.Unlock()
-		if !dropped {
-			c.keep(room, nick, name)
-		}
+		kept := !dropped && c.keep(room, nick, name)
 		c.order.Unlock()
-		if dropped {
+		if !kept {
 			continue
 		}
 		c.post([]map[string]any{{"kind": "room", "conversation": "xmpp:" + room, "room": true, "name": name}}, sequence)
@@ -1943,8 +2142,18 @@ func (c *xmpp_client) enter(ctx context.Context, only map[string]bool) map[strin
 	return failed
 }
 
-// keep records a room joined in the account's data.
-func (c *xmpp_client) keep(room string, nick string, name string) {
+// keep records a room joined in the account's data, and answers whether it
+// did: only for a room the session is in still, which a leave meanwhile has
+// let go of (room_leave). Called with order held, as every change to the
+// rooms kept is (seen, unkeep), so none writes back what another has just
+// changed: a room a leave has just let go of, above all.
+func (c *xmpp_client) keep(room string, nick string, name string) bool {
+	c.lock.Lock()
+	_, present := c.rooms[room]
+	c.lock.Unlock()
+	if !present {
+		return false
+	}
 	rooms := xmpp_rooms(c.l)
 	entry := rooms[room]
 	if entry == nil {
@@ -1955,7 +2164,19 @@ func (c *xmpp_client) keep(room string, nick string, name string) {
 	if name != "" {
 		entry["name"] = name
 	}
+	xmpp_rooms_writing(room)
 	c.l.store("rooms", rooms)
+	return true
+}
+
+// unkeep stops keeping a room in the account's data. Called with order held
+// (keep).
+func (c *xmpp_client) unkeep(room string) {
+	rooms := xmpp_rooms(c.l)
+	if _, kept := rooms[room]; kept {
+		delete(rooms, room)
+		c.l.store("rooms", rooms)
+	}
 }
 
 // xmpp_present is a join tried again (join's again) of a room the session
@@ -2009,7 +2230,7 @@ func (c *xmpp_client) join(ctx context.Context, room string, nick string, since 
 			return "", xmpp_present
 		}
 		if under == nil {
-			j = &xmpp_attempt{nick: nick, done: make(chan struct{})}
+			j = &xmpp_attempt{nick: nick, done: make(chan struct{}), prior: c.rooms[room]}
 			c.joins[room] = j
 			c.rooms[room] = nick
 			delete(c.left, room)
@@ -2237,7 +2458,14 @@ func (c *xmpp_client) room_join(ctx context.Context, address string) (string, st
 	if err != nil {
 		return "", "", err
 	}
-	c.keep(room.String(), nick, name)
+	// A leave once the room answered gave the join up, as one before it
+	// does (forget): nothing is kept or bookmarked.
+	c.order.Lock()
+	kept := c.keep(room.String(), nick, name)
+	c.order.Unlock()
+	if !kept {
+		return "", "", context.Canceled
+	}
 	c.bookmark(ctx, room.String(), name, nick)
 	return room.String(), name, nil
 }
@@ -2285,7 +2513,13 @@ func (c *xmpp_client) room_create(ctx context.Context, people []string, name str
 	for _, person := range people {
 		c.send(ctx, `<message xmlns="jabber:client" to="`+xmpp_escape(person)+`" id="`+xmpp_escape(uid())+`"><x xmlns="jabber:x:conference" jid="`+xmpp_escape(room)+`"/></message>`)
 	}
-	c.keep(room, nick, name)
+	// A room left meanwhile is neither kept nor bookmarked (room_join).
+	c.order.Lock()
+	kept := c.keep(room, nick, name)
+	c.order.Unlock()
+	if !kept {
+		return "", context.Canceled
+	}
 	c.bookmark(ctx, room, name, nick)
 	return room, nil
 }
@@ -2299,7 +2533,8 @@ func (c *xmpp_client) room_leave(ctx context.Context, room string) {
 	// A join of the room under way is given up and the unavailable sent with
 	// order held, so its presence cannot follow the leave (join). The room is
 	// forgotten before the unavailable goes, so the room's word on it is not
-	// taken for the answer to a join given up.
+	// taken for the answer to a join given up; and no longer kept with order
+	// held still, as every change to the rooms kept is (keep).
 	c.order.Lock()
 	c.lock.Lock()
 	nick := c.rooms[room]
@@ -2308,13 +2543,9 @@ func (c *xmpp_client) room_leave(ctx context.Context, room string) {
 	if nick != "" {
 		c.send(ctx, `<presence xmlns="jabber:client" type="unavailable" to="`+xmpp_escape(room+"/"+nick)+`"/>`)
 	}
+	c.unkeep(room)
 	xmpp_leave_sent(room)
 	c.order.Unlock()
-	rooms := xmpp_rooms(c.l)
-	if _, kept := rooms[room]; kept {
-		delete(rooms, room)
-		c.l.store("rooms", rooms)
-	}
 	c.unbookmark(ctx, room)
 }
 

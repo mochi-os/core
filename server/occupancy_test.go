@@ -2808,16 +2808,11 @@ func TestXMPPHostedRoomCreateQuiet(t *testing.T) {
 	saved := xmpp_history_wait
 	xmpp_history_wait = 100 * time.Millisecond
 	t.Cleanup(func() { xmpp_history_wait = saved })
-	env := create_xmpp_server_env(t)
-	fake := env.apps(t)
-	fake.allow(env.bob, "alice@example.com")
-	client := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
-	client.send(`<presence xmlns="jabber:client"/>`)
-	xmpp_online(t, "bob@example.com", "phone")
-	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
-	users := db_open("db/users.db")
 	// Alice goes quiet as the account at an address is looked up for a
-	// delivery: hers while a join of hers is under way, or bob's.
+	// delivery: hers while a join of hers is under way, or bob's. The lookup
+	// is replaced before the server runs and put back once it has stopped,
+	// as the engine's work reads it until then.
+	var env *xmpp_env
 	joining := func() bool {
 		xmpp_joinings_lock.Lock()
 		defer xmpp_joinings_lock.Unlock()
@@ -2846,10 +2841,18 @@ func TestXMPPHostedRoomCreateQuiet(t *testing.T) {
 		}
 		lock.Unlock()
 		if hit {
-			users.exec("update users set status='closing' where uid=?", env.alice.UID)
+			db_open("db/users.db").exec("update users set status='closing' where uid=?", env.alice.UID)
 		}
 		return found
 	}
+	env = create_xmpp_server_env(t)
+	fake := env.apps(t)
+	fake.allow(env.bob, "alice@example.com")
+	client := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client.send(`<presence xmlns="jabber:client"/>`)
+	xmpp_online(t, "bob@example.com", "phone")
+	a := &xmpp_account{user: env.alice, id: "x1", address: mustjid("alice@example.com")}
+	users := db_open("db/users.db")
 	people := []jid.JID{mustjid("bob@example.com"), mustjid("carol@remote.test")}
 	kept := func() string {
 		rows, _ := db_user_brief(env.alice, "networks").rows("select room from joined where account='x1' order by created desc, rowid desc limit 1")

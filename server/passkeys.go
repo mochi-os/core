@@ -418,7 +418,9 @@ func web_passkey_login_finish(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network, input.Proof)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	// Take the ceremony session, used once
 	row, err := ceremony_take("data", "id=? and type='login'", input.Ceremony)

@@ -460,6 +460,15 @@ func (r *xmpp_resource) joined(room jid.JID) bool {
 	return in
 }
 
+// entering reports whether the client has asked to join a room and waits for
+// the room's word on it.
+func (r *xmpp_resource) entering(room jid.JID) bool {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	_, joining := r.joining[room.Bare().String()]
+	return joining
+}
+
 // xmpp_room_codes are the status codes a room's presence carries (XEP-0045):
 // 110 for the occupant it is sent to, 303 for a nick that changes.
 func xmpp_room_codes(s *xmpp_stanza) map[string]bool {
@@ -544,9 +553,12 @@ func xmpp_message_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID, 
 		return
 	}
 	if kind == "groupchat" {
-		// A room's message is for a client in the room; one for a client not
-		// online is dropped (RFC 6121).
-		if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil && to.Resourcepart() != "" && r.joined(from.Bare()) {
+		// A room's message is for a client in the room, or joining it: a
+		// room sends what it decides on each stanza once it has decided, so
+		// a message it decided after taking the client in can come before
+		// its word on the join, which puts the client in the room. One for
+		// a client not online is dropped (RFC 6121).
+		if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil && to.Resourcepart() != "" && (r.joined(from.Bare()) || r.entering(from.Bare())) {
 			r.send(s.text(xmpp_ns_client))
 		}
 		return
@@ -1494,6 +1506,7 @@ func xmpp_presence_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID,
 	case "", "unavailable":
 		if to.Resourcepart() != "" {
 			if r := xmpp_resource_get(a.address.String(), to.Resourcepart()); r != nil {
+				xmpp_presence_reaching(r, s, from)
 				r.rooms_heard(s, from)
 				r.send(s.text(xmpp_ns_client))
 			}
@@ -1541,6 +1554,10 @@ func xmpp_presence_in(a *xmpp_account, s *xmpp_stanza, from jid.JID, to jid.JID,
 		}
 	}
 }
+
+// xmpp_presence_reaching runs as presence for one of an account's clients
+// is about to reach it; tests hold one there.
+var xmpp_presence_reaching = func(r *xmpp_resource, s *xmpp_stanza, from jid.JID) {}
 
 // xmpp_probe_answer answers a contact asking for the account's presence:
 // each client's and Mochi's, or unavailable where none is online, or, to

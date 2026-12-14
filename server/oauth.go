@@ -2291,7 +2291,9 @@ func web_oauth_exchange(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, body.Network, body.Proof)
+	if !network_login_carry(c, body.Network, body.Proof) {
+		return
+	}
 
 	// Single-use: consume the row whether or not the verifier matches, so a
 	// brute-force search of verifiers can't try multiple times.

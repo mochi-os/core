@@ -94,7 +94,9 @@ func web_login_verify(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, body.Network, body.Proof)
+	if !network_login_carry(c, body.Network, body.Proof) {
+		return
+	}
 	if body.Code == "" {
 		respond_error(c, http.StatusBadRequest, "missing_code", "errors.missing_code", nil)
 		return
@@ -409,7 +411,9 @@ func web_auth_totp(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network, input.Proof)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	user := user_by_username(input.Email)
 	if user == nil {
@@ -874,7 +878,9 @@ func web_auth_mfa(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network, input.Proof)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	// Load partial session
 	db := db_open("db/sessions.db")
@@ -1497,7 +1503,9 @@ func web_recovery_login(c *gin.Context) {
 		respond_error(c, http.StatusBadRequest, "invalid_request", "errors.invalid_request", nil)
 		return
 	}
-	network_login_carry(c, input.Network, input.Proof)
+	if !network_login_carry(c, input.Network, input.Proof) {
+		return
+	}
 
 	// Normalize code (remove dashes, case-sensitive)
 	code := strings.ReplaceAll(input.Code, "-", "")

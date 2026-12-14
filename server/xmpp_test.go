@@ -708,7 +708,16 @@ func TestXMPPRoomSeen(t *testing.T) {
 		t.Fatal(err)
 	}
 	room := "club@rooms.example.org"
-	c.keep(room, "alice", "Club")
+	// The room joined, and kept as a join keeps it, with order held.
+	c.lock.Lock()
+	c.rooms[room] = "alice"
+	c.lock.Unlock()
+	c.order.Lock()
+	kept := c.keep(room, "alice", "Club")
+	c.order.Unlock()
+	if !kept {
+		t.Fatal("CONTROL: the room joined was not kept")
+	}
 	c.seen(room, now()+86400*365*70)
 	if seen := as_int64(xmpp_rooms(c.l)[room]["seen"]); seen > now() {
 		t.Errorf("THE POINT: a room's latest message kept as come from the future: %d", seen)

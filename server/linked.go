@@ -967,12 +967,25 @@ func network_login_exchange(c *gin.Context, pending map[string]any, challenge st
 // pending identity's token a native app's login sent in its body, and proof,
 // the verifier of the challenge the token is bound to: the app has no cookie
 // to keep them in (network_login_exchange). Every login completion that
-// establishes a session calls it with its body's network and proof fields.
-func network_login_carry(c *gin.Context, token string, proof string) {
-	if token != "" {
-		c.Set("network_login", token)
-		c.Set("network_login_proof", proof)
+// establishes a session calls it with its body's network and proof fields
+// before it makes or signs in anyone, and stops if it answers false: the
+// token names a waiting identity bound to a challenge proof is not the
+// verifier of, and the login has been refused. Going on would sign the user
+// in, or make them, without joining the identity and without saying so, as
+// for an app from before the binding, which sends no proof. The identity
+// waits on for the app that holds it.
+func network_login_carry(c *gin.Context, token string, proof string) bool {
+	if token == "" {
+		return true
 	}
+	if pending := network_login_waiting(token); pending != nil && !pending.proves(proof) {
+		name := resolve_core_label(request_language(c, web_user(c)), "account.display."+pending.Kind, nil)
+		respond_error(c, http.StatusForbidden, "app_update_required", "errors.app_update_required", map[string]any{"network": name})
+		return false
+	}
+	c.Set("network_login", token)
+	c.Set("network_login_proof", proof)
+	return true
 }
 
 // network_login_set keeps the pending identity's id with the browser for the
@@ -1008,6 +1021,38 @@ func network_login_apply(c *gin.Context, user *User) {
 	}
 }
 
+// network_login_pending is a pending identity as network_login_keep kept it:
+// the account, its profile and credential, and for a native app's the
+// challenge it is bound to (network_login_exchange).
+type network_login_pending struct {
+	Kind      string         `json:"kind"`
+	Subject   string         `json:"subject"`
+	Profile   linked_profile `json:"profile"`
+	Data      map[string]any `json:"data"`
+	Challenge string         `json:"challenge"`
+}
+
+// network_login_waiting reads the pending identity id names, if it is still
+// waiting and whole enough to join; nil otherwise.
+func network_login_waiting(id string) *network_login_pending {
+	row, _ := db_open("db/sessions.db").row("select data from ceremonies where id=? and type='network_login' and expires>?", id, now())
+	if row == nil {
+		return nil
+	}
+	var pending network_login_pending
+	if err := json.Unmarshal([]byte(row_string(row, "data")), &pending); err != nil || !linked_kind(pending.Kind) || pending.Subject == "" || pending.Profile.ID == "" || pending.Data == nil {
+		return nil
+	}
+	return &pending
+}
+
+// proves reports whether proof is the verifier of the challenge the identity
+// is bound to; any proof, or none, does for one bound to none, as a
+// browser's is.
+func (p *network_login_pending) proves(proof string) bool {
+	return p.Challenge == "" || subtle.ConstantTimeCompare([]byte(oauth_challenge(proof)), []byte(p.Challenge)) == 1
+}
+
 // network_login_join joins the pending identity id names, if it is still
 // waiting, to user, spending it. A native app's, kept bound to the challenge
 // its exchange proved (network_login_exchange), joins only with proof, the
@@ -1016,21 +1061,8 @@ func network_login_apply(c *gin.Context, user *User) {
 // proof, so an app's token set as the cookie joins nothing either; a
 // browser's own identity, kept with no challenge, joins by its cookie alone.
 func network_login_join(user *User, id string, proof string) {
-	row, _ := db_open("db/sessions.db").row("select data from ceremonies where id=? and type='network_login' and expires>?", id, now())
-	if row == nil {
-		return
-	}
-	var pending struct {
-		Kind      string         `json:"kind"`
-		Subject   string         `json:"subject"`
-		Profile   linked_profile `json:"profile"`
-		Data      map[string]any `json:"data"`
-		Challenge string         `json:"challenge"`
-	}
-	if err := json.Unmarshal([]byte(row_string(row, "data")), &pending); err != nil || !linked_kind(pending.Kind) || pending.Subject == "" || pending.Profile.ID == "" || pending.Data == nil {
-		return
-	}
-	if pending.Challenge != "" && subtle.ConstantTimeCompare([]byte(oauth_challenge(proof)), []byte(pending.Challenge)) != 1 {
+	pending := network_login_waiting(id)
+	if pending == nil || !pending.proves(proof) {
 		return
 	}
 	// Spent by the login that takes it: of two racing, only one goes on.

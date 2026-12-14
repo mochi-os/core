@@ -395,14 +395,23 @@ func clients_authenticate(c *gin.Context) *clients_session {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The token does not allow the client interface")
 		return nil
 	}
-	// A user gone ends the device; a suspended one keeps it, refused.
-	user := user_by_uid(t.User)
+	// A user gone ends the device; a suspended one keeps it, refused. One
+	// read of the user decides, so a suspension lifted as the request is
+	// answered never has a suspended user's device taken for one gone. A read
+	// that fails asks the client to come back, its session kept.
+	user, err := signin_user(t.User)
+	clients_deciding()
+	if err != nil {
+		c.Header("Retry-After", strconv.Itoa(signin_busy))
+		clients_error(c, http.StatusServiceUnavailable, "M_UNKNOWN", "The account could not be read now")
+		return nil
+	}
 	if user == nil {
-		if user_suspended(t.User) {
-			clients_locked(c)
-			return nil
-		}
 		return refuse(false)
+	}
+	if user.Suspended {
+		clients_locked(c)
+		return nil
 	}
 	// A user whose files a restore is replacing is asked to come back, as
 	// every other way in asks them, and their client keeps its session: a
@@ -449,6 +458,10 @@ func clients_authenticate(c *gin.Context) *clients_session {
 // clients_authenticating runs as a request's token has been read and before
 // its device is recorded; tests sign the device out there.
 var clients_authenticating = func() {}
+
+// clients_deciding runs as a request's user has been read and before what
+// was read is answered; tests lift the user's suspension there.
+var clients_deciding = func() {}
 
 // clients_held answers the session of a suspended user's device for signing
 // it out, which a suspension leaves them (clients_logout), or nil, writing
@@ -974,6 +987,7 @@ func clients_login(c *gin.Context, domain spec.ServerName) {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "That device is another client's")
 		return
 	}
+	clients_reclaim(user, h.id, body.Device)
 	m, err := signin_mint(user, "", label, "matrix", h.id, clients_api_scopes[0], "", body.Device, body.Refresh, password.Hash)
 	if err == signin_revoked {
 		clients_error(c, http.StatusForbidden, "M_FORBIDDEN", "The address or the password is wrong")
@@ -1455,9 +1469,10 @@ func encryption_device_read(user *User, account string) (string, error) {
 // closure is taken first and the device's hold under it, so a sign-out
 // waiting on a closure holds none of the holds other users' devices share;
 // no holder of a closure takes a device's hold. A read that fails, of
-// Mochi's own device or of the device's tokens, fails the request, as a
-// write that fails does, rather than sign out Mochi's device or answer a
-// device signed out whose tokens still work.
+// Mochi's own device, of the device's tokens or of a suspended user's device
+// as it stands, fails the request, as a write that fails does, rather than
+// sign out Mochi's device, answer a device signed out whose tokens still
+// work, or leave its keys waiting with no record of which they are.
 func clients_device_delete(s *clients_session, device string) bool {
 	return must(clients_device_end(s, device))
 }
@@ -1484,12 +1499,19 @@ func clients_device_end(s *clients_session, device string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	suspended := user_suspended(s.user.UID)
+	var made map[string]any
+	if suspended {
+		if made, err = networks_database().row("select created from devices where user=? and device=?", s.h.address, device); err != nil {
+			return false, err
+		}
+	}
 	for _, row := range rows {
 		token_delete(row_string(row, "hash"))
 	}
 	pushers_device_forget(s, device)
-	if user_suspended(s.user.UID) {
-		clients_departing(s, device)
+	if suspended {
+		clients_departing(s, device, row_int(made, "created"))
 		return true, nil
 	}
 	must(keyring_delete(s.h.address, device))
@@ -1530,28 +1552,36 @@ func clients_revoke(uid string, account string, device string) (bool, error) {
 }
 
 // clients_departing records a device a suspended user signed out, whose keys
-// wait for the suspension to be lifted (clients_departed). The record is the
-// user's alone, among the internal settings of their own database, so a user
-// deleted meanwhile leaves none of it behind, and the deletion takes their
-// devices (clients_forget).
-func clients_departing(s *clients_session, device string) {
+// wait for the suspension to be lifted (clients_departed): the device as it
+// stands, made at created. The record is the user's alone, among the
+// internal settings of their own database, so a user deleted meanwhile
+// leaves none of it behind, and the deletion takes their devices
+// (clients_forget).
+func clients_departing(s *clients_session, device string, created int64) {
 	db := db_user(s.user, "user")
 	defer db.close()
 	if db == nil {
 		return
 	}
-	db.exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/"+s.h.id+"/"+device, json_encode(map[string]any{"account": s.h.id, "address": s.h.address, "device": device}), now())
+	db.exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/"+s.h.id+"/"+device, json_encode(map[string]any{"account": s.h.id, "address": s.h.address, "device": device, "created": created}), now())
 }
 
 // clients_departed deletes the keys of the devices a user signed out while
-// suspended (clients_departing), as the suspension is lifted, telling those
-// who share a room with them as signing out tells them. A device whose
-// account has gone since went with it (clients_forget), and its address may
-// be another account's now, so it is left alone. One whose deletion fails
-// stays recorded, for the next activation. A device a sign-in names again
-// by then loses them too: they are the session signed out's, and a device's
-// stored keys never change (keyring_upload), so the new sign-in could never
-// put up its own beside them; its next request makes the device again.
+// suspended (clients_departing), telling those who share a room with them as
+// signing out tells them. An activation runs it with the user's closure held
+// before it lifts the suspension, while no sign-in can name a device and the
+// user's devices are refused (clients_locked), so a sign-in naming one once
+// it is lifted finds its keys gone and makes it again. Only the device as it
+// was signed out goes, by when it was made (keyring_retire): one made again
+// since, where a record outlived the activation that was to take it, is a
+// later session's and keeps its keys. The device as it was signed out goes
+// though a sign-in names it again: its keys are the session signed out's,
+// and a device's stored keys never change (keyring_upload), so the new
+// session could never put up its own beside them. A device whose account has
+// gone since went with it (clients_forget), and its address may be another
+// account's now, so it is left alone. One whose deletion fails stays
+// recorded, for the next activation or a sign-in naming the device
+// (clients_reclaim), and so does one whose record cannot be dropped.
 func clients_departed(user *User) {
 	db := db_user(user, "user")
 	defer db.close()
@@ -1561,24 +1591,72 @@ func clients_departed(user *User) {
 	rows, _ := db.rows("select key, text from settings where key like 'logout/%'")
 	deleted := false
 	for _, row := range rows {
-		var departed struct {
-			Account string `json:"account"`
-			Address string `json:"address"`
-			Device  string `json:"device"`
-		}
-		json.Unmarshal([]byte(row_string(row, "text")), &departed)
-		if h := matrix_hosted_of(user, account_hosted_get(user, departed.Account)); h != nil && h.address == departed.Address && departed.Device != "" {
-			if err := keyring_delete(h.address, departed.Device); err != nil {
-				info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
-				continue
-			}
-			deleted = true
-		}
-		db.exec("delete from settings where key=?", row_string(row, "key"))
+		clients_retiring()
+		deleted = clients_settle(user, db, row_string(row, "key"), row_string(row, "text")) || deleted
 	}
 	if deleted {
 		clients_wake()
 	}
+}
+
+// clients_retiring runs as a device signed out while its user was suspended
+// is about to lose its keys; tests try signing in as it there.
+var clients_retiring = func() {}
+
+// clients_reclaim settles the record of a device signed out while its user
+// was suspended (clients_departing) as a sign-in names the device again, its
+// hold taken (signin_device_hold), before its tokens are minted: a record
+// that outlived the activation that was to take it, whose deletion failed or
+// waited on a restore, would otherwise leave the keys of the session signed
+// out, which the new session could never replace (keyring_upload). It takes
+// no closure, as no holder of a device's hold does. A record that cannot be
+// read is left for the next activation (clients_departed).
+func clients_reclaim(user *User, account string, device string) {
+	if device == "" {
+		return
+	}
+	db := db_user(user, "user")
+	defer db.close()
+	if db == nil {
+		return
+	}
+	key := "logout/" + account + "/" + device
+	row, err := db.row("select text from settings where key=?", key)
+	if err != nil || row == nil {
+		return
+	}
+	if clients_settle(user, db, key, row_string(row, "text")) {
+		clients_wake()
+	}
+}
+
+// clients_settle deletes the device one record of clients_departing names
+// as it was signed out (keyring_retire), and drops the record, answering
+// whether the device was deleted. A record whose account has gone, or whose
+// address is another account's now, is dropped with the device left alone
+// (clients_departed). A deletion that fails keeps the record, as does a
+// failed drop, which the next settling drops, finding the device gone.
+func clients_settle(user *User, db *DB, key string, text string) bool {
+	var departed struct {
+		Account string `json:"account"`
+		Address string `json:"address"`
+		Device  string `json:"device"`
+		Created int64  `json:"created"`
+	}
+	json.Unmarshal([]byte(text), &departed)
+	deleted := false
+	if h := matrix_hosted_of(user, account_hosted_get(user, departed.Account)); h != nil && h.address == departed.Address && departed.Device != "" {
+		gone, err := keyring_retire(h.address, departed.Device, departed.Created)
+		if err != nil {
+			info("Matrix device %s of %s, signed out while suspended, kept its keys: %v", departed.Device, h.address, err)
+			return false
+		}
+		deleted = gone
+	}
+	if err := db.exec_e("delete from settings where key=?", key); err != nil {
+		warn("Matrix device %s of %s, signed out while suspended, kept its record: %v", departed.Device, departed.Address, err)
+	}
+	return deleted
 }
 
 // clients_key_changes answers whose devices changed between two of sync's

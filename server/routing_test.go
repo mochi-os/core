@@ -1122,6 +1122,46 @@ func TestXMPPClientRoomsAfterQuiet(t *testing.T) {
 	}
 }
 
+// TestXMPPClientRoomMessageBeforeJoinAnswer: a room's message decided once
+// the room has taken a client in reaches the client though it comes before
+// the room's word on the join, which puts the client in the room: the room
+// sends what it decides on each stanza once it has decided, the join's
+// answer on the joiner's stream and the message on its sender's, so the
+// message can overtake the answer.
+func TestXMPPClientRoomMessageBeforeJoinAnswer(t *testing.T) {
+	room := "club@rooms.example.com"
+	// The room's word on alice's join is held on its way to her client. The
+	// hook is set before the server runs and put back once it has stopped;
+	// the hold is released before it stops.
+	hold := xmpp_rejoin_test_held(t)
+	saved := xmpp_presence_reaching
+	t.Cleanup(func() { xmpp_presence_reaching = saved })
+	xmpp_presence_reaching = func(r *xmpp_resource, s *xmpp_stanza, from jid.JID) {
+		if r.address.String() == "alice@example.com" && from.String() == room+"/Alice" && xmpp_room_codes(s)["110"] {
+			hold.hold()
+		}
+	}
+	env := create_xmpp_server_env(t)
+	t.Cleanup(hold.release)
+	env.apps(t)
+	owner := env.raw(t, "bob@example.com", env.mint(t, env.bob, "x2", "Phone"), "phone")
+	client := env.raw(t, "alice@example.com", env.mint(t, env.alice, "x1", "Phone"), "phone")
+	owner.send(`<presence xmlns="jabber:client" to="` + room + `/Bob"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	owner.expect(t, "the room made", `code="201"`)
+	xmpp_configure(t, owner, room, "c1", "muc#roomconfig_roomname", "Club")
+	client.send(`<presence xmlns="jabber:client"/>`)
+	client.send(`<presence xmlns="jabber:client" to="` + room + `/Alice"><x xmlns="http://jabber.org/protocol/muc"/></presence>`)
+	hold.wait(t, "the room's word on alice's join on its way to her client")
+	owner.send(`<message xmlns="jabber:client" to="` + room + `" type="groupchat" id="g1"><body>Early</body></message>`)
+	// Bob's stanzas are taken in turn, so the room has sent its message to
+	// everyone in it once the answer to his ping comes.
+	owner.send(`<iq xmlns="jabber:client" type="get" id="p1" to="example.com"><ping xmlns="urn:xmpp:ping"/></iq>`)
+	owner.expect(t, "CONTROL: bob's ping answered", `id="p1"`, `type="result"`)
+	hold.release()
+	client.expect(t, "CONTROL: alice's client told it is in the room", "<presence", `from="`+room+`/Alice"`, `code="110"`)
+	client.expect(t, "THE POINT: the room's message that overtook its word on the join reaches alice's client", "Early")
+}
+
 // TestXMPPClientJoinsWhileQuiet: a client that signs in while its user is
 // closing their account, as their passwords still allow, and joins a room and
 // sends someone presence of its own, is in no room and reaches no one

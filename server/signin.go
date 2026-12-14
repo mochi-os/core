@@ -1982,6 +1982,9 @@ func signin_issue(c *gin.Context, cl *signin_client, user *User, account string,
 				signin_fail(c, http.StatusBadRequest, "invalid_scope", "the device is not this client's")
 				return
 			}
+			// A device signed out while its user was suspended, whose keys
+			// outlived the activation meant to take them, has them taken now.
+			clients_reclaim(user, account, named)
 		}
 	}
 	m, _ := signin_mint(user, cl.ID, cl.Name, cl.Network, account, scope, key, device, cl.Network != "fediverse", "")

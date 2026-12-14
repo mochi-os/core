@@ -673,14 +673,9 @@ func TestClientsSuspendedLogout(t *testing.T) {
 		t.Errorf("THE POINT: the devices signed out while suspended lost their keys or were told of: %v %v, %d changes, was %d", keyed("PHONE"), keyed("DESK"), changes(), told)
 	}
 
-	// A sign-in naming DESK lands as the suspension is lifted: the keys of
-	// the session signed out go all the same, since a device's stored keys
-	// never change and the new sign-in could not put up its own beside
-	// them; its next request makes the device again, with none.
-	landed, err := signin_mint(alice, "", "Desk", "matrix", "m1", clients_api_scopes[0], "", "DESK", true, "")
-	if err != nil {
-		t.Fatalf("CONTROL: the sign-in naming DESK: %v", err)
-	}
+	// Lifting the suspension deletes the keys of the devices signed out
+	// meanwhile, and tells of each.
+	password := password_mint(alice, "m1", "matrix", "Desk")
 	user_activate(alice.UID)
 	for _, name := range []string{"TABLET", "PHONE", "DESK"} {
 		if keyed(name) {
@@ -690,11 +685,22 @@ func TestClientsSuspendedLogout(t *testing.T) {
 	if changes() != told+3 {
 		t.Errorf("THE POINT: the devices signed out while suspended were told of %d times once it was lifted, want 3", changes()-told)
 	}
-	if status, body := clients_request(t, &mautrix.Client{AccessToken: landed.token}, "GET", "/_matrix/client/v3/account/whoami", nil); status != 200 {
-		t.Errorf("CONTROL: the sign-in that landed as the suspension was lifted = %d %v", status, body)
+
+	// A sign-in naming DESK after the lift puts up keys of its own, which
+	// are kept, with its one-time key alone, and served.
+	status, desk := clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK once the suspension was lifted = %d", status)
 	}
-	if listed, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys=''", address); !listed {
-		t.Error("THE POINT: DESK, signed in to again, does not stand with no keys for its new session to put up")
+	key := create_olm_key(t)
+	if status, counted := clients_departure_upload(t, desk, key, "BBBB"); status != 200 || counted != float64(1) {
+		t.Errorf("THE POINT: DESK, signed in to again, putting up its keys = %d, %v one-time keys", status, counted)
+	}
+	if kept, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys like ?", address, "%"+key.public+"%"); !kept {
+		t.Error("THE POINT: the keys DESK put up once signed in to again were not kept")
+	}
+	if served := clients_departure_served(t, desk, "DESK"); served != key.public {
+		t.Errorf("THE POINT: DESK, signed in to again, is served with key %q, not its own", served)
 	}
 	users.exec("delete from tokens where user=? and device='DESK'", alice.UID)
 
@@ -798,6 +804,306 @@ func TestClientsSignOutAsSuspensionChanges(t *testing.T) {
 	user_activate(alice.UID)
 	if keyed("PHONE") || keyed("DESK") || waiting() != 0 {
 		t.Errorf("CONTROL: the devices signed out while suspended kept their keys once it was lifted: %v %v, %d waiting", keyed("PHONE"), keyed("DESK"), waiting())
+	}
+}
+
+// clients_departure_login signs a device of alice's account m1 in through the
+// client interface's password sign-in, naming it as a client signing in again
+// names its device: the status, and the client where it signed in.
+func clients_departure_login(t *testing.T, password string, device string) (int, *mautrix.Client) {
+	t.Helper()
+	status, body := clients_request(t, nil, "POST", "/_matrix/client/v3/login", map[string]any{"type": "m.login.password", "identifier": map[string]any{"type": "m.id.user", "user": "@alice:example.com"}, "password": password, "device_id": device})
+	if status != 200 {
+		return status, nil
+	}
+	token, _ := body["access_token"].(string)
+	cli, err := mautrix.NewClient("http://example.com", id.UserID("@alice:example.com"), token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.Client = &http.Client{Transport: clients_transport{}}
+	cli.DeviceID = id.DeviceID(device)
+	cli.DefaultHTTPRetries = 0
+	return status, cli
+}
+
+// clients_departure_upload puts up the keys of a client's device, signed by
+// key, with a one-time key of the id given: the status, and how many one-time
+// keys the device has.
+func clients_departure_upload(t *testing.T, cli *mautrix.Client, key *olm_key, onetime string) (int, any) {
+	t.Helper()
+	device := string(cli.DeviceID)
+	status, body := clients_request(t, cli, "POST", "/_matrix/client/v3/keys/upload", map[string]any{
+		"device_keys":   key.device_keys(t, "@alice:example.com", device),
+		"one_time_keys": map[string]any{"signed_curve25519:" + onetime: key.sign(t, map[string]any{"key": onetime}, "@alice:example.com", "ed25519:"+device)},
+	})
+	counts, _ := body["one_time_key_counts"].(map[string]any)
+	return status, counts["signed_curve25519"]
+}
+
+// clients_departure_served is the ed25519 key keys/query serves a client for
+// one of alice's devices, or "".
+func clients_departure_served(t *testing.T, cli *mautrix.Client, device string) string {
+	t.Helper()
+	_, body := clients_request(t, cli, "POST", "/_matrix/client/v3/keys/query", map[string]any{"device_keys": map[string]any{"@alice:example.com": []any{}}})
+	users, _ := body["device_keys"].(map[string]any)
+	devices, _ := users["@alice:example.com"].(map[string]any)
+	object, _ := devices[device].(map[string]any)
+	keys, _ := object["keys"].(map[string]any)
+	served, _ := keys["ed25519:"+device].(string)
+	return served
+}
+
+// TestClientsDepartureBeforeLift: the keys of a device signed out while its
+// user was suspended go before the suspension is lifted, while a sign-in
+// naming the device is refused and the user's other devices are told their
+// account is locked, keeping their sessions; so a sign-in naming it once the
+// suspension is lifted finds them gone, and the keys it puts up, with its
+// one-time key, are kept and served.
+func TestClientsDepartureBeforeLift(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	laptop := clients_client(t, alice, "m1", address, "LAPTOP")
+	password := password_mint(alice, "m1", "matrix", "Desk")
+	status, desk := clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK = %d", status)
+	}
+	if status, counted := clients_departure_upload(t, desk, create_olm_key(t), "AAAA"); status != 200 || counted != float64(1) {
+		t.Fatalf("CONTROL: DESK putting up its keys = %d, %v one-time keys", status, counted)
+	}
+	user_suspend(alice.UID)
+	if status, _ := clients_request(t, desk, "POST", "/_matrix/client/v3/logout", nil); status != 200 {
+		t.Fatalf("CONTROL: DESK signing out while suspended = %d", status)
+	}
+
+	saved := clients_retiring
+	t.Cleanup(func() { clients_retiring = saved })
+	retired, suspended, landed := 0, false, 0
+	var locked map[string]any
+	clients_retiring = func() {
+		retired++
+		suspended = user_suspended(alice.UID)
+		landed, _ = clients_departure_login(t, password, "DESK")
+		_, locked = clients_request(t, laptop, "GET", "/_matrix/client/v3/account/whoami", nil)
+	}
+	user_activate(alice.UID)
+	clients_retiring = saved
+	if retired != 1 {
+		t.Fatalf("CONTROL: %d devices lost their keys as the suspension was lifted, want DESK", retired)
+	}
+	if !suspended {
+		t.Error("THE POINT: DESK lost its keys after the suspension was lifted")
+	}
+	if landed == 200 {
+		t.Error("THE POINT: a sign-in naming DESK landed as its keys went")
+	}
+	if locked["errcode"] != "M_USER_LOCKED" || locked["soft_logout"] != true {
+		t.Errorf("THE POINT: the user's other device, asking as DESK's keys went = %v", locked)
+	}
+	if user_suspended(alice.UID) {
+		t.Fatal("CONTROL: the suspension was not lifted")
+	}
+
+	status, desk = clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK once the suspension was lifted = %d", status)
+	}
+	key := create_olm_key(t)
+	if status, counted := clients_departure_upload(t, desk, key, "BBBB"); status != 200 || counted != float64(1) {
+		t.Errorf("THE POINT: DESK, signed in to again, putting up its keys = %d, %v one-time keys", status, counted)
+	}
+	if kept, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys like ?", address, "%"+key.public+"%"); !kept {
+		t.Error("THE POINT: the keys DESK put up once signed in to again were not kept")
+	}
+	if claimable, _ := networks.exists("select 1 from onetime where user=? and device='DESK' and id='signed_curve25519:BBBB'", address); !claimable {
+		t.Error("THE POINT: the one-time key DESK put up once signed in to again was not kept")
+	}
+	if served := clients_departure_served(t, laptop, "DESK"); served != key.public {
+		t.Errorf("THE POINT: DESK, signed in to again, is served with key %q, not its own", served)
+	}
+}
+
+// TestClientsDepartureOutlived: a record of a device signed out while its
+// user was suspended that outlives the activation that was to take it
+// deletes the device only as it was signed out. Where the deletion failed,
+// the keys and the record stay, and a later sign-in naming the device
+// deletes them and tells of it before its tokens are minted, so the keys its
+// session puts up are taken; where the keys went and the record stayed, a
+// later session's device of the same id keeps the keys it put up, whether an
+// activation or a sign-in finds the record.
+func TestClientsDepartureOutlived(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	laptop := clients_client(t, alice, "m1", address, "LAPTOP")
+	password := password_mint(alice, "m1", "matrix", "Desk")
+	holds := func(key *olm_key) bool {
+		kept, _ := networks.exists("select 1 from devices where user=? and device='DESK' and keys like ?", address, "%"+key.public+"%")
+		return kept
+	}
+	claimable := func(onetime string) bool {
+		found, _ := networks.exists("select 1 from onetime where user=? and device='DESK' and id=?", address, "signed_curve25519:"+onetime)
+		return found
+	}
+	waiting := func() int {
+		return db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'")
+	}
+	changes := func() int {
+		return networks.integer("select count(*) from changes where user=?", address)
+	}
+	status, desk := clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK = %d", status)
+	}
+	old := create_olm_key(t)
+	if status, _ := clients_departure_upload(t, desk, old, "AAAA"); status != 200 {
+		t.Fatalf("CONTROL: DESK putting up its keys = %d", status)
+	}
+	// Made a while before its user is suspended, as a device is.
+	networks.exec("update devices set created=created-100 where user=? and device='DESK'", address)
+	user_suspend(alice.UID)
+	if status, _ := clients_request(t, desk, "POST", "/_matrix/client/v3/logout", nil); status != 200 {
+		t.Fatalf("CONTROL: DESK signing out while suspended = %d", status)
+	}
+	record := db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%' and text like '%\"created\":%'")
+	if record != 1 {
+		t.Fatalf("CONTROL: %d records of DESK as it was made", record)
+	}
+	row, _ := db_user_brief(alice, "user").row("select key, text, number from settings where key like 'logout/%'")
+
+	// The deletion fails: the keys and the record stay.
+	allow := encryption_refusing(t, networks, "onetime")
+	user_activate(alice.UID)
+	allow()
+	if !holds(old) || !claimable("AAAA") || waiting() != 1 {
+		t.Errorf("THE POINT: a deletion that failed left DESK's keys %v, its one-time key %v, %d records", holds(old), claimable("AAAA"), waiting())
+	}
+	// A later sign-in naming DESK deletes them as the session signed out
+	// left them, and tells of it, so the keys the new session puts up are
+	// taken.
+	told := changes()
+	status, desk = clients_departure_login(t, password, "DESK")
+	if status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK once the suspension was lifted = %d", status)
+	}
+	if holds(old) || claimable("AAAA") || waiting() != 0 || changes() != told+1 {
+		t.Errorf("THE POINT: a later sign-in naming DESK left its keys %v, its one-time key %v, %d records, %d changes told (want 1)", holds(old), claimable("AAAA"), waiting(), changes()-told)
+	}
+	later := create_olm_key(t)
+	if status, counted := clients_departure_upload(t, desk, later, "BBBB"); status != 200 || counted != float64(1) {
+		t.Errorf("THE POINT: the later session putting up its keys = %d, %v one-time keys", status, counted)
+	}
+
+	// The record outlives an activation that took the keys: the later
+	// session's device of the same id keeps the keys it put up.
+	db_user_brief(alice, "user").exec("replace into settings (key, text, number) values (?, ?, ?)", row["key"], row["text"], row["number"])
+	told = changes()
+	user_activate(alice.UID)
+	if !holds(later) || !claimable("BBBB") || changes() != told {
+		t.Errorf("THE POINT: a record that outlived its activation took the later session's keys (%v), its one-time key (%v), %d changes told", !holds(later), !claimable("BBBB"), changes()-told)
+	}
+	if waiting() != 0 {
+		t.Errorf("THE POINT: %d records outlived their activation twice", waiting())
+	}
+	// So does a sign-in naming the device that finds such a record.
+	db_user_brief(alice, "user").exec("replace into settings (key, text, number) values (?, ?, ?)", row["key"], row["text"], row["number"])
+	if status, _ := clients_departure_login(t, password, "DESK"); status != 200 {
+		t.Fatalf("CONTROL: signing in as DESK again = %d", status)
+	}
+	if !holds(later) || !claimable("BBBB") || changes() != told || waiting() != 0 {
+		t.Errorf("THE POINT: a sign-in finding a record that outlived its activation took the later session's keys (%v), its one-time key (%v), %d changes told, %d records", !holds(later), !claimable("BBBB"), changes()-told, waiting())
+	}
+	if served := clients_departure_served(t, laptop, "DESK"); served != later.public {
+		t.Errorf("THE POINT: DESK is served with key %q, not the later session's", served)
+	}
+}
+
+// TestClientsDepartureDropRefused: a record of a device signed out while its
+// user was suspended that cannot be dropped as the device's keys go is kept,
+// and the activation goes on to lift the suspension; the next drops it,
+// finding the device gone, and tells of nothing more.
+func TestClientsDepartureDropRefused(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	desk := clients_client(t, alice, "m1", address, "DESK")
+	networks.exec("update devices set keys=? where user=? and device='DESK'", `{"device_id":"DESK"}`, address)
+	settings := db_user_brief(alice, "user")
+	waiting := func() int {
+		return settings.integer("select count(*) from settings where key like 'logout/%'")
+	}
+	changes := func() int {
+		return networks.integer("select count(*) from changes where user=?", address)
+	}
+	user_suspend(alice.UID)
+	if status, _ := clients_request(t, desk, "POST", "/_matrix/client/v3/logout", nil); status != 200 || waiting() != 1 {
+		t.Fatalf("CONTROL: DESK signing out while suspended = %d, %d records", status, waiting())
+	}
+	settings.exec(`create trigger "refuse dropping departures" before delete on settings when old.key like 'logout/%' begin select raise(abort, 'refused'); end`)
+	t.Cleanup(func() { settings.exec(`drop trigger if exists "refuse dropping departures"`) })
+	told := changes()
+	unpanicked(t, "an activation whose record of a device signed out could not be dropped", func() { user_activate(alice.UID) })
+	settings.exec(`drop trigger "refuse dropping departures"`)
+	if user_suspended(alice.UID) {
+		t.Error("THE POINT: the activation did not lift the suspension")
+	}
+	if keyed, _ := networks.exists("select 1 from devices where user=? and device='DESK'", address); keyed || waiting() != 1 || changes() != told+1 {
+		t.Errorf("THE POINT: the activation left DESK %v, %d records (want the one it could not drop), %d changes told (want 1)", keyed, waiting(), changes()-told)
+	}
+	user_activate(alice.UID)
+	if waiting() != 0 || changes() != told+1 {
+		t.Errorf("THE POINT: the next activation left %d records, %d changes told (want the first alone)", waiting(), changes()-told)
+	}
+}
+
+// TestClientsAuthenticateAsSuspensionLifts: a request of a suspended user's
+// device whose read of the user meets the suspension being lifted is
+// answered from that one read, as the account locked with its session kept,
+// never as a token gone; and one whose read of the user fails is asked to
+// come back, its session kept.
+func TestClientsAuthenticateAsSuspensionLifts(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	laptop := clients_client(t, alice, "m1", "@alice:example.com", "LAPTOP")
+	users := db_open("db/users.db")
+	whoami := func() (int, map[string]any) {
+		t.Helper()
+		return clients_request(t, laptop, "GET", "/_matrix/client/v3/account/whoami", nil)
+	}
+
+	users.exec("alter table users rename to users_away")
+	users.exec("create view users as select uid, username, role, methods, disabled, status, abs(-9223372036854775807 - overflow) as suspended from (select *, 1 as overflow from users_away)")
+	status, body := whoami()
+	users.exec("drop view users")
+	users.exec("alter table users_away rename to users")
+	if status != 503 || body["errcode"] != "M_UNKNOWN" {
+		t.Errorf("THE POINT: a request whose read of the user failed = %d %v", status, body)
+	}
+	if status, body := whoami(); status != 200 {
+		t.Errorf("THE POINT: the session asked to come back = %d %v", status, body)
+	}
+
+	user_suspend(alice.UID)
+	saved := clients_deciding
+	t.Cleanup(func() { clients_deciding = saved })
+	lifted := false
+	clients_deciding = func() {
+		if !lifted {
+			lifted = true
+			user_activate(alice.UID)
+		}
+	}
+	status, body = whoami()
+	clients_deciding = saved
+	if !lifted || user_suspended(alice.UID) {
+		t.Fatal("CONTROL: the suspension was not lifted as the request was answered")
+	}
+	if status != 401 || body["errcode"] != "M_USER_LOCKED" || body["soft_logout"] != true {
+		t.Errorf("THE POINT: a request meeting the suspension being lifted = %d %v", status, body)
+	}
+	if status, body := whoami(); status != 200 {
+		t.Errorf("THE POINT: the session once the suspension was lifted = %d %v", status, body)
 	}
 }
 
@@ -6408,6 +6714,42 @@ func TestClientsSignOutHoldsNoDeviceAcrossClosure(t *testing.T) {
 // holds is signed in to again. Of a client's exchange and a password sign-in
 // naming one new device at once, whichever comes first mints and the other
 // is refused.
+// TestClientsDepartureReclaimedByClient: a client's sign-in (the OAuth
+// exchange) naming a device whose record of being signed out while its user
+// was suspended outlived the activation meant to take its keys takes them
+// before its tokens are minted, as a password sign-in does, so the new
+// session can put up its own.
+func TestClientsDepartureReclaimedByClient(t *testing.T) {
+	alice := create_signin_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	networks.exec("insert or ignore into devices (user, device, name, created) values (?, 'TABLET', 'Tablet', 100)", address)
+	networks.exec("update devices set keys=?, created=100 where user=? and device='TABLET'", `{"device_id":"TABLET"}`, address)
+	db_user_brief(alice, "user").exec("replace into settings (key, text, number) values (?, ?, ?)", "logout/m1/TABLET", json_encode(map[string]any{"account": "m1", "address": address, "device": "TABLET", "created": 100}), now())
+	keyed := func() bool {
+		held, _ := networks.exists("select 1 from devices where user=? and device='TABLET' and keys!=''", address)
+		return held
+	}
+	waiting := func() int {
+		return db_user_brief(alice, "user").integer("select count(*) from settings where key like 'logout/%'")
+	}
+	if !keyed() || waiting() != 1 {
+		t.Fatalf("CONTROL: TABLET keyed %v, %d records", keyed(), waiting())
+	}
+	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)
+	element := registered["client_id"].(string)
+	verifier := strings.Repeat("r", 43)
+	scope := "urn:matrix:org.matrix.msc2967.client:api:* urn:matrix:org.matrix.msc2967.client:device:TABLET"
+	w, _ := signin_call("GET", "/oauth/authorize?client_id="+element+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&response_type=code&state=r&scope="+url.QueryEscape(scope)+"&code_challenge="+oauth_challenge(verifier)+"&code_challenge_method=S256", "", nil)
+	code, _ := approve(t, alice, consent_id(t, w), "m1", "")
+	if w, token := signin_call("POST", "/oauth/token", "grant_type=authorization_code&code="+code+"&redirect_uri="+url.QueryEscape("https://element.example/cb")+"&client_id="+element+"&code_verifier="+verifier, nil); w.Code != 200 || token["access_token"] == nil {
+		t.Fatalf("CONTROL: the client's sign-in as TABLET = %d %v", w.Code, token)
+	}
+	if keyed() || waiting() != 0 {
+		t.Errorf("THE POINT: a client's sign-in as TABLET left the keys of its session signed out (%v), %d records", keyed(), waiting())
+	}
+}
+
 func TestClientsLoginDeviceHeld(t *testing.T) {
 	alice := create_signin_test_env(t)
 	_, registered := signin_call("POST", "/oauth/register", `{"client_name":"element","redirect_uris":["https://element.example/cb"],"token_endpoint_auth_method":"none","grant_types":["authorization_code","refresh_token"],"response_types":["code"]}`, nil)

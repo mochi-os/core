@@ -7143,3 +7143,109 @@ func TestClientsLoginDeviceHeld(t *testing.T) {
 		t.Errorf("THE POINT: %d clients hold the device after a client's exchange overlapped a password sign-in, want 1", n)
 	}
 }
+
+// TestClientsDepartureSweepKeepsLaterRecord: a sign-in's sweep settles the
+// account's records with no hold of their devices, so a device may sign in
+// again, its user be suspended and the device sign out once more, writing a
+// later record under the same key, while the sweep is part way through. The
+// sweep drops only the record as it settled it: the later one stays, and the
+// activation that follows takes the keys of the session it records.
+func TestClientsDepartureSweepKeepsLaterRecord(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	networks := networks_database()
+	address := "@alice:example.com"
+	departed, keyed, waiting := clients_departure_records(alice)
+	password := password_mint(alice, "m1", "matrix", "Desk")
+	if status, _ := clients_departure_login(t, password, "WARM"); status != 200 {
+		t.Fatalf("CONTROL: a first sign-in = %d", status)
+	}
+	departed("FILLER", 100)
+	departed("DESK", 100)
+	// DESK's keys went and its record stayed, as a drop that failed leaves it.
+	networks.exec("delete from devices where user=? and device='DESK'", address)
+	if !keyed("FILLER") || keyed("DESK") || waiting() != 2 {
+		t.Fatalf("CONTROL: FILLER keyed %v, DESK keyed %v, %d records", keyed("FILLER"), keyed("DESK"), waiting())
+	}
+	_, release := clients_waiter(address)
+	defer release()
+	fired, later := false, -1
+	clients_woken = func(user string) {
+		if fired || user != address {
+			return
+		}
+		fired = true
+		status, desk := clients_departure_login(t, password, "DESK")
+		if status != 200 {
+			t.Errorf("CONTROL: DESK signing in during the sweep = %d", status)
+			return
+		}
+		networks.exec("update devices set keys=? where user=? and device='DESK'", `{"device_id":"DESK","later":true}`, address)
+		db_open("db/users.db").exec("update users set suspended=1 where uid=?", alice.UID)
+		if status, _ := clients_request(t, desk, "POST", "/_matrix/client/v3/logout", nil); status != 200 {
+			t.Errorf("CONTROL: DESK signing out while suspended = %d", status)
+		}
+		later = db_user_brief(alice, "user").integer("select count(*) from settings where key='logout/m1/DESK'")
+	}
+	t.Cleanup(func() { clients_woken = nil })
+	status, _ := clients_departure_login(t, password, "")
+	clients_woken = nil
+	if !fired || later != 1 {
+		t.Fatalf("CONTROL: the sweeping sign-in = %d, the sign-out during it fired %v, wrote %d records", status, fired, later)
+	}
+	if waiting() != 1 {
+		t.Errorf("THE POINT: the sweep dropped the later record of DESK signed out while suspended (%d records)", waiting())
+	}
+	user_activate(alice.UID)
+	if keyed("DESK") {
+		t.Error("THE POINT: the activation left the keys of the DESK session signed out while suspended")
+	}
+}
+
+// TestClientsDepartureRestoreHoldsClosure: a restore's settling takes the
+// devices signed out while its user was suspended only with the user's
+// closure held across its reading of the suspension, as an activation does,
+// so a suspension cannot land in between and have keys deleted, and told
+// of, while it holds: it waits until the settling is done.
+func TestClientsDepartureRestoreHoldsClosure(t *testing.T) {
+	alice, _ := create_clients_test_env(t)
+	departed, keyed, _ := clients_departure_records(alice)
+	departed("OLD", 100)
+	saved := clients_retiring
+	t.Cleanup(func() { clients_retiring = saved })
+	suspending := make(chan struct{})
+	during := false
+	clients_retiring = func() {
+		select {
+		case <-suspending:
+			return
+		default:
+		}
+		go func() {
+			defer close(suspending)
+			user_suspend(alice.UID)
+		}()
+		// Long enough for a suspension with no closure to wait on to land.
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for time.Now().Before(deadline) && !user_suspended(alice.UID) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		during = user_suspended(alice.UID)
+	}
+	user := user_by_uid(alice.UID)
+	if user == nil {
+		t.Fatal("CONTROL: alice not loaded")
+	}
+	restore_complete(user)
+	clients_retiring = saved
+	select {
+	case <-suspending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CONTROL: the suspension never landed")
+	}
+	if during {
+		t.Error("THE POINT: a suspension landed while the restore's settling took a device's keys")
+	}
+	if keyed("OLD") || !user_suspended(alice.UID) {
+		t.Errorf("CONTROL: OLD keyed %v, suspended %v after the settling and the suspension", keyed("OLD"), user_suspended(alice.UID))
+	}
+}

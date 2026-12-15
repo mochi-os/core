@@ -869,10 +869,16 @@ func restore_complete(user *User) {
 	// The devices signed out while the user was suspended mid-restore, which
 	// an activation leaves for the settling (user_activate), go now their
 	// accounts are settled; a user suspended again keeps them for the next
-	// activation.
-	if !user_suspended(user.UID) {
-		guard("restore departed devices", nil, func() { clients_departed(user) })
-	}
+	// activation. The closure is held across the reading of the suspension
+	// and the settling, as an activation holds it, so a suspension cannot
+	// land between them and have keys deleted, and told of, while it holds.
+	func() {
+		unlock := closure_holding(user.UID)
+		defer unlock()
+		if !user_suspended(user.UID) {
+			guard("restore departed devices", nil, func() { clients_departed(user) })
+		}
+	}()
 	guard("restore linked accounts", nil, func() { linked_resume_user(user) })
 }
 

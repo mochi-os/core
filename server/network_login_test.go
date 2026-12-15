@@ -215,7 +215,7 @@ func TestNetworkLoginMastodon(t *testing.T) {
 	if cleared := cookie_named(w, network_login_cookie); cleared == nil || cleared.Value != "" {
 		t.Error("the pending cookie was not cleared")
 	}
-	if left, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and id=?", pending.Value); left {
+	if left, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and user='' and id=?", pending.Value); left {
 		t.Error("the pending identity was not spent")
 	}
 	// Presenting the spent cookie again changes nothing.
@@ -1115,7 +1115,7 @@ func TestNetworkLoginMobileNewIdentity(t *testing.T) {
 	sessions := db_open("db/sessions.db")
 	users := db_open("db/users.db")
 	waiting := func() int {
-		rows, _ := sessions.rows("select 1 from ceremonies where type='network_login'")
+		rows, _ := sessions.rows("select 1 from ceremonies where type='network_login' and user=''")
 		return len(rows)
 	}
 
@@ -1484,7 +1484,7 @@ func TestNetworkLoginMobileBoundToken(t *testing.T) {
 	fake := create_mastodon_fake(t)
 	users := db_open("db/users.db")
 	waiting := func(token string) bool {
-		held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and id=?", token)
+		held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and user='' and id=?", token)
 		return held
 	}
 	joined := func() bool {
@@ -1582,7 +1582,7 @@ func network_login_proof_refused(t *testing.T, w *httptest.ResponseRecorder, net
 // network_login_proof_waiting reports whether the pending identity token
 // names is still waiting.
 func network_login_proof_waiting(token string) bool {
-	held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and id=?", token)
+	held, _ := db_open("db/sessions.db").exists("select 1 from ceremonies where type='network_login' and user='' and id=?", token)
 	return held
 }
 
@@ -1889,10 +1889,11 @@ func TestNetworkLoginAnswersJoined(t *testing.T) {
 				t.Errorf("THE POINT: the login by %s did not join the waiting identity: held by %q, linked %v", login.name, holder(live), linked(live))
 			}
 
-			// Spent by that login: signed in, not joined.
+			// Spent by that login, and carried again by the same user, as a
+			// login whose answer was lost is sent again: joined, as it was.
 			before = signed()
-			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != false {
-				t.Errorf("THE POINT: the login by %s carrying a spent identity answered joined %v (present %v), want false", login.name, joined, present)
+			if joined, present := answer(t, login.run(carrying(token)), before); !present || joined != true {
+				t.Errorf("THE POINT: the login by %s carrying an identity it joined already answered joined %v (present %v), want true", login.name, joined, present)
 			}
 
 			// Held by another user: signed in, not joined, and left theirs.
@@ -1928,5 +1929,144 @@ func TestNetworkLoginAnswersJoined(t *testing.T) {
 	before = signed()
 	if joined, present := answer(t, network_login_post(web_login_verify, "/_/auth/verify", code(), cookie), before); !present || joined != false || holder("did:plc:browserexpired") != "" {
 		t.Errorf("THE POINT: a browser's login by an expired cookie answered joined %v (present %v), want false", joined, present)
+	}
+}
+
+// TestNetworkLoginNamesNetwork: a login's answer names the network of the
+// pending identity it carried where the identity was read, joined or not, so
+// a browser whose cookie a later sign-in in another tab replaced can tell the
+// account its own tab held was not the one joined; an identity gone names
+// none, and a login carrying none says nothing.
+func TestNetworkLoginNamesNetwork(t *testing.T) {
+	alice := network_login_env(t)
+	users := db_open("db/users.db")
+	sessions := db_open("db/sessions.db")
+	browser := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "named.example", Name: "Named"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	login := func(cookies ...*http.Cookie) map[string]any {
+		code := random_alphanumeric(16)
+		sessions.exec("insert into codes (code, username, expires) values (?, ?, ?)", code, alice.Username, now()+600)
+		w := network_login_post(web_login_verify, "/_/auth/verify", map[string]any{"code": code}, cookies...)
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("CONTROL: the login = %d %s", w.Code, w.Body.String())
+		}
+		return body
+	}
+
+	if body := login(); body["network"] != nil {
+		t.Errorf("THE POINT: a login carrying nothing named network %v", body["network"])
+	}
+	if body := login(browser("did:plc:namedlive")); body["joined"] != true || body["network"] != "bluesky" {
+		t.Errorf("THE POINT: a joined identity answered joined %v network %v, want true bluesky", body["joined"], body["network"])
+	}
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:namedheld', 'root@example.com', 1, 'Root', 1)")
+	if body := login(browser("did:plc:namedheld")); body["joined"] != false || body["network"] != "bluesky" {
+		t.Errorf("THE POINT: another user's identity answered joined %v network %v, want false bluesky", body["joined"], body["network"])
+	}
+	expired := browser("did:plc:namedexpired")
+	sessions.exec("update ceremonies set expires=? where id=?", now()-1, expired.Value)
+	if body := login(expired); body["joined"] != false || body["network"] != nil {
+		t.Errorf("THE POINT: an expired identity answered joined %v network %v, want false and none", body["joined"], body["network"])
+	}
+}
+
+// TestNetworkLoginRedirectMissed: a browser's login made by redirect, with no
+// answer to say a pending identity it carried was not joined, goes by the
+// login page with the identity's network and its target, to be told there;
+// one that joined, or carried nothing, goes straight to its target, and one
+// for a user with no identity yet leaves the target to the login page, which
+// sends them to choose one.
+func TestNetworkLoginRedirectMissed(t *testing.T) {
+	alice := network_login_env(t)
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:redirectheld', 'root@example.com', 1, 'Root', 1)")
+	browser := func(subject string) *http.Cookie {
+		id := network_login_keep(map[string]any{"kind": "bluesky", "subject": subject, "profile": linked_profile{ID: subject, Address: "redirect.example", Name: "Redirect"}, "data": map[string]any{"token": "t"}})
+		return &http.Cookie{Name: network_login_cookie, Value: id}
+	}
+	redirect := func(user *User, target string, cookies ...*http.Cookie) string {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "http://example.com/_/auth/oauth/google/callback", nil)
+		for _, cookie := range cookies {
+			c.Request.AddCookie(cookie)
+		}
+		auth_redirect_login(c, user, target)
+		if w.Code != http.StatusFound {
+			t.Fatalf("CONTROL: the login answered %d", w.Code)
+		}
+		return w.Header().Get("Location")
+	}
+
+	if to := redirect(alice, "/feeds/"); to != "/feeds/" {
+		t.Errorf("THE POINT: a login carrying nothing went to %q", to)
+	}
+	if to := redirect(alice, "/feeds/", browser("did:plc:redirectlive")); to != "/feeds/" {
+		t.Errorf("THE POINT: a login that joined its identity went to %q", to)
+	}
+	want := app_login_route("") + "?missed=bluesky&redirect=" + url.QueryEscape("/feeds/")
+	if to := redirect(alice, "/feeds/", browser("did:plc:redirectheld")); to != want {
+		t.Errorf("THE POINT: a login that did not join its identity went to %q, want %q", to, want)
+	}
+	if to := redirect(alice, "/login/identity", browser("did:plc:redirectheld")); to != app_login_route("")+"?missed=bluesky" {
+		t.Errorf("THE POINT: a login for the identity step that did not join its identity went to %q", to)
+	}
+}
+
+// TestNetworkLoginCookieOutlivesIdentity: the browser keeps the cookie naming
+// a pending identity past the identity's own lifetime, so a login made after
+// the identity lapsed still carries it and is answered that it was not
+// joined; the identity's own lifetime decides whether it joins.
+func TestNetworkLoginCookieOutlivesIdentity(t *testing.T) {
+	network_login_env(t)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "http://example.com/_/auth/oauth/bluesky/callback", nil)
+	network_login_set(c, "pending")
+	var age int
+	for _, cookie := range w.Result().Cookies() {
+		if strings.HasSuffix(cookie.Name, network_login_cookie) && cookie.Value == "pending" {
+			age = cookie.MaxAge
+		}
+	}
+	if age <= network_login_lifetime {
+		t.Errorf("THE POINT: the cookie lives %d seconds, no longer than the identity's %d", age, network_login_lifetime)
+	}
+}
+
+// TestNetworkLoginJoinedAgain: a login whose answer its client never heard,
+// sent again carrying the same identity, is answered joined, as the identity
+// is the same user's already; another user carrying it is not, and what is
+// kept of the joined identity holds no credential.
+func TestNetworkLoginJoinedAgain(t *testing.T) {
+	alice := network_login_env(t)
+	sessions := db_open("db/sessions.db")
+	id := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:again", "profile": linked_profile{ID: "did:plc:again", Address: "again.example", Name: "Again"}, "data": map[string]any{"token": "secret"}})
+	if joined, network := network_login_join(alice, id, ""); !joined || network != "bluesky" {
+		t.Fatalf("CONTROL: the first login joined %v %q", joined, network)
+	}
+	if joined, network := network_login_join(alice, id, ""); !joined || network != "bluesky" {
+		t.Errorf("THE POINT: the same user's login sent again was answered joined %v %q, want true bluesky", joined, network)
+	}
+	other := &User{UID: "u-other", Username: "other@example.com"}
+	if joined, _ := network_login_join(other, id, ""); joined {
+		t.Error("THE POINT: another user carrying the joined identity was answered joined")
+	}
+	row, _ := sessions.row("select data from ceremonies where id=?", id)
+	if strings.Contains(row_string(row, "data"), "secret") {
+		t.Errorf("THE POINT: what is kept of the joined identity holds its credential: %s", row_string(row, "data"))
+	}
+
+	// One another user holds joins nobody, and is not the claimer's when
+	// carried again.
+	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:heldagain', 'root@example.com', 1, 'Root', 1)")
+	held := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:heldagain", "profile": linked_profile{ID: "did:plc:heldagain", Address: "held.example", Name: "Held"}, "data": map[string]any{"token": "t"}})
+	if joined, _ := network_login_join(alice, held, ""); joined {
+		t.Fatal("CONTROL: another user's identity joined")
+	}
+	if joined, _ := network_login_join(alice, held, ""); joined {
+		t.Error("THE POINT: another user's identity, carried again, was answered joined")
 	}
 }

@@ -1699,7 +1699,10 @@ func clients_settle(user *User, db *DB, key string, text string) (bool, error) {
 		}
 		deleted = gone
 	}
-	if err := db.exec_e("delete from settings where key=?", key); err != nil {
+	// Dropped only as it was settled: a later sign-out of the device under
+	// the same key, written while this one was settled with no hold of the
+	// device (a sign-in's sweep, clients_reclaim), stays for its own settling.
+	if err := db.exec_e("delete from settings where key=? and text=?", key, text); err != nil {
 		warn("Matrix device %s of %s, signed out while suspended, kept its record: %v", departed.Device, departed.Address, err)
 		return deleted, err
 	}

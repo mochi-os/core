@@ -7159,12 +7159,15 @@ func TestClientsDepartureSweepKeepsLaterRecord(t *testing.T) {
 	if status, _ := clients_departure_login(t, password, "WARM"); status != 200 {
 		t.Fatalf("CONTROL: a first sign-in = %d", status)
 	}
-	departed("FILLER", 100)
+	// BEFORE comes first whichever order the sweep reads the records in, by
+	// when they were written or by name, so its settling wakes the syncs
+	// while DESK's record waits.
+	departed("BEFORE", 100)
 	departed("DESK", 100)
 	// DESK's keys went and its record stayed, as a drop that failed leaves it.
 	networks.exec("delete from devices where user=? and device='DESK'", address)
-	if !keyed("FILLER") || keyed("DESK") || waiting() != 2 {
-		t.Fatalf("CONTROL: FILLER keyed %v, DESK keyed %v, %d records", keyed("FILLER"), keyed("DESK"), waiting())
+	if !keyed("BEFORE") || keyed("DESK") || waiting() != 2 {
+		t.Fatalf("CONTROL: BEFORE keyed %v, DESK keyed %v, %d records", keyed("BEFORE"), keyed("DESK"), waiting())
 	}
 	_, release := clients_waiter(address)
 	defer release()
@@ -7174,6 +7177,9 @@ func TestClientsDepartureSweepKeepsLaterRecord(t *testing.T) {
 			return
 		}
 		fired = true
+		if db_user_brief(alice, "user").integer(`select count(*) from settings where key='logout/m1/DESK' and text like '%"created":100%'`) != 1 {
+			t.Error("CONTROL: DESK's record was settled before BEFORE's woke the syncs")
+		}
 		status, desk := clients_departure_login(t, password, "DESK")
 		if status != 200 {
 			t.Errorf("CONTROL: DESK signing in during the sweep = %d", status)
@@ -7205,16 +7211,17 @@ func TestClientsDepartureSweepKeepsLaterRecord(t *testing.T) {
 // devices signed out while its user was suspended only with the user's
 // closure held across its reading of the suspension, as an activation does,
 // so a suspension cannot land in between and have keys deleted, and told
-// of, while it holds: it waits until the settling is done.
+// of, while it holds: one made as the settling is about to read it waits
+// until the settling is done.
 func TestClientsDepartureRestoreHoldsClosure(t *testing.T) {
 	alice, _ := create_clients_test_env(t)
 	departed, keyed, _ := clients_departure_records(alice)
 	departed("OLD", 100)
-	saved := clients_retiring
-	t.Cleanup(func() { clients_retiring = saved })
+	saved := restore_reading
+	t.Cleanup(func() { restore_reading = saved })
 	suspending := make(chan struct{})
 	during := false
-	clients_retiring = func() {
+	restore_reading = func() {
 		select {
 		case <-suspending:
 			return
@@ -7236,14 +7243,14 @@ func TestClientsDepartureRestoreHoldsClosure(t *testing.T) {
 		t.Fatal("CONTROL: alice not loaded")
 	}
 	restore_complete(user)
-	clients_retiring = saved
+	restore_reading = saved
 	select {
 	case <-suspending:
 	case <-time.After(5 * time.Second):
 		t.Fatal("CONTROL: the suspension never landed")
 	}
 	if during {
-		t.Error("THE POINT: a suspension landed while the restore's settling took a device's keys")
+		t.Error("THE POINT: a suspension landed between the restore's settling reading it and taking a device's keys")
 	}
 	if keyed("OLD") || !user_suspended(alice.UID) {
 		t.Errorf("CONTROL: OLD keyed %v, suspended %v after the settling and the suspension", keyed("OLD"), user_suspended(alice.UID))

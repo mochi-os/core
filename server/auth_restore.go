@@ -875,12 +875,18 @@ func restore_complete(user *User) {
 	func() {
 		unlock := closure_holding(user.UID)
 		defer unlock()
+		restore_reading()
 		if !user_suspended(user.UID) {
 			guard("restore departed devices", nil, func() { clients_departed(user) })
 		}
 	}()
 	guard("restore linked accounts", nil, func() { linked_resume_user(user) })
 }
+
+// restore_reading runs as a restore's settling is about to read whether its
+// user is suspended before taking the devices signed out meanwhile; tests
+// suspend the user there.
+var restore_reading = func() {}
 
 // restore_blocking holds a user's settling's application of the blocks and
 // removal of their mark (restore_complete) apart from a server block's

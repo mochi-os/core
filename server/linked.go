@@ -1019,18 +1019,25 @@ func network_login_unset(c *gin.Context) {
 // either nothing happens. Where the login carried one, whether it joined is
 // kept on the request for the login's answer (network_login_answer): one that
 // did not, having expired or been spent, or being another user's, leaves the
-// login made all the same, and the answer says so.
+// login made all the same, and the answer says so, naming the network of one
+// that did not join where the login carried two.
 func network_login_apply(c *gin.Context, user *User) {
 	if user == nil {
 		return
 	}
-	carried, joined, network := false, true, ""
+	carried, joined, missed, named := false, true, "", ""
 	join := func(id string, proof string) {
 		carried = true
 		done, kind := network_login_join(user, id, proof)
-		joined = done && joined
-		if kind != "" {
-			network = kind
+		if done {
+			if named == "" {
+				named = kind
+			}
+			return
+		}
+		joined = false
+		if missed == "" {
+			missed = kind
 		}
 	}
 	if id := web_cookie_get(c, network_login_cookie, ""); id != "" {
@@ -1042,6 +1049,10 @@ func network_login_apply(c *gin.Context, user *User) {
 	}
 	if carried {
 		c.Set("network_login_joined", joined)
+		network := named
+		if !joined {
+			network = missed
+		}
 		if network != "" {
 			c.Set("network_login_network", network)
 		}
@@ -1056,7 +1067,7 @@ func network_login_apply(c *gin.Context, user *User) {
 // not added; a browser, whose cookie names the last identity any of its tabs
 // began, also that one a tab held was not, where another tab's was joined in
 // its place. A browser's redirect has no answer, and goes by the login page
-// to be told (network_login_missed).
+// to be told (network_login_redirect).
 func network_login_answer(c *gin.Context, answer gin.H) {
 	if joined, carried := c.Get("network_login_joined"); carried {
 		answer["joined"] = joined
@@ -1066,21 +1077,31 @@ func network_login_answer(c *gin.Context, answer gin.H) {
 	}
 }
 
-// network_login_missed is where a browser's login made by redirect
-// (auth_redirect_login) goes in place of target when the pending identity it
-// carried was not joined: the login page, which says so and then goes on to
-// target, as a login answered in JSON does. It is target where the login
-// joined what it carried, or carried nothing.
-func network_login_missed(c *gin.Context, target string) string {
-	if joined, carried := c.Get("network_login_joined"); !carried || joined == true {
+// network_login_redirect is where a browser's login made by redirect
+// (auth_redirect_login) goes in place of target when it carried a pending
+// identity: the login page, which spends what the tab held and says, as for a
+// login answered in JSON (network_login_answer), that an account was not
+// added - the one carried, not joined (missed, its network or "network"
+// where it was not read), or the tab's own where another tab's was joined in
+// its place (joined, the network joined) - and then goes on to target. It is
+// target where the login carried nothing.
+func network_login_redirect(c *gin.Context, target string) string {
+	joined, carried := c.Get("network_login_joined")
+	if !carried {
 		return target
 	}
-	missed := c.GetString("network_login_network")
-	if missed == "" {
-		missed = "network"
+	network := c.GetString("network_login_network")
+	key := "joined"
+	if joined != true {
+		key = "missed"
+		if network == "" {
+			network = "network"
+		}
+	} else if network == "" {
+		return target
 	}
-	page := app_login_route("") + "?missed=" + url.QueryEscape(missed)
-	if target != "/login/identity" {
+	page := app_login_route("") + "?" + key + "=" + url.QueryEscape(network)
+	if target != app_login_route("identity") {
 		page += "&redirect=" + url.QueryEscape(target)
 	}
 	return page
@@ -1136,8 +1157,11 @@ func network_login_join(user *User, id string, proof string) (bool, string) {
 		// again: a login whose answer its client never heard, and sends
 		// again carrying the same identity.
 		row, _ := sessions.row("select data from ceremonies where id=? and type='network_login' and user=? and expires>?", id, user.UID, now())
-		var joined network_login_pending
-		if row != nil && json.Unmarshal([]byte(row_string(row, "data")), &joined) == nil && linked_kind(joined.Kind) {
+		var joined struct {
+			Kind   string `json:"kind"`
+			Joined bool   `json:"joined"`
+		}
+		if row != nil && json.Unmarshal([]byte(row_string(row, "data")), &joined) == nil && joined.Joined && linked_kind(joined.Kind) {
 			return true, joined.Kind
 		}
 		return false, ""
@@ -1146,8 +1170,9 @@ func network_login_join(user *User, id string, proof string) (bool, string) {
 		return false, ""
 	}
 	// Spent by the login that takes it: of two racing, only one goes on. The
-	// claim keeps the row for the rest of its lifetime as the user's who
-	// joined it, its credential dropped, and only the network kept.
+	// claim keeps the row as the user's who took it, its credential dropped,
+	// and only the network kept; it is the record of a join (below) only once
+	// the identity is the user's.
 	claimed, _ := sessions.row("update ceremonies set user=?, data=? where id=? and type='network_login' and user='' and expires>? returning id", user.UID, json_encode(map[string]any{"kind": pending.Kind}), id, now())
 	if claimed == nil {
 		return false, pending.Kind
@@ -1161,6 +1186,10 @@ func network_login_join(user *User, id string, proof string) (bool, string) {
 		return false, pending.Kind
 	}
 	linked_store(user, pending.Kind, &pending.Profile, pending.Data)
+	// The record of the join, for a login whose answer its client never heard
+	// and sends again carrying the same identity: as long as the cookie
+	// naming it lasts (network_login_grace).
+	sessions.exec("update ceremonies set data=?, expires=expires+? where id=? and type='network_login' and user=?", json_encode(map[string]any{"kind": pending.Kind, "joined": true}), network_login_grace, id, user.UID)
 	return true, pending.Kind
 }
 

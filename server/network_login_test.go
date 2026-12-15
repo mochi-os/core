@@ -1971,15 +1971,37 @@ func TestNetworkLoginNamesNetwork(t *testing.T) {
 	if body := login(expired); body["joined"] != false || body["network"] != nil {
 		t.Errorf("THE POINT: an expired identity answered joined %v network %v, want false and none", body["joined"], body["network"])
 	}
+
+	// A login carrying two, a browser's cookie and an app's token, of which
+	// one did not join: the answer names that one, whichever came last.
+	users.exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:namedboth', 'root@example.com', 1, 'Root', 1)")
+	cookie := browser("did:plc:namedboth")
+	verifier := "verifier-named-both-0123456789abcdefghijklmnop"
+	token := network_login_keep(map[string]any{"kind": "mastodon", "subject": "https://both.example/@both", "profile": linked_profile{ID: "https://both.example/@both", Address: "@both@both.example", Name: "Both"}, "data": map[string]any{"token": "t"}, "challenge": oauth_challenge(verifier)})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "http://example.com/_/auth/verify", nil)
+	c.Request.AddCookie(cookie)
+	c.Set("network_login", token)
+	c.Set("network_login_proof", verifier)
+	network_login_apply(c, alice)
+	if row, _ := sessions.row("select user from ceremonies where id=?", token); row == nil || row_string(row, "user") != alice.UID {
+		t.Fatal("CONTROL: the token's identity did not join")
+	}
+	if joined, _ := c.Get("network_login_joined"); joined != false || c.GetString("network_login_network") != "bluesky" {
+		t.Errorf("THE POINT: a login whose cookie's identity did not join and whose token's did was answered joined %v network %q, want false bluesky", joined, c.GetString("network_login_network"))
+	}
 }
 
-// TestNetworkLoginRedirectMissed: a browser's login made by redirect, with no
-// answer to say a pending identity it carried was not joined, goes by the
-// login page with the identity's network and its target, to be told there;
-// one that joined, or carried nothing, goes straight to its target, and one
-// for a user with no identity yet leaves the target to the login page, which
-// sends them to choose one.
-func TestNetworkLoginRedirectMissed(t *testing.T) {
+// TestNetworkLoginRedirect: a browser's login made by redirect, with no
+// answer to say what became of a pending identity it carried, goes by the
+// login page with its target and the identity's network, as missed where it
+// was not joined ("network" where its network was not read) and as joined
+// where it was, for the page to compare with the network its tab held; one
+// that carried nothing goes straight to its target, and one for a user with
+// no identity yet leaves the target to the login page, which sends them to
+// choose one at the login app's identity step.
+func TestNetworkLoginRedirect(t *testing.T) {
 	alice := network_login_env(t)
 	db_open("db/users.db").exec("insert into oauth (user, provider, subject, email, verified, name, created) values ('u-root', 'bluesky', 'did:plc:redirectheld', 'root@example.com', 1, 'Root', 1)")
 	browser := func(subject string) *http.Cookie {
@@ -2003,15 +2025,32 @@ func TestNetworkLoginRedirectMissed(t *testing.T) {
 	if to := redirect(alice, "/feeds/"); to != "/feeds/" {
 		t.Errorf("THE POINT: a login carrying nothing went to %q", to)
 	}
-	if to := redirect(alice, "/feeds/", browser("did:plc:redirectlive")); to != "/feeds/" {
-		t.Errorf("THE POINT: a login that joined its identity went to %q", to)
+	want := app_login_route("") + "?joined=bluesky&redirect=" + url.QueryEscape("/feeds/")
+	if to := redirect(alice, "/feeds/", browser("did:plc:redirectlive")); to != want {
+		t.Errorf("THE POINT: a login that joined its identity went to %q, want %q", to, want)
 	}
-	want := app_login_route("") + "?missed=bluesky&redirect=" + url.QueryEscape("/feeds/")
+	want = app_login_route("") + "?missed=bluesky&redirect=" + url.QueryEscape("/feeds/")
 	if to := redirect(alice, "/feeds/", browser("did:plc:redirectheld")); to != want {
 		t.Errorf("THE POINT: a login that did not join its identity went to %q, want %q", to, want)
 	}
-	if to := redirect(alice, "/login/identity", browser("did:plc:redirectheld")); to != app_login_route("")+"?missed=bluesky" {
+	if to := redirect(alice, app_login_route("identity"), browser("did:plc:redirectheld")); to != app_login_route("")+"?missed=bluesky" {
 		t.Errorf("THE POINT: a login for the identity step that did not join its identity went to %q", to)
+	}
+	expired := browser("did:plc:redirectexpired")
+	db_open("db/sessions.db").exec("update ceremonies set expires=? where id=?", now()-1, expired.Value)
+	want = app_login_route("") + "?missed=network&redirect=" + url.QueryEscape("/feeds/")
+	if to := redirect(alice, "/feeds/", expired); to != want {
+		t.Errorf("THE POINT: a login whose identity had lapsed went to %q, want %q", to, want)
+	}
+	// A user with no identity yet goes to the login app's identity step,
+	// wherever the login app is.
+	setting_set("login_app", "signin")
+	bob, reason := user_create("bob@example.com")
+	if bob == nil {
+		t.Fatalf("CONTROL: user_create: %s", reason)
+	}
+	if to := redirect(bob, ""); to != "/signin/identity" {
+		t.Errorf("THE POINT: a user with no identity went to %q, want /signin/identity", to)
 	}
 }
 
@@ -2031,8 +2070,8 @@ func TestNetworkLoginCookieOutlivesIdentity(t *testing.T) {
 			age = cookie.MaxAge
 		}
 	}
-	if age <= network_login_lifetime {
-		t.Errorf("THE POINT: the cookie lives %d seconds, no longer than the identity's %d", age, network_login_lifetime)
+	if age != network_login_lifetime+network_login_grace {
+		t.Errorf("THE POINT: the cookie lives %d seconds, want the identity's %d and the grace's %d", age, network_login_lifetime, network_login_grace)
 	}
 }
 
@@ -2057,6 +2096,22 @@ func TestNetworkLoginJoinedAgain(t *testing.T) {
 	row, _ := sessions.row("select data from ceremonies where id=?", id)
 	if strings.Contains(row_string(row, "data"), "secret") {
 		t.Errorf("THE POINT: what is kept of the joined identity holds its credential: %s", row_string(row, "data"))
+	}
+
+	// The record lasts as the cookie naming the identity does: a login sent
+	// again after the identity's own lifetime, within the cookie's, is
+	// answered joined still.
+	sessions.exec("update ceremonies set expires=expires-? where id=?", network_login_lifetime, id)
+	if joined, network := network_login_join(alice, id, ""); !joined || network != "bluesky" {
+		t.Errorf("THE POINT: the same user's login sent again past the identity's lifetime was answered joined %v %q, want true bluesky", joined, network)
+	}
+
+	// An identity claimed by a login that never joined it (one that failed
+	// between the claim and the join) is no record of a join.
+	claimed := network_login_keep(map[string]any{"kind": "bluesky", "subject": "did:plc:claimedonly", "profile": linked_profile{ID: "did:plc:claimedonly", Address: "claimed.example", Name: "Claimed"}, "data": map[string]any{"token": "t"}})
+	sessions.exec("update ceremonies set user=?, data=? where id=?", alice.UID, json_encode(map[string]any{"kind": "bluesky"}), claimed)
+	if joined, _ := network_login_join(alice, claimed, ""); joined {
+		t.Error("THE POINT: an identity claimed but never joined was answered joined")
 	}
 
 	// One another user holds joins nobody, and is not the claimer's when

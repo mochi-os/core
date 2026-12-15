@@ -1215,7 +1215,7 @@ func oauth_login(c *gin.Context, provider string, p *oauth_profile, target, expe
 	// the frontend (lib/profile-cookie.ts), so it must NOT be HttpOnly.
 	oauth_set_profile_cookie(c, p)
 
-	auth_redirect_login(c, user, "/login/identity")
+	auth_redirect_login(c, user, app_login_route("identity"))
 }
 
 // oauth_login_complete signs in a user a provider has proved. OAuth proves a

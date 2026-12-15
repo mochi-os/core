@@ -379,12 +379,12 @@ func auth_redirect_login(c *gin.Context, user *User, target string) {
 	target = redirect_local(target)
 	if target == "" {
 		if user.Identity == nil || user.Identity.Name == "" {
-			target = "/login/identity"
+			target = app_login_route("identity")
 		} else {
 			target = "/"
 		}
 	}
-	c.Redirect(http.StatusFound, network_login_missed(c, target))
+	c.Redirect(http.StatusFound, network_login_redirect(c, target))
 }
 
 // auth_create_app_token creates an app-scoped JWT for a session, named as

@@ -4610,13 +4610,7 @@ func rooms_object_update(ctx context.Context, h *matrix_hosted, id string, objec
 	if original == nil || original.RoomID().String() != room || string(original.SenderID()) != h.address {
 		return nil, fmt.Errorf("not a message the account sent there")
 	}
-	content := map[string]any{
-		"msgtype":       "m.text",
-		"body":          "* " + text,
-		"m.new_content": map[string]any{"msgtype": "m.text", "body": text},
-		"m.relates_to":  map[string]any{"rel_type": "m.replace", "event_id": id},
-	}
-	edit, err := rooms_message(ctx, h.id, h.address, room, "m.room.message", content, "")
+	edit, err := rooms_message(ctx, h.id, h.address, room, "m.room.message", matrix_edit(id, object), "")
 	if err != nil {
 		return nil, err
 	}

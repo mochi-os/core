@@ -23,10 +23,16 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 // matrix_sync_timeout is how long a sync waits at the server for an event
@@ -670,6 +676,9 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 			return nil
 		}
 		edit := map[string]any{"kind": "edit", "conversation": room, "from": e.Sender, "id": replaced, "body": body, "own": own}
+		if markdown := matrix_content_markdown(updated); markdown != "" {
+			edit["markdown"] = markdown
+		}
 		if e.Warning != "" {
 			edit["warning"] = e.Warning
 		}
@@ -688,6 +697,9 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 		message["reply"], _ = reply["event_id"].(string)
 		body = matrix_unquote(body)
 	}
+	// The formatted text, where it came with HTML, as the app's Markdown.
+	// A reply's HTML carries its quoted fallback in mx-reply, which goes.
+	markdown := matrix_content_markdown(e.Content)
 	kind, _ := e.Content["msgtype"].(string)
 	if e.Type == "m.sticker" {
 		kind = "m.image"
@@ -726,11 +738,18 @@ func (state *matrix_state) timeline(room string, e *matrix_event) map[string]any
 		// A body beside a file name is the file's caption.
 		if body == name {
 			body = ""
+			markdown = ""
 		}
 	case "m.emote":
 		body = "* " + body
+		if markdown != "" {
+			markdown = "\\* " + markdown
+		}
 	}
 	message["body"] = body
+	if markdown != "" {
+		message["markdown"] = markdown
+	}
 	return message
 }
 
@@ -749,6 +768,530 @@ func matrix_unquote(body string) string {
 		i++
 	}
 	return strings.Join(lines[i:], "\n")
+}
+
+// matrix_content_markdown is the Markdown of a message's content where it
+// came formatted, as Matrix's HTML (formatted_body), or empty.
+func matrix_content_markdown(content map[string]any) string {
+	if format, _ := content["format"].(string); format != "org.matrix.custom.html" {
+		return ""
+	}
+	formatted, _ := content["formatted_body"].(string)
+	if formatted == "" {
+		return ""
+	}
+	return matrix_markdown(formatted)
+}
+
+// matrix_markdown is a message's Matrix HTML as the small Markdown subset
+// chat writes and lib/web's text-format.ts reads: bold, italic, struck,
+// code, code blocks, quotes, bulleted and numbered lists, and http, https and
+// mailto links. Any other element is its text, and a reply's quoted fallback
+// (mx-reply) goes. Every character of the text that would read as
+// formatting is escaped, so a 2*3*4 or a snake_case comes as it was written.
+// It writes as the chat composer's docToMarkdown does
+// (apps/chat/web/src/features/chats/editor/markdown.ts), so the two agree:
+// italics on part of a word are dropped, and a nested list or a list item's
+// further paragraphs flatten, the format having neither. Empty where no text
+// is left.
+func matrix_markdown(source string) string {
+	nodes, err := html.ParseFragment(strings.NewReader(source), &html.Node{Type: html.ElementNode, Data: "div", DataAtom: atom.Div})
+	if err != nil {
+		return ""
+	}
+	w := &matrix_writer{}
+	for _, n := range nodes {
+		w.walk(n, matrix_marks{})
+	}
+	return strings.Join(w.finish(), "\n")
+}
+
+// How deep quotes nest before the rest is left unquoted, as text-format.ts's
+// MAX_DEPTH bounds its reading.
+const matrix_markdown_depth = 8
+
+// matrix_marks is the formatting a run of text carries.
+type matrix_marks struct {
+	bold, italic, strike, code bool
+	link                       string
+}
+
+type matrix_segment struct {
+	text  string
+	marks matrix_marks
+}
+
+// matrix_writer gathers the Markdown lines of a run of HTML: finished blocks,
+// and the inline text of the paragraph being read.
+type matrix_writer struct {
+	lines []string
+	run   []matrix_segment
+	depth int
+}
+
+func (w *matrix_writer) walk(n *html.Node, marks matrix_marks) {
+	switch n.Type {
+	case html.TextNode:
+		w.text(n.Data, marks)
+		return
+	case html.ElementNode:
+	default:
+		return
+	}
+	switch n.Data {
+	case "mx-reply", "script", "style", "head", "title", "template", "noscript":
+		return
+	case "br":
+		w.run = append(w.run, matrix_segment{"\n", marks})
+		return
+	case "img":
+		// An inline image, such as a custom emoji, is its description.
+		w.text(matrix_attribute(n, "alt"), marks)
+		return
+	case "strong", "b":
+		marks.bold = true
+	case "em", "i":
+		marks.italic = true
+	case "del", "s", "strike":
+		marks.strike = true
+	case "code":
+		marks.code = true
+	case "a":
+		if href := matrix_href(matrix_attribute(n, "href")); href != "" {
+			marks.link = href
+		}
+	case "pre":
+		w.pre(n, marks)
+		return
+	case "blockquote":
+		w.quote(n, marks)
+		return
+	case "ul", "ol":
+		w.list(n, marks)
+		return
+	case "td", "th":
+		w.children(n, marks)
+		w.text(" ", marks)
+		return
+	case "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "table", "caption", "thead", "tbody", "tfoot", "tr", "details", "summary", "section", "article", "header", "footer", "aside", "nav", "figure", "figcaption", "address", "dl", "dt", "dd":
+		w.flush()
+		w.children(n, marks)
+		w.flush()
+		return
+	}
+	w.children(n, marks)
+}
+
+func (w *matrix_writer) children(n *html.Node, marks matrix_marks) {
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		w.walk(c, marks)
+	}
+}
+
+// text adds text to the paragraph, its white space collapsed as HTML shows
+// it.
+func (w *matrix_writer) text(s string, marks matrix_marks) {
+	var b strings.Builder
+	space := w.spaced()
+	for _, r := range s {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == '\f' {
+			if !space {
+				b.WriteByte(' ')
+			}
+			space = true
+			continue
+		}
+		b.WriteRune(r)
+		space = false
+	}
+	if b.Len() > 0 {
+		w.run = append(w.run, matrix_segment{b.String(), marks})
+	}
+}
+
+// spaced is whether the paragraph so far ends where a space would show
+// nothing: at its start, after a space, or after a line break.
+func (w *matrix_writer) spaced() bool {
+	if len(w.run) == 0 {
+		return true
+	}
+	last := w.run[len(w.run)-1].text
+	return strings.HasSuffix(last, " ") || strings.HasSuffix(last, "\n")
+}
+
+// add finishes the paragraph and adds a block's lines after it, a blank line
+// between.
+func (w *matrix_writer) add(lines []string) {
+	w.flush()
+	w.append(lines)
+}
+
+func (w *matrix_writer) append(lines []string) {
+	for len(lines) > 0 && lines[0] == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) == 0 {
+		return
+	}
+	if len(w.lines) > 0 && w.lines[len(w.lines)-1] != "" {
+		w.lines = append(w.lines, "")
+	}
+	w.lines = append(w.lines, lines...)
+}
+
+// flush writes the paragraph read so far as lines: one per line break, each
+// with its formatting as markers and a backslash before a first character
+// that would start a quote, list or code fence.
+func (w *matrix_writer) flush() {
+	if len(w.run) == 0 {
+		return
+	}
+	var lines []string
+	var line []matrix_segment
+	end := func() {
+		lines = append(lines, matrix_block_escape(strings.TrimRightFunc(matrix_render(line, 0, "", ""), unicode.IsSpace)))
+		line = nil
+	}
+	for _, s := range w.run {
+		parts := strings.Split(s.text, "\n")
+		for i, part := range parts {
+			if i > 0 {
+				end()
+			}
+			if part != "" {
+				line = append(line, matrix_segment{part, s.marks})
+			}
+		}
+	}
+	end()
+	w.run = nil
+	w.append(lines)
+}
+
+func (w *matrix_writer) finish() []string {
+	w.flush()
+	return w.lines
+}
+
+// pre writes a code block: its text as written, fenced. Code holding a line
+// that would close the fence goes as a line of inline code per line instead.
+func (w *matrix_writer) pre(n *html.Node, marks matrix_marks) {
+	text := strings.TrimSuffix(strings.ReplaceAll(matrix_text(n), "\r\n", "\n"), "\n")
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	lines := strings.Split(text, "\n")
+	for _, line := range lines {
+		if matrix_fence_close.MatchString(line) {
+			w.flush()
+			marks.code = true
+			for i, line := range lines {
+				if i > 0 {
+					w.run = append(w.run, matrix_segment{"\n", marks})
+				}
+				if line != "" {
+					w.run = append(w.run, matrix_segment{line, marks})
+				}
+			}
+			w.flush()
+			return
+		}
+	}
+	w.add(append(append([]string{"```"}, lines...), "```"))
+}
+
+// quote writes a quote, its lines after "> ". Past the depth the reader
+// follows, a quote is its text.
+func (w *matrix_writer) quote(n *html.Node, marks matrix_marks) {
+	inner := &matrix_writer{depth: w.depth + 1}
+	inner.children(n, marks)
+	lines := inner.finish()
+	if w.depth >= matrix_markdown_depth {
+		w.add(lines)
+		return
+	}
+	quoted := make([]string, len(lines))
+	for i, line := range lines {
+		if line == "" {
+			quoted[i] = ">"
+		} else {
+			quoted[i] = "> " + line
+		}
+	}
+	w.add(quoted)
+}
+
+// list writes a list, an item a line. A nested list follows its item as
+// further items, and an item's text is one line.
+func (w *matrix_writer) list(n *html.Node, marks matrix_marks) {
+	ordered := n.Data == "ol"
+	number := 1
+	if start, err := strconv.Atoi(strings.TrimSpace(matrix_attribute(n, "start"))); ordered && err == nil && start >= 0 && start <= 999999999 {
+		number = start
+	}
+	var lines []string
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.TextNode && strings.TrimSpace(c.Data) == "" {
+			continue
+		}
+		item := &matrix_writer{depth: w.depth}
+		if c.Type == html.ElementNode && c.Data == "li" {
+			item.children(c, marks)
+		} else {
+			item.walk(c, marks)
+		}
+		var text, nested []string
+		for _, line := range item.finish() {
+			if line == "" {
+				continue
+			}
+			if matrix_list_line.MatchString(line) {
+				nested = append(nested, line)
+			} else {
+				text = append(text, strings.TrimSpace(line))
+			}
+		}
+		marker := "- "
+		if ordered {
+			marker = strconv.Itoa(number) + ". "
+			number++
+		}
+		if len(text) > 0 {
+			lines = append(lines, marker+strings.Join(text, " "))
+		}
+		lines = append(lines, nested...)
+	}
+	w.add(lines)
+}
+
+var (
+	matrix_fence_open  = regexp.MustCompile("^ {0,3}```[^`]*$")
+	matrix_fence_close = regexp.MustCompile("^ {0,3}```\\s*$")
+	matrix_quote_line  = regexp.MustCompile("^ {0,3}>(?: .*|$)")
+	matrix_list_line   = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)]) +\S`)
+	matrix_numbered    = regexp.MustCompile(`^( {0,3}\d{1,9})[.)]`)
+)
+
+// matrix_block_escape is a line of text with a backslash before what would
+// make it a quote, list or code fence, as text-format.ts's escapeBlockStart.
+func matrix_block_escape(line string) string {
+	if !matrix_quote_line.MatchString(line) && !matrix_list_line.MatchString(line) && !matrix_fence_open.MatchString(line) {
+		return line
+	}
+	if m := matrix_numbered.FindStringSubmatch(line); m != nil {
+		return m[1] + "\\" + line[len(m[1]):]
+	}
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	return line[:indent] + "\\" + line[indent:]
+}
+
+// matrix_render writes a line's segments as Markdown, one kind of mark per
+// level, outermost first: link, bold, italic, struck, code. before and after
+// are the characters just outside them, which decide whether a marker would
+// sit inside a word. As markdown.ts's render, always escaping.
+func matrix_render(segments []matrix_segment, level int, before string, after string) string {
+	if level == 5 {
+		var b strings.Builder
+		for _, s := range segments {
+			b.WriteString(matrix_escape(s.text))
+		}
+		return b.String()
+	}
+	key := func(s matrix_segment) string {
+		switch level {
+		case 0:
+			return s.marks.link
+		case 1:
+			return matrix_flag(s.marks.bold)
+		case 2:
+			return matrix_flag(s.marks.italic)
+		case 3:
+			return matrix_flag(s.marks.strike)
+		}
+		return matrix_flag(s.marks.code)
+	}
+	var b strings.Builder
+	for index := 0; index < len(segments); {
+		group := key(segments[index])
+		end := index
+		for end < len(segments) && key(segments[end]) == group {
+			end++
+		}
+		outside, inside := before, after
+		if index > 0 {
+			outside = matrix_last(segments[index-1].text)
+		}
+		if end < len(segments) {
+			inside = matrix_first(segments[end].text)
+		}
+		part := segments[index:end]
+		switch {
+		case group == "":
+			b.WriteString(matrix_render(part, level+1, outside, inside))
+		case level == 4:
+			var code strings.Builder
+			for _, s := range part {
+				code.WriteString(s.text)
+			}
+			b.WriteString(matrix_code(code.String()))
+		default:
+			b.WriteString(matrix_wrap(matrix_render(part, level+1, outside, inside), level, group, outside, inside))
+		}
+		index = end
+	}
+	return b.String()
+}
+
+func matrix_flag(on bool) string {
+	if on {
+		return "1"
+	}
+	return ""
+}
+
+func matrix_first(s string) string {
+	for _, r := range s {
+		return string(r)
+	}
+	return ""
+}
+
+func matrix_last(s string) string {
+	if s == "" {
+		return ""
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return string(r)
+}
+
+// matrix_word is whether a character is part of a word, as text-format.ts's
+// WORD: a letter or a number in any script.
+func matrix_word(s string) bool {
+	for _, r := range s {
+		return unicode.IsLetter(r) || unicode.IsNumber(r)
+	}
+	return false
+}
+
+// matrix_wrap puts a mark's markers around its text, which must touch text:
+// white space at either end goes outside them. Italics touching a word are
+// dropped, a _ inside a word reading as text.
+func matrix_wrap(inner string, level int, href string, before string, after string) string {
+	core := strings.TrimLeftFunc(inner, unicode.IsSpace)
+	lead := inner[:len(inner)-len(core)]
+	core = strings.TrimRightFunc(core, unicode.IsSpace)
+	trail := inner[len(lead)+len(core):]
+	if core == "" {
+		return inner
+	}
+	switch level {
+	case 0:
+		return lead + "[" + core + "](" + href + ")" + trail
+	case 1:
+		return lead + "**" + core + "**" + trail
+	case 2:
+		if (lead == "" && matrix_word(before)) || (trail == "" && matrix_word(after)) {
+			return inner
+		}
+		// A _ closes only after something other than a _, so italics ending
+		// in an escaped one take *.
+		if strings.HasSuffix(core, "_") {
+			return lead + "*" + core + "*" + trail
+		}
+		return lead + "_" + core + "_" + trail
+	}
+	return lead + "~~" + core + "~~" + trail
+}
+
+// matrix_escape puts a backslash before each character of text that would
+// read as formatting.
+func matrix_escape(text string) string {
+	var b strings.Builder
+	for _, r := range text {
+		switch r {
+		case '\\', '`', '*', '_', '~', '[', ']':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// matrix_code is inline code: fenced by one backtick more than its longest
+// run, padded where it starts or ends with one.
+func matrix_code(text string) string {
+	longest, run := 0, 0
+	for _, r := range text {
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", longest+1)
+	pad := ""
+	if strings.HasPrefix(text, "`") || strings.HasSuffix(text, "`") {
+		pad = " "
+	}
+	return fence + pad + text + pad + fence
+}
+
+// matrix_href is a link's address where it is one the web links, an
+// absolute http, https or mailto address, written so the link's Markdown
+// holds it whole; or empty.
+func matrix_href(href string) string {
+	href = strings.TrimSpace(href)
+	u, err := url.Parse(href)
+	if err != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		if u.Host == "" {
+			return ""
+		}
+	case "mailto":
+		if u.Opaque == "" && u.Path == "" {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return strings.NewReplacer(" ", "%20", "(", "%28", ")", "%29", "<", "%3C", ">", "%3E").Replace(href)
+}
+
+func matrix_attribute(n *html.Node, name string) string {
+	for _, a := range n.Attr {
+		if a.Namespace == "" && a.Key == name {
+			return a.Val
+		}
+	}
+	return ""
+}
+
+// matrix_text is an element's text as written, a line break a new line.
+func matrix_text(n *html.Node) string {
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		switch {
+		case n.Type == html.TextNode:
+			b.WriteString(n.Data)
+		case n.Type == html.ElementNode && n.Data == "br":
+			b.WriteByte('\n')
+		case n.Type == html.ElementNode && n.Data == "mx-reply":
+		default:
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+	}
+	walk(n)
+	return b.String()
 }
 
 // ephemeral reads a room's passing events: who is typing, compared with who
@@ -919,6 +1462,9 @@ func matrix_content(object map[string]any) (map[string]any, error) {
 	} else if text == "" {
 		return nil, fmt.Errorf("a message needs content or a file")
 	}
+	if text != "" {
+		matrix_formatted(content, object, "")
+	}
 	thread, _ := object["thread"].(string)
 	reply, _ := object["reply"].(string)
 	switch {
@@ -958,17 +1504,39 @@ func matrix_update(ctx context.Context, l *linked, id string, object map[string]
 	if !strings.HasPrefix(room, "!") || text == "" {
 		return nil, fmt.Errorf("an edit needs the room and the new text")
 	}
-	content := map[string]any{
-		"msgtype":       "m.text",
-		"body":          "* " + text,
-		"m.new_content": map[string]any{"msgtype": "m.text", "body": text},
-		"m.relates_to":  map[string]any{"rel_type": "m.replace", "event_id": id},
-	}
-	edit, err := matrix_send(ctx, l, room, "m.room.message", content, "")
+	edit, err := matrix_send(ctx, l, room, "m.room.message", matrix_edit(id, object), "")
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"id": id, "url": "https://matrix.to/#/" + room + "/" + id, "data": map[string]any{"edit": edit}}, nil
+}
+
+// matrix_edit is the content of a new version of a message from an app's
+// object: its text, and its HTML where the app gave one, both in the new
+// content and, marked as an edit, for clients that do not read edits.
+func matrix_edit(id string, object map[string]any) map[string]any {
+	text, _ := object["content"].(string)
+	updated := map[string]any{"msgtype": "m.text", "body": text}
+	matrix_formatted(updated, object, "")
+	content := map[string]any{
+		"msgtype":       "m.text",
+		"body":          "* " + text,
+		"m.new_content": updated,
+		"m.relates_to":  map[string]any{"rel_type": "m.replace", "event_id": id},
+	}
+	matrix_formatted(content, object, "* ")
+	return content
+}
+
+// matrix_formatted adds the HTML an app gave with a message's text (html) to
+// its content, as Matrix carries formatting: the text stays the body, for
+// clients that show none. Nothing where the app gave none, so a message
+// without formatting goes as it always did.
+func matrix_formatted(content map[string]any, object map[string]any, prefix string) {
+	if formatted, _ := object["html"].(string); formatted != "" {
+		content["format"] = "org.matrix.custom.html"
+		content["formatted_body"] = prefix + formatted
+	}
 }
 
 // matrix_delete redacts a message of a room.

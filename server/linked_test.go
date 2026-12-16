@@ -873,15 +873,26 @@ type matrix_fake struct {
 	refreshs int
 	logouts  int
 	answered string
+	// rotate spends each refresh token once, as a real server does: a
+	// refresh answers the next token pair and the last refresh token is
+	// refused after. refusing refuses every refresh; pause holds each one.
+	rotate   bool
+	refresh  string
+	refusing bool
+	pause    time.Duration
 }
 
 func create_matrix_fake(t *testing.T) *matrix_fake {
 	t.Helper()
-	f := &matrix_fake{token: "mt1"}
+	f := &matrix_fake{token: "mt1", refresh: "mr1"}
 	authorized := func(w http.ResponseWriter, r *http.Request) bool {
 		f.lock.Lock()
 		defer f.lock.Unlock()
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if token == "" {
+			answer(w, 401, map[string]any{"errcode": "M_MISSING_TOKEN", "error": "Missing access token"})
+			return false
+		}
 		if f.expired && token == "mt1" {
 			answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "expired", "soft_logout": true})
 			return false
@@ -935,7 +946,25 @@ func create_matrix_fake(t *testing.T) *matrix_fake {
 		answer(w, 200, map[string]any{"next_batch": "s" + strings.Repeat("1", n%3+1), "rooms": map[string]any{}})
 	})
 	mux.HandleFunc("POST /_matrix/client/v3/refresh", func(w http.ResponseWriter, r *http.Request) {
-		if json_body(r)["refresh_token"] != "mr1" {
+		spent := json_body(r)["refresh_token"]
+		f.lock.Lock()
+		rotate, refusing, pause := f.rotate, f.refusing, f.pause
+		f.lock.Unlock()
+		time.Sleep(pause)
+		if rotate || refusing {
+			f.lock.Lock()
+			defer f.lock.Unlock()
+			if refusing || r.Header.Get("Authorization") != "" || spent != f.refresh {
+				answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN", "error": "Invalid refresh token"})
+				return
+			}
+			f.refreshs++
+			f.token = fmt.Sprintf("mt%d", f.refreshs+1)
+			f.refresh = fmt.Sprintf("mr%d", f.refreshs+1)
+			answer(w, 200, map[string]any{"access_token": f.token, "refresh_token": f.refresh, "expires_in_ms": 3600000})
+			return
+		}
+		if spent != "mr1" {
 			answer(w, 401, map[string]any{"errcode": "M_UNKNOWN_TOKEN"})
 			return
 		}

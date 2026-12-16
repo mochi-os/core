@@ -22,11 +22,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -220,8 +222,60 @@ func matrix_profile(ctx context.Context, l *linked, address string) (*linked_pro
 	return profile, nil
 }
 
-// matrix_renew renews the access token with the refresh token.
+// matrix_renewals hold a linked Matrix account's renewal, striped by user and
+// account. The account has several copies in memory at once (its session's,
+// its encryption device's, each app call's), and a refresh token is spent
+// once: two copies renewing in turn would each spend the one they read, and
+// the second be refused while the account's sign-in is still good.
+var matrix_renewals [16]sync.Mutex
+
+// matrix_renewal_hold takes the hold on a linked account's renewal and answers
+// the function that lets it go.
+func matrix_renewal_hold(l *linked) func() {
+	digest := fnv.New32a()
+	digest.Write([]byte(l.user.UID + "\x00" + l.id))
+	hold := &matrix_renewals[digest.Sum32()%uint32(len(matrix_renewals))]
+	hold.Lock()
+	return hold.Unlock
+}
+
+// matrix_renewed takes into l the credentials the account's row holds now,
+// read under the renewal's hold. It answers true where another copy, or
+// another request on this one, renewed since the token was refused: the row's
+// access token is not the refused one, so l goes on with it and spends
+// nothing. What is taken is not marked changed, the row holding it already.
+func matrix_renewed(l *linked, refused string) bool {
+	row, _ := db_user_brief(l.user, "user").row("select data from accounts where id=?", l.id)
+	if row == nil {
+		return false
+	}
+	stored := account_data(row)
+	l.lock.Lock()
+	defer l.lock.Unlock()
+	if refresh, _ := stored["refresh"].(string); refresh != "" {
+		l.data["refresh"] = refresh
+	}
+	token, _ := stored["token"].(string)
+	if token == "" || token == refused {
+		return false
+	}
+	l.data["token"] = token
+	if expires, found := stored["expires"]; found {
+		l.data["expires"] = expires
+	}
+	return true
+}
+
+// matrix_renew renews the access token with the refresh token, one copy of
+// the account at a time, taking up instead a renewal another copy made.
 func matrix_renew(ctx context.Context, l *linked) error {
+	// The token refused is read before the hold, which a renewal on this same
+	// copy may hold meanwhile and leave the copy a new token.
+	refused := l.get("token")
+	defer matrix_renewal_hold(l)()
+	if matrix_renewed(l, refused) {
+		return nil
+	}
 	refresh := l.get("refresh")
 	if refresh == "" {
 		return linked_signed_out
@@ -231,8 +285,10 @@ func matrix_renew(ctx context.Context, l *linked) error {
 		Refresh string `json:"refresh_token"`
 		Expires int64  `json:"expires_in_ms"`
 	}
-	l.set("token", "")
-	status, _, err := l.json(ctx, "POST", matrix_api(l, "client/v3/refresh", nil), map[string]any{"refresh_token": refresh}, &session)
+	// The refresh goes without the access token, which stays as it is, in
+	// memory and in the row, until a new one comes: a refresh refused or
+	// failed never leaves the account without the credential it had.
+	status, _, err := l.json(context.WithValue(ctx, linked_unsigned{}, true), "POST", matrix_api(l, "client/v3/refresh", nil), map[string]any{"refresh_token": refresh}, &session)
 	if err != nil {
 		return err
 	}

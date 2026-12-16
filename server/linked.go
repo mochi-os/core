@@ -108,6 +108,10 @@ func linked_session_context(ctx context.Context) context.Context {
 	return context.WithValue(ctx, linked_bucket{}, "session")
 }
 
+// A linked_unsigned request goes without the account's credential and is
+// never renewed: a Matrix refresh, whose refresh token is its credential.
+type linked_unsigned struct{}
+
 // A linked is one linked account loaded with its data. A session and an
 // app's call may each hold one for the same account, so what changes is
 // written key by key (save).
@@ -1068,8 +1072,10 @@ func (l *linked) request(ctx context.Context, method string, address string, hea
 			}
 		}
 		// A refused sign-in is not an expired credential: only a request made
-		// with a token has one to renew.
-		if !renewed && l.get("token") != "" && l.expired(response.StatusCode, data) {
+		// with a token has one to renew, or one for a Matrix account whose
+		// token was lost while its refresh token was kept. A refresh is never
+		// renewed itself.
+		if !renewed && ctx.Value(linked_unsigned{}) == nil && (l.get("token") != "" || (l.kind == "matrix" && l.get("refresh") != "")) && l.expired(response.StatusCode, data) {
 			renewed = true
 			if err := l.renew(ctx); err == nil {
 				continue
@@ -1161,7 +1167,7 @@ func (l *linked) authorize(request *http.Request, body []byte) error {
 	case "mastodon", "lemmy", "matrix":
 		// No token yet, as at the sign-in: the request goes plain.
 		token := l.get("token")
-		if token == "" || !l.home(request.URL) {
+		if token == "" || !l.home(request.URL) || request.Context().Value(linked_unsigned{}) != nil {
 			return nil
 		}
 		request.Header.Set("Authorization", "Bearer "+token)
@@ -1194,7 +1200,10 @@ func (l *linked) home(address *url.URL) bool {
 func (l *linked) expired(status int, body []byte) bool {
 	switch l.kind {
 	case "matrix":
-		return status == http.StatusUnauthorized && matrix_error_code(body) == "M_UNKNOWN_TOKEN"
+		// A request sent with no token, the account having lost it, is
+		// answered missing rather than unknown.
+		code := matrix_error_code(body)
+		return status == http.StatusUnauthorized && (code == "M_UNKNOWN_TOKEN" || (code == "M_MISSING_TOKEN" && l.get("token") == ""))
 	case "bluesky":
 		return bluesky_expired(status, body)
 	}
